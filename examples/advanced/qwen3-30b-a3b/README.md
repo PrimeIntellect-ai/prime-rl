@@ -1,14 +1,17 @@
 # Qwen3-30B-A3B
 
-RL on the 30B-A3B MoE across three domains: math, SWE, and agentic tool use. The Thinking checkpoint trains math and SWE; the tool config trains the Instruct checkpoint with colocated tools on [Modal](https://modal.com). All configs use the custom MoE trainer implementation with expert parallelism (`ep = 8`), the AdamW optimizer, NCCL weight broadcast, and W&B logging. `swe.toml` adds `cp = 2` context parallelism for its 131k context; the other two run at 32k.
+RL on the 30B-A3B MoE across three domains: math, SWE, and agentic tool use. The Thinking checkpoint trains math and SWE; the tool config trains the Instruct checkpoint with colocated tools on [Modal](https://modal.com). The math configs use 4-way expert parallelism; `math2.toml` adds a second 4-GPU trainer replica. SWE uses 8-way expert parallelism across trainer nodes. The configs use the AdamW optimizer, NCCL weight broadcast, and W&B logging. `swe.toml` adds `cp = 2` context parallelism for its 131k context; the others run at 32k.
 
 | Config | Trains on | Evals on | Runtime | Topology |
 |---|---|---|---|---|
-| [`math.toml`](math.toml) | `i3_math` | `aime2025` (every 25 steps) | `subprocess` — runs locally, no sandbox | 2 train + 2 infer nodes |
+| [`math.toml`](math.toml) | `i3_math` | `aime2025` (every 25 steps) | `subprocess` — runs locally, no sandbox | 1 node: 4 train + 4 infer GPUs |
+| [`math2.toml`](math2.toml) | `i3_math` | `aime2025` (every 25 steps) | `subprocess` — runs locally, no sandbox | 2 nodes: 8 train + 8 infer GPUs |
 | [`swe.toml`](swe.toml) | `r2e-gym` (`bash` harness) | `swebench-verified` (every 25 steps) | sandbox (Prime Intellect by default) | 2 train + 2 infer nodes |
 | [`tool.toml`](tool.toml) | `general-agent` (colocated tools) | — | `modal` | 1 train + 1 infer node |
 
-`tool.toml` is the odd one out: 400 steps, `group_size = 16`, checkpoints every 50 steps with `keep_last = 1`, and inference at `dp = 2` / `tp = 4`. `math.toml` and `swe.toml` run 512-task batches with checkpoints every 100 steps.
+Both math configs run for 400 optimizer steps with 8 rollouts per math task and 16 trainable rollout traces per step. `math2.toml` uses two inference replicas with `tp = 4` each. `tool.toml` runs for 400 steps with `group_size = 16`, checkpoints every 50 steps with `keep_last = 1`, and inference at `dp = 2` / `tp = 4`. The math configs and `swe.toml` checkpoint every 100 steps.
+
+The `i3_math` training split has 21,161 tasks. At 16 traces per update and 8 rollouts per task, 400 updates use about 800 task groups if every group contributes all eight traces. Groups without trainable signal can increase that count.
 
 ## Requirements
 
@@ -47,7 +50,7 @@ uv sync --all-extras --all-packages
 
 ## Tweak before launching
 
-- None of the configs set a `[slurm] partition` — sbatch picks your cluster default. Override with `--slurm.partition <your-partition>`.
+- The math configs use Slurm partition `all`; the other configs use the launcher's `cluster` default. Override with `--slurm.partition <your-partition>` for another cluster.
 - `--output-dir` defaults to `outputs/` next to the checkout; on a cluster, point it at the shared filesystem.
 - Validate the full config without submitting a job by appending `--dry-run`: it writes `<run_dir>/launcher/rl.sbatch` plus the resolved per-process configs, and exits.
 
@@ -61,7 +64,7 @@ uv run rl @ examples/advanced/qwen3-30b-a3b/math.toml \
   --run.name qwen30b-math
 ```
 
-Swap `math.toml` for `swe.toml` or `tool.toml` to run the other domains. Pass `--run.name`: the run directory is `<output_dir>/<run_name>` and you need a stable name to resume later (unset, it auto-generates as `<envs>--<model>--<short-id>`).
+Swap `math.toml` for `math2.toml`, `swe.toml`, or `tool.toml` to run a different topology or domain. Pass `--run.name`: the run directory is `<output_dir>/<run_name>` and you need a stable name to resume later (unset, it auto-generates as `<envs>--<model>--<short-id>`).
 
 ## Monitor with the dashboard
 
@@ -89,7 +92,7 @@ Pass several output directories to track parallel experiments side by side (`uv 
 
 ## Checkpoint, resume, export
 
-Checkpoints land in `<run_dir>/checkpoints/step_<N>` — every 100 steps for `math.toml`/`swe.toml`, every 50 steps (`keep_last = 1`) for `tool.toml`. To resume, re-run the same command with `--resume` (latest checkpoint) or `--resume.step <N>`, the same `--run.name` / `--output-dir`, and a `--max-steps` at least the target final step:
+Checkpoints land in `<run_dir>/checkpoints/step_<N>` — every 100 steps for the math configs and `swe.toml`, every 50 steps (`keep_last = 1`) for `tool.toml`. To resume, re-run the same command with `--resume` (latest checkpoint) or `--resume.step <N>`, the same `--run.name` / `--output-dir`, and a `--max-steps` at least the target final step:
 
 ```bash
 uv run rl @ examples/advanced/qwen3-30b-a3b/math.toml \
