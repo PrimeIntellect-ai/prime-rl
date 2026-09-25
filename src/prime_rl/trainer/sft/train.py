@@ -234,6 +234,7 @@ def train(config: SFTConfig):
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
     cp_group = parallel_dims.world_mesh["cp"].get_group() if cp_enabled else None
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
+    ep_group = parallel_dims.get_mesh("ep").get_group() if parallel_dims.ep_enabled else None
     cp_size = parallel_dims.cp
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
@@ -364,6 +365,9 @@ def train(config: SFTConfig):
 
         # No train/eval switch: no dropout in these models, and toggling would trigger torch.compile recompilation
         mean_loss, nan_count = run_eval_loop(val_dataloader)
+        if is_tt_moe_model(model):
+            # Keep validation routing out of the next training step's statistics.
+            get_load_balance_stats(model)
         if nan_count > 0:
             logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
         if mean_loss != mean_loss:
@@ -486,16 +490,17 @@ def train(config: SFTConfig):
                 scaled_loss.backward()
                 finish_backward(gradient_manager)
 
-            if is_moe_model:
-                for name, values in get_load_balance_stats(model).items():
-                    if values is None:
-                        continue
-                    value = values.mean()
-                    reduce_op = dist.ReduceOp.MAX if name == "max_vio" else dist.ReduceOp.SUM
-                    dist.all_reduce(value, op=reduce_op)
-                    if reduce_op == dist.ReduceOp.SUM:
-                        value /= dist.get_world_size()
-                    moe_stats[name] += value / grad_accum_steps
+        if is_moe_model:
+            for name, values in get_load_balance_stats(model, group=ep_group).items():
+                if values is not None:
+                    value = values.max() if name == "max_vio" else values.mean()
+                    if name == "max_vio":
+                        dist.all_reduce(value, op=dist.ReduceOp.MAX, group=dp_cp_group)
+                        value = torch.where(value == 0, value.new_tensor(1e-4), value)
+                    else:
+                        dist.all_reduce(value, op=dist.ReduceOp.SUM, group=dp_cp_group)
+                        value /= dist.get_world_size(dp_cp_group)
+                    moe_stats[name] = value
 
         forward_backward_time = time.perf_counter() - forward_backward_start_time
 

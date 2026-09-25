@@ -251,7 +251,7 @@ Pulled from the console log and mirrored to W&B.
 
 - `optim/grad_norm` — spikes precede divergence.
 - `optim/lr` — LR schedule.
-- For MoE: `max_vio/mean` (load-balancing violation), `routing_confidence/mean` — both are logged when non-zero.
+- For MoE: `max_vio/mean` (maximum load-balancing violation across layers and EP groups for the step), `routing_confidence/mean` (mean routing confidence) — both are logged when positive. An exact-zero `max_vio` is logged as `0.0001`.
 
 **Performance:**
 
