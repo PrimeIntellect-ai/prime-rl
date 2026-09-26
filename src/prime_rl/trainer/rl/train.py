@@ -328,7 +328,6 @@ def train(config: TrainerConfig):
 
         logger.debug(f"Starting forward and backward pass ({batch_size=})")
         tensors = Tensors()  # Used to accumulate tensor statistics across micro-batches and ranks for logging
-        moe_stats: dict[str, torch.Tensor] = {}
         cp_enabled = parallel_dims.cp_enabled
         cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
         cp_group = parallel_dims.world_mesh["cp"].get_group() if cp_enabled else None
@@ -543,6 +542,19 @@ def train(config: TrainerConfig):
 
             annotation_writer.export(micro_batch, out)
 
+            # Append the per-microstep global stat so tensor stats aggregate microsteps, not pooled routing counts
+            if is_moe_model:
+                for name, values in get_load_balance_stats(model, group=ep_group).items():
+                    if values is None:
+                        continue
+                    value = values.max() if name == "max_vio" else values.mean()
+                    if name == "max_vio":
+                        dist.all_reduce(value, op=dist.ReduceOp.MAX, group=dp_cp_group)
+                    else:
+                        dist.all_reduce(value, op=dist.ReduceOp.SUM, group=dp_cp_group)
+                        value /= dist.get_world_size(dp_cp_group)
+                    tensors[name].append(value.reshape(1).to("cpu"))
+
             # Add loss tensors to tensor dict for logging purposes
             for key, loss_tensor in loss_tensors.items():
                 tensors[key].append(loss_tensor.detach().to("cpu"))
@@ -552,17 +564,6 @@ def train(config: TrainerConfig):
             if has_mismatch_tokens:
                 micro_step_message += f" | Mismatch KL {tensors['mismatch_kl/all'][-1].mean().item():.4f}"
             logger.debug(micro_step_message)
-
-        if is_moe_model:
-            for name, values in get_load_balance_stats(model, group=ep_group).items():
-                if values is not None:
-                    value = values.max() if name == "max_vio" else values.mean()
-                    if name == "max_vio":
-                        dist.all_reduce(value, op=dist.ReduceOp.MAX, group=dp_cp_group)
-                    else:
-                        dist.all_reduce(value, op=dist.ReduceOp.SUM, group=dp_cp_group)
-                        value /= dist.get_world_size(dp_cp_group)
-                    moe_stats[name] = value
 
         annotation_writer.flush()
 
@@ -626,7 +627,6 @@ def train(config: TrainerConfig):
 
         # Synchronize the tensor metrics across all steps and ranks
         tensor_stats = tensors.compute_stats()
-        tensor_stats.update({f"{name}/mean": value.item() for name, value in moe_stats.items()})
 
         # Compute step metrics
         num_local_tokens = seq_len * batch_size

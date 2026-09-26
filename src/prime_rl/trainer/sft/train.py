@@ -435,8 +435,9 @@ def train(config: SFTConfig):
         is_moe_model = is_tt_moe_model(model)
         moe_stats = (
             {
-                "max_vio": torch.tensor(0.0, device="cuda"),
-                "routing_confidence": torch.tensor(0.0, device="cuda"),
+                "max_vio/mean": torch.tensor(0.0),
+                "max_vio/max": torch.tensor(0.0),
+                "routing_confidence/mean": torch.tensor(0.0),
             }
             if is_moe_model
             else {}
@@ -490,17 +491,20 @@ def train(config: SFTConfig):
                 scaled_loss.backward()
                 finish_backward(gradient_manager)
 
-        if is_moe_model:
-            for name, values in get_load_balance_stats(model, group=ep_group).items():
-                if values is not None:
+            if is_moe_model:
+                for name, values in get_load_balance_stats(model, group=ep_group).items():
+                    if values is None:
+                        continue
                     value = values.max() if name == "max_vio" else values.mean()
                     if name == "max_vio":
                         dist.all_reduce(value, op=dist.ReduceOp.MAX, group=dp_cp_group)
-                        value = torch.where(value == 0, value.new_tensor(1e-4), value)
                     else:
                         dist.all_reduce(value, op=dist.ReduceOp.SUM, group=dp_cp_group)
                         value /= dist.get_world_size(dp_cp_group)
-                    moe_stats[name] = value
+                    value = value.to("cpu")
+                    moe_stats[f"{name}/mean"] += value / grad_accum_steps
+                    if name == "max_vio":
+                        moe_stats["max_vio/max"] = torch.maximum(moe_stats["max_vio/max"], value)
 
         forward_backward_time = time.perf_counter() - forward_backward_start_time
 
@@ -587,7 +591,7 @@ def train(config: SFTConfig):
             step_message += f" | Grad. Norm {grad_norm:.4f}"
         step_message += f" | LR {current_lr:.2e} | Throughput {throughput:.0f} tokens/s | MFU {mfu:.1f}% | Peak Mem. {peak_memory:.1f}/{max_memory:.1f} GiB ({peak_memory / max_memory * 100:.1f}%)"
         if is_moe_model:
-            for name, label in (("max_vio", "Max Vio"), ("routing_confidence", "Routing Conf.")):
+            for name, label in (("max_vio/mean", "Max Vio"), ("routing_confidence/mean", "Routing Conf.")):
                 value = moe_stats[name].item()
                 if value > 0:
                     step_message += f" | {label} {value:.4f}"
@@ -661,7 +665,7 @@ def train(config: SFTConfig):
         disk_metrics["step"] = progress.step
         asyncio.run(monitors.log(disk_metrics, step=progress.step))
 
-        moe_log_metrics = {f"{name}/mean": value.item() for name, value in moe_stats.items() if value.item() > 0}
+        moe_log_metrics = {name: value.item() for name, value in moe_stats.items()}
         if moe_log_metrics:
             asyncio.run(monitors.log({**moe_log_metrics, "step": progress.step}, step=progress.step))
 
