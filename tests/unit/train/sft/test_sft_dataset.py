@@ -422,6 +422,19 @@ def _sft_sample(
     }
 
 
+def test_cat_dataset_paired_reservations_preserve_sample_groups():
+    original = [_sft_sample([i] * length) for i, length in enumerate([6, 4, 5, 3], start=1)]
+    cleaned = [_sft_sample([i] * length) for i, length in enumerate([3, 2, 4, 2], start=1)]
+    for a, b in zip(original, cleaned, strict=True):
+        b["packing_length"] = len(a["input_ids"])
+    original_packs = list(CatDataset(original, seq_len=10, pad_to_multiple_of=1))
+    cleaned_packs = list(CatDataset(cleaned, seq_len=10, pad_to_multiple_of=1))
+    assert [list(dict.fromkeys(p["input_ids"])) for p in original_packs] == [[1, 2], [3, 4]]
+    assert [list(dict.fromkeys(p["input_ids"])) for p in cleaned_packs] == [[1, 2], [3, 4]]
+    assert [len(p["input_ids"]) for p in cleaned_packs] == [5, 6]
+    assert all(all(p["loss_mask"]) for p in cleaned_packs)
+
+
 def test_cat_dataset_packs_multimodal_samples():
     dataset = CatDataset(
         [

@@ -104,6 +104,9 @@ class SFTColumnsConfig(BaseConfig):
     message_loss_mask: str = "message_loss_mask"
     """Optional column of booleans or integer 0/1 flags, one per resolved message (prompt + completion for split rows). Zero excludes a message from loss; one preserves its normal supervision. Missing or null masks leave supervision unchanged."""
 
+    packing_length: str | None = None
+    """Optional column reserving a token budget per conversation for deterministic paired packing. Must cover the rendered sample and fit within data.seq_len; reserved space is not added to model inputs."""
+
     renderer: dict[str, str] = {"reasoning_effort": "reasoning_effort"}
     """Per-sample renderer arguments as ``renderer field = dataset column``, e.g. ``reasoning_effort = "effort"``. A row's non-null value overrides the ``[renderer]`` setting; rows and datasets without the column use it unchanged."""
 

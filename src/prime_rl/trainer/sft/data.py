@@ -3,7 +3,7 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Literal, TypedDict, cast
+from typing import Any, Callable, Literal, NotRequired, TypedDict, cast
 
 import numpy as np
 import torch
@@ -26,6 +26,7 @@ from prime_rl.utils.utils import format_time
 
 
 class Sample(TypedDict):
+    packing_length: NotRequired[int]
     input_ids: list[int]
     position_ids: list[int]
     loss_mask: list[bool]
@@ -424,7 +425,14 @@ class SFTDataset(StatefulIterableDataset):
         if mm_token_type_ids is not None:
             assert len(mm_token_type_ids) == len(input_ids)
 
+        packing_length = len(input_ids)
+        if self.columns.packing_length is not None:
+            packing_length = example[self.columns.packing_length]
+            if type(packing_length) is not int or not len(input_ids) <= packing_length <= self.seq_len:
+                raise ValueError("packing_length must be an integer covering the rendered sample within seq_len")
+
         return {
+            "packing_length": packing_length,
             "input_ids": input_ids,
             "target_ids": target_ids,
             "loss_mask": loss_mask,
@@ -524,7 +532,8 @@ class CatDataset(StatefulIterableDataset):
 
         for sample in samples():
             sample_len = len(sample["input_ids"])
-            would_overflow = seq_len + sample_len > self.seq_len
+            packing_length = sample.get("packing_length", sample_len)
+            would_overflow = seq_len + packing_length > self.seq_len
             if seq_len > 0 and would_overflow:
                 self.pending_sample = sample
                 yield self._finalize_pack(packed_samples, self.seq_len)
@@ -565,7 +574,7 @@ class CatDataset(StatefulIterableDataset):
                 if packed_samples["mm_token_type_ids"] is not None:
                     packed_samples["mm_token_type_ids"].extend(sample_mm_type_ids or [0] * sample_len)
 
-            seq_len += sample_len
+            seq_len += packing_length
 
             if seq_len >= self.seq_len:
                 yield self._finalize_pack(packed_samples, self.seq_len)
