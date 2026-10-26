@@ -49,11 +49,13 @@ class FusedOutputLinear(torch.nn.Linear):
     With ``labels`` and no ``temperature`` it returns the summed cross-entropy over labels != IGNORE_INDEX
     as ``loss``, computing the gradients chunk by chunk in the forward pass (see ``_ChunkedCrossEntropySumFn``).
     With ``temperature`` it returns per-token ``logprobs`` and ``entropy``.
+    With ``softcap`` the logits are capped to ``softcap * tanh(logits / softcap)`` before anything else.
     """
 
-    def __init__(self, in_features: int, out_features: int, chunk_size: int):
+    def __init__(self, in_features: int, out_features: int, chunk_size: int, softcap: float | None = None):
         super().__init__(in_features, out_features, bias=False)
         self.chunk_size = chunk_size
+        self.softcap = softcap
 
     def forward(
         self,
@@ -72,7 +74,7 @@ class FusedOutputLinear(torch.nn.Linear):
 
         if temperature is None:
             assert sampling_mask is None and topk_ids is None, "Sampling evidence requires per-token temperatures"
-            loss = _ChunkedCrossEntropySumFn.apply(hidden_states, self.weight, labels, self.chunk_size)
+            loss = _ChunkedCrossEntropySumFn.apply(hidden_states, self.weight, labels, self.chunk_size, self.softcap)
             return PrimeLmOutput(loss=loss)
 
         inv_t = 1.0 / temperature.reshape(b * s).contiguous()  # [N]
@@ -82,7 +84,7 @@ class FusedOutputLinear(torch.nn.Linear):
         if topk_ids is not None:
             topk_ids = topk_ids.reshape(b * s, topk_ids.shape[-1]).long().contiguous()
         logprobs, entropy, topk_logprobs, tail_logprobs, tail_log_mass = _SequenceChunkedLogProbEntropyFn.apply(
-            hidden_states, self.weight, labels, inv_t, self.chunk_size, sampling_mask, topk_ids, tail_topk
+            hidden_states, self.weight, labels, inv_t, self.chunk_size, sampling_mask, topk_ids, self.softcap, tail_topk
         )
 
         logprobs = logprobs.reshape(b, s)
@@ -100,10 +102,11 @@ class FusedOutputLinear(torch.nn.Linear):
 
 class VanillaOutputLinear(torch.nn.Linear):
     """LM head that returns the full logits, or with ``labels`` and no ``temperature`` the summed fp32
-    cross-entropy over labels != IGNORE_INDEX as ``loss``."""
+    cross-entropy over labels != IGNORE_INDEX as ``loss``. With ``softcap`` the logits are capped first."""
 
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int, softcap: float | None = None):
         super().__init__(in_features, out_features, bias=False)
+        self.softcap = softcap
 
     def forward(
         self,
@@ -115,10 +118,19 @@ class VanillaOutputLinear(torch.nn.Linear):
         tail_topk: int | None = None,
     ) -> PrimeLmOutput:
         logits = super().forward(hidden_states)
+        if self.softcap is not None:
+            logits = self.softcap * torch.tanh(logits / self.softcap)
         if labels is not None and temperature is None:
             return PrimeLmOutput(loss=cross_entropy_sum(logits, labels))
         # train.py applies temperature scaling and sampling-mask replay to the logits.
         return PrimeLmOutput(logits=logits)
+
+
+def cross_entropy_sum(logits: Tensor, labels: Tensor) -> Tensor:
+    """Summed fp32 cross-entropy over labels != IGNORE_INDEX."""
+    return F.cross_entropy(
+        logits.view(-1, logits.shape[-1]).float(), labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="sum"
+    )
 
 
 def _exclude_head_logits(logits: Tensor, head_ids: Tensor, vocab_start: int = 0) -> Tensor:
@@ -139,13 +151,6 @@ def tail_log_softmax(logits: Tensor, head_ids: Tensor, k: int) -> tuple[Tensor |
     log_mass = tail.detach().logsumexp(-1) - logz.detach()
     values = tail.topk(min(k, logits.shape[-1]), dim=-1).values - logz.unsqueeze(-1) if k else None
     return values, log_mass
-
-
-def cross_entropy_sum(logits: Tensor, labels: Tensor) -> Tensor:
-    """Summed fp32 cross-entropy over labels != IGNORE_INDEX."""
-    return F.cross_entropy(
-        logits.view(-1, logits.shape[-1]).float(), labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="sum"
-    )
 
 
 def _online_logsumexp_and_weighted_update(
@@ -189,6 +194,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         chunk_size: int,
         sampling_mask: torch.Tensor | None = None,  # [N, K] int32, -1-padded
         topk_ids: torch.Tensor | None = None,  # [N, K], -1-padded
+        softcap: float | None = None,
         tail_topk: int | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None, Tensor | None]:
         """
@@ -207,13 +213,13 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         assert hidden.shape[1] == weight.shape[1], "hidden/weight H mismatch"
         assert hidden.shape[0] == inv_temperature.shape[0], "hidden/inv_temperature N mismatch"
         assert chunk_size > 0
-        capture_tail = tail_topk is not None
-        if capture_tail:
-            assert topk_ids is not None and sampling_mask is None, "Tail candidates require an untruncated sampler head"
         if sampling_mask is not None:
             assert sampling_mask.dim() == 2 and sampling_mask.shape[0] == hidden.shape[0], (
                 f"expected sampling_mask [N,K], got {tuple(sampling_mask.shape)}"
             )
+        capture_tail = tail_topk is not None
+        if capture_tail:
+            assert topk_ids is not None and sampling_mask is None, "Tail candidates require an untruncated sampler head"
 
         device = hidden.device
         n = hidden.shape[0]
@@ -260,7 +266,10 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
                 weight_chunk = weight[vocab_start:vocab_end]
                 logits_chunk = hidden_chunk @ weight_chunk.t()
-                scaled_logits = logits_chunk.to(torch.float32) * inv_t_chunk
+                scaled_logits = logits_chunk.to(torch.float32)
+                if softcap is not None:
+                    scaled_logits = softcap * torch.tanh(scaled_logits / softcap)
+                scaled_logits = scaled_logits * inv_t_chunk
 
                 m, s, t = _online_logsumexp_and_weighted_update(m, s, t, scaled_logits)
 
@@ -270,12 +279,6 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 if topk_chunk is not None:
                     local, valid = _sampling_mask_local_indices(topk_chunk, vocab_start, vocab_end)
                     topk_logits = torch.where(valid, scaled_logits.gather(1, local), topk_logits)
-
-                # Branchless target extraction - we don't want to stall the GPU here (because: if torch.any()) calls bool(Tensor) calls Tensor.items() <- sync here we don't want
-                in_range = (labels_chunk >= vocab_start) & (labels_chunk < vocab_end)
-                local_idx = (labels_chunk - vocab_start).clamp(0, vocab_end - vocab_start - 1).to(torch.int64)
-                chunk_target = scaled_logits.gather(1, local_idx.unsqueeze(1)).squeeze(1)
-                target_logits = torch.where(in_range, chunk_target, target_logits)
                 if capture_tail:
                     tail_logits = _exclude_head_logits(scaled_logits, topk_chunk, vocab_start)
                     tail_logz = torch.logaddexp(tail_logz, tail_logits.logsumexp(-1))
@@ -284,6 +287,12 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                         ids = (ids + vocab_start).masked_fill(values.isneginf(), -1)
                         tail_values, selected = torch.cat([tail_values, values], dim=-1).topk(tail_topk, dim=-1)
                         tail_indices = torch.cat([tail_indices, ids], dim=-1).gather(-1, selected)
+
+                # Branchless target extraction - we don't want to stall the GPU here (because: if torch.any()) calls bool(Tensor) calls Tensor.items() <- sync here we don't want
+                in_range = (labels_chunk >= vocab_start) & (labels_chunk < vocab_end)
+                local_idx = (labels_chunk - vocab_start).clamp(0, vocab_end - vocab_start - 1).to(torch.int64)
+                chunk_target = scaled_logits.gather(1, local_idx.unsqueeze(1)).squeeze(1)
+                target_logits = torch.where(in_range, chunk_target, target_logits)
 
             logz_full = m + torch.log(s)
             if mask_chunk is not None:
@@ -307,9 +316,10 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         )  # Without materialized grads unused outputs get grad None instead of zeros and backward can reject them without a sync
         ctx.save_for_backward(hidden, weight, labels, inv_temperature, logz, sampling_mask, replay, topk_ids, tail_ids)
         ctx.chunk_size = chunk_size
-
+        ctx.softcap = softcap
         if tail_log_mass is not None:
             ctx.mark_non_differentiable(tail_log_mass)
+
         return logprobs, entropy, topk_logprobs, tail_logprobs, tail_log_mass
 
     @staticmethod
@@ -330,6 +340,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
 
         hidden, weight, labels, inv_temperature, logz, sampling_mask, replay, topk_ids, tail_ids = ctx.saved_tensors
         chunk_size: int = ctx.chunk_size
+        softcap: float | None = ctx.softcap
 
         n, _ = hidden.shape
         vocab = weight.shape[0]
@@ -366,7 +377,11 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
                 weight_chunk = weight[vocab_start:vocab_end]
                 logits_chunk = hidden_chunk @ weight_chunk.t()
-                scaled_logits = logits_chunk.to(torch.float32) * inv_t_chunk
+                scaled_logits = logits_chunk.to(torch.float32)
+                if softcap is not None:
+                    tanh_logits = torch.tanh(scaled_logits / softcap)
+                    scaled_logits = softcap * tanh_logits
+                scaled_logits = scaled_logits * inv_t_chunk
 
                 if mask_chunk is not None:
                     # Replayed rows get softmax gradient only on mask ids. Set masked-out
@@ -388,13 +403,15 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                     local, valid = _sampling_mask_local_indices(topk_chunk, vocab_start, vocab_end)
                     grad_logits.scatter_add_(1, local, grad_head * valid)
                 grad_logits = grad_logits * inv_t_chunk
+                if softcap is not None:
+                    grad_logits = grad_logits * (1 - tanh_logits.square())
 
                 if needs_hidden:
                     grad_hidden[start:end].add_(grad_logits.to(hidden.dtype) @ weight_chunk)
                 if needs_weight:
                     grad_weight[vocab_start:vocab_end].add_(grad_logits.to(weight.dtype).t() @ hidden_chunk)
 
-        return grad_hidden, grad_weight, None, None, None, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None, None, None, None
 
 
 class _ChunkedCrossEntropySumFn(torch.autograd.Function):
@@ -417,6 +434,7 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
         weight: torch.Tensor,  # [V, H]
         labels: torch.Tensor,  # [N], IGNORE_INDEX where the token has no loss
         chunk_size: int,
+        softcap: float | None = None,
     ) -> torch.Tensor:
         assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
         assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
@@ -435,6 +453,9 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
             target = labels_chunk.clamp(min=0).unsqueeze(-1)
 
             logits = (hidden_chunk @ weight.t()).float()
+            if softcap is not None:
+                tanh_logits = torch.tanh(logits / softcap)
+                logits = softcap * tanh_logits
             logz = torch.logsumexp(logits, dim=-1)
             target_logits = logits.gather(1, target).squeeze(1)
             loss += torch.where(valid, logz - target_logits, 0.0).sum()
@@ -443,7 +464,10 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
                 # dx(loss)/dx(logits) is softmax minus one-hot on valid rows and zero elsewhere so it reuses the logits buffer
                 grad_logits = logits.sub_(logz.unsqueeze(-1)).exp_()
                 grad_logits.scatter_add_(1, target, torch.full_like(target, -1, dtype=grad_logits.dtype))
-                grad_logits = grad_logits.mul_(valid.unsqueeze(-1)).to(hidden.dtype)
+                grad_logits = grad_logits.mul_(valid.unsqueeze(-1))
+                if softcap is not None:
+                    grad_logits = grad_logits.mul_(1 - tanh_logits.square())
+                grad_logits = grad_logits.to(hidden.dtype)
                 if needs_hidden:
                     torch.mm(grad_logits, weight, out=grad_hidden[start:end])
                 if needs_weight:
@@ -459,7 +483,7 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
             grad_hidden = grad_hidden * grad_loss.to(grad_hidden.dtype)
         if grad_weight is not None:
             grad_weight = grad_weight * grad_loss.to(grad_weight.dtype)
-        return grad_hidden, grad_weight, None, None
+        return grad_hidden, grad_weight, None, None, None
 
 
 def inject_prime_lm_head(
@@ -488,16 +512,22 @@ def inject_prime_lm_head(
 
     logger = get_logger()
 
-    # Replace the lm_head with the appropriate wrapper
+    # Replace the lm_head with the appropriate wrapper, keeping a final-logit softcap the model's own head applies
     old_lm_head = model.lm_head
+    softcap = getattr(old_lm_head, "softcap", None)
     if isinstance(chunk_size, int):
         logger.info(f"Injecting chunked LM head with chunk size {chunk_size}")
         model.lm_head = FusedOutputLinear(
-            in_features=old_lm_head.in_features, out_features=old_lm_head.out_features, chunk_size=chunk_size
+            in_features=old_lm_head.in_features,
+            out_features=old_lm_head.out_features,
+            chunk_size=chunk_size,
+            softcap=softcap,
         )
     else:
         logger.info("Injecting vanilla LM head")
-        model.lm_head = VanillaOutputLinear(in_features=old_lm_head.in_features, out_features=old_lm_head.out_features)
+        model.lm_head = VanillaOutputLinear(
+            in_features=old_lm_head.in_features, out_features=old_lm_head.out_features, softcap=softcap
+        )
     model.lm_head.weight = old_lm_head.weight
     del old_lm_head
 

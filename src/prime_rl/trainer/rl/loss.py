@@ -8,14 +8,12 @@ from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
 from prime_rl.configs.trainer import (
-    CISPOLossConfig,
     CustomLossConfig,
     IcePopLossConfig,
     IcePopTISLossConfig,
     IPOLossConfig,
     IPOTISLossConfig,
     LossConfig,
-    PPOLossConfig,
     ScoreCenteringLossConfig,
 )
 from prime_rl.trainer.models.layers.lm_head import sampling_replay_mask
@@ -43,6 +41,7 @@ class LossInputs:
     topk_valid: Bool[Tensor, "seq head"] | None = None
     trainer_tail_logprobs: Float[Tensor, "seq tail"] | None = None
     trainer_tail_log_mass: Float[Tensor, " seq"] | None = None
+    sampler_support_complete: Bool[Tensor, " seq"] | None = None
 
 
 @dataclass
@@ -189,6 +188,13 @@ def _centering_head(inputs: LossInputs) -> tuple[Tensor, Tensor, Tensor]:
     return trainer, sampler, valid
 
 
+def _modeled_tail(inputs: LossInputs, like: Tensor) -> Tensor:
+    """RL positions whose sampler head leaves a proportional tail; complete replayed supports have none."""
+    if inputs.sampler_support_complete is None:
+        return torch.ones_like(like, dtype=torch.bool)
+    return ~inputs.sampler_support_complete[inputs.loss_mask]
+
+
 class ScoreCenteringLoss:
     """Top-k score centering with the sampler tail proportional to the trainer (arXiv:2609.20807)."""
 
@@ -259,25 +265,25 @@ class _MaskedISLoss:
                     accepted_mass = p.masked_fill(head_masked, 0.0)
                     centering_metrics["tis/head_cap_removed_mass"] = (accepted_mass - mass).sum(-1)
                     centering_metrics["tis/head_mask_removed_mass"] = (p - accepted_mass).sum(-1)
-                if loss_config.score_centering_topk is not None:
-                    p_tail = (1.0 - p.sum(-1)).clamp_min(0.0)
-                    q_tail = (1.0 - q.sum(-1)).clamp_min(0.0)
-                    rho = q_tail / p_tail.clamp_min(1e-6)
-                    # Every modeled tail action obeys |p_v - q_v| <= |1-rho| P_tail.
-                    tail_bound = (1.0 - rho).abs() * p_tail
-                    if not isinstance(loss_config, IcePopTISLossConfig) and bool(
-                        ((q_tail > 0) & (tail_bound > loss_config.eps)).any()
-                    ):
-                        raise ValueError(
-                            "IPO score-centering tail may cross the trust region; increase score_centering_topk "
-                            "or use complete sampling-support centering"
-                        )
-                    alpha = (rho * self.ratio_cap).clamp_max(1.0)
-                    if isinstance(loss_config, IcePopTISLossConfig):
-                        alpha = alpha.masked_fill(~self._accepted(p_tail.log(), q_tail.log()), 0.0)
-                    mass = mass - alpha.unsqueeze(-1) * p
-                    centering_metrics["score_centering/tail_change_bound"] = tail_bound
-                    centering_metrics["score_centering/tail_scale"] = alpha
+                modeled = _modeled_tail(inputs, trainer_logprobs)
+                p_tail = (1.0 - p.sum(-1)).clamp_min(0.0).masked_fill(~modeled, 0.0)
+                q_tail = (1.0 - q.sum(-1)).clamp_min(0.0).masked_fill(~modeled, 0.0)
+                rho = q_tail / p_tail.clamp_min(1e-6)
+                # Every modeled tail action obeys |p_v - q_v| <= |1-rho| P_tail.
+                tail_bound = (1.0 - rho).abs() * p_tail
+                if not isinstance(loss_config, IcePopTISLossConfig) and bool(
+                    ((q_tail > 0) & (tail_bound > loss_config.eps)).any()
+                ):
+                    raise ValueError(
+                        "IPO score-centering tail may cross the trust region; increase score_centering_topk "
+                        "or use truncated sampling replay"
+                    )
+                alpha = (rho * self.ratio_cap).clamp_max(1.0).masked_fill(~modeled, 0.0)
+                if isinstance(loss_config, IcePopTISLossConfig):
+                    alpha = alpha.masked_fill(~self._accepted(p_tail.log(), q_tail.log()), 0.0)
+                mass = mass - alpha.unsqueeze(-1) * p
+                centering_metrics["score_centering/tail_change_bound"] = tail_bound
+                centering_metrics["score_centering/tail_scale"] = alpha
                 centering_metrics["score_centering/head_mass"] = q.sum(-1)
                 centering_metrics["score_centering/residual_l1"] = mass.abs().sum(-1)
                 residual_sum = mass.sum(-1)
@@ -320,16 +326,16 @@ class _GatedMaskedISLoss(_MaskedISLoss):
 
     def __init__(self, config: IPOLossConfig | IPOTISLossConfig | IcePopTISLossConfig):
         super().__init__(config)
-        self.tail_topk = (
-            ceil(1 / config.eps)
-            if not isinstance(config, IcePopTISLossConfig)
-            and config.score_centering_gate == "sample"
-            and config.score_centering_topk is not None
-            and 0 < config.eps < 1
-            else 0
-        )
-        if config.score_centering_gate == "weighted" or config.score_centering_topk is None:
+        if config.score_centering_gate == "weighted":
             self.tail_topk = None
+        elif (
+            not isinstance(config, IcePopTISLossConfig)
+            and config.score_centering_gate == "sample"
+            and 0 < config.eps < 1
+        ):
+            self.tail_topk = ceil(1 / config.eps)
+        else:
+            self.tail_topk = 0
 
     def loss(self, inputs: LossInputs) -> LossOutputs:
         config = self.config
@@ -342,11 +348,17 @@ class _GatedMaskedISLoss(_MaskedISLoss):
         logp = inputs.trainer_logprobs[mask]
         logq = inputs.inference_logprobs[mask]
         head, sampler, valid = _centering_head(inputs)
+        modeled = _modeled_tail(inputs, logp)
         tail = head[:, :0]
-        if self.tail_topk:
-            if inputs.trainer_tail_logprobs is None:
-                raise ValueError("Sample-gated score centering requires trainer tail candidates")
-            tail = inputs.trainer_tail_logprobs[mask]
+        log_p_tail = torch.full_like(logp, -torch.inf)
+        if bool(modeled.any()):
+            if inputs.trainer_tail_log_mass is None or (self.tail_topk and inputs.trainer_tail_logprobs is None):
+                raise ValueError(
+                    "Gated score centering requires trainer tail evidence without a complete sampler support"
+                )
+            log_p_tail = inputs.trainer_tail_log_mass[mask].masked_fill(~modeled, -torch.inf)
+            if self.tail_topk:
+                tail = inputs.trainer_tail_logprobs[mask].masked_fill(~modeled.unsqueeze(-1), -torch.inf)
         safe_tail = tail.masked_fill(tail.isneginf(), 0.0)
 
         with torch.no_grad():
@@ -359,37 +371,31 @@ class _GatedMaskedISLoss(_MaskedISLoss):
             tail_p = tail.exp()
             tail_mass = torch.zeros_like(tail_p)
             tail_rejected = torch.zeros_like(tail_p, dtype=torch.bool)
-            alpha = torch.zeros_like(logp)
-            tail_bound = torch.zeros_like(logp)
             tail_ratio_masked = torch.zeros_like(logp, dtype=torch.bool)
 
             if config.score_centering_gate == "sample":
                 mass = mass.masked_fill(~head_keep, 0.0)
                 acceptance = q.masked_fill(~head_keep, 0.0).sum(-1)
-            if config.score_centering_topk is not None:
-                if inputs.trainer_tail_log_mass is None:
-                    raise ValueError("Gated score centering requires trainer tail log mass")
-                log_p_tail = inputs.trainer_tail_log_mass[mask]
-                has_tail = log_p_tail.isfinite()
-                safe_log_p_tail = log_p_tail.masked_fill(~has_tail, 0.0)
-                q_tail = (1 - q.sum(-1)).clamp_min(0.0)
-                q_tail = q_tail.masked_fill(~has_tail, 0.0)
-                log_rho = q_tail.log() - safe_log_p_tail
-                alpha = (log_rho + logp.new_tensor(self.ratio_cap).log()).clamp_max(0).exp()
-                tail_bound = (log_p_tail.exp() - q_tail).abs()
-                if config.score_centering_gate == "sample":
-                    if isinstance(config, IcePopTISLossConfig):
-                        tail_keep = has_tail & self._accepted(log_p_tail, q_tail.log())
-                        tail_ratio_masked = has_tail & ~tail_keep
-                        acceptance = acceptance + q_tail.masked_fill(~tail_keep, 0.0)
-                        alpha = alpha.masked_fill(~tail_keep, 0.0)
-                    else:
-                        tail_conditional = (tail - safe_log_p_tail.unsqueeze(-1)).exp()
-                        tail_rejected = (tail_p - q_tail.unsqueeze(-1) * tail_conditional).abs() > config.eps
-                        tail_mass = -alpha.unsqueeze(-1) * tail_p.masked_fill(~tail_rejected, 0.0)
-                        rejected_fraction = tail_conditional.masked_fill(~tail_rejected, 0.0).sum(-1)
-                        acceptance = acceptance + q_tail * (1 - rejected_fraction).clamp_min(0.0)
-                mass = mass - alpha.unsqueeze(-1) * p
+            has_tail = log_p_tail.isfinite()
+            safe_log_p_tail = log_p_tail.masked_fill(~has_tail, 0.0)
+            q_tail = (1 - q.sum(-1)).clamp_min(0.0)
+            q_tail = q_tail.masked_fill(~has_tail, 0.0)
+            log_rho = q_tail.log() - safe_log_p_tail
+            alpha = (log_rho + logp.new_tensor(self.ratio_cap).log()).clamp_max(0).exp()
+            tail_bound = (log_p_tail.exp() - q_tail).abs()
+            if config.score_centering_gate == "sample":
+                if isinstance(config, IcePopTISLossConfig):
+                    tail_keep = has_tail & self._accepted(log_p_tail, q_tail.log())
+                    tail_ratio_masked = has_tail & ~tail_keep
+                    acceptance = acceptance + q_tail.masked_fill(~tail_keep, 0.0)
+                    alpha = alpha.masked_fill(~tail_keep, 0.0)
+                else:
+                    tail_conditional = (tail - safe_log_p_tail.unsqueeze(-1)).exp()
+                    tail_rejected = (tail_p - q_tail.unsqueeze(-1) * tail_conditional).abs() > config.eps
+                    tail_mass = -alpha.unsqueeze(-1) * tail_p.masked_fill(~tail_rejected, 0.0)
+                    rejected_fraction = tail_conditional.masked_fill(~tail_rejected, 0.0).sum(-1)
+                    acceptance = acceptance + q_tail * (1 - rejected_fraction).clamp_min(0.0)
+            mass = mass - alpha.unsqueeze(-1) * p
 
             low_acceptance = acceptance < config.score_centering_min_acceptance
             if config.score_centering_gate == "sample":
@@ -529,75 +535,47 @@ class IcePopLoss:
         if weights is not None:
             per_token_loss = per_token_loss * weights[keep_mask]
 
+        loss = per_token_loss.sum()
+        centering_metrics = {}
+        if loss_config.score_centering and log_importance_ratio.numel():
+            head, sampler, valid = _centering_head(inputs)
+            with torch.no_grad():
+                p = head.exp().masked_fill(~valid, 0.0)
+                q = sampler.exp().masked_fill(~valid, 0.0)
+                head_log_ratio = head - sampler
+                accepted = valid & (head_log_ratio >= log_ratio_low) & (head_log_ratio <= log_ratio_high)
+                # q * (p/q) * mask = p * mask, without unstable exponentiation.
+                mass = p.masked_fill(~accepted, 0.0)
+                p_tail = (1.0 - p.sum(-1)).clamp_min(1e-6)
+                q_tail = (1.0 - q.sum(-1)).clamp_min(1e-6)
+                rho = q_tail / p_tail
+                tail_log_ratio = -rho.log()
+                # The proportional tail has one ratio; MIS accepts all or none.
+                alpha = ((tail_log_ratio >= log_ratio_low) & (tail_log_ratio <= log_ratio_high)).to(p.dtype)
+                if inputs.sampler_support_complete is not None:
+                    # Replay covers the entire distribution, so there is no modeled tail.
+                    alpha = alpha.masked_fill(inputs.sampler_support_complete[inputs.loss_mask], 0.0)
+                mass = mass - alpha.unsqueeze(-1) * p
+                centering_metrics["score_centering/tail_scale"] = alpha
+                centering_metrics["score_centering/head_mass"] = q.sum(-1)
+                centering_metrics["score_centering/logit_correction_l1"] = (
+                    mass - p * mass.sum(-1, keepdim=True)
+                ).abs().sum(-1) + (1.0 - p.sum(-1)).clamp_min(0.0) * mass.sum(-1).abs()
+            correction = loss_config.adv_tau * advantages.detach() * (mass * head).sum(-1)
+            if weights is not None:
+                correction = correction * weights
+            # Rejected sampled actions still contribute the centering correction.
+            loss = loss + correction.sum()
+
         mismatch_kl = _mismatch_kl_from_log_ratio(log_importance_ratio)
 
         metrics = {
             "masked_mismatch_kl": _safe_mean(mismatch_kl, is_masked),
             "unmasked_mismatch_kl": _safe_mean(mismatch_kl, keep_mask),
             "is_masked": is_masked.sum() / max(is_masked.numel(), 1),
+            **centering_metrics,
         }
-        return LossOutputs(loss=per_token_loss.sum(), metrics=metrics)
-
-
-class PPOLoss:
-    """Token-level PPO clipped surrogate with bounded importance weights."""
-
-    def __init__(self, config: PPOLossConfig):
-        self.config = config
-
-    def loss(self, inputs: LossInputs) -> LossOutputs:
-        config = self.config
-        logprobs = inputs.trainer_logprobs[inputs.loss_mask]
-        log_ratio = logprobs - inputs.inference_logprobs[inputs.loss_mask]
-        advantages = config.adv_tau * inputs.advantages[inputs.loss_mask]
-
-        ratio = _capped_importance_ratio(log_ratio, config.max_importance_ratio)
-        clipped_ratio = ratio.clamp(config.ratio_low, config.ratio_high)
-        per_token_loss = -torch.minimum(advantages * ratio, advantages * clipped_ratio)
-        if inputs.loss_weights is not None:
-            per_token_loss = per_token_loss * inputs.loss_weights[inputs.loss_mask]
-
-        clipped = ((advantages > 0) & (log_ratio.detach() > log_ratio.new_tensor(config.ratio_high).log())) | (
-            (advantages < 0) & (log_ratio.detach() < log_ratio.new_tensor(config.ratio_low).log())
-        )
-        metrics = {
-            "is_clipped": clipped.sum() / max(clipped.numel(), 1),
-            "ratio_capped": (log_ratio.detach() > log_ratio.new_tensor(config.max_importance_ratio).log()).sum()
-            / max(log_ratio.numel(), 1),
-        }
-        return LossOutputs(loss=per_token_loss.sum(), metrics=metrics)
-
-
-class CISPOLoss:
-    """CISPO uses a detached clipped importance weight on the current logprob."""
-
-    def __init__(self, config: CISPOLossConfig):
-        self.config = config
-
-    def loss(self, inputs: LossInputs) -> LossOutputs:
-        config = self.config
-        logprobs = inputs.trainer_logprobs[inputs.loss_mask]
-        log_ratio = logprobs - inputs.inference_logprobs[inputs.loss_mask]
-        advantages = config.adv_tau * inputs.advantages[inputs.loss_mask]
-
-        detached_log_ratio = log_ratio.detach()
-        log_ratio_high = log_ratio.new_tensor(config.ratio_high).log()
-        clipped_log_ratio = detached_log_ratio.clamp(max=log_ratio_high)
-        is_clipped = detached_log_ratio > log_ratio_high
-        if config.ratio_low:
-            log_ratio_low = log_ratio.new_tensor(config.ratio_low).log()
-            clipped_log_ratio = clipped_log_ratio.clamp(min=log_ratio_low)
-            is_clipped = is_clipped | (detached_log_ratio < log_ratio_low)
-        importance_weight = clipped_log_ratio.exp()
-
-        per_token_loss = -importance_weight * advantages * logprobs
-        if inputs.loss_weights is not None:
-            per_token_loss = per_token_loss * inputs.loss_weights[inputs.loss_mask]
-
-        metrics = {
-            "is_clipped": is_clipped.sum() / max(is_clipped.numel(), 1),
-        }
-        return LossOutputs(loss=per_token_loss.sum(), metrics=metrics)
+        return LossOutputs(loss=loss, metrics=metrics)
 
 
 def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
@@ -685,10 +663,6 @@ def setup_rl_loss_fn(loss_config: LossConfig) -> Loss:
             return IcePopTISLoss(loss_config)
         case IcePopLossConfig():
             return IcePopLoss(loss_config)
-        case PPOLossConfig():
-            return PPOLoss(loss_config)
-        case CISPOLossConfig():
-            return CISPOLoss(loss_config)
         case ScoreCenteringLossConfig():
             return ScoreCenteringLoss(loss_config)
         case _:
@@ -713,6 +687,7 @@ def compute_loss(
     topk_valid: list[Tensor] | None = None,
     trainer_tail_logprobs: list[Tensor] | None = None,
     trainer_tail_log_mass: list[Tensor] | None = None,
+    sampler_support_complete: list[Tensor] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
@@ -766,6 +741,7 @@ def compute_loss(
     topk_valid = topk_valid if topk_valid is not None else [None] * n
     trainer_tail_logprobs = trainer_tail_logprobs if trainer_tail_logprobs is not None else [None] * n
     trainer_tail_log_mass = trainer_tail_log_mass if trainer_tail_log_mass is not None else [None] * n
+    sampler_support_complete = sampler_support_complete if sampler_support_complete is not None else [None] * n
 
     def run_loss_fn(loss_fn: LossFn, inputs: LossInputs) -> Tensor:
         result = loss_fn(inputs)
@@ -780,7 +756,22 @@ def compute_loss(
     rl_loss = trainer_logprobs[0][:0].sum()
     ce_loss = 0.0
     ref_kl_loss = 0.0
-    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, t_head, q_head, valid, t_tail, t_tail_mass in zip(
+    for (
+        t_logp,
+        i_logp,
+        ref_logp,
+        adv,
+        mask,
+        rl_w,
+        ce_w,
+        ref_kl_w,
+        t_head,
+        q_head,
+        valid,
+        t_tail,
+        t_tail_mass,
+        complete,
+    ) in zip(
         trainer_logprobs,
         inference_logprobs,
         ref_logprobs,
@@ -794,6 +785,7 @@ def compute_loss(
         topk_valid,
         trainer_tail_logprobs,
         trainer_tail_log_mass,
+        sampler_support_complete,
         strict=True,
     ):
 
@@ -810,6 +802,7 @@ def compute_loss(
                 topk_valid=valid,
                 trainer_tail_logprobs=t_tail,
                 trainer_tail_log_mass=t_tail_mass,
+                sampler_support_complete=complete,
             )
 
         if rl_w is None:

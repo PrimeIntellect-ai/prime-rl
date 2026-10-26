@@ -1,6 +1,6 @@
 # Algorithms
 
-This page covers the math and the configurable algorithmic components: the algorithm abstraction and its algorithms, how off-policy training works, the loss components and advantage functions, curricula, and how multi-turn rollouts get merged into training samples.
+This page covers the math and the configurable algorithmic components: the algorithm abstraction and its algorithms, how async training and staleness work, the loss components and advantage functions, curricula, and how multi-turn rollouts get merged into training samples.
 
 ## Table of Contents
 
@@ -10,7 +10,7 @@ This page covers the math and the configurable algorithmic components: the algor
   - [Customizing Components](#customizing-components)
   - [Per-Env Algorithms](#per-env-algorithms)
   - [The Algorithm Classes](#the-algorithm-classes)
-- [Async / Off-Policy Training](#async--off-policy-training)
+- [Async Training & Staleness](#async-training--staleness)
 - [Loss](#loss)
   - [Loss Components](#loss-components)
   - [IPO Loss](#ipo-loss)
@@ -55,7 +55,7 @@ Model *roles* are algorithm-local vocabulary — each algorithm names its refere
 
 So for `opd` set `[orchestrator.train.algo.teacher]`; for `sft` set `[orchestrator.train.algo.sampling.source]`; `opsd` needs neither. `opd`'s teacher must be a frozen endpoint — it is typed `FrozenModelConfig`, so `"policy"` isn't representable (the KL would be identically zero); `opsd`'s teacher *is* the live policy by definition (self-distillation conditioned on a demonstration), so it exposes no reference to configure.
 
-Liveness is a property of the reference, not of any role: rollouts sampled from `"policy"` get version-salted prefix caches, carry sampling logprobs for importance ratios, and age off-policy as weights update; rollouts and scores from frozen models get a stable prefix cache and never go stale. Frozen models are externally hosted (`base_url` is required) — `prime-rl` never launches or updates them, and each env's algorithm builds its own client pool to the endpoints it declares.
+Liveness is a property of the reference, not of any role: rollouts sampled from `"policy"` get version-salted prefix caches, carry sampling logprobs for importance ratios, and go stale as weights update; rollouts and scores from frozen models get a stable prefix cache and never go stale. Frozen models are externally hosted (`base_url` is required) — `prime-rl` never launches or updates them, and each env's algorithm builds its own client pool to the endpoints it declares.
 
 ### The Algorithms
 
@@ -162,7 +162,7 @@ The pipeline calls `score_group` directly and `score_episode` through `finalize_
 
 The algorithm config states which loss component its action tokens feed (`action_loss_type`, a class variable on each config class). Every class is constructed with its algorithm config plus the one host-owned resource it can't rebuild — the live policy clients (`self.clients`). Everything else an algorithm needs it builds from its own config in `setup()`: `opd` connects its frozen `teacher`; `opsd` builds the renderer for its demonstration hint (tokenizer is always the live policy's — self-distillation has no separate model). Writing your own algorithm is subclassing `Algorithm` and overriding the hooks its signal needs (see [Authoring an Algorithm](#authoring-an-algorithm)). Shared math (efficiency shaping, prefill alignment) lives as plain functions in `prime_rl.orchestrator.train.algo.advantage`.
 
-## Async / Off-Policy Training
+## Async Training & Staleness
 
 `prime-rl` is asynchronous by default. The trainer and inference always run one step overlapped: while the trainer is producing $\pi_n$ from rollouts at step $n$, inference is already generating the rollouts for step $n+1$ using $\pi_{n-1}$. With matched trainer and inference step times this produces fully-overlapped pipeline parallelism — neither side ever idles.
 
@@ -174,6 +174,13 @@ At step $n = 1, 2, 3, \dots$:
 - **Inference** produces rollouts $(x_n, y_n)$ from policy $\pi_{\max(0,\,n-1)}$.
 
 Step indices are 1-indexed; policy versions are 0-indexed, with $\pi_0$ the base model. At step 1 inference samples from $\pi_0$.
+
+Long rollouts span several weight updates, and finished rollouts can wait in the queue before a batch ships. Staleness measures how far behind the trained policy the sampled tokens are:
+
+- **Token staleness** is the policy version a batch trains on ($n-1$ at step $n$) minus the policy version that sampled the token. Engines label each sampled token with that version. Tokens without a label (Dynamo engines) take their rollout's dispatch version.
+- **Rollout staleness** is the max token staleness of the rollout. It splits into **in-flight** staleness (weight updates between the rollout's oldest token and its completion) and **in-queue** staleness (weight updates while the rollout waits to ship).
+
+`orchestrator.max_staleness` (default 8) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train. Rollouts are never cancelled for staleness.
 
 ## Loss
 
@@ -285,8 +292,8 @@ increase contributions from actions with small trainer probability; this loss
 does not apply one.
 
 The example uses untruncated sampling with a captured head and proportional tail.
-Omit `score_centering_topk` to integrate over complete bounded sampling support
-with sampling replay, as described below. SC's capture, transport, and tail
+With bounded top-k sampling, centering instead integrates over the complete
+replayed support and `score_centering_topk` is unused, as described below. SC's capture, transport, and tail
 validation rules apply to both `ipo` and `ipo_tis`. `ratio_saturated` reports the
 fraction of accepted sampled tokens above the cap. With SC enabled,
 `tis/head_cap_removed_mass` and `tis/head_mask_removed_mass` separately report
@@ -396,6 +403,46 @@ mass guard. Under the proportional-tail model, every omitted word has ratio
 `P_tail / Q_tail`, so all modeled tail words share acceptance. Complete sampling
 replay instead uses each recorded candidate's probability directly.
 
+### IcePop with Score Centering
+
+Enable [score centering](https://arxiv.org/abs/2609.20807) on IcePop:
+
+```toml
+[trainer.loss]
+type = "icepop"
+score_centering = true
+score_centering_topk = 128
+```
+
+Training sampling requires positive temperature. With untruncated sampling
+(`top_p = 1`, no `top_k`), the captured head retains full-vocabulary normalization
+and the trainer approximates the remaining sampler mass as proportional to its own tail.
+
+With bounded top-k (optionally combined with top-p), the launcher captures at least
+`top_k` probabilities and enables sampling replay. The renderer retains the complete
+recorded support; the trainer normalizes over that same support and computes exact
+centering on it, without a tail approximation. `score_centering_topk` only controls
+the captured head for untruncated sampling. The existing sampling-replay limits and
+eval requirements apply (see [Sampling Replay](inference.md#sampling-replay)).
+
+With `w_v = (p_v/q_v) * 1[ratio_low <= p_v/q_v <= ratio_high]`, the update is
+`A * (w_a * grad(log p_a) - sum_v q_v*w_v*grad(log p_v))`. The correction applies
+even when the sampled action is rejected. All centering coefficients are detached.
+The modeled tail has a constant importance ratio, so all tail actions are accepted
+or rejected together. Both tail masses are floored at `1e-6` for stability.
+This is an approximation to the unknown sampler tail, not exact full-distribution
+centering. The IcePop ratio band remains `[0.2, 5]` by default.
+
+The launcher configures probability capture automatically. Standalone inference
+servers need `processed_logprobs` and `max_logprobs >= sampling.logprobs + 2`.
+The renderer requests two extra candidates to recover a head independent of the
+sampled action, excluding ties at the head boundary. Missing heads fail explicitly.
+Compact HTTP transport packs token IDs and probabilities into binary buffers.
+
+Metrics report captured sampler `score_centering/head_mass`, modeled
+`score_centering/tail_scale`, and `score_centering/logit_correction_l1` (the
+baseline's logit-gradient L1 norm before advantage scaling).
+
 ### Score Centering
 
 [Score centering](https://arxiv.org/abs/2609.20807) subtracts the sampler-expected score from the policy-gradient update to reduce training/inference drift. To use the paper's top-k estimator with untruncated sampling:
@@ -417,7 +464,7 @@ score_centering = true
 score_centering_topk = 128
 ```
 
-This centers the IPO-weighted score, using the exact head and a proportional sampler tail. Let `P_tail` and `Q_tail` be the remaining masses and `rho = Q_tail / max(P_tail, 1e-6)`. The loss checks that `abs(1-rho) * P_tail <= eps`, which proves every modeled tail action passes IPO's absolute-probability mask. Its tail scale is then `min(1, rho * max_importance_ratio)`. If that sufficient condition fails for a nonzero sampler tail, training raises an error; increase the head size or use complete sampling-support centering. No tail restriction is needed when sampler tail mass is zero. This is an approximation to the unknown sampler tail, not a change to sampling. Metrics report `score_centering/head_mass`, `score_centering/residual_l1`, `score_centering/tail_change_bound`, and `score_centering/tail_scale`. `score_centering/logit_correction_l1` reports the full-vocabulary L1 norm of the centering baseline's gradient with respect to the softmax logits, before advantage scaling.
+This centers the IPO-weighted score, using the exact head and a proportional sampler tail. Let `P_tail` and `Q_tail` be the remaining masses and `rho = Q_tail / max(P_tail, 1e-6)`. The loss checks that `abs(1-rho) * P_tail <= eps`, which proves every modeled tail action passes IPO's absolute-probability mask. Its tail scale is then `min(1, rho * max_importance_ratio)`. If that sufficient condition fails for a nonzero sampler tail, training raises an error; increase the head size or use truncated sampling replay. No tail restriction is needed when sampler tail mass is zero. This is an approximation to the unknown sampler tail, not a change to sampling. Metrics report `score_centering/head_mass`, `score_centering/residual_l1`, `score_centering/tail_change_bound`, and `score_centering/tail_scale`. `score_centering/logit_correction_l1` reports the full-vocabulary L1 norm of the centering baseline's gradient with respect to the softmax logits, before advantage scaling.
 
 For a fixed prefix, let p be the trainer distribution, q the sampler distribution, and s the trainer score. The centered ascent update uses detached coefficients:
 
@@ -436,7 +483,7 @@ $$
 
 Exact IPO+SC then has the same per-sample gradient as IPO, even when p differs from q. Acceptance of the sampled action alone does not imply this: rejected or capped alternatives can produce a nonzero baseline. Each candidate is masked separately; one rejected alternative does not disable the whole position. If the sampled action is rejected, its direct IPO term vanishes but the SC correction can still contribute. The proportional-tail estimator also reduces to IPO when every head action is accepted and uncapped and its tail scale is one. The unweighted baseline in standalone SC generally does not vanish when p differs from q.
 
-Omitting `score_centering_topk` selects exact centering over a bounded sampling mask:
+Bounded top-k sampling selects exact centering over the replayed sampling support, leaving `score_centering_topk` unused:
 
 ```toml
 [trainer.loss]
@@ -449,7 +496,7 @@ top_k = 128
 
 The correction integrates IPO's capped importance weight and absolute-probability trust region over every action in the sampling mask. It applies to every RL token, including tokens whose sampled action IPO rejects. Both trainer and sampler probabilities use the replayed support. All support probabilities must be present; incomplete evidence fails explicitly. The renderer selects the complete recorded support, including top-k cutoff ties. If ties widen the support beyond the capture budget, increase `orchestrator.train.sampling.logprobs` to cover it. Sampling replay needs only support IDs; exact score centering additionally requires all sampler probabilities on that support. No proportional-tail approximation is used in this mode.
 
-The `rl` entrypoint configures probability capture and the inference `max_logprobs` limit automatically. Standalone servers must use `processed_logprobs` and allow at least `sampling.logprobs + 2` entries. The renderer requests two extra candidates because vLLM lists the sampled action first. For untruncated sampling, it recovers the top k+1 and excludes ties at the head boundary, keeping the head independent of the sampled action. If ties leave an empty head, increase `sampling.logprobs`. Stochastic sampling (`temperature > 0`) is required. With exact sampling-support IPO centering, evals sharing the server must also use positive temperature and bounded top-k sampling, as required by sampling replay.
+The `rl` entrypoint configures probability capture and the inference `max_logprobs` limit automatically. Standalone servers must use `processed_logprobs` and allow at least `sampling.logprobs + 2` entries. The renderer requests two extra candidates because vLLM lists the sampled action first. For untruncated sampling, it recovers the top k+1 and excludes ties at the head boundary, keeping the head independent of the sampled action. If ties leave an empty head, increase `sampling.logprobs`. Stochastic sampling (`temperature > 0`) is required. The existing sampling-replay limits and eval requirements apply (see [Sampling Replay](inference.md#sampling-replay)).
 
 SC probability-head requests opt into compact HTTP logprobs on `/inference/v1/generate`. The server packs uint32 token IDs and float32 logprobs into base64 buffers with row offsets, avoiding per-candidate JSON objects. The renderer applies the same head and support validation to compact and native responses. Plain IPO, including sampling replay without SC, keeps sampled-only logprobs and the native HTTP path unless probability-head capture is explicitly requested. Sampling masks retain their native representation. To compare SC with native JSON, set `extra_body.extra_args.prl_compact_logprobs = false` on the applicable train sampling configuration. Clients also accept native responses from servers without compact-logprob support.
 
@@ -537,6 +584,19 @@ type = "grpo"
 [orchestrator.train.algo.length_penalty]
 type = "linear"
 ```
+
+The opt-in `linear-subagent` penalty uses the same coefficients and group normalization, summing output and newly introduced input tokens within each branch. It assumes branches do not share physical prefixes. Its `subagent_token_weight` defaults to `0`, excluding subagent input and output tokens; `1` counts them fully. An empty length-penalty block selects `linear`.
+
+```toml
+[orchestrator.train.algo.length_penalty]
+type = "linear-subagent"
+subagent_token_weight = 0.0
+num_turns_weight = 0.0
+```
+
+Subagent membership follows harness-declared `subagent_call`, `continuation`, `compaction_attempt`, and `compaction` edges, including nested subagents at the same weight. Return, cancel, message, and unknown edges do not propagate membership. Calls without subagent attribution count fully. Root coordination tokens still count. The multiplier does not change the turns term, training-token weights, or the length-weighted baseline's token counts; set `num_turns_weight = 0` to disable the turns term, as above.
+
+A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 **Prompt-mean loss aggregation** (`loss_aggregation = "prompt"` on `grpo` and `echo`; default `"token"`). By default every `rl` token in the batch weighs the same, so prompts whose groups produce long trajectories dominate the gradient. With `"prompt"`, the loss is MiMo-V2.6's prompt-mean (Eq. 1): the mean over prompt groups $q$ of $\frac{1}{T_q}\sum_{t \in q} \mathcal{L}_{rl,t}$, where $T_q$ is the group's total trainable tokens. MiMo uses it to keep response length from growing too fast. `score_group` gives each trainable token of the group the `rl` weight $1/T_q$, so each group's weights sum to 1 and $N_{rl}$ (the summed weights) is the number of groups in the step. Zero-advantage tokens are still dropped from the `rl` component, so a group with a zero-advantage rollout keeps less than its full weight of 1. All envs with an `rl` loss in a run must use the same `loss_aggregation`.
 

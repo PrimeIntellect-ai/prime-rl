@@ -1,3 +1,4 @@
+import math
 import uuid
 import warnings
 from pathlib import Path
@@ -21,6 +22,7 @@ from prime_rl.configs.shared import (
     WeightBroadcastConfig,
 )
 from prime_rl.configs.trainer import (
+    MXFP8Config,
     TokenizerConfig,
     TrainerConfig,
 )
@@ -534,9 +536,8 @@ class RLConfig(BaseConfig):
     @model_validator(mode="after")
     def auto_setup_score_centering(self):
         loss = self.trainer.loss
-        weighted_sc = loss.type in ("ipo", "ipo_tis", "icepop_tis") and loss.score_centering
-        exact = weighted_sc and loss.score_centering_topk is None
-        if loss.type != "score_centering" and not weighted_sc:
+        plain = loss.type == "score_centering"
+        if not plain and not (loss.type in ("ipo", "ipo_tis", "icepop", "icepop_tis") and loss.score_centering):
             return self
         samplings = [
             env.sampling for env in self.orchestrator.train.source if env.algo.sampling.source == "policy"
@@ -547,13 +548,18 @@ class RLConfig(BaseConfig):
         for sampling in samplings:
             if sampling.temperature <= 0:
                 raise ValueError("Score centering requires stochastic sampling (temperature > 0)")
-            if exact and sampling.top_k is None:
-                raise ValueError("IPO score centering requires bounded truncated train sampling (top_k)")
-            if not exact and sampling.truncates_distribution():
+            if plain and sampling.truncates_distribution():
                 raise ValueError(
-                    "The top-k score_centering loss requires untruncated sampling; use IPO score_centering for sampling replay"
+                    "The top-k score_centering loss requires untruncated sampling; use a masked loss with "
+                    "score_centering for sampling replay"
                 )
-            k = sampling.top_k if exact else (loss.score_centering_topk if weighted_sc else loss.topk)
+            k = (
+                sampling.top_k
+                if sampling.truncates_distribution()
+                else (loss.topk if plain else loss.score_centering_topk)
+            )
+            if k is None:
+                raise ValueError("Truncated score centering requires a bounded top_k")
             if sampling.logprobs is not None and sampling.logprobs < k:
                 raise ValueError(f"Score centering needs sampling.logprobs >= {k}")
             sampling.logprobs = max(sampling.logprobs or 0, k)
@@ -576,9 +582,8 @@ class RLConfig(BaseConfig):
     def auto_setup_sampling_mask_capture(self):
         """Truncated train sampling needs the inference server to return the sampling
         masks the trainer replays (OrchestratorConfig guarantees truncating
-        configs are bounded by TRAIN_TOP_K_BOUND). Capture is engine-wide: while it is
-        on, vLLM rejects requests with ``temperature <= 0`` or without ``top_k > 0``,
-        so eval sampling against the same server must set both."""
+        configs are bounded by TRAIN_TOP_K_BOUND). Only opted-in requests capture
+        masks; eval requests retain independent sampling settings."""
         policy_samplings = [
             env.sampling for env in self.orchestrator.train.source if env.algo.sampling.source == "policy"
         ] or ([self.orchestrator.train.sampling] if not self.orchestrator.train.source else [])
@@ -593,13 +598,6 @@ class RLConfig(BaseConfig):
             )
             return self
         self.inference.enable_return_sampling_mask = True
-        if self.orchestrator.eval is not None:
-            warnings.warn(
-                "Sampling-mask capture is engine-wide: eval requests without top_k > 0 (from the "
-                "eval sampling config or the model's generation config) or with temperature 0 are "
-                "rejected by the inference server while truncated train sampling is on.",
-                stacklevel=2,
-            )
         return self
 
     @model_validator(mode="after")
@@ -619,6 +617,11 @@ class RLConfig(BaseConfig):
     @model_validator(mode="after")
     def auto_setup_deployment(self):
         self.orchestrator.pad_to_multiple_of = self.trainer.model.cp
+        if isinstance(self.trainer.model.quantization, MXFP8Config):
+            # MXFP8 linears quantize grad_output in 32-token blocks, per CP rank.
+            self.orchestrator.pad_to_multiple_of = math.lcm(
+                self.orchestrator.pad_to_multiple_of, self.trainer.model.cp * 32
+            )
         if self.deployment.type == "single_node":  # single-node
             # set num_train_workers to the number of data replicas
             non_data_parallel_size = self.trainer.model.cp
