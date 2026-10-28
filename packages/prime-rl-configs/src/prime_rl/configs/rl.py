@@ -539,6 +539,9 @@ class RLConfig(BaseConfig):
         plain = loss.type == "score_centering"
         if not plain and not (loss.type in ("ipo", "ipo_tis", "icepop", "icepop_tis") and loss.score_centering):
             return self
+        # IcePop picks its mode from the sampler; the other masked losses use score_centering_topk.
+        selectable = loss.type in ("ipo", "ipo_tis", "icepop_tis")
+        exact = selectable and loss.score_centering_topk is None
         samplings = [
             env.sampling for env in self.orchestrator.train.source if env.algo.sampling.source == "policy"
         ] or ([self.orchestrator.train.sampling] if not self.orchestrator.train.source else [])
@@ -548,10 +551,15 @@ class RLConfig(BaseConfig):
         for sampling in samplings:
             if sampling.temperature <= 0:
                 raise ValueError("Score centering requires stochastic sampling (temperature > 0)")
-            if plain and sampling.truncates_distribution():
+            if exact and sampling.top_k is None:
                 raise ValueError(
-                    "The top-k score_centering loss requires untruncated sampling; use a masked loss with "
-                    "score_centering for sampling replay"
+                    "Exact score centering requires bounded truncated train sampling (top_k); "
+                    "set score_centering_topk for the proportional-tail approximation"
+                )
+            if (plain or (selectable and not exact)) and sampling.truncates_distribution():
+                raise ValueError(
+                    "Proportional-tail score centering requires untruncated sampling; "
+                    "omit score_centering_topk for exact centering over the replayed support"
                 )
             k = (
                 sampling.top_k

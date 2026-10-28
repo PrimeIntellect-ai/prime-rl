@@ -127,6 +127,7 @@ def test_ipo_score_centering_replay_matches_dense_support_gradient():
             out["topk_logprobs"],
             q.log().masked_fill(support < 0, 0.0),
             support >= 0,
+            sampler_support_complete=(support >= 0).any(-1),
         )
     )
 

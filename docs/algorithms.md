@@ -292,8 +292,8 @@ increase contributions from actions with small trainer probability; this loss
 does not apply one.
 
 The example uses untruncated sampling with a captured head and proportional tail.
-With bounded top-k sampling, centering instead integrates over the complete
-replayed support and `score_centering_topk` is unused, as described below. SC's capture, transport, and tail
+Omit `score_centering_topk` to integrate over complete bounded sampling support
+with sampling replay, as described below. SC's capture, transport, and tail
 validation rules apply to both `ipo` and `ipo_tis`. `ratio_saturated` reports the
 fraction of accepted sampled tokens above the cap. With SC enabled,
 `tis/head_cap_removed_mass` and `tis/head_mask_removed_mass` separately report
@@ -348,6 +348,12 @@ $B=\sum_vq_vm_vt_vs_v$ and $Z=\sum_vq_vm_v$; it skips the whole position when
 $Z$ is below `score_centering_min_acceptance` (default `1e-4`). This avoids
 division by zero without changing the denominator for admitted positions.
 Plain `ipo` supports `"weighted"` and `"sample"`; `"head"` requires `ipo_tis`.
+
+`ipo`, `ipo_tis` and `icepop_tis` select the centering mode with
+`score_centering_topk`: unset integrates exactly over the replayed support and
+requires bounded truncated sampling; a value captures that many head probabilities
+with a proportional tail and requires untruncated sampling. The trainer rejects
+batches whose sampling evidence does not match the selected mode.
 
 ### IcePop Loss
 
@@ -464,7 +470,7 @@ score_centering = true
 score_centering_topk = 128
 ```
 
-This centers the IPO-weighted score, using the exact head and a proportional sampler tail. Let `P_tail` and `Q_tail` be the remaining masses and `rho = Q_tail / max(P_tail, 1e-6)`. The loss checks that `abs(1-rho) * P_tail <= eps`, which proves every modeled tail action passes IPO's absolute-probability mask. Its tail scale is then `min(1, rho * max_importance_ratio)`. If that sufficient condition fails for a nonzero sampler tail, training raises an error; increase the head size or use truncated sampling replay. No tail restriction is needed when sampler tail mass is zero. This is an approximation to the unknown sampler tail, not a change to sampling. Metrics report `score_centering/head_mass`, `score_centering/residual_l1`, `score_centering/tail_change_bound`, and `score_centering/tail_scale`. `score_centering/logit_correction_l1` reports the full-vocabulary L1 norm of the centering baseline's gradient with respect to the softmax logits, before advantage scaling.
+This centers the IPO-weighted score, using the exact head and a proportional sampler tail. Let `P_tail` and `Q_tail` be the remaining masses and `rho = Q_tail / max(P_tail, 1e-6)`. The loss checks that `abs(1-rho) * P_tail <= eps`, which proves every modeled tail action passes IPO's absolute-probability mask. Its tail scale is then `min(1, rho * max_importance_ratio)`. If that sufficient condition fails for a nonzero sampler tail, training raises an error; increase the head size or use complete sampling-support centering. No tail restriction is needed when sampler tail mass is zero. This is an approximation to the unknown sampler tail, not a change to sampling. Metrics report `score_centering/head_mass`, `score_centering/residual_l1`, `score_centering/tail_change_bound`, and `score_centering/tail_scale`. `score_centering/logit_correction_l1` reports the full-vocabulary L1 norm of the centering baseline's gradient with respect to the softmax logits, before advantage scaling.
 
 For a fixed prefix, let p be the trainer distribution, q the sampler distribution, and s the trainer score. The centered ascent update uses detached coefficients:
 
@@ -483,7 +489,7 @@ $$
 
 Exact IPO+SC then has the same per-sample gradient as IPO, even when p differs from q. Acceptance of the sampled action alone does not imply this: rejected or capped alternatives can produce a nonzero baseline. Each candidate is masked separately; one rejected alternative does not disable the whole position. If the sampled action is rejected, its direct IPO term vanishes but the SC correction can still contribute. The proportional-tail estimator also reduces to IPO when every head action is accepted and uncapped and its tail scale is one. The unweighted baseline in standalone SC generally does not vanish when p differs from q.
 
-Bounded top-k sampling selects exact centering over the replayed sampling support, leaving `score_centering_topk` unused:
+Omitting `score_centering_topk` selects exact centering over a bounded sampling mask:
 
 ```toml
 [trainer.loss]

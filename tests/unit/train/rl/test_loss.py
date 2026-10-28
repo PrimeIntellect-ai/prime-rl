@@ -73,7 +73,7 @@ def test_gated_score_centering_dense_gradient_cpu(config_cls, gate, cap, case, c
         **({} if config_cls is IcePopTISLossConfig else {"eps": eps}),
         **({"max_importance_ratio": cap} if config_cls is IPOLossConfig else {"ratio_cap": cap}),
         score_centering=True,
-        score_centering_topk=head_size,
+        score_centering_topk=None if complete else head_size,
         score_centering_gate=gate,
     )
     loss_fn = setup_rl_loss_fn(config)
@@ -81,8 +81,9 @@ def test_gated_score_centering_dense_gradient_cpu(config_cls, gate, cap, case, c
     logits = p.log().expand(count, -1).clone().requires_grad_()
     logp = logits.log_softmax(-1)
     ids = torch.arange(head_size).expand(count, -1)
-    # A complete replayed support carries no trainer tail.
-    tail, tail_mass = (None, None) if complete else tail_log_softmax(logits, ids, loss_fn.tail_topk)
+    tail, tail_mass = (
+        tail_log_softmax(logits, ids, loss_fn.tail_topk) if loss_fn.tail_topk is not None else (None, None)
+    )
     advantages = (
         torch.ones(count, dtype=p.dtype) if constant_advantage else torch.linspace(-1.1, 1.7, count, dtype=p.dtype)
     )
@@ -192,13 +193,13 @@ def test_score_centering_matches_full_modeled_sampler_gradient(head_size):
 
 
 @pytest.mark.parametrize("eps,cap", [(0.1, 2.0), (1.0, 1.1)])
-@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("topk", [None, 4])
 @pytest.mark.parametrize(
     "config_cls,cap_field",
     [(IPOLossConfig, "max_importance_ratio"), (IPOTISLossConfig, "ratio_cap"), (IcePopTISLossConfig, "ratio_cap")],
 )
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_ipo_score_centering_cancels_constant_advantage_drift(eps, cap, complete, config_cls, cap_field, device):
+def test_ipo_score_centering_cancels_constant_advantage_drift(eps, cap, topk, config_cls, cap_field, device):
     logits = torch.tensor([0.4, -0.7, 0.1, -1.0], device=device, requires_grad=True)
     logp = logits.log_softmax(-1)
     q = torch.tensor([0.7, 0.1, 0.15, 0.05], device=device)
@@ -213,7 +214,7 @@ def test_ipo_score_centering_cancels_constant_advantage_drift(eps, cap, complete
         logp.expand(4, -1),
         q.log().expand(4, -1),
         torch.ones((4, 4), device=device, dtype=torch.bool),
-        sampler_support_complete=torch.full((4,), complete, device=device),
+        sampler_support_complete=torch.full((4,), topk is None, device=device),
     )
     mask_settings = {} if config_cls is IcePopTISLossConfig else {"eps": eps}
     config = config_cls(**mask_settings, **{cap_field: cap})
@@ -222,7 +223,9 @@ def test_ipo_score_centering_cancels_constant_advantage_drift(eps, cap, complete
         assert isinstance(plain_loss, IPOTISLoss)
     plain = plain_loss.loss(inputs).loss
     centered = (
-        setup_rl_loss_fn(config_cls(**mask_settings, **{cap_field: cap}, score_centering=True, score_centering_topk=4))
+        setup_rl_loss_fn(
+            config_cls(**mask_settings, **{cap_field: cap}, score_centering=True, score_centering_topk=topk)
+        )
         .loss(inputs)
         .loss
     )

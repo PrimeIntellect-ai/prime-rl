@@ -519,14 +519,13 @@ class IPOLossConfig(BaseConfig):
     """Temperature for the advantage term."""
 
     score_centering: bool = False
-    """Center the IPO-weighted score under the sampler. Weighted centering requires the
-    modeled tail to remain inside IPO's trust region; sample gating accounts for
-    individual rejected tail candidates."""
+    """Center the IPO-weighted score. Without score_centering_topk, integrate exactly
+    over the complete bounded sampling mask."""
 
-    score_centering_topk: int = Field(128, ge=1)
-    """Captured head size for an untruncated sampler with a proportional tail.
-    Probabilities retain full-vocabulary normalization. With sampling replay, the
-    complete recorded support is captured instead."""
+    score_centering_topk: int | None = Field(None, ge=1)
+    """Use an untruncated sampler head and proportional tail for IPO centering.
+    Weighted centering requires the modeled tail to remain inside IPO's trust region;
+    sample gating accounts for individual rejected tail candidates."""
 
     score_centering_gate: Literal["weighted", "sample"] = "weighted"
     """weighted centers all draws; sample skips rejected positions and centers
@@ -536,11 +535,13 @@ class IPOLossConfig(BaseConfig):
     """Skip both sampled loss and conditional correction below this acceptance mass."""
 
     @model_validator(mode="after")
-    def validate_score_centering(self):
+    def validate_score_centering_topk(self):
+        if self.score_centering_topk is not None and not self.score_centering:
+            raise ValueError("score_centering_topk requires score_centering = true")
         if self.score_centering_gate != "weighted" and not self.score_centering:
             raise ValueError("score_centering_gate requires score_centering = true")
-        if self.score_centering_gate == "sample" and self.eps == 0:
-            raise ValueError("Sample-gated score centering requires eps > 0")
+        if self.score_centering_gate == "sample" and self.score_centering_topk is not None and self.eps == 0:
+            raise ValueError("Sample-gated proportional-tail centering requires eps > 0")
         return self
 
 
@@ -559,10 +560,9 @@ class IPOTISLossConfig(BaseConfig):
     score_centering: bool = False
     """Center the masked, truncated importance-weighted score under the sampler."""
 
-    score_centering_topk: int = Field(128, ge=1)
-    """Captured head size for an untruncated sampler with a proportional tail.
-    Probabilities retain full-vocabulary normalization. With sampling replay, the
-    complete recorded support is captured instead."""
+    score_centering_topk: int | None = Field(None, ge=1)
+    """Approximate an untruncated sampler with a captured head and proportional tail.
+    None selects exact centering over the complete replayed sampling support."""
 
     score_centering_gate: Literal["weighted", "sample", "head"] = "weighted"
     """weighted centers the masked score, including rejected draws. sample gates the
@@ -574,11 +574,13 @@ class IPOTISLossConfig(BaseConfig):
     The same prefix-wide skip applies to the sampled term and centering correction."""
 
     @model_validator(mode="after")
-    def validate_score_centering(self):
+    def validate_score_centering_topk(self):
+        if self.score_centering_topk is not None and not self.score_centering:
+            raise ValueError("score_centering_topk requires score_centering = true")
         if self.score_centering_gate != "weighted" and not self.score_centering:
             raise ValueError("score_centering_gate requires score_centering = true")
-        if self.score_centering_gate == "sample" and self.eps == 0:
-            raise ValueError("Sample-gated score centering requires eps > 0")
+        if self.score_centering_gate == "sample" and self.score_centering_topk is not None and self.eps == 0:
+            raise ValueError("Sample-gated proportional-tail centering requires eps > 0")
         return self
 
 
@@ -623,10 +625,8 @@ class IcePopTISLossConfig(BaseConfig):
 
     adv_tau: float = Field(1.0, ge=0)
     score_centering: bool = False
-    score_centering_topk: int = Field(128, ge=1)
-    """Captured head size for an untruncated sampler with a proportional tail.
-    Probabilities retain full-vocabulary normalization. With sampling replay, the
-    complete recorded support is captured instead."""
+    score_centering_topk: int | None = Field(None, ge=1)
+    """Captured full-vocabulary head with a proportional sampler tail; None uses complete replay support."""
 
     score_centering_gate: Literal["weighted", "sample", "head"] = "weighted"
     """weighted centers all draws; sample conditions on ratio-band acceptance;
@@ -639,6 +639,8 @@ class IcePopTISLossConfig(BaseConfig):
     def validate_score_centering(self):
         if self.ratio_low > self.ratio_high:
             raise ValueError("ratio_low must not exceed ratio_high")
+        if self.score_centering_topk is not None and not self.score_centering:
+            raise ValueError("score_centering_topk requires score_centering = true")
         if self.score_centering_gate != "weighted" and not self.score_centering:
             raise ValueError("score_centering_gate requires score_centering = true")
         return self

@@ -255,10 +255,7 @@ def test_icepop_is_an_optional_loss_with_validated_ratio_bounds():
     assert config.loss.type == "icepop"
     assert config.loss.score_centering_topk == 128
     assert not config.loss.score_centering
-    for unsupported in (
-        {"type": "icepop", "score_centering_topk": None},
-        {"type": "ipo_tis", "score_centering_topk": None},
-    ):
+    for unsupported in ({"type": "icepop", "score_centering_topk": None},):
         with pytest.raises(ValidationError):
             TrainerConfig.model_validate({"loss": unsupported})
     assert config.loss.ratio_low == 0.2
@@ -281,6 +278,8 @@ def test_icepop_is_an_optional_loss_with_validated_ratio_bounds():
     for cap in (0.5, float("inf"), float("nan")):
         with pytest.raises(ValidationError):
             TrainerConfig.model_validate({"loss": {"type": "ipo_tis", "ratio_cap": cap}})
+    with pytest.raises(ValidationError, match="score_centering_topk requires"):
+        TrainerConfig.model_validate({"loss": {"type": "ipo_tis", "score_centering_topk": 128}})
     for loss_type, gate in (
         ("ipo", "sample"),
         ("ipo_tis", "sample"),
@@ -1407,3 +1406,20 @@ def test_score_centering_captures_complete_bounded_support(loss_type, top_k, top
     assert config.inference.vllm.max_logprobs >= top_k + 2
     assert config.inference.enable_return_sampling_mask
     assert RLConfig.model_validate_json(config.model_dump_json()) == config
+
+
+@pytest.mark.parametrize("loss_type", ["ipo", "ipo_tis", "icepop_tis"])
+def test_score_centering_topk_selects_exact_or_tail_mode(loss_type):
+    def config(topk, sampling):
+        loss = {"type": loss_type, "score_centering": True, "score_centering_topk": topk}
+        source = {"env": {"taskset": {"id": "reverse-text"}}, "sampling": sampling}
+        return {"trainer": {"loss": loss}, "orchestrator": {"train": {"source": [source]}}, "inference": {}}
+
+    exact = RLConfig.model_validate(config(None, {"top_k": 64}))
+    assert exact.orchestrator.train.source[0].sampling.logprobs == 64
+    tail = RLConfig.model_validate(config(256, {}))
+    assert tail.orchestrator.train.source[0].sampling.logprobs == 256
+    with pytest.raises(ValidationError, match="Exact score centering requires bounded truncated"):
+        RLConfig.model_validate(config(None, {}))
+    with pytest.raises(ValidationError, match="Proportional-tail score centering requires untruncated"):
+        RLConfig.model_validate(config(256, {"top_k": 64}))

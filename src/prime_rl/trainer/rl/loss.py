@@ -188,11 +188,14 @@ def _centering_head(inputs: LossInputs) -> tuple[Tensor, Tensor, Tensor]:
     return trainer, sampler, valid
 
 
-def _modeled_tail(inputs: LossInputs, like: Tensor) -> Tensor:
-    """RL positions whose sampler head leaves a proportional tail; complete replayed supports have none."""
-    if inputs.sampler_support_complete is None:
-        return torch.ones_like(like, dtype=torch.bool)
-    return ~inputs.sampler_support_complete[inputs.loss_mask]
+def _check_support_mode(inputs: LossInputs, exact: bool) -> None:
+    """Exact centering needs every RL token's complete replayed support; the tail model needs untruncated sampling."""
+    complete = inputs.sampler_support_complete
+    complete = complete[inputs.loss_mask] if complete is not None else None
+    if exact and (complete is None or not bool(complete.all())):
+        raise ValueError("Exact score centering requires the complete replayed sampling support on every RL token")
+    if not exact and complete is not None and bool(complete.any()):
+        raise ValueError("Proportional-tail score centering requires untruncated sampling")
 
 
 class ScoreCenteringLoss:
@@ -253,6 +256,7 @@ class _MaskedISLoss:
         loss = pg_loss.sum()
         centering_metrics = {}
         if loss_config.score_centering and trainer_logprobs.numel():
+            _check_support_mode(inputs, exact=loss_config.score_centering_topk is None)
             head, sampler, valid = _centering_head(inputs)
             with torch.no_grad():
                 p = head.exp().masked_fill(~valid, 0.0)
@@ -265,25 +269,25 @@ class _MaskedISLoss:
                     accepted_mass = p.masked_fill(head_masked, 0.0)
                     centering_metrics["tis/head_cap_removed_mass"] = (accepted_mass - mass).sum(-1)
                     centering_metrics["tis/head_mask_removed_mass"] = (p - accepted_mass).sum(-1)
-                modeled = _modeled_tail(inputs, trainer_logprobs)
-                p_tail = (1.0 - p.sum(-1)).clamp_min(0.0).masked_fill(~modeled, 0.0)
-                q_tail = (1.0 - q.sum(-1)).clamp_min(0.0).masked_fill(~modeled, 0.0)
-                rho = q_tail / p_tail.clamp_min(1e-6)
-                # Every modeled tail action obeys |p_v - q_v| <= |1-rho| P_tail.
-                tail_bound = (1.0 - rho).abs() * p_tail
-                if not isinstance(loss_config, IcePopTISLossConfig) and bool(
-                    ((q_tail > 0) & (tail_bound > loss_config.eps)).any()
-                ):
-                    raise ValueError(
-                        "IPO score-centering tail may cross the trust region; increase score_centering_topk "
-                        "or use truncated sampling replay"
-                    )
-                alpha = (rho * self.ratio_cap).clamp_max(1.0).masked_fill(~modeled, 0.0)
-                if isinstance(loss_config, IcePopTISLossConfig):
-                    alpha = alpha.masked_fill(~self._accepted(p_tail.log(), q_tail.log()), 0.0)
-                mass = mass - alpha.unsqueeze(-1) * p
-                centering_metrics["score_centering/tail_change_bound"] = tail_bound
-                centering_metrics["score_centering/tail_scale"] = alpha
+                if loss_config.score_centering_topk is not None:
+                    p_tail = (1.0 - p.sum(-1)).clamp_min(0.0)
+                    q_tail = (1.0 - q.sum(-1)).clamp_min(0.0)
+                    rho = q_tail / p_tail.clamp_min(1e-6)
+                    # Every modeled tail action obeys |p_v - q_v| <= |1-rho| P_tail.
+                    tail_bound = (1.0 - rho).abs() * p_tail
+                    if not isinstance(loss_config, IcePopTISLossConfig) and bool(
+                        ((q_tail > 0) & (tail_bound > loss_config.eps)).any()
+                    ):
+                        raise ValueError(
+                            "IPO score-centering tail may cross the trust region; increase score_centering_topk "
+                            "or use complete sampling-support centering"
+                        )
+                    alpha = (rho * self.ratio_cap).clamp_max(1.0)
+                    if isinstance(loss_config, IcePopTISLossConfig):
+                        alpha = alpha.masked_fill(~self._accepted(p_tail.log(), q_tail.log()), 0.0)
+                    mass = mass - alpha.unsqueeze(-1) * p
+                    centering_metrics["score_centering/tail_change_bound"] = tail_bound
+                    centering_metrics["score_centering/tail_scale"] = alpha
                 centering_metrics["score_centering/head_mass"] = q.sum(-1)
                 centering_metrics["score_centering/residual_l1"] = mass.abs().sum(-1)
                 residual_sum = mass.sum(-1)
@@ -326,16 +330,16 @@ class _GatedMaskedISLoss(_MaskedISLoss):
 
     def __init__(self, config: IPOLossConfig | IPOTISLossConfig | IcePopTISLossConfig):
         super().__init__(config)
-        if config.score_centering_gate == "weighted":
-            self.tail_topk = None
-        elif (
-            not isinstance(config, IcePopTISLossConfig)
+        self.tail_topk = (
+            ceil(1 / config.eps)
+            if not isinstance(config, IcePopTISLossConfig)
             and config.score_centering_gate == "sample"
+            and config.score_centering_topk is not None
             and 0 < config.eps < 1
-        ):
-            self.tail_topk = ceil(1 / config.eps)
-        else:
-            self.tail_topk = 0
+            else 0
+        )
+        if config.score_centering_gate == "weighted" or config.score_centering_topk is None:
+            self.tail_topk = None
 
     def loss(self, inputs: LossInputs) -> LossOutputs:
         config = self.config
@@ -347,18 +351,13 @@ class _GatedMaskedISLoss(_MaskedISLoss):
 
         logp = inputs.trainer_logprobs[mask]
         logq = inputs.inference_logprobs[mask]
+        _check_support_mode(inputs, exact=config.score_centering_topk is None)
         head, sampler, valid = _centering_head(inputs)
-        modeled = _modeled_tail(inputs, logp)
         tail = head[:, :0]
-        log_p_tail = torch.full_like(logp, -torch.inf)
-        if bool(modeled.any()):
-            if inputs.trainer_tail_log_mass is None or (self.tail_topk and inputs.trainer_tail_logprobs is None):
-                raise ValueError(
-                    "Gated score centering requires trainer tail evidence without a complete sampler support"
-                )
-            log_p_tail = inputs.trainer_tail_log_mass[mask].masked_fill(~modeled, -torch.inf)
-            if self.tail_topk:
-                tail = inputs.trainer_tail_logprobs[mask].masked_fill(~modeled.unsqueeze(-1), -torch.inf)
+        if self.tail_topk:
+            if inputs.trainer_tail_logprobs is None:
+                raise ValueError("Sample-gated score centering requires trainer tail candidates")
+            tail = inputs.trainer_tail_logprobs[mask]
         safe_tail = tail.masked_fill(tail.isneginf(), 0.0)
 
         with torch.no_grad():
@@ -371,31 +370,37 @@ class _GatedMaskedISLoss(_MaskedISLoss):
             tail_p = tail.exp()
             tail_mass = torch.zeros_like(tail_p)
             tail_rejected = torch.zeros_like(tail_p, dtype=torch.bool)
+            alpha = torch.zeros_like(logp)
+            tail_bound = torch.zeros_like(logp)
             tail_ratio_masked = torch.zeros_like(logp, dtype=torch.bool)
 
             if config.score_centering_gate == "sample":
                 mass = mass.masked_fill(~head_keep, 0.0)
                 acceptance = q.masked_fill(~head_keep, 0.0).sum(-1)
-            has_tail = log_p_tail.isfinite()
-            safe_log_p_tail = log_p_tail.masked_fill(~has_tail, 0.0)
-            q_tail = (1 - q.sum(-1)).clamp_min(0.0)
-            q_tail = q_tail.masked_fill(~has_tail, 0.0)
-            log_rho = q_tail.log() - safe_log_p_tail
-            alpha = (log_rho + logp.new_tensor(self.ratio_cap).log()).clamp_max(0).exp()
-            tail_bound = (log_p_tail.exp() - q_tail).abs()
-            if config.score_centering_gate == "sample":
-                if isinstance(config, IcePopTISLossConfig):
-                    tail_keep = has_tail & self._accepted(log_p_tail, q_tail.log())
-                    tail_ratio_masked = has_tail & ~tail_keep
-                    acceptance = acceptance + q_tail.masked_fill(~tail_keep, 0.0)
-                    alpha = alpha.masked_fill(~tail_keep, 0.0)
-                else:
-                    tail_conditional = (tail - safe_log_p_tail.unsqueeze(-1)).exp()
-                    tail_rejected = (tail_p - q_tail.unsqueeze(-1) * tail_conditional).abs() > config.eps
-                    tail_mass = -alpha.unsqueeze(-1) * tail_p.masked_fill(~tail_rejected, 0.0)
-                    rejected_fraction = tail_conditional.masked_fill(~tail_rejected, 0.0).sum(-1)
-                    acceptance = acceptance + q_tail * (1 - rejected_fraction).clamp_min(0.0)
-            mass = mass - alpha.unsqueeze(-1) * p
+            if config.score_centering_topk is not None:
+                if inputs.trainer_tail_log_mass is None:
+                    raise ValueError("Gated score centering requires trainer tail log mass")
+                log_p_tail = inputs.trainer_tail_log_mass[mask]
+                has_tail = log_p_tail.isfinite()
+                safe_log_p_tail = log_p_tail.masked_fill(~has_tail, 0.0)
+                q_tail = (1 - q.sum(-1)).clamp_min(0.0)
+                q_tail = q_tail.masked_fill(~has_tail, 0.0)
+                log_rho = q_tail.log() - safe_log_p_tail
+                alpha = (log_rho + logp.new_tensor(self.ratio_cap).log()).clamp_max(0).exp()
+                tail_bound = (log_p_tail.exp() - q_tail).abs()
+                if config.score_centering_gate == "sample":
+                    if isinstance(config, IcePopTISLossConfig):
+                        tail_keep = has_tail & self._accepted(log_p_tail, q_tail.log())
+                        tail_ratio_masked = has_tail & ~tail_keep
+                        acceptance = acceptance + q_tail.masked_fill(~tail_keep, 0.0)
+                        alpha = alpha.masked_fill(~tail_keep, 0.0)
+                    else:
+                        tail_conditional = (tail - safe_log_p_tail.unsqueeze(-1)).exp()
+                        tail_rejected = (tail_p - q_tail.unsqueeze(-1) * tail_conditional).abs() > config.eps
+                        tail_mass = -alpha.unsqueeze(-1) * tail_p.masked_fill(~tail_rejected, 0.0)
+                        rejected_fraction = tail_conditional.masked_fill(~tail_rejected, 0.0).sum(-1)
+                        acceptance = acceptance + q_tail * (1 - rejected_fraction).clamp_min(0.0)
+                mass = mass - alpha.unsqueeze(-1) * p
 
             low_acceptance = acceptance < config.score_centering_min_acceptance
             if config.score_centering_gate == "sample":
