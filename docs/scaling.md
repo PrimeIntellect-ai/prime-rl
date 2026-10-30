@@ -125,10 +125,11 @@ With `[trainer.model.moe.dispatch.llep]`, bf16 Mega MoE on SM90 runs least-loade
 
 ```toml
 [trainer.model.moe.dispatch.llep]
-alpha = 1.0        # a rank is full at alpha x the mean routes per rank
+alpha = 1.05       # a rank is full at alpha x the mean routes per rank
 min_chunk = 1024   # fewest routes worth copying an expert's weights for
-lam = 1.3          # below this busiest/mean rank load, nothing moves
+lam = 1.1          # below this busiest/mean rank load, nothing moves
 max_foreign = 8    # experts a rank can compute for others (weights + fp32 gradients of memory each)
+max_recv = 2.0     # routes a rank's buffers hold, as a multiple of its own routes
 ```
 
 ### Context Parallelism

@@ -222,13 +222,13 @@ class LLEPConfig(BaseConfig):
     """Least-loaded expert parallelism (https://arxiv.org/abs/2601.17111): a rank whose experts are overloaded hands
     part of their routes, with a copy of the experts' weights, to the least-loaded ranks. The computation stays exact."""
 
-    alpha: float = Field(1.0, ge=1.0)
+    alpha: float = Field(1.05, ge=1.0)
     """A rank counts as full at ``alpha`` times the mean routes per rank."""
 
     min_chunk: int = Field(1024, ge=1)
     """Fewest routes worth copying an expert's weights to another rank."""
 
-    lam: float = Field(1.3, ge=0.0)
+    lam: float = Field(1.1, ge=0.0)
     """Below this busiest-rank over mean-rank load, every expert stays on its own rank (standard EP)."""
 
     max_foreign: int = Field(8, ge=1)
