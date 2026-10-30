@@ -200,6 +200,48 @@ def method_llep_mega_cat(ctx, x, scores, topk):
     return ctx.cache["llep_mega"](experts, x, scores, plan.vids)
 
 
+def _experts(ctx):
+    from prime_rl.trainer.models.layers.activations import ClampedSilu
+
+    return types.SimpleNamespace(
+        gate_up_proj=ctx.gate_up, gate_proj=None, up_proj=None, down_proj=ctx.down, activation=ClampedSilu(ctx.limit)
+    )
+
+
+def method_mega_ag(ctx, x, scores, topk):
+    """Mega MoE through prime-rl's autograd op (forward + backward kernels)."""
+    from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm
+
+    if "mega_ag" not in ctx.cache:
+        ctx.cache["mega_ag"] = MegaMoEExpertCompute(
+            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
+            reserve_sms_for_comm(16, 2),
+        )
+    return ctx.cache["mega_ag"](_experts(ctx), x, scores, topk)
+
+
+def method_llep_mega_ag(ctx, x, scores, topk):
+    """LLEP on Mega MoE through its autograd op."""
+    from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
+    from prime_rl.trainer.models.layers.mega_moe import reserve_sms_for_comm
+
+    if "llep_mega_ag" not in ctx.cache:
+        ctx.cache["llep_mega_ag"] = LLEPMegaMoEExpertCompute(
+            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
+            reserve_sms_for_comm(16, 2), ctx.options,
+        )
+    return ctx.cache["llep_mega_ag"](_experts(ctx), x, scores, topk)
+
+
+def method_llep_mega_ag_repush(ctx, x, scores, topk):
+    """As `llep_mega_ag`, with the slots marked stale after the forward, as when other layers run in between."""
+    from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
+
+    y = method_llep_mega_ag(ctx, x, scores, topk)
+    _STATES[ctx.cache["llep_mega_ag"].state_key].slots.num_pushes += 1
+    return y
+
+
 def method_llep_mega(ctx, x, scores, topk):
     """LLEP on Mega MoE through the prime-rl op: the kernel pushes the foreign weights itself."""
     with torch.no_grad():
