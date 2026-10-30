@@ -73,6 +73,36 @@ def method_ep(ctx, x, scores, topk):
     )
 
 
+def method_ep_mxfp8(ctx, x, scores, topk):
+    """Standard EP with MXFP8 dispatch transport (bf16 combine and expert compute)."""
+    from prime_rl.trainer.distributed.token_dispatcher import MXFP8TorchTokenDispatcher
+
+    dispatcher = ctx.cache.setdefault(
+        "ep_mxfp8", MXFP8TorchTokenDispatcher(ctx.num_experts, ctx.top_k, token_group_alignment=8, group=ctx.group)
+    )
+    return dispatcher.run(
+        x, scores, topk, lambda xr, n: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit), score_before_experts=False
+    )
+
+
+def method_llep_torch_mxfp8(ctx, x, scores, topk):
+    """LLEP over the virtual experts with MXFP8 dispatch transport; equal bit for bit to `ep_mxfp8`."""
+    from prime_rl.trainer.distributed.token_dispatcher import MXFP8TorchTokenDispatcher
+
+    slots = _ensure_slots(ctx)
+    if "llep_mxfp8_dispatcher" not in ctx.cache:
+        num_virtual = ctx.world * (ctx.experts_per_rank + ctx.options.max_foreign)
+        ctx.cache["llep_mxfp8_dispatcher"] = MXFP8TorchTokenDispatcher(num_virtual, ctx.top_k, 8, ctx.group)
+    plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
+    foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
+    gate_up = torch.cat([ctx.gate_up, foreign_gate_up])
+    down = torch.cat([ctx.down, foreign_down])
+    ctx.last_plan = plan
+    return ctx.cache["llep_mxfp8_dispatcher"].run(
+        x, scores, plan.vids, lambda xr, n: expert_ffn(xr, n, gate_up, down, ctx.limit), score_before_experts=False
+    )
+
+
 def method_deepep(ctx, x, scores, topk):
     from prime_rl.trainer.distributed.deepep import DeepEPTokenDispatcher
 
@@ -326,6 +356,8 @@ def method_llep_orig(ctx, x, scores, topk):
 
 METHODS = {
     "ep": method_ep,
+    "ep_mxfp8": method_ep_mxfp8,
+    "llep_torch_mxfp8": method_llep_torch_mxfp8,
     "deepep": method_deepep,
     "llep_torch": method_llep_torch,
     "mega": method_mega,
@@ -361,7 +393,7 @@ def static_bytes(ctx, name: str) -> int:
     if name == "llep_mega_cat":
         _, buffers, _ = _BUFFER_REGISTRY[cache["llep_mega"].buffer_key]
         return buffers.backward.buffer.nbytes + slots_bytes
-    if name == "llep_torch":
+    if name in ("llep_torch", "llep_torch_mxfp8"):
         return slots_bytes
     if name == "deepep":
         from prime_rl.trainer.distributed import deepep
@@ -485,12 +517,12 @@ def main() -> None:
             results.append(row)
             if rank == 0:
                 print(json.dumps(row), flush=True)
-        if "ep" in outputs:
-            for name, out in outputs.items():
-                same = torch.tensor(float(torch.equal(out, outputs["ep"])), device="cuda")
+        for reference_name, name in (("ep", "llep_torch"), ("ep_mxfp8", "llep_torch_mxfp8"), ("mega", "llep_mega")):
+            if reference_name in outputs and name in outputs:
+                same = torch.tensor(float(torch.equal(outputs[name], outputs[reference_name])), device="cuda")
                 dist.all_reduce(same, op=dist.ReduceOp.MIN)
-                if rank == 0 and name != "ep":
-                    print(f"  {scenario}: {name} bitwise equal to ep: {bool(same.item())}", flush=True)
+                if rank == 0:
+                    print(f"  {scenario}: {name} bitwise equal to {reference_name}: {bool(same.item())}", flush=True)
     if rank == 0 and args.out:
         with open(args.out, "a") as f:
             for row in results:

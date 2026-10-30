@@ -14,7 +14,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 from prime_rl.configs.trainer import LLEPConfig
-from prime_rl.trainer.distributed.llep import ForeignSlots, plan_routes
+from prime_rl.trainer.distributed.llep import CountsExchange, ForeignSlots, plan_routes
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mega_moe import (
     _activation_clamp,
@@ -55,6 +55,7 @@ class _LLEPMegaState:
         self.slots = ForeignSlots(
             group, options.max_foreign, [(2 * intermediate_hidden, hidden), (hidden, intermediate_hidden)], torch.bfloat16
         )
+        self.exchange = CountsExchange(group, num_experts)
 
 
 _STATES: dict[int, _LLEPMegaState] = {}
@@ -75,7 +76,7 @@ def llep_mega_moe_forward_op(
     import deep_gemm
 
     state = _STATES[state_key]
-    plan = plan_routes(topk_idx, state.num_experts, state.group, state.options)
+    plan = plan_routes(topk_idx, state.num_experts, state.group, state.options, state.exchange)
     gate_up_proj, down_proj = gate_up_proj.to(torch.bfloat16).contiguous(), down_proj.to(torch.bfloat16).contiguous()
     x_bf16 = x.to(torch.bfloat16).contiguous()
     _stage_inputs(state.buffer, x_bf16, plan.vids, topk_weights.to(torch.float32))

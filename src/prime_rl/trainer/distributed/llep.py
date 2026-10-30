@@ -40,13 +40,43 @@ def _kernels():
     return prime_kernels.load("llep")
 
 
-def plan_routes(topk_idx: torch.Tensor, num_experts: int, group: ProcessGroup, options: LLEPConfig) -> LLEPPlan:
+class CountsExchange:
+    """NVLink all-gather of the per-expert route counts (a symmetric buffer and flags, no NCCL kernel)."""
+
+    def __init__(self, group: ProcessGroup, num_experts: int) -> None:
+        self.rank = group.rank()
+        self.buffer = symm_mem.empty((2, group.size(), num_experts), dtype=torch.int32, device="cuda")
+        self.flags = symm_mem.empty(group.size(), dtype=torch.int32, device="cuda")
+        self.flags.zero_()
+        handles = [symm_mem.rendezvous(tensor, group) for tensor in (self.buffer, self.flags)]
+        self.buffer_table, self.flag_table = (
+            torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device="cuda") for handle in handles
+        )
+        self.epoch = torch.zeros(1, dtype=torch.int32, device="cuda")
+        handles[1].barrier(channel=0)
+
+    def __call__(self, local_counts: torch.Tensor) -> torch.Tensor:
+        return _kernels().exchange_counts(local_counts, self.rank, self.buffer_table, self.flag_table, self.epoch)
+
+
+def plan_routes(
+    topk_idx: torch.Tensor,
+    num_experts: int,
+    group: ProcessGroup,
+    options: LLEPConfig,
+    exchange: CountsExchange | None = None,
+) -> LLEPPlan:
+    """Plan this call on the GPU. The counts exchange (``exchange``, else an NCCL all-gather) completes only once every
+    rank has reached it, so every rank's earlier kernels, including its last reads of its foreign slots, are done."""
     llep = _kernels()
     num_ranks, rank = group.size(), group.rank()
     flat = topk_idx.reshape(-1).to(torch.int64).contiguous()
     warp_hist, local_counts = llep.route_hist(flat, num_experts)
-    counts = local_counts.new_empty((num_ranks, num_experts))
-    dist.all_gather_into_tensor(counts, local_counts, group=group)
+    if exchange is not None:
+        counts = exchange(local_counts)
+    else:
+        counts = local_counts.new_empty((num_ranks, num_experts))
+        dist.all_gather_into_tensor(counts, local_counts, group=group)
     _, seg_end, seg_vid, foreign, rank_load = llep.lla_plan(
         counts, num_experts // num_ranks, options.max_foreign, options.alpha, options.min_chunk, options.lam
     )
