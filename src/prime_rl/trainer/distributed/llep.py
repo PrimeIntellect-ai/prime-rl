@@ -13,7 +13,6 @@ staged, which `ForeignSlots` does with an NVLink push driven by the device-side 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
@@ -21,17 +20,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed import ProcessGroup
 
-
-@dataclass(frozen=True)
-class LLEPOptions:
-    alpha: float = 1.0
-    """A rank counts as full at ``alpha`` times the mean routes per rank."""
-    min_chunk: int = 1024
-    """Fewest routes worth a weight copy to a helper rank."""
-    lam: float = 1.3
-    """Below this max/mean native load the plan keeps every expert native (standard EP)."""
-    max_foreign: int = 8
-    """Foreign expert slots per rank; bounds the extra weight memory."""
+from prime_rl.configs.trainer import LLEPConfig
 
 
 class LLEPPlan(NamedTuple):
@@ -51,7 +40,7 @@ def _kernels():
     return prime_kernels.load("llep")
 
 
-def plan_routes(topk_idx: torch.Tensor, num_experts: int, group: ProcessGroup, options: LLEPOptions) -> LLEPPlan:
+def plan_routes(topk_idx: torch.Tensor, num_experts: int, group: ProcessGroup, options: LLEPConfig) -> LLEPPlan:
     llep = _kernels()
     num_ranks, rank = group.size(), group.rank()
     flat = topk_idx.reshape(-1).to(torch.int64).contiguous()

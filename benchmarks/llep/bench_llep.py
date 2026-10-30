@@ -29,7 +29,8 @@ from common import (  # noqa: E402
     rel_err,
 )
 
-from prime_rl.trainer.distributed.llep import ForeignSlots, LLEPOptions, plan_routes  # noqa: E402
+from prime_rl.configs.trainer import LLEPConfig
+from prime_rl.trainer.distributed.llep import ForeignSlots, plan_routes  # noqa: E402
 from prime_rl.trainer.distributed.token_dispatcher import TorchTokenDispatcher  # noqa: E402
 
 
@@ -352,7 +353,7 @@ def main() -> None:
         intermediate=args.intermediate,
         limit=args.limit,
         tokens_per_rank=args.tokens_per_rank,
-        options=LLEPOptions(args.alpha, args.min_chunk, args.lam, args.max_foreign),
+        options=LLEPConfig(alpha=args.alpha, min_chunk=args.min_chunk, lam=args.lam, max_foreign=args.max_foreign),
         cache={},
     )
 

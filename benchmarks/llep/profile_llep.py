@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import bench_llep  # noqa: E402
 from common import make_routing  # noqa: E402
 
-from prime_rl.trainer.distributed.llep import LLEPOptions  # noqa: E402
+from prime_rl.configs.trainer import LLEPConfig  # noqa: E402
 
 
 def main() -> None:
@@ -37,7 +37,7 @@ def main() -> None:
     ctx = bench_llep.Ctx(
         group=group, rank=rank, world=world, num_experts=num_experts, experts_per_rank=num_experts // world,
         top_k=top_k, hidden=hidden, intermediate=inter, limit=10.0, tokens_per_rank=args.tokens_per_rank,
-        options=LLEPOptions(), cache={},
+        options=LLEPConfig(), cache={},
     )
     gen = torch.Generator(device="cuda").manual_seed(rank)
     ctx.gate_up = (torch.randn(ctx.experts_per_rank, 2 * inter, hidden, device="cuda", generator=gen) * 0.02).bfloat16()

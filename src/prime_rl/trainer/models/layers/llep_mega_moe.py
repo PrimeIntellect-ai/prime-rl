@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch.distributed import ProcessGroup
 
-from prime_rl.trainer.distributed.llep import ForeignSlots, LLEPOptions, plan_routes
+from prime_rl.configs.trainer import LLEPConfig
+from prime_rl.trainer.distributed.llep import ForeignSlots, plan_routes
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mega_moe import (
     _activation_clamp,
@@ -38,7 +39,7 @@ class _LLEPMegaState:
         intermediate_hidden: int,
         max_tokens_per_rank: int,
         num_sms: int,
-        options: LLEPOptions,
+        options: LLEPConfig,
     ) -> None:
         num_ranks = group.size()
         self.group = group
@@ -196,8 +197,6 @@ llep_mega_moe_forward_op.register_autograd(_backward, setup_context=_setup_conte
 class LLEPMegaMoEExpertCompute:
     """Fused-dispatch expert compute (pair it with `FusedTokenDispatcher`) running LLEP on the Mega MoE kernels."""
 
-    token_group_alignment = 1
-
     def __init__(
         self,
         num_experts: int,
@@ -207,7 +206,7 @@ class LLEPMegaMoEExpertCompute:
         group: ProcessGroup,
         max_tokens_per_rank: int,
         num_sms: int,
-        options: LLEPOptions,
+        options: LLEPConfig,
     ) -> None:
         if not mega_moe_available("bf16") or torch.cuda.get_device_capability()[0] != 9:
             raise RuntimeError("LLEP Mega MoE needs an SM90 GPU and the prime-mega-moe `deep_gemm` build with LLEP support.")
@@ -233,6 +232,13 @@ class LLEPMegaMoEExpertCompute:
         expected = (self.num_experts, self.hidden, self.intermediate_hidden)
         if shape != expected:
             raise ValueError(f"LLEP Mega MoE is sized for (num_experts, hidden, intermediate)={expected}; got {shape}.")
+
+    def validate_top_k(self, top_k: int) -> None:
+        if top_k != self.top_k:
+            raise ValueError(f"LLEP Mega MoE's buffers are sized for top_k={self.top_k}; got a router with top_k={top_k}.")
+
+    def destroy(self) -> None:
+        _STATES.pop(self.state_key).buffer.destroy()
 
     def __call__(
         self,

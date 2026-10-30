@@ -15,7 +15,7 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).parent))
 from common import clamped_swiglu, make_routing  # noqa: E402
 
-from prime_rl.trainer.distributed.llep import LLEPOptions  # noqa: E402
+from prime_rl.configs.trainer import LLEPConfig  # noqa: E402
 from prime_rl.trainer.models.layers.activations import ClampedSilu  # noqa: E402
 from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute  # noqa: E402
 from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm  # noqa: E402
@@ -94,7 +94,7 @@ def main() -> None:
         "mega": MegaMoEExpertCompute(args.num_experts, args.top_k, args.hidden, args.intermediate, group,
                                      args.tokens_per_rank, num_sms),
         "llep_mega": LLEPMegaMoEExpertCompute(args.num_experts, args.top_k, args.hidden, args.intermediate, group,
-                                              args.tokens_per_rank, num_sms, LLEPOptions()),
+                                              args.tokens_per_rank, num_sms, LLEPConfig()),
     }
     for scenario in args.scenarios.split(","):
         scores0, topk = make_routing(scenario, args.tokens_per_rank, args.num_experts, args.top_k, rank, world)
