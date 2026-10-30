@@ -17,6 +17,8 @@ def make_routing(
       other route goes to the cold experts in a round robin, so routes stay distinct per token.
     - ``orig:<pct>:<h>``: the LeastLoadedEP simulation: a hot token sends its k-th route to hot expert
       ``k % h`` (duplicates when ``h < K``), a cold token's routes walk the cold experts.
+    - ``spread:<pct>:<h>``: as ``hot`` with ``h >= K``, but the hot experts are ``h`` random experts (seed 0), so they
+      spread over the ranks as a trained router's popular experts do.
     - ``zipf:<s>``: experts drawn without replacement with probability ``∝ (j+1)^-s`` over a random permutation.
     """
     gen = torch.Generator().manual_seed(seed * 1000003 + rank)
@@ -26,6 +28,14 @@ def make_routing(
     kind, *args = scenario.split(":")
     if kind == "balanced":
         idx = (i * top_k + j) % num_experts
+    elif kind == "spread":
+        pct, h = float(args[0]), int(args[1])
+        perm = torch.randperm(num_experts, generator=torch.Generator().manual_seed(seed))
+        hot_experts, cold_experts = perm[:h], perm[h:]
+        local = i - first
+        hot = hot_experts[(local * top_k + j) % h]
+        cold = cold_experts[(i * top_k + j) % (num_experts - h)]
+        idx = torch.where(local < int(num_tokens * pct / 100), hot, cold)
     elif kind in ("hot", "orig"):
         pct, h = float(args[0]), int(args[1])
         num_hot = int(num_tokens * pct / 100)

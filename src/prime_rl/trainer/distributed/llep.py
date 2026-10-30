@@ -189,16 +189,14 @@ class ForeignSlots:
             push_early_max_slots=early_max_slots,
         )
 
-    def push_async(self, foreign: torch.Tensor, locals: list[torch.Tensor], num_blocks: int = 16) -> list[torch.Tensor]:
-        """Start pushing this rank's spilled experts on a side stream and return this rank's foreign weights.
-
-        Consumers must wait for ``ready[f] >= epoch`` before reading slot ``f``. The caller orders this after a
-        collective over the group that follows every peer's last read of its slots (the routing all-gather)."""
+    def push_async(self, foreign: torch.Tensor, locals: list[torch.Tensor], num_blocks: int = 16) -> dict:
+        """Push this rank's spilled experts from a side-stream kernel on ``num_blocks`` SMs, after a barrier (nothing
+        else orders it after the peers' last reads of their slots); returns the consuming kernel's keyword
+        arguments, whose foreign weight loads wait on the ready flags. Call ``join_push`` after that kernel."""
+        self.barrier()
         self.epoch.add_(1)
         self.num_pushes += 1
-        main = torch.cuda.current_stream()
-        self.push_stream.wait_stream(main)
-        locals = [local.contiguous() for local in locals]
+        self.push_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.push_stream):
             _kernels().push_experts(
                 foreign,
@@ -214,7 +212,12 @@ class ForeignSlots:
             )
         for tensor in (foreign, *locals):
             tensor.record_stream(self.push_stream)
-        return [slots.buffer for slots in self.weights]
+        return dict(
+            foreign_l1_weights=self.weights[0].buffer,
+            foreign_l2_weights=self.weights[1].buffer,
+            foreign_ready=self.ready.buffer,
+            foreign_epoch=self.epoch,
+        )
 
     def join_push(self) -> None:
         torch.cuda.current_stream().wait_stream(self.push_stream)

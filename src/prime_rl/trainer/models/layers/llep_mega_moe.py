@@ -48,9 +48,11 @@ class _LLEPMegaState:
         self.options = options
         experts_per_rank = num_experts // num_ranks
         num_virtual = num_ranks * (experts_per_rank + options.max_foreign)
-        # bf16 stages both directions in the same layout, so one buffer serves forward and backward
+        # bf16 stages both directions in the same layout, so one buffer serves forward and backward. The plan bounds
+        # the routes each rank receives, so the pools are sized for that bound instead of every rank's routes.
+        max_recv_routes = int(options.max_recv * max_tokens_per_rank * top_k)
         self.buffer = build_mega_moe_buffers(
-            group, num_virtual, max_tokens_per_rank, top_k, hidden, intermediate_hidden, "bf16"
+            group, num_virtual, max_tokens_per_rank, top_k, hidden, intermediate_hidden, "bf16", max_recv_routes
         ).forward
         self.slots = ForeignSlots(
             group, options.max_foreign, [(2 * intermediate_hidden, hidden), (hidden, intermediate_hidden)], torch.bfloat16
@@ -130,9 +132,9 @@ def llep_mega_moe_backward_op(
     down = down_proj.to(torch.bfloat16).contiguous()
     if int(push_id) == slots.num_pushes:
         # Nothing pushed since this forward (e.g. it was just recomputed under activation checkpointing)
-        foreign_gate_up, foreign_down = (weight.buffer for weight in slots.weights)
+        foreign_weights = dict(foreign_l1_weights=slots.weights[0].buffer, foreign_l2_weights=slots.weights[1].buffer)
     else:
-        foreign_gate_up, foreign_down = slots.push(foreign, [gate_up, down], num_blocks=128)
+        foreign_weights = slots.push_async(foreign, [gate_up, down])
     x_bf16 = x.to(torch.bfloat16).contiguous()
     _stage_inputs(state.buffer, x_bf16, vids, topk_weights.to(torch.float32))
     dw_dtype = gate_up_proj.dtype if gate_up_proj.dtype in (torch.bfloat16, torch.float32) else torch.float32
@@ -154,14 +156,14 @@ def llep_mega_moe_backward_op(
             down,
             state.buffer,
             activation_clamp=activation_clamp,
-            foreign_l1_weights=foreign_gate_up,
-            foreign_l2_weights=foreign_down,
+            **foreign_weights,
             foreign_dw1_weights=foreign_dw1,
             foreign_dw2_weights=foreign_dw2,
             spill_dw1_weights=spill_dw1,
             spill_dw2_weights=spill_dw2,
             spill_slots=spill_slots,
         )
+    slots.join_push()
     slots.gather_grads(foreign, spill_slots, [dw1, dw2], spills)
     return dx.to(x.dtype), dtopk, dw1.to(gate_up_proj.dtype), dw2.to(down_proj.dtype)
 

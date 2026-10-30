@@ -97,7 +97,6 @@ def method_llep_torch_mxfp8(ctx, x, scores, topk):
     foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
     gate_up = torch.cat([ctx.gate_up, foreign_gate_up])
     down = torch.cat([ctx.down, foreign_down])
-    ctx.last_plan = plan
     return ctx.cache["llep_mxfp8_dispatcher"].run(
         x, scores, plan.vids, lambda xr, n: expert_ffn(xr, n, gate_up, down, ctx.limit), score_before_experts=False
     )
@@ -129,7 +128,6 @@ def method_llep_torch(ctx, x, scores, topk):
     foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
     gate_up = torch.cat([ctx.gate_up, foreign_gate_up])
     down = torch.cat([ctx.down, foreign_down])
-    ctx.last_plan = plan
     return ctx.cache["llep_dispatcher"].run(
         x,
         scores,
@@ -199,92 +197,7 @@ def method_llep_mega_cat(ctx, x, scores, topk):
         down_proj=torch.cat([ctx.down, foreign_down]),
         activation=ClampedSilu(ctx.limit),
     )
-    ctx.last_plan = plan
     return ctx.cache["llep_mega"](experts, x, scores, plan.vids)
-
-
-def method_llep_mega_sidepush(ctx, x, scores, topk):
-    """Mega MoE over the virtual experts: native weights read in place, foreign weights pushed on a side stream
-    while the kernel runs, each foreign expert starting once its ready flag is set."""
-    import deep_gemm
-
-    from prime_rl.trainer.models.layers.mega_moe import (
-        _deep_gemm_num_sms,
-        _stage_inputs,
-        build_mega_moe_buffers,
-        reserve_sms_for_comm,
-    )
-
-    slots = _ensure_slots(ctx)
-    if "llep_mega_buffer" not in ctx.cache:
-        num_virtual = ctx.world * (ctx.experts_per_rank + ctx.options.max_foreign)
-        buffers = build_mega_moe_buffers(
-            ctx.group, num_virtual, ctx.tokens_per_rank, ctx.top_k, ctx.hidden, ctx.intermediate, "bf16"
-        )
-        ctx.cache["llep_mega_buffer"] = buffers.forward
-        ctx.cache["llep_mega_sms"] = reserve_sms_for_comm(16, 2)
-    buffer = ctx.cache["llep_mega_buffer"]
-    plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
-    foreign_gate_up, foreign_down = slots.push_async(plan.foreign, [ctx.gate_up, ctx.down])
-    _stage_inputs(buffer, x, plan.vids, scores)
-    y = torch.empty_like(x)
-    with _deep_gemm_num_sms(ctx.cache["llep_mega_sms"]):
-        deep_gemm.bf16_mega_moe(
-            y,
-            ctx.gate_up,
-            ctx.down,
-            buffer,
-            activation_clamp=ctx.limit,
-            foreign_l1_weights=foreign_gate_up,
-            foreign_l2_weights=foreign_down,
-            foreign_ready=slots.ready.buffer,
-            foreign_epoch=slots.epoch,
-        )
-    slots.join_push()
-    ctx.last_plan = plan
-    return y
-
-
-def _experts(ctx):
-    from prime_rl.trainer.models.layers.activations import ClampedSilu
-
-    return types.SimpleNamespace(
-        gate_up_proj=ctx.gate_up, gate_proj=None, up_proj=None, down_proj=ctx.down, activation=ClampedSilu(ctx.limit)
-    )
-
-
-def method_mega_ag(ctx, x, scores, topk):
-    """Mega MoE through prime-rl's autograd op (forward + backward kernels)."""
-    from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm
-
-    if "mega_ag" not in ctx.cache:
-        ctx.cache["mega_ag"] = MegaMoEExpertCompute(
-            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
-            reserve_sms_for_comm(16, 2),
-        )
-    return ctx.cache["mega_ag"](_experts(ctx), x, scores, topk)
-
-
-def method_llep_mega_ag(ctx, x, scores, topk):
-    """LLEP on Mega MoE through its autograd op."""
-    from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
-    from prime_rl.trainer.models.layers.mega_moe import reserve_sms_for_comm
-
-    if "llep_mega_ag" not in ctx.cache:
-        ctx.cache["llep_mega_ag"] = LLEPMegaMoEExpertCompute(
-            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
-            reserve_sms_for_comm(16, 2), ctx.options,
-        )
-    return ctx.cache["llep_mega_ag"](_experts(ctx), x, scores, topk)
-
-
-def method_llep_mega_ag_repush(ctx, x, scores, topk):
-    """As `llep_mega_ag`, with the slots marked stale after the forward, as when other layers run in between."""
-    from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
-
-    y = method_llep_mega_ag(ctx, x, scores, topk)
-    _STATES[ctx.cache["llep_mega_ag"].state_key].slots.num_pushes += 1
-    return y
 
 
 def method_llep_mega(ctx, x, scores, topk):
@@ -364,7 +277,6 @@ METHODS = {
     "llep_orig": method_llep_orig,
     "llep_mega_cat": method_llep_mega_cat,
     "llep_mega": method_llep_mega,
-    "llep_mega_sidepush": method_llep_mega_sidepush,
     "mega_ag": method_mega_ag,
     "llep_mega_ag": method_llep_mega_ag,
     "llep_mega_ag_repush": method_llep_mega_ag_repush,
@@ -388,8 +300,6 @@ def static_bytes(ctx, name: str) -> int:
     if name in ("llep_mega", "llep_mega_ag", "llep_mega_ag_repush"):
         state = _STATES[cache["llep_mega_ag"].state_key]
         return state.buffer.buffer.nbytes + sum(p.buffer.nbytes for p in state.slots.weights + state.slots.grads)
-    if name == "llep_mega_sidepush":
-        return cache["llep_mega_buffer"].buffer.nbytes + slots_bytes
     if name == "llep_mega_cat":
         _, buffers, _ = _BUFFER_REGISTRY[cache["llep_mega"].buffer_key]
         return buffers.backward.buffer.nbytes + slots_bytes
@@ -510,10 +420,11 @@ def main() -> None:
                     err = torch.tensor(rel_err(out.reshape(x.shape), reference), device="cuda", dtype=torch.float64)
                     dist.all_reduce(err, op=dist.ReduceOp.MAX)
                     row["rel_err"] = err.item()
-            if name.startswith("llep") and name != "llep_orig" and hasattr(ctx, "last_plan"):
-                load = ctx.last_plan.rank_load.float()
+            if name.startswith("llep") and name != "llep_orig":
+                plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
+                load = plan.rank_load.float()
                 row["llep_rank_imbalance"] = (load.max() / load.mean()).item()
-                row["num_foreign"] = int((ctx.last_plan.foreign >= 0).sum())
+                row["num_foreign"] = int((plan.foreign >= 0).sum())
             results.append(row)
             if rank == 0:
                 print(json.dumps(row), flush=True)

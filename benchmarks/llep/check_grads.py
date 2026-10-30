@@ -73,6 +73,7 @@ def main() -> None:
     parser.add_argument("--intermediate", type=int, default=2048)
     parser.add_argument("--limit", type=float, default=10.0)
     parser.add_argument("--scenarios", default="balanced,hot:50:4,hot:95:16,hot:95:1,zipf:1.2")
+    parser.add_argument("--repush", action="store_true", help="mark LLEP's slots stale between forward and backward")
     args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -110,6 +111,10 @@ def main() -> None:
             x = x0.clone().requires_grad_()
             scores = scores0.clone().requires_grad_()
             y = compute(experts, x, scores, topk)
+            if args.repush and name == "llep_mega":
+                from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
+
+                _STATES[compute.state_key].slots.num_pushes += 1
             y.backward(dy)
             results[name] = (y.detach(), x.grad, scores.grad, gate_up.grad, down.grad)
         for name, (y, dx, ds, dw1, dw2) in results.items():
