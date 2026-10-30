@@ -73,6 +73,21 @@ def method_ep(ctx, x, scores, topk):
     )
 
 
+def method_deepep(ctx, x, scores, topk):
+    from prime_rl.trainer.distributed.deepep import DeepEPTokenDispatcher
+
+    if "deepep" not in ctx.cache:
+        ctx.cache["deepep"] = DeepEPTokenDispatcher(
+            num_experts=ctx.num_experts, token_group_alignment=8, group=ctx.group, num_sms=20, token_chunk_size=None
+        )
+    dispatcher = ctx.cache["deepep"]
+    out = dispatcher.run(
+        x, scores, topk, lambda xr, n: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit), score_before_experts=False
+    )
+    dispatcher.synchronize()
+    return out
+
+
 def method_llep_torch(ctx, x, scores, topk):
     """GPU plan, NVLink weight push, then standard torch EP over the virtual experts (host-synced a2a)."""
     options = ctx.options
@@ -158,7 +173,7 @@ def method_llep_mega_cat(ctx, x, scores, topk):
     return ctx.cache["llep_mega"](experts, x, scores, plan.vids)
 
 
-def method_llep_mega(ctx, x, scores, topk):
+def method_llep_mega_sidepush(ctx, x, scores, topk):
     """Mega MoE over the virtual experts: native weights read in place, foreign weights pushed on a side stream
     while the kernel runs, each foreign expert starting once its ready flag is set."""
     import deep_gemm
@@ -242,6 +257,12 @@ def method_llep_mega_ag_repush(ctx, x, scores, topk):
     return y
 
 
+def method_llep_mega(ctx, x, scores, topk):
+    """LLEP on Mega MoE through the prime-rl op: the kernel pushes the foreign weights itself."""
+    with torch.no_grad():
+        return method_llep_mega_ag(ctx, x, scores, topk)
+
+
 def method_llep_orig(ctx, x, scores, topk):
     """The LeastLoadedEP reference implementation, with its expert MLP swapped for the DSv4 one."""
     if "orig" not in ctx.cache:
@@ -305,15 +326,48 @@ def method_llep_orig(ctx, x, scores, topk):
 
 METHODS = {
     "ep": method_ep,
+    "deepep": method_deepep,
     "llep_torch": method_llep_torch,
     "mega": method_mega,
     "llep_orig": method_llep_orig,
     "llep_mega_cat": method_llep_mega_cat,
     "llep_mega": method_llep_mega,
+    "llep_mega_sidepush": method_llep_mega_sidepush,
     "mega_ag": method_mega_ag,
     "llep_mega_ag": method_llep_mega_ag,
     "llep_mega_ag_repush": method_llep_mega_ag_repush,
 }
+
+
+def static_bytes(ctx, name: str) -> int:
+    """Buffers outside the caching allocator a method keeps across calls (symmetric memory, DeepEP)."""
+    from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
+    from prime_rl.trainer.models.layers.mega_moe import _BUFFER_REGISTRY
+
+    cache = ctx.cache
+    slots_bytes = 0
+    if "slots" in cache:
+        slots = cache["slots"]
+        slots_bytes = sum(part.buffer.nbytes for part in slots.weights + slots.grads)
+    if name in ("mega", "mega_ag"):
+        key = "mega" if name == "mega" else "mega_ag"
+        _, buffers, _ = _BUFFER_REGISTRY[cache[key].buffer_key]
+        return buffers.backward.buffer.nbytes
+    if name in ("llep_mega", "llep_mega_ag", "llep_mega_ag_repush"):
+        state = _STATES[cache["llep_mega_ag"].state_key]
+        return state.buffer.buffer.nbytes + sum(p.buffer.nbytes for p in state.slots.weights + state.slots.grads)
+    if name == "llep_mega_sidepush":
+        return cache["llep_mega_buffer"].buffer.nbytes + slots_bytes
+    if name == "llep_mega_cat":
+        _, buffers, _ = _BUFFER_REGISTRY[cache["llep_mega"].buffer_key]
+        return buffers.backward.buffer.nbytes + slots_bytes
+    if name == "llep_torch":
+        return slots_bytes
+    if name == "deepep":
+        from prime_rl.trainer.distributed import deepep
+
+        return deepep._buffer.num_nvl_bytes + deepep._buffer.num_rdma_bytes
+    return 0
 
 
 def timed(fn, warmup: int, iters: int) -> list[float]:
@@ -416,6 +470,8 @@ def main() -> None:
             t = torch.tensor(sorted(times)[len(times) // 2], dtype=torch.float64, device="cuda")
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
             row = {"scenario": scenario, "method": name, "ms": t.item(), "peak_gib": gib(peak.item()), "error": error, **metrics}
+            if error is None:
+                row["static_gib"] = gib(static_bytes(ctx, name))
             if out is not None:
                 outputs[name] = out.reshape(x.shape)
                 if reference is not None:

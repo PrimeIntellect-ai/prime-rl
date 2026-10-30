@@ -77,10 +77,11 @@ def llep_mega_moe_forward_op(
     state = _STATES[state_key]
     plan = plan_routes(topk_idx, state.num_experts, state.group, state.options)
     gate_up_proj, down_proj = gate_up_proj.to(torch.bfloat16).contiguous(), down_proj.to(torch.bfloat16).contiguous()
-    foreign_gate_up, foreign_down = state.slots.push_async(plan.foreign, [gate_up_proj, down_proj])
     x_bf16 = x.to(torch.bfloat16).contiguous()
     _stage_inputs(state.buffer, x_bf16, plan.vids, topk_weights.to(torch.float32))
     y = torch.empty_like(x_bf16)
+    # The kernel's dispatch warps push this rank's spilled experts once their token pulls are done, and each foreign
+    # expert's GEMMs start as soon as its weights have landed
     with _deep_gemm_num_sms(state.num_sms):
         deep_gemm.bf16_mega_moe(
             y,
@@ -88,10 +89,7 @@ def llep_mega_moe_forward_op(
             down_proj,
             state.buffer,
             activation_clamp=activation_clamp,
-            foreign_l1_weights=foreign_gate_up,
-            foreign_l2_weights=foreign_down,
-            foreign_ready=state.slots.ready.buffer,
-            foreign_epoch=state.slots.epoch,
+            **state.slots.kernel_push_args(plan.foreign, [gate_up_proj, down_proj]),
         )
     state.slots.join_push()
     push_id = torch.tensor([state.slots.num_pushes], dtype=torch.int64)
@@ -142,7 +140,8 @@ def llep_mega_moe_backward_op(
     dw2 = torch.empty(down.shape, dtype=dw_dtype, device=x.device)
     dtopk = torch.empty(topk_weights.shape, dtype=torch.float32, device=x.device)
     foreign_dw1, foreign_dw2 = (grad.buffer for grad in slots.grads)
-    assert foreign_dw1.dtype == dw_dtype, "foreign gradient slots must match the expert gradient dtype"
+    spill_slots = slots.spill_slots(foreign, gate_up.shape[0])
+    spill_dw1, spill_dw2 = spills = slots.new_spills()
     with _deep_gemm_num_sms(state.num_sms):
         deep_gemm.bf16_mega_moe_backward(
             dx,
@@ -158,8 +157,11 @@ def llep_mega_moe_backward_op(
             foreign_l2_weights=foreign_down,
             foreign_dw1_weights=foreign_dw1,
             foreign_dw2_weights=foreign_dw2,
+            spill_dw1_weights=spill_dw1,
+            spill_dw2_weights=spill_dw2,
+            spill_slots=spill_slots,
         )
-    slots.gather_grads(foreign, [dw1, dw2])
+    slots.gather_grads(foreign, spill_slots, [dw1, dw2], spills)
     return dx.to(x.dtype), dtopk, dw1.to(gate_up_proj.dtype), dw2.to(down_proj.dtype)
 
 
