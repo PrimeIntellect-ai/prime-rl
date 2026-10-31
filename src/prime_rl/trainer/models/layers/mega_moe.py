@@ -133,20 +133,17 @@ def build_mega_moe_buffers(
     hidden: int,
     intermediate_hidden: int,
     precision: MegaMoePrecision,
-    num_max_recv_routes: int = 0,
 ) -> MegaMoeBuffers:
-    """``num_max_recv_routes`` bounds the routes one rank receives (0: all ranks' routes, the worst case)."""
     import deep_gemm
 
     check_mega_moe_dims(hidden, intermediate_hidden)
     args = (group, num_experts, num_max_tokens_per_rank, top_k, hidden, intermediate_hidden)
     forward_mma_type, backward_mma_type = _STAGING_MMA_TYPES[precision]
-    bound = {"num_max_recv_routes": num_max_recv_routes} if num_max_recv_routes else {}
-    backward = deep_gemm.SymmBuffer(*args, mma_type=backward_mma_type, **bound)
+    backward = deep_gemm.SymmBuffer(*args, mma_type=backward_mma_type)
     if forward_mma_type == backward_mma_type:
         return MegaMoeBuffers(forward=backward, backward=backward)
     # Both directions restage their inputs on every call, so the forward layout can view the backward's allocation instead of allocating a second symmetric buffer
-    forward = deep_gemm.SymmBuffer(*args, mma_type=forward_mma_type, base=backward, **bound)
+    forward = deep_gemm.SymmBuffer(*args, mma_type=forward_mma_type, base=backward)
     return MegaMoeBuffers(forward=forward, backward=backward)
 
 

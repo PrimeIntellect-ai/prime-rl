@@ -131,7 +131,12 @@ class LLEPMegaMoEExpertCompute:
             raise RuntimeError(
                 "LLEP Mega MoE needs an SM90 GPU and the prime-mega-moe `deep_gemm` build with LLEP support."
             )
-        from deep_gemm.llep import LLEPMegaMoE, LLEPOptions
+        try:
+            from deep_gemm.llep import LLEPMegaMoE, LLEPOptions
+        except ImportError as error:
+            raise RuntimeError(
+                "LLEP needs a prime-mega-moe `deep_gemm` build with LLEP support (`deep_gemm.llep`)."
+            ) from error
 
         check_mega_moe_dims(hidden, intermediate_hidden)
         self.num_experts = num_experts
