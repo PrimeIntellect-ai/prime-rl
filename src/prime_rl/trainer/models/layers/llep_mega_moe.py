@@ -55,33 +55,56 @@ class _LLEPMegaState:
             group, num_virtual, max_tokens_per_rank, top_k, hidden, intermediate_hidden, "bf16", max_recv_routes
         ).forward
         self.slots = ForeignSlots(
-            group, options.max_foreign, [(2 * intermediate_hidden, hidden), (hidden, intermediate_hidden)], torch.bfloat16
+            group,
+            options.max_foreign,
+            [(2 * intermediate_hidden, hidden), (hidden, intermediate_hidden)],
+            torch.bfloat16,
         )
         self.exchange = CountsExchange(group, num_experts)
+        self.num_plans = 0
 
 
 _STATES: dict[int, _LLEPMegaState] = {}
 
 
+@torch.library.custom_op("prime_rl::llep_plan", mutates_args=())
+def llep_plan_op(topk_idx: torch.Tensor, state_key: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The virtual expert of each route, the foreign table and a (host) id of the plan. Planning is its own op so
+    that a compiled backward under activation checkpointing recomputes only the plan, not the expert compute."""
+    state = _STATES[state_key]
+    plan = plan_routes(topk_idx, state.num_experts, state.group, state.options, state.exchange)
+    state.num_plans += 1
+    return plan.vids, plan.foreign, torch.tensor([state.num_plans], dtype=torch.int64)
+
+
+@llep_plan_op.register_fake
+def _llep_plan_fake(topk_idx, state_key):
+    state = _STATES[state_key]
+    return (
+        torch.empty_like(topk_idx, dtype=torch.int64),
+        topk_idx.new_empty((state.group.size(), state.options.max_foreign), dtype=torch.int32),
+        torch.empty(1, dtype=torch.int64),
+    )
+
+
 @torch.library.custom_op("prime_rl::llep_mega_moe_forward", mutates_args=())
 def llep_mega_moe_forward_op(
     x: torch.Tensor,
-    topk_idx: torch.Tensor,
+    vids: torch.Tensor,
+    foreign: torch.Tensor,
+    plan_id: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
     state_key: int,
     activation_clamp: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns the output, and for the backward the virtual expert of each route, the foreign table and the
-    (host) id of the weight push, which tells the backward whether the slots still hold these foreign experts."""
+) -> torch.Tensor:
     import deep_gemm
 
     state = _STATES[state_key]
-    plan = plan_routes(topk_idx, state.num_experts, state.group, state.options, state.exchange)
     gate_up_proj, down_proj = gate_up_proj.to(torch.bfloat16).contiguous(), down_proj.to(torch.bfloat16).contiguous()
     x_bf16 = x.to(torch.bfloat16).contiguous()
-    _stage_inputs(state.buffer, x_bf16, plan.vids, topk_weights.to(torch.float32))
+    _stage_inputs(state.buffer, x_bf16, vids, topk_weights.to(torch.float32))
     y = torch.empty_like(x_bf16)
     # The kernel's dispatch warps push this rank's spilled experts once their token pulls are done, and each foreign
     # expert's GEMMs start as soon as its weights have landed
@@ -92,23 +115,17 @@ def llep_mega_moe_forward_op(
             down_proj,
             state.buffer,
             activation_clamp=activation_clamp,
-            **state.slots.kernel_push_args(plan.foreign, [gate_up_proj, down_proj]),
+            **state.slots.kernel_push_args(foreign, [gate_up_proj, down_proj], int(plan_id)),
         )
     state.slots.join_push()
-    push_id = torch.tensor([state.slots.num_pushes], dtype=torch.int64)
-    return y.to(x.dtype), plan.vids, plan.foreign, push_id
+    return y.to(x.dtype)
 
 
 @llep_mega_moe_forward_op.register_fake
-def _llep_mega_moe_forward_fake(x, topk_idx, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None):
-    num_ranks = _STATES[state_key].group.size()
-    max_foreign = _STATES[state_key].options.max_foreign
-    return (
-        torch.empty_like(x),
-        torch.empty_like(topk_idx, dtype=torch.int64),
-        topk_idx.new_empty((num_ranks, max_foreign), dtype=torch.int32),
-        torch.empty(1, dtype=torch.int64),
-    )
+def _llep_mega_moe_forward_fake(
+    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None
+):
+    return torch.empty_like(x)
 
 
 @torch.library.custom_op("prime_rl::llep_mega_moe_backward", mutates_args=())
@@ -117,7 +134,7 @@ def llep_mega_moe_backward_op(
     x: torch.Tensor,
     vids: torch.Tensor,
     foreign: torch.Tensor,
-    push_id: torch.Tensor,
+    plan_id: torch.Tensor,
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
@@ -130,11 +147,11 @@ def llep_mega_moe_backward_op(
     slots = state.slots
     gate_up = gate_up_proj.to(torch.bfloat16).contiguous()
     down = down_proj.to(torch.bfloat16).contiguous()
-    if int(push_id) == slots.num_pushes:
-        # Nothing pushed since this forward (e.g. it was just recomputed under activation checkpointing)
+    if int(plan_id) == slots.plan_id:
+        # Nothing pushed since this call's forward (the last layer, or a forward recomputed by activation checkpointing)
         foreign_weights = dict(foreign_l1_weights=slots.weights[0].buffer, foreign_l2_weights=slots.weights[1].buffer)
     else:
-        foreign_weights = slots.push_async(foreign, [gate_up, down])
+        foreign_weights = slots.push_async(foreign, [gate_up, down], int(plan_id))
     x_bf16 = x.to(torch.bfloat16).contiguous()
     _stage_inputs(state.buffer, x_bf16, vids, topk_weights.to(torch.float32))
     dw_dtype = gate_up_proj.dtype if gate_up_proj.dtype in (torch.bfloat16, torch.float32) else torch.float32
@@ -170,7 +187,7 @@ def llep_mega_moe_backward_op(
 
 @llep_mega_moe_backward_op.register_fake
 def _llep_mega_moe_backward_fake(
-    dy, x, vids, foreign, push_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None
+    dy, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None
 ):
     return (
         torch.empty_like(x),
@@ -181,19 +198,18 @@ def _llep_mega_moe_backward_fake(
 
 
 def _setup_context(ctx, inputs, output) -> None:
-    x, topk_idx, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp = inputs
-    _, vids, foreign, push_id = output
-    ctx.save_for_backward(x, vids, foreign, push_id, topk_weights, gate_up_proj, down_proj)
+    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp = inputs
+    ctx.save_for_backward(x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj)
     ctx.state_key = state_key
     ctx.activation_clamp = activation_clamp
 
 
-def _backward(ctx, grad_y, _grad_vids, _grad_foreign, _grad_push_id):
-    x, vids, foreign, push_id, topk_weights, gate_up_proj, down_proj = ctx.saved_tensors
+def _backward(ctx, grad_y):
+    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj = ctx.saved_tensors
     dx, dtopk, dw1, dw2 = torch.ops.prime_rl.llep_mega_moe_backward(
-        grad_y, x, vids, foreign, push_id, topk_weights, gate_up_proj, down_proj, ctx.state_key, ctx.activation_clamp
+        grad_y, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, ctx.state_key, ctx.activation_clamp
     )
-    return dx, None, dtopk.to(topk_weights.dtype), dw1, dw2, None, None
+    return dx, None, None, None, dtopk.to(topk_weights.dtype), dw1, dw2, None, None
 
 
 llep_mega_moe_forward_op.register_autograd(_backward, setup_context=_setup_context)
@@ -214,7 +230,9 @@ class LLEPMegaMoEExpertCompute:
         options: LLEPConfig,
     ) -> None:
         if not mega_moe_available("bf16") or torch.cuda.get_device_capability()[0] != 9:
-            raise RuntimeError("LLEP Mega MoE needs an SM90 GPU and the prime-mega-moe `deep_gemm` build with LLEP support.")
+            raise RuntimeError(
+                "LLEP Mega MoE needs an SM90 GPU and the prime-mega-moe `deep_gemm` build with LLEP support."
+            )
         check_mega_moe_dims(hidden, intermediate_hidden)
         self.num_experts = num_experts
         self.top_k = top_k
@@ -240,7 +258,9 @@ class LLEPMegaMoEExpertCompute:
 
     def validate_top_k(self, top_k: int) -> None:
         if top_k != self.top_k:
-            raise ValueError(f"LLEP Mega MoE's buffers are sized for top_k={self.top_k}; got a router with top_k={top_k}.")
+            raise ValueError(
+                f"LLEP Mega MoE's buffers are sized for top_k={self.top_k}; got a router with top_k={top_k}."
+            )
 
     def destroy(self) -> None:
         _STATES.pop(self.state_key).buffer.destroy()
@@ -258,13 +278,15 @@ class LLEPMegaMoEExpertCompute:
             gate_up_proj = to_local(experts.gate_up_proj)
         else:
             gate_up_proj = torch.cat([to_local(experts.gate_proj), to_local(experts.up_proj)], dim=1)
-        y, _, _, _ = torch.ops.prime_rl.llep_mega_moe_forward(
+        vids, foreign, plan_id = torch.ops.prime_rl.llep_plan(selected_experts_indices.to(torch.int64), self.state_key)
+        return torch.ops.prime_rl.llep_mega_moe_forward(
             x,
-            selected_experts_indices.to(torch.int64),
+            vids,
+            foreign,
+            plan_id,
             top_scores.to(torch.float32),
             gate_up_proj,
             to_local(experts.down_proj),
             self.state_key,
             _activation_clamp(experts.activation),
         )
-        return y

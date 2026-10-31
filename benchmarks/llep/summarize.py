@@ -1,6 +1,6 @@
 """Markdown tables from bench_llep.py JSON lines: one table per (world, tokens per rank).
 
-    python benchmarks/llep/summarize.py results.jsonl --baseline mega --target llep_mega
+python benchmarks/llep/summarize.py results.jsonl --baseline mega --target llep_mega
 """
 
 import argparse
@@ -31,7 +31,12 @@ def main() -> None:
         print("|" + "---|" * len(header))
         for scenario, per in scenarios.items():
             any_row = next(iter(per.values()))
-            cells = [scenario, f"{any_row['max_vio']:.2f}", f"{any_row['max_vio_raw']:.2f}", f"{any_row['rank_imbalance']:.2f}"]
+            cells = [
+                scenario,
+                f"{any_row['max_vio']:.2f}",
+                f"{any_row['max_vio_raw']:.2f}",
+                f"{any_row['rank_imbalance']:.2f}",
+            ]
             for method in methods:
                 row = per.get(method)
                 if row is None:

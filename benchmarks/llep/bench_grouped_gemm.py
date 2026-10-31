@@ -71,7 +71,9 @@ def main() -> None:
 
         align = deep_gemm.get_mk_alignment_for_contiguous_layout()
         padded = [(int(c) + align - 1) // align * align for c in counts]
-        layout = torch.cat([torch.where(torch.arange(p) < c, e, -1).int() for e, (p, c) in enumerate(zip(padded, counts))]).cuda()
+        layout = torch.cat(
+            [torch.where(torch.arange(p) < c, e, -1).int() for e, (p, c) in enumerate(zip(padded, counts))]
+        ).cuda()
         xp = torch.zeros(sum(padded), H, device="cuda", dtype=torch.bfloat16)
         h1 = torch.empty(sum(padded), 2 * I, device="cuda", dtype=torch.bfloat16)
         h2 = torch.empty(sum(padded), H, device="cuda", dtype=torch.bfloat16)

@@ -34,7 +34,9 @@ def build_layers(config, num_layers, rank, world, compute):
         per_rank = moe.experts.num_experts // world
         for name in ("gate_up_proj", "down_proj"):
             full = getattr(moe.experts, name)
-            setattr(moe.experts, name, torch.nn.Parameter(full[rank * per_rank : (rank + 1) * per_rank].detach().clone()))
+            setattr(
+                moe.experts, name, torch.nn.Parameter(full[rank * per_rank : (rank + 1) * per_rank].detach().clone())
+            )
         moe.experts.set_compute(compute)
         moe.set_token_dispatcher(FusedTokenDispatcher())
         moe.to(torch.bfloat16)
@@ -113,17 +115,25 @@ def main() -> None:
         x_again = x0.clone().requires_grad_()
         y_again = fns["mega"](stacks["mega"], x_again, dy)
         flags = torch.tensor(
-            [float(torch.equal(mega[0], llep[0])), float(torch.equal(mega[1], llep[1])),
-             float(torch.equal(mega[0], y_again)), float(torch.equal(mega[1], x_again.grad))], device="cuda")
+            [
+                float(torch.equal(mega[0], llep[0])),
+                float(torch.equal(mega[1], llep[1])),
+                float(torch.equal(mega[0], y_again)),
+                float(torch.equal(mega[1], x_again.grad)),
+            ],
+            device="cuda",
+        )
         dist.all_reduce(flags, op=dist.ReduceOp.MIN)
         dw_err = max(((a.float() - b.float()).norm() / b.float().norm()).item() for a, b in zip(llep[2], mega[2]))
         dw_err = torch.tensor(dw_err, device="cuda")
         dist.all_reduce(dw_err, op=dist.ReduceOp.MAX)
         if rank == 0:
-            print(f"bias={bias:4.1f} rank_imbalance={(rank_load.max() / rank_load.mean()).item():.2f} "
-                  f"mega={mega[3]:.1f}ms llep={llep[3]:.1f}ms llep==mega y={bool(flags[0])} dx={bool(flags[1])} "
-                  f"mega==mega y={bool(flags[2])} dx={bool(flags[3])} dW rel={dw_err.item():.2e}",
-                  flush=True)
+            print(
+                f"bias={bias:4.1f} rank_imbalance={(rank_load.max() / rank_load.mean()).item():.2f} "
+                f"mega={mega[3]:.1f}ms llep={llep[3]:.1f}ms llep==mega y={bool(flags[0])} dx={bool(flags[1])} "
+                f"mega==mega y={bool(flags[2])} dx={bool(flags[3])} dW rel={dw_err.item():.2e}",
+                flush=True,
+            )
     if rank == 0 and args.compile:
         print("dynamo counters:", dict(dynamo_utils.counters["stats"]), dict(dynamo_utils.counters["recompiles"]))
     dist.barrier()

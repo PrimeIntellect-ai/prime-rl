@@ -214,7 +214,12 @@ def method_mega_ag(ctx, x, scores, topk):
 
     if "mega_ag" not in ctx.cache:
         ctx.cache["mega_ag"] = MegaMoEExpertCompute(
-            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
+            ctx.num_experts,
+            ctx.top_k,
+            ctx.hidden,
+            ctx.intermediate,
+            ctx.group,
+            ctx.tokens_per_rank,
             reserve_sms_for_comm(16, 2),
         )
     return ctx.cache["mega_ag"](_experts(ctx), x, scores, topk)
@@ -227,8 +232,14 @@ def method_llep_mega_ag(ctx, x, scores, topk):
 
     if "llep_mega_ag" not in ctx.cache:
         ctx.cache["llep_mega_ag"] = LLEPMegaMoEExpertCompute(
-            ctx.num_experts, ctx.top_k, ctx.hidden, ctx.intermediate, ctx.group, ctx.tokens_per_rank,
-            reserve_sms_for_comm(16, 2), ctx.options,
+            ctx.num_experts,
+            ctx.top_k,
+            ctx.hidden,
+            ctx.intermediate,
+            ctx.group,
+            ctx.tokens_per_rank,
+            reserve_sms_for_comm(16, 2),
+            ctx.options,
         )
     return ctx.cache["llep_mega_ag"](_experts(ctx), x, scores, topk)
 
@@ -238,7 +249,7 @@ def method_llep_mega_ag_repush(ctx, x, scores, topk):
     from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
 
     y = method_llep_mega_ag(ctx, x, scores, topk)
-    _STATES[ctx.cache["llep_mega_ag"].state_key].slots.num_pushes += 1
+    _STATES[ctx.cache["llep_mega_ag"].state_key].slots.plan_id = None
     return y
 
 
@@ -259,9 +270,21 @@ def method_llep_orig(ctx, x, scores, topk):
         utils.set_moe_weight_transfer_group(dist.new_group(list(range(ctx.world))))
         limit = ctx.limit
 
-        def dsv4_ffn(hidden_states, router_indices_packed, experts_needed, ep_rank, num_local_experts,
-                     local_gate_up_proj, local_gate_up_proj_bias, local_down_proj, local_down_proj_bias,
-                     foreign_gate_up_stacked=None, foreign_down_stacked=None, foreign_expert_id_mapping=None, **_):
+        def dsv4_ffn(
+            hidden_states,
+            router_indices_packed,
+            experts_needed,
+            ep_rank,
+            num_local_experts,
+            local_gate_up_proj,
+            local_gate_up_proj_bias,
+            local_down_proj,
+            local_down_proj_bias,
+            foreign_gate_up_stacked=None,
+            foreign_down_stacked=None,
+            foreign_expert_id_mapping=None,
+            **_,
+        ):
             from common import clamped_swiglu
 
             num_tokens = hidden_states.shape[0]
@@ -398,14 +421,34 @@ def main() -> None:
     gen = torch.Generator(device="cuda")
     if args.check:
         gen.manual_seed(1234)
-        full_gate_up = torch.randn(args.num_experts, 2 * args.intermediate, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.02
-        full_down = torch.randn(args.num_experts, args.hidden, args.intermediate, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.02
+        full_gate_up = (
+            torch.randn(
+                args.num_experts, 2 * args.intermediate, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16
+            )
+            * 0.02
+        )
+        full_down = (
+            torch.randn(
+                args.num_experts, args.hidden, args.intermediate, device="cuda", generator=gen, dtype=torch.bfloat16
+            )
+            * 0.02
+        )
         ctx.gate_up = full_gate_up[rank * experts_per_rank : (rank + 1) * experts_per_rank].contiguous()
         ctx.down = full_down[rank * experts_per_rank : (rank + 1) * experts_per_rank].contiguous()
     else:
         gen.manual_seed(1234 + rank)
-        ctx.gate_up = torch.randn(experts_per_rank, 2 * args.intermediate, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.02
-        ctx.down = torch.randn(experts_per_rank, args.hidden, args.intermediate, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.02
+        ctx.gate_up = (
+            torch.randn(
+                experts_per_rank, 2 * args.intermediate, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16
+            )
+            * 0.02
+        )
+        ctx.down = (
+            torch.randn(
+                experts_per_rank, args.hidden, args.intermediate, device="cuda", generator=gen, dtype=torch.bfloat16
+            )
+            * 0.02
+        )
     gen.manual_seed(99 + rank)
     x = torch.randn(args.tokens_per_rank, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16)
     dy = torch.randn(args.tokens_per_rank, args.hidden, device="cuda", generator=gen, dtype=torch.bfloat16)
@@ -414,8 +457,11 @@ def main() -> None:
         ctx.down.requires_grad_()
 
     if rank == 0:
-        print(f"world={world} experts={args.num_experts} top_k={args.top_k} hidden={args.hidden} "
-              f"intermediate={args.intermediate} tokens/rank={args.tokens_per_rank} options={ctx.options}", flush=True)
+        print(
+            f"world={world} experts={args.num_experts} top_k={args.top_k} hidden={args.hidden} "
+            f"intermediate={args.intermediate} tokens/rank={args.tokens_per_rank} options={ctx.options}",
+            flush=True,
+        )
     results = []
     for scenario in args.scenarios.split(","):
         scores, topk = make_routing(scenario, args.tokens_per_rank, args.num_experts, args.top_k, rank, world)
@@ -453,7 +499,14 @@ def main() -> None:
             dist.all_reduce(peak, op=dist.ReduceOp.MAX)
             t = torch.tensor(sorted(times)[len(times) // 2], dtype=torch.float64, device="cuda")
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
-            row = {"scenario": scenario, "method": name, "ms": t.item(), "peak_gib": gib(peak.item()), "error": error, **metrics}
+            row = {
+                "scenario": scenario,
+                "method": name,
+                "ms": t.item(),
+                "peak_gib": gib(peak.item()),
+                "error": error,
+                **metrics,
+            }
             if error is None:
                 row["static_gib"] = gib(static_bytes(ctx, name))
             if out is not None:
@@ -479,7 +532,10 @@ def main() -> None:
     if rank == 0 and args.out:
         with open(args.out, "a") as f:
             for row in results:
-                f.write(json.dumps({**row, "tokens_per_rank": args.tokens_per_rank, "world": world, "time": time.time()}) + "\n")
+                f.write(
+                    json.dumps({**row, "tokens_per_rank": args.tokens_per_rank, "world": world, "time": time.time()})
+                    + "\n"
+                )
     dist.barrier()
     dist.destroy_process_group()
 

@@ -1,6 +1,6 @@
 """Forward and backward exactness of LLEP on Mega MoE against Mega MoE and an fp32 autograd reference.
 
-    torchrun --nproc_per_node=8 benchmarks/llep/check_grads.py --tokens-per-rank 4096
+torchrun --nproc_per_node=8 benchmarks/llep/check_grads.py --tokens-per-rank 4096
 """
 
 import argparse
@@ -84,7 +84,9 @@ def main() -> None:
     per_rank = args.num_experts // world
 
     gen = torch.Generator(device="cuda").manual_seed(1234 + rank)
-    local_gate_up = (torch.randn(per_rank, 2 * args.intermediate, args.hidden, device="cuda", generator=gen) * 0.02).bfloat16()
+    local_gate_up = (
+        torch.randn(per_rank, 2 * args.intermediate, args.hidden, device="cuda", generator=gen) * 0.02
+    ).bfloat16()
     local_down = (torch.randn(per_rank, args.hidden, args.intermediate, device="cuda", generator=gen) * 0.02).bfloat16()
     gen.manual_seed(99 + rank)
     x0 = torch.randn(args.tokens_per_rank, args.hidden, device="cuda", generator=gen).bfloat16()
@@ -92,10 +94,19 @@ def main() -> None:
 
     num_sms = reserve_sms_for_comm(16, 2)
     computes = {
-        "mega": MegaMoEExpertCompute(args.num_experts, args.top_k, args.hidden, args.intermediate, group,
-                                     args.tokens_per_rank, num_sms),
-        "llep_mega": LLEPMegaMoEExpertCompute(args.num_experts, args.top_k, args.hidden, args.intermediate, group,
-                                              args.tokens_per_rank, num_sms, LLEPConfig()),
+        "mega": MegaMoEExpertCompute(
+            args.num_experts, args.top_k, args.hidden, args.intermediate, group, args.tokens_per_rank, num_sms
+        ),
+        "llep_mega": LLEPMegaMoEExpertCompute(
+            args.num_experts,
+            args.top_k,
+            args.hidden,
+            args.intermediate,
+            group,
+            args.tokens_per_rank,
+            num_sms,
+            LLEPConfig(),
+        ),
     }
     for scenario in args.scenarios.split(","):
         scores0, topk = make_routing(scenario, args.tokens_per_rank, args.num_experts, args.top_k, rank, world)
@@ -106,28 +117,33 @@ def main() -> None:
         for name, compute in computes.items():
             gate_up = local_gate_up.clone().requires_grad_()
             down = local_down.clone().requires_grad_()
-            experts = types.SimpleNamespace(gate_up_proj=gate_up, gate_proj=None, up_proj=None, down_proj=down,
-                                            activation=ClampedSilu(args.limit))
+            experts = types.SimpleNamespace(
+                gate_up_proj=gate_up, gate_proj=None, up_proj=None, down_proj=down, activation=ClampedSilu(args.limit)
+            )
             x = x0.clone().requires_grad_()
             scores = scores0.clone().requires_grad_()
             y = compute(experts, x, scores, topk)
             if args.repush and name == "llep_mega":
                 from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
 
-                _STATES[compute.state_key].slots.num_pushes += 1
+                _STATES[compute.state_key].slots.plan_id = None
             y.backward(dy)
             results[name] = (y.detach(), x.grad, scores.grad, gate_up.grad, down.grad)
         for name, (y, dx, ds, dw1, dw2) in results.items():
-            line = (f"{scenario:10s} {name:10s} y={rel(y, yr):.4f} dx={rel(dx, dxr):.4f} "
-                    f"dscores={rel(ds, dsr):.4f} dw1={rel(dw1, ref_dw1):.4f} dw2={rel(dw2, ref_dw2):.4f}")
+            line = (
+                f"{scenario:10s} {name:10s} y={rel(y, yr):.4f} dx={rel(dx, dxr):.4f} "
+                f"dscores={rel(ds, dsr):.4f} dw1={rel(dw1, ref_dw1):.4f} dw2={rel(dw2, ref_dw2):.4f}"
+            )
             if rank == 0:
                 print(line, flush=True)
         mega, llep = results["mega"], results["llep_mega"]
         flags = [all_equal(a, b) for a, b in zip(mega, llep)]
         if rank == 0:
-            print(f"{scenario:10s} llep_mega == mega bitwise: y={flags[0]} dx={flags[1]} dscores={flags[2]} "
-                  f"dw1={flags[3]} dw2={flags[4]}; llep vs mega dw1={rel(llep[3], mega[3]):.2e} dw2={rel(llep[4], mega[4]):.2e}",
-                  flush=True)
+            print(
+                f"{scenario:10s} llep_mega == mega bitwise: y={flags[0]} dx={flags[1]} dscores={flags[2]} "
+                f"dw1={flags[3]} dw2={flags[4]}; llep vs mega dw1={rel(llep[3], mega[3]):.2e} dw2={rel(llep[4], mega[4]):.2e}",
+                flush=True,
+            )
         else:
             rel(llep[3], mega[3]), rel(llep[4], mega[4])
     dist.barrier()

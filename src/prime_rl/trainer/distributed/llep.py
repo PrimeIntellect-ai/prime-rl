@@ -115,8 +115,8 @@ class ForeignSlots:
         self.epoch = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.task_counters = torch.zeros(group.size() * max_foreign, dtype=torch.int32, device="cuda")
         self.push_stream = torch.cuda.Stream()
-        self.num_pushes = 0
-        """Host count of pushes, to tell whether the slots still hold a given call's foreign experts."""
+        self.plan_id: int | None = None
+        """Host id of the plan whose foreign experts the slots hold, so a backward can tell whether to push again."""
         self.barrier()
 
     def barrier(self) -> None:
@@ -125,7 +125,7 @@ class ForeignSlots:
     def push(self, foreign: torch.Tensor, locals: list[torch.Tensor], num_blocks: int = 32) -> list[torch.Tensor]:
         """Copy this rank's spilled experts into their helpers' slots; returns this rank's foreign weights."""
         experts_per_rank = locals[0].shape[0]
-        self.num_pushes += 1
+        self.plan_id = None
         self.barrier()
         _kernels().push_experts(
             foreign,
@@ -143,6 +143,7 @@ class ForeignSlots:
         self,
         foreign: torch.Tensor,
         locals: list[torch.Tensor],
+        plan_id: int,
         early_slots: int = 1,
         early_max_slots: int = 4,
         num_blocks: int = 16,
@@ -154,7 +155,7 @@ class ForeignSlots:
         ``num_blocks`` SMs, so helpers short of native work start early; a rank with more would only slow the token
         pulls it also serves. Call ``join_push`` after the kernel."""
         self.epoch.add_(1)
-        self.num_pushes += 1
+        self.plan_id = plan_id
         if early_slots > 0:
             main = torch.cuda.current_stream()
             self.push_stream.wait_stream(main)
@@ -189,13 +190,13 @@ class ForeignSlots:
             push_early_max_slots=early_max_slots,
         )
 
-    def push_async(self, foreign: torch.Tensor, locals: list[torch.Tensor], num_blocks: int = 16) -> dict:
+    def push_async(self, foreign: torch.Tensor, locals: list[torch.Tensor], plan_id: int, num_blocks: int = 16) -> dict:
         """Push this rank's spilled experts from a side-stream kernel on ``num_blocks`` SMs, after a barrier (nothing
         else orders it after the peers' last reads of their slots); returns the consuming kernel's keyword
         arguments, whose foreign weight loads wait on the ready flags. Call ``join_push`` after that kernel."""
         self.barrier()
         self.epoch.add_(1)
-        self.num_pushes += 1
+        self.plan_id = plan_id
         self.push_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.push_stream):
             _kernels().push_experts(
