@@ -30,7 +30,6 @@ from common import (  # noqa: E402
 )
 
 from prime_rl.configs.trainer import LLEPConfig
-from prime_rl.trainer.distributed.llep import ForeignSlots, plan_routes  # noqa: E402
 from prime_rl.trainer.distributed.token_dispatcher import TorchTokenDispatcher  # noqa: E402
 
 
@@ -86,23 +85,6 @@ def method_ep_mxfp8(ctx, x, scores, topk):
     )
 
 
-def method_llep_torch_mxfp8(ctx, x, scores, topk):
-    """LLEP over the virtual experts with MXFP8 dispatch transport; equal bit for bit to `ep_mxfp8`."""
-    from prime_rl.trainer.distributed.token_dispatcher import MXFP8TorchTokenDispatcher
-
-    slots = _ensure_slots(ctx)
-    if "llep_mxfp8_dispatcher" not in ctx.cache:
-        num_virtual = ctx.world * (ctx.experts_per_rank + ctx.options.max_foreign)
-        ctx.cache["llep_mxfp8_dispatcher"] = MXFP8TorchTokenDispatcher(num_virtual, ctx.top_k, 8, ctx.group)
-    plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
-    foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
-    gate_up = torch.cat([ctx.gate_up, foreign_gate_up])
-    down = torch.cat([ctx.down, foreign_down])
-    return ctx.cache["llep_mxfp8_dispatcher"].run(
-        x, scores, plan.vids, lambda xr, n: expert_ffn(xr, n, gate_up, down, ctx.limit), score_before_experts=False
-    )
-
-
 def method_deepep(ctx, x, scores, topk):
     from prime_rl.trainer.distributed.deepep import DeepEPTokenDispatcher
 
@@ -119,12 +101,14 @@ def method_deepep(ctx, x, scores, topk):
 
 
 def method_llep_torch(ctx, x, scores, topk):
-    """GPU plan, NVLink weight push, then standard torch EP over the virtual experts (host-synced a2a)."""
+    """LLEP over torch EP: the routes are remapped to virtual experts and run through standard torch EP."""
     options = ctx.options
     slots = _ensure_slots(ctx)
     if "llep_dispatcher" not in ctx.cache:
         num_virtual = ctx.world * (ctx.experts_per_rank + options.max_foreign)
         ctx.cache["llep_dispatcher"] = TorchTokenDispatcher(num_virtual, ctx.top_k, 8, ctx.group)
+    from deep_gemm.llep import plan_routes
+
     plan = plan_routes(topk, ctx.num_experts, ctx.group, options)
     foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
     gate_up = torch.cat([ctx.gate_up, foreign_gate_up])
@@ -163,6 +147,8 @@ def method_mega(ctx, x, scores, topk):
 
 
 def _ensure_slots(ctx):
+    from deep_gemm.llep import ForeignSlots
+
     if "slots" not in ctx.cache:
         ctx.cache["slots"] = ForeignSlots(
             ctx.group,
@@ -171,34 +157,6 @@ def _ensure_slots(ctx):
             ctx.gate_up.dtype,
         )
     return ctx.cache["slots"]
-
-
-def method_llep_mega_cat(ctx, x, scores, topk):
-    """Mega MoE over the virtual experts, with native and foreign weights concatenated every call."""
-    from prime_rl.trainer.models.layers.activations import ClampedSilu
-    from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm
-
-    slots = _ensure_slots(ctx)
-    if "llep_mega" not in ctx.cache:
-        ctx.cache["llep_mega"] = MegaMoEExpertCompute(
-            num_experts=ctx.world * (ctx.experts_per_rank + ctx.options.max_foreign),
-            top_k=ctx.top_k,
-            hidden=ctx.hidden,
-            intermediate_hidden=ctx.intermediate,
-            group=ctx.group,
-            max_tokens_per_rank=ctx.tokens_per_rank,
-            num_sms=reserve_sms_for_comm(16, 2),
-        )
-    plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
-    foreign_gate_up, foreign_down = slots.push(plan.foreign, [ctx.gate_up, ctx.down])
-    experts = types.SimpleNamespace(
-        gate_up_proj=torch.cat([ctx.gate_up, foreign_gate_up]),
-        gate_proj=None,
-        up_proj=None,
-        down_proj=torch.cat([ctx.down, foreign_down]),
-        activation=ClampedSilu(ctx.limit),
-    )
-    return ctx.cache["llep_mega"](experts, x, scores, plan.vids)
 
 
 def _experts(ctx):
@@ -255,93 +213,17 @@ def method_llep_mega_ag_repush(ctx, x, scores, topk):
 
 
 def method_llep_mega(ctx, x, scores, topk):
-    """LLEP on Mega MoE through the prime-rl op: the kernel pushes the foreign weights itself."""
+    """LLEP on Mega MoE through the prime-rl op, forward only."""
     with torch.no_grad():
         return method_llep_mega_ag(ctx, x, scores, topk)
-
-
-def method_llep_orig(ctx, x, scores, topk):
-    """The LeastLoadedEP reference implementation, with its expert MLP swapped for the DSv4 one."""
-    if "orig" not in ctx.cache:
-        os.environ.setdefault("MOE_ADAPTIVE_LPT_ROUTING_RATIO", str(ctx.options.lam))
-        sys.path.insert(0, os.path.expanduser("~/lib/LeastLoadedEP"))
-        from llep import gpt_oss_llep, utils
-
-        utils.set_ep_group(ctx.group)
-        utils.set_moe_weight_transfer_group(dist.new_group(list(range(ctx.world))))
-        limit = ctx.limit
-
-        def dsv4_ffn(
-            hidden_states,
-            router_indices_packed,
-            experts_needed,
-            ep_rank,
-            num_local_experts,
-            local_gate_up_proj,
-            local_gate_up_proj_bias,
-            local_down_proj,
-            local_down_proj_bias,
-            foreign_gate_up_stacked=None,
-            foreign_down_stacked=None,
-            foreign_expert_id_mapping=None,
-            **_,
-        ):
-            from common import clamped_swiglu
-
-            num_tokens = hidden_states.shape[0]
-            if num_tokens == 0:
-                return hidden_states.new_empty(0, hidden_states.shape[1])
-            native_start = ep_rank * num_local_experts
-            experts = experts_needed.tolist()
-            sorted_idx, perm = router_indices_packed.sort()
-            x_sorted = hidden_states[perm]
-            offsets = [0] + torch.bincount(sorted_idx.long(), minlength=len(experts)).cumsum(0).tolist()
-            out = torch.empty_like(x_sorted)
-            for packed, e in enumerate(experts):
-                start, end = offsets[packed], offsets[packed + 1]
-                if start == end:
-                    continue
-                if native_start <= e < native_start + num_local_experts:
-                    w1, w2 = local_gate_up_proj[e - native_start], local_down_proj[e - native_start]
-                else:
-                    slot = foreign_expert_id_mapping[e].item()
-                    w1, w2 = foreign_gate_up_stacked[slot], foreign_down_stacked[slot]
-                out[start:end] = clamped_swiglu(x_sorted[start:end] @ w1, limit) @ w2
-            return out[perm.argsort()]
-
-        gpt_oss_llep.llep_ffn_forward = dsv4_ffn
-        ctx.cache["orig"] = gpt_oss_llep
-        ctx.cache["orig_weights"] = (
-            ctx.gate_up.transpose(1, 2).contiguous(),
-            torch.zeros(ctx.experts_per_rank, 2 * ctx.intermediate, dtype=x.dtype, device=x.device),
-            ctx.down.transpose(1, 2).contiguous(),
-            torch.zeros(ctx.experts_per_rank, ctx.hidden, dtype=x.dtype, device=x.device),
-        )
-    routing_weights = torch.zeros(x.shape[0], ctx.num_experts, dtype=x.dtype, device=x.device)
-    routing_weights.scatter_add_(1, topk, scores.to(x.dtype))
-    # The original weights each route by routing_weights[token, expert]; duplicate routes would double count
-    return ctx.cache["orig"].gptoss_llep_forward(
-        x.unsqueeze(0),
-        topk,
-        routing_weights,
-        *ctx.cache["orig_weights"],
-        ctx.num_experts,
-        ctx.experts_per_rank,
-        ctx.group,
-        max_tokens_factor=ctx.options.alpha,
-        min_tokens_per_gemm=ctx.options.min_chunk,
-    )
 
 
 METHODS = {
     "ep": method_ep,
     "ep_mxfp8": method_ep_mxfp8,
-    "llep_torch_mxfp8": method_llep_torch_mxfp8,
     "deepep": method_deepep,
     "llep_torch": method_llep_torch,
     "mega": method_mega,
-    "llep_orig": method_llep_orig,
-    "llep_mega_cat": method_llep_mega_cat,
     "llep_mega": method_llep_mega,
     "mega_ag": method_mega_ag,
     "llep_mega_ag": method_llep_mega_ag,
@@ -366,10 +248,7 @@ def static_bytes(ctx, name: str) -> int:
     if name in ("llep_mega", "llep_mega_ag", "llep_mega_ag_repush"):
         state = _STATES[cache["llep_mega_ag"].state_key]
         return state.buffer.buffer.nbytes + sum(p.buffer.nbytes for p in state.slots.weights + state.slots.grads)
-    if name == "llep_mega_cat":
-        _, buffers, _ = _BUFFER_REGISTRY[cache["llep_mega"].buffer_key]
-        return buffers.backward.buffer.nbytes + slots_bytes
-    if name in ("llep_torch", "llep_torch_mxfp8"):
+    if name == "llep_torch":
         return slots_bytes
     if name == "deepep":
         from prime_rl.trainer.distributed import deepep
@@ -522,7 +401,9 @@ def main() -> None:
                     err = torch.tensor(rel_err(out.reshape(x.shape), reference), device="cuda", dtype=torch.float64)
                     dist.all_reduce(err, op=dist.ReduceOp.MAX)
                     row["rel_err"] = err.item()
-            if name.startswith("llep") and name != "llep_orig":
+            if name.startswith("llep"):
+                from deep_gemm.llep import plan_routes
+
                 plan = plan_routes(topk, ctx.num_experts, ctx.group, ctx.options)
                 load = plan.rank_load.float()
                 row["llep_rank_imbalance"] = (load.max() / load.mean()).item()
@@ -530,7 +411,7 @@ def main() -> None:
             results.append(row)
             if rank == 0:
                 print(json.dumps(row), flush=True)
-        for reference_name, name in (("ep", "llep_torch"), ("ep_mxfp8", "llep_torch_mxfp8"), ("mega", "llep_mega")):
+        for reference_name, name in (("ep", "llep_torch"), ("mega", "llep_mega")):
             if reference_name in outputs and name in outputs:
                 same = torch.tensor(float(torch.equal(outputs[name], outputs[reference_name])), device="cuda")
                 dist.all_reduce(same, op=dist.ReduceOp.MIN)

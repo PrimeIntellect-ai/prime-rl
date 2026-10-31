@@ -235,9 +235,8 @@ class LLEPConfig(BaseConfig):
     """Experts a rank can compute for other ranks; each costs one expert's weights (and gradients) of memory."""
 
     chunk_tokens: int | None = Field(None, ge=1)
-    """Tokens per rank per kernel call. A larger batch runs as ``K`` chunks (tokens dealt in a fixed pseudo-random
-    order) one call after another, so the symmetric buffers hold one chunk instead of the whole batch; the weights are
-    pushed once per layer and the expert gradients summed in fp32. ``None``: one call per layer."""
+    """Tokens per rank per kernel call. A larger batch runs as several calls, so the symmetric buffers hold one chunk
+    instead of the whole batch (for long sequences). ``None``: one call per layer."""
 
     max_recv: float = Field(2.0, gt=0.0)
     """Routes a rank's buffers hold, as a multiple of its own routes (``max_tokens_per_rank * top_k``). The plan keeps
