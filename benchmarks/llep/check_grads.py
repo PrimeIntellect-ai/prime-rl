@@ -74,6 +74,7 @@ def main() -> None:
     parser.add_argument("--limit", type=float, default=10.0)
     parser.add_argument("--scenarios", default="balanced,hot:50:4,hot:95:16,hot:95:1,zipf:1.2")
     parser.add_argument("--repush", action="store_true", help="mark LLEP's slots stale between forward and backward")
+    parser.add_argument("--chunk-tokens", type=int, default=None, help="LLEP tokens per rank per kernel call")
     args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -105,7 +106,7 @@ def main() -> None:
             group,
             args.tokens_per_rank,
             num_sms,
-            LLEPConfig(),
+            LLEPConfig(chunk_tokens=args.chunk_tokens),
         ),
     }
     for scenario in args.scenarios.split(","):

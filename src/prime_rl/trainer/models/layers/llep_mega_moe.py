@@ -48,11 +48,14 @@ class _LLEPMegaState:
         self.options = options
         experts_per_rank = num_experts // num_ranks
         num_virtual = num_ranks * (experts_per_rank + options.max_foreign)
-        # bf16 stages both directions in the same layout, so one buffer serves forward and backward. The plan bounds
-        # the routes each rank receives, so the pools are sized for that bound instead of every rank's routes.
-        max_recv_routes = int(options.max_recv * max_tokens_per_rank * top_k)
+        # A batch runs in strided chunks of at most `chunk_tokens` tokens, one kernel call each, so the buffer holds
+        # one chunk. bf16 stages both directions in the same layout, so one buffer serves forward and backward. The
+        # plan bounds the routes each rank receives, so the pools are sized for that bound instead of every rank's.
+        self.num_chunks = -(-max_tokens_per_rank // (options.chunk_tokens or max_tokens_per_rank))
+        chunk_tokens = -(-max_tokens_per_rank // self.num_chunks)
+        max_recv_routes = int(options.max_recv * chunk_tokens * top_k)
         self.buffer = build_mega_moe_buffers(
-            group, num_virtual, max_tokens_per_rank, top_k, hidden, intermediate_hidden, "bf16", max_recv_routes
+            group, num_virtual, chunk_tokens, top_k, hidden, intermediate_hidden, "bf16", max_recv_routes
         ).forward
         self.slots = ForeignSlots(
             group,
@@ -62,6 +65,21 @@ class _LLEPMegaState:
         )
         self.exchange = CountsExchange(group, num_experts)
         self.num_plans = 0
+        self._chunk_rows: dict[int, list[torch.Tensor] | None] = {}
+
+    def chunk_rows(self, num_tokens: int) -> list[torch.Tensor] | None:
+        """Rows of each chunk (None: one call). Tokens are dealt round-robin in a fixed pseudo-random order: each chunk
+        gets about 1 / K of every expert's routes, and no periodic pattern in the positions can pile one chunk's
+        routes onto a rank past the pools' bound."""
+        if num_tokens not in self._chunk_rows:
+            rows = None
+            if self.num_chunks > 1:
+                order = torch.randperm(
+                    num_tokens, generator=torch.Generator(device="cuda").manual_seed(0), device="cuda"
+                )
+                rows = [order[i :: self.num_chunks].sort().values for i in range(self.num_chunks)]
+            self._chunk_rows[num_tokens] = rows
+        return self._chunk_rows[num_tokens]
 
 
 _STATES: dict[int, _LLEPMegaState] = {}
@@ -104,19 +122,25 @@ def llep_mega_moe_forward_op(
     state = _STATES[state_key]
     gate_up_proj, down_proj = gate_up_proj.to(torch.bfloat16).contiguous(), down_proj.to(torch.bfloat16).contiguous()
     x_bf16 = x.to(torch.bfloat16).contiguous()
-    _stage_inputs(state.buffer, x_bf16, vids, topk_weights.to(torch.float32))
+    weights = topk_weights.to(torch.float32)
     y = torch.empty_like(x_bf16)
-    # The kernel's dispatch warps push this rank's spilled experts once their token pulls are done, and each foreign
-    # expert's GEMMs start as soon as its weights have landed
-    with _deep_gemm_num_sms(state.num_sms):
-        deep_gemm.bf16_mega_moe(
-            y,
-            gate_up_proj,
-            down_proj,
-            state.buffer,
-            activation_clamp=activation_clamp,
-            **state.slots.kernel_push_args(foreign, [gate_up_proj, down_proj], int(plan_id)),
+    chunks = state.chunk_rows(x.shape[0]) or [slice(None)]
+    for i, rows in enumerate(chunks):
+        _stage_inputs(state.buffer, x_bf16[rows], vids[rows], weights[rows])
+        y_chunk = y if len(chunks) == 1 else torch.empty_like(x_bf16[rows])
+        # The first call's dispatch warps push this rank's spilled experts once their token pulls are done, and each
+        # foreign expert's GEMMs start as soon as its weights have landed
+        foreign_args = (
+            state.slots.kernel_push_args(foreign, [gate_up_proj, down_proj], int(plan_id))
+            if i == 0
+            else state.slots.wait_args()
         )
+        with _deep_gemm_num_sms(state.num_sms):
+            deep_gemm.bf16_mega_moe(
+                y_chunk, gate_up_proj, down_proj, state.buffer, activation_clamp=activation_clamp, **foreign_args
+            )
+        if len(chunks) > 1:
+            y[rows] = y_chunk
     state.slots.join_push()
     return y.to(x.dtype)
 
@@ -153,33 +177,53 @@ def llep_mega_moe_backward_op(
     else:
         foreign_weights = slots.push_async(foreign, [gate_up, down], int(plan_id))
     x_bf16 = x.to(torch.bfloat16).contiguous()
-    _stage_inputs(state.buffer, x_bf16, vids, topk_weights.to(torch.float32))
-    dw_dtype = gate_up_proj.dtype if gate_up_proj.dtype in (torch.bfloat16, torch.float32) else torch.float32
+    dy_bf16 = dy.to(torch.bfloat16).contiguous()
+    weights = topk_weights.to(torch.float32)
+    chunks = state.chunk_rows(x.shape[0]) or [slice(None)]
+    # Chunked calls sum their partial expert gradients in fp32, starting from zero
+    accumulate = len(chunks) > 1
+    if accumulate:
+        dw_dtype = torch.float32
+    else:
+        dw_dtype = gate_up_proj.dtype if gate_up_proj.dtype in (torch.bfloat16, torch.float32) else torch.float32
+    new_grad = torch.zeros if accumulate else torch.empty
     dx = torch.empty_like(x_bf16)
-    dw1 = torch.empty(gate_up.shape, dtype=dw_dtype, device=x.device)
-    dw2 = torch.empty(down.shape, dtype=dw_dtype, device=x.device)
+    dw1 = new_grad(gate_up.shape, dtype=dw_dtype, device=x.device)
+    dw2 = new_grad(down.shape, dtype=dw_dtype, device=x.device)
     dtopk = torch.empty(topk_weights.shape, dtype=torch.float32, device=x.device)
     foreign_dw1, foreign_dw2 = (grad.buffer for grad in slots.grads)
     spill_slots = slots.spill_slots(foreign, gate_up.shape[0])
     spill_dw1, spill_dw2 = spills = slots.new_spills()
-    with _deep_gemm_num_sms(state.num_sms):
-        deep_gemm.bf16_mega_moe_backward(
-            dx,
-            dw1,
-            dw2,
-            dtopk,
-            dy.to(torch.bfloat16).contiguous(),
-            gate_up,
-            down,
-            state.buffer,
-            activation_clamp=activation_clamp,
-            **foreign_weights,
-            foreign_dw1_weights=foreign_dw1,
-            foreign_dw2_weights=foreign_dw2,
-            spill_dw1_weights=spill_dw1,
-            spill_dw2_weights=spill_dw2,
-            spill_slots=spill_slots,
-        )
+    if accumulate:
+        # The peers finished reading the foreign gradient slots before the last `gather_grads` returned
+        for grad in (foreign_dw1, foreign_dw2, spill_dw1, spill_dw2):
+            grad.zero_()
+    for rows in chunks:
+        _stage_inputs(state.buffer, x_bf16[rows], vids[rows], weights[rows])
+        dx_chunk = dx if not accumulate else torch.empty_like(x_bf16[rows])
+        dtopk_chunk = dtopk if not accumulate else torch.empty_like(dtopk[rows])
+        with _deep_gemm_num_sms(state.num_sms):
+            deep_gemm.bf16_mega_moe_backward(
+                dx_chunk,
+                dw1,
+                dw2,
+                dtopk_chunk,
+                dy_bf16[rows].contiguous(),
+                gate_up,
+                down,
+                state.buffer,
+                activation_clamp=activation_clamp,
+                **foreign_weights,
+                foreign_dw1_weights=foreign_dw1,
+                foreign_dw2_weights=foreign_dw2,
+                spill_dw1_weights=spill_dw1,
+                spill_dw2_weights=spill_dw2,
+                spill_slots=spill_slots,
+                accumulate_dw=accumulate,
+            )
+        if accumulate:
+            dx[rows] = dx_chunk
+            dtopk[rows] = dtopk_chunk
     slots.join_push()
     slots.gather_grads(foreign, spill_slots, [dw1, dw2], spills)
     return dx.to(x.dtype), dtopk, dw1.to(gate_up_proj.dtype), dw2.to(down_proj.dtype)

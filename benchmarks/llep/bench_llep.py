@@ -48,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-chunk", type=int, default=1024)
     parser.add_argument("--lam", type=float, default=1.1)
     parser.add_argument("--max-foreign", type=int, default=8)
+    parser.add_argument("--chunk-tokens", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--check", action="store_true", help="compare against an fp32 reference (needs full weights)")
@@ -414,7 +415,13 @@ def main() -> None:
         intermediate=args.intermediate,
         limit=args.limit,
         tokens_per_rank=args.tokens_per_rank,
-        options=LLEPConfig(alpha=args.alpha, min_chunk=args.min_chunk, lam=args.lam, max_foreign=args.max_foreign),
+        options=LLEPConfig(
+            alpha=args.alpha,
+            min_chunk=args.min_chunk,
+            lam=args.lam,
+            max_foreign=args.max_foreign,
+            chunk_tokens=args.chunk_tokens,
+        ),
         cache={},
     )
 

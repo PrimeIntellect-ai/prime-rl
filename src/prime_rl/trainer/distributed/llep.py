@@ -220,6 +220,15 @@ class ForeignSlots:
             foreign_epoch=self.epoch,
         )
 
+    def wait_args(self) -> dict:
+        """Keyword arguments of a further call reading the last push's slots, waiting on its ready flags."""
+        return dict(
+            foreign_l1_weights=self.weights[0].buffer,
+            foreign_l2_weights=self.weights[1].buffer,
+            foreign_ready=self.ready.buffer,
+            foreign_epoch=self.epoch,
+        )
+
     def join_push(self) -> None:
         torch.cuda.current_stream().wait_stream(self.push_stream)
 
