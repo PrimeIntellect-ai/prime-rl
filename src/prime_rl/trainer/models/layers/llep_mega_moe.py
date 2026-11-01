@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -156,6 +158,11 @@ class LLEPMegaMoEExpertCompute:
         )
         self.state_key = id(state)
         _STATES[self.state_key] = state
+        # Experiment: LLEP_EARLY_SLOTS=0 drops the forward's side-stream push kernel (the Mega kernel pushes every slot)
+        if "LLEP_EARLY_SLOTS" in os.environ:
+            from deep_gemm.llep.runtime import ForeignSlots
+
+            ForeignSlots.kernel_push_args.__defaults__ = (int(os.environ["LLEP_EARLY_SLOTS"]), 4, 16)
 
     def validate(self, experts: "GroupedExperts") -> None:
         if experts.gate_proj is None and experts.gate_up_proj is None:
