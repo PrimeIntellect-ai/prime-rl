@@ -162,7 +162,7 @@ class LLEPMegaMoEExpertCompute:
         if "LLEP_EARLY_SLOTS" in os.environ:
             from deep_gemm.llep.runtime import ForeignSlots
 
-            ForeignSlots.kernel_push_args.__defaults__ = (int(os.environ["LLEP_EARLY_SLOTS"]), 4, 16)
+            ForeignSlots.kernel_push_args.__defaults__ = (int(os.environ["LLEP_EARLY_SLOTS"]), 4)
 
     def validate(self, experts: "GroupedExperts") -> None:
         if experts.gate_proj is None and experts.gate_up_proj is None:
