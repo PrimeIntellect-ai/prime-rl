@@ -141,6 +141,7 @@ class ForwardBackwardResult(NamedTuple):
     num_tokens: int
     flops: float
     grad_scale: float
+    loss: torch.Tensor
 
 
 @clean_exit
@@ -385,8 +386,8 @@ def train(config: TrainerConfig):
         overlap_optimizer: bool = True,
         annotate: bool = True,
     ) -> ForwardBackwardResult:
-        """Run forward and backward on one step's micro batches. Returns their stats and the factor that scales
-        the accumulated gradients to the per-token mean over the global batch."""
+        """Run forward and backward on one step's micro batches. Returns their stats, the factor that scales
+        the accumulated gradients to the per-token mean over the global batch, and the step's loss."""
         perf_counter = get_perf_counter(model)
         # Each loss component c (rl, ce, ref_kl) is normalized by its global count N_c. A per-rank
         # count would upweight ranks with fewer tokens after FSDP averaging. rl counts the sum of
@@ -421,6 +422,7 @@ def train(config: TrainerConfig):
 
         logger.debug(f"Starting forward and backward pass (batch_size={len(micro_batches)})")
         tensor_stats = TensorStats()  # Accumulates metrics across micro-batches and ranks for logging
+        step_loss = torch.zeros((), dtype=torch.float64, device="cuda")
         cp_enabled = parallel_dims.cp_enabled
         cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
         cp_group = parallel_dims.world_mesh["cp"].get_group() if cp_enabled else None
@@ -626,10 +628,10 @@ def train(config: TrainerConfig):
 
             mm_kwargs = None
 
-            # Every CP rank computes the whole sequence's loss, and the global normalizers count each
-            # sequence once per CP rank (gradients still sum correctly), so undo that for the logged value.
-            # The backward loss is max_scale times the normalized loss.
-            tensor_stats.add("loss", loss / max_scale * cp_size)
+            # The backward loss is max_scale times the normalized loss, so the step's loss is the sum of
+            # loss / max_scale over micro batches and dp_cp ranks. Every CP rank computes the whole sequence's
+            # loss, but the normalizers count each sequence once per CP rank, so the sum still counts it once.
+            step_loss += loss.detach() / max_scale
 
             tensor_stats.add("entropy", out["entropy"], loss_mask, env_ids, env_names)
 
@@ -679,7 +681,9 @@ def train(config: TrainerConfig):
         # Invalid sampler evidence fails the step before the optimizer applies its gradients
         raise_score_centering_data_errors(score_centering_errors)
 
-        return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
+        return ForwardBackwardResult(
+            tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale, step_loss
+        )
 
     while True:
         # Reset peak memory stats
@@ -781,7 +785,7 @@ def train(config: TrainerConfig):
         forward_backward_start_time = time.perf_counter()
         perf_counter = get_perf_counter(model)
 
-        tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale = forward_backward(
+        tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale, step_loss = forward_backward(
             micro_batches
         )
         # Free this batch before the next one is received and converted
@@ -870,6 +874,8 @@ def train(config: TrainerConfig):
 
         # Synchronize the tensor metrics across all steps and ranks
         tensor_metrics = tensor_stats.compute_stats()
+        dist.all_reduce(step_loss, op=dist.ReduceOp.SUM, group=dp_cp_group)
+        tensor_metrics["loss/mean"] = step_loss.item()
         if is_moe_model:
             tensor_metrics.update(get_expert_load_stats(step_tokens_per_expert, dp_cp_group))
 
