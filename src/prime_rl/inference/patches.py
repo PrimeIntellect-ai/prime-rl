@@ -214,14 +214,14 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
 
     ``DeepseekV4Model.load_weights`` writes the sinks with a bare slice copy instead of
     ``param.weight_loader``. Layerwise reload moves parameters to meta and only buffers writes
-    that go through a loader, so the copy is silently dropped. This pads this rank's heads back
-    to the full parameter with ``-inf`` (no sink) and loads that through ``param.weight_loader``.
+    that go through a loader, so the copy is silently dropped. This gives each sink parameter a
+    loader that copies this rank's heads into its first slots (the rest stay ``-inf``, no sink)
+    and loads through it, with only a slice and a copy, which ModelExpress can also capture.
 
     Remove this patch once vllm-project/vllm#57797 lands in the pinned vLLM version. Only
     ``nvidia/model.py`` is covered, not the MTP, DSpark or non-NVIDIA variants.
     """
     from vllm.logger import init_logger
-    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
     from vllm.models.deepseek_v4.nvidia import model as dsv4_model
 
     original_load_weights = dsv4_model.DeepseekV4Model.load_weights
@@ -235,16 +235,18 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
         head_start = heads_per_rank * dsv4_model.get_tensor_model_parallel_rank()
         loaded_params: set[str] = set()
 
+        def load_sink(param, weight):
+            param.data[:heads_per_rank].copy_(weight[head_start : head_start + heads_per_rank])
+
         def remaining_weights():
             for name, weight in weights:
                 if "attn_sink" not in name or dsv4_model.is_pp_missing_parameter(name, self):
                     yield name, weight
                     continue
                 param = params[name]
-                sink = weight.new_full(tuple(param.shape), -float("inf"))
-                sink[:heads_per_rank] = weight[head_start : head_start + heads_per_rank]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, sink)
+                if not hasattr(param, "weight_loader"):
+                    param.weight_loader = load_sink
+                param.weight_loader(param, weight)
                 loaded_params.add(name)
 
         loaded_params.update(original_load_weights(self, remaining_weights()))
