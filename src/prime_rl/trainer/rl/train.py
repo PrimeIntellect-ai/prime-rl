@@ -150,8 +150,11 @@ def train(config: TrainerConfig):
     ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, resume=config.resume)
 
     # torchrun restarted the workers after one failed: resume from the newest checkpoint this run
-    # saved and replay the steps since, while the orchestrator and inference keep running.
-    restart_count = int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0"))
+    # saved and replay the steps since, while the orchestrator and inference keep running. Only the
+    # node whose worker failed counts the restart, so every rank takes the highest count.
+    restart_count = torch.tensor(int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")), device="cuda")
+    dist.all_reduce(restart_count, op=dist.ReduceOp.MAX)
+    restart_count = int(restart_count.item())
     replayable = int(os.environ.get("TORCHELASTIC_MAX_RESTARTS", "0")) > 0 and config.ckpt is not None
     resume_dir = config.resume.dir if config.resume else None
     if restart_count > 0 and (saved_step := latest_saved_ckpt_step(ckpt_manager.ckpt_dir)) is not None:
