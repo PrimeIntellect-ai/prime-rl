@@ -55,40 +55,15 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
-def _weights_digest(worker):
-    """DEBUG (exp/mx-bitexact): sha1 of every parameter, buffer and tensor attribute of the vLLM model."""
-    import hashlib
-
-    import torch
-
-    model = worker.model_runner.model
-    model = getattr(model, "runnable", model)
-    digest = {}
-
-    def add(name, tensor):
-        data = tensor.detach().contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
-        digest[name] = f"{tensor.dtype}:{tuple(tensor.shape)}:{hashlib.sha1(data).hexdigest()[:16]}"
-
-    for name, tensor in model.named_parameters():
-        add(name, tensor)
-    for name, tensor in model.named_buffers():
-        add("buffer:" + name, tensor)
-    for module_name, module in model.named_modules():
-        for attr, value in vars(module).items():
-            if isinstance(value, torch.Tensor) and not attr.startswith("_"):
-                add(f"attr:{module_name}.{attr}", value)
-    return {"rank": worker.rank, "digest": digest}
-
-
 async def _record_digest(request: Request, data: dict, transport: str, update) -> None:
     import json
     import os
     from pathlib import Path
 
     client = engine_client(request)
-    before = await client.collective_rpc(_weights_digest)
+    before = await client.collective_rpc("weights_digest")
     await update()
-    after = await client.collective_rpc(_weights_digest)
+    after = await client.collective_rpc("weights_digest")
     out = Path(os.environ["PRL_DIGEST_DIR"])
     out.mkdir(parents=True, exist_ok=True)
     port = request.url.port

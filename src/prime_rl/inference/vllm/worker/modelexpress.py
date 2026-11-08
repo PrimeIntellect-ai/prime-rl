@@ -20,6 +20,11 @@ else:
 
 
 class ModelExpressWeightUpdateWorker(Worker):
+    def weights_digest(self) -> dict:
+        from prime_rl.inference.vllm.worker.digest import weights_digest
+
+        return weights_digest(self)
+
     def liveness_probe(self) -> None:
         return None
 
