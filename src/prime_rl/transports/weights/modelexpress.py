@@ -8,7 +8,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 from modelexpress_rl import (
     FSDPTrainerContext,
     ModelExpressControlClient,
@@ -21,6 +20,7 @@ from modelexpress_rl import (
     WeightVersionState,
 )
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig
 from prime_rl.transports.weights.base import OfferSuperseded, WeightReceiver, WeightSender
