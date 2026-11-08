@@ -5,6 +5,7 @@ all of them (the ranks of an expert-parallel inference replica only work togethe
 every command exited cleanly."""
 
 import argparse
+import contextlib
 import os
 import signal
 import subprocess
@@ -40,7 +41,7 @@ def stop(processes: list[subprocess.Popen]) -> None:
     """Kill the commands' process groups and wait until all of them are gone (and their GPU memory freed)."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for process in processes:
-            if alive(process):
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, sig)
         deadline = time.monotonic() + STOP_TIMEOUT_S
         while any(alive(process) for process in processes) and time.monotonic() < deadline:
