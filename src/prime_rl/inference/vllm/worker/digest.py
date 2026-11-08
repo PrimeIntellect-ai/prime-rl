@@ -20,6 +20,6 @@ def weights_digest(worker) -> dict:
         add("buffer:" + name, tensor)
     for module_name, module in model.named_modules():
         for attr, value in vars(module).items():
-            if isinstance(value, torch.Tensor) and not attr.startswith("_"):
+            if isinstance(value, torch.Tensor) and not attr.startswith("_") and "kv_cache" not in attr:
                 add(f"attr:{module_name}.{attr}", value)
     return {"rank": worker.rank, "digest": digest}
