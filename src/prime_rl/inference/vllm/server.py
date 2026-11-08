@@ -55,11 +55,56 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
+def _weights_digest(worker):
+    """DEBUG (exp/mx-bitexact): sha1 of every parameter, buffer and tensor attribute of the vLLM model."""
+    import hashlib
+
+    import torch
+
+    model = worker.model_runner.model
+    model = getattr(model, "runnable", model)
+    digest = {}
+
+    def add(name, tensor):
+        data = tensor.detach().contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+        digest[name] = f"{tensor.dtype}:{tuple(tensor.shape)}:{hashlib.sha1(data).hexdigest()[:16]}"
+
+    for name, tensor in model.named_parameters():
+        add(name, tensor)
+    for name, tensor in model.named_buffers():
+        add("buffer:" + name, tensor)
+    for module_name, module in model.named_modules():
+        for attr, value in vars(module).items():
+            if isinstance(value, torch.Tensor) and not attr.startswith("_"):
+                add(f"attr:{module_name}.{attr}", value)
+    return {"rank": worker.rank, "digest": digest}
+
+
+async def _record_digest(request: Request, data: dict, transport: str, update) -> None:
+    import json
+    import os
+    from pathlib import Path
+
+    client = engine_client(request)
+    before = await client.collective_rpc(_weights_digest)
+    await update()
+    after = await client.collective_rpc(_weights_digest)
+    out = Path(os.environ["PRL_DIGEST_DIR"])
+    out.mkdir(parents=True, exist_ok=True)
+    port = request.url.port
+    (out / f"{port}_v{data['weight_version']}_{transport}.json").write_text(json.dumps({"before": before, "after": after}))
+
+
 @router.post("/update_weights")
 async def update_weights(request: Request):
     data = await request.json()
     client = engine_client(request)
-    await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
+    await _record_digest(
+        request,
+        data,
+        "filesystem",
+        lambda: client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),)),
+    )
     # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
@@ -69,7 +114,12 @@ async def update_weights(request: Request):
 async def update_weights_from_modelexpress(request: Request):
     data = await request.json()
     client = engine_client(request)
-    await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
+    await _record_digest(
+        request,
+        data,
+        "modelexpress",
+        lambda: client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],)),
+    )
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
 
