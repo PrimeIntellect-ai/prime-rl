@@ -8,6 +8,7 @@ from typing import NotRequired, TypedDict
 import msgspec
 import numpy as np
 import torch
+import torch.distributed as dist
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
@@ -306,13 +307,33 @@ class DataLoader:
         )
         self.replayed: tuple[list[int], list[MicroBatch]] | None = None
 
-    def wait_for_batch(self) -> None:
+    def wait_for_batch(self, peer_timeout: float | None = None) -> None:
+        """Wait for the current step's micro batches. With ``peer_timeout``, raise once a trainer
+        rank has not asked for the step that long after this one did: it hangs outside a
+        collective, where the NCCL watchdog cannot see it, and torchrun restarts the trainer."""
         step = self.receiver.current_step
         self.replayed = self.replay_log.load(step) if self.replay_log is not None else None
-        if self.replayed is None:
-            self.receiver.wait()
-        else:
+        if self.replayed is not None:
             get_logger().info(f"Replaying step {step} from the replay log")
+            return
+        self.receiver.request()
+        if peer_timeout is None:
+            while not self.receiver.poll(60):
+                pass
+            return
+        store = dist.distributed_c10d._get_default_store()
+        key = f"batch_requests/{step}"
+        store.add(key, 1)
+        waiting_since = time.monotonic()
+        while not self.receiver.poll(10):
+            requested = store.add(key, 0)
+            if requested == self.world.world_size:
+                waiting_since = time.monotonic()
+            elif time.monotonic() - waiting_since > peer_timeout:
+                raise RuntimeError(
+                    f"Only {requested}/{self.world.world_size} trainer ranks asked for step {step} within "
+                    f"{peer_timeout:.0f}s: a trainer rank hangs"
+                )
 
     def get_batch(self) -> list[TensorMicroBatch]:
         if self.replayed is not None:

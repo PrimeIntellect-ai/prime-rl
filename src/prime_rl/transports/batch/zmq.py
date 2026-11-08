@@ -114,7 +114,7 @@ class ZMQBatchReceiver(BatchReceiver):
         self.current_step = current_step
         self.logger.debug(f"Initialized ZMQ micro batch receiver (endpoint=tcp://{transport.host}:{transport.port})")
 
-    def wait(self) -> None:
+    def request(self) -> None:
         request = BatchRequest(
             world_size=self.world_size,
             rank=self.rank,
@@ -122,7 +122,9 @@ class ZMQBatchReceiver(BatchReceiver):
             step=self.current_step,
         )
         self.socket.send(self.request_encoder.encode(request))
-        self.socket.poll(timeout=None)
+
+    def poll(self, timeout: float) -> bool:
+        return self.socket.poll(timeout=int(timeout * 1000)) != 0
 
     def receive(self) -> list[MicroBatch]:
         """Receive a micro batch from the orchestrator."""

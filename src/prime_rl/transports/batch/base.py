@@ -63,9 +63,20 @@ class BatchReceiver(ABC):
         self.world_size = world_size
 
     @abstractmethod
+    def request(self) -> None:
+        """Ask the orchestrator for the current step."""
+        pass
+
+    @abstractmethod
+    def poll(self, timeout: float) -> bool:
+        """Whether the requested step arrived within ``timeout`` seconds."""
+        pass
+
     def wait(self) -> None:
         """Request the current step from the orchestrator and block until it is available."""
-        pass
+        self.request()
+        while not self.poll(60):
+            pass
 
     @abstractmethod
     def receive(self) -> list[MicroBatch]:
