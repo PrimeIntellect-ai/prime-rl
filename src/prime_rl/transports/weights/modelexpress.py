@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 from modelexpress_rl import (
     FSDPTrainerContext,
     ModelExpressControlClient,
@@ -36,6 +37,7 @@ class ModelExpressWeightSender(WeightSender):
         self._trainer: ModelExpressTrainerClient | None = None
         self._control: ModelExpressControlClient | None = None
         self._mesh_id: str | None = None
+        self._bound: dict[str, torch.Tensor] = {}
 
     def _initialize(self, model: nn.Module) -> None:
         tensors = model.state_dict()
@@ -52,6 +54,7 @@ class ModelExpressWeightSender(WeightSender):
             )
         )
         atexit.register(self._trainer.close)
+        self._bound = tensors
         metadata = self._trainer.bind_tensors(tensors)
         gathered_workers = [None] * self.world.world_size
         dist.all_gather_object(gathered_workers, (self._trainer.worker_id, metadata))
@@ -68,9 +71,23 @@ class ModelExpressWeightSender(WeightSender):
             atexit.register(self._control.delete_trainer_mesh, self._mesh_id)
 
     @torch.no_grad()
+    def _refresh_bound_tensors(self, model: nn.Module) -> None:
+        """Copy the current weights into bound tensors that are not views of them. The state dict
+        splits a packed parameter (fused QKV, gate-up) that is sharded along its packing dimension
+        into copies, so the tensors bound at initialization would keep their first values."""
+        for name, tensor in model.state_dict().items():
+            bound, current = self._bound[name], tensor
+            if isinstance(bound, DTensor):
+                bound, current = bound.to_local(), current.to_local()
+            if bound.data_ptr() != current.data_ptr():
+                bound.copy_(current)
+
+    @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
         if self._trainer is None:
             self._initialize(model)
+        else:
+            self._refresh_bound_tensors(model)
         assert self._trainer is not None
         offered = [None]
         if self.world.is_master:
