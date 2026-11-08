@@ -281,7 +281,13 @@ class AdminPlane:
 
         async def post(index: int) -> float:
             start = time.perf_counter()
-            await _admin_post(self.clients[index], path, attempts=10 if retry else 1, **kwargs)
+            await _admin_post(
+                self.clients[index],
+                path,
+                attempts=10 if retry else 1,
+                retry_connect=not self.tolerate_restarts,
+                **kwargs,
+            )
             return time.perf_counter() - start
 
         results = await asyncio.gather(*(post(index) for index in targets), return_exceptions=True)
@@ -653,14 +659,25 @@ UPDATE_WEIGHTS_TIMEOUT_S = 720.0
 
 
 async def _admin_post(
-    client: AsyncClient, path: str, *, timeout_s: float = ADMIN_TIMEOUT_S, attempts: int = 10, **kwargs
+    client: AsyncClient,
+    path: str,
+    *,
+    timeout_s: float = ADMIN_TIMEOUT_S,
+    attempts: int = 10,
+    retry_connect: bool = True,
+    **kwargs,
 ) -> None:
-    """POST an admin op with a bounded per-attempt timeout, retrying transient errors.
+    """POST an admin op with a bounded per-attempt timeout, retrying transient errors. Without
+    ``retry_connect``, a refused connection (a dead engine) fails at once.
 
     The total wall-clock budget across all retries is twice the per-attempt timeout.
     """
+
+    def retryable(error: BaseException) -> bool:
+        return _is_retryable_admin_error(error) and (retry_connect or not isinstance(error, httpx.ConnectError))
+
     async for attempt in AsyncRetrying(
-        retry=retry_if_exception(_is_retryable_admin_error),
+        retry=retry_if_exception(retryable),
         stop=stop_after_delay(2 * timeout_s) | stop_after_attempt(attempts),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         reraise=True,

@@ -35,7 +35,8 @@ launch_inference_rank() {
     # Collected for launch_supervised_ranks, which restarts the ranks in place when they fail
     local -a envs=(CUDA_VISIBLE_DEVICES="$gpus" VLLM_RPC_BASE_PATH="$rpcbase")
     [ -n "$nixl" ] && envs+=(VLLM_NIXL_SIDE_CHANNEL_PORT="$nixl")
-    RANK_COMMANDS+=("$(printf "%q " env "${envs[@]}" "${cmd[@]}") 2>&1 | tee -a $(printf "%q" "$log")")
+    # No pipe into tee: a server's orphaned engine processes would hold it open and hide its exit
+    RANK_COMMANDS+=("exec $(printf "%q " env "${envs[@]}" "${cmd[@]}") >> $(printf "%q" "$log") 2>&1")
 {%- else %}
     if [ -n "$nixl" ]; then
         CUDA_VISIBLE_DEVICES="$gpus" VLLM_NIXL_SIDE_CHANNEL_PORT="$nixl" VLLM_RPC_BASE_PATH="$rpcbase" "${cmd[@]}" 2>&1 | tee -a "$log" &
