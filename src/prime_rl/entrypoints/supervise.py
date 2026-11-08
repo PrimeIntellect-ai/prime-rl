@@ -26,22 +26,27 @@ def start(command: str, restart_count: int) -> subprocess.Popen:
     )
 
 
-def stop(process: subprocess.Popen) -> None:
-    """Kill the command's process group and wait until all of it is gone (and its GPU memory freed)."""
+def alive(process: subprocess.Popen) -> bool:
+    """Whether any process of the command's process group is left."""
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop(processes: list[subprocess.Popen]) -> None:
+    """Kill the commands' process groups and wait until all of them are gone (and their GPU memory freed)."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            break
+        for process in processes:
+            if alive(process):
+                os.killpg(process.pid, sig)
         deadline = time.monotonic() + STOP_TIMEOUT_S
-        while time.monotonic() < deadline:
-            process.poll()
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                return
+        while any(alive(process) for process in processes) and time.monotonic() < deadline:
             time.sleep(1)
-    process.wait()
+    for process in processes:
+        process.wait()
 
 
 def main() -> None:
@@ -59,8 +64,7 @@ def main() -> None:
     processes = [start(command, 0) for command in commands]
 
     def terminate(signum, frame) -> None:
-        for process in processes:
-            stop(process)
+        stop(processes)
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGTERM, terminate)
@@ -79,8 +83,7 @@ def main() -> None:
             targets = range(len(commands)) if args.group else [index]
             if restart_counts[index] >= args.restarts:
                 logger.error(f"{args.name}: command {index} exited with code {code} after {args.restarts} restarts")
-                for process in processes:
-                    stop(process)
+                stop(processes)
                 sys.exit(code)
             for target in targets:
                 restart_counts[target] += 1
@@ -88,8 +91,7 @@ def main() -> None:
                 f"{args.name}: command {index} exited with code {code}; restarting "
                 f"{'all commands' if args.group else 'it'} ({restart_counts[index]}/{args.restarts})"
             )
-            for target in targets:
-                stop(processes[target])
+            stop([processes[target] for target in targets])
             time.sleep(RESTART_DELAY_S)
             for target in targets:
                 processes[target] = start(commands[target], restart_counts[target])
