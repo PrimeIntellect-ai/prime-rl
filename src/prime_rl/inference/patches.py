@@ -237,7 +237,10 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
         loaded_params: set[str] = set()
 
         def load_sink(param, weight):
-            param.data[:heads_per_rank].copy_(weight[head_start : head_start + heads_per_rank])
+            # Through the parameter, not ``.data``, so ModelExpress records the destination slice.
+            # The padding is set too: a layerwise reload materializes the parameter uninitialized.
+            param[:heads_per_rank].copy_(weight[head_start : head_start + heads_per_rank])
+            param[heads_per_rank:].fill_(-float("inf"))
 
         def remaining_weights():
             for name, weight in weights:
