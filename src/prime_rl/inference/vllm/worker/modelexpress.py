@@ -13,6 +13,8 @@ from modelexpress_rl import (
 )
 from torch import nn
 
+from prime_rl.inference.patches import reset_deepseek_v4_sink_padding
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 else:
@@ -77,3 +79,4 @@ class ModelExpressWeightUpdateWorker(Worker):
             self._generator.apply_weight(staged)
         finally:
             staged.release()
+        reset_deepseek_v4_sink_padding(self.model_runner.get_model())

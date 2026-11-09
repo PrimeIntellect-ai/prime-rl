@@ -267,6 +267,17 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
     init_logger("vllm.prime_rl.deepseek_v4").info("DeepSeek V4 attn_sink loads through param.weight_loader.")
 
 
+def reset_deepseek_v4_sink_padding(model) -> None:
+    """Set the padded slots of every DeepSeek V4 attention sink back to ``-inf`` (no sink).
+
+    The sink loader fills them, but ModelExpress installs only the copies it captured into a
+    zero-initialized parameter, so call this after each ModelExpress install."""
+    for module in model.modules():
+        sink, heads = getattr(module, "attn_sink", None), getattr(module, "n_local_heads", None)
+        if sink is not None and heads is not None:
+            sink.data[heads:].fill_(-float("inf"))
+
+
 def monkey_patch_deepseek_v4_skip_derived_weights_on_meta():
     """Let ModelExpress capture DeepSeek V4's weight layout.
 

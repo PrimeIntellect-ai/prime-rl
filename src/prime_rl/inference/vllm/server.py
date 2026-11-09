@@ -67,7 +67,9 @@ async def _record_digest(request: Request, data: dict, transport: str, update) -
     out = Path(os.environ["PRL_DIGEST_DIR"])
     out.mkdir(parents=True, exist_ok=True)
     port = request.url.port
-    (out / f"{port}_v{data['weight_version']}_{transport}.json").write_text(json.dumps({"before": before, "after": after}))
+    (out / f"{port}_v{data['weight_version']}_{transport}.json").write_text(
+        json.dumps({"before": before, "after": after})
+    )
 
 
 @router.post("/update_weights")
