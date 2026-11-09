@@ -276,6 +276,7 @@ def finalize_deepseek_v4_weights(model) -> None:
     so call this after each ModelExpress install."""
     from vllm.models.deepseek_v4.nvidia.model import DeepseekV4ForCausalLM
 
+    model = getattr(model, "runnable", model)
     if not isinstance(model, DeepseekV4ForCausalLM):
         return
     model.process_weights_after_loading()
