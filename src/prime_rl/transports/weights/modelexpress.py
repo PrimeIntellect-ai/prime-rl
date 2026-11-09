@@ -43,6 +43,14 @@ class ModelExpressWeightSender(WeightSender):
         tensors = model.state_dict()
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+        # ModelExpress moves floating-point tensors only. Integer tensors (e.g. DeepSeek V4's hash
+        # routing table) go as fp32 copies, exact below 2**24, and inference casts them back.
+        for name, tensor in tensors.items():
+            if not tensor.is_floating_point():
+                if tensor.numel() and tensor.abs().max() >= 2**24:
+                    raise ValueError(f"{name} holds integers that float32 cannot carry exactly")
+                tensors[name] = tensor.to(torch.float32)
+                overrides[name] = torch.float32
         self._trainer = ModelExpressTrainerClient.initialize(
             ModelExpressTrainerConfig(
                 engine_context=FSDPTrainerContext(wire_dtype_overrides=overrides),
