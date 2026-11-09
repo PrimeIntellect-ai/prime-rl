@@ -46,6 +46,7 @@ def apply_shared_vllm_patches():
         monkey_patch_no_moe_lora()
     monkey_patch_deepseek_v4_c128_boundary()
     monkey_patch_deepseek_v4_attn_sink_loading()
+    monkey_patch_deepseek_v4_skip_derived_weights_on_meta()
 
 
 @dataclass
@@ -255,6 +256,30 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
     load_weights._prime_rl_uses_weight_loaders = True
     dsv4_model.DeepseekV4Model.load_weights = load_weights
     init_logger("vllm.prime_rl.deepseek_v4").info("DeepSeek V4 attn_sink loads through param.weight_loader.")
+
+
+def monkey_patch_deepseek_v4_skip_derived_weights_on_meta():
+    """Let ModelExpress capture DeepSeek V4's weight layout.
+
+    ``DeepseekV4ForCausalLM.load_weights`` ends by deriving the first layer's hyper-connection
+    broadcast weights from ``hc_attn_fn``. ModelExpress replays ``load_weights`` on meta tensors to
+    learn where each weight lands, so there is nothing to derive yet, and copying the meta result
+    raises. Every load with data, including each ModelExpress install, derives them as before.
+    """
+    from vllm.models.deepseek_v4.nvidia import model as dsv4_model
+
+    original = dsv4_model.DeepseekV4Model.finalize_mhc_broadcast_weights
+    if getattr(original, "_prime_rl_skips_meta", False):
+        return
+
+    def finalize_mhc_broadcast_weights(self):
+        layer = self.layers[self.start_layer] if self.start_layer < self.end_layer else None
+        if getattr(getattr(layer, "hc_attn_fn", None), "is_meta", False):
+            return
+        original(self)
+
+    finalize_mhc_broadcast_weights._prime_rl_skips_meta = True
+    dsv4_model.DeepseekV4Model.finalize_mhc_broadcast_weights = finalize_mhc_broadcast_weights
 
 
 def monkey_patch_online_mxfp8_moe_keep_kernel_on_reload():
