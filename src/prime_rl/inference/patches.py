@@ -215,48 +215,54 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
 
     ``DeepseekV4Model.load_weights`` writes the sinks with a bare slice copy instead of
     ``param.weight_loader``. Layerwise reload moves parameters to meta and only buffers writes
-    that go through a loader, so the copy is silently dropped. This gives each sink parameter a
-    loader that copies this rank's heads into its first slots (the rest stay ``-inf``, no sink)
-    and loads through it, with only a slice and a copy, which ModelExpress can also capture.
+    that go through a loader, so the copy is silently dropped. This gives each sink parameter, at
+    construction, a loader that copies this rank's heads into its first slots and sets the rest to
+    ``-inf`` (no sink), and routes the sinks through it. Set at construction, the loader carries over
+    to the meta parameters of a layerwise reload and to ModelExpress's layout capture, and it uses
+    only a slice, a copy and a fill, which ModelExpress can capture.
 
     Remove this patch once vllm-project/vllm#57797 lands in the pinned vLLM version. Only
     ``nvidia/model.py`` is covered, not the MTP, DSpark or non-NVIDIA variants.
     """
+    from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.logger import init_logger
+    from vllm.model_executor.utils import set_weight_attrs
+    from vllm.models.deepseek_v4 import attention as dsv4_attention
     from vllm.models.deepseek_v4.nvidia import model as dsv4_model
 
+    original_init = dsv4_attention.DeepseekV4Attention.__init__
     original_load_weights = dsv4_model.DeepseekV4Model.load_weights
     if getattr(original_load_weights, "_prime_rl_uses_weight_loaders", False):
         return
 
-    def load_weights(self, weights):
-        params = dict(self.named_parameters())
-        tp_size = dsv4_model.get_tensor_model_parallel_world_size()
-        heads_per_rank = self.config.num_attention_heads // tp_size
-        head_start = heads_per_rank * dsv4_model.get_tensor_model_parallel_rank()
-        loaded_params: set[str] = set()
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        heads = self.n_local_heads
+        start = heads * get_tensor_model_parallel_rank()
 
         def load_sink(param, weight):
-            # Through the parameter, not ``.data``, so ModelExpress records the destination slice.
-            # The padding is set too: a layerwise reload materializes the parameter uninitialized.
-            param[:heads_per_rank].copy_(weight[head_start : head_start + heads_per_rank])
-            param[heads_per_rank:].fill_(-float("inf"))
+            param[:heads].copy_(weight[start : start + heads])
+            param[heads:].fill_(-float("inf"))
+
+        set_weight_attrs(self.attn_sink, {"weight_loader": load_sink})
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        loaded_params: set[str] = set()
 
         def remaining_weights():
             for name, weight in weights:
                 if "attn_sink" not in name or dsv4_model.is_pp_missing_parameter(name, self):
                     yield name, weight
                     continue
-                param = params[name]
-                if not hasattr(param, "weight_loader"):
-                    param.weight_loader = load_sink
-                param.weight_loader(param, weight)
+                params[name].weight_loader(params[name], weight)
                 loaded_params.add(name)
 
         loaded_params.update(original_load_weights(self, remaining_weights()))
         return loaded_params
 
     load_weights._prime_rl_uses_weight_loaders = True
+    dsv4_attention.DeepseekV4Attention.__init__ = __init__
     dsv4_model.DeepseekV4Model.load_weights = load_weights
     init_logger("vllm.prime_rl.deepseek_v4").info("DeepSeek V4 attn_sink loads through param.weight_loader.")
 
