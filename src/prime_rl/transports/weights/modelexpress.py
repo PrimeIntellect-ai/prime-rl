@@ -47,7 +47,8 @@ class ModelExpressWeightSender(WeightSender):
         # routing table) go as fp32 copies, exact below 2**24, and inference casts them back.
         for name, tensor in tensors.items():
             if not tensor.is_floating_point():
-                if tensor.numel() and tensor.abs().max() >= 2**24:
+                local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+                if local.numel() and local.abs().max() >= 2**24:
                     raise ValueError(f"{name} holds integers that float32 cannot carry exactly")
                 tensors[name] = tensor.to(torch.float32)
                 overrides[name] = torch.float32
