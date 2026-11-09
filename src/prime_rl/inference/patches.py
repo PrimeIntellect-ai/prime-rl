@@ -267,11 +267,18 @@ def monkey_patch_deepseek_v4_attn_sink_loading():
     init_logger("vllm.prime_rl.deepseek_v4").info("DeepSeek V4 attn_sink loads through param.weight_loader.")
 
 
-def reset_deepseek_v4_sink_padding(model) -> None:
-    """Set the padded slots of every DeepSeek V4 attention sink back to ``-inf`` (no sink).
+def finalize_deepseek_v4_weights(model) -> None:
+    """Finish a DeepSeek V4 weight install that bypassed ``load_weights``, as ModelExpress's does.
 
-    The sink loader fills them, but ModelExpress installs only the copies it captured into a
-    zero-initialized parameter, so call this after each ModelExpress install."""
+    ``load_weights`` ends with ``process_weights_after_loading``, which derives the hyper-connection
+    broadcast weights (and Mega MoE's packed experts), and the sink loader sets the padded sink slots
+    to ``-inf``. ModelExpress writes only the weights it captured, into zero-initialized parameters,
+    so call this after each ModelExpress install."""
+    from vllm.models.deepseek_v4.nvidia.model import DeepseekV4ForCausalLM
+
+    if not isinstance(model, DeepseekV4ForCausalLM):
+        return
+    model.process_weights_after_loading()
     for module in model.modules():
         sink, heads = getattr(module, "attn_sink", None), getattr(module, "n_local_heads", None)
         if sink is not None and heads is not None:
