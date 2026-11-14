@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -9,6 +10,7 @@ from torch import Tensor
 
 from prime_rl import monitors
 from prime_rl.monitors.file.traces.update import make_update
+from prime_rl.utils.distributed import all_gather_bytes
 
 
 class AnnotationWriter:
@@ -70,14 +72,38 @@ class AnnotationWriter:
         must call it once per step."""
         records, self._pending = self._pending, []
         if dist.is_initialized() and self.world.world_size > 1:
-            gathered: list[list[dict[str, Any]]] | None = None
-            if self.world.rank == 0:
-                gathered = [[] for _ in range(self.world.world_size)]
-            dist.gather_object(records, gathered, dst=0)
-            if gathered is None:
+            gathered = all_gather_bytes(_encode_records(records))
+            if self.world.rank != 0:
                 return
-            records = [record for rank_records in gathered for record in rank_records]
+            records = [record for payload in gathered for record in _decode_records(payload)]
         asyncio.run(monitors.log_annotations(records))
+
+
+def _encode_records(records: list[dict[str, Any]]) -> bytes:
+    """A JSON header of ``(trace_id, branch_index, length)`` per branch, then every branch's logprobs and entropies
+    as raw float32."""
+    keys, streams = [], []
+    for record in records:
+        for branch in record["branches"]:
+            keys.append((record["trace_id"], branch["index"], len(branch["trainer_logprobs"])))
+            streams += [branch["trainer_logprobs"], branch["entropies"]]
+    header = json.dumps(keys, separators=(",", ":")).encode()
+    body = np.concatenate(streams).astype(np.float32).tobytes() if streams else b""
+    return len(header).to_bytes(8, "little") + header + body
+
+
+def _decode_records(payload: bytes) -> list[dict[str, Any]]:
+    if not payload:
+        return []
+    header_size = int.from_bytes(payload[:8], "little")
+    keys = json.loads(payload[8 : 8 + header_size])
+    floats = np.frombuffer(payload[8 + header_size :], dtype=np.float32)
+    records, start = [], 0
+    for trace_id, branch_index, length in keys:
+        logprobs, entropies = floats[start : start + length], floats[start + length : start + 2 * length]
+        start += 2 * length
+        records.append(make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}}))
+    return records
 
 
 def _masked_floats(tensor: Tensor, mask: np.ndarray, decimals: int | None) -> np.ndarray:
