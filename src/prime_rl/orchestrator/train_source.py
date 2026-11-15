@@ -121,10 +121,11 @@ class TrainSource(Reconfigurable):
             get_logger().info(f"Dropped the checkpointed curriculum state of env {name}, which is no longer configured")
         self._reopen(state_dict.get("open_groups", []))
 
-    def _reopen(self, open_groups: list[tuple[str, str]]) -> None:
+    def _reopen(self, open_groups: list[tuple[str, str] | tuple[str, str, int]]) -> None:
         removed_env: Counter[str] = Counter()
         removed_task: Counter[str] = Counter()
-        for env_name, task_key in open_groups:
+        # Newer checkpoints also record each group's size; this version always uses the env's group size.
+        for env_name, task_key, *_ in open_groups:
             if env_name not in self.curricula:
                 removed_env[env_name] += 1
             elif (task := self.curricula[env_name].sampler.find_task(task_key)) is None:
