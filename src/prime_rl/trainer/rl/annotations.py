@@ -102,7 +102,9 @@ def _decode_records(payload: bytes) -> list[dict[str, Any]]:
     for trace_id, branch_index, length in keys:
         logprobs, entropies = floats[start : start + length], floats[start + length : start + 2 * length]
         start += 2 * length
-        records.append(make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}}))
+        records.append(
+            make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}})
+        )
     return records
 
 
