@@ -72,40 +72,75 @@ class AnnotationWriter:
         must call it once per step."""
         records, self._pending = self._pending, []
         if dist.is_initialized() and self.world.world_size > 1:
-            gathered = all_gather_bytes(_encode_records(records))
-            if self.world.rank != 0:
+            streams = [
+                (record["trace_id"], branch["index"], branch["trainer_logprobs"], branch["entropies"])
+                for record in records
+                for branch in record["branches"]
+            ]
+            gathered = gather_streams(streams, None)
+            if gathered is None:
                 return
-            records = [record for payload in gathered for record in _decode_records(payload)]
+            records = [
+                make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}})
+                for trace_id, branch_index, logprobs, entropies in gathered
+            ]
         asyncio.run(monitors.log_annotations(records))
 
 
-def _encode_records(records: list[dict[str, Any]]) -> bytes:
-    """A JSON header of ``(trace_id, branch_index, length)`` per branch, then every branch's logprobs and entropies
-    as raw float32."""
-    keys, streams = [], []
-    for record in records:
-        for branch in record["branches"]:
-            keys.append((record["trace_id"], branch["index"], len(branch["trainer_logprobs"])))
-            streams += [branch["trainer_logprobs"], branch["entropies"]]
-    header = json.dumps(keys, separators=(",", ":")).encode()
-    body = np.concatenate(streams).astype(np.float32).tobytes() if streams else b""
-    return len(header).to_bytes(8, "little") + header + body
+def gather_streams(
+    streams: list[tuple[str, int, np.ndarray, np.ndarray]], group: dist.ProcessGroup | None
+) -> list[tuple[str, int, np.ndarray, np.ndarray]] | None:
+    """Gather ``(trace_id, branch_index, logprobs, entropies)`` streams to the group's
+    first rank, in group-rank order; returns None on the other ranks.
 
+    Only the keys travel as bytes (JSON). The floats travel as one ``(2, n)`` float32 tensor
+    per member, padded to the longest member, which the receiver copies to host once
+    and splits into views."""
+    rank, size = dist.get_rank(group), dist.get_world_size(group)
+    device = torch.device("cuda", torch.cuda.current_device()) if dist.get_backend(group) == "nccl" else None
+    keys = [(trace_id, branch_index, len(logprobs)) for trace_id, branch_index, logprobs, _ in streams]
+    flat = (
+        np.concatenate([np.stack([logprobs, entropies]) for _, _, logprobs, entropies in streams], axis=1)
+        if streams
+        else np.empty((2, 0), dtype=np.float32)
+    )
 
-def _decode_records(payload: bytes) -> list[dict[str, Any]]:
-    if not payload:
+    lengths = [torch.zeros(1, dtype=torch.long, device=device) for _ in range(size)]
+    dist.all_gather(lengths, torch.tensor([flat.shape[1]], device=device), group=group)
+    lengths = [int(length.item()) for length in lengths]
+    encoded_keys = json.dumps(keys, separators=(",", ":")).encode()
+    gathered_key_bytes = all_gather_bytes(encoded_keys, group)
+    gathered_keys = [json.loads(payload) for payload in gathered_key_bytes] if rank == 0 else None
+
+    width = max(lengths)
+    received = None
+    if width:
+        # Every member sends the same shape; the padding past its own length is never read.
+        send = torch.empty((2, width), dtype=torch.float32, device=device)
+        send[:, : flat.shape[1]] = torch.from_numpy(flat)
+        received = torch.empty((size, 2, width), dtype=torch.float32, device=device) if rank == 0 else None
+        dist.gather(send, list(received.unbind(0)) if received is not None else None, group_dst=0, group=group)
+    if rank != 0:
+        return None
+    if received is None:
         return []
-    header_size = int.from_bytes(payload[:8], "little")
-    keys = json.loads(payload[8 : 8 + header_size])
-    floats = np.frombuffer(payload[8 + header_size :], dtype=np.float32)
-    records, start = [], 0
-    for trace_id, branch_index, length in keys:
-        logprobs, entropies = floats[start : start + length], floats[start + length : start + 2 * length]
-        start += 2 * length
-        records.append(
-            make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}})
-        )
-    return records
+
+    host = received.cpu().numpy()
+    gathered: list[tuple[str, int, np.ndarray, np.ndarray]] = []
+    assert gathered_keys is not None
+    for member, member_keys in enumerate(gathered_keys):
+        start = 0
+        for trace_id, branch_index, length in member_keys:
+            gathered.append(
+                (
+                    trace_id,
+                    branch_index,
+                    host[member, 0, start : start + length],
+                    host[member, 1, start : start + length],
+                )
+            )
+            start += length
+    return gathered
 
 
 def _masked_floats(tensor: Tensor, mask: np.ndarray, decimals: int | None) -> np.ndarray:
