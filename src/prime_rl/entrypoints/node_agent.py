@@ -160,7 +160,9 @@ class NodeAgent:
         elif self.digest is not None and use.checks is not None:
             env[ADMIN_TOKEN_DIGEST_VAR] = self.digest
         if gpus is not None:
-            env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
+            from prime_rl.utils.device import VISIBLE_DEVICES_ENV
+
+            env[VISIBLE_DEVICES_ENV] = ",".join(map(str, gpus))
         return env
 
     def start(self) -> None:
