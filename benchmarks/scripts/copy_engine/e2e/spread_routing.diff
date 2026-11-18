@@ -1,0 +1,33 @@
+--- a/src/prime_rl/trainer/models/layers/moe.py
++++ b/src/prime_rl/trainer/models/layers/moe.py
+@@ -4,6 +4,8 @@
+ # This source code is licensed under the BSD-style license found in the
+ # LICENSE file in the root directory of this source tree.
+ 
++import functools
++import random
+ from dataclasses import dataclass
+ from typing import Literal
+ 
+@@ -49,6 +51,11 @@
+     return None
+ 
+ 
++@functools.cache
++def _balanced_expert_order(num_experts: int) -> list[int]:
++    return random.Random(993).sample(range(num_experts), num_experts)
++
++
+ @dataclass
+ class MoEArgs:
+     num_experts: int = 8
+@@ -217,7 +224,8 @@
+         elif self.force_balanced:
+             num_tokens = scores.shape[0]
+             arange = torch.arange(num_tokens * self.top_k, device=scores.device)
+-            selected_experts_indices = (arange % self.num_experts).view(num_tokens, self.top_k)
++            spread = torch.tensor(_balanced_expert_order(self.num_experts), device=scores.device)
++            selected_experts_indices = spread[arange % self.num_experts].view(num_tokens, self.top_k)
+             top_scores = scores.gather(dim=1, index=selected_experts_indices)
+         else:
+             selection_scores = scores
