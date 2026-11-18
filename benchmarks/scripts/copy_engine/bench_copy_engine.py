@@ -7,8 +7,8 @@ repeats the NCCL arm, a noise floor). The layer is built and configured as the t
 (``configure_moe_runtime``), with the same activation checkpointing wrapper and ``torch.compile``. Each arm compiles
 during its warm-up, before the next arm is configured, since the copy-engine arm changes an Inductor setting the other
 arms must not compile with. The arms run in interleaved rounds, and every arm's median step time is reported with the
-speed of each arm relative to the default, and its peak memory during one step above the memory allocated at the
-step's start (max over ranks).
+speed of each arm relative to the default, with its memory above the step's starting allocation (max over ranks):
+after the forward (what the layer keeps for its backward) and at the step's peak.
 
 Requires SM90 GPUs of one node and the ``quack`` extra.
 
@@ -141,16 +141,23 @@ def main() -> None:
             step(layers[arm])
     torch.cuda.synchronize()
 
-    peak_mib = {}
+    peak_mib, saved_mib = {}, {}
     for arm in arms:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         start = torch.cuda.memory_allocated()
-        step(layers[arm])
+        out = layers[arm](x)
         torch.cuda.synchronize()
-        peak = torch.tensor(float(torch.cuda.max_memory_allocated() - start), device="cuda")
-        dist.all_reduce(peak, op=dist.ReduceOp.MAX)
-        peak_mib[arm] = peak.item() / 2**20
+        memory = [torch.cuda.memory_allocated() - start]
+        out.backward(dy)
+        del out
+        x.grad = None
+        for parameter in layers[arm].parameters():
+            parameter.grad = None
+        torch.cuda.synchronize()
+        memory = torch.tensor([float(memory[0]), float(torch.cuda.max_memory_allocated() - start)], device="cuda")
+        dist.all_reduce(memory, op=dist.ReduceOp.MAX)
+        saved_mib[arm], peak_mib[arm] = (memory / 2**20).tolist()
 
     if args.profile_arm:
         os.makedirs(args.profile_dir, exist_ok=True)
@@ -184,7 +191,7 @@ def main() -> None:
 
     if args.per_iteration_out:
         with open(f"{args.per_iteration_out}.rank{rank}.json", "w") as f:
-            json.dump({"args": vars(args), "peak_mib": peak_mib, "step_ms": rank_times}, f)
+            json.dump({"args": vars(args), "saved_mib": saved_mib, "peak_mib": peak_mib, "step_ms": rank_times}, f)
 
     if rank == 0:
         print(
@@ -198,7 +205,8 @@ def main() -> None:
             ratio = f"{reference / medians[arm]:.3f}" if reference is not None else "-"
             print(
                 f"{arm:26} median {medians[arm]:8.3f} ms  min {min(values):8.3f}  max {max(values):8.3f}  "
-                f"default/arm {ratio} (below 1 is slower)  peak {peak_mib[arm]:8.1f} MiB"
+                f"default/arm {ratio} (below 1 is slower)  "
+                f"saved {saved_mib[arm]:7.1f} MiB  peak {peak_mib[arm]:7.1f} MiB"
             )
         if "torch+fused_gather" in medians and "copy_engine+fused_gather" in medians:
             ratio = medians["torch+fused_gather"] / medians["copy_engine+fused_gather"]
