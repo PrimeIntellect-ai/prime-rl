@@ -17,7 +17,7 @@ All runs used one node of 8 H100 GPUs (SM90, NVLink) with EP8, from a scratch co
 | 2048 | 16384 | none | 21.551 | 12.844 | 12.343 | 1.746 | 1.041 | +392 |
 | 2048 | 16384 | full | 29.454 | 14.989 | 14.479 | 2.034 | 1.035 | +392 |
 
-At 8192 tokens per GPU the FP8 layer has 10 to 12% lower throughput than bf16 (each step takes 12 to 14% longer); at 16384 it is 3 to 4% faster. Each arm compiled once, during its warm-up: the logs show three recompiles per rank, the later arms compiling the same `forward` again, and none during the timed rounds. In 1.6% of the clock samples a GPU was held back by its software power cap.
+At 8192 tokens per GPU the FP8 layer has 10 to 12% lower throughput than bf16 (each step takes 12 to 14% longer); at 16384 it is 3 to 4% faster. Each arm compiled once, during its warm-up: the logs show three recompiles per rank, the later arms compiling the same `forward` again, and none during the timed rounds. In 1.6% of the clock samples a GPU was held back by its software power cap. The peak column is measured above the step's starting allocation, so it rose by 72 MiB at commit 763829887, which removed a cache of transposed FP8 blocks: the cache held one layer's transposed weights (48 MiB gate_up, 24 MiB down per rank) from each backward until the next forward's all-gather, across the step's start. A CUDA allocator history of one 8192-token FP8 step before and after that commit shows the step starting 72 MiB lower (0.406 against 0.477 GiB) and reaching the same absolute peak (1.576 GiB on rank 0, 1.578 GiB on rank 7).
 
 ### Where the 8192-token loss goes
 
