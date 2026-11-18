@@ -22,6 +22,7 @@ from collections.abc import Callable
 
 import torch
 from torch import Tensor
+from torch.fx.node import has_side_effect
 
 from prime_rl.trainer.distributed.copy_engine import Copy, engine
 from prime_rl.trainer.distributed.host_copy import host_copy_start, host_copy_wait
@@ -466,6 +467,19 @@ def _combine_autograd(ctx, grad: Tensor):
 
 
 combine.register_autograd(_combine_autograd, setup_context=_combine_setup_context)
+
+for _op in (
+    dispatch,
+    dispatch_routes,
+    dispatch_backward,
+    gate_up,
+    gate_up_dgrad,
+    down,
+    down_grad,
+    combine,
+    combine_backward,
+):
+    has_side_effect(_op._opoverload)
 
 
 class CopyEngineFusedGatherTokenDispatcher(FusedGatherPerRankTokenDispatcher):
