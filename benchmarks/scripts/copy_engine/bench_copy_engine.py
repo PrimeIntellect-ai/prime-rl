@@ -18,6 +18,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import statistics
 
@@ -72,6 +73,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--profile-arm", choices=list(ARMS), default=None, help="trace this arm instead of timing")
     parser.add_argument("--profile-dir", default="traces")
+    parser.add_argument(
+        "--per-iteration-out", default=None, help="write every arm's step times per rank to <this>.rank<r>.json"
+    )
     return parser.parse_args()
 
 
@@ -161,6 +165,7 @@ def main() -> None:
         return
 
     times = {arm: [] for arm in arms}
+    rank_times = {arm: [] for arm in arms}
     for round_index in range(args.rounds):
         order = arms[round_index % len(arms) :] + arms[: round_index % len(arms)]
         for arm in order:
@@ -173,8 +178,13 @@ def main() -> None:
                 events[i + 1].record()
             torch.cuda.synchronize()
             step_times = torch.tensor([a.elapsed_time(b) for a, b in zip(events, events[1:])], device="cuda")
+            rank_times[arm].append({"round": round_index, "ms": step_times.tolist()})
             dist.all_reduce(step_times, op=dist.ReduceOp.MAX)
             times[arm].extend(step_times.tolist())
+
+    if args.per_iteration_out:
+        with open(f"{args.per_iteration_out}.rank{rank}.json", "w") as f:
+            json.dump({"args": vars(args), "peak_mib": peak_mib, "step_ms": rank_times}, f)
 
     if rank == 0:
         print(
