@@ -66,6 +66,15 @@ class FusedGatherFp8ExpertCompute(FusedGatherExpertCompute):
     """`FusedGatherExpertCompute` whose routed experts run in blockwise FP8 (`fused_gather_fp8`) on FP8 all-gathered
     weights. Only the copy-engine dispatcher (`CopyEngineFusedGatherFp8TokenDispatcher`) runs them."""
 
+    def validate(self, experts) -> None:
+        super().validate(experts)
+        hidden, width = experts.down_proj.shape[1:]
+        if hidden % BLOCK or width % BLOCK:
+            raise ValueError(
+                f"The FP8 fused_gather expert compute needs the hidden size ({hidden}) and the expert width ({width}) "
+                f"to be multiples of {BLOCK}."
+            )
+
     def __call__(self, experts, *args) -> Tensor:
         raise RuntimeError(
             "The FP8 fused_gather experts run inside the copy-engine dispatch only (model.moe.dispatch.type = "
