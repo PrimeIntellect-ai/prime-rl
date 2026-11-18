@@ -21,6 +21,7 @@ critical path right after the dispatch's split sizes reach the host.
 import ctypes
 import itertools
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -64,12 +65,18 @@ class _CopyAttributes(ctypes.Structure):
 
 
 _DRIVER = None
+_PRIMARY_CONTEXTS: dict[int, ctypes.c_void_p] = {}
+
+
+@cache
+def _libcuda() -> ctypes.CDLL:
+    return ctypes.CDLL("libcuda.so.1")
 
 
 def _driver():
     global _DRIVER
     if _DRIVER is None:
-        lib = ctypes.CDLL("libcuda.so.1")
+        lib = _libcuda()
         batch_memop = lib.cuStreamBatchMemOp_v2
         batch_memop.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
         batch_memop.restype = ctypes.c_int
@@ -92,6 +99,22 @@ def _driver():
 def _check(result: int, call: str) -> None:
     if result != 0:
         raise RuntimeError(f"copy-engine all-to-all: {call} failed with CUresult {result}")
+
+
+def _bind_context(device: int) -> None:
+    """Make ``device``'s primary context current on this thread if no context is: a thread that has made no CUDA
+    runtime call yet (autograd's device thread before its first kernel) has none, and driver calls on it fail."""
+    lib = _libcuda()
+    current = ctypes.c_void_p()
+    _check(lib.cuCtxGetCurrent(ctypes.byref(current)), "cuCtxGetCurrent")
+    if current.value:
+        return
+    if device not in _PRIMARY_CONTEXTS:
+        handle, context = ctypes.c_int(), ctypes.c_void_p()
+        _check(lib.cuDeviceGet(ctypes.byref(handle), device), "cuDeviceGet")
+        _check(lib.cuDevicePrimaryCtxRetain(ctypes.byref(context), handle), "cuDevicePrimaryCtxRetain")
+        _PRIMARY_CONTEXTS[device] = context
+    _check(lib.cuCtxSetCurrent(_PRIMARY_CONTEXTS[device]), "cuCtxSetCurrent")
 
 
 @dataclass
@@ -120,7 +143,8 @@ class CopyEngineAllToAll:
         self.group = group
         self.rank, self.world = group.rank(), group.size()
         self.slot_bytes = slot_bytes
-        self.buffer = symm_mem.empty(2 * slot_bytes, dtype=torch.uint8, device=torch.cuda.current_device())
+        self.device = torch.cuda.current_device()
+        self.buffer = symm_mem.empty(2 * slot_bytes, dtype=torch.uint8, device=self.device)
         handle = symm_mem.rendezvous(self.buffer, group.group_name)
         self.peer_ptrs = [handle.get_buffer(p, (2 * slot_bytes,), torch.uint8).data_ptr() for p in range(self.world)]
         # [slot, kind, source rank] int32 in every rank's signal pad.
@@ -140,7 +164,7 @@ class CopyEngineAllToAll:
         self.write_ready = [self._memops([(self._word(p, s, _READY, self.rank), False) for p in peers]) for s in (0, 1)]
         self.wait_ready = [self._memops([(self._word(self.rank, s, _READY, p), True) for p in peers]) for s in (0, 1)]
         self.write_done = [self._memops([(self._word(p, s, _DONE, self.rank), False) for p in peers]) for s in (0, 1)]
-        device = torch.cuda.current_device()
+        device = self.device
         self.attrs = _CopyAttributes(1, _Location(1, device), _Location(1, device), 1)
         self.attrs_index = (ctypes.c_size_t * 1)(0)
 
@@ -164,6 +188,7 @@ class CopyEngineAllToAll:
     def acquire(self) -> tuple[int, Tensor]:
         """The next transfer's epoch and its slot, ``[slot_bytes]`` bytes, once every peer has read the slot's
         previous rows (the current stream waits). Write the rows to send into it on the current stream."""
+        _bind_context(self.device)
         self.epoch += 1
         slot = self.epoch % 2
         previous = self.slot_epochs[slot]
@@ -177,6 +202,7 @@ class CopyEngineAllToAll:
         signal the peers and pull each group's copies (the rows each peer sends here), one group after the other, on
         the transfer stream, once every peer has signaled. Returns a ticket for `peek` (one group's tensors) and
         `wait` (all of them)."""
+        _bind_context(self.device)
         slot = epoch % 2
         compute, stream = torch.cuda.current_stream(), self.stream
         if self.world > 1:
@@ -249,10 +275,13 @@ def engine(group_name: str, slot_bytes: int | None = None) -> CopyEngineAllToAll
         raise RuntimeError(f"copy-engine all-to-all: the first transfer of group {group_name} must size its engine")
     group = dist.distributed_c10d._resolve_process_group(group_name)
     if current is not None:
-        if current.pending:
+        pending = torch.tensor(len(current.pending), device=torch.cuda.current_device())
+        dist.all_reduce(pending, op=dist.ReduceOp.MAX, group=group)
+        if pending.item():
             raise RuntimeError("copy-engine all-to-all: the slots cannot grow while a transfer is pending")
         torch.cuda.synchronize()
         dist.barrier(group)
+        del _ENGINES[group_name], current
     _ENGINES[group_name] = CopyEngineAllToAll(group, slot_bytes)
     return _ENGINES[group_name]
 
