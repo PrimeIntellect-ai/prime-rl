@@ -3,7 +3,7 @@ routing fixed (``routed_experts``) so that both compute the same routes. FSDP al
 in training: at EP over all ranks from one rank's shard, and at half that EP from the shards of two ranks, whose
 gathered blocks and scales must equal the cast of the whole weight bit for bit. FP8 quantization puts the outputs and
 gradients at 2e-2 to 8e-2 relative error from fp32 (the bf16 shared expert at about 5e-3); each tensor's bound is 1.5x
-its largest measured error, and a layout bug puts them near 1.
+its largest measured error, and a layout bug puts them near 1. In the last step the first rank has no tokens.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe_fp8.py``."""
 
@@ -155,8 +155,9 @@ def test_fp8_copy_engine_matches_fp32_reference(world_size, ep_divisor, ac, comp
     layer, dims = _fp8_layer(moe, ac, compiled, world_size, world_size // ep_divisor)
     _check_fp8_all_gather(layer, moe, reference, dims)
     far = []
-    for step in range(3):
-        x, grad, routes = _inputs(2048 + 256 * rank + 1024 * step, 100 * step + rank)
+    for step in range(4):
+        num_tokens = 0 if step == 3 and rank == 0 else 2048 + 256 * rank + 1024 * step
+        x, grad, routes = _inputs(num_tokens, 100 * step + rank)
         if compiled:
             torch._dynamo.maybe_mark_dynamic(x, 1)
             torch._dynamo.maybe_mark_dynamic(routes, 1)
@@ -176,6 +177,8 @@ def test_fp8_copy_engine_matches_fp32_reference(world_size, ep_divisor, ac, comp
 
         assert actual.keys() == expected.keys()
         for name in expected:
+            if expected[name].numel() == 0:
+                continue
             error = ((actual[name].float() - expected[name]).norm() / expected[name].norm()).item()
             if rank == 0:
                 print(f"ep={dims.ep} ac={ac} compiled={compiled} step {step} {name}: {error:.3e}")
