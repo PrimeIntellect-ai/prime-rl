@@ -1,0 +1,160 @@
+copy_engine+fused_gather-ac_none-rank0.json
+  kernels: 86
+  compute kernels ms: 4.310
+  nccl kernels ms: 0.191
+  memcpy and memset ms: 0.348
+  gpu window ms: 9.111
+  busy ms: 4.842
+  idle ms: 4.022
+  host step ms: 9.741
+  steps: 5
+copy_engine+fused_gather-ac_none-rank1.json
+  kernels: 86
+  compute kernels ms: 4.392
+  nccl kernels ms: 0.052
+  memcpy and memset ms: 0.349
+  gpu window ms: 9.083
+  busy ms: 4.794
+  idle ms: 4.291
+  host step ms: 9.641
+  steps: 5
+copy_engine+fused_gather-ac_none-rank2.json
+  kernels: 86
+  compute kernels ms: 4.304
+  nccl kernels ms: 1.300
+  memcpy and memset ms: 0.348
+  gpu window ms: 9.502
+  busy ms: 5.957
+  idle ms: 3.309
+  host step ms: 9.352
+  steps: 5
+copy_engine+fused_gather-ac_none-rank3.json
+  kernels: 86
+  compute kernels ms: 4.327
+  nccl kernels ms: 1.254
+  memcpy and memset ms: 0.346
+  gpu window ms: 9.638
+  busy ms: 5.920
+  idle ms: 3.361
+  host step ms: 9.659
+  steps: 5
+copy_engine+fused_gather-ac_none-rank4.json
+  kernels: 86
+  compute kernels ms: 4.359
+  nccl kernels ms: 1.405
+  memcpy and memset ms: 0.360
+  gpu window ms: 9.501
+  busy ms: 6.120
+  idle ms: 3.159
+  host step ms: 9.651
+  steps: 5
+copy_engine+fused_gather-ac_none-rank5.json
+  kernels: 86
+  compute kernels ms: 4.353
+  nccl kernels ms: 0.978
+  memcpy and memset ms: 0.359
+  gpu window ms: 9.306
+  busy ms: 5.681
+  idle ms: 3.685
+  host step ms: 9.553
+  steps: 5
+copy_engine+fused_gather-ac_none-rank6.json
+  kernels: 86
+  compute kernels ms: 4.284
+  nccl kernels ms: 0.346
+  memcpy and memset ms: 0.358
+  gpu window ms: 9.127
+  busy ms: 4.989
+  idle ms: 4.146
+  host step ms: 9.626
+  steps: 5
+copy_engine+fused_gather-ac_none-rank7.json
+  kernels: 86
+  compute kernels ms: 4.312
+  nccl kernels ms: 1.077
+  memcpy and memset ms: 0.362
+  gpu window ms: 9.610
+  busy ms: 5.734
+  idle ms: 3.540
+  host step ms: 9.686
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank0.json
+  kernels: 89
+  compute kernels ms: 4.128
+  nccl kernels ms: 3.105
+  memcpy and memset ms: 0.296
+  gpu window ms: 11.105
+  busy ms: 7.532
+  idle ms: 3.675
+  host step ms: 11.320
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank1.json
+  kernels: 89
+  compute kernels ms: 4.192
+  nccl kernels ms: 2.942
+  memcpy and memset ms: 0.300
+  gpu window ms: 10.921
+  busy ms: 7.427
+  idle ms: 4.171
+  host step ms: 11.020
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank2.json
+  kernels: 89
+  compute kernels ms: 4.149
+  nccl kernels ms: 3.334
+  memcpy and memset ms: 0.306
+  gpu window ms: 10.905
+  busy ms: 7.789
+  idle ms: 4.527
+  host step ms: 11.555
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank3.json
+  kernels: 89
+  compute kernels ms: 4.146
+  nccl kernels ms: 2.312
+  memcpy and memset ms: 0.305
+  gpu window ms: 11.109
+  busy ms: 6.752
+  idle ms: 4.959
+  host step ms: 11.968
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank4.json
+  kernels: 89
+  compute kernels ms: 4.166
+  nccl kernels ms: 1.031
+  memcpy and memset ms: 0.303
+  gpu window ms: 10.331
+  busy ms: 5.503
+  idle ms: 5.491
+  host step ms: 10.888
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank5.json
+  kernels: 89
+  compute kernels ms: 4.167
+  nccl kernels ms: 2.824
+  memcpy and memset ms: 0.300
+  gpu window ms: 10.800
+  busy ms: 7.306
+  idle ms: 4.273
+  host step ms: 11.241
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank6.json
+  kernels: 89
+  compute kernels ms: 4.110
+  nccl kernels ms: 3.085
+  memcpy and memset ms: 0.302
+  gpu window ms: 10.818
+  busy ms: 7.492
+  idle ms: 4.223
+  host step ms: 11.192
+  steps: 5
+copy_engine+fp8_fused_gather-ac_none-rank7.json
+  kernels: 89
+  compute kernels ms: 4.121
+  nccl kernels ms: 3.118
+  memcpy and memset ms: 0.308
+  gpu window ms: 10.854
+  busy ms: 7.537
+  idle ms: 4.553
+  host step ms: 11.347
+  steps: 5
