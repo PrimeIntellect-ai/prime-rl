@@ -3,7 +3,8 @@ routing fixed (``routed_experts``) so that both compute the same routes. FSDP al
 in training: at EP over all ranks from one rank's shard, and at half that EP from the shards of two ranks, whose
 gathered blocks and scales must equal the cast of the whole weight bit for bit. FP8 quantization puts the outputs and
 gradients at 2e-2 to 8e-2 relative error from fp32 (the bf16 shared expert at about 5e-3); each tensor's bound is 1.5x
-its largest measured error, and a layout bug puts them near 1. In the last step the first rank has no tokens.
+its largest measured error, and a layout bug puts them near 1. In the fourth step the first rank has no tokens, and in
+the fifth no token routes to the last EP rank's experts, so that rank receives no rows.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe_fp8.py``."""
 
@@ -109,9 +110,9 @@ def _check_fp8_all_gather(layer: torch.nn.Module, moe: MoE, reference: MoE, dims
         weight = weight.to_local() if isinstance(weight, DTensor) else weight
         assert isinstance(weight, Fp8ExpertWeight)
         full = getattr(reference.experts, name).detach()[first : first + local_experts]
-        blocks = cast_weight(full.contiguous(), interleave, transpose=False)
-        assert torch.equal(weight._data.view(torch.uint8), blocks.data.view(torch.uint8)), name
-        assert torch.equal(weight._scale, blocks.scale), name
+        data, scale = cast_weight(full.contiguous(), interleave)
+        assert torch.equal(weight._data.view(torch.uint8), data.view(torch.uint8)), name
+        assert torch.equal(weight._scale, scale), name
     layer.reshard()
 
 
@@ -127,11 +128,13 @@ def _reference(moe: MoE, x: torch.Tensor, routed_experts: torch.Tensor) -> torch
     return out.view_as(x)
 
 
-def _inputs(num_tokens: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _inputs(
+    num_tokens: int, seed: int, num_experts: int = NUM_EXPERTS
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     generator = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16()
     grad = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16()
-    routes = torch.rand((num_tokens, NUM_EXPERTS), generator=generator, device="cuda").topk(TOP_K, dim=1).indices
+    routes = torch.rand((num_tokens, num_experts), generator=generator, device="cuda").topk(TOP_K, dim=1).indices
     return x, grad, routes.view(1, num_tokens, TOP_K)
 
 
@@ -155,9 +158,10 @@ def test_fp8_copy_engine_matches_fp32_reference(world_size, ep_divisor, ac, comp
     layer, dims = _fp8_layer(moe, ac, compiled, world_size, world_size // ep_divisor)
     _check_fp8_all_gather(layer, moe, reference, dims)
     far = []
-    for step in range(4):
-        num_tokens = 0 if step == 3 and rank == 0 else 2048 + 256 * rank + 1024 * step
-        x, grad, routes = _inputs(num_tokens, 100 * step + rank)
+    for step in range(5):
+        num_tokens = 0 if step == 3 and rank == 0 else 2048 + 256 * rank + 1024 * (step % 4)
+        num_experts = NUM_EXPERTS - NUM_EXPERTS // dims.ep if step == 4 else NUM_EXPERTS
+        x, grad, routes = _inputs(num_tokens, 100 * step + rank, num_experts)
         if compiled:
             torch._dynamo.maybe_mark_dynamic(x, 1)
             torch._dynamo.maybe_mark_dynamic(routes, 1)
