@@ -19,10 +19,7 @@ import triton.language as tl
 from torch import Tensor
 
 from prime_rl.trainer.distributed.per_rank.fused_gather import _gemm, launches
-from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks
-
-BLOCK = 128
-FP8_MAX = 448.0
+from prime_rl.trainer.models.kernels.fp8_blocks import BLOCK, FP8_MAX, Fp8Blocks
 
 
 def _tma_aligned(rows: int) -> int:
@@ -283,11 +280,10 @@ def swiglu_backward(
 
 @dataclass(frozen=True)
 class PaddedRoutes:
-    """The fused-gather routes with every local expert's rows padded to a multiple of 128 (`padded_routes`): the slot map into
-    the padded rows, every padded row's token (0 for padding) and flat slot (the extra slot ``S * W`` for padding),
-    the padded rows of each expert (``cu_seqlens``) and every padded row's expert (DeepGEMM's grouped layout)."""
+    """The fused-gather routes with every local expert's rows padded to a multiple of 128 (`padded_routes`): every
+    padded row's token (0 for padding) and flat slot (the extra slot ``S * W`` for padding), the padded rows of each
+    expert (``cu_seqlens``) and every padded row's expert (DeepGEMM's grouped layout)."""
 
-    slots: Tensor
     token_of_row: Tensor
     slot_of_row: Tensor
     cu_seqlens: Tensor
@@ -367,8 +363,9 @@ def _padded_rows_kernel(
 def padded_routes(
     slots: Tensor, rows_per_expert: Tensor, num_padded: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """The padded layout (`PaddedRoutes`, as a tuple) of the slot map ``slots`` (``[S, W]``, every slot's packed row
-    or -1; rows packed by expert, ``rows_per_expert`` per local expert on the device) with ``num_padded`` rows."""
+    """The slot map into the padded rows, then the padded layout (`PaddedRoutes`, as a tuple), of the slot map
+    ``slots`` (``[S, W]``, every slot's packed row or -1; rows packed by expert, ``rows_per_expert`` per local expert
+    on the device) with ``num_padded`` rows."""
     experts, num_slots = rows_per_expert.shape[0], slots.numel()
     new_slots = torch.empty_like(slots)
     token_of_row = torch.empty(num_padded, dtype=torch.int32, device=slots.device)
@@ -468,31 +465,37 @@ def down_dgrad(
     return out, grad_scores[:-1].view(scores.shape).to(scores.dtype)
 
 
-def gate_up_wgrad(grad_preact: Tensor, x: Tensor, routes: PaddedRoutes, dtype: torch.dtype) -> Tensor:
-    """The gate_up weight gradient ``[E, 2I, D]`` (gate rows then up rows), in BF16 on quack."""
-    experts = routes.cu_seqlens.shape[0] - 1
+def gate_up_wgrad(
+    grad_preact: Tensor, x: Tensor, token_of_row: Tensor, cu_seqlens: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """The gate_up weight gradient ``[E, 2I, D]`` (gate rows then up rows), in BF16 on quack, from every padded row's
+    token and the padded rows of each expert."""
+    experts = cu_seqlens.shape[0] - 1
     grad_w1 = torch.empty((experts, grad_preact.shape[1], x.shape[1]), dtype=dtype, device=x.device)
     _gemm(
         x.t(),
         grad_preact,
         grad_w1.mT,
         launches()["gate_up_wgrad"],
-        cu_seqlens_k=routes.cu_seqlens,
-        A_idx=routes.token_of_row,
+        cu_seqlens_k=cu_seqlens,
+        A_idx=token_of_row,
         concat_layout=("out",),
     )
     return grad_w1
 
 
-def down_wgrad(grad_out: Tensor, scaled_act: Tensor, routes: PaddedRoutes, dtype: torch.dtype) -> Tensor:
-    """The down weight gradient ``[E, D, I]``, in BF16 on quack."""
-    experts = routes.cu_seqlens.shape[0] - 1
+def down_wgrad(
+    grad_out: Tensor, scaled_act: Tensor, token_of_row: Tensor, cu_seqlens: Tensor, dtype: torch.dtype
+) -> Tensor:
+    """The down weight gradient ``[E, D, I]``, in BF16 on quack, from every padded row's token and the padded rows of
+    each expert."""
+    experts = cu_seqlens.shape[0] - 1
     grad_w2 = torch.empty((experts, grad_out.shape[1], scaled_act.shape[1]), dtype=dtype, device=grad_out.device)
     return _gemm(
         grad_out.t(),
         scaled_act,
         grad_w2,
         launches()["down_wgrad"],
-        cu_seqlens_k=routes.cu_seqlens,
-        A_idx=routes.token_of_row,
+        cu_seqlens_k=cu_seqlens,
+        A_idx=token_of_row,
     )

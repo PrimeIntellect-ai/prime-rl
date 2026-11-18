@@ -35,9 +35,9 @@ from prime_rl.trainer.distributed.per_rank.overlapped import (
     dispatch,
     dispatch_routes,
 )
-from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks
+from prime_rl.trainer.models.kernels.fp8_blocks import BLOCK, Fp8Blocks, transpose_blocks
 from prime_rl.trainer.models.layers.expert_compute import to_local
-from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight, _transposed_blocks
+from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight
 
 DGRAD_CHUNK_BYTES = 1 << 28
 
@@ -101,11 +101,7 @@ class _Fp8Weight(torch.autograd.Function):
 def _blocks(data: Tensor, scale: Tensor, transposed: bool) -> Fp8Blocks:
     if not transposed:
         return Fp8Blocks(data, scale, data, scale)
-    return Fp8Blocks(data, scale, *_transposed_blocks(data, scale))
-
-
-def _routes(slots, token_of_row, slot_of_row, cu_seqlens, expert_of_row) -> fp8.PaddedRoutes:
-    return fp8.PaddedRoutes(slots, token_of_row, slot_of_row, cu_seqlens, expert_of_row)
+    return Fp8Blocks(data, scale, *transpose_blocks(data, scale))
 
 
 @torch.library.custom_op("prime_rl_ep::gate_up_fp8", mutates_args=())
@@ -132,7 +128,7 @@ def gate_up_fp8(
     scales) and the link through which `down`'s backward hands over the pre-activation's gradient. Only the routing
     weights and the link carry gradients."""
     *_routes_in, tokens, scores = engine(group_name).wait(_id(ticket))
-    routes = _routes(slots, token_of_row, slot_of_row, cu_seqlens, expert_of_row)
+    routes = fp8.PaddedRoutes(token_of_row, slot_of_row, cu_seqlens, expert_of_row)
     (preact, preact_scale), (act, act_scale) = fp8.gate_up_forward(tokens, _blocks(w1_data, w1_scale, False), routes)
     return tokens, scores, preact, preact_scale, act, act_scale, torch.zeros((), dtype=torch.float64)
 
@@ -161,9 +157,9 @@ def _(
         w1_scale.new_empty((num_received, cols), dtype=dtype),
         w1_scale.new_empty((slots.shape[0], score_cols), dtype=torch.float32),
         w1_scale.new_empty((rows, 2 * width), dtype=torch.float8_e4m3fn),
-        w1_scale.new_empty((rows, 2 * width // fp8.BLOCK), dtype=torch.float32),
+        w1_scale.new_empty((rows, 2 * width // BLOCK), dtype=torch.float32),
         w1_scale.new_empty((rows, width), dtype=torch.float8_e4m3fn),
-        w1_scale.new_empty((width // fp8.BLOCK, rows), dtype=torch.float32).T,
+        w1_scale.new_empty((width // BLOCK, rows), dtype=torch.float32).T,
         _link_fake(),
     )
 
@@ -238,8 +234,7 @@ def gate_up_fp8_backward(
         )
     del grad_q, grad_scale
     if weight_grad:
-        routes = fp8.PaddedRoutes(slots, token_of_row, token_of_row, cu_seqlens, expert_of_row)
-        link = _hand_over(fp8.gate_up_wgrad(grad_preact, tokens, routes, torch.bfloat16))
+        link = _hand_over(fp8.gate_up_wgrad(grad_preact, tokens, token_of_row, cu_seqlens, torch.bfloat16))
     return ticket, link
 
 
@@ -375,7 +370,7 @@ def down_fp8_backward(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """The link of the pre-activation's gradient (BF16, FP8 values and scales), the link of the down weight gradient
     and the routing weights' gradient."""
-    routes = _routes(token_of_row, token_of_row, slot_of_row, cu_seqlens, expert_of_row)
+    routes = fp8.PaddedRoutes(token_of_row, slot_of_row, cu_seqlens, expert_of_row)
     ranks, experts = engine(group_name).world, w2_data.shape[0]
     dgrad_bytes = token_of_row.shape[0] * w2_data.shape[2] * 2
     chunks = min(experts, max(1, -(-dgrad_bytes // DGRAD_CHUNK_BYTES)))
@@ -383,7 +378,7 @@ def down_fp8_backward(
     grads, grad_scores = fp8.down_dgrad(
         grad_out, (preact, preact_scale), _blocks(w2_data, w2_scale, True), scores, routes, bounds
     )
-    grad_w2 = fp8.down_wgrad(grad_out, grads.scaled_act, routes, torch.bfloat16)
+    grad_w2 = fp8.down_wgrad(grad_out, grads.scaled_act, token_of_row, cu_seqlens, torch.bfloat16)
     link = _hand_over((grads.grad_preact, grads.grad_q, grads.grad_scale))
     return link, _hand_over(grad_w2), grad_scores
 

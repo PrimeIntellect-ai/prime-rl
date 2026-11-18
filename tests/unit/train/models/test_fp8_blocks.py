@@ -1,13 +1,14 @@
 import pytest
 import torch
 
-from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks, cast_weight
+from prime_rl.trainer.models.kernels.fp8_blocks import cast_weight
 
 pytestmark = [pytest.mark.gpu]
 
 
-def bits(blocks: Fp8Blocks) -> list[torch.Tensor]:
-    return [blocks.data.view(torch.uint8), blocks.scale, blocks.data_t.view(torch.uint8), blocks.scale_t]
+def bits(blocks: tuple[torch.Tensor, torch.Tensor]) -> list[torch.Tensor]:
+    data, scale = blocks
+    return [data.view(torch.uint8), scale]
 
 
 def expert_master(seed: int) -> torch.Tensor:
