@@ -15,7 +15,7 @@ from prime_rl.trainer.activation_checkpointing import (
     _selective_checkpoint_policy,
     get_activation_checkpoint_wrapper,
 )
-from prime_rl.trainer.distributed.per_rank import overlapped
+from prime_rl.trainer.distributed.per_rank import overlapped, overlapped_fp8
 from prime_rl.trainer.models.layers.moe import MoE, TokenChoiceTopKRouter
 
 
@@ -65,8 +65,8 @@ def test_selective_policy_saves_default_and_custom_targets():
     assert policy(context, torch.ops.prime_rl_collectives.mxfp8_all_to_all.default) is CheckpointPolicy.MUST_SAVE
     assert policy(context, torch.ops.aten.silu.default) is CheckpointPolicy.PREFER_RECOMPUTE
 
-    dispatch_side = [overlapped.dispatch, overlapped.dispatch_routes, overlapped.gate_up]
-    combine_side = [overlapped.down, overlapped.combine]
+    dispatch_side = [overlapped.dispatch, overlapped.dispatch_routes, overlapped.gate_up, overlapped_fp8.gate_up_fp8]
+    combine_side = [overlapped.down, overlapped_fp8.down_fp8, overlapped.combine]
     for targets, saved, recomputed in (
         (DEFAULT_SELECTIVE_TARGETS, dispatch_side, combine_side),
         (frozenset({"prime_rl_ep::down"}), combine_side, dispatch_side),

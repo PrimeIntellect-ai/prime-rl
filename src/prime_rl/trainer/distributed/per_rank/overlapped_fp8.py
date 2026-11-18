@@ -214,30 +214,32 @@ def gate_up_fp8_backward(
     group_name: str,
     num_home_rows: int,
     send_input_grad: bool,
+    weight_grad: bool,
 ) -> tuple[Tensor, Tensor]:
     """`overlapped.gate_up_dgrad` in FP8 from the pre-activation's gradient handed over by ``grad_link``, then the
     BF16 gate_up weight gradient while the input gradient travels. Returns the transfer's ticket and the weight
-    gradient's link. Without ``send_input_grad`` (nothing before the dispatch needs a gradient) no transfer starts
-    and the ticket is a placeholder."""
+    gradient's link. Without ``send_input_grad`` (nothing before the dispatch needs a gradient) no transfer starts,
+    and without ``weight_grad`` no weight gradient is computed; each skipped output is a placeholder."""
     grad_preact, grad_q, grad_scale = _take_over(grad_link)
-    if not send_input_grad:
-        routes = fp8.PaddedRoutes(slots, token_of_row, token_of_row, cu_seqlens, expert_of_row)
-        return _ticket_fake(), _hand_over(fp8.gate_up_wgrad(grad_preact, tokens, routes, torch.bfloat16))
-    ticket = _start_input_grad(
-        (grad_q, grad_scale),
-        grad_scores,
-        tokens,
-        w1_data,
-        w1_scale,
-        slots,
-        expert_of_row,
-        host,
-        group_name,
-        num_home_rows,
-    )
+    ticket, link = _ticket_fake(), _link_fake()
+    if send_input_grad:
+        ticket = _start_input_grad(
+            (grad_q, grad_scale),
+            grad_scores,
+            tokens,
+            w1_data,
+            w1_scale,
+            slots,
+            expert_of_row,
+            host,
+            group_name,
+            num_home_rows,
+        )
     del grad_q, grad_scale
-    routes = fp8.PaddedRoutes(slots, token_of_row, token_of_row, cu_seqlens, expert_of_row)
-    return ticket, _hand_over(fp8.gate_up_wgrad(grad_preact, tokens, routes, torch.bfloat16))
+    if weight_grad:
+        routes = fp8.PaddedRoutes(slots, token_of_row, token_of_row, cu_seqlens, expert_of_row)
+        link = _hand_over(fp8.gate_up_wgrad(grad_preact, tokens, routes, torch.bfloat16))
+    return ticket, link
 
 
 @gate_up_fp8_backward.register_fake
@@ -255,6 +257,7 @@ def _(
     group_name,
     num_home_rows,
     send_input_grad,
+    weight_grad,
 ):
     return _ticket_fake(), _link_fake()
 
@@ -289,8 +292,10 @@ def _gate_up_autograd(
         ctx.group_name,
         ctx.num_home_rows,
         ctx.needs_input_grad[0],
+        ctx.needs_input_grad[3],
     )
-    return grad_ticket if ctx.needs_input_grad[0] else None, None, None, w1_link, *([None] * 12)
+    grad_ticket = grad_ticket if ctx.needs_input_grad[0] else None
+    return grad_ticket, None, None, w1_link if ctx.needs_input_grad[3] else None, *([None] * 12)
 
 
 gate_up_fp8.register_autograd(_gate_up_autograd, setup_context=_gate_up_setup_context)

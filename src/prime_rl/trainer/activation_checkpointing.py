@@ -53,8 +53,10 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
 
 COPY_ENGINE_NAMESPACE = "prime_rl_ep"
 COPY_ENGINE_TRANSFER_OPERATIONS = (
-    frozenset({"prime_rl_ep::dispatch", "prime_rl_ep::dispatch_routes", "prime_rl_ep::gate_up"}),
-    frozenset({"prime_rl_ep::down", "prime_rl_ep::combine"}),
+    frozenset(
+        {"prime_rl_ep::dispatch", "prime_rl_ep::dispatch_routes", "prime_rl_ep::gate_up", "prime_rl_ep::gate_up_fp8"}
+    ),
+    frozenset({"prime_rl_ep::down", "prime_rl_ep::down_fp8", "prime_rl_ep::combine"}),
 )
 
 DEFAULT_SELECTIVE_SAVE_NAMESPACES = frozenset(
@@ -96,6 +98,7 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::grouped_fp8_gemm",
         "prime_rl::fused_gather_gate_up",
         "prime_rl_ep::gate_up",
+        "prime_rl_ep::gate_up_fp8",
         "prime_rl::sparse_mla",
         "quack::gemm_act_out",
         "quack::gemm_gated_out",
