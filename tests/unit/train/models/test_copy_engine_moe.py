@@ -1,14 +1,18 @@
 """The copy-engine dispatch against the NCCL fused-gather dispatch (bit for bit) and the fused-gather compute against
 the default grouped-GEMM path (within bf16 tolerance), on one MoE layer with a shared expert.
 
-Compiled, a router that normalizes its scores (softmax, route_norm) is compared within a tolerance: Inductor fuses its
-reductions differently with each graph around them, so its routing weights can differ in the last fp32 bit between two
-dispatches before they reach either. A sigmoid router without normalization computes them pointwise, identically in
-both graphs, and is compared bit for bit.
+A compiled router that normalizes its scores (softmax, route_norm) is compared within a tolerance: Inductor fuses its
+reductions differently with each graph around them, so its routing weights differ by a few fp32 ulps between the two
+arms before they reach either dispatch. The same router run eagerly beside the compiled rest, and a compiled sigmoid
+router without normalization (pointwise, identical in both graphs), are compared bit for bit. The copy-engine arm runs
+first, and its backward starts at the layer's output, so that a copy-engine op is the first CUDA work of autograd's
+device thread.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe.py``."""
 
+import gc
 import os
+import weakref
 
 import pytest
 import torch
@@ -17,6 +21,7 @@ from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.trainer import ActivationCheckpointConfig, ModelConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
+from prime_rl.trainer.distributed import copy_engine
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
@@ -43,14 +48,18 @@ def world_size():
     dist.destroy_process_group()
 
 
-ROUTERS = {"softmax_norm": ("softmax", True), "sigmoid": ("sigmoid", False)}
-CASES = [(ac, False, router) for ac in ("none", "full", "selective") for router in ROUTERS]
+ROUTERS = {
+    "softmax_norm": ("softmax", True, False),
+    "softmax_norm_eager_router": ("softmax", True, True),
+    "sigmoid": ("sigmoid", False, False),
+}
+CASES = [(ac, False, router) for ac in ("none", "full", "selective") for router in ("softmax_norm", "sigmoid")]
 CASES += [(ac, True, router) for ac in ("none", "full", "selective") for router in ROUTERS]
 
 
 def _layer(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> torch.nn.Module:
     torch.manual_seed(0)
-    score_func, route_norm = ROUTERS[router]
+    score_func, route_norm, eager_router = ROUTERS[router]
     args = MoEArgs(
         num_experts=NUM_EXPERTS,
         score_func=score_func,
@@ -62,6 +71,8 @@ def _layer(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> t
     with torch.device("cuda"):
         moe = MoE.from_args(args, dim=DIM, hidden_dim=HIDDEN, shared_expert=FeedForward(DIM, SHARED_HIDDEN))
         moe.init_weights(0.02, torch.device("cuda"))
+    if eager_router:
+        moe.router.forward = torch.compiler.disable(moe.router.forward)
     fuse_gate_up_projections(moe.experts)
     for parameter in moe.parameters():
         parameter.data = parameter.data.bfloat16()
@@ -81,13 +92,20 @@ def _layer(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> t
     return layer
 
 
-def _step(layer: torch.nn.Module, num_tokens: int, seed: int) -> dict[str, torch.Tensor]:
+def _step(layer: torch.nn.Module, num_tokens: int, seed: int, routed_experts: int | None) -> dict[str, torch.Tensor]:
+    """One forward and backward; with ``routed_experts``, every token picks its experts among the first ones only."""
     generator = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16().requires_grad_()
     grad = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16()
     torch._dynamo.mark_dynamic(x, 1)
-    out = layer(x)
-    (out.float() * grad.float()).sum().backward()
+    if routed_experts is None:
+        out = layer(x)
+    else:
+        choices = torch.rand((1, num_tokens, routed_experts), generator=generator, device="cuda")
+        routed = choices.argsort(dim=-1)[..., :TOP_K]
+        torch._dynamo.mark_dynamic(routed, 1)
+        out = layer(x, routed)
+    out.backward(grad)
     results = {"output": out.detach(), "input_grad": x.grad}
     for name, parameter in layer.named_parameters():
         grad = parameter.grad.to_local() if isinstance(parameter.grad, DTensor) else parameter.grad
@@ -97,21 +115,36 @@ def _step(layer: torch.nn.Module, num_tokens: int, seed: int) -> dict[str, torch
 
 
 def _run(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> list[dict[str, torch.Tensor]]:
-    """Two steps with a different token count on every rank, the second larger than the first."""
+    """Four steps with a different token count on every rank: the second larger than the first, the third large enough
+    that the copy-engine slots grow (and the old buffer is freed), and in the fourth no token routes to the last rank's
+    experts, which receive no rows."""
     torch._dynamo.reset()
+    torch.cuda.synchronize()
+    dist.barrier()
+    copy_engine._ENGINES.clear()
     layer = _layer(arm, ac, compiled, router, world_size)
     rank = dist.get_rank()
-    return [_step(layer, 2048 + 256 * rank + 1024 * step, 100 * step + rank) for step in range(2)]
+    steps = [_step(layer, 2048 + 256 * rank + 1024 * step, 100 * step + rank, None) for step in range(2)]
+    if arm == "copy_engine":
+        (engine,) = copy_engine._ENGINES.values()
+        slot_bytes, old_buffer = engine.slot_bytes, weakref.ref(engine.buffer)
+        del engine
+    steps.append(_step(layer, 2048 + 256 * rank + 8192, 300 + rank, None))
+    if arm == "copy_engine":
+        gc.collect()
+        assert next(iter(copy_engine._ENGINES.values())).slot_bytes > slot_bytes, "the slots did not grow"
+        assert old_buffer() is None, "the old slots are still referenced"
+    return steps + [_step(layer, 2048 + 256 * rank, 200 + rank, NUM_EXPERTS - NUM_EXPERTS // world_size)]
 
 
 @pytest.mark.parametrize(("ac", "compiled", "router"), CASES)
 def test_copy_engine_matches_nccl_fused_gather_and_default(world_size, ac, compiled, router):
+    copy_engine_arm = _run("copy_engine", ac, compiled, router, world_size)
     reference = _run("torch_fused_gather", ac, compiled, router, world_size)
-    copy_engine = _run("copy_engine", ac, compiled, router, world_size)
     default = _run("default", ac, compiled, router, world_size)
-    exact = not compiled or router == "sigmoid"
+    exact = not compiled or router != "softmax_norm"
     differ, far = [], []
-    for step, (expected, actual, baseline) in enumerate(zip(reference, copy_engine, default, strict=True)):
+    for step, (expected, actual, baseline) in enumerate(zip(reference, copy_engine_arm, default, strict=True)):
         assert expected.keys() == actual.keys() == baseline.keys()
         for name in expected:
             twin_error = (actual[name].float() - expected[name].float()).norm() / expected[name].float().norm()
