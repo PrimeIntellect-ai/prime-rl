@@ -1,9 +1,10 @@
 """The copy-engine dispatch against the NCCL fused-gather dispatch (bit for bit) and the fused-gather compute against
 the default grouped-GEMM path (within bf16 tolerance), on one MoE layer with a shared expert.
 
-Compiled, a router that normalizes its scores (softmax, route_norm) is not compared: Inductor fuses its reductions
-differently with each graph around them, so its routing weights can differ in the last fp32 bit between two dispatches
-before they reach either. A sigmoid router without normalization computes them pointwise, identically in both graphs.
+Compiled, a router that normalizes its scores (softmax, route_norm) is compared within a tolerance: Inductor fuses its
+reductions differently with each graph around them, so its routing weights can differ in the last fp32 bit between two
+dispatches before they reach either. A sigmoid router without normalization computes them pointwise, identically in
+both graphs, and is compared bit for bit.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe.py``."""
 
@@ -44,7 +45,7 @@ def world_size():
 
 ROUTERS = {"softmax_norm": ("softmax", True), "sigmoid": ("sigmoid", False)}
 CASES = [(ac, False, router) for ac in ("none", "full", "selective") for router in ROUTERS]
-CASES += [(ac, True, "sigmoid") for ac in ("none", "full", "selective")]
+CASES += [(ac, True, router) for ac in ("none", "full", "selective") for router in ROUTERS]
 
 
 def _layer(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> torch.nn.Module:
@@ -108,14 +109,19 @@ def test_copy_engine_matches_nccl_fused_gather_and_default(world_size, ac, compi
     reference = _run("torch_fused_gather", ac, compiled, router, world_size)
     copy_engine = _run("copy_engine", ac, compiled, router, world_size)
     default = _run("default", ac, compiled, router, world_size)
+    exact = not compiled or router == "sigmoid"
     differ, far = [], []
     for step, (expected, actual, baseline) in enumerate(zip(reference, copy_engine, default, strict=True)):
         assert expected.keys() == actual.keys() == baseline.keys()
         for name in expected:
-            if not torch.equal(actual[name], expected[name]):
+            twin_error = (actual[name].float() - expected[name].float()).norm() / expected[name].float().norm()
+            if (not torch.equal(actual[name], expected[name])) if exact else twin_error >= 1e-3:
                 count = (actual[name] != expected[name]).sum().item()
                 largest = (actual[name].float() - expected[name].float()).abs().max().item()
-                differ.append(f"step {step} {name}: {count}/{expected[name].numel()} differ, max {largest:.3e}")
+                differ.append(
+                    f"step {step} {name}: {count}/{expected[name].numel()} differ, max {largest:.3e}, "
+                    f"relative {twin_error:.2e}"
+                )
             error = (expected[name].float() - baseline[name].float()).norm() / baseline[name].float().norm()
             if error >= 1e-2:
                 far.append(f"step {step} {name}: {error:.2e}")
