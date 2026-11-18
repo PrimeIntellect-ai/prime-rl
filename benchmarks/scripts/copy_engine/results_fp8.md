@@ -4,9 +4,9 @@ All runs used one node of 8 H100 GPUs (SM90, NVLink) with EP8, from a scratch co
 
 ## Layer bench
 
-`bench_copy_engine.py` through `sweep.sh` with `--fsdp`. Each point is one compiled MoE layer with Qwen3-30B-A3B shapes (hidden 2048, expert width 768, 128 experts, top-8), timed forward plus backward, with a shared expert of width 2048 where noted. Unlike the layer bench in `results.md`, every arm runs under FSDP as the trainer applies it (fp32 master weights, bf16 compute), which the FP8 arm needs for its FP8 weight all-gather, so the times include the all-gathers and reduce-scatters. Every arm runs 5 interleaved rounds of 20 iterations in one process; a step's time is the max over ranks, and the table gives the median step. "default" is main's default path, "bf16" is `backend = "fused_gather"` over `copy_engine`, and "FP8" is the FP8 arm. The last column is the step's peak memory above its starting allocation, FP8 minus bf16, max over ranks.
+`bench_copy_engine.py` through `sweep.sh` with `--fsdp`. Each point is one compiled MoE layer with Qwen3-30B-A3B shapes (hidden 2048, expert width 768, 128 experts, top-8), timed forward plus backward, with a shared expert of width 2048 where noted. Unlike the layer bench in `results.md`, every arm runs under FSDP as the trainer applies it (fp32 master weights, bf16 compute), which the FP8 arm needs for its FP8 weight all-gather, so the times include the all-gathers and reduce-scatters. Every arm runs 5 interleaved rounds of 20 iterations in one process; a step's time is the max over ranks, and the table gives the median step. "default" is main's default path, "bf16" is `backend = "fused_gather"` over `copy_engine`, and "FP8" is the FP8 arm. The last column is the step's peak memory above its starting allocation (not an absolute peak), FP8 minus bf16, max over ranks. End to end the absolute peak of the FP8 arm is 0.215 GiB below bf16's (45.038 against 45.253 GiB with spread routing, 44.595 against 44.810 GiB with one-rank routing).
 
-| shared | tokens/GPU | AC | default ms | bf16 ms | FP8 ms | default / FP8 | bf16 / FP8 | peak FP8 - bf16 MiB |
+| shared | tokens/GPU | AC | default ms | bf16 ms | FP8 ms | default / FP8 | bf16 / FP8 | peak above start, FP8 - bf16 MiB |
 |---|---|---|---|---|---|---|---|---|
 | none | 8192 | none | 9.492 | 7.239 | 8.089 | 1.173 | 0.895 | +152 |
 | none | 8192 | full | 12.927 | 8.343 | 9.504 | 1.360 | 0.878 | +152 |
@@ -17,7 +17,7 @@ All runs used one node of 8 H100 GPUs (SM90, NVLink) with EP8, from a scratch co
 | 2048 | 16384 | none | 21.551 | 12.844 | 12.343 | 1.746 | 1.041 | +392 |
 | 2048 | 16384 | full | 29.454 | 14.989 | 14.479 | 2.034 | 1.035 | +392 |
 
-At 8192 tokens per GPU the FP8 layer has 10 to 12% lower throughput than bf16 (each step takes 12 to 14% longer); at 16384 it is 3 to 4% faster. Each arm compiled once, during its warm-up: the logs show three recompiles per rank, the later arms compiling the same `forward` again, and none during the timed rounds. In 1.6% of the clock samples a GPU was held back by its software power cap. The peak column is measured above the step's starting allocation, so it rose by 72 MiB at commit 763829887, which removed a cache of transposed FP8 blocks: the cache held one layer's transposed weights (48 MiB gate_up, 24 MiB down per rank) from each backward until the next forward's all-gather, across the step's start. A CUDA allocator history of one 8192-token FP8 step before and after that commit shows the step starting 72 MiB lower (0.406 against 0.477 GiB) and reaching the same absolute peak (1.576 GiB on rank 0, 1.578 GiB on rank 7).
+At 8192 tokens per GPU the FP8 layer has 10 to 12% lower throughput than bf16 (each step takes 12 to 14% longer); at 16384 it is 3 to 4% faster. Each arm compiled once, during its warm-up: the logs show three recompiles per rank, the later arms compiling the same `forward` again, and none during the timed rounds. In 1.6% of the clock samples a GPU was held back by its software power cap. The peak column is measured above the step's starting allocation, so it rose by 72 MiB at commit 763829887, which removed a cache of transposed FP8 blocks: the cache held one layer's transposed weights (48 MiB gate_up, 24 MiB down per rank) from each backward until the next forward's all-gather, across the step's start, without being live at the step's peak.
 
 ### Where the 8192-token loss goes
 
@@ -37,7 +37,7 @@ The setup of `results.md`: Qwen3-30B-A3B-Instruct-2507 truncated to 24 layers, f
 | bf16 copy_engine | 993e0f1b0 + spread routing | 0.876, 0.879 | 37.30, 37.19 | 45.25 | 0, 0.012 | 0, 0.003 |
 | FP8 copy_engine | 993e0f1b0 + spread routing | 0.881, 0.889 | 37.10, 36.76 | 45.04 | 0.111, 0.111 | 0.028, 0.031 |
 
-Run by run, bf16 copy_engine / FP8 is 0.994 and 0.989, and default / FP8 is 1.238 and 1.227. The FP8 arm's largest loss gap is at step 1, before any update, where it is the FP8 quantization of the forward. No run recompiled.
+Run by run, from the unrounded medians, bf16 copy_engine / FP8 is 0.995 and 0.988, and default / FP8 is 1.239 and 1.227. The FP8 arm's largest loss gap is at step 1, before any update, where it is the FP8 quantization of the forward. No run recompiled.
 
 ### FP8 rounding ties
 
