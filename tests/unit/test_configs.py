@@ -463,6 +463,17 @@ def test_moe_compute_apply_to_cli(selection, selected):
     [
         (
             {
+                "moe": {"compute": {"type": "deepgemm_fp8", "fp8_all_gather": True}},
+                "fusions": {"shard_fused_on_dim1": True},
+            },
+            "shard_fused_on_dim1 shards the packed expert weights",
+        ),
+        (
+            {"moe": {"compute": {"type": "deepgemm_fp8", "fp8_all_gather": True}}, "lora": {}},
+            "fp8_all_gather does not support LoRA",
+        ),
+        (
+            {
                 "ep": 2,
                 "moe": {
                     "compute": {"type": "bf16"},
