@@ -58,15 +58,20 @@ def _cast_blocks_kernel(
         tl.store(scale_t_ptr + (expert * col_blocks + pid_n) * row_blocks + pid_m, scale)
 
 
-def cast_weight(weight: Tensor, interleave: bool = False, transpose: bool = True) -> Fp8Blocks:
+def cast_weight(
+    weight: Tensor, interleave: bool = False, transpose: bool = True, out: tuple[Tensor, Tensor] | None = None
+) -> Fp8Blocks:
     """``weight`` ``[E, N, K]`` (contiguous BF16) as FP8 128 x 128 blocks, and with ``transpose`` the same blocks
     transposed (a block's scale is the same in either orientation). With ``interleave`` the rows are first reordered
     from gate rows then up rows to gate row j at 2j and up row j at 2j + 1 (the fused-gather experts' pre-activation
-    order)."""
+    order). ``out`` gives the buffers of the forward blocks and their scales."""
     experts, rows, cols = weight.shape
     assert weight.is_contiguous() and rows % BLOCK == 0 and cols % BLOCK == 0
-    data = torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
-    scale = torch.empty((experts, rows // BLOCK, cols // BLOCK), dtype=torch.float32, device=weight.device)
+    if out is None:
+        data = torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
+        scale = torch.empty((experts, rows // BLOCK, cols // BLOCK), dtype=torch.float32, device=weight.device)
+    else:
+        data, scale = out
     data_t = torch.empty((experts, cols, rows), dtype=torch.float8_e4m3fn, device=weight.device) if transpose else data
     scale_t = scale.new_empty((experts, cols // BLOCK, rows // BLOCK)) if transpose else scale
     _cast_blocks_kernel[(experts, rows // BLOCK, cols // BLOCK)](

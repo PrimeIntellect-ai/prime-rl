@@ -11,7 +11,7 @@ import torch.utils._pytree as pytree
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from prime_rl.trainer.models.kernels.fp8_blocks import cast_weight, transpose_blocks
+from prime_rl.trainer.models.kernels.fp8_blocks import BLOCK, cast_weight, transpose_blocks
 
 _TRANSPOSED_BLOCKS: dict[tuple[int, torch.Size], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -133,11 +133,17 @@ class Fp8ExpertMaster(torch.Tensor):
     def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
         """The shard's FP8 blocks and scales; on a 1-rank mesh, where FSDP copies a single input instead of
         all-gathering, both packed into one byte buffer."""
-        blocks = cast_weight(self._tensor.contiguous(), self._interleave_rows, transpose=False)
-        if mesh.size() == 1:
-            packed = torch.cat((blocks.data.view(torch.uint8).flatten(), blocks.scale.view(torch.uint8).flatten()))
-            return (packed,), (blocks.data.shape, blocks.scale.shape)
-        return (blocks.data, blocks.scale), None
+        tensor = self._tensor.contiguous()
+        if mesh.size() > 1:
+            blocks = cast_weight(tensor, self._interleave_rows, transpose=False)
+            return (blocks.data, blocks.scale), None
+        experts, rows, cols = tensor.shape
+        data_shape, scale_shape = tensor.shape, torch.Size((experts, rows // BLOCK, cols // BLOCK))
+        packed = torch.empty(data_shape.numel() + 4 * scale_shape.numel(), dtype=torch.uint8, device=tensor.device)
+        data = packed[: data_shape.numel()].view(torch.float8_e4m3fn).view(data_shape)
+        scale = packed[data_shape.numel() :].view(torch.float32).view(scale_shape)
+        cast_weight(tensor, self._interleave_rows, transpose=False, out=(data, scale))
+        return (packed,), (data_shape, scale_shape)
 
     def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
         """The all-gathered blocks as an ``Fp8ExpertWeight``; with ``out``, FSDP refilled the buffers it views."""
