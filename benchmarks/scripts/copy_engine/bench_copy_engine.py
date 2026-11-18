@@ -8,7 +8,10 @@ repeats the NCCL arm, a noise floor). The layer is built and configured as the t
 during its warm-up, before the next arm is configured, since the copy-engine arm changes an Inductor setting the other
 arms must not compile with. The arms run in interleaved rounds, and every arm's median step time is reported with the
 speed of each arm relative to the default, with its memory above the step's starting allocation (max over ranks):
-after the forward (what the layer keeps for its backward) and at the step's peak.
+after the forward (what the layer keeps for its backward) and at the step's peak. With ``--fsdp`` every arm runs under
+FSDP as the trainer applies it (fp32 master weights, bf16 compute, the experts sharded over the EP-complement mesh),
+which the FP8 arm (``compute = {type = "deepgemm_fp8", backend = "fused_gather", fp8_all_gather = true}`` over copy
+engines) needs for its FP8 all-gathered expert weights.
 
 Requires SM90 GPUs of one node and the ``quack`` extra.
 
@@ -24,10 +27,13 @@ import statistics
 
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
 
 from prime_rl.configs.trainer import ActivationCheckpointConfig, ModelConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.trainer.distributed.per_rank.dispatcher import FusedGatherPerRankTokenDispatcher
+from prime_rl.trainer.model import _expert_shard_placement_fn
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
@@ -45,7 +51,12 @@ ARMS = {
         "compute": {"type": "bf16", "backend": "fused_gather"},
         "dispatch": {"type": "copy_engine"},
     },
+    "copy_engine+fp8_fused_gather": {
+        "compute": {"type": "deepgemm_fp8", "backend": "fused_gather", "fp8_all_gather": True},
+        "dispatch": {"type": "copy_engine"},
+    },
 }
+FSDP_ONLY_ARMS = {"copy_engine+fp8_fused_gather"}
 
 
 class SharedFirstTokenDispatcher(FusedGatherPerRankTokenDispatcher):
@@ -76,6 +87,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--per-iteration-out", default=None, help="write every arm's step times per rank to <this>.rank<r>.json"
     )
+    parser.add_argument("--fsdp", action="store_true", help="wrap every arm in FSDP as the trainer does")
     return parser.parse_args()
 
 
@@ -94,8 +106,9 @@ def build_layer(args: argparse.Namespace, arm: str, world_size: int) -> torch.nn
         moe = MoE.from_args(moe_args, dim=args.hidden, hidden_dim=args.intermediate, shared_expert=shared)
         moe.init_weights(0.02, torch.device("cuda"))
     fuse_gate_up_projections(moe.experts)
-    for parameter in moe.parameters():
-        parameter.data = parameter.data.bfloat16()
+    if not args.fsdp:
+        for parameter in moe.parameters():
+            parameter.data = parameter.data.bfloat16()
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([moe])
@@ -108,6 +121,15 @@ def build_layer(args: argparse.Namespace, arm: str, world_size: int) -> torch.nn
     if args.ac != "none":
         layer = get_activation_checkpoint_wrapper(ActivationCheckpointConfig(mode=args.ac))(moe)
     layer.compile()
+    if args.fsdp:
+        fully_shard(
+            layer,
+            mesh=dims.get_mesh("dp_shard_cp"),
+            mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+            shard_placement_fn=_expert_shard_placement_fn(
+                moe.experts, _get_mesh_info(dims.get_mesh("dp_shard_mod_ep")), lambda parameter: None
+            ),
+        )
     return layer
 
 
@@ -134,6 +156,8 @@ def main() -> None:
             parameter.grad = None
 
     arms = [args.profile_arm] if args.profile_arm else [arm for arm in ARMS if arm in args.arms]
+    if not args.fsdp and FSDP_ONLY_ARMS & set(arms):
+        raise ValueError(f"{sorted(FSDP_ONLY_ARMS & set(arms))} need --fsdp for the FP8 all-gathered expert weights")
     layers = {}
     for arm in arms:
         layers[arm] = build_layer(args, arm, world_size)
@@ -211,6 +235,9 @@ def main() -> None:
         if "torch+fused_gather" in medians and "copy_engine+fused_gather" in medians:
             ratio = medians["torch+fused_gather"] / medians["copy_engine+fused_gather"]
             print(f"torch+fused_gather / copy_engine+fused_gather: {ratio:.3f} (below 1 is slower)")
+        if "copy_engine+fused_gather" in medians and "copy_engine+fp8_fused_gather" in medians:
+            ratio = medians["copy_engine+fused_gather"] / medians["copy_engine+fp8_fused_gather"]
+            print(f"copy_engine+fused_gather / copy_engine+fp8_fused_gather: {ratio:.3f} (below 1 is slower)")
     dist.destroy_process_group()
 
 
