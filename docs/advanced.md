@@ -51,7 +51,7 @@ Both skip `lm_head`, the router and a few gate/projection modules by default (`i
 
 `[trainer.model.moe.compute]` selects routed-expert compute independently:
 
-- `type = "bf16"` (default), with `backend = "torch"` (default) or `"sonicmoe"`.
+- `type = "bf16"` (default), with `backend = "torch"` (default), `"sonicmoe"` or `"fused_gather"`.
 - `type = "deepgemm_fp8"` (uses the DeepGEMM bundled with vLLM, `vllm.third_party.deep_gemm`; requires SM90 or SM100)
 - `type = "mxfp8"` (requires `prime-kernels`, torchao, and SM100)
 
@@ -71,6 +71,21 @@ backend = "sonicmoe"
 
 [trainer.model.moe.dispatch]
 type = "torch"
+```
+
+The `fused_gather` backend stores each token a rank receives once instead of once per local expert it routes to. The gate_up grouped GEMM gathers its rows from the received tokens through an index and applies the SwiGLU in its epilogue; the down GEMM follows, then each token's weighted sum over its experts. The backward keeps only the gate_up pre-activation, the received tokens and the indices, and the down GEMM's input-gradient epilogue recomputes the SwiGLU and produces the routing weights' gradient. This is SonicMoE's dataflow ([arXiv 2512.14080](https://arxiv.org/abs/2512.14080)) built on quack's grouped GEMMs (the `quack` extra) with one pinned tile configuration per GEMM, so no rank autotunes at run time. It requires SM90, the `gate_up` fusion, SwiGLU (`silu`) experts without biases, routing weights applied after the experts (`score_before_experts = false`) and no LoRA. Qwen3 MoE, GLM-4 MoE, GLM MoE DSA, MiniMax-M2, Laguna, AFMoE, Qwen3.5 and Qwen3-8-Flash-Next qualify; incompatible models raise an error during setup. It runs without expert parallelism, with `dispatch.type = "torch"` (`transport = "bf16"`) and with `dispatch.type = "copy_engine"` (see [Expert Parallelism Backends](#expert-parallelism-backends)):
+
+```toml
+[trainer.model]
+name = "Qwen/Qwen3-30B-A3B"
+ep = 8
+
+[trainer.model.moe.compute]
+type = "bf16"
+backend = "fused_gather"
+
+[trainer.model.moe.dispatch]
+type = "copy_engine"
 ```
 
 ```toml
@@ -131,6 +146,8 @@ The LM head computes FP32 logits from its BF16 operands: one GEMM writes the log
 
 - **`torch`** (default): torch all-to-all with `transport = "bf16"` or, when MXFP8 expert compute is selected, `transport = "mxfp8"` on SM100.
 - **`deepep`**: DeepEP custom dispatch/combine kernels. `num_sms` (default 32) is the number of SMs its kernels take from compute. DeepEP runs one communication channel per two SMs, so more SMs move tokens faster. Pre-built H100/H200 binaries use CUDA 13.0 and are installed by `uv sync --all-extras`.
+
+- **`copy_engine`**: an all-to-all among the GPUs of one node that uses no SMs, for `compute = {type = "bf16", backend = "fused_gather"}` only. Each rank writes the rows it sends into a symmetric-memory buffer, and its peers pull them with peer-to-peer copies run by the GPU copy engines on a separate stream. Its throughput is about that of NCCL's in-node all-to-all; the gain is overlap. The copies keep running next to the persistent expert GEMMs, which hold every SM: the forward combine travels while the shared expert runs, and in the backward the combine gradient travels beside the shared expert's backward and the dispatch gradient beside the gate_up weight-gradient GEMM. It moves the same rows through the same kernels and sums as `fused_gather` over `dispatch.type = "torch"`, so given the same routing weights its outputs and gradients are bitwise identical. It needs `ep > 1` with the whole EP group inside one node (NVLink peer access, checked at setup), a CUDA driver of 12.8 or newer, and `apply_to = "all"`; like `fused_gather`, it runs on SM90 only and with the models listed above. It sets Inductor's `reorder_for_peak_memory = False` for the whole process, which would otherwise move the shared expert's backward ahead of the start of the combine gradient's transfer. The buffer grows to the largest transfer seen, in powers of two of rows.
 
 ```toml
 [trainer.model.moe.dispatch]
