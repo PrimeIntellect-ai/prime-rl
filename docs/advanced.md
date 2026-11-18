@@ -52,7 +52,7 @@ Both skip `lm_head`, the router and a few gate/projection modules by default (`i
 `[trainer.model.moe.compute]` selects routed-expert compute independently:
 
 - `type = "bf16"` (default), with `backend = "torch"` (default), `"sonicmoe"` or `"fused_gather"`.
-- `type = "deepgemm_fp8"` (uses the DeepGEMM bundled with vLLM, `vllm.third_party.deep_gemm`; requires SM90 or SM100)
+- `type = "deepgemm_fp8"` (uses the DeepGEMM bundled with vLLM, `vllm.third_party.deep_gemm`; requires SM90 or SM100), with `backend = "grouped"` (default) or `"fused_gather"`.
 - `type = "mxfp8"` (requires `prime-kernels`, torchao, and SM100)
 
 SonicMoE uses the upstream `sonic-moe` package (`uv sync --extra sonic-moe`) for fused BF16 expert computation. The supported model is Qwen3 MoE with the `gate_up` model fusion enabled. Backend selection requires fused gate/up weights, standard SwiGLU, and bias-free experts; incompatible expert structures raise an error during setup. It uses the same router and local, torch EP, or DeepEP dispatch as other compute backends:
@@ -83,6 +83,18 @@ ep = 8
 [trainer.model.moe.compute]
 type = "bf16"
 backend = "fused_gather"
+
+[trainer.model.moe.dispatch]
+type = "copy_engine"
+```
+
+`type = "deepgemm_fp8"` with `backend = "fused_gather"` keeps this dataflow and runs the forward and input-gradient grouped GEMMs in blockwise FP8 on DeepGEMM (1x128 activation and 128x128 weight scales), with the weight gradients in BF16 on quack. DeepGEMM needs every expert's rows to start on a 128-row boundary, so each expert's rows are padded to a multiple of 128; padding rows read token 0 with a routing weight of 0, so they add nothing to any output or gradient. The activations are cast where they are produced (in the row gather, the SwiGLU and the SwiGLU backward), and the backward keeps the gate_up pre-activation in FP8. It requires `fp8_all_gather = true`: FSDP casts each expert weight's shard to FP8 blocks once per all-gather and all-gathers the blocks with their scales, half the bytes of BF16, and the forward, the activation-checkpoint recompute and every micro-step reuse that cast. FSDP must shard the expert weights into equal shards of whole experts (no `fusions.shard_fused_on_dim1`); checkpoints hold plain tensors with the all-gather on or off. It also requires `dispatch.type = "copy_engine"` (so `ep > 1`) and SM90, and has the model requirements above. FP8 quantization puts the layer's outputs and gradients at about 2e-2 to 8e-2 relative error from an fp32 reference, against about 5e-3 for BF16:
+
+```toml
+[trainer.model.moe.compute]
+type = "deepgemm_fp8"
+backend = "fused_gather"
+fp8_all_gather = true
 
 [trainer.model.moe.dispatch]
 type = "copy_engine"
@@ -147,7 +159,7 @@ The LM head computes FP32 logits from its BF16 operands: one GEMM writes the log
 - **`torch`** (default): torch all-to-all with `transport = "bf16"` or, when MXFP8 expert compute is selected, `transport = "mxfp8"` on SM100.
 - **`deepep`**: DeepEP custom dispatch/combine kernels. `num_sms` (default 32) is the number of SMs its kernels take from compute. DeepEP runs one communication channel per two SMs, so more SMs move tokens faster. Pre-built H100/H200 binaries use CUDA 13.0 and are installed by `uv sync --all-extras`.
 
-- **`copy_engine`**: an all-to-all among the GPUs of one node that uses no SMs, for `compute = {type = "bf16", backend = "fused_gather"}` only. Each rank writes the rows it sends into a symmetric-memory buffer, and its peers pull them with peer-to-peer copies run by the GPU copy engines on a separate stream. Its throughput is about that of NCCL's in-node all-to-all; the gain is overlap. The copies keep running next to the persistent expert GEMMs, which hold every SM: the forward combine travels while the shared expert runs, and in the backward the combine gradient travels beside the shared expert's backward and the dispatch gradient beside the gate_up weight-gradient GEMM. It moves the same rows through the same kernels and sums as `fused_gather` over `dispatch.type = "torch"`, so given the same routing weights its outputs and gradients are bitwise identical. It needs `ep > 1` with all EP ranks on one host (with peer-to-peer access between their GPUs, such as NVLink), a CUDA 13 driver (`cuMemcpyBatchAsync_v2`, checked at setup), and `apply_to = "all"`; like `fused_gather`, it runs on SM90 only and with the models listed above. It sets Inductor's `reorder_for_peak_memory = False` for the whole process, which would otherwise move the shared expert's backward ahead of the start of the combine gradient's transfer. The buffer grows to the largest transfer seen, in powers of two of rows.
+- **`copy_engine`**: an all-to-all among the GPUs of one node that uses no SMs, for `compute.backend = "fused_gather"` only (`bf16` or `deepgemm_fp8`). Each rank writes the rows it sends into a symmetric-memory buffer, and its peers pull them with peer-to-peer copies run by the GPU copy engines on a separate stream. Its throughput is about that of NCCL's in-node all-to-all; the gain is overlap. The copies keep running next to the persistent expert GEMMs, which hold every SM: the forward combine travels while the shared expert runs, and in the backward the combine gradient travels beside the shared expert's backward and the dispatch gradient beside the gate_up weight-gradient GEMM. With the bf16 compute it moves the same rows through the same kernels and sums as `fused_gather` over `dispatch.type = "torch"`, so given the same routing weights its outputs and gradients are bitwise identical. It needs `ep > 1` with all EP ranks on one host (with peer-to-peer access between their GPUs, such as NVLink), a CUDA 13 driver (`cuMemcpyBatchAsync_v2`, checked at setup), and `apply_to = "all"`; like `fused_gather`, it runs on SM90 only and with the models listed above. It sets Inductor's `reorder_for_peak_memory = False` for the whole process, which would otherwise move the shared expert's backward ahead of the start of the combine gradient's transfer. The buffer grows to the largest transfer seen, in powers of two of rows.
 
 ```toml
 [trainer.model.moe.dispatch]
