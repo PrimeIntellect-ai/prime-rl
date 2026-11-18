@@ -389,10 +389,11 @@ def _down_setup_context(ctx, inputs, output) -> None:
 def _down_autograd(ctx, grad_ticket: Tensor):
     preact, w2, scores, token_of_row, slot_of_row, cu_seqlens = ctx.saved_tensors
     grad_out = down_grad(grad_ticket, preact, ctx.group_name, ctx.num_received, ctx.cols)
+    need_w2 = ctx.needs_input_grad[2]
     grad_preact, grad_w2, grad_scores = fused_gather_down_backward(
-        grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens
+        grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens, need_w2
     )
-    return None, grad_preact, grad_w2, grad_scores, *([None] * 7)
+    return None, grad_preact, grad_w2 if need_w2 else None, grad_scores, *([None] * 7)
 
 
 down.register_autograd(_down_autograd, setup_context=_down_setup_context)

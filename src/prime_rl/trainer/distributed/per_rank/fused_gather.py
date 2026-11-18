@@ -166,10 +166,19 @@ def _gate_up_wgrad(grad_preact: Tensor, x: Tensor, w1: Tensor, token_of_row: Ten
 
 
 def _gate_up_backward(
-    grad_preact: Tensor, x: Tensor, w1: Tensor, slots: Tensor, token_of_row: Tensor, cu_seqlens: Tensor
+    grad_preact: Tensor,
+    x: Tensor,
+    w1: Tensor,
+    slots: Tensor,
+    token_of_row: Tensor,
+    cu_seqlens: Tensor,
+    need_x: bool,
+    need_w1: bool,
 ) -> tuple[Tensor, Tensor]:
-    grad_x = _gate_up_dgrad(grad_preact, x, w1, slots, token_of_row, cu_seqlens)
-    return grad_x, _gate_up_wgrad(grad_preact, x, w1, token_of_row, cu_seqlens)
+    """The gradients of ``x`` and ``w1``, each an empty tensor where not needed."""
+    grad_x = _gate_up_dgrad(grad_preact, x, w1, slots, token_of_row, cu_seqlens) if need_x else x.new_empty(0)
+    grad_w1 = _gate_up_wgrad(grad_preact, x, w1, token_of_row, cu_seqlens) if need_w1 else w1.new_empty(0)
+    return grad_x, grad_w1
 
 
 def _down_forward(
@@ -255,11 +264,14 @@ def _down_backward(
     token_of_row: Tensor,
     slot_of_row: Tensor,
     cu_seqlens: Tensor,
+    need_w2: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """The gradients of ``preact``, ``w2`` (an empty tensor where not needed) and ``scores``."""
     grad_preact, scaled_act, grad_scores = _down_dgrad(
         grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens
     )
-    return grad_preact, _down_wgrad(grad_out, scaled_act, w2, token_of_row, cu_seqlens), grad_scores
+    grad_w2 = _down_wgrad(grad_out, scaled_act, w2, token_of_row, cu_seqlens) if need_w2 else w2.new_empty(0)
+    return grad_preact, grad_w2, grad_scores
 
 
 @torch.library.custom_op("prime_rl::fused_gather_gate_up", mutates_args=())
@@ -281,14 +293,24 @@ def _(x, w1, slots, token_of_row, cu_seqlens):
 
 @torch.library.custom_op("prime_rl::fused_gather_gate_up_backward", mutates_args=())
 def fused_gather_gate_up_backward(
-    grad_preact: Tensor, x: Tensor, w1: Tensor, slots: Tensor, token_of_row: Tensor, cu_seqlens: Tensor
+    grad_preact: Tensor,
+    x: Tensor,
+    w1: Tensor,
+    slots: Tensor,
+    token_of_row: Tensor,
+    cu_seqlens: Tensor,
+    need_x: bool,
+    need_w1: bool,
 ) -> tuple[Tensor, Tensor]:
-    return _gate_up_backward(grad_preact, x, w1, slots, token_of_row, cu_seqlens)
+    return _gate_up_backward(grad_preact, x, w1, slots, token_of_row, cu_seqlens, need_x, need_w1)
 
 
 @fused_gather_gate_up_backward.register_fake
-def _(grad_preact, x, w1, slots, token_of_row, cu_seqlens):
-    return torch.empty_like(x), torch.empty_like(w1)
+def _(grad_preact, x, w1, slots, token_of_row, cu_seqlens, need_x, need_w1):
+    return (
+        torch.empty_like(x) if need_x else x.new_empty(0),
+        torch.empty_like(w1) if need_w1 else w1.new_empty(0),
+    )
 
 
 @torch.library.custom_op("prime_rl::fused_gather_gate_up_wgrad", mutates_args=())
@@ -313,8 +335,11 @@ def _gate_up_setup_context(ctx, inputs, output) -> None:
 
 def _gate_up_autograd(ctx, grad_preact: Tensor, _grad_act: Tensor | None):
     x, w1, slots, token_of_row, cu_seqlens = ctx.saved_tensors
-    grad_x, grad_w1 = fused_gather_gate_up_backward(grad_preact.contiguous(), x, w1, slots, token_of_row, cu_seqlens)
-    return grad_x, grad_w1, None, None, None
+    need_x, need_w1 = ctx.needs_input_grad[:2]
+    grad_x, grad_w1 = fused_gather_gate_up_backward(
+        grad_preact.contiguous(), x, w1, slots, token_of_row, cu_seqlens, need_x, need_w1
+    )
+    return grad_x if need_x else None, grad_w1 if need_w1 else None, None, None, None
 
 
 fused_gather_gate_up.register_autograd(_gate_up_autograd, setup_context=_gate_up_setup_context)
@@ -352,13 +377,15 @@ def fused_gather_down_backward(
     token_of_row: Tensor,
     slot_of_row: Tensor,
     cu_seqlens: Tensor,
+    need_w2: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return _down_backward(grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens)
+    return _down_backward(grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens, need_w2)
 
 
 @fused_gather_down_backward.register_fake
-def _(grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens):
-    return torch.empty_like(preact), torch.empty_like(w2), torch.empty_like(scores)
+def _(grad_out, preact, w2, scores, token_of_row, slot_of_row, cu_seqlens, need_w2):
+    grad_w2 = torch.empty_like(w2) if need_w2 else w2.new_empty(0)
+    return torch.empty_like(preact), grad_w2, torch.empty_like(scores)
 
 
 def _down_setup_context(ctx, inputs, output) -> None:
@@ -368,10 +395,11 @@ def _down_setup_context(ctx, inputs, output) -> None:
 
 def _down_autograd(ctx, grad_out: Tensor):
     preact, w2, scores, token_of_row, slot_of_row, cu_seqlens = ctx.saved_tensors
+    need_w2 = ctx.needs_input_grad[2]
     grad_preact, grad_w2, grad_scores = fused_gather_down_backward(
-        grad_out.contiguous(), preact, w2, scores, token_of_row, slot_of_row, cu_seqlens
+        grad_out.contiguous(), preact, w2, scores, token_of_row, slot_of_row, cu_seqlens, need_w2
     )
-    return None, grad_preact, grad_w2, grad_scores, None, None, None, None
+    return None, grad_preact, grad_w2 if need_w2 else None, grad_scores, None, None, None, None
 
 
 fused_gather_down.register_autograd(_down_autograd, setup_context=_down_setup_context)

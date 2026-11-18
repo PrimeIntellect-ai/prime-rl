@@ -197,7 +197,11 @@ def _selective_checkpoint_policy(
     **kwargs,
 ) -> CheckpointPolicy:
     if operation.namespace == COPY_ENGINE_NAMESPACE:
-        (transfer,) = (ops for ops in COPY_ENGINE_TRANSFER_OPERATIONS if operation.name() in ops)
+        transfer = next((ops for ops in COPY_ENGINE_TRANSFER_OPERATIONS if operation.name() in ops), None)
+        if transfer is None:
+            raise ValueError(
+                f"No copy-engine transfer lists {operation.name()}, so AC cannot keep it with its partner."
+            )
         if COPY_ENGINE_NAMESPACE in targets or transfer & targets:
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.MUST_RECOMPUTE

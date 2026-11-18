@@ -2,7 +2,6 @@ import importlib.util
 import socket
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
@@ -46,6 +45,7 @@ from prime_rl.trainer.models.layers.mega_moe import (
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.vlm import get_language_model
+from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
 
 
@@ -144,8 +144,10 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
     if isinstance(dispatch, CopyEngineMoEDispatchConfig):
         if ep_mesh is None:
             raise ValueError("model.moe.dispatch.type='copy_engine' requires expert parallelism (model.ep > 1).")
-        hosts = [None] * parallel_dims.ep
-        dist.all_gather_object(hosts, socket.gethostname(), group=ep_mesh.get_group())
+        from prime_rl.trainer.distributed.copy_engine import driver
+
+        driver()
+        hosts = all_gather_bytes(socket.gethostname().encode(), group=ep_mesh.get_group())
         if len(set(hosts)) > 1:
             raise ValueError(
                 f"model.moe.dispatch.type='copy_engine' needs the expert-parallel group inside one node, but the "

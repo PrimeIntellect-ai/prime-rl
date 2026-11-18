@@ -73,7 +73,9 @@ def _libcuda() -> ctypes.CDLL:
     return ctypes.CDLL("libcuda.so.1")
 
 
-def _driver():
+def driver():
+    """The driver functions the transfers call (``cuStreamBatchMemOp_v2``, ``cuMemcpyBatchAsync_v2``, CUDA 13),
+    resolved once: a driver without them raises here."""
     global _DRIVER
     if _DRIVER is None:
         lib = _libcuda()
@@ -183,7 +185,7 @@ class CopyEngineAllToAll:
     def _run(self, stream: torch.cuda.Stream, array, value: int) -> None:
         for op in array:
             op.value = value
-        _check(_driver()[0](stream.cuda_stream, len(array), ctypes.addressof(array), 0), "cuStreamBatchMemOp")
+        _check(driver()[0](stream.cuda_stream, len(array), ctypes.addressof(array), 0), "cuStreamBatchMemOp")
 
     def acquire(self) -> tuple[int, Tensor]:
         """The next transfer's epoch and its slot, ``[slot_bytes]`` bytes, once every peer has read the slot's
@@ -222,7 +224,7 @@ class CopyEngineAllToAll:
                 dsts = (ctypes.c_uint64 * n)(*[c.dst.data_ptr() + c.dst_offset for c in copies])
                 srcs = (ctypes.c_uint64 * n)(*[self.peer_ptrs[c.src] + base + c.src_offset for c in copies])
                 sizes = (ctypes.c_size_t * n)(*[c.nbytes for c in copies])
-                result = _driver()[1](
+                result = driver()[1](
                     ctypes.addressof(dsts),
                     ctypes.addressof(srcs),
                     ctypes.addressof(sizes),
