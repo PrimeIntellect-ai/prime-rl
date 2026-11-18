@@ -128,21 +128,25 @@ def _gate_up_forward(x: Tensor, w1: Tensor, token_of_row: Tensor, cu_seqlens: Te
     return preact, act
 
 
+def _gate_up_dgrad_rows(grad_preact: Tensor, w1: Tensor, cu_seqlens: Tensor) -> Tensor:
+    """The gate_up input gradient of every grouped row, ``[R, D]`` (CUDA)."""
+    return _gemm(
+        grad_preact,
+        w1,
+        grad_preact.new_empty((grad_preact.shape[0], w1.shape[2])),
+        launches()["gate_up_dgrad"],
+        cu_seqlens_m=cu_seqlens,
+        concat_layout=("B",),
+    )
+
+
 def _gate_up_dgrad(
     grad_preact: Tensor, x: Tensor, w1: Tensor, slots: Tensor, token_of_row: Tensor, cu_seqlens: Tensor
 ) -> Tensor:
     if not x.is_cuda:
         grad_rows = _grouped(grad_preact.float(), w1, cu_seqlens, transpose=False)
         return grad_rows.new_zeros(x.shape).index_add_(0, token_of_row.long(), grad_rows).to(x.dtype)
-    grad_rows = _gemm(
-        grad_preact,
-        w1,
-        x.new_empty((grad_preact.shape[0], w1.shape[2])),
-        launches()["gate_up_dgrad"],
-        cu_seqlens_m=cu_seqlens,
-        concat_layout=("B",),
-    )
-    return kernels.sum_slots(grad_rows, slots, None, None)[0]
+    return kernels.sum_slots(_gate_up_dgrad_rows(grad_preact, w1, cu_seqlens), slots)
 
 
 def _gate_up_wgrad(grad_preact: Tensor, x: Tensor, w1: Tensor, token_of_row: Tensor, cu_seqlens: Tensor) -> Tensor:
@@ -181,7 +185,7 @@ def _down_forward(
         y = _grouped(act.float(), w2, cu_seqlens) * scores.reshape(-1)[slot_of_row].float().unsqueeze(1)
         return y.new_zeros((slots.shape[0], y.shape[1])).index_add_(0, token_of_row.long(), y).to(act.dtype)
     y = _gemm(act, w2.mT, act.new_empty((act.shape[0], w2.shape[1])), launches()["down"], cu_seqlens_m=cu_seqlens)
-    return kernels.sum_slots(y, slots, scores, None)[0]
+    return kernels.sum_slots(y, slots, scores)
 
 
 def _down_dgrad(
@@ -390,6 +394,14 @@ def fused_gather_experts(
     return fused_gather_down(act, preact, w2, scores, slots, token_of_row, slot_of_row, cu_seqlens)
 
 
+def fused_gather_weights(experts) -> tuple[Tensor, Tensor]:
+    """The local experts' gate_up and down weights as contiguous bf16 tensors."""
+    return (
+        to_local(experts.gate_up_proj).bfloat16().contiguous(),
+        to_local(experts.down_proj).bfloat16().contiguous(),
+    )
+
+
 class FusedGatherExpertCompute:
     """Expert compute for the fused-gather dispatchers: it gets the received tokens and their routing instead of an
     expert input, and returns every token's weighted sum over its local experts."""
@@ -416,8 +428,7 @@ class FusedGatherExpertCompute:
         slot_of_row: Tensor,
         cu_seqlens: Tensor,
     ) -> Tensor:
-        w1 = to_local(experts.gate_up_proj).bfloat16().contiguous()
-        w2 = to_local(experts.down_proj).bfloat16().contiguous()
+        w1, w2 = fused_gather_weights(experts)
         out = fused_gather_experts(
             x.bfloat16(), w1, w2, scores.contiguous(), slots, token_of_row, slot_of_row, cu_seqlens
         )

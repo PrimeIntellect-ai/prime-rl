@@ -18,6 +18,9 @@ class ExpertFunction(Protocol):
 
 
 class TokenDispatcher(Protocol):
+    overlaps_shared_expert: bool
+    """Whether `run` takes the shared expert as ``between`` and returns ``(routed output, between())``."""
+
     def plan(self, selected_experts_indices: torch.Tensor) -> object | None:
         """What the dispatch starts from the routing alone, before the experts' input exists, passed back to `run` as
         ``plan``; None for a dispatch that starts with its input."""
@@ -36,6 +39,8 @@ class TokenDispatcher(Protocol):
 
 class FusedTokenDispatcher:
     """Passes undispatched tokens and their routing to an expert compute that dispatches and combines them itself."""
+
+    overlaps_shared_expert = False
 
     def plan(self, selected_experts_indices: torch.Tensor) -> None:
         return None
@@ -64,6 +69,8 @@ DispatchState = TypeVar("DispatchState")
 
 
 class TokenDispatcherBase(ABC, Generic[DispatchState]):
+    overlaps_shared_expert = False
+
     def __init__(self, num_experts: int, token_group_alignment: int) -> None:
         self.num_experts = num_experts
         self.token_group_alignment = token_group_alignment

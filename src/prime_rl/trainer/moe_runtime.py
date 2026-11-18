@@ -1,6 +1,8 @@
 import importlib.util
+import socket
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
@@ -62,6 +64,8 @@ def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
 
             return SonicMoEExpertCompute()
         if compute.backend == "fused_gather":
+            if importlib.util.find_spec("quack") is None:
+                raise RuntimeError("The fused_gather expert compute requires quack (the `quack` extra).")
             capability = torch.cuda.get_device_capability()
             if capability[0] != 9:
                 raise RuntimeError(
@@ -140,10 +144,12 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
     if isinstance(dispatch, CopyEngineMoEDispatchConfig):
         if ep_mesh is None:
             raise ValueError("model.moe.dispatch.type='copy_engine' requires expert parallelism (model.ep > 1).")
-        if parallel_dims.ep > torch.cuda.device_count():
+        hosts = [None] * parallel_dims.ep
+        dist.all_gather_object(hosts, socket.gethostname(), group=ep_mesh.get_group())
+        if len(set(hosts)) > 1:
             raise ValueError(
-                f"model.moe.dispatch.type='copy_engine' needs the expert-parallel group inside one node (model.ep = "
-                f"{parallel_dims.ep}, {torch.cuda.device_count()} GPUs per node)."
+                f"model.moe.dispatch.type='copy_engine' needs the expert-parallel group inside one node, but the "
+                f"model.ep={parallel_dims.ep} group spans {len(set(hosts))} nodes."
             )
         torch._inductor.config.reorder_for_peak_memory = False
     if is_mega_moe:
@@ -181,17 +187,13 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
                 token_dispatcher = FusedGatherLocalTokenDispatcher(
                     num_experts=moe.experts.num_experts, top_k=moe.router.top_k
                 )
-            elif isinstance(dispatch, CopyEngineMoEDispatchConfig):
-                from prime_rl.trainer.distributed.per_rank.overlapped import CopyEngineFusedGatherTokenDispatcher
-
-                token_dispatcher = CopyEngineFusedGatherTokenDispatcher(
-                    num_experts=moe.experts.num_experts,
-                    top_k=moe.router.top_k,
-                    group=ep_mesh.get_group(),
-                    experts=moe.experts,
-                )
             else:
-                token_dispatcher = FusedGatherPerRankTokenDispatcher(
+                dispatcher_cls = FusedGatherPerRankTokenDispatcher
+                if isinstance(dispatch, CopyEngineMoEDispatchConfig):
+                    from prime_rl.trainer.distributed.per_rank.overlapped import CopyEngineFusedGatherTokenDispatcher
+
+                    dispatcher_cls = CopyEngineFusedGatherTokenDispatcher
+                token_dispatcher = dispatcher_cls(
                     num_experts=moe.experts.num_experts, top_k=moe.router.top_k, group=ep_mesh.get_group()
                 )
         elif ep_mesh is None:

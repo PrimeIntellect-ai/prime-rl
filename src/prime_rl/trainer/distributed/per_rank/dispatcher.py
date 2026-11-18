@@ -12,7 +12,7 @@ from torch import Tensor
 from prime_rl.trainer.distributed.collectives import all_to_all_counts, all_to_all_single
 from prime_rl.trainer.distributed.host_copy import host_copy_start, host_copy_wait
 from prime_rl.trainer.distributed.per_rank.ops import SlotMap, scatter_slots, sum_slots
-from prime_rl.trainer.distributed.token_dispatcher import ExpertFunction
+from prime_rl.trainer.distributed.token_dispatcher import ExpertFunction, stable_argsort
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _rank_by_key(keys: Tensor, num_keys: int) -> tuple[Tensor, Tensor]:
     sort)."""
     # histc has a static output size; bincount's depends on the largest key.
     counts = torch.histc(keys.float(), bins=num_keys, min=0, max=num_keys).to(torch.int64)
-    order = torch.argsort(keys.to(torch.int32), stable=True)
+    order = stable_argsort(keys.to(torch.int32))
     ranks = torch.empty_like(keys)
     ranks[order] = torch.arange(keys.numel(), device=keys.device) - (torch.cumsum(counts, dim=0) - counts)[keys[order]]
     return counts, ranks
@@ -98,6 +98,8 @@ class FusedGatherLocalTokenDispatcher:
     expert, rows packed by expert with each expert's routes in token order. The expert compute returns the weighted
     sum per token: there is no separate combine, and no count reaches the host."""
 
+    overlaps_shared_expert = False
+
     def __init__(self, num_experts: int, top_k: int) -> None:
         self.num_experts = num_experts
         self.top_k = top_k
@@ -117,7 +119,7 @@ class FusedGatherLocalTokenDispatcher:
     ) -> Tensor:
         _check_scores_after_experts(score_before_experts)
         with torch.no_grad():
-            routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.view(-1), self.num_experts)
+            routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.reshape(-1), self.num_experts)
             group_start = torch.cumsum(routes_per_expert, dim=0) - routes_per_expert
             slots = (group_start[selected_experts_indices] + route_ranks.view_as(selected_experts_indices)).to(
                 torch.int32
@@ -160,11 +162,12 @@ class FusedGatherPerRankTokenDispatcher:
         ranks, num_experts = self.group.size(), self.num_experts
         experts_per_rank = num_experts // ranks
         num_tokens = selected_experts_indices.shape[0]
+        selected_experts_indices = selected_experts_indices.contiguous()
         with torch.no_grad():
             sends = torch.zeros((num_tokens, ranks), dtype=torch.bool, device=selected_experts_indices.device)
             sends.scatter_(1, selected_experts_indices // experts_per_rank, True)
             pairs, home_rows = _send_buffer_rows(sends)
-            routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.view(-1), num_experts)
+            routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.reshape(-1), num_experts)
             travelling_routes = route_ranks.view_as(selected_experts_indices) * num_experts + selected_experts_indices
             # Per destination rank: the pairs sent there, the routes per local expert and, with the matrix, this rank's
             # pairs to every rank (so that every rank receives every rank's row of the matrix).

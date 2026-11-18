@@ -385,7 +385,7 @@ class MoE(nn.Module):
         plan = self.token_dispatcher.plan(selected_experts_indices)
         expert_input = self.prepare_expert_input(x)
         shared_output = None
-        if getattr(self.token_dispatcher, "overlaps_shared_expert", False):
+        if self.token_dispatcher.overlaps_shared_expert:
             between = None if self.shared_expert is None else lambda: self.shared_expert(x)
             routed_output, shared_output = self.token_dispatcher.run(
                 expert_input,

@@ -33,13 +33,14 @@ from prime_rl.trainer.distributed.per_rank.dispatcher import (
     fused_gather_routes,
 )
 from prime_rl.trainer.distributed.per_rank.fused_gather import (
+    _gate_up_dgrad_rows,
     _gate_up_forward,
     _gemm,
     fused_gather_down_backward,
     fused_gather_gate_up_wgrad,
+    fused_gather_weights,
     launches,
 )
-from prime_rl.trainer.models.layers.expert_compute import to_local
 
 _ALIGN = 16
 
@@ -138,7 +139,7 @@ def dispatch(
 
     def write(k: int, view: Tensor, own) -> None:
         src = sources[k]
-        kernels.scatter_slots(src, home_index, num_rows, None, None, None, out=view.view(src.dtype), own=own)
+        kernels.scatter_slots(src, home_index, num_rows, out=view.view(src.dtype), own=own)
 
     return _start(group_name, matrix, groups, write)
 
@@ -168,8 +169,8 @@ def dispatch_backward(
     the rows the reverse transfer (``grad_ticket``, from `gate_up`'s backward) returned."""
     grad_rows, grad_scores = engine(group_name).wait(_id(grad_ticket))
     return (
-        kernels.sum_slots(grad_rows, home_index, None, None)[0],
-        kernels.sum_slots(grad_scores, home_index, None, None)[0],
+        kernels.sum_slots(grad_rows, home_index),
+        kernels.sum_slots(grad_scores, home_index),
     )
 
 
@@ -264,14 +265,7 @@ def gate_up_dgrad(
     """The gate_up input gradient per received token (the input-gradient GEMM of `fused_gather_gate_up`'s backward and
     the sum over the token's expert slots, written into the slot) and the routing weights' gradient, started back to
     the tokens' home ranks. Returns the transfer's ticket (`dispatch`'s backward waits for it)."""
-    grad_rows = _gemm(
-        grad_preact,
-        w1,
-        tokens.new_empty((grad_preact.shape[0], w1.shape[2])),
-        launches()["gate_up_dgrad"],
-        cu_seqlens_m=cu_seqlens,
-        concat_layout=("B",),
-    )
+    grad_rows = _gate_up_dgrad_rows(grad_preact, w1, cu_seqlens)
     received = [
         tokens.new_empty((num_home_rows, tokens.shape[1])),
         grad_scores.new_empty((num_home_rows, grad_scores.shape[1])),
@@ -279,7 +273,7 @@ def gate_up_dgrad(
 
     def write(k: int, view: Tensor, own) -> None:
         if k == 0:
-            kernels.sum_slots(grad_rows, slots, None, None, out=view.view(tokens.dtype), own=own)
+            kernels.sum_slots(grad_rows, slots, out=view.view(tokens.dtype), own=own)
         else:
             dst, lo, hi, shift = own
             view.view(grad_scores.dtype).copy_(grad_scores)
@@ -305,21 +299,24 @@ def _gate_up_setup_context(ctx, inputs, output) -> None:
 def _gate_up_autograd(ctx, _grad_tokens, grad_scores, grad_preact, _grad_act):
     tokens, w1, slots, token_of_row, cu_seqlens, host = ctx.saved_tensors
     grad_preact = grad_preact.contiguous()
-    if grad_scores is None:
-        grad_scores = torch.zeros(slots.shape, dtype=torch.float32, device=tokens.device)
-    grad_ticket = gate_up_dgrad(
-        grad_preact,
-        grad_scores.contiguous(),
-        tokens,
-        w1,
-        slots,
-        cu_seqlens,
-        host,
-        ctx.group_name,
-        ctx.num_home_rows,
-    )
-    # After the input gradient's transfer has started, so that the transfer runs beside this GEMM.
-    grad_w1 = fused_gather_gate_up_wgrad(grad_preact, tokens, w1, token_of_row, cu_seqlens)
+    grad_ticket = grad_w1 = None
+    if ctx.needs_input_grad[0]:
+        if grad_scores is None:
+            grad_scores = torch.zeros(slots.shape, dtype=torch.float32, device=tokens.device)
+        grad_ticket = gate_up_dgrad(
+            grad_preact,
+            grad_scores.contiguous(),
+            tokens,
+            w1,
+            slots,
+            cu_seqlens,
+            host,
+            ctx.group_name,
+            ctx.num_home_rows,
+        )
+    if ctx.needs_input_grad[1]:
+        # After the input gradient's transfer has started, so that the transfer runs beside this GEMM.
+        grad_w1 = fused_gather_gate_up_wgrad(grad_preact, tokens, w1, token_of_row, cu_seqlens)
     return grad_ticket, grad_w1, *([None] * 10)
 
 
@@ -347,7 +344,7 @@ def down(
     received = [act.new_empty((num_home_rows, w2.shape[1]))]
 
     def write(k: int, view: Tensor, own) -> None:
-        kernels.sum_slots(y, slots, scores, None, out=view.view(act.dtype), own=own)
+        kernels.sum_slots(y, slots, scores, out=view.view(act.dtype), own=own)
 
     return _start(group_name, _transpose(_matrix(host, engine(group_name).world)), [received], write)
 
@@ -418,7 +415,7 @@ def combine(
     so that activation checkpointing replays the dispatch before the backward starts, where its rows travel beside the
     backward of the layers' work after the experts, instead of right before the replayed gate_up GEMM."""
     (partials,) = engine(group_name).wait(_id(ticket))
-    return kernels.sum_slots(partials, home_index, None, None)[0]
+    return kernels.sum_slots(partials, home_index)
 
 
 @combine.register_fake
@@ -442,7 +439,7 @@ def combine_backward(
 
     def write(k: int, view: Tensor, own) -> None:
         rows = view.shape[0]
-        kernels.scatter_slots(grad, home_index, rows, None, None, None, out=view.view(grad.dtype), own=own)
+        kernels.scatter_slots(grad, home_index, rows, out=view.view(grad.dtype), own=own)
 
     return _start(group_name, _matrix(host, engine(group_name).world), [received], write)
 
@@ -471,14 +468,10 @@ combine.register_autograd(_combine_autograd, setup_context=_combine_setup_contex
 
 
 class CopyEngineFusedGatherTokenDispatcher(FusedGatherPerRankTokenDispatcher):
-    """`FusedGatherPerRankTokenDispatcher` over the copy-engine all-to-all (see the module docstring). The routed
-    experts' weights come from ``experts`` (the layer's `GroupedExperts`), and `run` queues ``between`` (the shared
-    expert) while the combine's rows travel. The counts exchange also delivers every rank's rows per destination (the
-    split matrix), so that a rank knows where its rows sit in its peers' slots."""
-
-    def __init__(self, num_experts: int, top_k: int, group, experts) -> None:
-        super().__init__(num_experts, top_k, group)
-        self.experts = experts
+    """`FusedGatherPerRankTokenDispatcher` over the copy-engine all-to-all (see the module docstring). `run` takes the
+    layer's `GroupedExperts` as ``experts`` and runs their ops itself, and queues ``between`` (the shared expert) while
+    the combine's rows travel. The counts exchange also delivers every rank's rows per destination (the split matrix),
+    so that a rank knows where its rows sit in its peers' slots."""
 
     def plan(self, selected_experts_indices: Tensor) -> FusedDispatchPlan:
         *counts, host = self._counts(selected_experts_indices, with_matrix=True)
@@ -507,10 +500,11 @@ class CopyEngineFusedGatherTokenDispatcher(FusedGatherPerRankTokenDispatcher):
         num_received = int(host[ranks : 2 * ranks].sum())
         num_rows = int(host[2 * ranks : 2 * ranks + experts_per_rank].sum())
         name = self.group.group_name
-        w1 = to_local(self.experts.gate_up_proj).bfloat16().contiguous()
-        w2 = to_local(self.experts.down_proj).bfloat16().contiguous()
+        w1, w2 = fused_gather_weights(experts)
         routes = plan.travelling_routes.to(torch.int32)
-        dispatch_ticket = ticket = dispatch(x, top_scores, routes, plan.home_rows, host, name, num_received)
+        dispatch_ticket = ticket = dispatch(
+            x.contiguous(), top_scores.contiguous(), routes, plan.home_rows, host, name, num_received
+        )
         received_routes = dispatch_routes(ticket, name, num_received, self.top_k)
         with torch.no_grad():
             slots = self._expert_slots(received_routes, plan.received, plan.rows_per_expert, num_rows).index

@@ -51,6 +51,8 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
     }
 )
 
+COPY_ENGINE_NAMESPACE = "prime_rl_ep"
+
 DEFAULT_SELECTIVE_SAVE_NAMESPACES = frozenset(
     {
         "_c10d_functional",
@@ -168,6 +170,8 @@ def _mandatory_checkpoint_policy(
 ) -> CheckpointPolicy:
     if operation.name() in MANDATORY_SAVE_OPERATIONS:
         return CheckpointPolicy.MUST_SAVE
+    if operation.namespace == COPY_ENGINE_NAMESPACE:
+        return CheckpointPolicy.MUST_RECOMPUTE
 
     if operation.name() == "aten::_to_copy":
         device = kwargs.get("device")
@@ -187,7 +191,7 @@ def _selective_checkpoint_policy(
     **kwargs,
 ) -> CheckpointPolicy:
     runtime_policy = _mandatory_checkpoint_policy(context, operation, *args, **kwargs)
-    if runtime_policy is CheckpointPolicy.MUST_SAVE:
+    if runtime_policy in (CheckpointPolicy.MUST_SAVE, CheckpointPolicy.MUST_RECOMPUTE):
         return runtime_policy
     if _matches_operation(operation, targets):
         return CheckpointPolicy.MUST_SAVE

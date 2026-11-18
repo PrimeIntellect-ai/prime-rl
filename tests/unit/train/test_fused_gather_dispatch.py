@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from prime_rl.trainer.distributed.per_rank import kernels
 from prime_rl.trainer.distributed.per_rank.dispatcher import (
     FusedGatherLocalTokenDispatcher,
     FusedGatherPerRankTokenDispatcher,
@@ -37,32 +38,38 @@ def _routing(rank: int, num_tokens: int, local_experts_only: bool):
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_slot_kernels_match_reference(dtype):
-    """The CUDA kernels of the slot-map ops match their PyTorch reference, values and gradients, with routing weights
-    and padding rows."""
+    """The CUDA kernels of the slot-map ops match their PyTorch reference, values and gradients, and the weighted
+    slot sum matches a PyTorch weighted sum."""
     generator = torch.Generator().manual_seed(0)
     segments, slots, num_rows, cols = 300, 8, 700, 200
-    # 650 slots own a row each; the other 50 rows are padding.
-    rows = torch.randperm(num_rows, generator=generator)
     index = torch.full((segments * slots,), -1, dtype=torch.int32)
-    index[torch.randperm(segments * slots, generator=generator)[:650]] = rows[:650].int()
-    padding_rows = torch.cat((rows[650:], torch.full((6,), -1))).int()
+    index[torch.randperm(segments * slots, generator=generator)[:num_rows]] = torch.randperm(
+        num_rows, generator=generator
+    ).int()
+    index = index.view(segments, slots)
     tensors = {
         "rows": torch.randn(num_rows, cols, generator=generator).to(dtype),
         "segments": torch.randn(segments, cols, generator=generator).to(dtype),
-        "weights": torch.rand(segments, slots, generator=generator),
         "grad_rows": torch.randn(num_rows, cols, generator=generator).to(dtype),
         "grad_segments": torch.randn(segments, cols, generator=generator).to(dtype),
     }
     results = []
     for device in ("cpu", "cuda"):
-        slot_map = SlotMap(index.view(segments, slots).to(device), num_rows, padding_rows.to(device))
+        slot_map = SlotMap(index.to(device), num_rows)
         t = {name: v.detach().to(device).requires_grad_(not name.startswith("grad")) for name, v in tensors.items()}
-        summed = sum_slots(t["rows"], slot_map, t["weights"])
-        scattered = scatter_slots(t["segments"], slot_map, t["weights"])
+        summed = sum_slots(t["rows"], slot_map)
+        scattered = scatter_slots(t["segments"], slot_map)
         ((summed * t["grad_segments"]).sum() + (scattered * t["grad_rows"]).sum()).float().backward()
-        results.append([summed, scattered, t["rows"].grad, t["segments"].grad, t["weights"].grad])
+        results.append([summed, scattered, t["rows"].grad, t["segments"].grad])
     for expected, actual in zip(*results, strict=True):
         torch.testing.assert_close(actual.cpu(), expected)
+
+    weights = torch.rand(segments, slots, generator=generator)
+    padded = torch.cat((tensors["rows"].float(), torch.zeros(1, cols)))
+    rows = padded[torch.where(index >= 0, index.long(), num_rows)]
+    expected = (rows * weights.unsqueeze(-1)).sum(dim=1).to(dtype)
+    actual = kernels.sum_slots(tensors["rows"].cuda(), index.cuda(), weights.cuda())
+    torch.testing.assert_close(actual.cpu(), expected)
 
 
 def _swiglu_weights(first_expert: int, num_local: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -94,7 +101,7 @@ def _run_swiglu(dispatcher, fused_gather, x, scores, selected, first_expert, num
         output = dispatcher.run(
             x, scores, selected, experts if fused_gather else grouped, score_before_experts=False, plan=plan
         )
-        return output[0] if getattr(dispatcher, "overlaps_shared_expert", False) else output
+        return output[0] if dispatcher.overlaps_shared_expert else output
 
     if compiled:
         torch._dynamo.reset()
