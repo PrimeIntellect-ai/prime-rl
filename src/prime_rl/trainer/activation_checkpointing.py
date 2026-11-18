@@ -52,6 +52,10 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
 )
 
 COPY_ENGINE_NAMESPACE = "prime_rl_ep"
+COPY_ENGINE_TRANSFER_OPERATIONS = (
+    frozenset({"prime_rl_ep::dispatch", "prime_rl_ep::dispatch_routes", "prime_rl_ep::gate_up"}),
+    frozenset({"prime_rl_ep::down", "prime_rl_ep::combine"}),
+)
 
 DEFAULT_SELECTIVE_SAVE_NAMESPACES = frozenset(
     {
@@ -90,6 +94,8 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::llep_mega_moe_forward",
         "prime_rl::llep_plan",
         "prime_rl::grouped_fp8_gemm",
+        "prime_rl::fused_gather_gate_up",
+        "prime_rl_ep::gate_up",
         "prime_rl::sparse_mla",
         "quack::gemm_act_out",
         "quack::gemm_gated_out",
@@ -190,8 +196,13 @@ def _selective_checkpoint_policy(
     matched_module_targets: set[str],
     **kwargs,
 ) -> CheckpointPolicy:
+    if operation.namespace == COPY_ENGINE_NAMESPACE:
+        (transfer,) = (ops for ops in COPY_ENGINE_TRANSFER_OPERATIONS if operation.name() in ops)
+        if COPY_ENGINE_NAMESPACE in targets or transfer & targets:
+            return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.MUST_RECOMPUTE
     runtime_policy = _mandatory_checkpoint_policy(context, operation, *args, **kwargs)
-    if runtime_policy in (CheckpointPolicy.MUST_SAVE, CheckpointPolicy.MUST_RECOMPUTE):
+    if runtime_policy is CheckpointPolicy.MUST_SAVE:
         return runtime_policy
     if _matches_operation(operation, targets):
         return CheckpointPolicy.MUST_SAVE

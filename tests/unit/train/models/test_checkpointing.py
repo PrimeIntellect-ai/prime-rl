@@ -9,6 +9,7 @@ from torch.utils.checkpoint import CheckpointPolicy, SelectiveCheckpointContext
 
 from prime_rl.configs.trainer import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import (
+    DEFAULT_SELECTIVE_TARGETS,
     TokenChunkedCheckpointWrapper,
     _mandatory_checkpoint_policy,
     _selective_checkpoint_policy,
@@ -64,9 +65,17 @@ def test_selective_policy_saves_default_and_custom_targets():
     assert policy(context, torch.ops.prime_rl_collectives.mxfp8_all_to_all.default) is CheckpointPolicy.MUST_SAVE
     assert policy(context, torch.ops.aten.silu.default) is CheckpointPolicy.PREFER_RECOMPUTE
 
-    copy_engine_targets = frozenset({"prime_rl_ep", "prime_rl_ep::gate_up", "prime_rl_ep::down"})
-    for operation in (overlapped.gate_up, overlapped.down, overlapped.dispatch, overlapped.combine):
-        assert policy(context, operation._opoverload, targets=copy_engine_targets) is CheckpointPolicy.MUST_RECOMPUTE
+    dispatch_side = [overlapped.dispatch, overlapped.dispatch_routes, overlapped.gate_up]
+    combine_side = [overlapped.down, overlapped.combine]
+    for targets, saved, recomputed in (
+        (DEFAULT_SELECTIVE_TARGETS, dispatch_side, combine_side),
+        (frozenset({"prime_rl_ep::down"}), combine_side, dispatch_side),
+        (frozenset({"prime_rl_ep"}), dispatch_side + combine_side, []),
+    ):
+        for operation in saved:
+            assert policy(context, operation._opoverload, targets=targets) is CheckpointPolicy.MUST_SAVE
+        for operation in recomputed:
+            assert policy(context, operation._opoverload, targets=targets) is CheckpointPolicy.MUST_RECOMPUTE
 
     custom_targets = frozenset({"aten::silu", "prime_rl_collectives"})
     assert policy(context, torch.ops.aten.silu.default, targets=custom_targets) is CheckpointPolicy.MUST_SAVE
@@ -186,6 +195,8 @@ def test_mandatory_policy_only_retains_non_replayable_ops():
         _mandatory_checkpoint_policy(context, torch.ops.aten._scaled_dot_product_flash_attention.default)
         is CheckpointPolicy.PREFER_RECOMPUTE
     )
+    for operation in (overlapped.dispatch, overlapped.gate_up, overlapped.down, overlapped.combine):
+        assert _mandatory_checkpoint_policy(context, operation._opoverload) is CheckpointPolicy.MUST_RECOMPUTE
 
 
 @pytest.mark.parametrize("seq_len", [3, 4, 5, 8, 9, 10, 13, 16, 17, 31])
