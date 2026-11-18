@@ -1,0 +1,24 @@
+# Qwen3-30B-A3B truncated to 24 layers, SFT on fake variable-length data with balanced routing, EP8 on one 8-GPU node,
+# compiled, full AC, no offloading and no checkpoints. The arms set model.moe on the command line (run_e2e.sh).
+
+max_steps = 20
+
+[model]
+name = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+ep = 8
+offload = "none"
+ac_offloading = "None"
+
+[model.debug]
+num_layers = 24
+force_balanced_routing = true
+
+[data]
+type = "fake"
+length = "variable"
+seq_len = 8192
+batch_size = 16
+micro_batch_size = 1
+
+[deployment]
+num_train_gpus = 8
