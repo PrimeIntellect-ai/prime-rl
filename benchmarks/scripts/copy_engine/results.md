@@ -4,7 +4,7 @@ All runs used one node of 8 H100 GPUs (SM90, NVLink) with EP8. Speed is given as
 
 ## Layer bench
 
-`bench_copy_engine.py` through `sweep.sh`, run from commit 0dfce167c. Each point is one compiled MoE layer with Qwen3-30B-A3B shapes (hidden 2048, expert width 768, 128 experts, top-8), timed forward plus backward. A shared expert of width 2048 is added where noted. The layer is built through `configure_moe_runtime`, as the trainer builds it, but with no FSDP: expert weights are sharded only by EP, and no all-gather or reduce-scatter runs beside the layer. Routing comes from a randomly initialized router on random inputs, so it is close to balanced. Every arm runs 5 interleaved rounds of 20 iterations in one process; a step's time is the max over ranks, and the table gives the median step. The arms:
+`bench_copy_engine.py` through `sweep.sh`, run from commit 231db37ec (the final code). Each point is one compiled MoE layer with Qwen3-30B-A3B shapes (hidden 2048, expert width 768, 128 experts, top-8), timed forward plus backward. A shared expert of width 2048 is added where noted. The layer is built through `configure_moe_runtime`, as the trainer builds it, but with no FSDP: expert weights are sharded only by EP, and no all-gather or reduce-scatter runs beside the layer. Routing comes from a randomly initialized router on random inputs, so it is close to balanced. Every arm runs 5 interleaved rounds of 20 iterations in one process; a step's time is the max over ranks, and the table gives the median step. The arms:
 
 - **default**: `dispatch.type = "torch"`, `backend = "torch"` (main's default).
 - **NCCL**: `dispatch.type = "torch"`, `backend = "fused_gather"`.
@@ -12,18 +12,18 @@ All runs used one node of 8 H100 GPUs (SM90, NVLink) with EP8. Speed is given as
 
 | shared | tokens/GPU | AC | default ms | NCCL ms | copy_engine ms | default / copy_engine | NCCL / copy_engine |
 |---|---|---|---|---|---|---|---|
-| none | 8192 | none | 8.644 | 6.399 | 6.002 | 1.440 | 1.066 |
-| none | 8192 | full | 12.077 | 7.815 | 6.903 | 1.750 | 1.132 |
-| none | 8192 | selective | 9.264 | 6.511 | 6.274 | 1.477 | 1.038 |
-| none | 16384 | none | 18.693 | 11.906 | 10.878 | 1.718 | 1.095 |
-| none | 16384 | full | 26.176 | 14.498 | 12.383 | 2.114 | 1.171 |
-| none | 16384 | selective | 19.798 | 11.979 | 10.891 | 1.818 | 1.100 |
-| 2048 | 8192 | none | 9.599 | 7.372 | 6.539 | 1.468 | 1.127 |
-| 2048 | 8192 | full | 13.229 | 9.155 | 7.717 | 1.714 | 1.186 |
-| 2048 | 8192 | selective | 10.228 | 7.432 | 6.602 | 1.549 | 1.126 |
-| 2048 | 16384 | none | 20.457 | 13.753 | 11.722 | 1.745 | 1.173 |
-| 2048 | 16384 | full | 28.241 | 16.871 | 13.953 | 2.024 | 1.209 |
-| 2048 | 16384 | selective | 21.561 | 13.844 | 11.784 | 1.830 | 1.175 |
+| none | 8192 | none | 8.675 | 6.417 | 6.086 | 1.425 | 1.054 |
+| none | 8192 | full | 12.116 | 7.830 | 6.774 | 1.789 | 1.156 |
+| none | 8192 | selective | 9.294 | 6.510 | 6.159 | 1.509 | 1.057 |
+| none | 16384 | none | 18.826 | 11.949 | 10.933 | 1.722 | 1.093 |
+| none | 16384 | full | 26.275 | 14.557 | 12.495 | 2.103 | 1.165 |
+| none | 16384 | selective | 19.920 | 12.053 | 10.971 | 1.816 | 1.099 |
+| 2048 | 8192 | none | 9.650 | 7.451 | 6.720 | 1.436 | 1.109 |
+| 2048 | 8192 | full | 13.315 | 9.223 | 7.813 | 1.704 | 1.180 |
+| 2048 | 8192 | selective | 10.294 | 7.486 | 6.704 | 1.536 | 1.117 |
+| 2048 | 16384 | none | 20.517 | 13.867 | 11.869 | 1.729 | 1.168 |
+| 2048 | 16384 | full | 28.330 | 17.061 | 14.132 | 2.005 | 1.207 |
+| 2048 | 16384 | selective | 21.600 | 13.985 | 11.952 | 1.807 | 1.170 |
 
 Each arm compiled once, during its warm-up. With `TORCH_LOGS=recompiles` the logs show three recompiles per rank: the later arms compile the same `forward` again. None occurs during the timed rounds.
 
@@ -33,9 +33,9 @@ The NCCL fused_gather dispatch runs the shared expert between the experts and th
 
 | shared | tokens/GPU | none | full | selective |
 |---|---|---|---|---|
-| 2048 | 8192 | +3.1% | +0.1% | +2.3% |
-| 2048 | 16384 | +1.1% | -0.3% | +0.6% |
-| none | both | at most 0.2% (same code; noise floor) | | |
+| 2048 | 8192 | +3.3% | +0.2% | +2.0% |
+| 2048 | 16384 | +1.2% | +0.1% | +0.7% |
+| none | both | at most 0.4% (same code; noise floor) | | |
 
 ## Selective activation checkpointing
 
@@ -69,7 +69,23 @@ The backward transfers are hidden. The forward combine is longer than the shared
 
 ## End-to-end SFT
 
-Qwen3-30B-A3B-Instruct-2507 truncated to 24 layers (`model.debug.num_layers`), fake variable-length data with `model.debug.force_balanced_routing = true`, sequence length 8192, batch 16 (two micro-batches per GPU per step), compiled, full AC, no offloading, constant LR 1e-6, 20 steps (`e2e/qwen3_30b_a3b.toml`, `e2e/run_e2e.sh`). Each arm ran twice. Step time is the median over steps 3 to 20.
+Qwen3-30B-A3B-Instruct-2507 truncated to 24 layers (`model.debug.num_layers`), fake data with `model.debug.force_balanced_routing = true`, sequence length 8192, batch 16 (two micro-batches per GPU per step), compiled, full AC, no offloading, constant LR 1e-6, 20 steps (`e2e/qwen3_30b_a3b.toml`, `e2e/run_e2e.sh`). Step time, MFU and peak memory are medians over steps 3 to 20.
+
+### Spread routing (headline)
+
+`force_balanced_routing` gives token t the experts `(t * top_k + j) % num_experts`, so all of a token's experts sit on one EP rank and the dispatch moves one row per token, about a fifth of what a trained router moves. These runs apply `e2e/spread_routing.diff` (`SPREAD_ROUTING=1`), which permutes the expert ids once. Per-expert counts stay exactly balanced and a token reaches about 5.4 of the 8 ranks. Samples have a fixed length of 8192 tokens. The arms ran interleaved, twice each, on one node.
+
+| arm | commit | step s (run 1, run 2) | MFU % | peak GiB |
+|---|---|---|---|---|
+| default | d18940c2e (main) + spread routing | 1.092, 1.092 | 29.9, 29.9 | 44.55 |
+| NCCL fused_gather | 9f0054143 + spread routing | 0.915, 0.908 | 35.7, 36.0 | 44.75 |
+| copy_engine | 9f0054143 + spread routing | 0.880, 0.868 | 37.1, 37.7 | 45.25 |
+
+Default / NCCL fused_gather is 1.20 (the fused-gather compute), NCCL fused_gather / copy_engine is 1.04 (the copy engines), and default / copy_engine is 1.25. The copy_engine arm runs with Inductor's `reorder_for_peak_memory = False`, which the dispatch sets for the whole process. No run recompiled after its first step. The losses of the five later runs stay within 0.010 to 0.016 of the first default run over the 20 steps, and the default rerun alone differs by 0.011, so the arms track to within run-to-run noise. With fake data and a tiny learning rate this is a weak numerics check; the correctness test is the numerics evidence.
+
+### One-rank routing (caveat)
+
+With the shipped `force_balanced_routing` (one EP rank per token) and variable-length samples, the same three arms moved far fewer bytes, and the copy engines gained almost nothing:
 
 | arm | commit | step s (run 1, run 2) | MFU % | peak GiB |
 |---|---|---|---|---|
@@ -77,9 +93,7 @@ Qwen3-30B-A3B-Instruct-2507 truncated to 24 layers (`model.debug.num_layers`), f
 | NCCL fused_gather | f96deca6b | 0.804, 0.801 | 26.1, 26.3 | 44.75 |
 | copy_engine | 937fdf26a | 0.793, 0.795 | 26.4, 26.6 | 44.81 |
 
-Default / copy_engine is 1.28 and default / NCCL fused_gather is 1.27, so here almost all of the end-to-end gain comes from the fused-gather compute. NCCL fused_gather / copy_engine is 1.01, far below the layer bench's 1.13 at the same shape with full AC. The layer bench runs no FSDP, while training overlaps FSDP's collectives with the layers; that difference is not yet measured. The copy_engine arm also runs with Inductor's `reorder_for_peak_memory = False`, which the dispatch sets for the whole process. Every run recompiled once per rank at step 1 (automatic dynamic shapes) and never after.
-
-Over the 20 steps, the loss of the two fused-gather arms stays within 0.0044 to 0.0062 of each other (reruns of one arm: 0.0040 to 0.0047), and within 0.011 to 0.021 of the default path (default rerun: 0.0061). With fake data, balanced routing and a tiny learning rate, this is a weak numerics check; the correctness test is the numerics evidence.
+Here default / NCCL fused_gather is 1.27 and NCCL fused_gather / copy_engine is 1.01.
 
 ## Reproduce
 
@@ -87,4 +101,4 @@ Run each command from the root of the checkout at the commit named above, on one
 
 - Layer bench: `bash benchmarks/scripts/copy_engine/sweep.sh <out dir>`. For the selective memory table: `ROUNDS=3 ITERS=10 SHARED=0 bash benchmarks/scripts/copy_engine/sweep.sh <out dir> selective`.
 - Trace: `torchrun --nproc-per-node=8 benchmarks/scripts/copy_engine/bench_copy_engine.py --shared-intermediate 2048 --tokens-per-rank 8192 --ac none --profile-arm copy_engine+fused_gather --profile-dir <dir>`.
-- End-to-end: `bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <default | fused_gather | copy_engine> <run name> <out dir>`, adding `--no-monitors.prime` where no Prime account is configured.
+- End-to-end, on a scratch copy of the checkout: `SPREAD_ROUTING=1 bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <default | fused_gather | copy_engine> <run name> <out dir> --data.length fixed`, adding `--no-monitors.prime` where no Prime account is configured. For the default arm on main, run from a copy of main with this branch's `e2e/` directory.
