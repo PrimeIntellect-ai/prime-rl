@@ -1,0 +1,13 @@
+diff --git a/src/prime_rl/trainer/models/kernels/fp8_blocks.py b/src/prime_rl/trainer/models/kernels/fp8_blocks.py
+index 7fa0482aa..fef1c35a9 100644
+--- a/src/prime_rl/trainer/models/kernels/fp8_blocks.py
++++ b/src/prime_rl/trainer/models/kernels/fp8_blocks.py
+@@ -43,7 +43,7 @@ def _cast_blocks_kernel(
+     row = pid_m * BLOCK + tl.arange(0, BLOCK)
+     col = pid_n * BLOCK + tl.arange(0, BLOCK)
+     source_row = (row // 2 + (row % 2) * (rows // 2)) if INTERLEAVE else row
+-    x = tl.load(x_ptr + expert * rows * cols + source_row[:, None] * cols + col[None, :]).to(tl.bfloat16).to(tl.float32)
++    x = tl.load(x_ptr + expert * rows * cols + source_row[:, None] * cols + col[None, :]).to(tl.float32)
+     amax = tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 1e-4)
+     scale = amax * (1.0 / FP8_MAX)
+     y = x * (1.0 / scale)

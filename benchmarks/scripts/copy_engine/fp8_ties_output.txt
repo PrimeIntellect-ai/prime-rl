@@ -1,0 +1,30 @@
+layer 0 gate_up (128, 1536, 2048): ties 0.2541% of elements, blocks with a tie 20.0%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 90.9% of elements, FP8 codes flipped 0.1876% (on ties 58.6%), move along the update / lr 1617.6 per element, 862156 per flipped code
+  lr 1e-09, shipped cast: master moved 90.9% of elements, FP8 codes flipped 0.0000% (on ties 3.8%), move along the update / lr 0.0 per element, 377 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.3918% (on ties 32.4%), move along the update / lr 32.8 per element, 8370 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.1004% (on ties 1.0%), move along the update / lr 0.0 per element, 10 per flipped code
+layer 0 down (128, 2048, 768): ties 0.2954% of elements, blocks with a tie 21.4%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 86.0% of elements, FP8 codes flipped 0.1837% (on ties 65.5%), move along the update / lr 1738.9 per element, 946594 per flipped code
+  lr 1e-09, shipped cast: master moved 86.0% of elements, FP8 codes flipped 0.0001% (on ties 4.9%), move along the update / lr 0.0 per element, 425 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.3971% (on ties 37.2%), move along the update / lr 40.8 per element, 10280 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.0930% (on ties 1.2%), move along the update / lr 0.0 per element, 11 per flipped code
+layer 12 gate_up (128, 1536, 2048): ties 0.2336% of elements, blocks with a tie 17.4%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 83.8% of elements, FP8 codes flipped 0.1611% (on ties 56.9%), move along the update / lr 1616.4 per element, 1003334 per flipped code
+  lr 1e-09, shipped cast: master moved 83.8% of elements, FP8 codes flipped 0.0000% (on ties 3.1%), move along the update / lr 0.0 per element, 357 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.2742% (on ties 42.6%), move along the update / lr 42.0 per element, 15303 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.0126% (on ties 0.9%), move along the update / lr 0.0 per element, 10 per flipped code
+layer 12 down (128, 2048, 768): ties 0.2158% of elements, blocks with a tie 17.0%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 83.8% of elements, FP8 codes flipped 0.1496% (on ties 56.2%), move along the update / lr 1485.3 per element, 993146 per flipped code
+  lr 1e-09, shipped cast: master moved 83.8% of elements, FP8 codes flipped 0.0000% (on ties 0.0%), move along the update / lr 0.0 per element, 371 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.2592% (on ties 41.6%), move along the update / lr 39.5 per element, 15238 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.0127% (on ties 0.8%), move along the update / lr 0.0 per element, 10 per flipped code
+layer 47 gate_up (128, 1536, 2048): ties 0.3169% of elements, blocks with a tie 19.7%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 77.8% of elements, FP8 codes flipped 0.1553% (on ties 75.7%), move along the update / lr 1716.9 per element, 1105555 per flipped code
+  lr 1e-09, shipped cast: master moved 77.8% of elements, FP8 codes flipped 0.0000% (on ties 4.0%), move along the update / lr 0.0 per element, 410 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.2702% (on ties 58.7%), move along the update / lr 48.3 per element, 17886 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.0102% (on ties 1.4%), move along the update / lr 0.0 per element, 11 per flipped code
+layer 47 down (128, 2048, 768): ties 0.2884% of elements, blocks with a tie 20.2%; both casts agree on the master: True
+  lr 1e-09, fp32 cast: master moved 79.7% of elements, FP8 codes flipped 0.1620% (on ties 67.1%), move along the update / lr 1733.5 per element, 1069966 per flipped code
+  lr 1e-09, shipped cast: master moved 79.7% of elements, FP8 codes flipped 0.0000% (on ties 4.5%), move along the update / lr 0.0 per element, 380 per flipped code
+  lr 1e-07, fp32 cast: master moved 100.0% of elements, FP8 codes flipped 0.2787% (on ties 51.7%), move along the update / lr 47.6 per element, 17089 per flipped code
+  lr 1e-07, shipped cast: master moved 100.0% of elements, FP8 codes flipped 0.0098% (on ties 1.5%), move along the update / lr 0.0 per element, 12 per flipped code
