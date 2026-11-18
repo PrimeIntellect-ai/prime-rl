@@ -18,6 +18,9 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from prime_rl.trainer.distributed.per_rank.dispatcher import FusedGatherRoutes
+from prime_rl.trainer.distributed.per_rank.fused_gather import _gemm, launches
+from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks
 
 BLOCK = 128
 FP8_MAX = 448.0
@@ -279,6 +282,45 @@ def swiglu_backward(
     )
 
 
+@dataclass(frozen=True)
+class PaddedRoutes:
+    """`FusedGatherRoutes` with every local expert's rows padded to a multiple of 128 (`pad_routes`): the slot map into
+    the padded rows, every padded row's token (0 for padding) and flat slot (the extra slot ``S * W`` for padding),
+    the padded rows of each expert (``cu_seqlens``) and every padded row's expert (DeepGEMM's grouped layout)."""
+
+    slots: Tensor
+    token_of_row: Tensor
+    slot_of_row: Tensor
+    cu_seqlens: Tensor
+    expert_of_row: Tensor
+
+
+def padded_rows(rows_per_expert: Tensor) -> Tensor:
+    """Every expert's rows rounded up to a multiple of 128."""
+    return (rows_per_expert + BLOCK - 1) // BLOCK * BLOCK
+
+
+def pad_routes(routes: FusedGatherRoutes, rows_per_expert: Tensor, num_rows: int, num_padded: int) -> PaddedRoutes:
+    """``routes`` (``num_rows`` packed rows, ``rows_per_expert`` per local expert on the device) in the padded layout
+    of ``num_padded`` rows."""
+    device = routes.slots.device
+    counts = rows_per_expert.to(torch.int64)
+    padded = padded_rows(counts)
+    shift = (torch.cumsum(padded, 0) - padded) - (torch.cumsum(counts, 0) - counts)
+    experts = torch.arange(counts.shape[0], device=device)
+    row_shift = torch.repeat_interleave(shift, counts, output_size=num_rows)
+    padded_row = torch.arange(num_rows, device=device) + row_shift
+    flat = routes.slots.reshape(-1)
+    slots = torch.where(flat >= 0, flat + row_shift[flat.clamp(min=0).long()].to(flat.dtype), -1)
+    token_of_row = torch.zeros(num_padded, dtype=torch.int32, device=device)
+    token_of_row[padded_row] = routes.token_of_row
+    slot_of_row = torch.full((num_padded,), flat.numel(), dtype=torch.int64, device=device)
+    slot_of_row[padded_row] = routes.slot_of_row
+    cu_seqlens = torch.cat((padded.new_zeros(1), torch.cumsum(padded, 0))).to(torch.int32)
+    expert_of_row = torch.repeat_interleave(experts, padded, output_size=num_padded).to(torch.int32)
+    return PaddedRoutes(slots.view_as(routes.slots), token_of_row, slot_of_row, cu_seqlens, expert_of_row)
+
+
 def _grouped_fp8(a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], out_cols: int, expert_of_row: Tensor) -> Tensor:
     from vllm.third_party import deep_gemm
 
@@ -287,9 +329,74 @@ def _grouped_fp8(a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], out_cols: i
     return out
 
 
-def row_chunks(rows_per_expert: list[int], chunks: int) -> list[int]:
-    """Padded-row boundaries of ``chunks`` ranges of whole experts (equal expert counts), from the host rows per
-    expert."""
-    padded = [-(-rows // BLOCK) * BLOCK for rows in rows_per_expert]
-    experts = len(padded)
-    return [sum(padded[: experts * c // chunks]) for c in range(chunks + 1)]
+def row_chunks(rows_per_expert: Tensor, chunks: int) -> list[int]:
+    """Padded-row boundaries of ``chunks`` ranges of whole experts (equal expert counts), from the rows per expert on
+    the host."""
+    ends = torch.cumsum(padded_rows(rows_per_expert), 0).tolist()
+    experts = len(ends)
+    return [0] + [ends[experts * c // chunks - 1] for c in range(1, chunks + 1)]
+
+
+def gate_up_forward(
+    x: Tensor, w1: Fp8Blocks, routes: PaddedRoutes
+) -> tuple[tuple[Tensor, Tensor], tuple[Tensor, Tensor]]:
+    """The interleaved pre-activation ``[R, 2I]`` of every padded row in FP8 (what the backward keeps) and its SwiGLU
+    in FP8 (values, scales)."""
+    x_fp8 = gather_quant(x, routes.token_of_row)
+    preact = _grouped_fp8(x_fp8, (w1.data, w1.scale), w1.data.shape[1], routes.expert_of_row)
+    return swiglu_quant(preact)
+
+
+def down_dgrad(
+    grad_out: Tensor,
+    preact: tuple[Tensor, Tensor],
+    w2: Fp8Blocks,
+    scores: Tensor,
+    routes: PaddedRoutes,
+    bounds: list[int],
+) -> tuple[SwigluGrads, Tensor]:
+    """The SwiGLU backward's outputs (`SwigluGrads`) and the routing weights' gradient. The GEMM and the SwiGLU
+    backward run per row range of ``bounds`` (whole experts), so the GEMM's BF16 output is one range's size."""
+    rows = preact[0].shape[0]
+    out = SwigluGrads.empty(rows, preact[0].shape[1] // 2, grad_out.device)
+    flat_scores = torch.cat((scores.reshape(-1).float(), scores.new_zeros(1, dtype=torch.float32)))
+    row_scores = flat_scores[routes.slot_of_row]
+    for start, end in zip(bounds, bounds[1:]):
+        grad_rows = gather_quant(grad_out, routes.token_of_row[start:end])
+        grad_act = _grouped_fp8(grad_rows, (w2.data_t, w2.scale_t), w2.data_t.shape[1], routes.expert_of_row[start:end])
+        del grad_rows
+        swiglu_backward(preact, grad_act, row_scores, out, start)
+        del grad_act
+    grad_scores = torch.zeros(scores.numel() + 1, dtype=torch.float32, device=scores.device)
+    grad_scores[routes.slot_of_row] = out.dots
+    return out, grad_scores[:-1].view(scores.shape).to(scores.dtype)
+
+
+def gate_up_wgrad(grad_preact: Tensor, x: Tensor, routes: PaddedRoutes, dtype: torch.dtype) -> Tensor:
+    """The gate_up weight gradient ``[E, 2I, D]`` (gate rows then up rows), in BF16 on quack."""
+    experts = routes.cu_seqlens.shape[0] - 1
+    grad_w1 = torch.empty((experts, grad_preact.shape[1], x.shape[1]), dtype=dtype, device=x.device)
+    _gemm(
+        x.t(),
+        grad_preact,
+        grad_w1.mT,
+        launches()["gate_up_wgrad"],
+        cu_seqlens_k=routes.cu_seqlens,
+        A_idx=routes.token_of_row,
+        concat_layout=("out",),
+    )
+    return grad_w1
+
+
+def down_wgrad(grad_out: Tensor, scaled_act: Tensor, routes: PaddedRoutes, dtype: torch.dtype) -> Tensor:
+    """The down weight gradient ``[E, D, I]``, in BF16 on quack."""
+    experts = routes.cu_seqlens.shape[0] - 1
+    grad_w2 = torch.empty((experts, grad_out.shape[1], scaled_act.shape[1]), dtype=dtype, device=grad_out.device)
+    return _gemm(
+        grad_out.t(),
+        scaled_act,
+        grad_w2,
+        launches()["down_wgrad"],
+        cu_seqlens_k=routes.cu_seqlens,
+        A_idx=routes.token_of_row,
+    )

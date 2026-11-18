@@ -382,6 +382,12 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
     assert config.moe.dispatch.transport == "bf16"
 
 
+FP8_FUSED_GATHER = {
+    "compute": {"type": "deepgemm_fp8", "backend": "fused_gather", "fp8_all_gather": True},
+    "dispatch": {"type": "copy_engine"},
+}
+
+
 @pytest.mark.parametrize(
     "model",
     [
@@ -413,6 +419,7 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
             "ep": 8,
             "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "copy_engine"}},
         },
+        {"ep": 8, "moe": FP8_FUSED_GATHER},
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -462,16 +469,23 @@ def test_moe_compute_apply_to_cli(selection, selected):
     ("model", "message"),
     [
         (
-            {
-                "moe": {"compute": {"type": "deepgemm_fp8", "fp8_all_gather": True}},
-                "fusions": {"shard_fused_on_dim1": True},
-            },
+            {"ep": 8, "moe": FP8_FUSED_GATHER, "fusions": {"shard_fused_on_dim1": True}},
             "shard_fused_on_dim1 shards the packed expert weights",
         ),
+        ({"ep": 8, "moe": FP8_FUSED_GATHER, "lora": {}}, "fp8_all_gather does not support LoRA"),
         (
-            {"moe": {"compute": {"type": "deepgemm_fp8", "fp8_all_gather": True}}, "lora": {}},
-            "fp8_all_gather does not support LoRA",
+            {"ep": 8, "moe": {"compute": FP8_FUSED_GATHER["compute"]}},
+            "backend = 'fused_gather'} requires model.moe.dispatch.type = 'copy_engine'",
         ),
+        (
+            {"ep": 8, "moe": {**FP8_FUSED_GATHER, "compute": {"type": "deepgemm_fp8", "backend": "fused_gather"}}},
+            "backend = 'fused_gather'} requires model.moe.dispatch.type = 'copy_engine'",
+        ),
+        (
+            {"moe": {"compute": {"type": "deepgemm_fp8", "fp8_all_gather": True}}},
+            "fp8_all_gather requires model.moe.compute.backend = 'fused_gather'",
+        ),
+        ({"ep": 1, "moe": FP8_FUSED_GATHER}, "copy_engine' requires expert parallelism"),
         (
             {
                 "ep": 2,

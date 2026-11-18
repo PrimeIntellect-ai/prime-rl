@@ -200,11 +200,16 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
 
     type: Literal["deepgemm_fp8"] = "deepgemm_fp8"
 
+    backend: Literal["grouped", "fused_gather"] = "grouped"
+    """``grouped`` runs the expert GEMMs on the dispatch's expert input. ``fused_gather`` keeps the bf16
+    ``fused_gather`` backend's dataflow with the forward and input-gradient GEMMs in blockwise FP8 and the weight
+    gradients in bf16; it needs ``dispatch.type = "copy_engine"`` and ``fp8_all_gather`` (SM90 only)."""
+
     fp8_all_gather: bool = False
     """FSDP all-gathers the routed experts' weights as the GEMM's 128 x 128-block FP8 casts: half the all-gather bytes,
     and the forward, the activation-checkpoint recompute and every micro-step reuse one cast per all-gather. Needs FSDP
-    to shard the expert weights on the expert dimension into equal shards (no ``fusions.shard_fused_on_dim1``) and no
-    LoRA. Checkpoints hold plain tensors either way."""
+    to shard the expert weights on the expert dimension into equal shards (no ``fusions.shard_fused_on_dim1``), no
+    LoRA, and ``backend = "fused_gather"``. Checkpoints hold plain tensors either way."""
 
 
 class MXFP8MoEComputeConfig(MoEComputeConfigBase):
@@ -239,8 +244,8 @@ class DeepEPMoEDispatchConfig(BaseConfig):
 
 class CopyEngineMoEDispatchConfig(BaseConfig):
     """Dispatch and combine routed tokens inside one node with GPU copy engines over symmetric memory, overlapped with
-    the expert GEMMs and the shared expert. Requires ``compute = {type = "bf16", backend = "fused_gather"}`` and an
-    expert-parallel group within one node."""
+    the expert GEMMs and the shared expert. Requires ``compute.backend = "fused_gather"`` (``bf16`` or
+    ``deepgemm_fp8``) and an expert-parallel group within one node."""
 
     type: Literal["copy_engine"] = "copy_engine"
 
@@ -483,11 +488,12 @@ class ModelConfig(BaseModelConfig):
         compute = self.moe.compute
         dispatch = self.moe.dispatch
         fused_gather = isinstance(compute, BF16MoEComputeConfig) and compute.backend == "fused_gather"
+        fp8_fused_gather = isinstance(compute, DeepGemmFP8MoEComputeConfig) and compute.backend == "fused_gather"
         if isinstance(dispatch, CopyEngineMoEDispatchConfig):
-            if not fused_gather:
+            if not (fused_gather or fp8_fused_gather):
                 raise ValueError(
-                    "model.moe.dispatch.type='copy_engine' requires model.moe.compute = "
-                    "{type = 'bf16', backend = 'fused_gather'}."
+                    "model.moe.dispatch.type='copy_engine' requires model.moe.compute.backend = 'fused_gather' "
+                    "(type 'bf16' or 'deepgemm_fp8')."
                 )
             if compute.apply_to != "all":
                 raise ValueError(
@@ -517,8 +523,19 @@ class ModelConfig(BaseModelConfig):
     @model_validator(mode="after")
     def validate_fp8_all_gather(self):
         compute = self.moe.compute
-        if not (isinstance(compute, DeepGemmFP8MoEComputeConfig) and compute.fp8_all_gather):
+        if not isinstance(compute, DeepGemmFP8MoEComputeConfig):
             return self
+        if compute.backend == "fused_gather" and not (
+            isinstance(self.moe.dispatch, CopyEngineMoEDispatchConfig) and compute.fp8_all_gather
+        ):
+            raise ValueError(
+                "model.moe.compute = {type = 'deepgemm_fp8', backend = 'fused_gather'} requires "
+                "model.moe.dispatch.type = 'copy_engine' and model.moe.compute.fp8_all_gather = true."
+            )
+        if not compute.fp8_all_gather:
+            return self
+        if compute.backend != "fused_gather":
+            raise ValueError("model.moe.compute.fp8_all_gather requires model.moe.compute.backend = 'fused_gather'.")
         if self.fusions.shard_fused_on_dim1:
             raise ValueError(
                 "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "

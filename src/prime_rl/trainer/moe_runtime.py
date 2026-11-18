@@ -82,6 +82,15 @@ def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
             raise RuntimeError(
                 f"DeepGEMM FP8 expert compute requires SM90 or SM100, but this device is SM{capability[0]}{capability[1]}."
             )
+        if compute.backend == "fused_gather":
+            if capability[0] != 9:
+                raise RuntimeError(
+                    "The FP8 fused_gather expert compute needs fp32 weight scales and quack GEMMs pinned to SM90, but "
+                    f"this device is SM{capability[0]}{capability[1]}."
+                )
+            from prime_rl.trainer.distributed.per_rank.overlapped_fp8 import FusedGatherFp8ExpertCompute
+
+            return FusedGatherFp8ExpertCompute()
         return DeepGemmFP8ExpertCompute()
     if isinstance(compute, MXFP8MoEComputeConfig):
         import prime_kernels
@@ -193,8 +202,14 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
                 dispatcher_cls = FusedGatherPerRankTokenDispatcher
                 if isinstance(dispatch, CopyEngineMoEDispatchConfig):
                     from prime_rl.trainer.distributed.per_rank.overlapped import CopyEngineFusedGatherTokenDispatcher
+                    from prime_rl.trainer.distributed.per_rank.overlapped_fp8 import (
+                        CopyEngineFusedGatherFp8TokenDispatcher,
+                        FusedGatherFp8ExpertCompute,
+                    )
 
                     dispatcher_cls = CopyEngineFusedGatherTokenDispatcher
+                    if isinstance(compute, FusedGatherFp8ExpertCompute):
+                        dispatcher_cls = CopyEngineFusedGatherFp8TokenDispatcher
                 token_dispatcher = dispatcher_cls(
                     num_experts=moe.experts.num_experts, top_k=moe.router.top_k, group=ep_mesh.get_group()
                 )
@@ -237,6 +252,10 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
 
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
+        if isinstance(config.moe.compute, DeepGemmFP8MoEComputeConfig) and config.moe.compute.fp8_all_gather:
+            from prime_rl.trainer.models.layers.fp8_expert_weights import all_gather_expert_weights_in_fp8
+
+            all_gather_expert_weights_in_fp8(moe.experts, parallel_dims.get_mesh("dp_shard_mod_ep").size())
 
     get_logger().info(
         f"Configured {len(selected_moes)}/{len(moe_layers)} MoE layers with compute={type(selected_compute).__name__}, "
