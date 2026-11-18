@@ -22,7 +22,7 @@ def setup_weight_sender(
         # imported by every trainer run, not just the ones that broadcast weights.
         from prime_rl.transports.weights.sender.nccl import NCCLWeightSender
 
-        return NCCLWeightSender(output_dir, config, torch.cuda.current_device())
+        return NCCLWeightSender(output_dir, config, torch.accelerator.current_device_index())
     elif config.type == "filesystem":
         # A merged adapter goes out inside the full weights
         sends_adapter = lora_config is not None and not lora_config.merge_for_inference

@@ -42,6 +42,13 @@ def get_physical_gpu_ids() -> list[int | str]:
     return [int(token.strip()) for token in raw_visible.split(",") if token.strip()]
 
 
+NODE_GPUS_ENV = "PRL_NODE_GPUS"
+"""Every GPU that the launcher gave the processes of this node, in the order it gave them."""
+
+DEVICE_OFFSET_ENV = "PRL_DEVICE_OFFSET"
+"""Index of a process's first GPU among the devices it sees. Set when it sees more GPUs than its own."""
+
+
 def set_proc_title(name: str) -> None:
     """Set the process title for visibility in tools like ``ps`` and ``htop``.
 
