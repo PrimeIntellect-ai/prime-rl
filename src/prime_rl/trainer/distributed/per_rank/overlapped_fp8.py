@@ -367,9 +367,11 @@ def down_fp8_backward(
     expert_of_row: Tensor,
     host: Tensor,
     group_name: str,
+    weight_grad: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """The link of the pre-activation's gradient (BF16, FP8 values and scales), the link of the down weight gradient
-    and the routing weights' gradient."""
+    and the routing weights' gradient. Without ``weight_grad`` no weight gradient is computed and its link is a
+    placeholder."""
     routes = fp8.PaddedRoutes(token_of_row, slot_of_row, cu_seqlens, expert_of_row)
     ranks, experts = engine(group_name).world, w2_data.shape[0]
     dgrad_bytes = token_of_row.shape[0] * w2_data.shape[2] * 2
@@ -378,9 +380,11 @@ def down_fp8_backward(
     grads, grad_scores = fp8.down_dgrad(
         grad_out, (preact, preact_scale), _blocks(w2_data, w2_scale, True), scores, routes, bounds
     )
-    grad_w2 = fp8.down_wgrad(grad_out, grads.scaled_act, token_of_row, cu_seqlens, torch.bfloat16)
+    w2_link = _link_fake()
+    if weight_grad:
+        w2_link = _hand_over(fp8.down_wgrad(grad_out, grads.scaled_act, token_of_row, cu_seqlens, torch.bfloat16))
     link = _hand_over((grads.grad_preact, grads.grad_q, grads.grad_scale))
-    return link, _hand_over(grad_w2), grad_scores
+    return link, w2_link, grad_scores
 
 
 @down_fp8_backward.register_fake
@@ -397,6 +401,7 @@ def _(
     expert_of_row,
     host,
     group_name,
+    weight_grad,
 ):
     return _link_fake(), _link_fake(), torch.empty_like(scores)
 
@@ -427,8 +432,9 @@ def _down_autograd(ctx, grad_ticket: Tensor):
     preact, preact_scale, w2_data, w2_scale, scores, *routes = ctx.saved_tensors
     grad_out = down_fp8_grad(grad_ticket, preact, ctx.group_name, ctx.num_received, ctx.cols)
     preact_link, w2_link, grad_scores = down_fp8_backward(
-        grad_out, preact, preact_scale, w2_data, w2_scale, scores, *routes, ctx.group_name
+        grad_out, preact, preact_scale, w2_data, w2_scale, scores, *routes, ctx.group_name, ctx.needs_input_grad[7]
     )
+    w2_link = w2_link if ctx.needs_input_grad[7] else None
     return None, None, None, None, preact_link, None, None, w2_link, grad_scores, *([None] * 8)
 
 
