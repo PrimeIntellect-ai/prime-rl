@@ -39,7 +39,7 @@ from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight, _transposed_blocks
 
-DGRAD_CHUNKS = 4
+DGRAD_CHUNK_BYTES = 1 << 28
 
 
 _handed_over: dict[int, Tensor] = {}
@@ -318,8 +318,9 @@ def down_fp8(
     num_home_rows: int,
 ) -> Tensor:
     """`overlapped.down` in FP8 on the padded rows. The backward runs the FP8 down dgrad with the SwiGLU backward from
-    the FP8 pre-activation, in DGRAD_CHUNKS ranges of whole experts, and hands the pre-activation's gradient to `gate_up`'s
-    backward (``preact_link``) and the weight gradient to ``w2_link``."""
+    the FP8 pre-activation, over ranges of whole experts whose BF16 GEMM output fits in DGRAD_CHUNK_BYTES (one range
+    when all rows fit), and hands the pre-activation's gradient to `gate_up`'s backward (``preact_link``) and the
+    weight gradient to ``w2_link``."""
     y = fp8._grouped_fp8((act, act_scale), (w2_data, w2_scale), w2_data.shape[1], expert_of_row)
     received = [scores.new_empty((num_home_rows, w2_data.shape[1]), dtype=torch.bfloat16)]
 
@@ -371,7 +372,9 @@ def down_fp8_backward(
     and the routing weights' gradient."""
     routes = _routes(token_of_row, token_of_row, slot_of_row, cu_seqlens, expert_of_row)
     ranks, experts = engine(group_name).world, w2_data.shape[0]
-    bounds = fp8.row_chunks(host[2 * ranks : 2 * ranks + experts], DGRAD_CHUNKS)
+    dgrad_bytes = token_of_row.shape[0] * w2_data.shape[2] * 2
+    chunks = min(experts, max(1, -(-dgrad_bytes // DGRAD_CHUNK_BYTES)))
+    bounds = fp8.row_chunks(host[2 * ranks : 2 * ranks + experts], chunks)
     grads, grad_scores = fp8.down_dgrad(
         grad_out, (preact, preact_scale), _blocks(w2_data, w2_scale, True), scores, routes, bounds
     )
