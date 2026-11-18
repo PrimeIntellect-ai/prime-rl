@@ -21,7 +21,6 @@ from prime_rl.trainer.distributed.per_rank import kernels
 from prime_rl.trainer.distributed.per_rank.dispatcher import (
     FusedDispatchPlan,
     _check_scores_after_experts,
-    fused_gather_routes,
 )
 from prime_rl.trainer.distributed.per_rank.fused_gather import FusedGatherExpertCompute
 from prime_rl.trainer.distributed.per_rank.overlapped import (
@@ -476,9 +475,7 @@ class CopyEngineFusedGatherFp8TokenDispatcher(CopyEngineFusedGatherTokenDispatch
         received_routes = dispatch_routes(ticket, name, num_received, self.top_k)
         with torch.no_grad():
             slots = self._expert_slots(received_routes, plan.received, plan.rows_per_expert, num_rows).index
-            packed = fused_gather_routes(slots, plan.rows_per_expert, num_rows)
-            maps = fp8.pad_routes(packed, plan.rows_per_expert, num_rows, num_padded)
-        route_args = (maps.slots, maps.token_of_row, maps.slot_of_row, maps.cu_seqlens, maps.expert_of_row)
+            route_args = fp8.padded_routes(slots, plan.rows_per_expert, num_padded)
         tokens, scores, preact, preact_scale, act, act_scale, preact_link = gate_up_fp8(
             ticket,
             w1_data,

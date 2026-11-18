@@ -18,7 +18,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from prime_rl.trainer.distributed.per_rank.dispatcher import FusedGatherRoutes
 from prime_rl.trainer.distributed.per_rank.fused_gather import _gemm, launches
 from prime_rl.trainer.models.kernels.fp8_blocks import Fp8Blocks
 
@@ -284,7 +283,7 @@ def swiglu_backward(
 
 @dataclass(frozen=True)
 class PaddedRoutes:
-    """`FusedGatherRoutes` with every local expert's rows padded to a multiple of 128 (`pad_routes`): the slot map into
+    """The fused-gather routes with every local expert's rows padded to a multiple of 128 (`padded_routes`): the slot map into
     the padded rows, every padded row's token (0 for padding) and flat slot (the extra slot ``S * W`` for padding),
     the padded rows of each expert (``cu_seqlens``) and every padded row's expert (DeepGEMM's grouped layout)."""
 
@@ -300,25 +299,122 @@ def padded_rows(rows_per_expert: Tensor) -> Tensor:
     return (rows_per_expert + BLOCK - 1) // BLOCK * BLOCK
 
 
-def pad_routes(routes: FusedGatherRoutes, rows_per_expert: Tensor, num_rows: int, num_padded: int) -> PaddedRoutes:
-    """``routes`` (``num_rows`` packed rows, ``rows_per_expert`` per local expert on the device) in the padded layout
-    of ``num_padded`` rows."""
-    device = routes.slots.device
-    counts = rows_per_expert.to(torch.int64)
-    padded = padded_rows(counts)
-    shift = (torch.cumsum(padded, 0) - padded) - (torch.cumsum(counts, 0) - counts)
-    experts = torch.arange(counts.shape[0], device=device)
-    row_shift = torch.repeat_interleave(shift, counts, output_size=num_rows)
-    padded_row = torch.arange(num_rows, device=device) + row_shift
-    flat = routes.slots.reshape(-1)
-    slots = torch.where(flat >= 0, flat + row_shift[flat.clamp(min=0).long()].to(flat.dtype), -1)
-    token_of_row = torch.zeros(num_padded, dtype=torch.int32, device=device)
-    token_of_row[padded_row] = routes.token_of_row
-    slot_of_row = torch.full((num_padded,), flat.numel(), dtype=torch.int64, device=device)
-    slot_of_row[padded_row] = routes.slot_of_row
-    cu_seqlens = torch.cat((padded.new_zeros(1), torch.cumsum(padded, 0))).to(torch.int32)
-    expert_of_row = torch.repeat_interleave(experts, padded, output_size=num_padded).to(torch.int32)
-    return PaddedRoutes(slots.view_as(routes.slots), token_of_row, slot_of_row, cu_seqlens, expert_of_row)
+@triton.jit
+def _expert_bounds(counts_ptr, experts, E_BLOCK: tl.constexpr, PAD: tl.constexpr):
+    expert = tl.arange(0, E_BLOCK)
+    counts = tl.load(counts_ptr + expert, mask=expert < experts, other=0).to(tl.int32)
+    padded = (counts + PAD - 1) // PAD * PAD
+    ends, padded_ends = tl.cumsum(counts, 0), tl.cumsum(padded, 0)
+    return expert, counts, ends - counts, ends, padded_ends - padded, padded_ends
+
+
+@triton.jit
+def _padded_slots_kernel(
+    slots_ptr,
+    counts_ptr,
+    new_slots_ptr,
+    token_ptr,
+    slot_ptr,
+    num_slots,
+    width,
+    experts,
+    E_BLOCK: tl.constexpr,
+    PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    _, _, starts, ends, padded_starts, _ = _expert_bounds(counts_ptr, experts, E_BLOCK, PAD)
+    slot = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = slot < num_slots
+    row = tl.load(slots_ptr + slot, mask=mask, other=-1)
+    valid = row >= 0
+    owner = (row[:, None] >= starts[None, :]) & (row[:, None] < ends[None, :])
+    padded_row = row + tl.sum(tl.where(owner, (padded_starts - starts)[None, :], 0), axis=1)
+    tl.store(new_slots_ptr + slot, tl.where(valid, padded_row, -1), mask=mask)
+    tl.store(token_ptr + padded_row, (slot // width).to(tl.int32), mask=mask & valid)
+    tl.store(slot_ptr + padded_row, slot.to(tl.int64), mask=mask & valid)
+
+
+@triton.jit
+def _padded_rows_kernel(
+    counts_ptr,
+    token_ptr,
+    slot_ptr,
+    expert_ptr,
+    cu_ptr,
+    num_padded,
+    pad_slot,
+    experts,
+    E_BLOCK: tl.constexpr,
+    PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    expert, counts, _, _, padded_starts, padded_ends = _expert_bounds(counts_ptr, experts, E_BLOCK, PAD)
+    if tl.program_id(0) == 0:
+        tl.store(cu_ptr + expert + 1, padded_ends, mask=expert < experts)
+        tl.store(cu_ptr, 0)
+    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = row < num_padded
+    owner = (row[:, None] >= padded_starts[None, :]) & (row[:, None] < padded_ends[None, :])
+    tl.store(expert_ptr + row, tl.sum(tl.where(owner, expert[None, :], 0), axis=1), mask=mask)
+    start = tl.sum(tl.where(owner, padded_starts[None, :], 0), axis=1)
+    count = tl.sum(tl.where(owner, counts[None, :], 0), axis=1)
+    padding = mask & (row - start >= count)
+    tl.store(token_ptr + row, tl.zeros_like(row), mask=padding)
+    tl.store(slot_ptr + row, tl.full((BLOCK_M,), pad_slot, tl.int64), mask=padding)
+
+
+@torch.library.custom_op("prime_rl::fused_gather_fp8_routes", mutates_args=())
+def padded_routes(
+    slots: Tensor, rows_per_expert: Tensor, num_padded: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """The padded layout (`PaddedRoutes`, as a tuple) of the slot map ``slots`` (``[S, W]``, every slot's packed row
+    or -1; rows packed by expert, ``rows_per_expert`` per local expert on the device) with ``num_padded`` rows."""
+    experts, num_slots = rows_per_expert.shape[0], slots.numel()
+    new_slots = torch.empty_like(slots)
+    token_of_row = torch.empty(num_padded, dtype=torch.int32, device=slots.device)
+    slot_of_row = torch.empty(num_padded, dtype=torch.int64, device=slots.device)
+    expert_of_row = torch.empty(num_padded, dtype=torch.int32, device=slots.device)
+    cu_seqlens = torch.empty(experts + 1, dtype=torch.int32, device=slots.device)
+    e_block = max(16, triton.next_power_of_2(experts))
+    block_m = 128
+    _padded_slots_kernel[(max(1, triton.cdiv(num_slots, block_m)),)](
+        slots,
+        rows_per_expert,
+        new_slots,
+        token_of_row,
+        slot_of_row,
+        num_slots,
+        slots.shape[1],
+        experts,
+        E_BLOCK=e_block,
+        PAD=BLOCK,
+        BLOCK_M=block_m,
+    )
+    _padded_rows_kernel[(max(1, triton.cdiv(num_padded, block_m)),)](
+        rows_per_expert,
+        token_of_row,
+        slot_of_row,
+        expert_of_row,
+        cu_seqlens,
+        num_padded,
+        num_slots,
+        experts,
+        E_BLOCK=e_block,
+        PAD=BLOCK,
+        BLOCK_M=block_m,
+    )
+    return new_slots, token_of_row, slot_of_row, cu_seqlens, expert_of_row
+
+
+@padded_routes.register_fake
+def _(slots, rows_per_expert, num_padded):
+    return (
+        torch.empty_like(slots),
+        slots.new_empty(num_padded, dtype=torch.int32),
+        slots.new_empty(num_padded, dtype=torch.int64),
+        slots.new_empty(rows_per_expert.shape[0] + 1, dtype=torch.int32),
+        slots.new_empty(num_padded, dtype=torch.int32),
+    )
 
 
 def _grouped_fp8(a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], out_cols: int, expert_of_row: Tensor) -> Tensor:
