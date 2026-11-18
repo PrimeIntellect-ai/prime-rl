@@ -1,5 +1,6 @@
 #!/bin/bash
-# Usage: run_e2e.sh <arm: default | copy_engine> <run name> <output dir>, from the root of the checkout under test.
+# Usage: run_e2e.sh <arm: default | copy_engine> <run name> <output dir> [sft args]
+# Run from the root of the checkout under test.
 set -e
 ARM=$1; NAME=$2; OUT=$3
 case $ARM in
@@ -8,4 +9,4 @@ case $ARM in
   *) echo "unknown arm $ARM"; exit 1 ;;
 esac
 TORCH_LOGS=recompiles uv run sft @ "$(dirname "$0")/qwen3_30b_a3b.toml" "${MOE[@]}" \
-  --output-dir "$OUT" --run.name "$NAME" --clean
+  --output-dir "$OUT" --run.name "$NAME" --clean "${@:4}"
