@@ -207,7 +207,7 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
 
     fp8_all_gather: bool = False
     """FSDP all-gathers the routed experts' weights as the GEMM's 128 x 128-block FP8 casts: half the all-gather bytes,
-    and the forward, the activation-checkpoint recompute and every micro-step reuse one cast per all-gather. Needs FSDP
+    and one cast per all-gather instead of one per GEMM. Needs FSDP
     to shard the expert weights on the expert dimension into equal shards (no ``fusions.shard_fused_on_dim1``), no
     LoRA, and ``backend = "fused_gather"``. Checkpoints hold plain tensors either way."""
 
