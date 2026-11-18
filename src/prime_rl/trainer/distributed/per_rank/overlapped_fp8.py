@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 import torch
 from torch import Tensor
+from torch.fx.node import has_side_effect
 
 from prime_rl.trainer.distributed.copy_engine import engine
 from prime_rl.trainer.distributed.host_copy import host_copy_wait
@@ -437,6 +438,16 @@ def _down_autograd(ctx, grad_ticket: Tensor):
 
 
 down_fp8.register_autograd(_down_autograd, setup_context=_down_setup_context)
+
+for _op in (
+    take_over_weight_grad,
+    gate_up_fp8,
+    gate_up_fp8_backward,
+    down_fp8,
+    down_fp8_backward,
+    down_fp8_grad,
+):
+    has_side_effect(_op._opoverload)
 
 
 class CopyEngineFusedGatherFp8TokenDispatcher(CopyEngineFusedGatherTokenDispatcher):
