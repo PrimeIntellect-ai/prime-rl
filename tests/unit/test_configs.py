@@ -409,6 +409,10 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
         },
         {"ep": 1, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}}},
         {"ep": 8, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}}},
+        {
+            "ep": 8,
+            "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "copy_engine"}},
+        },
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -470,6 +474,31 @@ def test_moe_compute_apply_to_cli(selection, selected):
         (
             {"ep": 8, "moe": {"dispatch": {"type": "mega_moe", "precision": "mxfp8", "llep": {}}}},
             "llep requires",
+        ),
+        (
+            {"ep": 8, "moe": {"dispatch": {"type": "copy_engine"}}},
+            "copy_engine' requires model.moe.compute",
+        ),
+        (
+            {"ep": 8, "moe": {"compute": {"type": "deepgemm_fp8"}, "dispatch": {"type": "copy_engine"}}},
+            "copy_engine' requires model.moe.compute",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "bf16", "backend": "fused_gather", "apply_to": "50%"},
+                    "dispatch": {"type": "copy_engine"},
+                },
+            },
+            "requires model.moe.compute.apply_to='all'",
+        ),
+        (
+            {
+                "ep": 1,
+                "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "copy_engine"}},
+            },
+            "copy_engine' requires expert parallelism",
         ),
         (
             {"ep": 8, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "deepep"}}},

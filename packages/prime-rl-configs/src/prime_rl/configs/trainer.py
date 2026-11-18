@@ -192,7 +192,7 @@ class BF16MoEComputeConfig(MoEComputeConfigBase):
     backend: Literal["torch", "sonicmoe", "fused_gather"] = "torch"
     """Expert compute implementation. ``fused_gather`` stores each received token once and gathers the gate_up GEMM's
     rows from it, with the SwiGLU in that GEMM's epilogue (SM90 only, SwiGLU experts without biases); it pairs with
-    ``dispatch.type = "torch"`` (bf16 transport)."""
+    ``dispatch.type = "torch"`` (bf16 transport) or ``"copy_engine"``."""
 
 
 class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
@@ -229,6 +229,14 @@ class DeepEPMoEDispatchConfig(BaseConfig):
     type: Literal["deepep"] = "deepep"
     num_sms: int = Field(32, ge=1)
     """SMs allocated to DeepEP communication kernels."""
+
+
+class CopyEngineMoEDispatchConfig(BaseConfig):
+    """Dispatch and combine routed tokens inside one node with GPU copy engines over symmetric memory, overlapped with
+    the expert GEMMs and the shared expert. Requires ``compute = {type = "bf16", backend = "fused_gather"}`` and an
+    expert-parallel group within one node."""
+
+    type: Literal["copy_engine"] = "copy_engine"
 
 
 class LLEPConfig(BaseConfig):
@@ -323,7 +331,7 @@ def mega_moe_max_tokens_per_rank(max_tokens_per_rank: int | None, micro_batch_to
 
 
 MoEDispatchConfig: TypeAlias = Annotated[
-    TorchMoEDispatchConfig | DeepEPMoEDispatchConfig | MegaMoeMoEDispatchConfig,
+    TorchMoEDispatchConfig | CopyEngineMoEDispatchConfig | DeepEPMoEDispatchConfig | MegaMoeMoEDispatchConfig,
     Field(discriminator="type"),
 ]
 
@@ -469,6 +477,19 @@ class ModelConfig(BaseModelConfig):
         compute = self.moe.compute
         dispatch = self.moe.dispatch
         fused_gather = isinstance(compute, BF16MoEComputeConfig) and compute.backend == "fused_gather"
+        if isinstance(dispatch, CopyEngineMoEDispatchConfig):
+            if not fused_gather:
+                raise ValueError(
+                    "model.moe.dispatch.type='copy_engine' requires model.moe.compute = "
+                    "{type = 'bf16', backend = 'fused_gather'}."
+                )
+            if compute.apply_to != "all":
+                raise ValueError(
+                    "model.moe.dispatch.type='copy_engine' requires model.moe.compute.apply_to='all': a layer on the "
+                    "fallback compute would have no copy-engine dispatch."
+                )
+            if self.ep == 1:
+                raise ValueError("model.moe.dispatch.type='copy_engine' requires expert parallelism (model.ep > 1).")
         if fused_gather and self.lora is not None:
             raise ValueError(
                 "model.moe.compute.backend='fused_gather' does not support LoRA: LoRA wraps the routed experts and "
@@ -480,7 +501,7 @@ class ModelConfig(BaseModelConfig):
         if fused_gather and isinstance(dispatch, (DeepEPMoEDispatchConfig, MegaMoeMoEDispatchConfig)):
             raise ValueError(
                 f"model.moe.compute.backend='fused_gather' does not support model.moe.dispatch.type='{dispatch.type}'; "
-                "use 'torch'."
+                "use 'torch' or 'copy_engine'."
             )
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):

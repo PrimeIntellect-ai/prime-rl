@@ -7,6 +7,7 @@ from torch.distributed.tensor.parallel import parallelize_module
 
 from prime_rl.configs.trainer import (
     BF16MoEComputeConfig,
+    CopyEngineMoEDispatchConfig,
     DeepEPMoEDispatchConfig,
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
@@ -136,6 +137,15 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
     dispatch = config.moe.dispatch
     is_mega_moe = isinstance(dispatch, MegaMoeMoEDispatchConfig)
     ep_mesh = parallel_dims.get_mesh("ep") if parallel_dims.ep_enabled else None
+    if isinstance(dispatch, CopyEngineMoEDispatchConfig):
+        if ep_mesh is None:
+            raise ValueError("model.moe.dispatch.type='copy_engine' requires expert parallelism (model.ep > 1).")
+        if parallel_dims.ep > torch.cuda.device_count():
+            raise ValueError(
+                f"model.moe.dispatch.type='copy_engine' needs the expert-parallel group inside one node (model.ep = "
+                f"{parallel_dims.ep}, {torch.cuda.device_count()} GPUs per node)."
+            )
+        torch._inductor.config.reorder_for_peak_memory = False
     if is_mega_moe:
         if ep_mesh is None:
             raise ValueError(
@@ -170,6 +180,15 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
             if ep_mesh is None:
                 token_dispatcher = FusedGatherLocalTokenDispatcher(
                     num_experts=moe.experts.num_experts, top_k=moe.router.top_k
+                )
+            elif isinstance(dispatch, CopyEngineMoEDispatchConfig):
+                from prime_rl.trainer.distributed.per_rank.overlapped import CopyEngineFusedGatherTokenDispatcher
+
+                token_dispatcher = CopyEngineFusedGatherTokenDispatcher(
+                    num_experts=moe.experts.num_experts,
+                    top_k=moe.router.top_k,
+                    group=ep_mesh.get_group(),
+                    experts=moe.experts,
                 )
             else:
                 token_dispatcher = FusedGatherPerRankTokenDispatcher(
