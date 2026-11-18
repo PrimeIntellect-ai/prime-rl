@@ -6,7 +6,8 @@ reductions differently with each graph around them, so its routing weights diffe
 arms before they reach either dispatch. The same router run eagerly beside the compiled rest, and a compiled sigmoid
 router without normalization (pointwise, identical in both graphs), are compared bit for bit. The copy-engine arm runs
 first, and its backward starts at the layer's output, so that a copy-engine op is the first CUDA work of autograd's
-device thread.
+device thread. The step with an empty rank runs eagerly only: compiled, Inductor drops that rank's NCCL all-to-alls
+(whose outputs are empty), so the two NCCL arms hang there.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe.py``."""
 
@@ -97,7 +98,8 @@ def _step(layer: torch.nn.Module, num_tokens: int, seed: int, routed_experts: in
     generator = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16().requires_grad_()
     grad = torch.randn((1, num_tokens, DIM), generator=generator, device="cuda").bfloat16()
-    torch._dynamo.mark_dynamic(x, 1)
+    if num_tokens > 1:
+        torch._dynamo.mark_dynamic(x, 1)
     if routed_experts is None:
         out = layer(x)
     else:
@@ -115,9 +117,9 @@ def _step(layer: torch.nn.Module, num_tokens: int, seed: int, routed_experts: in
 
 
 def _run(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> list[dict[str, torch.Tensor]]:
-    """Four steps with a different token count on every rank: the second larger than the first, the third large enough
-    that the copy-engine slots grow (and the old buffer is freed), and in the fourth no token routes to the last rank's
-    experts, which receive no rows."""
+    """Five steps with a different token count on every rank: the second larger than the first, the third large enough
+    that the copy-engine slots grow (and the old buffer is freed), in the fourth no token routes to the last rank's
+    experts, which receive no rows, and in the fifth (eager only) the first rank has no tokens."""
     torch._dynamo.reset()
     torch.cuda.synchronize()
     dist.barrier()
@@ -134,7 +136,10 @@ def _run(arm: str, ac: str, compiled: bool, router: str, world_size: int) -> lis
         gc.collect()
         assert next(iter(copy_engine._ENGINES.values())).slot_bytes > slot_bytes, "the slots did not grow"
         assert old_buffer() is None, "the old slots are still referenced"
-    return steps + [_step(layer, 2048 + 256 * rank, 200 + rank, NUM_EXPERTS - NUM_EXPERTS // world_size)]
+    steps.append(_step(layer, 2048 + 256 * rank, 200 + rank, NUM_EXPERTS - NUM_EXPERTS // world_size))
+    if not compiled:
+        steps.append(_step(layer, 0 if rank == 0 else 2048 + 256 * rank, 400 + rank, None))
+    return steps
 
 
 @pytest.mark.parametrize(("ac", "compiled", "router"), CASES)
