@@ -1,9 +1,9 @@
 """FP8 all-gather of the routed experts' weights under FSDP2.
 
-FSDP casts each expert weight's master shard to 128 x 128-block FP8 once per all-gather and all-gathers the FP8 blocks
-with their scales. The FP8 expert GEMMs use them directly, so the forward, the activation-checkpoint recompute and
-every micro-step reuse one cast of the weight, and the all-gather moves half the bytes. The input-gradient GEMM's
-blocks are the transpose of the same blocks.
+FSDP casts each expert weight's BF16-rounded master shard to 128 x 128-block FP8 once per all-gather and all-gathers
+the FP8 blocks with their scales. The FP8 expert GEMMs use them directly, so the forward, the activation-checkpoint
+recompute and every micro-step reuse one cast of the weight, and the all-gather moves half the bytes. The
+input-gradient GEMM's blocks are the transpose of the same blocks.
 """
 
 import torch
@@ -89,7 +89,7 @@ _OPS_KEEPING_MASTER = {
 class Fp8ExpertMaster(torch.Tensor):
     """An expert weight's local master shard. Every op runs on the wrapped tensor, and the ops FSDP uses to pad and
     copy the shard keep the subclass. FSDP all-gathers it as FP8 blocks (``fsdp_pre_all_gather``) into an
-    ``Fp8ExpertWeight`` (``fsdp_post_all_gather``). The blocks are cast straight from the master shard on every
+    ``Fp8ExpertWeight`` (``fsdp_post_all_gather``). The blocks are cast from the BF16-rounded master shard on every
     all-gather and live only as long as the all-gather's input. With ``interleave_rows`` the blocks are those of the
     rows reordered from gate rows then up rows to gate row j at 2j and up row j at 2j + 1. Checkpoints and other
     pickles hold the plain tensor, so they load with the FP8 all-gather on or off."""

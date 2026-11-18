@@ -45,14 +45,15 @@ def _cast_blocks_kernel(
     row = pid_m * BLOCK + tl.arange(0, BLOCK)
     col = pid_n * BLOCK + tl.arange(0, BLOCK)
     source_row = (row // 2 + (row % 2) * (rows // 2)) if INTERLEAVE else row
-    x = tl.load(x_ptr + expert * rows * cols + source_row[:, None] * cols + col[None, :]).to(tl.float32)
+    x = tl.load(x_ptr + expert * rows * cols + source_row[:, None] * cols + col[None, :]).to(tl.bfloat16).to(tl.float32)
     amax = tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 1e-4)
     scale = amax * (1.0 / FP8_MAX)
     y = x * (1.0 / scale)
     tl.store(out_ptr + expert * rows * cols + row[:, None] * cols + col[None, :], y.to(tl.float8e4nv))
     tl.store(scale_ptr + (expert * row_blocks + pid_m) * col_blocks + pid_n, scale)
     if TRANSPOSE:
-        x_t = tl.load(x_ptr + expert * rows * cols + source_row[None, :] * cols + col[:, None]).to(tl.float32)
+        x_t = tl.load(x_ptr + expert * rows * cols + source_row[None, :] * cols + col[:, None])
+        x_t = x_t.to(tl.bfloat16).to(tl.float32)
         y_t = (x_t * (1.0 / scale)).to(tl.float8e4nv)
         tl.store(out_t_ptr + expert * rows * cols + col[:, None] * rows + row[None, :], y_t)
         tl.store(scale_t_ptr + (expert * col_blocks + pid_n) * row_blocks + pid_m, scale)
@@ -61,10 +62,10 @@ def _cast_blocks_kernel(
 def cast_weight(
     weight: Tensor, interleave: bool = False, transpose: bool = True, out: tuple[Tensor, Tensor] | None = None
 ) -> Fp8Blocks:
-    """``weight`` ``[E, N, K]`` (contiguous BF16) as FP8 128 x 128 blocks, and with ``transpose`` the same blocks
-    transposed (a block's scale is the same in either orientation). With ``interleave`` the rows are first reordered
-    from gate rows then up rows to gate row j at 2j and up row j at 2j + 1 (the fused-gather experts' pre-activation
-    order). ``out`` gives the buffers of the forward blocks and their scales."""
+    """``weight`` ``[E, N, K]`` (contiguous BF16, or FP32 first rounded to BF16) as FP8 128 x 128 blocks, and with
+    ``transpose`` the same blocks transposed (a block's scale is the same in either orientation). With ``interleave``
+    the rows are first reordered from gate rows then up rows to gate row j at 2j and up row j at 2j + 1 (the
+    fused-gather experts' pre-activation order). ``out`` gives the buffers of the forward blocks and their scales."""
     experts, rows, cols = weight.shape
     assert weight.is_contiguous() and rows % BLOCK == 0 and cols % BLOCK == 0
     if out is None:
