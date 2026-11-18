@@ -407,6 +407,8 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        {"ep": 1, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}}},
+        {"ep": 8, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}}},
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -468,6 +470,31 @@ def test_moe_compute_apply_to_cli(selection, selected):
         (
             {"ep": 8, "moe": {"dispatch": {"type": "mega_moe", "precision": "mxfp8", "llep": {}}}},
             "llep requires",
+        ),
+        (
+            {"ep": 8, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "deepep"}}},
+            "does not support model.moe.dispatch.type='deepep'",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}, "dispatch": {"type": "mega_moe"}},
+            },
+            "does not support model.moe.dispatch.type='mega_moe'",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "bf16", "backend": "fused_gather"},
+                    "dispatch": {"type": "torch", "transport": "mxfp8"},
+                },
+            },
+            "MXFP8 transport requires",
+        ),
+        (
+            {"lora": {}, "moe": {"compute": {"type": "bf16", "backend": "fused_gather"}}},
+            "fused_gather' does not support LoRA",
         ),
     ],
 )

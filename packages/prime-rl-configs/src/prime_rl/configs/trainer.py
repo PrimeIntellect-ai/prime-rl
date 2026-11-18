@@ -189,8 +189,10 @@ class BF16MoEComputeConfig(MoEComputeConfigBase):
     """Run routed experts in bfloat16."""
 
     type: Literal["bf16"] = "bf16"
-    backend: Literal["torch", "sonicmoe"] = "torch"
-    """Expert compute implementation."""
+    backend: Literal["torch", "sonicmoe", "fused_gather"] = "torch"
+    """Expert compute implementation. ``fused_gather`` stores each received token once and gathers the gate_up GEMM's
+    rows from it, with the SwiGLU in that GEMM's epilogue (SM90 only, SwiGLU experts without biases); it pairs with
+    ``dispatch.type = "torch"`` (bf16 transport)."""
 
 
 class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
@@ -464,11 +466,22 @@ class ModelConfig(BaseModelConfig):
 
     @model_validator(mode="after")
     def validate_moe_runtime(self):
+        compute = self.moe.compute
+        dispatch = self.moe.dispatch
+        fused_gather = isinstance(compute, BF16MoEComputeConfig) and compute.backend == "fused_gather"
+        if fused_gather and self.lora is not None:
+            raise ValueError(
+                "model.moe.compute.backend='fused_gather' does not support LoRA: LoRA wraps the routed experts and "
+                "disables the gate_up fusion the compute needs."
+            )
         if self.ep == 1:
             return self
 
-        compute = self.moe.compute
-        dispatch = self.moe.dispatch
+        if fused_gather and isinstance(dispatch, (DeepEPMoEDispatchConfig, MegaMoeMoEDispatchConfig)):
+            raise ValueError(
+                f"model.moe.compute.backend='fused_gather' does not support model.moe.dispatch.type='{dispatch.type}'; "
+                "use 'torch'."
+            )
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):
                 raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")

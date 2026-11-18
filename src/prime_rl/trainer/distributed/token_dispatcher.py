@@ -18,6 +18,10 @@ class ExpertFunction(Protocol):
 
 
 class TokenDispatcher(Protocol):
+    def plan(self, selected_experts_indices: torch.Tensor) -> object | None:
+        """What the dispatch starts from the routing alone, before the experts' input exists, passed back to `run` as
+        ``plan``; None for a dispatch that starts with its input."""
+
     def run(
         self,
         x: torch.Tensor,
@@ -26,12 +30,16 @@ class TokenDispatcher(Protocol):
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: object | None = None,
     ) -> torch.Tensor: ...
 
 
 class FusedTokenDispatcher:
     """Passes undispatched tokens and their routing to an expert compute that dispatches and combines them itself."""
 
+    def plan(self, selected_experts_indices: torch.Tensor) -> None:
+        return None
+
     def run(
         self,
         x: torch.Tensor,
@@ -40,6 +48,7 @@ class FusedTokenDispatcher:
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: None = None,
     ) -> torch.Tensor:
         if score_before_experts:
             raise ValueError(
@@ -72,6 +81,9 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
     @abstractmethod
     def combine(self, routed_output: torch.Tensor, state: DispatchState) -> torch.Tensor: ...
 
+    def plan(self, selected_experts_indices: torch.Tensor) -> None:
+        return None
+
     def run(
         self,
         x: torch.Tensor,
@@ -80,6 +92,7 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: None = None,
     ) -> torch.Tensor:
         routed_input, num_tokens_per_expert, state = self.dispatch(
             x,

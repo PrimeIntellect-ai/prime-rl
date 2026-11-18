@@ -382,17 +382,31 @@ class MoE(nn.Module):
                 routing_confidence_sum,
             )
 
-        routed_output = self.token_dispatcher.run(
-            self.prepare_expert_input(x),
-            top_scores,
-            selected_experts_indices,
-            self.experts,
-            score_before_experts=self.score_before_experts,
-        )
-
+        plan = self.token_dispatcher.plan(selected_experts_indices)
+        expert_input = self.prepare_expert_input(x)
         shared_output = None
-        if self.shared_expert is not None:
-            shared_output = self.shared_expert(x)
+        if getattr(self.token_dispatcher, "overlaps_shared_expert", False):
+            between = None if self.shared_expert is None else lambda: self.shared_expert(x)
+            routed_output, shared_output = self.token_dispatcher.run(
+                expert_input,
+                top_scores,
+                selected_experts_indices,
+                self.experts,
+                score_before_experts=self.score_before_experts,
+                plan=plan,
+                between=between,
+            )
+        else:
+            routed_output = self.token_dispatcher.run(
+                expert_input,
+                top_scores,
+                selected_experts_indices,
+                self.experts,
+                score_before_experts=self.score_before_experts,
+                plan=plan,
+            )
+            if self.shared_expert is not None:
+                shared_output = self.shared_expert(x)
 
         routed_output = self.prepare_expert_output(routed_output)
 

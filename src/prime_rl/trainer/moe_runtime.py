@@ -16,6 +16,11 @@ from prime_rl.configs.trainer import (
     TorchMoEDispatchConfig,
 )
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
+from prime_rl.trainer.distributed.per_rank.dispatcher import (
+    FusedGatherLocalTokenDispatcher,
+    FusedGatherPerRankTokenDispatcher,
+)
+from prime_rl.trainer.distributed.per_rank.fused_gather import FusedGatherExpertCompute
 from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
     LocalTokenDispatcher,
@@ -55,6 +60,14 @@ def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
             from prime_rl.trainer.models.layers.sonic_moe import SonicMoEExpertCompute
 
             return SonicMoEExpertCompute()
+        if compute.backend == "fused_gather":
+            capability = torch.cuda.get_device_capability()
+            if capability[0] != 9:
+                raise RuntimeError(
+                    "The fused_gather expert compute runs quack GEMMs pinned to SM90, but this device is "
+                    f"SM{capability[0]}{capability[1]}."
+                )
+            return FusedGatherExpertCompute()
         return BF16ExpertCompute()
     if isinstance(compute, DeepGemmFP8MoEComputeConfig):
         if importlib.util.find_spec("vllm.third_party.deep_gemm") is None:
@@ -148,7 +161,21 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
             selected_compute.validate_top_k(moe.router.top_k)
         compute = selected_compute if moe in selected_moes else bf16_compute
         moe.experts.set_compute(compute)
-        if ep_mesh is None:
+        if isinstance(compute, FusedGatherExpertCompute):
+            if moe.score_before_experts:
+                raise ValueError(
+                    "The fused_gather expert compute applies the routing weights after the experts: it needs "
+                    "score_before_experts=False on the MoE layer."
+                )
+            if ep_mesh is None:
+                token_dispatcher = FusedGatherLocalTokenDispatcher(
+                    num_experts=moe.experts.num_experts, top_k=moe.router.top_k
+                )
+            else:
+                token_dispatcher = FusedGatherPerRankTokenDispatcher(
+                    num_experts=moe.experts.num_experts, top_k=moe.router.top_k, group=ep_mesh.get_group()
+                )
+        elif ep_mesh is None:
             token_dispatcher = LocalTokenDispatcher(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
