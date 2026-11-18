@@ -1,7 +1,9 @@
 """The FP8 fused-gather experts over the copy-engine dispatch against an fp32 reference of the same MoE layer, with the
 routing fixed (``routed_experts``) so that both compute the same routes. FSDP all-gathers the expert weights in FP8, as
-in training. FP8 quantization puts the outputs and gradients at about 5e-2 relative error from fp32; a layout bug puts
-them near 1.
+in training: at EP over all ranks from one rank's shard, and at half that EP from the shards of two ranks, whose
+gathered blocks and scales must equal the cast of the whole weight bit for bit. FP8 quantization puts the outputs and
+gradients at 2e-2 to 8e-2 relative error from fp32 (the bf16 shared expert at about 5e-3); each tensor's bound is 1.5x
+its largest measured error, and a layout bug puts them near 1.
 
 Run with ``torchrun --nproc-per-node=8 -m pytest tests/unit/train/models/test_copy_engine_moe_fp8.py``."""
 
@@ -20,13 +22,24 @@ from prime_rl.configs.trainer import ActivationCheckpointConfig, ModelConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.trainer.model import _expert_shard_placement_fn
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
+from prime_rl.trainer.models.kernels.fp8_blocks import cast_weight
+from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 
 DIM, HIDDEN, SHARED_HIDDEN, NUM_EXPERTS, TOP_K = 2048, 768, 1024, 64, 8
-TOLERANCE = 1e-1
+TOLERANCE = {
+    "output": 3.7e-2,
+    "input_grad": 4.6e-2,
+    "router.gate.weight": 1.15e-1,
+    "experts.gate_up_proj": 9.4e-2,
+    "experts.down_proj": 1.0e-1,
+    "shared_expert.gate_proj.weight": 7e-3,
+    "shared_expert.up_proj.weight": 7e-3,
+    "shared_expert.down_proj.weight": 7e-3,
+}
 FP8_ARM = {
     "compute": {"type": "deepgemm_fp8", "backend": "fused_gather", "fp8_all_gather": True},
     "dispatch": {"type": "copy_engine"},
@@ -61,12 +74,12 @@ def _moe() -> MoE:
     return moe
 
 
-def _fp8_layer(moe: MoE, ac: str, compiled: bool, world_size: int) -> torch.nn.Module:
+def _fp8_layer(moe: MoE, ac: str, compiled: bool, world_size: int, ep: int) -> tuple[torch.nn.Module, ParallelDims]:
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([moe])
-    config = ModelConfig.model_validate({"ep": world_size, "moe": FP8_ARM})
-    dims = ParallelDims(dp_replicate=1, dp_shard=world_size, cp=1, pp=1, ep=world_size, world_size=world_size)
+    config = ModelConfig.model_validate({"ep": ep, "moe": FP8_ARM})
+    dims = ParallelDims(dp_replicate=1, dp_shard=world_size, cp=1, pp=1, ep=ep, world_size=world_size)
     configure_moe_runtime(model, config, dims)
     layer = moe
     if ac != "none":
@@ -83,7 +96,23 @@ def _fp8_layer(moe: MoE, ac: str, compiled: bool, world_size: int) -> torch.nn.M
         shard_placement_fn=_expert_shard_placement_fn(moe.experts, expert_mesh_info, lambda parameter: None),
     )
     layer.set_gradient_divide_factor(1.0)
-    return layer
+    return layer, dims
+
+
+def _check_fp8_all_gather(layer: torch.nn.Module, moe: MoE, reference: MoE, dims: ParallelDims) -> None:
+    """The all-gathered FP8 blocks and scales of this EP rank's experts against the cast of their whole weight."""
+    local_experts = NUM_EXPERTS // dims.ep
+    first = dims.get_mesh("ep").get_local_rank() * local_experts
+    layer.unshard()
+    for name, interleave in (("gate_up_proj", True), ("down_proj", False)):
+        weight = getattr(moe.experts, name)
+        weight = weight.to_local() if isinstance(weight, DTensor) else weight
+        assert isinstance(weight, Fp8ExpertWeight)
+        full = getattr(reference.experts, name).detach()[first : first + local_experts]
+        blocks = cast_weight(full.contiguous(), interleave, transpose=False)
+        assert torch.equal(weight._data.view(torch.uint8), blocks.data.view(torch.uint8)), name
+        assert torch.equal(weight._scale, blocks.scale), name
+    layer.reshard()
 
 
 def _reference(moe: MoE, x: torch.Tensor, routed_experts: torch.Tensor) -> torch.Tensor:
@@ -110,25 +139,21 @@ def _grads(layer: torch.nn.Module) -> dict[str, torch.Tensor]:
     grads = {}
     for name, parameter in layer.named_parameters():
         name = name.removeprefix("_checkpoint_wrapped_module.").removeprefix("_orig_mod.")
-        grad = parameter.grad
-        if name.startswith("experts."):
-            grad = grad.to_local() if isinstance(grad, DTensor) else grad
-        else:
-            grad = grad.full_tensor() if isinstance(grad, DTensor) else grad
-        grads[name] = grad
+        grads[name] = parameter.grad.full_tensor() if isinstance(parameter.grad, DTensor) else parameter.grad
         parameter.grad = None
     return grads
 
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("ac", ["none", "full", "selective"])
-def test_fp8_copy_engine_matches_fp32_reference(world_size, ac, compiled):
+@pytest.mark.parametrize("ep_divisor", [1, 2], ids=["ep_all", "ep_half"])
+def test_fp8_copy_engine_matches_fp32_reference(world_size, ep_divisor, ac, compiled):
     torch._dynamo.reset()
     rank = dist.get_rank()
     moe = _moe()
     reference = copy.deepcopy(moe).float()
-    layer = _fp8_layer(moe, ac, compiled, world_size)
-    local_experts = NUM_EXPERTS // world_size
+    layer, dims = _fp8_layer(moe, ac, compiled, world_size, world_size // ep_divisor)
+    _check_fp8_all_gather(layer, moe, reference, dims)
     far = []
     for step in range(3):
         x, grad, routes = _inputs(2048 + 256 * rank + 1024 * step, 100 * step + rank)
@@ -146,17 +171,14 @@ def test_fp8_copy_engine_matches_fp32_reference(world_size, ac, compiled):
         expected = {"output": out_ref.detach(), "input_grad": x_ref.grad}
         for name, parameter in reference.named_parameters():
             dist.all_reduce(parameter.grad)
-            if name.startswith("experts."):
-                expected[name] = parameter.grad[rank * local_experts : (rank + 1) * local_experts]
-            else:
-                expected[name] = parameter.grad
+            expected[name] = parameter.grad
             parameter.grad = None
 
         assert actual.keys() == expected.keys()
         for name in expected:
             error = ((actual[name].float() - expected[name]).norm() / expected[name].norm()).item()
             if rank == 0:
-                print(f"ac={ac} compiled={compiled} step {step} {name}: {error:.3e}")
-            if not error < TOLERANCE:
+                print(f"ep={dims.ep} ac={ac} compiled={compiled} step {step} {name}: {error:.3e}")
+            if not error < TOLERANCE[name]:
                 far.append(f"step {step} {name}: {error:.3e}")
     assert not far, f"FP8 copy_engine is far from the fp32 reference: {far}"
