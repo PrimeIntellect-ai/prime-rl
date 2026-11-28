@@ -898,3 +898,136 @@ def test_grpo_conditional_prefix_zero_group_promotion_ranking_ema_and_revert():
     asyncio.run(algo_fail.score_group(g_fail))
     assert _scalar(g_fail[0]) == pytest.approx(0.0)
     assert g_fail[0].traces[0].metrics["conditional_prefix/skipped_error"] == 1.0
+
+
+def test_grpo_paired_contrastive_twin_negative_zero_positive_and_reminders():
+    """Verify paired contrastive twin branches across:
+    (1) mixed group A < 0 (bare -|A| + prefixed twin +alpha*|A|),
+    (2) 0/8 all-fail group (bare -w + prefixed twin +(w+delta), plus fail-closed revert),
+    (3) A > 0 positive twin (bare -w + prefixed twin +(A+w)),
+    (4) periodic reminder re-injection at non-sampled turn boundaries + delta_logp metrics,
+    and (5) trace_to_samples emitting two independent aligned TrainingSamples per twin trace."""
+    import numpy as np
+
+    from prime_rl.orchestrator.algo.routing import scalar_advantage
+    from prime_rl.orchestrator.trajectories import trace_to_samples
+
+    # (1) Mixed group with negative_twin_advantage_scale = 0.65 (max 1 twin ranked by quality)
+    cfg_neg = GRPOAlgoConfig(
+        conditional_prefix=ConditionalPrefixConfig(
+            info_key="ctx",
+            positive_only=True,
+            negative_twin_advantage_scale=0.65,
+            negative_twin_max_traces=1,
+            negative_twin_rank_metric="quality",
+        )
+    )
+    algo_neg = GRPOAlgorithm(cfg_neg, clients=_FakeScoringClients())
+    algo_neg.renderer = _FakePrefixRenderer([900, 901])
+
+    ep_pass = _build_episode(1.0, sampled_lengths=[2])
+    ep_fail_lo = _build_episode(0.0, sampled_lengths=[2], metrics={"quality": 0.2})
+    ep_fail_hi = _build_episode(0.0, sampled_lengths=[2], metrics={"quality": 0.85})
+    ep_fail_lo.traces[0].info["ctx"] = "bad style lo"
+    ep_fail_hi.traces[0].info["ctx"] = "bad style hi"
+    orig_bare_toks = ep_fail_hi.traces[0].branches[0].token_ids.tolist()
+
+    asyncio.run(algo_neg.score_group([ep_pass, ep_fail_lo, ep_fail_hi]))
+    # Rewards [1, 0, 0] -> mean 1/3 -> advantages [+2/3, -1/3, -1/3]
+    # Only ep_fail_hi gets paired twin: bare=-1/3, twin=+0.65*(1/3)
+    assert len(ep_fail_lo.traces[0].branches) == 1
+    assert len(ep_fail_hi.traces[0].branches) == 2
+    assert ep_fail_hi.traces[0].metrics["conditional_prefix/twin_applied"] == 1.0
+    assert ep_fail_hi.traces[0].metrics["conditional_prefix/adv_bare"] == pytest.approx(-1.0 / 3.0)
+    assert ep_fail_hi.traces[0].metrics["conditional_prefix/adv_prefixed"] == pytest.approx(0.65 / 3.0)
+    assert "conditional_prefix/delta_logp_mean" in ep_fail_hi.traces[0].metrics
+    assert "conditional_prefix/delta_logp_p95" in ep_fail_hi.traces[0].metrics
+
+    samples = trace_to_samples(ep_fail_hi.traces[0], env_name="test")
+    assert len(samples) == 2
+    s_bare, s_twin = samples
+    assert s_bare.token_ids.tolist() == orig_bare_toks
+    assert s_twin.token_ids.tolist() == [900, 901, *orig_bare_toks]
+    assert s_bare.advantages[s_bare.mask].tolist() == pytest.approx([-1.0 / 3.0, -1.0 / 3.0])
+    assert s_twin.advantages[s_twin.mask].tolist() == pytest.approx([0.65 / 3.0, 0.65 / 3.0])
+    # Twin logprobs come from _FakeScoringClients: -(index + 1) * 0.01
+    assert s_twin.logprobs[s_twin.mask].tolist() == pytest.approx([-(idx + 1) * 0.01 for idx in np.flatnonzero(s_twin.mask)])
+
+    # (2) 0/8 all-fail paired twin: bare=-0.20, twin=+0.30 -> scalar_advantage = +0.05 > 0 (passes nonzero gate!)
+    cfg_z = GRPOAlgoConfig(
+        conditional_prefix=ConditionalPrefixConfig(
+            info_key="ctx",
+            positive_only=True,
+            zero_group_advantage=0.30,
+            zero_group_bare_advantage=-0.20,
+            zero_group_max_traces=1,
+            zero_group_rank_metric="quality",
+        )
+    )
+    algo_z = GRPOAlgorithm(cfg_z, clients=_FakeScoringClients())
+    algo_z.renderer = _FakePrefixRenderer([900, 901])
+    z0 = _build_episode(0.0, sampled_lengths=[2], metrics={"quality": 0.4})
+    z1 = _build_episode(0.0, sampled_lengths=[2], metrics={"quality": 0.9})
+    z0.traces[0].info["ctx"] = "z0"
+    z1.traces[0].info["ctx"] = "z1"
+    asyncio.run(algo_z.score_group([z0, z1]))
+    assert _scalar(z0) == pytest.approx(0.0)
+    assert _scalar(z1) == pytest.approx(-0.20)
+    assert scalar_advantage(z1.traces[0]) == pytest.approx(0.05)  # mean([-0.20, -0.20, +0.30, +0.30])
+    z_samples = trace_to_samples(z1.traces[0], env_name="test")
+    assert len(z_samples) == 2
+    assert z_samples[0].advantages[z_samples[0].mask].tolist() == pytest.approx([-0.20, -0.20])
+    assert z_samples[1].advantages[z_samples[1].mask].tolist() == pytest.approx([0.30, 0.30])
+
+    # Fail-closed revert on 0/8 paired twin when scoring fails
+    algo_zf = GRPOAlgorithm(cfg_z, clients=_FakeScoringClients(fail=True))
+    algo_zf.renderer = _FakePrefixRenderer([900, 901])
+    zf0 = _build_episode(0.0, sampled_lengths=[2], metrics={"quality": 0.9})
+    zf0.traces[0].info["ctx"] = "zf"
+    asyncio.run(algo_zf.score_group([zf0]))
+    assert len(zf0.traces[0].branches) == 1
+    assert _scalar(zf0) == pytest.approx(0.0)
+
+    # (3) Positive paired contrastive twin (e.g. prefixed A > 0 trace)
+    cfg_pos = GRPOAlgoConfig(
+        conditional_prefix=ConditionalPrefixConfig(
+            info_key="ctx",
+            positive_only=True,
+            positive_twin_bare_advantage=0.25,
+        )
+    )
+    algo_pos = GRPOAlgorithm(cfg_pos, clients=_FakeScoringClients())
+    algo_pos.renderer = _FakePrefixRenderer([900, 901])
+    p0 = _build_episode(0.0, sampled_lengths=[2])
+    p1 = _build_episode(1.0, sampled_lengths=[2])
+    p1.traces[0].info["ctx"] = "pos prefix"
+    asyncio.run(algo_pos.score_group([p0, p1]))
+    p_samples = trace_to_samples(p1.traces[0], env_name="test")
+    assert len(p_samples) == 2
+    assert p_samples[0].advantages[p_samples[0].mask].tolist() == pytest.approx([-0.25, -0.25])
+    assert p_samples[1].advantages[p_samples[1].mask].tolist() == pytest.approx([0.75, 0.75])
+
+    # (4) Periodic reminder re-injection at non-sampled turn boundaries (mask=False)
+    cfg_rem = GRPOAlgoConfig(
+        conditional_prefix=ConditionalPrefixConfig(
+            info_key="ctx",
+            positive_only=True,
+            reminder_interval_tokens=4,
+        )
+    )
+    algo_rem = GRPOAlgorithm(cfg_rem, clients=_FakeScoringClients())
+    algo_rem.renderer = _FakePrefixRenderer([900, 901])
+    # Multi-turn trace: prompt(2) -> asst(3) -> user/tool(2) -> asst(2)
+    r_neg = _build_episode(0.0, sampled_lengths=[2])
+    r_pos = _build_episode(1.0, sampled_lengths=[3, 2], obs_lengths=[2])
+    r_pos.traces[0].info["ctx"] = "rem prefix"
+    asyncio.run(algo_rem.score_group([r_neg, r_pos]))
+    b_rem = r_pos.traces[0].branches[0]
+    toks = b_rem.token_ids.tolist()
+    # Expect leading [900, 901] at index 0 AND a re-injected [900, 901] appended to the intermediate tool/user node
+    assert toks[:2] == [900, 901]
+    assert toks.count(900) == 2 and toks.count(901) == 2
+    # Every reminder token must have mask=False, and every sampled token must carry aligned rescored logprobs
+    m_rem = b_rem.sampled_mask
+    assert not any(m_rem[idx] for idx, tid in enumerate(toks) if tid in (900, 901))
+    assert b_rem.logprobs[m_rem].tolist() == pytest.approx([-(idx + 1) * 0.01 for idx in np.flatnonzero(m_rem)])

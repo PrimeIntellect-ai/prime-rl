@@ -252,6 +252,136 @@ class GRPOAlgorithm(Algorithm):
                 rl = np.where(np.asarray(node.mask, dtype=bool), weight, 0.0).astype(np.float32)
                 node.loss_weights = {**(node.loss_weights or {}), "rl": rl}
 
+    @staticmethod
+    def _plan_prefixed_branch(
+        branch: vf.Branch,
+        prefix_ids: list[int],
+        reminder_interval_tokens: int | None,
+    ) -> tuple[list[int], list[int]]:
+        """Build the flat prefixed token sequence for ``branch`` and return the
+        node indices (within ``branch.nodes``) where periodic reminders are appended."""
+        flat: list[int] = [*prefix_ids]
+        reminder_nodes: list[int] = []
+        since_rem = len(prefix_ids)
+        last_idx = len(branch.nodes) - 1
+        for k, node in enumerate(branch.nodes):
+            toks = np.asarray(node.token_ids, dtype=np.int32).tolist()
+            flat.extend(toks)
+            since_rem += len(toks)
+            if (
+                reminder_interval_tokens is not None
+                and k > 0
+                and k < last_idx
+                and not node.sampled
+                and not np.any(node.mask)
+                and since_rem >= reminder_interval_tokens
+            ):
+                flat.extend(prefix_ids)
+                reminder_nodes.append(k)
+                since_rem = 0
+        return flat, reminder_nodes
+
+    @staticmethod
+    def _append_prefixed_twin(
+        trace: vf.Trace,
+        branches: list[tuple[vf.Branch, np.ndarray]],
+        prefix_ids: list[int],
+        reminder_nodes_per_branch: list[list[int]],
+        scored_logprobs: list[list[float]],
+        twin_advantage: float,
+    ) -> list[float]:
+        """Append a disjoint prefixed twin branch chain to ``trace.nodes`` (preserving
+        the original bare branch untouched) and return per-token logprob deltas."""
+        prefix_arr = np.asarray(prefix_ids, dtype=np.int32)
+        prefix_mask = np.zeros(len(prefix_ids), dtype=np.bool_)
+        node_to_old_idx = {id(node): idx for idx, node in enumerate(trace.nodes)}
+        calls_by_node: dict[int, list[vf.ModelCall]] = {}
+        for call in trace.calls:
+            if call.node is not None:
+                calls_by_node.setdefault(call.node, []).append(call)
+
+        deltas: list[float] = []
+        for (branch, eff_mask), rem_nodes, full_lp in zip(
+            branches, reminder_nodes_per_branch, scored_logprobs, strict=True
+        ):
+            rem_set = set(rem_nodes)
+            vals = np.asarray(full_lp, dtype=np.float32)
+            offset_scored = 0
+            offset_eff = 0
+            parent_idx: int | None = None
+            for k, node in enumerate(branch.nodes):
+                orig_toks = np.asarray(node.token_ids, dtype=np.int32)
+                orig_len = len(orig_toks)
+                orig_mask = np.asarray(eff_mask[offset_eff : offset_eff + orig_len], dtype=np.bool_)
+                offset_eff += orig_len
+                orig_is_content = np.asarray(node.is_content, dtype=np.bool_) if len(node.is_content) else np.zeros(0, dtype=np.bool_)
+
+                toks = orig_toks
+                mask = orig_mask
+                is_content = orig_is_content
+                loss_weights = (
+                    {name: np.asarray(w, dtype=np.float32) for name, w in node.loss_weights.items()}
+                    if node.loss_weights
+                    else None
+                )
+                if k == 0:
+                    toks = np.concatenate([prefix_arr, toks])
+                    mask = np.concatenate([prefix_mask, mask])
+                    if len(is_content):
+                        is_content = np.concatenate([prefix_mask, is_content])
+                    if loss_weights is not None:
+                        loss_weights = {
+                            name: np.concatenate([np.zeros(len(prefix_ids), dtype=np.float32), w])
+                            for name, w in loss_weights.items()
+                        }
+                if k in rem_set:
+                    toks = np.concatenate([toks, prefix_arr])
+                    mask = np.concatenate([mask, prefix_mask])
+                    if len(is_content):
+                        is_content = np.concatenate([is_content, prefix_mask])
+                    if loss_weights is not None:
+                        loss_weights = {
+                            name: np.concatenate([w, np.zeros(len(prefix_ids), dtype=np.float32)])
+                            for name, w in loss_weights.items()
+                        }
+
+                end_scored = offset_scored + len(toks)
+                node_lp: np.ndarray | None = None
+                node_adv: np.ndarray | None = None
+                if mask.any():
+                    node_lp = vals[offset_scored:end_scored][mask]
+                    node_adv = np.full(int(np.count_nonzero(mask)), twin_advantage, dtype=np.float32)
+                    if node.logprobs is not None and len(node.logprobs) == len(node_lp):
+                        deltas.extend((node_lp - np.asarray(node.logprobs, dtype=np.float32)).tolist())
+                offset_scored = end_scored
+
+                new_idx = len(trace.nodes)
+                twin_node = node.model_copy(
+                    update={
+                        "parent": parent_idx,
+                        "semantic_parents": [],
+                        "token_ids": toks,
+                        "renderer_token_ids": np.zeros(0, dtype=np.int32),
+                        "mask": mask,
+                        "is_content": is_content,
+                        "logprobs": node_lp,
+                        "advantages": node_adv,
+                        "reference_logprobs": None,
+                        "trainer_logprobs": None,
+                        "entropies": None,
+                        "loss_weights": loss_weights,
+                        "routed_experts": None,
+                        "sampler_support": None,
+                    }
+                )
+                trace.nodes.append(twin_node)
+                old_idx = node_to_old_idx.get(id(node))
+                if old_idx is not None:
+                    for call in calls_by_node.get(old_idx, ()):
+                        trace.calls.append(call.model_copy(update={"node": new_idx}))
+                parent_idx = new_idx
+        return deltas
+
     async def _apply_conditional_prefixes(
         self,
         traces: list[vf.Trace],
@@ -265,57 +395,91 @@ class GRPOAlgorithm(Algorithm):
         renderer = self._ensure_renderer()
 
         has_prefix: set[int] = set()
-        candidates: list[tuple[int, str]] = []
+        # Each candidate: (trace_idx, prefix_text, mode ["inplace"|"twin"], bare_adv_after, twin_adv)
+        pos_candidates: list[tuple[int, str, str, float, float]] = []
+        neg_twin_candidates: list[tuple[float, int, str, float, float]] = []
         positive_indices = [i for i, adv in enumerate(advantages) if adv > 0.0]
 
         for i, (trace, adv) in enumerate(zip(traces, advantages, strict=True)):
             raw = trace.info.get(cfg.info_key)
-            if isinstance(raw, str) and raw.strip():
-                has_prefix.add(i)
-                if not cfg.positive_only or adv > 0.0:
-                    candidates.append((i, raw.strip()))
+            if not (isinstance(raw, str) and raw.strip()):
+                continue
+            text = raw.strip()
+            has_prefix.add(i)
+            if i in promoted_zero_group:
+                if cfg.zero_group_bare_advantage is not None:
+                    pos_candidates.append((i, text, "twin", float(cfg.zero_group_bare_advantage), float(adv)))
+                else:
+                    pos_candidates.append((i, text, "inplace", float(adv), float(adv)))
+            elif adv > 0.0 or not cfg.positive_only:
+                if adv > 0.0 and cfg.positive_twin_bare_advantage is not None:
+                    b_adv = -float(cfg.positive_twin_bare_advantage)
+                    t_adv = float(adv + cfg.positive_twin_bare_advantage)
+                    pos_candidates.append((i, text, "twin", b_adv, t_adv))
+                else:
+                    pos_candidates.append((i, text, "inplace", float(adv), float(adv)))
+            elif adv < 0.0 and cfg.negative_twin_advantage_scale is not None and not trace.is_timeout:
+                rank_val = float(adv)
+                if cfg.negative_twin_rank_metric is not None:
+                    mval = trace.metrics.get(cfg.negative_twin_rank_metric)
+                    rank_val = float(mval) if mval is not None else float("-inf")
+                twin_adv = float(cfg.negative_twin_advantage_scale) * abs(float(adv))
+                neg_twin_candidates.append((rank_val, i, text, float(adv), twin_adv))
 
         if cfg.max_positive_fraction is not None and cfg.positive_only and positive_indices:
             cap = math.floor(len(positive_indices) * cfg.max_positive_fraction)
-            candidates.sort(key=lambda item: (-advantages[item[0]], item[0]))
-            candidates = candidates[:cap]
+            pos_candidates.sort(key=lambda item: (-advantages[item[0]], item[0]))
+            pos_candidates = pos_candidates[:cap]
+
+        neg_twin_candidates.sort(key=lambda item: (-item[0], item[1]))
+        neg_selected = [
+            (i, text, "twin", bare_adv, twin_adv)
+            for _, i, text, bare_adv, twin_adv in neg_twin_candidates[: cfg.negative_twin_max_traces]
+        ]
+
+        candidates = [*pos_candidates, *neg_selected]
 
         skipped_length: set[int] = set()
         skipped_error: set[int] = set()
         applied: set[int] = set()
+        twin_applied: set[int] = set()
+        applied_advs: dict[int, tuple[float, float]] = {}  # trace_idx -> (bare_adv, prefixed_adv)
+        deltas_by_trace: dict[int, list[float]] = {}
 
-        # Prepare per-trace (prefix_ids, branches) before concurrent prefill scoring.
-        work: list[tuple[int, list[int], list[vf.Branch]]] = []
-        for i, prefix_text in candidates:
+        # Prepare per-trace (prefix_ids, branches, flat_plans, reminder_nodes) before concurrent prefill scoring.
+        work: list[tuple[int, str, float, float, list[int], list[tuple[vf.Branch, np.ndarray]], list[list[int]], list[list[int]]]] = []
+        for i, prefix_text, mode, bare_adv_after, twin_adv in candidates:
             trace = traces[i]
-            branches = [branch for branch, _ in iter_trainable_branches(trace)]
-            if not branches or any(not b.nodes or b.nodes[0].sampled for b in branches):
+            branch_pairs = list(iter_trainable_branches(trace))
+            if not branch_pairs or any(not b.nodes or b.nodes[0].sampled for b, _ in branch_pairs):
                 continue
             prefix_ids = list(
                 renderer.render_ids([{"role": "system", "content": prefix_text}], add_generation_prompt=False)
             )
             if not prefix_ids:
                 continue
-            if cfg.max_total_tokens is not None and any(
-                len(prefix_ids) + len(b.token_ids) > cfg.max_total_tokens for b in branches
-            ):
+            flat_plans: list[list[int]] = []
+            rem_plans: list[list[int]] = []
+            for b, _ in branch_pairs:
+                flat, rem_nodes = self._plan_prefixed_branch(b, prefix_ids, cfg.reminder_interval_tokens)
+                flat_plans.append(flat)
+                rem_plans.append(rem_nodes)
+            if cfg.max_total_tokens is not None and any(len(flat) > cfg.max_total_tokens for flat in flat_plans):
                 skipped_length.add(i)
                 continue
-            work.append((i, prefix_ids, branches))
+            work.append((i, mode, bare_adv_after, twin_adv, prefix_ids, branch_pairs, flat_plans, rem_plans))
 
-        async def _score_trace(prefix_ids: list[int], branches: list[vf.Branch]) -> list[list[float]]:
-            return list(
-                await asyncio.gather(
-                    *(self.clients.score([*prefix_ids, *b.token_ids.tolist()]) for b in branches)
-                )
-            )
+        async def _score_trace(flat_plans: list[list[int]]) -> list[list[float]]:
+            return list(await asyncio.gather(*(self.clients.score(flat) for flat in flat_plans)))
 
         if work:
             results = await asyncio.gather(
-                *(_score_trace(prefix_ids, branches) for _, prefix_ids, branches in work),
+                *(_score_trace(flat_plans) for _, _, _, _, _, _, flat_plans, _ in work),
                 return_exceptions=True,
             )
-            for (i, prefix_ids, branches), res in zip(work, results, strict=True):
+            for (i, mode, bare_adv_after, twin_adv, prefix_ids, branch_pairs, flat_plans, rem_plans), res in zip(
+                work, results, strict=True
+            ):
                 trace = traces[i]
                 if isinstance(res, BaseException):
                     skipped_error.add(i)
@@ -323,34 +487,67 @@ class GRPOAlgorithm(Algorithm):
                         f"conditional_prefix: prefill score failed for trace {trace.id!r}; keeping un-prefixed: {res}"
                     )
                     continue
-                if any(len(lp) != len(prefix_ids) + len(b.token_ids) for b, lp in zip(branches, res, strict=True)):
+                if any(len(lp) != len(flat) for flat, lp in zip(flat_plans, res, strict=True)):
                     skipped_error.add(i)
                     get_logger().warning(
                         f"conditional_prefix: logprob length mismatch for trace {trace.id!r}; keeping un-prefixed"
                     )
                     continue
 
+                if mode == "twin":
+                    # Update bare branch advantage first (only touches original nodes before appending twin).
+                    if bare_adv_after != advantages[i]:
+                        assign_advantages(trace, bare_adv_after)
+                    deltas_by_trace[i] = self._append_prefixed_twin(
+                        trace, branch_pairs, prefix_ids, rem_plans, res, twin_adv
+                    )
+                    applied.add(i)
+                    twin_applied.add(i)
+                    applied_advs[i] = (bare_adv_after, twin_adv)
+                    continue
+
+                # In-place prefixing (with optional periodic reminders).
                 prefix_arr = np.asarray(prefix_ids, dtype=np.int32)
                 prefix_mask = np.zeros(len(prefix_ids), dtype=np.bool_)
                 seen_roots: set[int] = set()
-                for branch in branches:
+                seen_rems: set[int] = set()
+                branches = [b for b, _ in branch_pairs]
+                for branch, rem_nodes in zip(branches, rem_plans, strict=True):
                     root = branch.nodes[0]
-                    if id(root) in seen_roots:
-                        continue
-                    seen_roots.add(id(root))
-                    root.token_ids = np.concatenate([prefix_arr, np.asarray(root.token_ids, dtype=np.int32)])
-                    root.mask = np.concatenate([prefix_mask, np.asarray(root.mask, dtype=np.bool_)])
-                    if len(root.is_content):
-                        root.is_content = np.concatenate([prefix_mask, np.asarray(root.is_content, dtype=np.bool_)])
-                    if root.loss_weights:
-                        root.loss_weights = {
-                            name: np.concatenate(
-                                [np.zeros(len(prefix_ids), dtype=np.float32), np.asarray(w, dtype=np.float32)]
+                    if id(root) not in seen_roots:
+                        seen_roots.add(id(root))
+                        root.token_ids = np.concatenate([prefix_arr, np.asarray(root.token_ids, dtype=np.int32)])
+                        root.mask = np.concatenate([prefix_mask, np.asarray(root.mask, dtype=np.bool_)])
+                        if len(root.is_content):
+                            root.is_content = np.concatenate([prefix_mask, np.asarray(root.is_content, dtype=np.bool_)])
+                        if root.loss_weights:
+                            root.loss_weights = {
+                                name: np.concatenate(
+                                    [np.zeros(len(prefix_ids), dtype=np.float32), np.asarray(w, dtype=np.float32)]
+                                )
+                                for name, w in root.loss_weights.items()
+                            }
+                    for k in rem_nodes:
+                        rnode = branch.nodes[k]
+                        if id(rnode) in seen_rems:
+                            continue
+                        seen_rems.add(id(rnode))
+                        rnode.token_ids = np.concatenate([np.asarray(rnode.token_ids, dtype=np.int32), prefix_arr])
+                        rnode.mask = np.concatenate([np.asarray(rnode.mask, dtype=np.bool_), prefix_mask])
+                        if len(rnode.is_content):
+                            rnode.is_content = np.concatenate(
+                                [np.asarray(rnode.is_content, dtype=np.bool_), prefix_mask]
                             )
-                            for name, w in root.loss_weights.items()
-                        }
+                        if rnode.loss_weights:
+                            rnode.loss_weights = {
+                                name: np.concatenate(
+                                    [np.asarray(w, dtype=np.float32), np.zeros(len(prefix_ids), dtype=np.float32)]
+                                )
+                                for name, w in rnode.loss_weights.items()
+                            }
 
                 updated_nodes: set[int] = set()
+                deltas: list[float] = []
                 for branch, full_logprobs in zip(branches, res, strict=True):
                     vals = np.asarray(full_logprobs, dtype=np.float32)
                     offset = 0
@@ -358,9 +555,13 @@ class GRPOAlgorithm(Algorithm):
                         end = offset + len(node.token_ids)
                         mask = np.asarray(node.mask, dtype=bool)
                         if mask.any() and id(node) not in updated_nodes:
-                            node.logprobs = vals[offset:end][mask]
+                            new_lp = vals[offset:end][mask]
+                            if node.logprobs is not None and len(node.logprobs) == len(new_lp):
+                                deltas.extend((new_lp - np.asarray(node.logprobs, dtype=np.float32)).tolist())
+                            node.logprobs = new_lp
                             updated_nodes.add(id(node))
                         offset = end
+                deltas_by_trace[i] = deltas
 
                 if PAYLOAD_INFO_KEY in trace.info and isinstance(trace.info[PAYLOAD_INFO_KEY], dict):
                     payload_info = dict(trace.info[PAYLOAD_INFO_KEY])
@@ -374,6 +575,7 @@ class GRPOAlgorithm(Algorithm):
                         trace.info[PAYLOAD_INFO_KEY] = payload_info
 
                 applied.add(i)
+                applied_advs[i] = (bare_adv_after, twin_adv)
 
         # If a zero-group-promoted trace failed prefixing (length/error), revert its advantage to 0.0
         # so an un-prefixed failing rollout is never reinforced on the bare prompt.
@@ -382,9 +584,14 @@ class GRPOAlgorithm(Algorithm):
                 advantages[i] = 0.0
                 assign_advantages(traces[i], 0.0)
 
-        pos_after = [i for i, adv in enumerate(advantages) if adv > 0.0]
-        if pos_after:
-            group_prefixed_pos_frac = sum(1 for i in pos_after if i in applied) / float(len(pos_after))
+        # Track global EMA of positive-advantage branches that are prefixed (bare vs prefixed positives).
+        bare_pos_count = sum(1 for i, adv in enumerate(advantages) if adv > 0.0 and i not in applied)
+        prefixed_pos_count = sum(
+            1 for i in applied if (i in twin_applied or advantages[i] > 0.0)
+        )
+        total_pos = bare_pos_count + prefixed_pos_count
+        if total_pos > 0:
+            group_prefixed_pos_frac = prefixed_pos_count / float(total_pos)
             if self._prefixed_pos_groups == 0:
                 self._prefixed_pos_ema = group_prefixed_pos_frac
             else:
@@ -395,7 +602,9 @@ class GRPOAlgorithm(Algorithm):
 
         for i, (trace, adv) in enumerate(zip(traces, advantages, strict=True)):
             was_applied = i in applied
+            was_twin = i in twin_applied
             trace.record_metric("conditional_prefix/applied", 1.0 if was_applied else 0.0)
+            trace.record_metric("conditional_prefix/twin_applied", 1.0 if was_twin else 0.0)
             trace.record_metric("conditional_prefix/has_prefix", 1.0 if i in has_prefix else 0.0)
             trace.record_metric("conditional_prefix/skipped_length", 1.0 if i in skipped_length else 0.0)
             trace.record_metric("conditional_prefix/skipped_error", 1.0 if i in skipped_error else 0.0)
@@ -404,7 +613,15 @@ class GRPOAlgorithm(Algorithm):
                 1.0 if (i in promoted_zero_group and was_applied) else 0.0,
             )
             trace.record_metric("conditional_prefix/prefixed_pos_ema", float(self._prefixed_pos_ema))
-            if was_applied:
-                trace.record_metric("conditional_prefix/adv_prefixed", float(adv))
+            if i in deltas_by_trace and deltas_by_trace[i]:
+                d_arr = np.asarray(deltas_by_trace[i], dtype=np.float64)
+                trace.record_metric("conditional_prefix/delta_logp_mean", float(d_arr.mean()))
+                trace.record_metric("conditional_prefix/delta_logp_p95", float(np.percentile(d_arr, 95)))
+            if was_twin:
+                b_a, p_a = applied_advs[i]
+                trace.record_metric("conditional_prefix/adv_bare", float(b_a))
+                trace.record_metric("conditional_prefix/adv_prefixed", float(p_a))
+            elif was_applied:
+                trace.record_metric("conditional_prefix/adv_prefixed", float(applied_advs[i][1]))
             else:
                 trace.record_metric("conditional_prefix/adv_bare", float(adv))

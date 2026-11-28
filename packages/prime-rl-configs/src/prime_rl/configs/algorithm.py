@@ -228,6 +228,33 @@ class ConditionalPrefixConfig(BaseConfig):
     ema_decay: float = Field(0.95, ge=0.0, lt=1.0, allow_inf_nan=False)
     """EMA decay for tracking the global prefixed-positive fraction."""
 
+    reminder_interval_tokens: int | None = Field(None, gt=0)
+    """Optional token interval at which the prefix is re-inserted at non-sampled
+    turn boundaries (with mask=False) to counter long-context prefix decay."""
+
+    zero_group_bare_advantage: float | None = Field(None, le=0.0, allow_inf_nan=False)
+    """When set alongside ``zero_group_advantage``, keep the un-prefixed branch at
+    this non-positive advantage and append a rescored prefixed twin branch at
+    ``zero_group_advantage`` (paired contrastive update)."""
+
+    negative_twin_advantage_scale: float | None = Field(None, gt=0.0, allow_inf_nan=False)
+    """When set, keep negative-advantage traces carrying ``info_key`` on their
+    bare prompt at ``adv < 0`` and append a rescored prefixed twin branch at
+    ``+negative_twin_advantage_scale * abs(adv)`` (paired contrastive update)."""
+
+    negative_twin_max_traces: int = Field(2, ge=1)
+    """Maximum number of negative-advantage traces per group to pair with a
+    prefixed twin branch."""
+
+    negative_twin_rank_metric: str | None = None
+    """Optional scalar key in ``trace.metrics`` used to rank negative-advantage
+    twin candidates (higher is preferred)."""
+
+    positive_twin_bare_advantage: float | None = Field(None, gt=0.0, allow_inf_nan=False)
+    """When set, prefixed positive-advantage traces keep their bare branch at
+    ``-positive_twin_bare_advantage`` and train a rescored prefixed twin branch
+    at ``adv + positive_twin_bare_advantage``."""
+
 
 class EchoRoleConfig(BaseConfig):
     """Echo CE supervision for one message role."""
