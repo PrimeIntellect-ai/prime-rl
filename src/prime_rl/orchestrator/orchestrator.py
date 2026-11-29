@@ -210,7 +210,7 @@ class Orchestrator:
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
-        self.prefix_replay = PrefixReplayPool(config.prefix_replay)
+        self.prefix_replay = PrefixReplayPool(self.config.prefix_replay)
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
@@ -847,7 +847,7 @@ class Orchestrator:
             # Advance the 1-step prefix replay pool for the next step and discard unselected checkpoints.
             if self.train_envs is not None:
                 min_group_size = min(env.config.group_size for env in self.train_envs)
-                num_groups = max(1, config.batch_size // min_group_size)
+                num_groups = max(1, self.config.batch_size // min_group_size)
                 replay_cleanup = self.prefix_replay.advance_step(self.progress.step, num_groups)
                 if replay_cleanup:
                     await self.cleanup_prefix_replay(replay_cleanup)

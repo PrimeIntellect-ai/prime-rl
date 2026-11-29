@@ -432,7 +432,9 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
     m = source.metrics()
     assert m["prefix_replay/candidates"] == 1.0
     assert m["prefix_replay/selected"] == 1.0
-    assert m["prefix_replay/dispatched"] == 1.0
+    # Dispatched count is snapshotted at the end of the step when advance_step runs.
+    pool.advance_step(step=2, num_groups=2)
+    assert source.metrics()["prefix_replay/dispatched"] == 1.0
 
 
 def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
@@ -478,3 +480,112 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
         ep.task = TaskHead(type="test", key=fork_req.task.key)
     source.on_result(forked_group)
     assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
+
+
+def test_mask_prefix_nodes_preserves_post_fork_subagent_traces():
+    root_trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
+    root_trace.id = "root-1"
+    sub_trace = _make_real_trace(num_nodes=1, tokens_per_node=2)
+    sub_trace.id = "sub-1"
+    ep = vf.Episode(
+        id="ep-sub",
+        task=vf.TraceTask(type="test", key="t-sub", data={}),
+        traces=[root_trace, sub_trace],
+        ok=True,
+    )
+
+    mask_prefix_nodes(ep, prefix_nodes=1, trace_id="root-1")
+    assert not np.any(root_trace.nodes[0].mask)
+    assert root_trace.nodes[0].sampled is False
+    assert np.all(root_trace.nodes[1].mask)
+    assert root_trace.nodes[1].sampled is True
+    # Post-fork subagent trace is untouched.
+    assert np.all(sub_trace.nodes[0].mask)
+    assert sub_trace.nodes[0].sampled is True
+
+
+def test_pool_protects_shared_resources_and_cleans_distinct_ones():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    # Two fork points in the same rollout share restore_path="/tmp/shared.restore"
+    # but have distinct snapshots ("s_old" vs "s_new").
+    fp_old = ForkPoint(snapshot={"id": "s_old"}, restore_path="/tmp/shared.restore")
+    fp_new = ForkPoint(snapshot={"id": "s_new"}, restore_path="/tmp/shared.restore")
+    pool.record_group(
+        "env",
+        _make_task("t-shared"),
+        2,
+        [
+            _make_episode("env", "g1", 1.0, [fp_old, fp_new], ep_id="e1"),
+            _make_episode("env", "g1", 0.0, [], ep_id="e2"),
+        ],
+    )
+    cleanup = pool.advance_step(step=1, num_groups=1)
+    assert len(cleanup) == 1
+    # Distinct unselected snapshot "s_old" IS cleaned up; shared restore_path is protected while live.
+    assert cleanup[0].snapshots == [{"id": "s_old"}]
+    assert cleanup[0].restore_paths == []
+
+    picked = pool.pop_next()
+    assert picked is not None
+    pool.mark_dispatched("g-fork", picked)
+    # Advancing step 2 reports the 1 dispatched fork from step 1.
+    pool.advance_step(step=2, num_groups=1)
+    assert pool.metrics()["prefix_replay/dispatched"] == 1.0
+
+    # Once the forked group finishes, the shared restore_path and picked snapshot are finally released.
+    pool.release_groups(["g-fork"])
+    final_cleanup = pool.drain_cleanup()
+    assert len(final_cleanup) == 1
+    assert final_cleanup[0].snapshots == [{"id": "s_new"}]
+    assert final_cleanup[0].restore_paths == ["/tmp/shared.restore"]
+
+
+def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
+    tasks = [_make_task(f"k{i}") for i in range(4)]
+    env = MagicMock()
+    env.name = "test_env"
+    env.tasks = tasks
+    env.num_tasks = len(tasks)
+    env.config = SimpleNamespace(
+        ratio=1.0,
+        group_size=2,
+        curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig()),
+    )
+
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5), seed=0)
+    source = TrainSource([env], prefix_replay=pool)
+    sampler = source.curricula["test_env"].sampler
+    sampler.task_rewards["k0"] = 0.25
+
+    # Simulate rollout-checkpoint resume: open_groups adopted without _group_meta.
+    source.adopt_open_groups({"g-resumed-fork": ("test_env", "k0", 2), "g-resumed-fresh": ("test_env", "k1", 2)}, [])
+
+    # 1. Adopted forked group finishes with reward 1.0 -> must NOT overwrite k0's sampler reward,
+    #    and must queue its emitted snapshot for cleanup.
+    fp_fork = ForkPoint(snapshot={"id": "s-resumed-fork"})
+    resumed_fork = [
+        _make_episode("test_env", "g-resumed-fork", 1.0, [fp_fork], fork_depth=1, ep_id="rf1"),
+        _make_episode("test_env", "g-resumed-fork", 1.0, [], fork_depth=1, ep_id="rf2"),
+    ]
+    for ep in resumed_fork:
+        ep.task = TaskHead(type="test", key="k0")
+    source.on_result(resumed_fork)
+    assert sampler.task_rewards["k0"] == pytest.approx(0.25)
+
+    # 2. Adopted fresh group finishes with mixed rewards -> stages fork point for next step.
+    fp_fresh = ForkPoint(snapshot={"id": "s-resumed-fresh"})
+    resumed_fresh = [
+        _make_episode("test_env", "g-resumed-fresh", 1.0, [fp_fresh], ep_id="rf3"),
+        _make_episode("test_env", "g-resumed-fresh", 0.0, [], ep_id="rf4"),
+    ]
+    for ep in resumed_fresh:
+        ep.task = TaskHead(type="test", key="k1")
+    source.on_result(resumed_fresh)
+
+    cleanup = pool.advance_step(step=1, num_groups=2)
+    assert len(cleanup) == 1
+    assert cleanup[0].snapshots == [{"id": "s-resumed-fork"}]
+    picked = pool.pop_next()
+    assert picked is not None
+    assert picked.task.key == "k1"
+    assert picked.fork_point.snapshot == {"id": "s-resumed-fresh"}

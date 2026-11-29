@@ -7,6 +7,7 @@ import pickle
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -295,16 +296,22 @@ class EnvWorker:
         restore_path = req.restore or (fork_point.restore_path if fork_point is not None else None)
         restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
         prefix_nodes = 0
+        restored_trace_id: str | None = None
         if restored is not None:
             episode_id, trace = restored
-            # Prefix-replay forks share a restore file across a group, so each rollout needs its own episode id.
-            slot = (
-                RunSlot(task, restore=trace) if fork_point is not None else RunSlot(task, id=episode_id, restore=trace)
-            )
             if fork_point is not None:
+                # Prefix-replay forks share a restore file across a group, so each rollout needs
+                # both a fresh episode ID and a fresh trace ID to avoid collisions across siblings.
+                trace = dict(trace)
+                restored_trace_id = uuid.uuid4().hex
+                trace["id"] = restored_trace_id
+                slot = RunSlot(task, restore=trace)
                 prefix_nodes = (
                     fork_point.prefix_nodes if fork_point.prefix_nodes is not None else len(trace.get("nodes") or [])
                 )
+            else:
+                restored_trace_id = trace.get("id")
+                slot = RunSlot(task, id=episode_id, restore=trace)
         else:
             (slot,) = self.env.slots(task)
             if fork_point is not None and fork_point.prefix_nodes is not None:
@@ -324,7 +331,7 @@ class EnvWorker:
                 with fork_point_scope(fork_point):
                     episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if prefix_nodes > 0:
-                    mask_prefix_nodes(episode, prefix_nodes)
+                    mask_prefix_nodes(episode, prefix_nodes, trace_id=restored_trace_id)
                 if fork_point is not None:
                     for trace in episode.traces:
                         trace.info[FORK_DEPTH_KEY] = 1

@@ -85,8 +85,17 @@ def _weighted_sample(items: list[_Candidate], weights: list[float], k: int, rng:
     return [item for _, item in scored[:k]]
 
 
-def _collect_cleanup(raw: list[tuple[str, list[ForkPoint]]]) -> list[CleanupItem]:
-    """Group and deduplicate snapshots and restore paths by env name."""
+def _snapshot_key(snapshot: dict[str, Any]) -> str:
+    return json.dumps(snapshot, sort_keys=True, default=str)
+
+
+def _collect_cleanup(
+    raw: list[tuple[str, list[ForkPoint]]],
+    *,
+    live_snapshots: set[tuple[str, str]] | None = None,
+    live_restore_paths: set[tuple[str, str]] | None = None,
+) -> list[CleanupItem]:
+    """Group and deduplicate snapshots and restore paths by env name, excluding still-live resources."""
     by_env: dict[str, tuple[dict[str, dict[str, Any]], set[str]]] = {}
     for env_name, fps in raw:
         for fp in fps:
@@ -94,9 +103,12 @@ def _collect_cleanup(raw: list[tuple[str, list[ForkPoint]]]) -> list[CleanupItem
                 continue
             snaps, paths = by_env.setdefault(env_name, ({}, set()))
             if fp.snapshot is not None:
-                snaps[json.dumps(fp.snapshot, sort_keys=True, default=str)] = fp.snapshot
+                snap_key = _snapshot_key(fp.snapshot)
+                if live_snapshots is None or (env_name, snap_key) not in live_snapshots:
+                    snaps[snap_key] = fp.snapshot
             if fp.restore_path is not None:
-                paths.add(fp.restore_path)
+                if live_restore_paths is None or (env_name, fp.restore_path) not in live_restore_paths:
+                    paths.add(fp.restore_path)
     return [
         CleanupItem(env_name=env, snapshots=list(snaps.values()), restore_paths=sorted(paths))
         for env, (snaps, paths) in by_env.items()
@@ -118,6 +130,7 @@ class PrefixReplayPool:
         self._last_candidates = 0
         self._last_selected = 0
         self._last_backfilled = 0
+        self._dispatched_this_step = 0
         self._last_dispatched = 0
         self._last_pruned = 0
 
@@ -195,7 +208,8 @@ class PrefixReplayPool:
         self._last_candidates = len(staged)
         self._last_selected = 0
         self._last_backfilled = 0
-        self._last_dispatched = 0
+        self._last_dispatched = self._dispatched_this_step
+        self._dispatched_this_step = 0
 
         if not self.enabled or not staged or num_groups <= 0:
             for c in staged:
@@ -240,10 +254,16 @@ class PrefixReplayPool:
         self._last_backfilled = len(chosen_zeros)
         return self.drain_cleanup()
 
+    def discard_group_fork_points(self, env_name: str, group: list[EpisodeHead]) -> None:
+        """Queue any fork-point artifacts emitted by a group for cleanup without staging it."""
+        fps = [fp for ep in group for t in ep.traces for fp in extract_fork_points(t.info)]
+        if fps:
+            self._pending_cleanup.append((env_name, fps))
+
     def pop_next(self) -> SelectedFork | None:
         if not self._queued:
             return None
-        self._last_dispatched += 1
+        self._dispatched_this_step += 1
         return self._queued.popleft()
 
     def mark_dispatched(self, group_id: str, fork: SelectedFork) -> None:
@@ -260,8 +280,32 @@ class PrefixReplayPool:
                 self._pending_cleanup.append(entry)
         return _collect_cleanup(released)
 
+    def _live_resources(self) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        live_snaps: set[tuple[str, str]] = set()
+        live_paths: set[tuple[str, str]] = set()
+
+        def _add(env_name: str, fp: ForkPoint) -> None:
+            if fp.snapshot is not None:
+                live_snaps.add((env_name, _snapshot_key(fp.snapshot)))
+            if fp.restore_path is not None:
+                live_paths.add((env_name, fp.restore_path))
+
+        for c in self._staged.values():
+            for fp in c.all_fork_points:
+                _add(c.env_name, fp)
+        for f in self._queued:
+            _add(f.env_name, f.fork_point)
+        for f in self._in_use.values():
+            _add(f.env_name, f.fork_point)
+        return live_snaps, live_paths
+
     def drain_cleanup(self) -> list[CleanupItem]:
-        items = _collect_cleanup(self._pending_cleanup)
+        live_snaps, live_paths = self._live_resources()
+        items = _collect_cleanup(
+            self._pending_cleanup,
+            live_snapshots=live_snaps,
+            live_restore_paths=live_paths,
+        )
         self._pending_cleanup.clear()
         self._last_pruned = sum(len(i.snapshots) + len(i.restore_paths) for i in items)
         return items

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import verifiers.v1 as vf
 
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
+from prime_rl.env.fork import FORK_DEPTH_KEY
 from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.types import TaskRequest
@@ -114,7 +115,9 @@ class TrainSource(Reconfigurable):
         env_name = episode_env_name(group[0])
         group_id = group[0].group.id if group[0].group is not None else None
         meta = self._group_meta.get(group_id) if group_id is not None else None
-        is_fork = meta[3] if meta is not None else False
+        is_fork = (meta[3] if meta is not None else False) or any(
+            int(trace.info.get(FORK_DEPTH_KEY, 0)) > 0 for ep in group for trace in ep.traces
+        )
         admitted = self.curricula[env_name].on_result(group, observe_sampler=not is_fork)
         if not isinstance(admitted, bool):
             raise TypeError(f"Curriculum.on_result() must return bool, got {type(admitted).__name__}")
@@ -122,9 +125,21 @@ class TrainSource(Reconfigurable):
             self._admitted[env_name] += 1
         else:
             self._rejected[env_name] += 1
-        if self.prefix_replay is not None and meta is not None:
-            meta_env, task, group_size, _ = meta
-            self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
+        if self.prefix_replay is not None:
+            if meta is not None:
+                meta_env, task, group_size, _ = meta
+                self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
+            else:
+                # Adopted in-flight group after rollout-checkpoint resume: recover task if possible,
+                # otherwise ensure any emitted fork-point checkpoints are still cleaned up.
+                task_key = group[0].task.key
+                task = self.curricula[env_name].sampler.find_task(task_key) if task_key is not None else None
+                if task is not None:
+                    open_entry = self.open_groups.get(group_id) if group_id is not None else None
+                    group_size = open_entry[2] if open_entry is not None else len(group)
+                    self.prefix_replay.record_group(env_name, task, group_size, group, is_fork=is_fork)
+                else:
+                    self.prefix_replay.discard_group_fork_points(env_name, group)
         return admitted
 
     def metrics(self) -> dict[str, float]:

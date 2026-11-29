@@ -83,14 +83,18 @@ def fork_point_scope(fork_point: ForkPoint | None) -> Iterator[None]:
         _current_fork_point.reset(token)
 
 
-def mask_prefix_nodes(episode: vf.Episode, prefix_nodes: int) -> None:
-    """Zero out the loss mask on the first ``prefix_nodes`` nodes of each trace in ``episode``.
+def mask_prefix_nodes(episode: vf.Episode, prefix_nodes: int, *, trace_id: str | None = None) -> None:
+    """Zero out the loss mask on the first ``prefix_nodes`` nodes of the forked root trace.
 
-    Pre-fork tokens are conditioned on, never trained on (``loss_mask = 0``).
+    Pre-fork tokens are conditioned on, never trained on (``loss_mask = 0``), while
+    any post-fork subagent traces remain untouched.
     """
-    if prefix_nodes <= 0:
+    if prefix_nodes <= 0 or not episode.traces:
         return
-    for trace in episode.traces:
+    targets = (
+        [trace for trace in episode.traces if trace.id == trace_id] if trace_id is not None else [episode.traces[0]]
+    )
+    for trace in targets:
         for node in trace.nodes[:prefix_nodes]:
             if len(node.mask):
                 node.mask = np.zeros(len(node.mask), dtype=bool)
