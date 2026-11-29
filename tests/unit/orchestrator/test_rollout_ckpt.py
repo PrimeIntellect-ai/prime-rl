@@ -23,6 +23,7 @@ from prime_rl.orchestrator.algo.routing import assign_advantages
 from prime_rl.orchestrator.ckpt import (
     ARRAYS_DIR,
     RESUMED_DIR,
+    ROLLOUTS_DIR,
     CheckpointManager,
     SnapshotLedger,
     build_state,
@@ -329,9 +330,9 @@ def test_credit_for_a_resumed_sample_leaves_the_checkpoint_as_it_was(tmp_path):
 
 def test_a_carried_restore_file_moves_to_the_new_checkpoint(tmp_path):
     async def run():
-        old, new = tmp_path / "old", tmp_path / "new"
+        # The new checkpoint's directory does not exist yet: its step was just cleared.
+        old, new = tmp_path / "old", tmp_path / "step_2" / ROLLOUTS_DIR
         old.mkdir()
-        new.mkdir()
         (old / "t1.restore").write_bytes(b"point")
         group_id = uuid.uuid4()
         carried = OpenEpisode(group_id, restore_ref("t1", old))

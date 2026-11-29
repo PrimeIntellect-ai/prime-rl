@@ -349,9 +349,11 @@ async def carry_restores(work: dict, rollouts: Path) -> None:
     """Bring the restore file of each episode in ``work`` that this run resumed and has
     not dispatched yet into ``rollouts``, its checkpoint directory. If that file is
     gone, the episode starts over."""
-    for episode in work["episodes"]:
-        if episode.restore is None:
-            continue
+    carried = [episode for episode in work["episodes"] if episode.restore is not None]
+    if carried:
+        # `CheckpointManager.clear` removed the directory, and the arrays are written later.
+        await asyncio.to_thread(rollouts.mkdir, parents=True, exist_ok=True)
+    for episode in carried:
         source = Path(episode.restore.path)
         target = rollouts / source.name
         if await asyncio.to_thread(link_or_copy, source, target):
