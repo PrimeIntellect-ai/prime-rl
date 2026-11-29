@@ -144,16 +144,18 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_kv_fake_quant import (
     dsv4_compressed_kv_fake_quant,
     dsv4_swa_kv_fake_quant,
 )
-from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import dsv4_q_norm_rope, dsv4_rope
-from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
+from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
+    VLLM_INDEXER_FP8_AMAX_FLOOR,
+    dsv4_indexer_q_rope_quant,
+    dsv4_q_norm_rope,
+    dsv4_rope,
+)
+from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
-
-VLLM_INDEXER_FP8_AMAX_FLOOR = 1e-4
-"""The floor vLLM puts on each DeepSeek V4 indexer key's and query head's absolute maximum before taking its FP8 scale."""
 
 # Guarded because tilelang ships in the linux-gated `gpu` extra, so some installs lack it.
 try:
@@ -433,6 +435,8 @@ class PackedContext:
     window_indices: Tensor  # (n_queries, sliding_window) int32 - key token per window slot, IGNORE_SLOT if unused
     compression_layouts: dict[int, CompressionLayout]  # keyed by compress rate
     cp_halo: CPHalo | None = None  # set under context parallelism
+    # CPU int32 (cp_world_size, n_queries): entries each CP rank's queries may read at the indexer's compress rate.
+    index_row_lengths: Tensor | None = None
 
     @classmethod
     def build(
@@ -455,8 +459,9 @@ class PackedContext:
         and its halo, while the entries and the index values addressing them stay global.
         """
         config = rotary_emb.config
-        # Read the width before `seq_lens` moves: on a CPU `seq_lens` that costs no device sync.
-        total_tokens = int(seq_lens.sum())
+        # One host copy: the width and the indexer's row lengths are read from it without further device syncs.
+        host_seq_lens = seq_lens.cpu()
+        total_tokens = int(host_seq_lens.sum())
         assert total_tokens % cp_world_size == 0, (
             f"{total_tokens} tokens do not split evenly across {cp_world_size} CP ranks"
         )
@@ -505,6 +510,15 @@ class PackedContext:
             )
         key_start = q_start - cp_halo.rows if cp_halo is not None else 0
 
+        index_row_lengths = None
+        index_rate = config.compress_rates.get("compressed_sparse_attention")
+        if index_rate in compress_rates:
+            doc_starts = torch.repeat_interleave(host_seq_lens.cumsum(0) - host_seq_lens, host_seq_lens)
+            host_positions = torch.arange(total_tokens) - doc_starts
+            # Cast after the view: the result then has no `_base` that Dynamo would also have to see as dynamic.
+            index_row_lengths = ((host_positions + 1) // index_rate).view(cp_world_size, n_queries).to(torch.int32)
+            torch._dynamo.maybe_mark_dynamic(index_row_lengths, 1)
+
         # A token attends the last `sliding_window` positions (itself included), clipped to its own
         # document.
         window_base = torch.maximum(tok_idx - position_ids[0], tok_idx - config.sliding_window + 1)
@@ -523,6 +537,7 @@ class PackedContext:
             compression_layouts=compression_layouts,
             window_indices=window_indices,
             cp_halo=cp_halo,
+            index_row_lengths=index_row_lengths,
         )
 
 
@@ -798,23 +813,23 @@ class DeepseekV4Indexer(nn.Module):
 
         cos_sin_cache = self.compressor.rotary_emb.cos_sin_cache(self.compressor.rope_layer_type)
         q = self.q_b_proj(q_residual).view(batch, seq_len, -1, self.head_dim)
-        q = dsv4_rope(q, cos_sin_cache, packed.position_ids)
         w = self.weights_proj(hidden_states)
 
         layout = packed.compression_layouts[self.compressor.compress_rate]
         entry_start = layout.first_entry_of_doc[packed.tok_doc_idx].int()
         entry_stop = (entry_start + self.compressor.causal_threshold(packed.position_ids)[0]).int()
 
-        # fp8_indexer has no batch axis
-        top_k_indices = fp8_indexer(
-            q[0],
+        q_fp8, scaled_w = dsv4_indexer_q_rope_quant(q[0], cos_sin_cache, packed.position_ids, w[0])
+        top_k_indices = fp8_indexer_prequantized(
+            q_fp8,
             compressed_kv[0],
-            w[0],
+            scaled_w,
             entry_start,
             entry_stop,
             self.index_topk,
             amax_floor=VLLM_INDEXER_FP8_AMAX_FLOOR,
             cp_group_name=cp_group.group_name if cp_world_size > 1 else None,
+            host_row_lengths=packed.index_row_lengths,
         ).unsqueeze(0)
 
         # Mark indices-to-ignore with IGNORE_SLOT

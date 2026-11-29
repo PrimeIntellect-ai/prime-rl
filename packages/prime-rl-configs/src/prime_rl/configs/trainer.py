@@ -7,6 +7,7 @@ from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
+    BaseCheckpointConfig,
     BaseModelConfig,
     ControlConfig,
     EnvVars,
@@ -15,7 +16,6 @@ from prime_rl.configs.shared import (
     HeartbeatConfig,
     ResumeConfig,
     TrainerLogConfig,
-    TransportConfig,
     VLMConfig,
     WeightBroadcastConfig,
     ZMQTransportConfig,
@@ -27,6 +27,8 @@ from prime_rl.utils.config import BaseConfig, default_output_dir
 AttnImplementation: TypeAlias = Literal["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto"]
 DSABackend: TypeAlias = Literal["tilelang", "cudnn_flashmla"]
 
+MODULE_TARGET_SEPARATOR = "@"
+
 
 class ActivationCheckpointConfig(BaseConfig):
     mode: Literal["full", "selective"] = "full"
@@ -36,7 +38,19 @@ class ActivationCheckpointConfig(BaseConfig):
     """Apply activation checkpointing to every N layers."""
 
     targets: list[str] | None = None
-    """Operator names or namespaces retained in selective mode. ``None`` uses the default targets; an explicit list replaces them."""
+    """Operator names or namespaces retained in selective mode. ``None`` uses the default targets; an explicit list replaces them. Append ``@<module path pattern>`` to retain an operator only inside matching modules, for example ``"prime_rl::fp8_blockwise_mm@self_attn.o_b_proj"``. The pattern is an ``fnmatch`` glob over module paths relative to the checkpointed block, and it also covers the matching modules' descendants. Module-qualified targets require ``model.compile``, and the trainer raises after the first training forward if one matched no traced operation."""
+
+    @field_validator("targets")
+    @classmethod
+    def validate_targets(cls, targets: list[str] | None) -> list[str] | None:
+        for target in targets or []:
+            operation, separator, module_pattern = target.partition(MODULE_TARGET_SEPARATOR)
+            if not operation or (separator and (not module_pattern or MODULE_TARGET_SEPARATOR in module_pattern)):
+                raise ValueError(
+                    f"Invalid activation checkpointing target {target!r}: expected an operator or namespace, "
+                    "optionally followed by '@<module path pattern>'."
+                )
+        return targets
 
     token_chunk_size: int | None = Field(None, ge=3)
     """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""
@@ -193,8 +207,27 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     """MXFP8 expert-compute recipe."""
 
 
+class NVFP4MoEComputeConfig(MoEComputeConfigBase):
+    """Run routed experts with the numerics of vLLM's online ``nvfp4_per_token`` MoE: NVFP4 forward with per-token
+    activation scales and the engines' load-time weight quantizer, MXFP8 backward on the dequantized operands (SM100).
+    In ``rl`` the engines must run ``quantization = "online"`` with ``quantization_config.moe = "nvfp4_per_token"``."""
+
+    type: Literal["nvfp4"] = "nvfp4"
+    four_over_six: bool = False
+    """Choose each activation block's scale with 4/6 (the lower-error of the max-6 and max-4 scales), as FlashInfer's
+    ``FLASHINFER_NVFP4_4OVER6``. ``rl`` applies the same setting to the engines. Weights never use it."""
+
+    @property
+    def flashinfer_env(self) -> dict[str, str]:
+        """FlashInfer quantizer settings the trainer and the engines share: IEEE division, 4/6 on or off."""
+        return {
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH": "1",
+            "FLASHINFER_NVFP4_4OVER6": "1" if self.four_over_six else "0",
+        }
+
+
 MoEComputeConfig: TypeAlias = Annotated[
-    BF16MoEComputeConfig | DeepGemmFP8MoEComputeConfig | MXFP8MoEComputeConfig,
+    BF16MoEComputeConfig | DeepGemmFP8MoEComputeConfig | MXFP8MoEComputeConfig | NVFP4MoEComputeConfig,
     Field(discriminator="type"),
 ]
 
@@ -249,10 +282,16 @@ class LLEPConfig(BaseConfig):
 
 class MegaMoeMoEDispatchConfig(BaseConfig):
     type: Literal["mega_moe"] = "mega_moe"
-    precision: Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd"] = "bf16"
+    precision: Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd", "nvfp4"] = "bf16"
     """Expert GEMM precision. ``mxfp8``: forward and backward in MXFP8 (SM100). ``mxfp8_qat``: MXFP8 forward, BF16
     backward on the forward's dequantized weights, as MXFP8 quantization-aware training computes (SM100). ``fp8``:
-    forward and backward in blockwise FP8 (SM90). ``fp8_bwd``: BF16 forward, blockwise FP8 backward (SM90)."""
+    forward and backward in blockwise FP8 (SM90). ``fp8_bwd``: BF16 forward, blockwise FP8 backward (SM90).
+    ``nvfp4``: NVFP4 forward as vLLM's online ``nvfp4_per_token`` MoE computes it (per-token activation and per-expert
+    weight scales), MXFP8 backward on the forward's NVFP4 operands (SM100). In ``rl`` the engines must run that MoE
+    quantization with the same ``four_over_six``."""
+
+    four_over_six: bool = False
+    """``nvfp4`` only: choose each activation block's scale with 4/6, as FlashInfer's ``FLASHINFER_NVFP4_4OVER6``."""
 
     max_tokens_per_rank: int | None = Field(None, ge=1)
     """Tokens per rank per MoE call that the symmetric buffer is sized for. Defaults to the rank's share of the
@@ -267,13 +306,21 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     ``llep``, whose weight copies run next to the grid."""
 
     llep: LLEPConfig | None = None
-    """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90) or
-    ``"mxfp8_qat"`` (SM100)."""
+    """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
+    ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
     @model_validator(mode="after")
     def validate_llep_precision(self):
-        if self.llep is not None and self.precision not in ("bf16", "mxfp8_qat"):
-            raise ValueError("model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16' or 'mxfp8_qat'.")
+        if self.llep is not None and self.precision not in ("bf16", "mxfp8", "mxfp8_qat", "nvfp4"):
+            raise ValueError(
+                "model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16', 'mxfp8', 'mxfp8_qat' or 'nvfp4'."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_four_over_six(self):
+        if self.four_over_six and self.precision != "nvfp4":
+            raise ValueError("model.moe.dispatch.four_over_six requires model.moe.dispatch.precision 'nvfp4'.")
         return self
 
     @model_validator(mode="after")
@@ -432,6 +479,16 @@ class ModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
+    def module_qualified_ac_targets_require_compile(self):
+        if (
+            self.compile is None
+            and self.ac is not None
+            and any(MODULE_TARGET_SEPARATOR in target for target in self.ac.targets or [])
+        ):
+            raise ValueError("Module-qualified model.ac.targets require model.compile.")
+        return self
+
+    @model_validator(mode="after")
     def ac_offloading_requires_ac(self):
         """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
         if self.ac is None:
@@ -465,6 +522,9 @@ class TokenizerConfig(BaseConfig):
 class ConstantSchedulerConfig(BaseConfig):
     type: Literal["constant"] = "constant"
 
+    start_step: int = Field(0, ge=0)
+    """The step the schedule starts at. A constant schedule is the same at every step."""
+
 
 class LinearSchedulerConfig(BaseConfig):
     type: Literal["linear"] = "linear"
@@ -476,7 +536,12 @@ class LinearSchedulerConfig(BaseConfig):
     """Steps to decay the learning rate during the final portion of training."""
 
     min_lr: float = Field(0.0, ge=0)
-    """Minimum learning rate to converge to."""
+    """Learning rate the base param group, whose peak is ``optim.lr``, warms up from and decays to. Every other param
+    group warms up from and decays to ``min_lr / optim.lr`` times its own peak. 0 means a factor of ``1e-8``."""
+
+    start_step: int = Field(0, ge=0)
+    """The step the schedule starts at: its warmup and decay span the ``max_steps - start_step`` steps after it. Set
+    it to a resume step to start a fresh schedule there."""
 
 
 class CosineSchedulerConfig(BaseConfig):
@@ -486,7 +551,13 @@ class CosineSchedulerConfig(BaseConfig):
     """Warmup steps for the learning rate scheduler."""
 
     min_lr: float = Field(0.0, ge=0)
-    """Minimum learning rate to converge to."""
+    """Learning rate the base param group, whose peak is ``optim.lr``, warms up from and decays to. Every other param
+    group warms up from and decays to ``min_lr / optim.lr`` times its own peak. 0 means a warmup from ``1e-8`` times
+    the peak and a decay to 0."""
+
+    start_step: int = Field(0, ge=0)
+    """The step the schedule starts at: its warmup and decay span the ``max_steps - start_step`` steps after it. Set
+    it to a resume step to start a fresh schedule there."""
 
 
 SchedulerConfig: TypeAlias = Annotated[
@@ -496,24 +567,32 @@ SchedulerConfig: TypeAlias = Annotated[
 
 def validate_scheduler(scheduler: SchedulerConfig, max_steps: int | None) -> None:
     """Check scheduler phases against max_steps so misconfigurations fail at config time."""
+    if max_steps is not None and scheduler.start_step >= max_steps:
+        raise ValueError(f"start_step ({scheduler.start_step}) must be less than max_steps ({max_steps})")
+    # The steps the schedule spans
+    horizon = max_steps - scheduler.start_step if max_steps is not None else None
     if isinstance(scheduler, LinearSchedulerConfig):
         if scheduler.warmup_steps == 0 and scheduler.decay_steps == 0:
             raise ValueError(
                 "Linear scheduler requires warmup_steps > 0 or decay_steps > 0 (use the constant scheduler instead)"
             )
+        if scheduler.decay_steps == 1:
+            raise ValueError("decay_steps must be 0 or at least 2")
         if scheduler.decay_steps > 0:
-            if max_steps is None:
+            if horizon is None:
                 raise ValueError("Must specify max_steps when using a linear scheduler with decay_steps > 0")
-            if scheduler.warmup_steps + scheduler.decay_steps > max_steps:
+            if scheduler.warmup_steps + scheduler.decay_steps > horizon:
                 raise ValueError(
                     f"warmup_steps ({scheduler.warmup_steps}) + decay_steps ({scheduler.decay_steps}) "
-                    f"must not exceed max_steps ({max_steps})"
+                    f"must not exceed max_steps - start_step ({horizon})"
                 )
     if isinstance(scheduler, CosineSchedulerConfig):
-        if max_steps is None:
+        if horizon is None:
             raise ValueError("Must specify max_steps when using a cosine scheduler")
-        if scheduler.warmup_steps >= max_steps:
-            raise ValueError(f"warmup_steps ({scheduler.warmup_steps}) must be less than max_steps ({max_steps})")
+        if scheduler.warmup_steps >= horizon:
+            raise ValueError(
+                f"warmup_steps ({scheduler.warmup_steps}) must be less than max_steps - start_step ({horizon})"
+            )
 
 
 class BaseOptimizerConfig(BaseConfig):
@@ -566,27 +645,27 @@ class SignSGDConfig(BaseOptimizerConfig):
 OptimizerConfig: TypeAlias = Annotated[AdamWConfig | MuonConfig | SignSGDConfig, Field(discriminator="type")]
 
 
-class CheckpointConfig(BaseConfig):
-    output_dir: Path | None = None
-    """Override directory for checkpoints. If set, checkpoints are written here instead of under the trainer ``output_dir`` — useful for writing large checkpoints to a separate storage volume."""
-
-    interval: int | None = Field(None, ge=1)
-    """Interval at which to save the training checkpoint. If None, only checkpoints at the end of training."""
+class RemoteCheckpointConfig(BaseConfig):
+    dir: str
+    """Object store URL checkpoints are mirrored to, e.g. ``s3://bucket/run/checkpoints`` (credentials and endpoint from the ``AWS_*`` environment)."""
 
     keep_last: int | None = Field(None, ge=1)
-    """Keep at most this many recent step checkpoints on disk. If None, never clean old checkpoints based on recency."""
+    """Keep at most this many recent step checkpoints in the remote. If None, never clean old remote checkpoints based on recency."""
 
     keep_interval: int | None = Field(None, ge=1)
-    """Keep checkpoints at every N steps permanently (e.g. ``keep_interval=100`` keeps step 100, 200, ...). If None, no interval-based keeping."""
+    """Keep remote checkpoints at every N steps permanently. If None, no interval-based keeping."""
 
-    skip_scheduler: bool = False
-    """Skip loading the scheduler from checkpoint."""
+
+class CheckpointConfig(BaseCheckpointConfig):
+    remote: RemoteCheckpointConfig | None = None
+    """Mirror checkpoints to an object store. A sync process per node uploads each step once it is on disk, with ``.metadata`` last; ``keep_last``/``keep_interval`` apply to the disk and ``remote.keep_last``/``remote.keep_interval`` to the remote. Resume pulls a step that is not complete on disk while the trainer starts up."""
 
     skip_dataloader: bool = False
     """Skip loading the dataloader from checkpoint."""
 
     skip_optimizer: bool = False
-    """Skip loading the optimizer state from checkpoint."""
+    """Start the optimizer state fresh: new moments and dion Muon step counts. Loads none of the checkpoint's param
+    groups, so it has no hyperparameters to compare and logs no mismatch warning."""
 
     async_save: bool = False
     """Write checkpoints in the background. A save copies this rank's model and optimizer state into pinned host
@@ -674,6 +753,9 @@ class DataLoaderConfig(BaseConfig):
 
     num_workers: int = Field(1, ge=0)
     """Number of background threads that prepare micro batches ahead of the training loop, analogous to torch DataLoader's ``num_workers`` but with threads instead of processes. 0 prepares them on the main thread."""
+
+    pad_to_seq_len: bool = False
+    """Pad every micro batch to ``model.seq_len`` instead of to a multiple of the context-parallel degree. Rows then have one static shape, which avoids recompilation on dynamic sequence lengths (torch.compile, DeepGEMM JIT kernels, ...) at the cost of extra padding."""
 
 
 class BaseTrainerConfig(BaseConfig):
@@ -794,12 +876,12 @@ class TrainerConfig(BaseTrainerConfig):
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
 
     resume: ResumeConfig | None = None
-    """Resume training from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints."""
+    """Resume training from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config."""
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
     """Transport used to broadcast updated weights from trainer to inference."""
 
-    rollout_transport: TransportConfig = ZMQTransportConfig()
+    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """Transport used to ship rollouts from orchestrator to trainer."""
 
     monitors: MonitorsConfig = MonitorsConfig()
@@ -814,12 +896,17 @@ class TrainerConfig(BaseTrainerConfig):
     Each step gathers every trained token to the master rank before the optimizer step;
     disable with ``--no-annotations`` to skip that work."""
 
+    warmup: bool = True
+    """Before waiting for the first batch, run the training step's forward and backward on synthetic micro batches
+    that train nothing, so compilation, kernel JIT and communicator setup happen while the trainer would idle. The
+    warmup leaves the weights and the optimizer state unchanged."""
+
     enable_router_replay: bool = False
     """Return routed experts in the batch so the trainer can replay routing. Requires ``enable_return_routed_experts=true`` on the vLLM server (or ``--enable-return-routed-experts``) and is only supported for custom models."""
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
-        if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "nixl", "modelexpress"):
+        if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
