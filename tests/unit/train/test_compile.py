@@ -85,6 +85,7 @@ CP_MODELS = [
     "qwen3_5_moe",
     "qwen3_8_flash_next",
     "glm5_next",
+    "kimi_linear",
     "glm_moe_dsa",
     "deepseek_v4",
     "gpt_oss",
