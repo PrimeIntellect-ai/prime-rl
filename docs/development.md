@@ -176,7 +176,7 @@ A decision model answers [System One records](training.md#system-one-data): SFT 
 - **Backbone.** A custom model of prime-rl. A new one comes first, with the bar of [Adding a New Model](#adding-a-new-model) or [Adding a Custom VLM Implementation](#adding-a-custom-vlm-implementation).
 - **Readout.** The LM head, or a head of the class's own, computed as vLLM computes it and in the same dtype.
 - **Strategy.** A `SystemOneStrategy` (see "Writing a strategy" in [System One Data](training.md#system-one-data)) whose prompts are vLLM's. Name the vLLM version and the file it is ported from; do not import vLLM.
-- **Export.** `tools/convert_dcp_to_bf16.py` writes a checkpoint that vLLM serves as it serves the release.
+- **Export.** The trained weights must export to a checkpoint that vLLM serves as it serves the release: the release's files and layout, including the class's own files (`export_files`, such as Clef's `joint_head.safetensors`). The trainer saves DCP shards, which vLLM does not read, so the export converts them. Use `tools/convert_dcp_to_bf16.py`: it is the only converter that writes a class's own files (the FP8 ones refuse such a class), and BF16 is what the releases ship and what the parity limits were measured on. A model that ships in another dtype or quantization needs an export, and parity, in that form.
 
 ### Verify It
 
