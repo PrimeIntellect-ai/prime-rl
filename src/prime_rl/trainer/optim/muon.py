@@ -252,7 +252,15 @@ _MUON_GROUPS: dict[tuple[tuple[int, ...], ...], ProcessGroup] = {}
 def _muon_group(mesh: DeviceMesh, mesh_dim: int) -> ProcessGroup:
     """This rank's group along ``mesh_dim``, as a communicator of Muon's own: on FSDP's, Muon's all-to-alls
     would queue behind (or ahead of) FSDP's all-gathers. Every rank creates every group, in the same order."""
+    # Both checks see the whole layout, so they fail on every rank alike instead of leaving the others to hang
+    if mesh.mesh.numel() != dist.get_world_size():
+        # A submesh that does not span the world shows each rank only its own slice: ranks would create different
+        # groups (e.g. under pipeline parallelism)
+        raise NotImplementedError(f"Muon gathers over device meshes that span the world, got {mesh}")
     layout = tuple(map(tuple, mesh.mesh.movedim(mesh_dim, -1).reshape(-1, mesh.size(mesh_dim)).tolist()))
+    if any(list(ranks) != sorted(ranks) for ranks in layout):
+        # The all-to-all splits are in group rank order (ascending), DTensor's shards in mesh order
+        raise ValueError(f"Muon needs the shard ranks along dim {mesh_dim} of {mesh} in ascending order")
     if layout not in _MUON_GROUPS:
         options = None
         if dist.get_backend() == "nccl":
@@ -282,11 +290,6 @@ def _matrix_sharding(param: Tensor) -> _Sharding | None:
         raise NotImplementedError(f"Muon gathers matrices over one plain Shard, got placements {param.placements}")
     mesh_dim, placement = shards[0]
     group = _muon_group(mesh, mesh_dim)
-    # The all-to-all splits are in group rank order, DTensor's shards in mesh order
-    coordinate = list(mesh.get_coordinate())
-    coordinate[mesh_dim] = slice(None)
-    if mesh.mesh[tuple(coordinate)].tolist() != dist.get_process_group_ranks(group):
-        raise ValueError(f"Muon needs the shard ranks of {param.placements} in ascending order")
     size, world_size = param.shape[placement.dim], mesh.size(mesh_dim)
     chunk = -(-size // world_size)
     sizes = tuple(max(0, min(chunk, size - rank * chunk)) for rank in range(world_size))
@@ -624,8 +627,9 @@ class Muon(Optimizer):
     ) -> None:
         """M <- μM + G, and the input of the orthogonalization into ``updates``."""
         for matrix, U in zip(matrices, updates):
+            # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
+            (M,) = self._state(matrix.param, "momentum")
             if U.numel():
-                (M,) = self._state(matrix.param, "momentum")
                 h = hyperparameters[matrix.param]
                 _momentum_(M.view(-1), grads[matrix.param].reshape(-1), U.view(-1), h["mu"], h["nesterov"])
 
@@ -643,6 +647,9 @@ class Muon(Optimizer):
     ) -> None:
         """Orthogonalize matrices that every rank holds whole, as one batch per matrix shape. The chunk's inputs
         share one buffer in which matrices of one shape lie back to back, so each batch is a view of it."""
+        for matrix in chunk:
+            # Empty shards are left out below, but every rank needs their state for the checkpoint's state dict
+            self._state(matrix.param, "momentum")
         matrices = sorted((m for m in chunk if _local(m.param).numel()), key=_shape_class)
         if not matrices:
             return

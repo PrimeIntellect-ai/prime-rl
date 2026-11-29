@@ -3,6 +3,12 @@ import math
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+import torch.multiprocessing as mp
+from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import Shard, distribute_tensor
 
 from prime_rl.trainer.optim.muon import NEWTON_SCHULZ, Muon, newton_schulz, orthogonalize, plan_buckets
 
@@ -191,3 +197,86 @@ def test_steps_of_one_param_group_at_a_time_match_the_full_step():
 
     for reference, grouped in zip(train(False), train(True)):
         torch.testing.assert_close(grouped, reference, atol=1e-6, rtol=0)
+
+
+# On 4 ranks a dim of 5 shards as 2, 2, 1, 0: uneven, and empty on the last rank
+SHARDED_PARAMS = {
+    "rows": ((5, 8), Shard(0)),  # gathered onto an owner
+    "cols": ((6, 5), Shard(1)),  # gathered onto an owner
+    "qkv": ((8, 6), Shard(0)),  # packed (4, 2, 2), gathered
+    "experts": ((3, 4, 6), Shard(0)),  # whole matrices on each rank: orthogonalized locally
+    "bias": ((5,), Shard(0)),  # AdamW
+}
+
+
+class _Params(torch.nn.Module):
+    def __init__(self, tensors: dict[str, torch.Tensor]):
+        super().__init__()
+        for name, tensor in tensors.items():
+            self.register_parameter(name, torch.nn.Parameter(tensor))
+
+
+def _sharded(full: dict[str, torch.Tensor], mesh) -> dict[str, torch.Tensor]:
+    if mesh is None:
+        return full
+    return {name: distribute_tensor(t, mesh, [SHARDED_PARAMS[name][1]]) for name, t in full.items()}
+
+
+def _make_sharded_muon(mesh) -> tuple[_Params, Muon]:
+    torch.manual_seed(0)
+    model = _Params(_sharded({name: torch.randn(shape) for name, (shape, _) in SHARDED_PARAMS.items()}, mesh))
+    params = dict(model.named_parameters())
+    groups = [
+        dict(params=[params[name] for name in ("rows", "cols", "qkv", "experts")], algorithm="muon"),
+        dict(params=[params["bias"]], algorithm="adamw"),
+    ]
+    # Tiny buckets: the gathered matrices move in several buckets
+    optimizer = Muon(groups, lr=0.02, weight_decay=0.1, matrix_partitions={params["qkv"]: (4, 2, 2)}, bucket_bytes=64)
+    return model, optimizer
+
+
+def _sharded_step(model: _Params, optimizer: Muon, step: int, mesh) -> None:
+    torch.manual_seed(100 + step)
+    grads = _sharded({name: torch.randn(shape) for name, (shape, _) in SHARDED_PARAMS.items()}, mesh)
+    for name, param in model.named_parameters():
+        param.grad = grads[name]
+    optimizer.step()
+
+
+def _sharded_worker(rank: int, world_size: int, tmp_dir: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{tmp_dir}/process_group", rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        reference, reference_optimizer = _make_sharded_muon(None)
+        model, optimizer = _make_sharded_muon(mesh)
+        for step in range(3):
+            _sharded_step(reference, reference_optimizer, step, None)
+            _sharded_step(model, optimizer, step, mesh)
+        for name, param in model.named_parameters():
+            # Same arithmetic up to how Newton-Schulz batches the matrices; a misrouted shard is off by ~1e-2
+            torch.testing.assert_close(
+                param.full_tensor(), reference.get_parameter(name).detach(), atol=5e-4, rtol=0, msg=name
+            )
+
+        # The trainer's checkpoint without offload: DCP of the optimizer state dict, loaded into a template that
+        # every rank (also one holding empty shards) must build with an entry for every parameter
+        dcp.save(get_optimizer_state_dict(model, optimizer), checkpoint_id=f"{tmp_dir}/checkpoint")
+        resumed, resumed_optimizer = _make_sharded_muon(mesh)
+        with torch.no_grad():
+            for param, value in zip(resumed.parameters(), model.parameters()):
+                param.copy_(value)
+        state_dict = get_optimizer_state_dict(resumed, resumed_optimizer)
+        dcp.load(state_dict, checkpoint_id=f"{tmp_dir}/checkpoint")
+        set_optimizer_state_dict(resumed, resumed_optimizer, state_dict)
+        _sharded_step(model, optimizer, 3, mesh)
+        _sharded_step(resumed, resumed_optimizer, 3, mesh)
+        for (name, param), resumed_param in zip(model.named_parameters(), resumed.parameters()):
+            assert torch.equal(param.full_tensor(), resumed_param.full_tensor()), name
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_muon_with_uneven_and_empty_shards_matches_and_resumes(tmp_path):
+    """Uneven and empty Shard(0) / Shard(1) shards: matches unsharded Muon, and a DCP save and load resumes."""
+    mp.spawn(_sharded_worker, args=(4, str(tmp_path)), nprocs=4, join=True)
