@@ -8,6 +8,7 @@ import pickle
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -90,6 +91,10 @@ none after the save closes."""
 
 SAVE_RETRY_SECONDS = 10.0
 """How often a listed save tries again a rollout that cannot take a memory checkpoint yet."""
+
+CLOSED_SAVES_KEPT = 64
+"""Closes of listed saves a worker had not received yet that it remembers, for a save that
+arrives after its close."""
 
 NOT_BOOTED = "it has not booted its box yet"
 NOT_RUNNING = "its harness program is not running (setup or scoring)"
@@ -271,6 +276,8 @@ class EnvWorker:
         self._slots: dict[str, RunSlot] = {}
         # The listed saves running, by save id.
         self._windows: dict[str, SaveWindow] = {}
+        # Listed saves closed before they arrived (or after they answered), newest last.
+        self._closed_saves: deque[str] = deque(maxlen=CLOSED_SAVES_KEPT)
         # Episodes the hook kept, by run request, until their reply is sent.
         self._kept: dict[bytes, tuple[EpisodeHook, Episode]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
@@ -424,6 +431,9 @@ class EnvWorker:
         starting after it confirmed the close."""
         assert req.save_id is not None and req.request_ids is not None
         window = self._windows[req.save_id] = SaveWindow()
+        if req.save_id in self._closed_saves:
+            # Its close overtook it: it takes no memory checkpoint.
+            window.close()
         gate = asyncio.Semaphore(SAVES_IN_FLIGHT)
         listed = [(rid, slot) for rid in req.request_ids if (slot := self._slots.get(rid)) is not None]
         try:
@@ -482,7 +492,9 @@ class EnvWorker:
                 return None, None, NOT_BOOTED
             try:
                 # Held while the checkpoint is taken: a recent periodic one does without a
-                # new snapshot.
+                # new snapshot. A save that raises, is cancelled (the timeout) or returns
+                # None gives the hold back itself, and one that returns a point arms its
+                # hold watchdog.
                 point = await asyncio.wait_for(rollout.save(hold=True), timeout)
             except TimeoutError:
                 return rollout, None, f"its save took longer than {timeout:g}s"
@@ -497,9 +509,12 @@ class EnvWorker:
 
     def _close_save(self, save_id: str) -> None:
         window = self._windows.get(save_id)
-        # A save that already answered has nothing left to close.
         if window is not None:
             window.close()
+        elif save_id not in self._closed_saves:
+            # The save already answered, or has not arrived yet: the client sends each
+            # request from its own task, so a close can overtake its save.
+            self._closed_saves.append(save_id)
 
     async def _write_restores(
         self,

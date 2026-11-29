@@ -3,6 +3,7 @@ restore point continues."""
 
 import asyncio
 import time
+from collections import deque
 from types import SimpleNamespace
 
 from verifiers.v1.env import RunSlot
@@ -126,6 +127,7 @@ def listed_worker(tmp_path, monkeypatch, rollouts: list[FakeRollout], slots: dic
     env_worker.taskset_id = "tasks"
     env_worker._warned_skips = set()
     env_worker._windows = {}
+    env_worker._closed_saves = deque(maxlen=worker.CLOSED_SAVES_KEPT)
     env_worker._slots = slots
     return env_worker
 
@@ -218,3 +220,17 @@ def test_no_memory_checkpoint_that_starts_after_the_close_is_a_restore_point(tmp
         assert waiting.saves == []
 
     asyncio.run(run())
+
+
+def test_a_save_whose_close_arrived_first_takes_no_memory_checkpoint(tmp_path, monkeypatch):
+    """The client sends each request from its own task, so a close can reach the worker
+    before its save: the save then opens closed and starts nothing."""
+    running = FakeRollout("t1")
+    env_worker = listed_worker(tmp_path, monkeypatch, [running], {"r1": slot("e1", "t1")})
+    env_worker._close_save("s")
+    request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=["r1"], timeout=5)
+    response = asyncio.run(env_worker._save(request))
+    assert response.restores == {}
+    assert response.skipped == [SKIP_CLOSED]
+    assert running.saves == []
+    assert env_worker._windows == {}
