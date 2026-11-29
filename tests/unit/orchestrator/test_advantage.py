@@ -194,6 +194,18 @@ def test_grpo_singleton_group_is_zero():
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
 
 
+@pytest.mark.parametrize("rewards", [[0.0, 0.0, -1.0, -1.0], [0.0, 0.0], [-1.0, -0.5]])
+def test_grpo_group_without_solve_is_zero(rewards):
+    group = _make_group(rewards=rewards, completion_lengths=[10] * len(rewards))
+    assert _grpo(group) == pytest.approx([0.0] * len(rewards))
+    assert _grpo(group, length_penalty=CostLengthPenaltyConfig(weight=5e-3)) == pytest.approx([0.0] * len(rewards))
+
+
+def test_grpo_group_with_solve_keeps_violation_signal():
+    advs = _grpo(_make_group(rewards=[1.0, 0.0, -1.0, -1.0], completion_lengths=[10] * 4))
+    assert advs == pytest.approx([1.25, 0.25, -0.75, -0.75])
+
+
 def test_grpo_length_weighted_baseline():
     # L = [10 + 20 (two turns, observation excluded), 10]: b = (30 * 1 + 10 * 0) / 40 = 0.75
     group = [
@@ -256,7 +268,7 @@ def test_cost_penalty_charges_each_rollout_its_own_cost():
     off = CostLengthPenaltyConfig(weight=0.0)
     assert _grpo(group(), length_penalty=off) == pytest.approx(_grpo(group()), abs=1e-6)
 
-    # a group where every rollout failed is not charged
+    # a group where every rollout failed gets zero advantage
     all_failed = [_make_episode(0.0, 10), _make_episode(0.0, 40)]
     assert _grpo(all_failed, length_penalty=cfg) == pytest.approx([0.0, 0.0])
 

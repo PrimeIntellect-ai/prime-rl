@@ -60,7 +60,8 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
-    length-shaped); action tokens feed the ``rl`` loss."""
+    length-shaped); action tokens feed the ``rl`` loss. A group with no positive
+    reward gets zero advantage."""
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
@@ -76,9 +77,14 @@ class GRPOAlgorithm(Algorithm):
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        if not (rewards > 0).any():
+            # Without a solve there is no positive anchor: centering would push failures up only for
+            # beating lower-scored rollouts (e.g. turn-cap violations), so the group gets no credit.
+            for trace in traces:
+                assign_advantage(trace, 0.0)
+            return
         length_penalty = self.length_penalty
-        if length_penalty is None or not (rewards > 0).any():
-            # A group where every rollout failed has no success to keep, so it is not charged for length.
+        if length_penalty is None:
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
