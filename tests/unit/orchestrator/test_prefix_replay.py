@@ -1,0 +1,433 @@
+"""Unit tests for rollout prefix replay."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+import verifiers.v1 as vf
+from pydantic import ValidationError
+
+from prime_rl.configs.orchestrator import CurriculumConfig, OrchestratorConfig, PrefixReplayConfig
+from prime_rl.env.fork import (
+    FORK_DEPTH_KEY,
+    FORK_POINTS_KEY,
+    ForkPoint,
+    current_fork_point,
+    emit_fork_point,
+    extract_fork_points,
+    fork_point_scope,
+    mask_prefix_nodes,
+)
+from prime_rl.env.heads import EpisodeHead, TaskHead, TraceHead, trace_head
+from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
+from prime_rl.orchestrator.train_source import TrainSource
+from prime_rl.orchestrator.trajectories import trainable_token_layout
+
+
+def _make_task(key: str) -> vf.Task:
+    task = MagicMock(spec=vf.Task)
+    task.key = key
+    task.hash = f"hash-{key}"
+    task.data = SimpleNamespace(idx=key)
+    return task
+
+
+def _make_episode(
+    env_name: str,
+    group_id: str,
+    reward: float,
+    fork_points: list[ForkPoint] | None = None,
+    fork_depth: int = 0,
+    ep_id: str = "ep-1",
+) -> EpisodeHead:
+    info: dict = {}
+    if fork_points:
+        info[FORK_POINTS_KEY] = [fp.model_dump(mode="json", exclude_none=True) for fp in fork_points]
+    if fork_depth:
+        info[FORK_DEPTH_KEY] = fork_depth
+    trace = TraceHead(
+        id=f"trace-{ep_id}",
+        task=TaskHead(type="test", key="k"),
+        reward=reward,
+        ok=True,
+        is_completed=True,
+        info=info,
+    )
+    return EpisodeHead(
+        id=ep_id,
+        env=vf.EnvInfo(name=env_name),
+        task=TaskHead(type="test", key="k"),
+        group=vf.GroupInfo(id=group_id),
+        ok=True,
+        traces=[trace],
+    )
+
+
+def _make_real_trace(num_nodes: int = 4, tokens_per_node: int = 3) -> vf.Trace:
+    """Build a minimal real verifiers Trace with sampled nodes for loss-masking tests."""
+    nodes: list[vf.MessageNode] = []
+    for i in range(num_nodes):
+        node = vf.MessageNode(
+            parent=i - 1 if i > 0 else None,
+            message={"role": "assistant" if i % 2 else "user", "content": f"msg-{i}"},
+            token_ids=np.arange(tokens_per_node, dtype=np.int64),
+            mask=np.ones(tokens_per_node, dtype=bool),
+            logprobs=np.zeros(tokens_per_node, dtype=np.float32),
+            sampled=True,
+        )
+        nodes.append(node)
+    branch = vf.Branch(index=0, nodes=nodes, trainable=True)
+    return vf.Trace(
+        id="t1",
+        task=vf.TraceTask(type="test", key="k1", data={}),
+        agent=vf.AgentInfo(config={}),
+        nodes=nodes,
+        branches=[branch],
+        ok=True,
+        is_completed=True,
+    )
+
+
+# ── Config tests ──────────────────────────────────────────────────────────────
+
+
+def test_prefix_replay_config_defaults_and_bounds():
+    cfg = PrefixReplayConfig()
+    assert cfg.ratio == 0.0
+    assert cfg.fork_tag is None
+
+    cfg2 = PrefixReplayConfig(ratio=0.25, fork_tag="post_compaction")
+    assert cfg2.ratio == 0.25
+    assert cfg2.fork_tag == "post_compaction"
+
+    with pytest.raises(ValidationError):
+        PrefixReplayConfig(ratio=-0.1)
+    with pytest.raises(ValidationError):
+        PrefixReplayConfig(ratio=1.1)
+
+    orch = OrchestratorConfig(renderer={"name": "default"})
+    assert orch.prefix_replay.ratio == 0.0
+    assert orch.prefix_replay.fork_tag is None
+
+
+# ── ForkPoint & loss masking tests ────────────────────────────────────────────
+
+
+def test_emit_extract_and_context_scope():
+    info: dict = {}
+    fp = ForkPoint(
+        messages=[{"role": "user", "content": "Are you sure? Check your work."}],
+        checkpoint_id="ckpt-1",
+        tag="end_of_rollout",
+        metadata={"turn": 5},
+    )
+    emit_fork_point(info, fp)
+    parsed = extract_fork_points(info)
+    assert len(parsed) == 1
+    assert parsed[0] == fp
+
+    assert current_fork_point() is None
+    with fork_point_scope(fp):
+        assert current_fork_point() == fp
+    assert current_fork_point() is None
+
+
+def test_trace_head_preserves_fork_points_and_depth():
+    trace = _make_real_trace(num_nodes=2, tokens_per_node=3)
+    fp = ForkPoint(checkpoint_id="snap-1", tag="post_compaction")
+    emit_fork_point(trace, fp)
+    trace.info[FORK_DEPTH_KEY] = 1
+
+    head = trace_head(trace)
+    assert extract_fork_points(head.info) == [fp]
+    assert head.info[FORK_DEPTH_KEY] == 1
+
+
+def test_mask_prefix_nodes_zeros_only_prefix_tokens():
+    trace = _make_real_trace(num_nodes=4, tokens_per_node=3)
+    ep = vf.Episode(id="ep-1", task=vf.TraceTask(type="test", key="k1", data={}), traces=[trace], ok=True)
+
+    # Before masking: all 4 nodes (12 tokens) are trainable.
+    assert trainable_token_layout(trace) == {0: [3, 3, 3, 3]}
+
+    # Mask the first 2 nodes (prefix).
+    mask_prefix_nodes(ep, prefix_nodes=2)
+
+    assert not np.any(trace.nodes[0].mask)
+    assert not np.any(trace.nodes[1].mask)
+    assert trace.nodes[0].sampled is False
+    assert trace.nodes[1].sampled is False
+
+    assert np.all(trace.nodes[2].mask)
+    assert np.all(trace.nodes[3].mask)
+    assert trace.nodes[2].sampled is True
+    assert trace.nodes[3].sampled is True
+
+    # Only the 2 post-fork nodes contribute trainable tokens.
+    assert trainable_token_layout(trace) == {0: [3, 3]}
+
+
+# ── PrefixReplayPool selection & GC tests ─────────────────────────────────────
+
+
+def test_pool_disabled_stages_nothing_and_cleans_up_snapshots():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.0))
+    fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/r1.restore")
+    group = [
+        _make_episode("env", "g1", 0.0, [fp], ep_id="e1"),
+        _make_episode("env", "g1", 1.0, [], ep_id="e2"),
+    ]
+    pool.record_group("env", _make_task("t1"), 2, group)
+    cleanup = pool.advance_step(step=1, num_groups=4)
+    assert pool.pop_next() is None
+    assert pool.metrics() == {}
+    assert len(cleanup) == 1
+    assert cleanup[0].snapshots == [{"id": "s1"}]
+    assert cleanup[0].restore_paths == ["/tmp/r1.restore"]
+
+
+def test_pool_skips_all_one_and_enforces_max_fork_depth():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5))
+
+    # All-1 group -> skipped, snapshot queued for cleanup.
+    fp_one = ForkPoint(snapshot={"id": "s_all1"})
+    pool.record_group(
+        "env",
+        _make_task("t_all1"),
+        2,
+        [
+            _make_episode("env", "g1", 1.0, [fp_one], ep_id="e1"),
+            _make_episode("env", "g1", 1.0, [], ep_id="e2"),
+        ],
+    )
+
+    # Forked group (depth=1) -> skipped (no recursive forking), snapshot cleaned up.
+    fp_d1 = ForkPoint(snapshot={"id": "s_d1"})
+    pool.record_group(
+        "env",
+        _make_task("t_d1"),
+        2,
+        [
+            _make_episode("env", "g2", 0.0, [fp_d1], fork_depth=1, ep_id="e3"),
+            _make_episode("env", "g2", 1.0, [], fork_depth=1, ep_id="e4"),
+        ],
+        fork_depth=1,
+    )
+
+    cleanup = pool.advance_step(step=1, num_groups=4)
+    assert pool.pop_next() is None
+    snap_ids = {s["id"] for item in cleanup for s in item.snapshots}
+    assert snap_ids == {"s_all1", "s_d1"}
+
+
+def test_pool_prioritizes_mixed_and_backfills_from_all_zero():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5), seed=0)
+
+    # 1 mixed group (r = 0.5) and 2 all-0 groups.
+    fp_m = ForkPoint(checkpoint_id="c_mixed", snapshot={"id": "s_m"})
+    fp_z1 = ForkPoint(checkpoint_id="c_z1", snapshot={"id": "s_z1"})
+    fp_z2 = ForkPoint(checkpoint_id="c_z2", snapshot={"id": "s_z2"})
+
+    pool.record_group(
+        "env",
+        _make_task("mixed"),
+        2,
+        [_make_episode("env", "gm", 1.0, [fp_m], ep_id="e1"), _make_episode("env", "gm", 0.0, [], ep_id="e2")],
+    )
+    pool.record_group(
+        "env",
+        _make_task("z1"),
+        2,
+        [_make_episode("env", "gz1", 0.0, [fp_z1], ep_id="e3"), _make_episode("env", "gz1", 0.0, [], ep_id="e4")],
+    )
+    pool.record_group(
+        "env",
+        _make_task("z2"),
+        2,
+        [_make_episode("env", "gz2", 0.0, [fp_z2], ep_id="e5"), _make_episode("env", "gz2", 0.0, [], ep_id="e6")],
+    )
+
+    # num_groups = 4, ratio = 0.5 -> K = 2: 1 mixed + 1 all-zero backfill, 1 all-zero pruned.
+    cleanup = pool.advance_step(step=1, num_groups=4)
+    selected = []
+    while (f := pool.pop_next()) is not None:
+        selected.append(f)
+
+    assert len(selected) == 2
+    assert selected[0].task.key == "mixed"
+    assert selected[0].from_backfill is False
+    assert selected[1].task.key in {"z1", "z2"}
+    assert selected[1].from_backfill is True
+
+    # Exactly the unselected all-0 group's snapshot was pruned.
+    pruned_ids = {s["id"] for item in cleanup for s in item.snapshots}
+    kept_zero = selected[1].fork_point.snapshot["id"]
+    assert pruned_ids == ({"s_z1", "s_z2"} - {kept_zero})
+
+
+def test_pool_deduplicates_per_example_and_filters_by_tag():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0, fork_tag="post_compaction"), seed=0)
+
+    # Same example key twice: one with r=0.25 (var=0.1875), one with r=0.5 (var=0.25).
+    fp_low = ForkPoint(tag="post_compaction", snapshot={"id": "s_low"})
+    fp_high = ForkPoint(tag="post_compaction", snapshot={"id": "s_high"})
+    fp_wrong_tag = ForkPoint(tag="end_of_rollout", snapshot={"id": "s_wrong"})
+
+    pool.record_group(
+        "env",
+        _make_task("dup"),
+        4,
+        [
+            _make_episode("env", "g1", 1.0, [fp_low], ep_id="e1"),
+            _make_episode("env", "g1", 0.0, [fp_wrong_tag], ep_id="e2"),
+            _make_episode("env", "g1", 0.0, [], ep_id="e3"),
+            _make_episode("env", "g1", 0.0, [], ep_id="e4"),
+        ],
+    )
+    pool.record_group(
+        "env",
+        _make_task("dup"),
+        2,
+        [
+            _make_episode("env", "g2", 1.0, [fp_high], ep_id="e5"),
+            _make_episode("env", "g2", 0.0, [], ep_id="e6"),
+        ],
+    )
+
+    cleanup = pool.advance_step(step=1, num_groups=4)
+    chosen = pool.pop_next()
+    assert chosen is not None
+    assert chosen.fork_point.snapshot == {"id": "s_high"}
+    assert pool.pop_next() is None
+
+    pruned_ids = {s["id"] for item in cleanup for s in item.snapshots}
+    assert pruned_ids == {"s_low", "s_wrong"}
+
+
+def test_pool_samples_uniformly_including_succeeded_rollouts():
+    """In mixed groups, both succeeded and failed rollouts with fork points can be selected."""
+    picked_tags: set[str] = set()
+    for seed in range(20):
+        pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=seed)
+        fp_pass = ForkPoint(checkpoint_id="pass", metadata={"outcome": "pass"})
+        fp_fail = ForkPoint(checkpoint_id="fail", metadata={"outcome": "fail"})
+        pool.record_group(
+            "env",
+            _make_task("t1"),
+            2,
+            [
+                _make_episode("env", "g1", 1.0, [fp_pass], ep_id="e1"),
+                _make_episode("env", "g1", 0.0, [fp_fail], ep_id="e2"),
+            ],
+        )
+        pool.advance_step(step=1, num_groups=1)
+        chosen = pool.pop_next()
+        assert chosen is not None
+        picked_tags.add(chosen.fork_point.checkpoint_id)
+    assert picked_tags == {"pass", "fail"}
+
+
+def test_pool_checkpoint_gc_lifecycle():
+    """Selected snapshot stays live until group closes; un-dispatched expires on next step."""
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    fp1 = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/s1.restore")
+    fp2 = ForkPoint(snapshot={"id": "s2"}, restore_path="/tmp/s2.restore")
+
+    pool.record_group(
+        "env",
+        _make_task("t1"),
+        2,
+        [_make_episode("env", "g1", 1.0, [fp1], ep_id="e1"), _make_episode("env", "g1", 0.0, [], ep_id="e2")],
+    )
+    pool.record_group(
+        "env",
+        _make_task("t2"),
+        2,
+        [_make_episode("env", "g2", 1.0, [fp2], ep_id="e3"), _make_episode("env", "g2", 0.0, [], ep_id="e4")],
+    )
+
+    # Both selected for step 1; nothing pruned yet.
+    assert pool.advance_step(step=1, num_groups=2) == []
+
+    # Dispatch only the first one; leave the second one queued.
+    first = pool.pop_next()
+    assert first is not None
+    pool.mark_dispatched("fork-gid-1", first)
+    first_snap_id = first.fork_point.snapshot["id"]
+    other_snap_id = "s2" if first_snap_id == "s1" else "s1"
+
+    # Advancing to step 2 expires the un-dispatched second fork, while first stays in_use!
+    expired_cleanup = pool.advance_step(step=2, num_groups=2)
+    assert {s["id"] for item in expired_cleanup for s in item.snapshots} == {other_snap_id}
+
+    # Closing fork-gid-1 finally releases the first snapshot.
+    released_cleanup = pool.release_groups(["fork-gid-1"])
+    assert {s["id"] for item in released_cleanup for s in item.snapshots} == {first_snap_id}
+
+
+# ── TrainSource integration test ──────────────────────────────────────────────
+
+
+def test_train_source_dispatches_forked_groups_then_backfills_fresh():
+    tasks = [_make_task(f"k{i}") for i in range(4)]
+    env = MagicMock()
+    env.name = "test_env"
+    env.tasks = tasks
+    env.num_tasks = len(tasks)
+    env.config = SimpleNamespace(
+        ratio=1.0,
+        group_size=2,
+        curriculum=CurriculumConfig(),
+    )
+
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5), seed=0)
+    source = TrainSource([env], prefix_replay=pool)
+
+    # Step 0: draw 2 fresh groups; one emits a fork point with mixed rewards.
+    req0 = source.next_task(step=0)
+    assert req0.fork_point is None
+    assert req0.fork_depth == 0
+
+    fp = ForkPoint(
+        messages=[{"role": "user", "content": "Are you sure?"}],
+        snapshot={"id": "snap-step0"},
+        restore_path="/tmp/snap-step0.restore",
+        tag="end_of_rollout",
+    )
+    group0 = [
+        _make_episode("test_env", req0.group_id, 1.0, [fp], ep_id="e1"),
+        _make_episode("test_env", req0.group_id, 0.0, [], ep_id="e2"),
+    ]
+    source.on_result(group0)
+    source.close_groups([req0.group_id])
+
+    # Step transition 0 -> 1: ratio=0.5, num_groups=2 -> K=1 forked group queued.
+    cleanup0 = pool.advance_step(step=1, num_groups=2)
+    assert cleanup0 == []
+
+    # Step 1: first draw is the forked group; second draw backfills a fresh task.
+    fork_req = source.next_task(step=1)
+    assert fork_req.fork_depth == 1
+    assert fork_req.fork_point is not None
+    assert fork_req.fork_point["restore_path"] == "/tmp/snap-step0.restore"
+    assert fork_req.task.key == req0.task.key
+
+    fresh_req = source.next_task(step=1)
+    assert fresh_req.fork_depth == 0
+    assert fresh_req.fork_point is None
+
+    # Closing the forked group releases its checkpoint into drain_replay_cleanup().
+    source.close_groups([fork_req.group_id])
+    released = source.drain_replay_cleanup()
+    assert len(released) == 1
+    assert released[0].snapshots == [{"id": "snap-step0"}]
+    assert released[0].restore_paths == ["/tmp/snap-step0.restore"]
+
+    # Metrics report prefix_replay/* keys.
+    m = source.metrics()
+    assert m["prefix_replay/candidates"] == 1.0
+    assert m["prefix_replay/selected"] == 1.0
+    assert m["prefix_replay/dispatched"] == 1.0

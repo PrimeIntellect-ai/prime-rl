@@ -497,6 +497,16 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
+class PrefixReplayConfig(BaseConfig):
+    ratio: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
+    """Fraction of each step's task groups to fork from previous-step rollouts that emitted a fork point.
+    ``0.0`` disables prefix replay."""
+
+    fork_tag: str | None = None
+    """Optional fork-point tag filter (e.g. ``"post_compaction"`` or ``"end_of_rollout"``).
+    When ``None``, any emitted fork point is eligible."""
+
+
 class OrchestratorConfig(BaseConfig):
     model: ModelConfig = ModelConfig()
     """The model being trained: its model fields plus the client of the live
@@ -564,6 +574,9 @@ class OrchestratorConfig(BaseConfig):
 
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
+
+    prefix_replay: PrefixReplayConfig = PrefixReplayConfig()
+    """Rollout prefix replay from previous-step fork points (``[orchestrator.prefix_replay]``)."""
 
     gc: GCConfig | None = GCConfig()
     """Garbage collection config. Freezes the startup heap, turns off automatic full collections (each one holds the GIL and stalls the event loop for as long as it takes to walk every held episode) and runs one every N steps instead. Young collections still run. Set to null to use Python's default GC behavior."""

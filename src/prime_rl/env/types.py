@@ -1,4 +1,4 @@
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 from verifiers.v1.configs.client import ClientConfig
@@ -97,6 +97,10 @@ class RunRequest(BaseRequest):
     restore: str | None = None
     """Path of a restore file a `save` wrote: the run continues that rollout instead
     of starting the task. A file the worker cannot read starts the task over."""
+    fork_point: dict[str, Any] | None = None
+    """Optional serialized `ForkPoint` for rollout prefix replay."""
+    fork_depth: int = 0
+    """How many times this rollout was forked (0 = fresh task)."""
 
 
 class SaveRequest(BaseRequest):

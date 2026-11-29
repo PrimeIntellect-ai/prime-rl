@@ -75,6 +75,7 @@ from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.metrics import TrainEpisodes, dispatch_failure_metrics
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
+from prime_rl.orchestrator.prefix_replay import CleanupItem, PrefixReplayPool
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
@@ -209,6 +210,7 @@ class Orchestrator:
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
+        self.prefix_replay = PrefixReplayPool(config.prefix_replay)
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
@@ -347,7 +349,7 @@ class Orchestrator:
                 if not (self.ckpt_manager.get_ckpt_path(step) / "progress.pt").is_file():
                     ledger.record(step, [])
             await self.sweep_snapshots()
-        self.train_source = TrainSource(self.train_envs)
+        self.train_source = TrainSource(self.train_envs, prefix_replay=self.prefix_replay)
         open_work = None
         if self.resume_step is not None:
             open_work = self.ckpt_manager.load(
@@ -842,6 +844,14 @@ class Orchestrator:
                 self.apply_config_update()
                 self.shipped_state = (step, build_state(self.progress, self.train_source, self.config_state()))
                 self.apply_control()
+            # Advance the 1-step prefix replay pool for the next step and discard unselected checkpoints.
+            if self.train_envs is not None:
+                min_group_size = min(env.config.group_size for env in self.train_envs)
+                num_groups = max(1, config.batch_size // min_group_size)
+                replay_cleanup = self.prefix_replay.advance_step(self.progress.step, num_groups)
+                replay_cleanup.extend(self.train_source.drain_replay_cleanup())
+                if replay_cleanup:
+                    await self.cleanup_prefix_replay(replay_cleanup)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
             save_ckpt_time = await self.maybe_save_ckpt(step)
 
@@ -1395,6 +1405,23 @@ class Orchestrator:
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
 
+    async def cleanup_prefix_replay(self, items: list[CleanupItem]) -> None:
+        """Unlink local restore files and discard sandbox snapshots no longer needed by prefix replay."""
+        for item in items:
+            for path in item.restore_paths:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError as exc:
+                    get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
+            if item.snapshots and self.train_envs is not None:
+                try:
+                    env = self.train_envs.get(item.env_name)
+                    await env.discard(item.snapshots)
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not interrupt training
+                    get_logger().warning(
+                        f"Failed to discard {len(item.snapshots)} prefix-replay snapshot(s) for {item.env_name}: {exc!r}"
+                    )
+
     async def sweep_snapshots(self, final: bool = False) -> None:
         """Delete the box snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
@@ -1583,6 +1610,12 @@ class Orchestrator:
                 await finish_ckpt()
             if clean_exit and self.saves_rollouts:
                 await self.sweep_snapshots(final=True)
+            if self.train_envs is not None:
+                replay_cleanup = self.prefix_replay.drain_all()
+                if self.train_source is not None:
+                    replay_cleanup.extend(self.train_source.drain_replay_cleanup())
+                if replay_cleanup:
+                    await self.cleanup_prefix_replay(replay_cleanup)
             if self.periodic_logger is not None:
                 await self.periodic_logger.stop()
             if self.lag_task is not None:

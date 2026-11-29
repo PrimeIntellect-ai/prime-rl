@@ -580,6 +580,8 @@ class Dispatcher:
             target_episodes=rollouts,
             policy_version_at_start=self.policy.version,
             group_id=uuid.UUID(request.group_id) if request.group_id else None,
+            fork_point=request.fork_point,
+            fork_depth=request.fork_depth,
         )
 
     async def schedule_group_episode(self, group_id: uuid.UUID, group: GroupState, resumed: bool = False) -> bool:
@@ -666,8 +668,14 @@ class Dispatcher:
                     record=record,
                     live=live_traces,
                     group_id=str(group_id),
-                    restore=restore.path if restore is not None else None,
+                    restore=(
+                        restore.path
+                        if restore is not None
+                        else (group.fork_point.get("restore_path") if group.fork_point is not None else None)
+                    ),
                     request_id=meta.dispatch_id,
+                    fork_point=group.fork_point,
+                    fork_depth=group.fork_depth,
                 )
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
