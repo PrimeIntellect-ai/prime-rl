@@ -31,6 +31,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import fmean
 
@@ -152,7 +153,7 @@ def trainer(args: argparse.Namespace) -> None:
     setup_logger("info")
     setup_torch_distributed()
     torch.set_float32_matmul_precision("high")
-    config = ModelConfig(name=args.model, **({"vlm": {}} if args.vlm else {}))
+    config = ModelConfig(name=args.model, attn=args.attn, **({"vlm": {}} if args.vlm else {}))
     resolve_ep(config)
     tokenizer = setup_tokenizer(TokenizerConfig(name=args.model), args.model)
     processor = setup_processor(config) if args.vlm else None
@@ -192,35 +193,39 @@ def trainer(args: argparse.Namespace) -> None:
     torch.distributed.destroy_process_group()
 
 
+def ask(url: str, row: dict) -> dict:
+    """One record's answers from vLLM's ``/v1/systemone``."""
+    questions = json.loads(row["questions"])
+    body = {"state": json.loads(row["state"]), "questions": questions}
+    if row.get("images"):
+        body["images"] = json.loads(row["images"])
+    request = urllib.request.Request(
+        url.rstrip("/") + "/v1/systemone", json.dumps(body).encode(), {"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=600) as response:
+            response = json.load(response)
+    except urllib.error.HTTPError as error:
+        # 400 refuses the record; anything else is a broken server
+        if error.code != 400:
+            raise
+        print(f"{row['id']}: {error.read().decode()}", file=sys.stderr)
+        return {"id": row["id"], "answers": None}
+    answers = {}
+    for key, definition in questions.items():
+        probs = response["answers"][key]["probabilities"]
+        if definition["type"] == "noul":
+            probs = {"false": probs["no"], "true": probs["yes"]}
+        answers[key] = {"type": definition["type"], "probs": probs}
+    return {"id": row["id"], "tokens": response["usage"]["input_tokens"], "answers": answers}
+
+
 def served(args: argparse.Namespace) -> None:
-    """Each record's answers from vLLM's ``/v1/systemone``, one request at a time. The engine's port, not the router's:
-    a router that reorders a request's keys changes the prompt."""
-    results = []
-    for row in read_jsonl(args.records):
-        questions = json.loads(row["questions"])
-        body = {"state": json.loads(row["state"]), "questions": questions}
-        if row.get("images"):
-            body["images"] = json.loads(row["images"])
-        request = urllib.request.Request(
-            args.url.rstrip("/") + "/v1/systemone", json.dumps(body).encode(), {"Content-Type": "application/json"}
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=600) as response:
-                response = json.load(response)
-        except urllib.error.HTTPError as error:
-            # 400 refuses the record; anything else is a broken server
-            if error.code != 400:
-                raise
-            print(f"{row['id']}: {error.read().decode()}", file=sys.stderr)
-            results.append({"id": row["id"], "answers": None})
-            continue
-        answers = {}
-        for key, definition in questions.items():
-            probs = response["answers"][key]["probabilities"]
-            if definition["type"] == "noul":
-                probs = {"false": probs["no"], "true": probs["yes"]}
-            answers[key] = {"type": definition["type"], "probs": probs}
-        results.append({"id": row["id"], "tokens": response["usage"]["input_tokens"], "answers": answers})
+    """Each record's answers from vLLM's ``/v1/systemone``, ``--concurrency`` requests at a time. The engine's port, not
+    the router's: a router that reorders a request's keys changes the prompt."""
+    rows = read_jsonl(args.records)
+    with ThreadPoolExecutor(args.concurrency) as pool:
+        results = list(pool.map(lambda row: ask(args.url, row), rows))
     write_jsonl(args.out, results)
 
 
@@ -352,9 +357,11 @@ def main() -> None:
     command.add_argument("--out", type=Path, required=True)
     command.add_argument("--seq-len", type=int, default=16384)
     command.add_argument("--vlm", action="store_true", help="read the records' images")
+    command.add_argument("--attn", default="auto", help="the trainer's attention kernel, e.g. flash_attention_2")
     command.set_defaults(run=trainer)
     command = commands.add_parser("served")
     command.add_argument("--url", default="http://localhost:8100", help="the engine's port, not the router's")
+    command.add_argument("--concurrency", type=int, default=1, help="requests at a time (1 is the reference)")
     command.add_argument("--records", type=Path, required=True)
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(run=served)
