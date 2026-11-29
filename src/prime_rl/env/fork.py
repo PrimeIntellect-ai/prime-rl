@@ -36,8 +36,6 @@ class ForkPoint(BaseModel):
 
     messages: list[dict[str, Any]] | None = None
     """Conversation prefix messages (e.g. post-compaction history or end-of-rollout + reflection prompt)."""
-    checkpoint_id: str | None = None
-    """Optional env-managed sandbox checkpoint or snapshot identifier."""
     snapshot: dict[str, Any] | None = None
     """Optional verifiers runtime snapshot dict so prime-rl can discard it via ``Env.discard``."""
     restore_path: str | None = None

@@ -849,7 +849,6 @@ class Orchestrator:
                 min_group_size = min(env.config.group_size for env in self.train_envs)
                 num_groups = max(1, config.batch_size // min_group_size)
                 replay_cleanup = self.prefix_replay.advance_step(self.progress.step, num_groups)
-                replay_cleanup.extend(self.train_source.drain_replay_cleanup())
                 if replay_cleanup:
                     await self.cleanup_prefix_replay(replay_cleanup)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
@@ -1612,8 +1611,6 @@ class Orchestrator:
                 await self.sweep_snapshots(final=True)
             if self.train_envs is not None:
                 replay_cleanup = self.prefix_replay.drain_all()
-                if self.train_source is not None:
-                    replay_cleanup.extend(self.train_source.drain_replay_cleanup())
                 if replay_cleanup:
                     await self.cleanup_prefix_replay(replay_cleanup)
             if self.periodic_logger is not None:

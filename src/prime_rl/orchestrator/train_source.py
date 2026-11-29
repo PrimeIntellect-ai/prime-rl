@@ -19,7 +19,7 @@ from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
-    from prime_rl.orchestrator.prefix_replay import CleanupItem, PrefixReplayPool
+    from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
 
 
 class TrainSource(Reconfigurable):
@@ -54,9 +54,8 @@ class TrainSource(Reconfigurable):
         # Group id -> (env name, task key, group size), in draw order. The size is fixed at
         # draw time, so a live group size change never resizes an open group.
         self.open_groups: dict[str, tuple[str, str, int]] = {}
-        # Group id -> (env name, task, group size, fork depth) for prefix replay staging.
-        self._group_meta: dict[str, tuple[str, vf.Task, int, int]] = {}
-        self._pending_replay_cleanup: list[CleanupItem] = []
+        # Group id -> (env name, task, group size, is_fork) for prefix replay staging.
+        self._group_meta: dict[str, tuple[str, vf.Task, int, bool]] = {}
         self.reopened: deque[tuple[str, vf.Task, int]] = deque()
 
     def reconfigure(self, update: ConfigUpdate) -> None:
@@ -67,7 +66,6 @@ class TrainSource(Reconfigurable):
 
     def next_task(self, *, step: int) -> TaskRequest:
         fork_point: dict[str, Any] | None = None
-        fork_depth = 0
         selected_fork = None
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
@@ -77,14 +75,13 @@ class TrainSource(Reconfigurable):
             task = selected_fork.task
             group_size = selected_fork.group_size
             fork_point = selected_fork.fork_point.model_dump(mode="json", exclude_none=True)
-            fork_depth = selected_fork.fork_depth
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
             group_size = self.envs_by_name[env_name].config.group_size
         group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
-        self._group_meta[group_id] = (env_name, task, group_size, fork_depth)
+        self._group_meta[group_id] = (env_name, task, group_size, selected_fork is not None)
         if selected_fork is not None and self.prefix_replay is not None:
             self.prefix_replay.mark_dispatched(group_id, selected_fork)
         return TaskRequest(
@@ -94,7 +91,6 @@ class TrainSource(Reconfigurable):
             rollouts=group_size,
             group_id=group_id,
             fork_point=fork_point,
-            fork_depth=fork_depth,
         )
 
     def group_size(self, group_id: str) -> int | None:
@@ -109,13 +105,7 @@ class TrainSource(Reconfigurable):
             self.open_groups.pop(group_id, None)
             self._group_meta.pop(group_id, None)
         if self.prefix_replay is not None and closed:
-            self._pending_replay_cleanup.extend(self.prefix_replay.release_groups(closed))
-
-    def drain_replay_cleanup(self) -> list[CleanupItem]:
-        """Drain any prefix-replay checkpoints released by closed groups."""
-        items = self._pending_replay_cleanup
-        self._pending_replay_cleanup = []
-        return items
+            self.prefix_replay.release_groups(closed)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Report a finalized group and return whether it should train."""
@@ -133,8 +123,8 @@ class TrainSource(Reconfigurable):
             group_id = group[0].group.id if group[0].group is not None else None
             meta = self._group_meta.get(group_id) if group_id is not None else None
             if meta is not None:
-                meta_env, task, group_size, fork_depth = meta
-                self.prefix_replay.record_group(meta_env, task, group_size, group, fork_depth=fork_depth)
+                meta_env, task, group_size, is_fork = meta
+                self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
         return admitted
 
     def metrics(self) -> dict[str, float]:

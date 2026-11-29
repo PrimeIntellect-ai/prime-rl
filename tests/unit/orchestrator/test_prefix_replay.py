@@ -120,9 +120,8 @@ def test_emit_extract_and_context_scope():
     info: dict = {}
     fp = ForkPoint(
         messages=[{"role": "user", "content": "Are you sure? Check your work."}],
-        checkpoint_id="ckpt-1",
         tag="end_of_rollout",
-        metadata={"turn": 5},
+        metadata={"turn": 5, "checkpoint_id": "ckpt-1"},
     )
     emit_fork_point(info, fp)
     parsed = extract_fork_points(info)
@@ -137,7 +136,7 @@ def test_emit_extract_and_context_scope():
 
 def test_trace_head_preserves_fork_points_and_depth():
     trace = _make_real_trace(num_nodes=2, tokens_per_node=3)
-    fp = ForkPoint(checkpoint_id="snap-1", tag="post_compaction")
+    fp = ForkPoint(snapshot={"id": "snap-1"}, tag="post_compaction")
     emit_fork_point(trace, fp)
     trace.info[FORK_DEPTH_KEY] = 1
 
@@ -204,7 +203,7 @@ def test_pool_skips_all_one_and_enforces_max_fork_depth():
         ],
     )
 
-    # Forked group (depth=1) -> skipped (no recursive forking), snapshot cleaned up.
+    # Forked group -> skipped (no recursive forking), snapshot cleaned up.
     fp_d1 = ForkPoint(snapshot={"id": "s_d1"})
     pool.record_group(
         "env",
@@ -214,7 +213,7 @@ def test_pool_skips_all_one_and_enforces_max_fork_depth():
             _make_episode("env", "g2", 0.0, [fp_d1], fork_depth=1, ep_id="e3"),
             _make_episode("env", "g2", 1.0, [], fork_depth=1, ep_id="e4"),
         ],
-        fork_depth=1,
+        is_fork=True,
     )
 
     cleanup = pool.advance_step(step=1, num_groups=4)
@@ -227,9 +226,9 @@ def test_pool_prioritizes_mixed_and_backfills_from_all_zero():
     pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5), seed=0)
 
     # 1 mixed group (r = 0.5) and 2 all-0 groups.
-    fp_m = ForkPoint(checkpoint_id="c_mixed", snapshot={"id": "s_m"})
-    fp_z1 = ForkPoint(checkpoint_id="c_z1", snapshot={"id": "s_z1"})
-    fp_z2 = ForkPoint(checkpoint_id="c_z2", snapshot={"id": "s_z2"})
+    fp_m = ForkPoint(snapshot={"id": "s_m"})
+    fp_z1 = ForkPoint(snapshot={"id": "s_z1"})
+    fp_z2 = ForkPoint(snapshot={"id": "s_z2"})
 
     pool.record_group(
         "env",
@@ -312,8 +311,8 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
     picked_tags: set[str] = set()
     for seed in range(20):
         pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=seed)
-        fp_pass = ForkPoint(checkpoint_id="pass", metadata={"outcome": "pass"})
-        fp_fail = ForkPoint(checkpoint_id="fail", metadata={"outcome": "fail"})
+        fp_pass = ForkPoint(metadata={"outcome": "pass"})
+        fp_fail = ForkPoint(metadata={"outcome": "fail"})
         pool.record_group(
             "env",
             _make_task("t1"),
@@ -326,7 +325,7 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
         pool.advance_step(step=1, num_groups=1)
         chosen = pool.pop_next()
         assert chosen is not None
-        picked_tags.add(chosen.fork_point.checkpoint_id)
+        picked_tags.add(chosen.fork_point.metadata["outcome"])
     assert picked_tags == {"pass", "fail"}
 
 
@@ -389,7 +388,6 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
     # Step 0: draw 2 fresh groups; one emits a fork point with mixed rewards.
     req0 = source.next_task(step=0)
     assert req0.fork_point is None
-    assert req0.fork_depth == 0
 
     fp = ForkPoint(
         messages=[{"role": "user", "content": "Are you sure?"}],
@@ -410,18 +408,16 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
 
     # Step 1: first draw is the forked group; second draw backfills a fresh task.
     fork_req = source.next_task(step=1)
-    assert fork_req.fork_depth == 1
     assert fork_req.fork_point is not None
     assert fork_req.fork_point["restore_path"] == "/tmp/snap-step0.restore"
     assert fork_req.task.key == req0.task.key
 
     fresh_req = source.next_task(step=1)
-    assert fresh_req.fork_depth == 0
     assert fresh_req.fork_point is None
 
-    # Closing the forked group releases its checkpoint into drain_replay_cleanup().
+    # Closing the forked group queues its checkpoint into pool.drain_cleanup().
     source.close_groups([fork_req.group_id])
-    released = source.drain_replay_cleanup()
+    released = pool.drain_cleanup()
     assert len(released) == 1
     assert released[0].snapshots == [{"id": "snap-step0"}]
     assert released[0].restore_paths == ["/tmp/snap-step0.restore"]

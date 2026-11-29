@@ -246,7 +246,6 @@ class EnvClient:
         restore: str | None = None,
         request_id: str | None = None,
         fork_point: dict | None = None,
-        fork_depth: int = 0,
     ) -> EpisodeHead:
         """Run one rollout; return the head of its episode, holding the episode's record
         (`EpisodeHead.take_record`) when ``record`` asks for it. The worker takes the task
@@ -270,7 +269,6 @@ class EnvClient:
                 group_id=group_id,
                 restore=restore,
                 fork_point=fork_point,
-                fork_depth=fork_depth,
             ),
             RunResponse,
             on_delta=on_delta,

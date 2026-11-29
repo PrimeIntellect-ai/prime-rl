@@ -292,7 +292,8 @@ class EnvWorker:
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
         task = self._build_task(req.task_data)
         fork_point = ForkPoint.model_validate(req.fork_point) if req.fork_point is not None else None
-        restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
+        restore_path = req.restore or (fork_point.restore_path if fork_point is not None else None)
+        restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
         prefix_nodes = 0
         if restored is not None:
             episode_id, trace = restored
@@ -324,9 +325,9 @@ class EnvWorker:
                     episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if prefix_nodes > 0:
                     mask_prefix_nodes(episode, prefix_nodes)
-                if req.fork_depth > 0:
+                if fork_point is not None:
                     for trace in episode.traces:
-                        trace.info[FORK_DEPTH_KEY] = req.fork_depth
+                        trace.info[FORK_DEPTH_KEY] = 1
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the

@@ -99,8 +99,6 @@ class RunRequest(BaseRequest):
     of starting the task. A file the worker cannot read starts the task over."""
     fork_point: dict[str, Any] | None = None
     """Optional serialized `ForkPoint` for rollout prefix replay."""
-    fork_depth: int = 0
-    """How many times this rollout was forked (0 = fresh task)."""
 
 
 class SaveRequest(BaseRequest):
