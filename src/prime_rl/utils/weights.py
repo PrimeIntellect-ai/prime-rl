@@ -1,6 +1,7 @@
 import json
 import re
 import warnings
+from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, cast
@@ -94,6 +95,53 @@ def save_state_dict(
                 f.write(content)
     else:
         save_file(state_dict, save_dir / weights_name, metadata={"format": "pt"})
+
+
+LAYER_KEY_PREFIX = re.compile(r"(?:^|\.)layers\.\d+\.")
+
+
+def convert_checkpoint_by_layer(
+    source_dir: Path, target_dir: Path, convert: Callable[[dict[str, Tensor]], dict[str, Tensor]]
+) -> None:
+    """Convert a safetensors checkpoint one layer at a time and save it to `target_dir`.
+
+    Keys group by their `layers.<i>.` prefix, and the keys outside every layer form one more group. Each group is
+    loaded, converted and saved to its own file on its own, so host memory holds about one layer, and `convert` must
+    not combine keys of different groups.
+    """
+    files_by_key: dict[str, Path] = {}
+    for path in sorted(source_dir.glob("*.safetensors")):
+        with safe_open(path, framework="pt", device="cpu") as f:
+            files_by_key.update(dict.fromkeys(f.keys(), path))
+    groups: dict[str, list[str]] = defaultdict(list)
+    for key in files_by_key:
+        match = LAYER_KEY_PREFIX.search(key)
+        groups[key[: match.end()] if match else ""].append(key)
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for index, keys in enumerate(groups.values(), start=1):
+        keys_by_file: dict[Path, list[str]] = defaultdict(list)
+        for key in keys:
+            keys_by_file[files_by_key[key]].append(key)
+        state_dict = {}
+        for path, file_keys in keys_by_file.items():
+            with safe_open(path, framework="pt", device="cpu") as f:
+                state_dict.update({key: f.get_tensor(key) for key in file_keys})
+        state_dict = convert(state_dict)
+        if not state_dict:
+            continue
+        filename = SAFE_WEIGHTS_NAME.replace(".safetensors", f"-{index:05d}-of-{len(groups):05d}.safetensors")
+        save_file(
+            {key: tensor.contiguous() for key, tensor in state_dict.items()},
+            target_dir / filename,
+            metadata={"format": "pt"},
+        )
+        weight_map.update(dict.fromkeys(state_dict, filename))
+        total_size += sum(tensor.nbytes for tensor in state_dict.values())
+    index_json = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
+    (target_dir / SAFE_WEIGHTS_INDEX_NAME).write_text(json.dumps(index_json, indent=2, sort_keys=True) + "\n")
 
 
 def convert_state_dict_to_hf(model: nn.Module, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:

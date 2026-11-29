@@ -5,6 +5,7 @@ from prime_rl.configs.trainer import ModelConfig
 from prime_rl.trainer.model import load_dcp_from_hf
 from prime_rl.trainer.models.laguna.configuration_laguna import LagunaConfig
 from prime_rl.trainer.models.laguna.modeling_laguna import LagunaForCausalLM
+from prime_rl.utils.weights import convert_checkpoint_by_layer, load_state_dict, save_state_dict
 
 
 @pytest.fixture
@@ -47,3 +48,20 @@ def test_load_dcp_from_hf_keeps_checkpoint_selection_bias(model, tmp_path, monke
 
     selection_bias = model.model.layers[1].mlp.router.selection_bias
     torch.testing.assert_close(selection_bias.cpu(), expected.to(selection_bias.dtype))
+
+
+def test_convert_checkpoint_by_layer_matches_whole_checkpoint(model, tmp_path):
+    """Converting an HF checkpoint layer by layer writes the same PrimeRL weights as converting it whole."""
+    torch.manual_seed(0)
+    state_dict = {
+        key: torch.randn(tensor.shape) for key, tensor in model.state_dict().items() if tensor.is_floating_point()
+    }
+    save_state_dict(model.convert_to_hf(state_dict), tmp_path / "hf")
+    expected = model.convert_to_prime(load_state_dict(tmp_path / "hf"))
+
+    convert_checkpoint_by_layer(tmp_path / "hf", tmp_path / "prime", model.convert_to_prime)
+
+    converted = load_state_dict(tmp_path / "prime")
+    assert converted.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert torch.equal(converted[key], tensor), key
