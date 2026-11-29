@@ -570,6 +570,27 @@ def test_a_rollout_store_keeps_pinned_files_through_deletes_and_trained_step_cle
     assert pin_payloads(store.url, "../evil", ["trained"]) == []
 
 
+def test_crediting_a_stored_blob_leaves_its_pinned_and_persisted_files_alone(tmp_path, monkeypatch):
+    """A pin and an earlier checkpoint link the blob's file: a credit writes a new file."""
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    StoreWriter(tmp_path / "store", store.url).put("t1-0", b"cut")
+    earlier = tmp_path / "ckpt_1" / "arrays"
+    assert persist_payloads(store.url, earlier, ["t1-0"]) == ["t1-0"]
+    assert pin_payloads(store.url, "step_2_ab", ["t1-0"]) == ["t1-0"]
+
+    assert store.replace("t1-0", b"credited")
+    assert store.get("t1-0") == b"credited"
+    assert (earlier / "t1-0").read_bytes() == b"cut"
+    directory = tmp_path / "ckpt_2" / "arrays"
+    assert persist_payloads(store.url, directory, ["t1-0"], pin="step_2_ab") == ["t1-0"]
+    assert (directory / "t1-0").read_bytes() == b"cut"
+    # A freed blob stays freed, and leaves no temporary file behind.
+    store.delete("t1-0")
+    assert not store.replace("t1-0", b"again")
+    assert list((tmp_path / "store" / "live").iterdir()) == []
+
+
 def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):
     import errno
     import os

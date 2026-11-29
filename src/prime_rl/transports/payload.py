@@ -374,6 +374,9 @@ class RolloutStore(PayloadServer):
         self.live.mkdir(parents=True)
         self.steps: dict[str, int] = {}
         """The step each trained blob went into."""
+        self.files = threading.Lock()
+        """Held while a blob file is replaced, deleted or moved to its trained step, so a
+        replace neither brings back a deleted blob nor writes a file a move left behind."""
         super().__init__(bind_host, url_host)
 
     def path(self, key: str) -> Path:
@@ -396,20 +399,25 @@ class RolloutStore(PayloadServer):
         tmp.rename(path)
 
     def replace(self, key: str, blob: bytes) -> bool:
-        # In place, never created: a blob unlinked after the open takes the write with it.
-        try:
-            fd = os.open(self.path(key), os.O_WRONLY | os.O_TRUNC)
-        except FileNotFoundError:
-            return False
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-        return True
+        """Rewrite a kept blob as a new file; one freed meanwhile stays freed. Never in
+        place: a pin and an earlier checkpoint link the old file and keep its bytes."""
+        self.path(key)  # Validates the key.
+        tmp = self.live / f".{key}.{uuid.uuid4().hex}.tmp"
+        tmp.write_bytes(blob)
+        with self.files:
+            path = self.path(key)
+            if path.exists():
+                tmp.replace(path)
+                return True
+        tmp.unlink(missing_ok=True)
+        return False
 
     def delete(self, key: str) -> None:
         """Free a blob that will never ship. A trained blob stays until its step is committed."""
-        path = self.path(key)
-        if path.parent == self.live:
-            path.unlink(missing_ok=True)
+        with self.files:
+            path = self.path(key)
+            if path.parent == self.live:
+                path.unlink(missing_ok=True)
 
     def persist_blob(self, key: str, path: Path, pin: str | None = None) -> bool:
         if pin is not None and link_or_copy(self.pin_dir(pin) / key, path):
@@ -443,12 +451,13 @@ class RolloutStore(PayloadServer):
                     continue
                 # Another data rank may mark the same blob, and a step trained again after a
                 # trainer restart has its blobs there already.
-                try:
-                    path.rename(step_dir / key)
-                except FileNotFoundError:
-                    continue
-                with self.lock:
-                    self.steps[key] = trained.step
+                with self.files:
+                    try:
+                        path.rename(step_dir / key)
+                    except FileNotFoundError:
+                        continue
+                    with self.lock:
+                        self.steps[key] = trained.step
         for step_dir in self.directory.glob("step_*"):
             if int(step_dir.name.removeprefix("step_")) <= trained.committed:
                 shutil.rmtree(step_dir, ignore_errors=True)
