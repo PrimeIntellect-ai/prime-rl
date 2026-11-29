@@ -112,19 +112,19 @@ class TrainSource(Reconfigurable):
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         env_name = episode_env_name(group[0])
-        admitted = self.curricula[env_name].on_result(group)
+        group_id = group[0].group.id if group[0].group is not None else None
+        meta = self._group_meta.get(group_id) if group_id is not None else None
+        is_fork = meta[3] if meta is not None else False
+        admitted = self.curricula[env_name].on_result(group, observe_sampler=not is_fork)
         if not isinstance(admitted, bool):
             raise TypeError(f"Curriculum.on_result() must return bool, got {type(admitted).__name__}")
         if admitted:
             self._admitted[env_name] += 1
         else:
             self._rejected[env_name] += 1
-        if self.prefix_replay is not None:
-            group_id = group[0].group.id if group[0].group is not None else None
-            meta = self._group_meta.get(group_id) if group_id is not None else None
-            if meta is not None:
-                meta_env, task, group_size, is_fork = meta
-                self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
+        if self.prefix_replay is not None and meta is not None:
+            meta_env, task, group_size, _ = meta
+            self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
         return admitted
 
     def metrics(self) -> dict[str, float]:

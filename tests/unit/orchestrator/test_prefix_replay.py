@@ -10,7 +10,12 @@ import pytest
 import verifiers.v1 as vf
 from pydantic import ValidationError
 
-from prime_rl.configs.orchestrator import CurriculumConfig, OrchestratorConfig, PrefixReplayConfig
+from prime_rl.configs.orchestrator import (
+    CurriculumConfig,
+    DifficultyPoolSamplerConfig,
+    OrchestratorConfig,
+    PrefixReplayConfig,
+)
 from prime_rl.env.fork import (
     FORK_DEPTH_KEY,
     FORK_POINTS_KEY,
@@ -54,6 +59,7 @@ def _make_episode(
         reward=reward,
         ok=True,
         is_completed=True,
+        num_turns=1,
         info=info,
     )
     return EpisodeHead(
@@ -427,3 +433,48 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
     assert m["prefix_replay/candidates"] == 1.0
     assert m["prefix_replay/selected"] == 1.0
     assert m["prefix_replay/dispatched"] == 1.0
+
+
+def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
+    tasks = [_make_task(f"k{i}") for i in range(4)]
+    env = MagicMock()
+    env.name = "test_env"
+    env.tasks = tasks
+    env.num_tasks = len(tasks)
+    env.config = SimpleNamespace(
+        ratio=1.0,
+        group_size=2,
+        curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig()),
+    )
+
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5), seed=0)
+    source = TrainSource([env], prefix_replay=pool)
+    sampler = source.curricula["test_env"].sampler
+
+    # Step 0: fresh group scores 0.5 -> recorded in sampler rewards.
+    req0 = source.next_task(step=0)
+    fp = ForkPoint(messages=[{"role": "user", "content": "Check your work."}])
+    fresh_group = [
+        _make_episode("test_env", req0.group_id, 1.0, [fp], ep_id="e1"),
+        _make_episode("test_env", req0.group_id, 0.0, [], ep_id="e2"),
+    ]
+    for ep in fresh_group:
+        ep.task = TaskHead(type="test", key=req0.task.key)
+    source.on_result(fresh_group)
+    source.close_groups([req0.group_id])
+    assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
+
+    # Step 1: forked group of the same task scores 1.0 -> must NOT overwrite sampler difficulty.
+    pool.advance_step(step=1, num_groups=2)
+    fork_req = source.next_task(step=1)
+    assert fork_req.fork_point is not None
+    assert fork_req.task.key == req0.task.key
+
+    forked_group = [
+        _make_episode("test_env", fork_req.group_id, 1.0, [], fork_depth=1, ep_id="e3"),
+        _make_episode("test_env", fork_req.group_id, 1.0, [], fork_depth=1, ep_id="e4"),
+    ]
+    for ep in forked_group:
+        ep.task = TaskHead(type="test", key=fork_req.task.key)
+    source.on_result(forked_group)
+    assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
