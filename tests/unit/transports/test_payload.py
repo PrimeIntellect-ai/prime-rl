@@ -34,7 +34,9 @@ from prime_rl.transports.payload import (
     materialize_micro_batches,
     payload_host,
     persist_payloads,
+    pin_payloads,
     require_rollout_store,
+    unpin_payloads,
     wait_for_deletes,
 )
 from prime_rl.utils import pathing
@@ -539,6 +541,33 @@ def test_a_rollout_store_persists_the_files_it_holds(tmp_path, monkeypatch):
     assert (directory / "t1-0").read_bytes() == b"arrays"
     # The trainer's marks still reach the store on the same port.
     require_rollout_store(store.url)
+
+
+def test_a_rollout_store_keeps_pinned_files_through_deletes_and_trained_step_cleanups(tmp_path, monkeypatch):
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    writer = StoreWriter(tmp_path / "store", store.url)
+    for key in ("trained", "dropped"):
+        writer.put(key, key.encode())
+    assert sorted(pin_payloads(store.url, "step_2_ab", ["trained", "dropped", "gone"])) == ["dropped", "trained"]
+    # The trainer trains on one and a checkpoint covers its step; the sink drops the other.
+    mark_trained([store.url], [f"{store.url}/trained"], step=3, committed=2)
+    wait_for_deletes()
+    mark_trained([store.url], [], step=4, committed=3)
+    delete_payloads([f"{store.url}/dropped"])
+    wait_for_deletes()
+    assert store.get("trained") is None and store.get("dropped") is None
+
+    directory = tmp_path / "ckpt" / "arrays"
+    assert sorted(persist_payloads(store.url, directory, ["trained", "dropped"], pin="step_2_ab")) == [
+        "dropped",
+        "trained",
+    ]
+    assert (directory / "trained").read_bytes() == b"trained"
+    unpin_payloads(store.url, "step_2_ab")
+    assert persist_payloads(store.url, tmp_path / "next", ["trained"], pin="step_2_ab") == []
+    # A pin name is a plain file name.
+    assert pin_payloads(store.url, "../evil", ["trained"]) == []
 
 
 def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):

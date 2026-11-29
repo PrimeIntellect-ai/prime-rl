@@ -134,6 +134,9 @@ class OpenEpisode:
     owned: bool = True
     """Whether this run deletes the restore point's snapshot. False for one taken over
     from another run's checkpoint (``resume.dir``), which that run still owns."""
+    dispatch_id: str | None = None
+    """The run's wire ``request_id`` when the checkpoint was cut: a restore point taken
+    after the cut finds its episode by it. None for an episode not dispatched then."""
 
 
 @dataclass

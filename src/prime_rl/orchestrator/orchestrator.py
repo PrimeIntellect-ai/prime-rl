@@ -27,7 +27,7 @@ import json
 import os
 import time
 import uuid
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,16 +52,18 @@ from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
 from prime_rl.orchestrator.ckpt import (
     ROLLOUTS_DIR,
-    batch_refs,
     build_state,
+    carry_restores,
     count_open_work,
     directory_size,
     is_train_result,
     owned_snapshots,
+    payload_refs,
     persist_arrays,
-    persist_open_work,
+    pin_arrays,
     result_env_name,
     setup_ckpt_manager,
+    unpin_arrays,
     wait_for_writer,
 )
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane
@@ -205,9 +207,17 @@ class Orchestrator:
         # Steps a pause or checkpoint saves at their barrier.
         self.control_steps: set[int] = set()
         # The last rollout checkpoint: its step, and the task that ends when it is
-        # complete (None until its writer is forked).
+        # complete (None until its open work is cut).
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
+        # The writer of its open work, which shares this process's memory until it ends.
+        self.writing: asyncio.Task | None = None
+        # Set once the save of its restore points is closed; None while no save runs.
+        self.save_closed: asyncio.Event | None = None
+        self.save_closing: asyncio.Future | None = None
+        self.closing_tasks: set[asyncio.Task] = set()
+        # Set once teardown starts: a save starting then closes at once.
+        self.stopping = False
         self.policy = Policy(version=0, model_name="")
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
@@ -904,7 +914,7 @@ class Orchestrator:
                 await asyncio.shield(self.release_future)
             # A full collection writes to every object, which would copy the memory this
             # process shares with a checkpoint writer.
-            if self.gc is not None and (self.ckpt_task is None or self.ckpt_task.done()):
+            if self.gc is not None and (self.writing is None or self.writing.done()):
                 self.gc.run(step)
             payload = (batch.samples, batch.cohort.episodes, effective_episodes)
             self.release_future = asyncio.get_running_loop().run_in_executor(None, release_and_trim, *payload)
@@ -1163,7 +1173,9 @@ class Orchestrator:
 
         With ``ckpt.rollouts`` the step is saved with its rollouts at the publish barrier of its
         weights (``checkpoint_rollouts``). A request that arrives after that barrier saves the
-        state as of shipping, without rollouts, unless the barrier already saved the step."""
+        state as of shipping, without rollouts, unless the barrier already saved the step. One
+        that arrives while that checkpoint is being completed closes the save of its restore
+        points and is saved once the checkpoint is complete."""
         if self.shipped_state is None:
             return
         step, state = self.shipped_state
@@ -1178,6 +1190,11 @@ class Orchestrator:
         if self.ckpt_step == step:
             if self.ckpt_task is None or not self.ckpt_task.done():
                 self.control_steps.add(step)
+                # A paused trainer publishes no further weights, so the save of the
+                # restore points closes now instead of at the next barrier.
+                task = asyncio.ensure_future(self.close_rollout_save())
+                self.closing_tasks.add(task)
+                task.add_done_callback(self.closing_tasks.discard)
                 return
             if self.ckpt_task.exception() is None:
                 self.controller.mark_saved(step)
@@ -1199,50 +1216,64 @@ class Orchestrator:
         return bool(interval and step % interval == 0) or step in self.control_steps
 
     async def checkpoint_rollouts(self, step: int) -> None:
-        """Watcher hook at the publish barrier of v{step}: save ``step`` with the pipeline
-        as it is now. Nothing is dispatched during the barrier and the trainer waits in
-        its broadcast, so every token sampled so far used v{step - 1} or older, and a
-        run that resumes from ``step`` continues exactly this pipeline with v{step}.
+        """Watcher hook at the publish barrier of v{step}: close the save of the
+        checkpoint before, then save ``step`` with the pipeline as it is now. Nothing is
+        dispatched during the barrier and the trainer waits in its broadcast, so every
+        token sampled so far used v{step - 1} or older, and a run that resumes from
+        ``step`` continues exactly this pipeline with v{step}.
 
-        The env workers first take a memory checkpoint of each running train rollout.
-        Then, with the sink locked, progress, train source, configs and open work are
-        read at one instant, and the saved rollouts go on. The training arrays of the
-        cut batch are written next, since the trainer frees them once it took the
-        batch. The hook returns there, so the trainer's broadcast completes.
-        ``ckpt_task`` then writes the other training arrays of the open work. It keeps
-        the sink locked meanwhile, so the sink deletes none of them. Last, it forks a
-        writer that gets the rest to disk. The checkpoint is complete when
-        ``ckpt_task`` ends."""
+        The hook cuts the open work at one instant and pins the training arrays it
+        references, so that neither the trainer nor the sink frees them before they are
+        written (``write_rollout_ckpt``). Then it returns, and the broadcast completes.
+        Each rollout in flight at the cut takes its memory checkpoint afterwards, held
+        only while it is taken, until the barrier of v{step + 1} closes the save
+        (``save_listed``): every token a restore point holds used v{step} or older, the
+        policy a resumed run serves. A rollout without a restore point by then starts
+        over on resume. The checkpoint is complete when ``ckpt_task`` ends.
+
+        A step that a pause or checkpoint request saves keeps today's order, while the
+        trainer waits: every running rollout takes its memory checkpoint and waits at
+        it, then the open work is cut, then they go on (``save_inflight``)."""
         if not self.saves_rollouts:
             return
+        await self.close_rollout_save()
         if self.controller is not None:
             self.apply_control()
         self.barrier_step = step
         if not self.rollout_ckpt_due(step):
             return
         if self.ckpt_task is not None:
-            # One writer at a time; a failed one fails the run here.
+            # One checkpoint at a time; a failed one fails the run here.
             await self.ckpt_task
+        held = step in self.control_steps
         self.ckpt_step, self.ckpt_task = step, None
         get_logger().info(f"Saving checkpoint at step {step} with its rollouts")
         rollouts = (self.ckpt_manager.get_ckpt_path(step) / ROLLOUTS_DIR).resolve()
+        start = time.perf_counter()
         await asyncio.to_thread(self.ckpt_manager.clear, step)
 
-        start = time.perf_counter()
         try:
-            restores = await self.save_inflight(rollouts)
-            # In the ledger from the moment this run owns them: if the orchestrator dies
-            # before the writer finishes, this step has no progress.pt, and a resume
-            # deletes its snapshots.
-            self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
-            seconds = {"save": time.perf_counter() - start}
-            recorded = asyncio.get_running_loop().create_future()
+            restores = await self.save_inflight(rollouts) if held else {}
+            seconds = {"save": time.perf_counter() - start} if held else {}
+            if held:
+                # In the ledger from the moment this run owns them: if the orchestrator
+                # dies before the checkpoint is complete, this step has no progress.pt,
+                # and a resume deletes its snapshots.
+                self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
+            cut, returned = asyncio.get_running_loop().create_future(), asyncio.get_running_loop().create_future()
             self.ckpt_task = asyncio.create_task(
-                self.write_rollout_ckpt(step, rollouts, restores, seconds, recorded), name="rollout_ckpt"
+                self.write_rollout_ckpt(step, rollouts, restores, held, start, seconds, cut, returned),
+                name="rollout_ckpt",
             )
-            await asyncio.shield(recorded)
+            try:
+                await asyncio.shield(cut)
+            finally:
+                returned.set_result(None)
         except BaseException:
-            await asyncio.shield(asyncio.gather(*(env.release() for env in self.train_envs), return_exceptions=True))
+            if held:
+                await asyncio.shield(
+                    asyncio.gather(*(env.release() for env in self.train_envs), return_exceptions=True)
+                )
             raise
 
     async def write_rollout_ckpt(
@@ -1250,50 +1281,100 @@ class Orchestrator:
         step: int,
         rollouts: Path,
         restores: dict[str, RestoreRef],
+        held: bool,
+        start: float,
         seconds: dict[str, float],
-        recorded: asyncio.Future[None],
+        cut: asyncio.Future[None],
+        returned: asyncio.Future[None],
     ) -> None:
-        """Record the pipeline for ``step``'s rollout checkpoint and let the saved
-        rollouts go on. Set ``recorded``, then write the checkpoint
-        (``finish_rollout_ckpt``)."""
+        """Cut the open work of ``step``'s rollout checkpoint, pin its training arrays,
+        and set ``cut``. With the sink still locked, fork the writer of the open work once
+        the hook has ``returned``: the barrier does not wait for the fork, and the
+        episodes change once the sink takes results again. Then write the arrays, take
+        the restore points unless the rollouts waited at theirs (``held``), and complete
+        the checkpoint."""
+        pin = f"step_{step}_{uuid.uuid4().hex[:8]}"
+        refs: dict[str, set[str]] = {}
         try:
             async with self.sink_lock:
                 locked = time.perf_counter()
                 work = self.open_work(restores)
                 state = build_state(self.progress, self.train_source, self.config_state())
                 snapshotted = time.perf_counter()
-                # The saved rollouts wait at their restore points until here: each one
-                # is either in the open work with its restore point, or finished before.
-                await asyncio.gather(*(env.release() for env in self.train_envs))
-                # The trainer takes the cut batch once its broadcast completes. It frees
-                # the batch's arrays after it fetched them, so they go to the checkpoint
-                # first.
-                batch = batch_refs(work)
-                persisted = await persist_arrays(batch, rollouts)
-                recorded.set_result(None)
-                # Under the lock, so the sink deletes none of the other arrays meanwhile.
-                needed, rest = await persist_open_work(work, rollouts, skip=batch)
-                needed, persisted = needed + sum(map(len, batch.values())), persisted + rest
-                forked = time.perf_counter()
-                pid = self.ckpt_manager.fork_writer(state, work, step, freeze=self.gc is None)
+                if held:
+                    # The saved rollouts wait at their restore points until here: each
+                    # one is either in the open work with its restore point, or finished
+                    # before.
+                    await asyncio.gather(*(env.release() for env in self.train_envs))
+                # Before the trainer takes the cut batch, whose arrays it frees once it
+                # fetched them, and before the sink deletes any other.
+                refs = payload_refs(work)
+                pinned = await pin_arrays(refs, pin)
+                await carry_restores(work, rollouts)
+                barrier = time.perf_counter()
+                cut.set_result(None)
+                await returned
+                pid = self.ckpt_manager.fork_writer(work, step, freeze=self.gc is None)
         except BaseException as error:
-            if not recorded.done():
-                recorded.set_exception(error)
+            if not cut.done():
+                cut.set_exception(error)
+            await asyncio.shield(unpin_arrays(refs, pin))
             raise
+        seconds |= {"barrier": barrier - start, "snapshot": snapshotted - locked, "pin": barrier - snapshotted}
+        self.writing = asyncio.create_task(self.finish_writer(pid), name="rollout_ckpt_writer")
+        persisting = asyncio.create_task(self.persist_pinned(refs, rollouts, pin), name="rollout_ckpt_arrays")
+        saved: dict[str, RestoreRef] = {}
+        coverage: dict[str, float] = {}
+        try:
+            if not held:
+                saved, coverage = await self.save_listed(step, rollouts, work, pin)
+        finally:
+            (needed, persisted, seconds["persist"]), (seconds["write"], seconds["write_cpu"]) = await asyncio.gather(
+                persisting, self.writing
+            )
+        if pinned < needed:
+            get_logger().warning(f"{needed - pinned} of {needed} training arrays of step {step} could not be pinned")
         if persisted < needed:
             get_logger().warning(
                 f"{needed - persisted} of {needed} training arrays of the unshipped episodes were not written "
                 f"to the checkpoint of step {step}; their samples are left out of the loss after a resume"
             )
-        seconds |= {"snapshot": snapshotted - locked, "persist": forked - snapshotted}
-        # What is left in ``restores`` continues no episode in flight: those finished meanwhile.
-        await self.finish_rollout_ckpt(step, pid, work, list(restores.values()), seconds)
+        attached: dict[str, RestoreRef] = {}
+        for episode in work["episodes"]:
+            if episode.dispatch_id is not None and (restore := saved.pop(episode.dispatch_id, None)) is not None:
+                episode.restore = attached[episode.dispatch_id] = restore
+        await asyncio.to_thread(self.ckpt_manager.complete, state, attached, step)
+        # What is left continues no episode in flight: those finished meanwhile.
+        unused = [*restores.values(), *saved.values()]
+        await self.finish_rollout_ckpt(step, work, unused, seconds, coverage)
+
+    async def finish_writer(self, pid: int) -> tuple[float, float]:
+        """Wait for the writer of a rollout checkpoint's open work. Returns its wall and
+        CPU seconds."""
+        start = time.perf_counter()
+        try:
+            cpu = await wait_for_writer(pid)
+        finally:
+            if self.gc is None:
+                gc.unfreeze()
+        return time.perf_counter() - start, cpu
+
+    async def persist_pinned(self, refs: dict[str, set[str]], rollouts: Path, pin: str) -> tuple[int, int, float]:
+        """Write the training arrays a rollout checkpoint pinned, then unpin them. Returns
+        how many it needs, how many were written, and the seconds it took."""
+        start = time.perf_counter()
+        try:
+            persisted = await persist_arrays(refs, rollouts, pin)
+        finally:
+            await asyncio.shield(unpin_arrays(refs, pin))
+        return sum(map(len, refs.values())), persisted, time.perf_counter() - start
 
     async def save_inflight(self, directory: Path) -> dict[str, RestoreRef]:
         """Have the env workers of every train env take a memory checkpoint of their
-        running rollouts, written as restore files to ``directory``. Returns the restore
-        points by the ``request_id`` of their run. Bounded by ``ckpt.rollouts_save_timeout``
-        (the trainer waits in its broadcast meanwhile); a rollout whose env worker failed or
+        running rollouts, written as restore files to ``directory``, each rollout held at
+        its restore point until ``release``. Returns the restore points by the
+        ``request_id`` of their run. Bounded by ``ckpt.rollouts_save_timeout`` (the
+        trainer waits in its broadcast meanwhile); a rollout whose env worker failed or
         was too slow has none and starts over."""
         if not self.dispatcher.inflight_train_count:
             return {}
@@ -1303,6 +1384,76 @@ class Orchestrator:
             self.ckpt_manager.snapshots.orphan(env.orphan_snapshots)
             env.orphan_snapshots.clear()
         return {request_id: restore for reply in replies for request_id, restore in reply.items()}
+
+    async def save_listed(
+        self, step: int, rollouts: Path, work: dict, save_id: str
+    ) -> tuple[dict[str, RestoreRef], dict[str, float]]:
+        """Have the env workers take a memory checkpoint of each episode in flight at the
+        cut of ``step``'s checkpoint (``Env.start_save``), written as restore files to
+        ``rollouts``, until every replica answered or the save is closed
+        (``close_rollout_save``, at the next publish barrier). Returns the restore points
+        by the ``dispatch_id`` of their episode, and the coverage counts: the episodes
+        listed, the restore points taken, the ones missed by why, and the seconds the
+        save was open."""
+        env_names = {group.group_id: group.env_name for group in work["groups"]}
+        listed: dict[str, list[str]] = defaultdict(list)
+        for episode in work["episodes"]:
+            if episode.dispatch_id is not None and episode.restore is None:
+                listed[env_names[episode.group_id]].append(episode.dispatch_id)
+        for env in self.train_envs:
+            env.save_skipped = Counter()
+        envs = [env for env in self.train_envs if listed.get(env.name)]
+        if not envs:
+            return {}, {}
+        self.save_closed, self.save_closing = asyncio.Event(), None
+        opened = time.perf_counter()
+        timeout = self.config.ckpt.rollouts_save_timeout
+        for env in envs:
+            env.start_save(str(rollouts), save_id, listed[env.name], timeout)
+        if self.stopping:
+            await self.close_rollout_save()
+        waiting = {task for env in envs for task in env.save_tasks}
+        closed = asyncio.ensure_future(self.save_closed.wait())
+        try:
+            while waiting and not closed.done():
+                _, waiting = await asyncio.wait({*waiting, closed}, return_when=asyncio.FIRST_COMPLETED)
+                waiting.discard(closed)
+        finally:
+            closed.cancel()
+            # Closed, or nothing is left to close: every replica answered.
+            self.save_closed.set()
+        window = time.perf_counter() - opened
+        restores: dict[str, RestoreRef] = {}
+        try:
+            for env in envs:
+                restores |= await env.finish_save()
+        finally:
+            self.save_closed = self.save_closing = None
+        self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
+        for env in envs:
+            self.ckpt_manager.snapshots.orphan(env.orphan_snapshots)
+            env.orphan_snapshots.clear()
+        missed = sum((env.save_missed for env in envs), Counter())
+        coverage = {
+            "listed": float(sum(map(len, listed.values()))),
+            "restored": float(len(restores)),
+            **{f"missed/{category}": float(count) for category, count in sorted(missed.items())},
+            "window": window,
+        }
+        return restores, coverage
+
+    async def close_rollout_save(self) -> None:
+        """Close the save of the running rollout checkpoint's restore points, if it is
+        open: once this returns, no env worker starts a memory checkpoint for it. A
+        publish barrier closes it before inference receives the new policy, so no
+        restore point holds a token of that policy."""
+        closed = self.save_closed
+        if closed is None or closed.is_set():
+            return
+        if self.save_closing is None:
+            self.save_closing = asyncio.ensure_future(asyncio.gather(*(env.close_save() for env in self.train_envs)))
+        await asyncio.shield(self.save_closing)
+        closed.set()
 
     def open_work(self, restores: dict[str, RestoreRef]) -> dict:
         """The train pipeline as it is now, for a rollout checkpoint: the finished
@@ -1352,29 +1503,27 @@ class Orchestrator:
         )
 
     async def finish_rollout_ckpt(
-        self, step: int, pid: int, work: dict, unused: list[RestoreRef], seconds: dict[str, float]
+        self, step: int, work: dict, unused: list[RestoreRef], seconds: dict[str, float], coverage: dict[str, float]
     ) -> None:
-        """Wait for the forked writer of ``step``'s rollout checkpoint, which completes
-        the checkpoint, then report it and delete the snapshots nothing restores from
-        anymore. ``unused`` are restore points the checkpoint does not reference."""
+        """Report ``step``'s completed rollout checkpoint, then delete the snapshots
+        nothing restores from anymore. ``unused`` are restore points the checkpoint does
+        not reference; ``coverage`` counts what the save of its restore points took and
+        missed (``save_listed``)."""
         # The snapshots of ``unused`` were recorded for this step at the save; recording
         # only those the checkpoint references orphans them.
         self.ckpt_manager.snapshots.record(step, owned_snapshots(work))
         counts = count_open_work(work)
-        start = time.perf_counter()
-        try:
-            cpu = await wait_for_writer(pid)
-        finally:
-            if self.gc is None:
-                gc.unfreeze()
-        seconds = seconds | {"write": time.perf_counter() - start, "write_cpu": cpu}
         rollouts = self.ckpt_manager.get_ckpt_path(step) / ROLLOUTS_DIR
         for restore in unused:
             Path(restore.path).unlink(missing_ok=True)
         size = await asyncio.to_thread(directory_size, rollouts)
+        window = coverage.pop("window", None)
+        if window is not None:
+            seconds = seconds | {"window": window}
         self.ckpt_manager.rollout_stats = {
             "step": float(step),
             **{name: float(count) for name, count in counts.items()},
+            **coverage,
             **{f"time/{name}": value for name, value in seconds.items()},
             "bytes": float(size),
         }
@@ -1384,12 +1533,19 @@ class Orchestrator:
             + " ".join(f"{name}={format_time(value)}" for name, value in seconds.items())
             + f" | {size / 2**20:.1f} MiB"
         )
+        if coverage:
+            missed = {name.removeprefix("missed/"): int(count) for name, count in coverage.items() if "/" in name}
+            get_logger().info(
+                f"Restore points of step {step}: {int(coverage['restored'])} of {int(coverage['listed'])} rollouts "
+                f"in flight at the cut, in a save open for {format_time(window or 0.0)}; missed "
+                + (", ".join(f"{name}={count}" for name, count in missed.items() if count) or "none")
+            )
         skipped = sum((env.save_skipped for env in self.train_envs), Counter())
         if counts["restart"]:
             reasons = "; ".join(f"{count}x {reason}" for reason, count in skipped.most_common())
             get_logger().warning(
                 f"{counts['restart']} in-flight rollouts of step {step} have no restore point and start over on "
-                f"resume: {reasons or 'they were dispatched after the env workers saved, or their worker did not reply'}"
+                f"resume: {reasons or 'they finished before their memory checkpoint, or their worker did not reply'}"
             )
         if step in self.control_steps:
             self.controller.mark_saved(step)
@@ -1560,6 +1716,9 @@ class Orchestrator:
         training artifacts are already persisted before this is reached."""
 
         async def finish_ckpt() -> None:
+            # No later barrier closes the save of the last checkpoint's restore points.
+            self.stopping = True
+            await self.close_rollout_save()
             if self.ckpt_task is not None:
                 try:
                     await self.ckpt_task

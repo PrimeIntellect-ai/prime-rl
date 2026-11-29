@@ -5,7 +5,7 @@ import asyncio
 import dataclasses
 import shutil
 import uuid
-from collections import deque
+from collections import Counter, deque
 from types import SimpleNamespace
 
 import msgspec
@@ -26,10 +26,14 @@ from prime_rl.orchestrator.ckpt import (
     CheckpointManager,
     SnapshotLedger,
     build_state,
+    carry_restores,
     count_open_work,
     owned_snapshots,
-    persist_open_work,
+    payload_refs,
+    persist_arrays,
+    pin_arrays,
     read_open_work,
+    unpin_arrays,
     wait_for_writer,
     write_open_work,
     write_state,
@@ -222,7 +226,7 @@ def test_an_unshipped_batch_keeps_its_arrays_in_the_checkpoint(tmp_path):
         assert worker_url == hook.server.url
         work = open_work(batch=batch)
 
-        assert await persist_open_work(work, tmp_path) == (1, 1)
+        assert await persist_arrays(payload_refs(work), tmp_path) == 1
         arrays = tmp_path / ARRAYS_DIR
         assert (arrays / sample.id).is_file()
         write_open_work(work, tmp_path)
@@ -248,7 +252,7 @@ def test_an_unshipped_batch_keeps_its_arrays_in_the_checkpoint(tmp_path):
         assert payload._fetch(f"{arrays.as_uri()}/missing") is None
 
         # The next checkpoint of the resumed run links the arrays from the files.
-        assert await persist_open_work(open_work(batch=loaded), tmp_path / "next") == (1, 1)
+        assert await persist_arrays(payload_refs(open_work(batch=loaded)), tmp_path / "next") == 1
         assert (tmp_path / "next" / ARRAYS_DIR / sample.id).samefile(arrays / sample.id)
 
     asyncio.run(run())
@@ -260,7 +264,46 @@ def test_arrays_a_worker_no_longer_holds_are_reported_missing(tmp_path):
         s = sink(batch_size=1)
         batch = await s.add(episode([kept(hook)], group="shipping", keep=False))
         hook.server.delete(batch.samples[0].id)
-        assert await persist_open_work(open_work(batch=batch), tmp_path) == (1, 0)
+        assert await persist_arrays(payload_refs(open_work(batch=batch)), tmp_path) == 0
+
+    asyncio.run(run())
+
+
+def test_pinned_arrays_survive_deletes_and_keep_their_state_of_the_cut(tmp_path):
+    """The arrays a checkpoint pinned at its cut are written as they were then, also after
+    the trainer freed the cut batch's and the sink credited or dropped others. Unpinning
+    frees what was deleted meanwhile."""
+
+    async def run():
+        hook = PayloadHook()
+        s = sink(batch_size=1)
+        batch = await s.add(episode([kept(hook)], group="shipping", keep=False))
+        queued = kept(hook)
+        work = open_work(batch=batch, results=[episode([queued], group="queued", keep=False)])
+        refs = payload_refs(work)
+        (shipped,) = batch.samples
+        credited = queued.info[payload.PAYLOAD_INFO_KEY]["branches"]["0"]["id"]
+        assert {key for keys in refs.values() for key in keys} == {shipped.id, credited}
+        before = hook.server.get(credited)
+
+        assert await pin_arrays(refs, "step_1_ab") == 2
+        # The trainer frees the batch it fetched, and a group scored after the cut credits its samples.
+        delete_payloads([f"{shipped.url}/{shipped.id}"])
+        wait_for_deletes()
+        assert payload.write_advantages(f"{hook.server.url}/{credited}", np.array([0.5, -0.5]))
+        assert hook.server.get(shipped.id) is None
+
+        assert await persist_arrays(refs, tmp_path, pin="step_1_ab") == 2
+        assert (tmp_path / ARRAYS_DIR / credited).read_bytes() == before
+        assert (tmp_path / ARRAYS_DIR / shipped.id).is_file()
+        # Without the pin, the freed one is gone.
+        assert await persist_arrays(refs, tmp_path / "unpinned") == 1
+        await unpin_arrays(refs, "step_1_ab")
+        assert hook.server.pins == {}
+        # A pin its owner never releases expires.
+        assert hook.server.pin("lost", [credited], ttl=0.05) == [credited]
+        await asyncio.sleep(0.2)
+        assert "lost" not in hook.server.pins
 
     asyncio.run(run())
 
@@ -293,7 +336,7 @@ def test_a_carried_restore_file_moves_to_the_new_checkpoint(tmp_path):
         group_id = uuid.uuid4()
         carried = OpenEpisode(group_id, restore_ref("t1", old))
         lost = OpenEpisode(group_id, restore_ref("t2", old))
-        await persist_open_work(open_work(episodes=[carried, lost]), new)
+        await carry_restores(open_work(episodes=[carried, lost]), new)
         assert carried.restore.path == str(new / "t1.restore") and (new / "t1.restore").read_bytes() == b"point"
         # Its file is gone: the episode starts over.
         assert lost.restore is None
@@ -465,20 +508,28 @@ def orchestrator() -> Orchestrator:
 
 
 def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
-    """An orchestrator whose rollout checkpoint saves one rollout of one env and writes
-    nothing: ``persist_open_work`` and ``finish_rollout_ckpt`` are the test's."""
+    """An orchestrator that checkpoints every other step with its rollouts. Its one train
+    env runs two rollouts, ``r1`` and ``r2``; only ``r1`` takes a restore point. The test
+    owns the arrays (pinned, written, unpinned), the writer and ``finish_rollout_ckpt``."""
     o = orchestrator()
-    o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=1, rollouts_save_timeout=5), max_steps=None)
+    o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=2, rollouts_save_timeout=5), max_steps=None)
     o.controller = None
-    o.ckpt_task = None
+    o.ckpt_task = o.writing = None
+    o.save_closed = o.save_closing = None
+    o.stopping = False
     o.gc = object()
+    o.barrier_step = 0
     o.control_steps = set()
     o.progress = o.train_source = None
     o.config_state = lambda: {}
     restore = RestoreRef(trace_id="t1", path=str(tmp_path / "t1.restore"), snapshot={"id": "s1"})
 
     class Env:
+        name = "test"
         orphan_snapshots: list = []
+        save_skipped: Counter = Counter()
+        save_missed: Counter = Counter()
+        answered = asyncio.Event()
 
         async def save(self, directory: str, timeout: float) -> dict:
             events.append(("save", timeout))
@@ -487,59 +538,148 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
         async def release(self) -> None:
             events.append("release")
 
+        def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> None:
+            events.append(("start_save", request_ids, timeout))
+            self.save_tasks = [asyncio.ensure_future(self.answered.wait())]
+
+        async def close_save(self) -> None:
+            events.append("close_save")
+
+        async def finish_save(self) -> dict:
+            events.append("finish_save")
+            self.save_missed = Counter({"finished": 1})
+            return {"r1": restore}
+
     o.train_envs = [Env()]
-    o.dispatcher = SimpleNamespace(inflight_train_count=1)
+    o.dispatcher = SimpleNamespace(inflight_train_count=2)
     ledger = SimpleNamespace(record=lambda step, snapshots: events.append(("record", step)), orphan=lambda _: None)
     o.ckpt_manager = SimpleNamespace(
         get_ckpt_path=lambda step: tmp_path / f"step_{step}",
         clear=lambda step: None,
         snapshots=ledger,
-        fork_writer=lambda state, work, step, freeze: 42,
+        fork_writer=lambda work, step, freeze: events.append("fork") or 42,
+        complete=lambda state, restores, step: events.append(("complete", sorted(restores))),
     )
-    o.open_work = lambda restores: {"restores": restores, "batch": None}
+    group_id = uuid.uuid4()
+
+    def open_work(restores: dict) -> dict:
+        assert o.sink_lock.locked()
+        episodes = [OpenEpisode(group_id, restores.pop(rid, None), dispatch_id=rid) for rid in ("r1", "r2")]
+        return {"groups": [SimpleNamespace(group_id=group_id, env_name="test")], "episodes": episodes}
+
+    o.open_work = open_work
+    refs = {"http://worker": {"a"}}
+    persisted = asyncio.Event()
+
+    async def pin_arrays(pinned: dict, name: str) -> int:
+        assert o.sink_lock.locked() and pinned is refs
+        events.append("pin")
+        return 1
+
+    async def persist_arrays(pinned: dict, rollouts, pin: str) -> int:
+        await persisted.wait()
+        events.append("persist")
+        return 1
+
+    async def unpin_arrays(pinned: dict, name: str) -> None:
+        events.append("unpin")
+
+    async def carry_restores(work: dict, rollouts) -> None:
+        pass
+
+    async def wait_for_writer(pid: int) -> float:
+        events.append(("writer", pid))
+        return 0.5
+
+    monkeypatch.setattr(orchestrator_module, "payload_refs", lambda work: refs)
+    monkeypatch.setattr(orchestrator_module, "pin_arrays", pin_arrays)
+    monkeypatch.setattr(orchestrator_module, "persist_arrays", persist_arrays)
+    monkeypatch.setattr(orchestrator_module, "unpin_arrays", unpin_arrays)
+    monkeypatch.setattr(orchestrator_module, "carry_restores", carry_restores)
+    monkeypatch.setattr(orchestrator_module, "wait_for_writer", wait_for_writer)
     monkeypatch.setattr(orchestrator_module, "build_state", lambda *args: {})
+    o.persisted = persisted
+    o.finished = []
+
+    async def finish(step, work, unused, seconds, coverage) -> None:
+        o.finished.append((step, [e.restore for e in work["episodes"]], unused, sorted(seconds), coverage))
+
+    o.finish_rollout_ckpt = finish
     return o
 
 
-def test_the_publish_barrier_ends_before_the_arrays_are_written(tmp_path, monkeypatch):
-    """The hook at the publish barrier records the pipeline and lets the saved
-    rollouts go on. It writes the arrays of the cut batch before it returns: the
-    trainer frees them once it took the batch. The other training arrays are written
-    afterwards, with the sink still locked."""
+def test_the_publish_barrier_ends_after_the_cut_and_the_next_one_closes_the_save(tmp_path, monkeypatch):
+    """The hook at the publish barrier cuts the open work and pins its arrays, then returns:
+    the rollouts take their memory checkpoints afterwards, while the arrays are written. The
+    next publish barrier closes the save before inference gets its weights, and the
+    checkpoint completes with the restore points taken by then."""
 
     async def run():
         events: list = []
         o = barrier_orchestrator(tmp_path, monkeypatch, events)
-        batch = SimpleNamespace(samples=[SimpleNamespace(url="http://worker", id="a")])
-        o.open_work = lambda restores: {"restores": restores, "batch": batch}
-        persisting, written = asyncio.Event(), asyncio.Event()
-
-        async def persist_arrays(refs: dict, rollouts) -> int:
-            events.append(("batch", {url: sorted(ids) for url, ids in refs.items()}))
-            return 1
-
-        async def persist(work: dict, rollouts, skip) -> tuple[int, int]:
-            assert skip == {"http://worker": {"a"}}
-            persisting.set()
-            await written.wait()
-            return 1, 1
-
-        monkeypatch.setattr(orchestrator_module, "persist_arrays", persist_arrays)
-        monkeypatch.setattr(orchestrator_module, "persist_open_work", persist)
-        finished = []
-
-        async def finish(step, pid, work, unused, seconds) -> None:
-            finished.append((step, pid, sorted(seconds)))
-
-        o.finish_rollout_ckpt = finish
-        await asyncio.wait_for(o.checkpoint_rollouts(1), 1)
-        assert events == [("save", 5), ("record", 1), "release", ("batch", {"http://worker": ["a"]})]
-        await persisting.wait()
-        assert o.sink_lock.locked() and not o.ckpt_task.done()
-        written.set()
+        await asyncio.wait_for(o.checkpoint_rollouts(2), 1)
+        # The writer is forked once the hook returned, with the sink still locked.
+        assert events == ["pin"] and o.sink_lock.locked()
+        await asyncio.sleep(0)
+        assert events[:3] == ["pin", "fork", ("start_save", ["r1", "r2"], 5)]
+        assert not o.sink_lock.locked() and not o.ckpt_task.done()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert "close_save" not in events and "finish_save" not in events
+        # A barrier without a checkpoint closes the save; nothing waits for its restore points.
+        await asyncio.wait_for(o.checkpoint_rollouts(3), 1)
+        assert o.barrier_step == 3
+        while ("record", 2) not in events:
+            await asyncio.sleep(0)
+        assert events.index("close_save") < events.index("finish_save")
+        assert not o.ckpt_task.done()
+        o.persisted.set()
         await o.ckpt_task
-        assert not o.sink_lock.locked()
-        assert finished == [(1, 42, ["persist", "save", "snapshot"])]
+        assert ("writer", 42) in events and events[-3:] == ["persist", "unpin", ("complete", ["r1"])]
+        ((step, restores, unused, seconds, coverage),) = o.finished
+        assert step == 2 and [r and r.trace_id for r in restores] == ["t1", None] and unused == []
+        assert seconds == ["barrier", "persist", "pin", "snapshot", "write", "write_cpu"]
+        window = coverage.pop("window")
+        assert window > 0 and coverage == {"listed": 2.0, "restored": 1.0, "missed/finished": 1.0}
+
+    asyncio.run(run())
+
+
+def test_a_save_that_every_replica_answered_completes_before_the_next_barrier(tmp_path, monkeypatch):
+    async def run():
+        events: list = []
+        o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.persisted.set()
+        o.train_envs[0].answered.set()
+        await o.checkpoint_rollouts(2)
+        await asyncio.wait_for(o.ckpt_task, 1)
+        assert "close_save" not in events and ("complete", ["r1"]) in events
+        # The next barrier has nothing left to close.
+        await o.checkpoint_rollouts(3)
+        assert "close_save" not in events
+
+    asyncio.run(run())
+
+
+def test_a_requested_checkpoint_holds_every_rollout_at_its_restore_point_until_the_cut(tmp_path, monkeypatch):
+    """A step a pause or checkpoint request saves keeps the old order: every running rollout
+    takes its memory checkpoint and waits at it, then the open work is cut, then they go
+    on. Its restore points are in the open work its writer writes."""
+
+    async def run():
+        events: list = []
+        o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.control_steps.add(3)
+        o.persisted.set()
+        await asyncio.wait_for(o.checkpoint_rollouts(3), 1)
+        await asyncio.sleep(0)
+        assert events[:5] == [("save", 5), ("record", 3), "release", "pin", "fork"]
+        await o.ckpt_task
+        assert not any(isinstance(event, tuple) and event[0] == "start_save" for event in events)
+        assert ("complete", []) in events
+        ((step, restores, unused, seconds, coverage),) = o.finished
+        assert [r and r.trace_id for r in restores] == ["t1", None] and coverage == {}
+        assert "save" in seconds
 
     asyncio.run(run())
 
@@ -548,16 +688,31 @@ def test_a_barrier_that_cannot_record_the_pipeline_fails_and_lets_the_rollouts_g
     async def run():
         events: list = []
         o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.control_steps.add(2)
 
         def open_work(restores):
             raise RuntimeError("no open work")
 
         o.open_work = open_work
         with pytest.raises(RuntimeError, match="no open work"):
-            await o.checkpoint_rollouts(1)
+            await o.checkpoint_rollouts(2)
         assert events[-1] == "release" and not o.sink_lock.locked()
         with pytest.raises(RuntimeError, match="no open work"):
             await o.ckpt_task
+
+    asyncio.run(run())
+
+
+def test_teardown_closes_the_save_of_the_last_checkpoint(tmp_path, monkeypatch):
+    async def run():
+        events: list = []
+        o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.persisted.set()
+        await o.checkpoint_rollouts(2)
+        o.stopping = True
+        await o.close_rollout_save()
+        await asyncio.wait_for(o.ckpt_task, 1)
+        assert events.count("close_save") == 1 and ("complete", ["r1"]) in events
 
     asyncio.run(run())
 
@@ -691,23 +846,35 @@ def test_a_checkpoint_with_rollouts_continues_its_open_groups_instead_of_rerunni
     assert [(env_name, task.key) for env_name, task, _ in rerun.reopened] == [("a", request.task.key)]
 
 
-def test_a_forked_writer_completes_the_checkpoint(tmp_path):
+def test_a_forked_writer_and_the_restore_points_taken_after_the_cut_complete_the_checkpoint(tmp_path):
     async def run():
         s = sink(group_size={"open": 2}.get)
         await s.add(episode([trace()], group="open"))
         source = TrainSource([train_env("a")])
         manager = CheckpointManager(tmp_path, CheckpointConfig(rollouts=True))
-        work = open_work(sink=s.state_dict())
+        group_id = uuid.uuid4()
+        episodes = [OpenEpisode(group_id, dispatch_id="r1"), OpenEpisode(group_id, dispatch_id="r2")]
+        work = open_work(sink=s.state_dict(), episodes=episodes)
         state = build_state(Progress(step=7), source, {})
-        pid = manager.fork_writer(state, work, step=6, freeze=False)
+        pid = manager.fork_writer(work, step=6, freeze=False)
         # The writer holds the work as of the fork.
         s.pending_groups["open"].clear()
         assert await wait_for_writer(pid) >= 0.0
+        # Without its state the checkpoint is not complete.
+        assert not (manager.get_ckpt_path(6) / "progress.pt").exists()
+        rollouts = manager.get_ckpt_path(6) / "rollouts"
+        (rollouts / "t1.restore").write_bytes(b"point")
+        manager.complete(state, {"r1": restore_ref("t1", rollouts)}, step=6)
 
         loaded = manager.load(Progress(), TrainSource([train_env("a")]), step=6)
         assert [e.id for e in loaded["sink"]["pending_groups"]["open"]] == [
             e.id for e in work["sink"]["pending_groups"]["open"]
         ]
+        # The restore point taken after the cut continues its episode; the other starts over.
+        first, second = loaded["episodes"]
+        assert first.restore.path == str((manager.ckpt_dir / RESUMED_DIR / "t1.restore").resolve())
+        assert second.restore is None
+        assert count_open_work(loaded) == {"in_queue": 1, "restorable": 1, "restart": 1}
         # An earlier attempt's checkpoint of the step is cleared before it is written again.
         manager.clear(6)
         assert not (manager.get_ckpt_path(6) / "progress.pt").exists()

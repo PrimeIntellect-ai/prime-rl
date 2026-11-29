@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import pickle
 import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -18,7 +20,7 @@ from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.delta import DeltaStreamer
 from verifiers.v1.env import RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
-from verifiers.v1.restore import arm_hold_watchdogs, release_all, restore_entry, save_all
+from verifiers.v1.restore import LIVE, arm_hold_watchdogs, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
@@ -28,9 +30,13 @@ from prime_rl.env.encoding import pack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
+    SKIP_CLOSED,
+    SKIP_FINISHED,
+    SKIP_NOT_READY,
     BaseResponse,
     CancelRequest,
     CancelResponse,
+    CloseSaveRequest,
     DiscardRequest,
     DiscardResponse,
     HealthResponse,
@@ -49,6 +55,8 @@ from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
 
 if TYPE_CHECKING:
+    from verifiers.v1.rollout import Rollout
+
     from prime_rl.configs.algorithm import ActionLossType
     from prime_rl.orchestrator.algo import Algorithm
 
@@ -75,6 +83,38 @@ after the reply left drops the reply and sends a cancel right away."""
 
 _SHUTDOWN_DRAIN_SECONDS = 5.0
 """Leave time for shared-resource teardown before the pool's 10-second kill deadline."""
+
+SAVES_IN_FLIGHT = 250
+"""Memory checkpoints a listed save takes at once. The ones waiting for their turn start
+none after the save closes."""
+
+SAVE_RETRY_SECONDS = 10.0
+"""How often a listed save tries again a rollout that cannot take a memory checkpoint yet."""
+
+NOT_BOOTED = "it has not booted its box yet"
+NOT_RUNNING = "its harness program is not running (setup or scoring)"
+TRANSIENT_SKIPS = frozenset({NOT_BOOTED, NOT_RUNNING})
+"""Why a running rollout cannot take a memory checkpoint yet, but may later
+(`Rollout.save_skipped`)."""
+
+FINISHING = "it is finishing"
+"""Why a rollout that ends takes no memory checkpoint (`Rollout.save_skipped`)."""
+
+MULTI_TRACE = "its episode has more than one trace, or it ended during the save"
+
+
+@dataclass
+class SaveWindow:
+    """A listed save, open until `close`: no memory checkpoint starts after it."""
+
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    closed_at: float = math.inf
+    """Wall time of the close, on the clock a checkpoint's `time.start` uses."""
+
+    def close(self) -> None:
+        if not self.closed.is_set():
+            self.closed_at = time.time()
+            self.closed.set()
 
 
 def set_sample_server(address: str | None) -> None:
@@ -229,6 +269,8 @@ class EnvWorker:
         # The slot of each run in flight by wire request_id, so a `save` can tell which
         # run a restore point continues.
         self._slots: dict[str, RunSlot] = {}
+        # The listed saves running, by save id.
+        self._windows: dict[str, SaveWindow] = {}
         # Episodes the hook kept, by run request, until their reply is sent.
         self._kept: dict[bytes, tuple[EpisodeHook, Episode]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
@@ -341,15 +383,17 @@ class EnvWorker:
         return await asyncio.to_thread(reply)
 
     async def _save(self, req: SaveRequest) -> SaveResponse:
+        if req.request_ids is not None:
+            return await self._save_listed(req)
         try:
-            return await self._save_and_write(req)
+            return await self._save_held(req)
         finally:
             # The holds end by themselves only from here: saving thousands of rollouts
             # and writing their files takes minutes, and a rollout must not go on
             # before the client has its restore point.
             arm_hold_watchdogs()
 
-    async def _save_and_write(self, req: SaveRequest) -> SaveResponse:
+    async def _save_held(self, req: SaveRequest) -> SaveResponse:
         """Take a memory checkpoint of every running rollout and write the restore point
         of each run with a single trace. Every other snapshot taken is deleted here: a
         multi-trace episode cannot continue from one trace, and a run that ended while
@@ -361,25 +405,128 @@ class EnvWorker:
         slots = {
             slot.traces[0].id: (request_id, slot) for request_id, slot in self._slots.items() if len(slot.traces) == 1
         }
-        saved: list[dict] = []
-        orphans: list[dict] = []
+        saved: list[tuple[str, str, dict]] = []
+        unused: list[tuple[Rollout | None, dict]] = []
         for trace in traces:
             if trace["id"] in slots and is_file_name(trace["id"]):
-                saved.append(trace)
+                request_id, slot = slots[trace["id"]]
+                saved.append((request_id, slot.id, trace))
             else:
-                orphans.append(restore_entry(trace)["snapshot"])
-                reason = "its episode has more than one trace, or it ended during the save"
+                unused.append((None, trace))
+                reasons[MULTI_TRACE] = reasons.get(MULTI_TRACE, 0) + 1
+        return await self._write_restores(req.dir, saved, unused, reasons)
+
+    async def _save_listed(self, req: SaveRequest) -> SaveResponse:
+        """Take a memory checkpoint of each listed run this worker holds, each rollout
+        held only while its own is taken, and write their restore points. A rollout that
+        cannot take one yet is tried again until the save closes. A memory checkpoint
+        that started after the close is no restore point: the client relies on none
+        starting after it confirmed the close."""
+        assert req.save_id is not None and req.request_ids is not None
+        window = self._windows[req.save_id] = SaveWindow()
+        gate = asyncio.Semaphore(SAVES_IN_FLIGHT)
+        listed = [(rid, slot) for rid in req.request_ids if (slot := self._slots.get(rid)) is not None]
+        try:
+            outcomes = await asyncio.gather(
+                *(self._save_run(request_id, slot, req.timeout, gate, window) for request_id, slot in listed)
+            )
+        finally:
+            del self._windows[req.save_id]
+        reasons: dict[str, int] = {}
+        saved: list[tuple[str, str, dict]] = []
+        unused: list[tuple[Rollout | None, dict]] = []
+        for (request_id, slot), (rollout, point, reason) in zip(listed, outcomes):
+            if point is not None and restore_entry(point)["time"]["start"] > window.closed_at:
+                unused.append((rollout, point))
+                point, reason = None, SKIP_CLOSED
+            elif point is not None and not is_file_name(point["id"]):
+                unused.append((rollout, point))
+                point, reason = None, "its trace id is no file name"
+            if point is None:
                 reasons[reason] = reasons.get(reason, 0) + 1
+            else:
+                saved.append((request_id, slot.id, point))
+        return await self._write_restores(req.dir, saved, unused, reasons)
+
+    async def _save_run(
+        self, request_id: str, slot: RunSlot, timeout: float | None, gate: asyncio.Semaphore, window: SaveWindow
+    ) -> tuple[Rollout | None, dict | None, str]:
+        """Save the rollout of one listed run, trying again while it cannot take a memory
+        checkpoint yet and the save is open. Returns the rollout, its saved trace, and
+        why it has none."""
+        while True:
+            rollout, point, reason = await self._try_save(request_id, slot, timeout, gate, window)
+            if point is not None or reason not in TRANSIENT_SKIPS:
+                break
+            try:
+                await asyncio.wait_for(window.closed.wait(), SAVE_RETRY_SECONDS)
+            except TimeoutError:
+                continue
+            break
+        if point is None and reason in TRANSIENT_SKIPS:
+            reason = f"{SKIP_NOT_READY} ({reason})"
+        return rollout, point, reason
+
+    async def _try_save(
+        self, request_id: str, slot: RunSlot, timeout: float | None, gate: asyncio.Semaphore, window: SaveWindow
+    ) -> tuple[Rollout | None, dict | None, str]:
+        async with gate:
+            if window.closed.is_set():
+                return None, None, SKIP_CLOSED
+            if self._slots.get(request_id) is not slot:
+                return None, None, SKIP_FINISHED
+            if len(slot.traces) > 1:
+                return None, None, "its episode has more than one trace"
+            rollout = next((r for r in LIVE if slot.traces and r.trace.id == slot.traces[0].id), None)
+            if rollout is None:
+                return None, None, NOT_BOOTED
+            try:
+                # Held while the checkpoint is taken: a recent periodic one does without a
+                # new snapshot.
+                point = await asyncio.wait_for(rollout.save(hold=True), timeout)
+            except TimeoutError:
+                return rollout, None, f"its save took longer than {timeout:g}s"
+            except Exception:  # noqa: BLE001 - the rollout goes on without a restore point
+                get_logger().opt(exception=True).warning(f"Saving rollout {rollout.trace.id} failed")
+                return rollout, None, "its save raised an error"
+            if point is None:
+                reason = rollout.save_skipped or "its save returned nothing"
+                return rollout, None, SKIP_FINISHED if reason == FINISHING else reason
+            rollout.release()
+            return rollout, point, ""
+
+    def _close_save(self, save_id: str) -> None:
+        window = self._windows.get(save_id)
+        # A save that already answered has nothing left to close.
+        if window is not None:
+            window.close()
+
+    async def _write_restores(
+        self,
+        directory: str,
+        saved: list[tuple[str, str, dict]],
+        unused: list[tuple[Rollout | None, dict]],
+        reasons: dict[str, int],
+    ) -> SaveResponse:
+        """Write the restore point of each `(request id, episode id, saved trace)` in
+        `saved`, and give up the snapshots of `unused`: a rollout still running takes
+        its snapshot back, the others' are deleted."""
         try:
             paths = await asyncio.to_thread(
-                write_restores, confined(req.dir), [(slots[trace["id"]][1].id, trace) for trace in saved]
+                write_restores, confined(directory), [(episode_id, trace) for _, episode_id, trace in saved]
             )
         except (OSError, ValueError) as e:
             # Without their files nothing restores these rollouts: they start over.
-            get_logger().warning(f"Failed to write {len(saved)} restore files to {req.dir} - {e!r}")
-            orphans += [restore_entry(trace)["snapshot"] for trace in saved]
+            get_logger().warning(f"Failed to write {len(saved)} restore files to {directory} - {e!r}")
+            unused += [(None, trace) for _, _, trace in saved]
             reasons["its restore file could not be written"] = len(saved)
             saved, paths = [], []
+        orphans: list[dict] = []
+        for rollout, trace in unused:
+            if rollout is not None and rollout in LIVE:
+                rollout.disown(trace)
+            else:
+                orphans.append(restore_entry(trace)["snapshot"])
         if orphans:
             try:
                 deleted = set(await PrimeBackend.discard([Snapshot.model_validate(snapshot) for snapshot in orphans]))
@@ -398,10 +545,8 @@ class EnvWorker:
             orphans=orphans,
             skipped=[reason for reason, count in reasons.items() for _ in range(count)],
             restores={
-                slots[trace["id"]][0]: RestoreRef(
-                    trace_id=trace["id"], path=str(path), snapshot=restore_entry(trace)["snapshot"]
-                )
-                for trace, path in zip(saved, paths)
+                request_id: RestoreRef(trace_id=trace["id"], path=str(path), snapshot=restore_entry(trace)["snapshot"])
+                for (request_id, _, trace), path in zip(saved, paths)
             },
         )
 
@@ -436,6 +581,9 @@ class EnvWorker:
                 response = await self._save(SaveRequest.model_validate(raw))
             elif route == "release":
                 release_all()
+                response = BaseResponse()
+            elif route == "close_save":
+                self._close_save(CloseSaveRequest.model_validate(raw).save_id)
                 response = BaseResponse()
             elif route == "discard":
                 snapshots = DiscardRequest.model_validate(raw).snapshots

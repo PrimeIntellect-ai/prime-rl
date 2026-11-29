@@ -583,7 +583,16 @@ By default a resumed run starts with an empty pipeline. Set `--ckpt.rollouts` to
 uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
 ```
 
-The orchestrator then saves step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
+The orchestrator then cuts step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
+
+The cut takes well under a second, and then training and inference go on:
+
+1. At the publish barrier of N, the orchestrator records the open work at one instant. It pins the training arrays that the open work references on the env workers that keep them, so neither the trainer nor the orchestrator frees them before they are written.
+2. While training goes on, the arrays are written to the checkpoint and then unpinned. Each rollout that was running at the cut takes its memory checkpoint. It stops only while its own snapshot is taken.
+3. The publish barrier of N + 1 closes the save. No memory checkpoint starts after that, so every token that a restore point holds was sampled with the weights of N or older. A resumed run serves the weights of N.
+4. The checkpoint is complete once the env workers have answered and the arrays and files are written. A resume picks the newest complete checkpoint.
+
+A checkpoint that a [pause or checkpoint request](#pausing-or-checkpointing-a-live-run) asks for keeps every running rollout at its restore point instead: the trainer waits in its broadcast while all running rollouts take their memory checkpoints, then the orchestrator records the open work and the rollouts go on.
 
 A resume restores:
 
@@ -599,13 +608,31 @@ These start over:
   - A rollout of a harness that cannot continue from a memory snapshot. The null, bash and ACP harnesses (for example rlm) can.
   - A rollout of an episode with more than one agent run.
   - A rollout whose task has tool servers, shared tools or services of its own.
-  - A rollout that has not booted its sandbox yet, or that is in setup or scoring.
-- A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
+  - A rollout that has not booted its sandbox yet, or that is in setup or scoring. One that boots or is in setup is tried again every 10 seconds until the save closes.
+- A rollout that finished after the cut, before its memory checkpoint. The first run trained on it after the checkpoint; the resumed run runs it again.
+- A rollout whose memory checkpoint did not start before the next publish barrier closed the save. Each env worker takes up to 250 memory checkpoints at once, so a save of many rollouts can outlast a step.
+- A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again. At a checkpoint that a pause or checkpoint request asks for, the trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause for fewer rollouts that start over.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
-- A running rollout whose env worker pool did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
+- A running rollout whose env worker pool did not confirm within 10 seconds that it closed the save, or did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
 - All eval rollouts. Eval epochs are not checkpointed.
 
-The orchestrator logs one line per checkpoint with the episode counts, the time of each phase and the size on disk. The same values are in the `ckpt/rollouts/*` metrics.
+The orchestrator logs one line per checkpoint with the episode counts, the time of each phase and the size on disk, and one line with the coverage of its restore points. The same values are in the `ckpt/rollouts/*` metrics:
+
+| Metric | Meaning |
+|---|---|
+| `ckpt/rollouts/listed` | Rollouts running at the cut |
+| `ckpt/rollouts/restored` | Restore points taken for them |
+| `ckpt/rollouts/missed/finished` | Rollouts that finished before their memory checkpoint |
+| `ckpt/rollouts/missed/deadline` | Rollouts whose memory checkpoint did not start before the save closed |
+| `ckpt/rollouts/missed/not_ready` | Rollouts still booting or in setup when the save closed |
+| `ckpt/rollouts/missed/no_reply` | Rollouts of env worker pools that did not confirm the close or did not answer |
+| `ckpt/rollouts/missed/unsaveable` | Rollouts that cannot take a memory checkpoint, or whose snapshot failed |
+| `ckpt/rollouts/time/barrier` | Seconds the publish barrier spent on the checkpoint |
+| `ckpt/rollouts/time/window` | Seconds the save of the restore points was open |
+
+A high `missed/deadline` count means that the save does not fit into one step.
+
+Until the arrays are written, the env workers keep the pinned arrays in memory, also those that the trainer or the orchestrator has already freed. A pin that its orchestrator never releases expires after 30 minutes. One rollout checkpoint runs at a time: a checkpoint that is due while the previous one is still being completed waits for it at its barrier.
 
 The memory checkpoints are sandbox snapshots, and the run that takes them owns them. The file `checkpoints/rollout_snapshots.json` records the snapshots of each checkpoint step. After each checkpoint and at a clean shutdown, the orchestrator deletes the snapshots of the steps whose directory is gone (`keep_last` and `keep_interval` remove whole step directories). At a clean shutdown it also deletes the snapshots of the steps that `keep_last` and `keep_interval` remove once the trainer has written its last checkpoint. The snapshots of a checkpoint that stays on disk stay too. If you delete a run directory by hand, delete its snapshots on the sandbox provider as well. A run that forks another run's checkpoint with `--resume.dir` never deletes the snapshots of that run.
 
@@ -667,7 +694,7 @@ curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/
 
 Once paused, both keep serving the API until the run is stopped, so its owner can read the committed step first.
 
-With `ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
+With `ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N, and every running rollout waits at its restore point while it is saved. Send the orchestrator its request before that moment. A request that arrives while a checkpoint of N with rollouts is being completed closes the save of its restore points and is done once it is complete. A later request saves the state as of shipping N, without rollouts.
 
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 

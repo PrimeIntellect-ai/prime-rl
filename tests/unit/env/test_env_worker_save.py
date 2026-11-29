@@ -2,12 +2,13 @@
 restore point continues."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 from verifiers.v1.env import RunSlot
 
 from prime_rl.env import worker
-from prime_rl.env.types import SaveRequest
+from prime_rl.env.types import SKIP_CLOSED, SKIP_FINISHED, SKIP_NOT_READY, SaveRequest
 from prime_rl.env.worker import EnvWorker, read_restore
 from prime_rl.utils import pathing
 
@@ -88,3 +89,132 @@ def test_a_restore_file_outside_the_run_directory_is_not_read(tmp_path, monkeypa
     worker.write_restores(tmp_path, [("e1", point("t1"))])
     assert read_restore(str(tmp_path / "t1.restore")) is None
     assert read_restore(str(tmp_path / "run" / ".." / "t1.restore")) is None
+
+
+class FakeRollout:
+    """A running rollout: its save returns a saved trace whose memory checkpoint started at
+    ``started``, or nothing for ``skipped``."""
+
+    def __init__(self, trace_id: str, *, skipped: str | None = None, started: float = 0.0) -> None:
+        self.trace = SimpleNamespace(id=trace_id)
+        self.save_skipped = skipped
+        self.started = started
+        self.saves: list[bool] = []
+        self.released = 0
+        self.disowned: list[dict] = []
+
+    async def save(self, *, hold: bool) -> dict | None:
+        self.saves.append(hold)
+        if self.save_skipped is not None:
+            return None
+        saved = point(self.trace.id)
+        saved["checkpoints"][0]["time"] = {"start": self.started or time.time()}
+        return saved
+
+    def release(self) -> None:
+        self.released += 1
+
+    def disown(self, saved: dict) -> None:
+        self.disowned.append(saved)
+
+
+def listed_worker(tmp_path, monkeypatch, rollouts: list[FakeRollout], slots: dict) -> EnvWorker:
+    monkeypatch.setattr(worker, "LIVE", rollouts)
+    monkeypatch.setattr(worker, "SAVE_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    env_worker = EnvWorker.__new__(EnvWorker)
+    env_worker.taskset_id = "tasks"
+    env_worker._warned_skips = set()
+    env_worker._windows = {}
+    env_worker._slots = slots
+    return env_worker
+
+
+def test_a_listed_save_holds_each_rollout_only_for_its_own_save(tmp_path, monkeypatch):
+    """A listed save saves only the listed runs this worker holds, each held while its own
+    memory checkpoint is taken and released right after. A run that ended before its
+    turn finished first."""
+    saved, unsaveable, unlisted = (
+        FakeRollout("t1"),
+        FakeRollout("t2", skipped="its memory snapshot failed"),
+        FakeRollout("t3"),
+    )
+    env_worker = listed_worker(
+        tmp_path,
+        monkeypatch,
+        [saved, unsaveable, unlisted],
+        {"r1": slot("e1", "t1"), "r2": slot("e2", "t2"), "r3": slot("e3", "t3"), "r4": slot("e4", "t4", "t5")},
+    )
+    directory = tmp_path / "rollouts"
+    # r5 runs on another worker, or finished before the save arrived.
+    request = SaveRequest(dir=str(directory), save_id="s", request_ids=["r1", "r2", "r4", "r5"], timeout=5)
+    response = asyncio.run(env_worker._save(request))
+
+    assert set(response.restores) == {"r1"}
+    assert response.restores["r1"].path == str(directory / "t1.restore")
+    assert read_restore(response.restores["r1"].path)[0] == "e1"
+    assert saved.saves == [True] and saved.released == 1
+    assert unsaveable.saves == [True] and unsaveable.released == 0
+    assert unlisted.saves == []
+    assert sorted(response.skipped) == ["its episode has more than one trace", "its memory snapshot failed"]
+    assert env_worker._windows == {}
+
+
+def test_a_listed_save_tries_again_until_a_rollout_can_take_its_memory_checkpoint(tmp_path, monkeypatch):
+    async def run():
+        booting = FakeRollout("t1", skipped=worker.NOT_RUNNING)
+        rollouts: list = []
+        slots = {"r1": slot("e1", "t1"), "r2": slot("e2", "t2"), "r3": slot("e3", "t3")}
+        env_worker = listed_worker(tmp_path, monkeypatch, rollouts, slots)
+        request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=["r1", "r2", "r3"], timeout=5)
+        save = asyncio.create_task(env_worker._save(request))
+        # None has booted its box yet; r3 ends, then t1 boots, in setup, and starts its program.
+        await asyncio.sleep(0.05)
+        del slots["r3"]
+        rollouts.append(booting)
+        await asyncio.sleep(0.05)
+        assert booting.saves and not save.done()
+        booting.save_skipped = None
+        while not booting.released:
+            await asyncio.sleep(0.01)
+        # t2 never boots: the save closes while it cannot take one yet.
+        env_worker._close_save("s")
+        response = await save
+        assert set(response.restores) == {"r1"}
+        assert sorted(response.skipped) == sorted([f"{SKIP_NOT_READY} ({worker.NOT_BOOTED})", SKIP_FINISHED])
+
+    asyncio.run(run())
+
+
+def test_no_memory_checkpoint_that_starts_after_the_close_is_a_restore_point(tmp_path, monkeypatch):
+    """A checkpoint the rollout started after the close may hold tokens of the next policy:
+    the rollout takes its snapshot back. A run still waiting for its turn at the close
+    starts none."""
+
+    async def run():
+        late = FakeRollout("t1", started=time.time() + 60)
+        waiting = FakeRollout("t2")
+        env_worker = listed_worker(
+            tmp_path, monkeypatch, [late, waiting], {"r1": slot("e1", "t1"), "r2": slot("e2", "t2")}
+        )
+        monkeypatch.setattr(worker, "SAVES_IN_FLIGHT", 1)
+        gate_holder = asyncio.Event()
+        original = late.save
+
+        async def slow_save(*, hold: bool) -> dict | None:
+            await gate_holder.wait()
+            return await original(hold=hold)
+
+        late.save = slow_save
+        request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=["r1", "r2"], timeout=5)
+        save = asyncio.create_task(env_worker._save(request))
+        await asyncio.sleep(0.01)
+        env_worker._close_save("s")
+        gate_holder.set()
+        response = await save
+        assert response.restores == {}
+        assert sorted(response.skipped) == [SKIP_CLOSED, SKIP_CLOSED]
+        assert late.released == 1 and [saved["id"] for saved in late.disowned] == ["t1"]
+        assert waiting.saves == []
+
+    asyncio.run(run())

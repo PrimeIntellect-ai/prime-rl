@@ -99,15 +99,41 @@ class RunRequest(BaseRequest):
     of starting the task. A file the worker cannot read starts the task over."""
 
 
+SKIP_FINISHED = "it finished before its memory checkpoint"
+SKIP_CLOSED = "the save closed before its memory checkpoint started"
+SKIP_NOT_READY = "the save closed while it could not take a memory checkpoint yet"
+"""Why a run listed in a `SaveRequest` took no restore point, besides the reasons its rollout
+gives (`Rollout.save_skipped`)."""
+
+
 class SaveRequest(BaseRequest):
-    """Take a memory checkpoint of every rollout running on the worker, and write each
-    one's restore point to `<dir>/<trace id>.restore`."""
+    """Take a memory checkpoint of rollouts running on the worker, and write each one's
+    restore point to `<dir>/<trace id>.restore`.
+
+    Without `request_ids`, every running rollout is saved at once, and each saved one
+    waits at its restore point until `release`. With `request_ids`, only those runs are
+    saved, each held only while its own memory checkpoint is taken. A run whose rollout
+    cannot take one yet (it boots, or it is in setup) is tried again until the save
+    closes (`CloseSaveRequest`). The worker answers once every listed run it holds has a
+    restore point or none."""
 
     method: ClassVar[str] = "save"
     dir: str
     timeout: float | None = None
     """Seconds each rollout gets to take its memory checkpoint. A rollout that takes
     longer has no restore point and starts over."""
+    save_id: str | None = None
+    """Names the save for `CloseSaveRequest`."""
+    request_ids: list[str] | None = None
+    """The wire ``request_id`` of each run to save."""
+
+
+class CloseSaveRequest(BaseRequest):
+    """Close the save `save_id`: no memory checkpoint starts after the worker answers,
+    and one that started later is not a restore point."""
+
+    method: ClassVar[str] = "close_save"
+    save_id: str
 
 
 class RestoreRef(BaseModel):
@@ -130,7 +156,7 @@ class SaveResponse(BaseResponse):
 
 
 class ReleaseRequest(BaseRequest):
-    """Let the rollouts a ``save`` holds at their restore points go on."""
+    """Let the rollouts a ``save`` without ``request_ids`` holds at their restore points go on."""
 
     method: ClassVar[str] = "release"
 

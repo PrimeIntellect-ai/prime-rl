@@ -711,7 +711,9 @@ class Dispatcher:
         groups, counting only their never-dispatched episodes, and the episodes in
         flight. ``restores`` holds the restore points a ``save`` just took, by the
         ``request_id`` of their run; each one that continues an in-flight episode is
-        taken out and goes with that episode. An episode without one starts over."""
+        taken out and goes with that episode. An in-flight episode carries its
+        ``dispatch_id``, so a restore point taken later can still find it. An episode
+        without one starts over."""
         groups = {
             group_id: dataclasses.replace(group, group_id=group_id)
             for group_id, group in self.groups.items()
@@ -728,7 +730,8 @@ class Dispatcher:
                 episodes.append(dataclasses.replace(episode, restore=restore))
         for meta in self.inflight.values():
             if meta.kind == "train" and meta.group_id in groups:
-                episodes.append(OpenEpisode(group_id=meta.group_id, restore=restores.pop(meta.dispatch_id, None)))
+                restore = restores.pop(meta.dispatch_id, None)
+                episodes.append(OpenEpisode(group_id=meta.group_id, restore=restore, dispatch_id=meta.dispatch_id))
         return list(groups.values()), episodes
 
     def resume_open_work(self, groups: list[GroupState], episodes: list[OpenEpisode]) -> None:
