@@ -35,9 +35,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import fmean
 
-MAX_KL = 5e-4
-"""Mean KL(vLLM || trainer) per question type, the direction of the trainer's mismatch_kl. 3.7x the largest clean value
-measured."""
+MAX_KL = 2e-4
+"""Mean KL(vLLM || trainer) per question type, the direction of the trainer's mismatch_kl. About 4x the largest clean value
+measured on Clef-Flash (4.7e-5), the size of vLLM's own noise between one request at a time and 16 at once."""
 MIN_AGREEMENT = 0.998
 """Share of the decided questions, of every type, whose top option is the same."""
 DECIDED = 0.04

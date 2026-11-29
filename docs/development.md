@@ -196,10 +196,10 @@ A decision model answers [System One records](training.md#system-one-data): SFT 
 ### Requirements for merging a decision model
 
 - Steps 1 and 2 pass in CI.
-- Every comparison of steps 3 and 5 passes. Per question type, the mean KL(vLLM || trainer) over a question's options is at most 5e-4; over all questions, the top option is the same for at least 99.8% of the decided ones, where it leads by more than 0.04 on both sides. Both sides answer the same records, with the same number of prompt tokens.
+- Every comparison of steps 3 and 5 passes. Per question type, the mean KL(vLLM || trainer) over a question's options is at most 2e-4; over all questions, the top option is the same for at least 99.8% of the decided ones, where it leads by more than 0.04 on both sides. Both sides answer the same records, with the same number of prompt tokens.
 - The export differs from the release (`compare --changed` passes), and its KL from the labels on the test records is at least 10% below the release's (on `clevr4`, below it). It is also at most 0.24 on `typed-decisions` and 0.76 on `clevr4`, three quarters of what answers that ignore the state get.
 - Before training, the run's `val/brier/mean` is within 0.01 of the Brier score that `scripts/decision_parity.py score` gives the release's `trainer` answers on `validation.jsonl`.
-- Where the dataset's card has the release's scores from vLLM's `/v1/systemone` (for `typed-decisions`, the vLLM rows of its discussion #37), accuracy and KL are within 0.02 of them.
+- Where the dataset's card has the release's scores from vLLM's `/v1/systemone` (for `typed-decisions`, the vLLM rows of its discussion #37), accuracy and KL are within 0.01 of them.
 
 As with a chat model, a result outside these limits needs a justification, such as the same comparison between two of vLLM's own runs (one request at a time against 16 at once).
 
