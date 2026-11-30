@@ -1,0 +1,18 @@
+# Qwen3-30B-A3B (MoE) RL at 128k context. Model settings only: compose it with a compute overlay
+# from `gpu/` and a data config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/qwen3-30b-a3b/rl.toml @ recipes/qwen3-30b-a3b/gpu/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/qwen3-30b-a3b/rl.toml @ recipes/qwen3-30b-a3b/gpu/h200.toml @ recipes/data/rl/swe.toml
+#
+# For tool use, train the Instruct checkpoint: add `--model.name Qwen/Qwen3-30B-A3B-Instruct-2507`.
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "Qwen/Qwen3-30B-A3B-Thinking-2507"
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6

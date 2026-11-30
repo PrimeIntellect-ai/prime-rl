@@ -107,8 +107,8 @@ def can_parse(config_cls: type, args: list[str]) -> bool:
 def test_load_configs(config_file: Path):
     """Tests that every config file parses on its own into at least one config class, or is an overlay.
 
-    An overlay only carries the deltas over a base (e.g. the glm-4.5-air budget variants over
-    `swe-budget.toml`). It must be part of a launch command documented in a config's comments,
+    An overlay only carries the deltas over a base (e.g. a recipe's `gpu/h200.toml` over its
+    `rl.toml`). It must be part of a launch command documented in a config's comments,
     which `test_launch_commands` parses.
     """
     if any(config_file in stack for _, _, stack in LAUNCH_COMMANDS):

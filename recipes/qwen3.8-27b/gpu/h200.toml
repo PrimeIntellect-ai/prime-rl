@@ -3,7 +3,7 @@
 # node, so add replicas with `--deployment.num-infer-replicas`. Trainer fit on fake 256k samples:
 # 1 node, cp 8, no activation offload: 8.5k tok/s (1,060 per GPU), 59.7 GiB peak allocated.
 #
-#   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h200.toml @ recipes/fake.toml
+#   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h200.toml @ recipes/data/rl/fake.toml
 
 [deployment]
 type = "multi_node"

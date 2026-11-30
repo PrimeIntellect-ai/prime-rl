@@ -1,6 +1,6 @@
 # Qwen3.8 27B (dense, hybrid Gated DeltaNet, 16 of 64 layers full attention) RL at 256k context.
 # Model settings only: compose it with a compute overlay from `gpu/` and a data config from
-# `recipes/data/`:
+# `recipes/data/rl/`:
 #
 #   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h200.toml @ recipes/data/rl/swe.toml
 #   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h200.toml @ recipes/data/rl/math.toml

@@ -1,0 +1,33 @@
+# llm-d append for gpu/h200.toml: fronts the P/D-disaggregated inference plane with the llm-d router
+# (Endpoint Picker + Envoy) and offloads KV to a Mooncake distributed CPU pool.
+#
+#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/h200.toml @ recipes/glm-5.3/gpu/h200-llmd.toml @ recipes/data/rl/swe.toml
+
+[inference.router]
+type = "llm-d"
+# Requests with fewer than 128 uncached tokens skip prefill and go straight to decode.
+non_cached_tokens = 128
+
+# Some prefix-cache affinity, at low priority because the Mooncake pool is shared.
+[inference.router.scorers]
+"prefix-cache-scorer" = 3.0
+
+# Prefill queues build up fast; the early pipeline-RL fill is bursty, so active requests weigh most.
+[inference.router.prefill_scorer_overrides]
+"queue-scorer" = 4.0
+"active-request-scorer" = 5.0
+
+# Decode fills its KV cache rather than a queue.
+[inference.router.decode_scorer_overrides]
+"active-request-scorer" = 5.0
+"kv-cache-utilization-scorer" = 4.0
+"queue-scorer" = 3.0
+
+[inference.kv_cache_offload]
+type = "mooncake"
+# Auto-detection is unreliable: list the RDMA NICs from `nvidia-smi topo -m` on your nodes.
+device_name = "mlx5_0,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_9,mlx5_10,mlx5_11"
+
+[inference.kv_cache_offload.cpu]
+# 1 TB per node, 16 TB in total.
+num_bytes = 1_000_000_000_000

@@ -1,0 +1,28 @@
+# SFT for minimax-m2.5: the model and the trainer setup of gpu/h200.toml (its trainer nodes,
+# parallelism, offload and precision), with the sequence length of rl.toml. Not tested as SFT.
+#
+#   uv run sft @ recipes/minimax-m2.5/sft.toml @ recipes/data/sft/math.toml
+
+[model]
+name = "PrimeIntellect/MiniMax-M2.5-bf16"
+ep = 8
+cp = 4
+
+[optim]
+type = "adamw"
+weight_decay = 0.01
+
+[data]
+# Two packed rows per data-parallel rank per step (8 ranks at cp 4).
+batch_size = 16
+micro_batch_size = 1
+seq_len = 131072
+
+[renderer]
+name = "minimax-m2"
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+
+[slurm]

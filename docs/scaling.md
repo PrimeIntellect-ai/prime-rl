@@ -248,8 +248,8 @@ Then add nodes instead of CP (`cp = 1`) and run one full-length sequence per GPU
 
 Examples:
 
-- [`recipes/qwen3-235b-a22b/sft-max-perf.toml`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/qwen3-235b-a22b): Qwen3-235B-A22B SFT on 4 x 8 B300 at 16k, around 46% MFU.
-- [`recipes/glm-5.3/sft/h200/16k-12-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3/sft/h200): the same recipe as an overlay for GLM-5.3 SFT on 12 H200 nodes.
+- [`recipes/qwen3-235b-a22b/sft.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/qwen3-235b-a22b/sft.toml): Qwen3-235B-A22B SFT on 4 x 8 B300 at 16k, around 46% MFU.
+- [`recipes/glm-5.3/gpu/h200-sft-12-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/gpu/h200-sft-12-node.toml): the same recipe as an overlay for GLM-5.3 SFT on 12 H200 nodes.
 
 ## SLURM
 
@@ -312,7 +312,7 @@ Full multi-node configs ship under [`recipes/`](https://github.com/PrimeIntellec
 
 - [`nemotron-3-super/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3-super) — 2 trainer + 4 inference node RL on a 120B hybrid-Mamba MoE at 256k context.
 - [`glm-5.3/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale and P/D-disaggregated inference across the GLM-5 family.
-- [`glm-4.5-air/swe-2-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-4.5-air/swe-2-node.toml) — train a 100B+ MoE on only two nodes: a single-node sign-SGD trainer (full optimizer offload) paired with one inference replica at batch size 64. An overlay on the shared `swe-budget.toml` base — launch with `uv run rl @ swe-budget.toml @ swe-2-node.toml`.
+- [`glm-4.5-air/gpu/h200-1-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-4.5-air/gpu/h200-1-node.toml) — train a 100B+ MoE on only two nodes: a single-node sign-SGD trainer (full optimizer offload) paired with one inference replica. Launch with `uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/h200-1-node.toml @ recipes/data/rl/swe.toml --orchestrator.batch-size 64`.
 
 For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. Point clients at the router URL the launcher prints.
 

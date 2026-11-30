@@ -1,0 +1,67 @@
+# The INTELLECT-3.1 data mix: SWE (r2e-gym), search (deepdive), math, logic and code, each with a
+# zero-advantage curriculum gate, evaluated on SWE-bench Verified and AIME 2025. The deepdive
+# source needs SERPER_API_KEY in the launch shell. Compose it after a model's rl.toml and compute
+# overlay:
+#
+#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/h200.toml @ recipes/data/rl/mix.toml
+
+[orchestrator]
+batch_size = 2048
+
+[orchestrator.train]
+group_size = 8
+
+[[orchestrator.train.source]]
+name = "swe"
+ratio = 0.3
+curriculum = { gates = { zero_advantage = { type = "advantage_range" } } }
+env.taskset.id = "r2e-gym"
+env.agent.harness.id = "bash"
+
+[[orchestrator.train.source]]
+name = "deepdive"
+ratio = 0.2
+curriculum = { gates = { zero_advantage = { type = "advantage_range" } } }
+env.taskset.id = "deepdive"
+env.agent.harness.id = "rlm"
+env.agent.harness.skills = ["search"]
+env.agent.harness.forward_env = ["SERPER_API_KEY"]
+
+[[orchestrator.train.source]]
+name = "math"
+ratio = 0.3
+curriculum = { gates = { zero_advantage = { type = "advantage_range" } } }
+env.taskset.id = "i3_math"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+
+[[orchestrator.train.source]]
+name = "logic"
+ratio = 0.2
+curriculum = { gates = { zero_advantage = { type = "advantage_range" } } }
+env.taskset.id = "i3_logic"
+env.taskset.filter.max = 0.874
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+
+[[orchestrator.train.source]]
+name = "code"
+ratio = 0.2
+curriculum = { gates = { zero_advantage = { type = "advantage_range" } } }
+env.taskset.id = "i3_code"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+
+[orchestrator.eval]
+interval = 25
+
+[[orchestrator.eval.source]]
+name = "swe-bench-verified"
+env.taskset.id = "swebench-verified"
+env.agent.harness.id = "bash"
+
+[[orchestrator.eval.source]]
+name = "aime2025"
+env.taskset.id = "aime25"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"

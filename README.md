@@ -183,7 +183,7 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 
 ## Recipes
 
-The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Most recipes compose a model config, a GPU overlay and a data overlay; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results.
+The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Each recipe composes a model config and a data overlay, plus a GPU overlay for RL; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results.
 
 | Model | Recipe |
 |---|---|

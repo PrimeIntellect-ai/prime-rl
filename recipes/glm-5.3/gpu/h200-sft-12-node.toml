@@ -1,0 +1,21 @@
+# 12-node, 16k-token overlay for sft.toml: enough GPUs that the model state fits without CP or
+# offloading, so each GPU runs one 16k sequence per micro batch and blocks compile with fullgraph.
+# Peak memory is about 115 GiB per GPU. Compose it after the data overlay:
+#
+#   uv run sft @ recipes/glm-5.3/sft.toml @ recipes/data/sft/math.toml @ recipes/glm-5.3/gpu/h200-sft-12-node.toml
+
+[model]
+cp = 1
+offload = "none"
+ac_offloading = "None"
+
+[model.compile]
+fullgraph = true
+
+[data]
+seq_len = 16384
+batch_size = 96
+micro_batch_size = 1
+
+[deployment]
+num_train_nodes = 12

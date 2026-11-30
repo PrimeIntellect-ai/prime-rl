@@ -1,0 +1,20 @@
+# INTELLECT-3.1 (INTELLECT-3-Base, MoE) RL at 128k context. Model settings only: compose it with a
+# compute overlay from `gpu/` and a data config from `recipes/data/rl/`. The INTELLECT-3.1 run
+# trained on the data mix:
+#
+#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/h200.toml @ recipes/data/rl/mix.toml
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "PrimeIntellect/INTELLECT-3-Base"
+
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+weight_decay = 0.01
+
+[orchestrator.renderer]
+name = "default"

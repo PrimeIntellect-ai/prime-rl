@@ -63,12 +63,19 @@ The IPO band has the same width in probability everywhere. The IcePop cone is ve
 
 ## Reproducing
 
-The configs are in [`recipes/glm-4.5-air/ipo-ablation/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air/ipo-ablation): a shared `base.toml` and one overlay per loss. See the [GLM-4.5-Air README](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) for cluster setup.
+The ablation runs the [GLM-4.5-Air recipe](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) on `recipes/data/rl/swe.toml` at batch 256 x group 16. Three changes make the trainer-inference mismatch harder to handle: router replay off, staleness up to 64 steps, and an output-token term in the length penalty. The arms differ only in `trainer.loss`.
 
 ```bash
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/ipo.toml
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/ipo.toml --trainer.loss.eps 0.2
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/icepop.toml
+ABLATION="--no-trainer.enable-router-replay --orchestrator.max-staleness 64 \
+  --orchestrator.batch-size 256 --orchestrator.train.group-size 16 \
+  --orchestrator.train.algo.length-penalty.num-output-tokens-weight 0.1 \
+  --orchestrator.train.algo.length-penalty.num-input-tokens-weight 0.1 \
+  --orchestrator.train.algo.length-penalty.num-turns-weight 0.1"
+RECIPE="@ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/h200.toml @ recipes/data/rl/swe.toml"
+
+uv run rl $RECIPE $ABLATION --trainer.loss.type ipo
+uv run rl $RECIPE $ABLATION --trainer.loss.type ipo --trainer.loss.eps 0.2
+uv run rl $RECIPE $ABLATION --trainer.loss.type icepop --trainer.loss.ratio-low 0.2 --trainer.loss.ratio-high 5.0
 ```
 
 Compare `mismatch_kl/all/mean` and the training solve rate across arms.

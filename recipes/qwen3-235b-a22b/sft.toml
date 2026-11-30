@@ -1,0 +1,50 @@
+# SFT for qwen3-235b-a22b on 4 B300 nodes at 16k, trainer only: the Max Trainer Throughput Recipe
+# (docs/scaling.md#max-trainer-throughput-recipe). FSDP over 32 GPUs with ep 8, one packed 16k
+# sample per GPU per step, full activation checkpointing, fp32 AdamW states, FA4 varlen attention,
+# fullgraph compile per block, and no CPU offloading.
+#
+#   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/data/sft/math.toml
+#
+# As a throughput reference (around 46% MFU), run 20 steps on balanced routing:
+#
+#   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/data/sft/fake.toml --model.debug.force-balanced-routing --max-steps 20
+#
+# `dist_timeout_seconds` covers the first run, which builds the HF -> prime-rl conversion cache.
+
+dist_timeout_seconds = 14400
+
+# The renderer registry lists Qwen/Qwen3-235B-A22B but not the 2507 Thinking variant, which uses
+# the same Qwen3 chat template.
+[renderer]
+name = "qwen3"
+
+[model]
+name = "Qwen/Qwen3-235B-A22B-Thinking-2507"
+seq_len = 16384
+ep = 8
+offload = "none"
+ac_offloading = "None"
+
+# Selective AC does not fit at seq 16384 on 4 nodes with fp32 AdamW states and the torch dispatch.
+[model.ac]
+mode = "full"
+
+[model.compile]
+fullgraph = true
+
+[model.moe.dispatch]
+type = "torch"
+
+[optim]
+type = "adamw"
+
+[data]
+seq_len = 16384
+batch_size = 32
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+
+[slurm]

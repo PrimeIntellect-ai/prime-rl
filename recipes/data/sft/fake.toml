@@ -1,0 +1,9 @@
+# Trainer-only SFT fit test on fake samples of the model's seq_len. MoE models add
+# `--model.debug.force-balanced-routing`, since untrained routing is badly unbalanced. Read tok/s
+# and `perf/peak_allocated_memory` of steps 2 and 3 (step 1 includes torch.compile).
+#
+#   uv run sft @ recipes/qwen3.8-flash-next/sft.toml @ recipes/data/sft/fake.toml --model.debug.force-balanced-routing
+
+max_steps = 3
+
+[data.fake]
