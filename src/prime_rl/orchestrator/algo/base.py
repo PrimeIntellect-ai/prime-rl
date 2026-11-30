@@ -2,24 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 import numpy as np
 import verifiers.v1 as vf
 
 from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
-from prime_rl.orchestrator.credit import record_shaped_reward
-from prime_rl.orchestrator.reward_shaping import shape_rewards
 
 if TYPE_CHECKING:
-    import torch
-
-    from prime_rl.configs.reward_shaping import RewardShapingConfig
     from prime_rl.env.heads import EpisodeHead, TraceHead
-
-
-RewardValues = TypeVar("RewardValues", list[float], "torch.Tensor")
+    from prime_rl.orchestrator.reward_shaping import RewardShaping
 
 
 def has_sampled_tokens(trace: vf.Trace | TraceHead) -> bool:
@@ -60,24 +53,6 @@ class Algorithm:
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
-        self.reward_shaping: tuple[RewardShapingConfig, ...] = ()
-
-    def training_rewards(self, traces: list[TraceHead], rewards: RewardValues) -> RewardValues:
-        """Return the source-shaped rewards for this cohort and record the values for metrics."""
-        if isinstance(rewards, list):
-            if self.reward_shaping:
-                import torch
-
-                rewards = shape_rewards(
-                    traces, torch.tensor(rewards, dtype=torch.float64), self.reward_shaping
-                ).tolist()
-            values = rewards
-        else:
-            rewards = shape_rewards(traces, rewards, self.reward_shaping)
-            values = rewards.tolist()
-        for trace, reward in zip(traces, values, strict=True):
-            record_shaped_reward(trace, reward)
-        return rewards
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
@@ -108,13 +83,11 @@ class Algorithm:
         """Assign rollout-local, per-token annotations (loss weights) to the nodes of one
         finalized episode, in the env worker that ran it."""
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        """Credit a finalized cohort: one advantage (``assign_advantage``) and optionally one rl
-        weight (``assign_rl_weight``) per trace. Use ``training_rewards`` to apply the source's
-        shaping terms and record the rewards used for credit assignment."""
-
-    def reconfigure(self, config: AlgoConfig) -> None:
-        """Adopt a live config update, in which only fields marked LIVE can differ."""
+    async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
+        """Credit a finalized group: one advantage (``assign_advantage``) and optionally one rl
+        weight (``assign_rl_weight``) per trace. An algorithm whose config sets
+        ``supports_reward_shaping`` credits each cohort it compares from
+        ``shaping.rewards(cohort)``: the cohort's rewards after the source's shaping terms."""
 
     async def finalize_episode(self, episode: vf.Episode) -> None:
         """Run rollout-local scoring when the episode has trainable traces."""

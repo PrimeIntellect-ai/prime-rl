@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import weakref
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,6 +16,7 @@ from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.reward_shaping import RewardShaping
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
@@ -123,7 +125,7 @@ def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_siz
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
-        algorithm=Algorithm(GRPOAlgoConfig(), None),
+        score_group=partial(Algorithm(GRPOAlgoConfig(), None).score_group, shaping=RewardShaping()),
     )
     return TrainSink(
         config,

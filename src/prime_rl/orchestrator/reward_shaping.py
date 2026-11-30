@@ -1,19 +1,52 @@
-"""Training rewards for a cohort of eligible traces."""
+"""Reward shaping: the rewards a source trains on, its task rewards plus its shaping terms."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from verifiers.v1.trace import min_new_input_tokens
 
-from prime_rl.configs.reward_shaping import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
+from prime_rl.configs.reward_shaping import (
+    CostLengthPenaltyConfig,
+    LengthPenaltyShapingConfig,
+    LinearLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
+from prime_rl.orchestrator.credit import record_shaped_reward
 
 if TYPE_CHECKING:
-    import torch
     import verifiers.v1 as vf
 
-    from prime_rl.configs.reward_shaping import LengthPenaltyConfig, RewardShapingConfig
+    from prime_rl.configs.reward_shaping import RewardShapingConfig
     from prime_rl.env.heads import TraceHead
+
+
+class RewardShaping:
+    """A source's reward shaping terms, as its config sets them now."""
+
+    def __init__(self, terms: Sequence[RewardShapingConfig] = ()):
+        self.terms = tuple(terms)
+
+    def rewards(self, traces: list[TraceHead]) -> np.ndarray:
+        """The training rewards of a cohort: each trace's task reward plus every term's delta.
+        Every term reads the cohort's task rewards, so the order of terms does not matter. Records
+        each training reward on its trace for the ``shaped_reward`` metrics."""
+        task_rewards = np.array([trace.reward for trace in traces], dtype=np.float64)
+        rewards = task_rewards.copy()
+        for term in self.terms:
+            delta = SHAPING_TERMS[type(term)](term, traces, task_rewards)
+            if delta is not None:
+                rewards += delta
+        for trace, reward in zip(traces, rewards.tolist(), strict=True):
+            record_shaped_reward(trace, reward)
+        return rewards
+
+
+ShapingTerm = Callable[[Any, list["TraceHead"], np.ndarray], "np.ndarray | None"]
+"""A term's delta to a cohort's rewards, from the term's config, the cohort's traces and their
+task rewards. None adds nothing."""
 
 
 def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
@@ -55,49 +88,47 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
-def shape_rewards(
-    traces: list[TraceHead], rewards: torch.Tensor, shaping: tuple[RewardShapingConfig, ...]
-) -> torch.Tensor:
-    """Add each shaping term's delta, computed from the same task rewards and cohort."""
-    deltas = [delta for term in shaping if (delta := _length_penalty_delta(traces, rewards, term.penalty)) is not None]
-    return rewards + sum(deltas[1:], deltas[0]) if deltas else rewards
-
-
-def _length_penalty_delta(
-    traces: list[TraceHead], rewards: torch.Tensor, length_penalty: LengthPenaltyConfig
-) -> torch.Tensor | None:
-    import torch
-
-    if not (rewards > 0).any():
-        # A group where every rollout failed has no success to keep, so it is not charged for length.
+def length_penalty(
+    term: LengthPenaltyShapingConfig, traces: list[TraceHead], task_rewards: np.ndarray
+) -> np.ndarray | None:
+    if not (task_rewards > 0).any():
+        # A cohort where every rollout failed has no success to keep, so it is not charged for length.
         return None
+    if isinstance(term.penalty, CostLengthPenaltyConfig):
+        return -_cost_penalty(term.penalty, traces)
+    return -_linear_penalty(term.penalty, traces, task_rewards)
+
+
+def _cost_penalty(penalty: CostLengthPenaltyConfig, traces: list[TraceHead]) -> np.ndarray:
+    """Each rollout pays for its own cost: no cohort normalization, no pass-rate scaling.
+    Subagent tokens count like the main agent's."""
     lengths = [trace.length_tokens for trace in traces]
-    if isinstance(length_penalty, CostLengthPenaltyConfig):
-        # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
-        # Subagent tokens count like the main agent's.
-        cost = rewards.new_tensor(
-            [
-                length_penalty.num_output_tokens_weight * (length.output + length.subagent_output)
-                + length_penalty.num_input_tokens_weight * (length.input + length.subagent_input)
-                for length in lengths
-            ],
-            dtype=torch.float64,
-        )
-        penalty = (length_penalty.weight * cost).clamp(0, 1)
-        exempt = rewards.new_tensor(
-            [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
-        )
-        penalty = penalty.masked_fill(exempt, 0.0)
-        return -penalty.to(rewards.dtype)
-    subagent_weight = (
-        length_penalty.subagent_token_weight if isinstance(length_penalty, LinearSubagentLengthPenaltyConfig) else 1.0
+    cost = np.array(
+        [
+            penalty.num_output_tokens_weight * (length.output + length.subagent_output)
+            + penalty.num_input_tokens_weight * (length.input + length.subagent_input)
+            for length in lengths
+        ]
     )
-    output = rewards.new_tensor([length.output + subagent_weight * length.subagent_output for length in lengths])
-    input = rewards.new_tensor([length.input + subagent_weight * length.subagent_input for length in lengths])
-    turns = rewards.new_tensor([trace.trainable_turns for trace in traces])
-    penalty_frac = (
-        length_penalty.num_output_tokens_weight * (output / output.max().clamp(min=1))
-        + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
-        + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
+    charged = np.array([trace.stop_condition not in penalty.skip_stop_conditions for trace in traces])
+    return np.where(charged, np.clip(penalty.weight * cost, 0, 1), 0.0)
+
+
+def _linear_penalty(
+    penalty: LinearLengthPenaltyConfig, traces: list[TraceHead], task_rewards: np.ndarray
+) -> np.ndarray:
+    subagent_weight = penalty.subagent_token_weight if isinstance(penalty, LinearSubagentLengthPenaltyConfig) else 1.0
+    lengths = [trace.length_tokens for trace in traces]
+    output = np.array([length.output + subagent_weight * length.subagent_output for length in lengths])
+    input = np.array([length.input + subagent_weight * length.subagent_input for length in lengths])
+    turns = np.array([trace.trainable_turns for trace in traces], dtype=np.float64)
+    fraction = (
+        penalty.num_output_tokens_weight * output / max(output.max(), 1.0)
+        + penalty.num_input_tokens_weight * input / max(input.max(), 1.0)
+        + penalty.num_turns_weight * turns / max(turns.max(), 1.0)
     )
-    return -(rewards.mean().clamp_min(0) * penalty_frac)
+    return max(task_rewards.mean(), 0.0) * fraction
+
+
+SHAPING_TERMS: dict[type, ShapingTerm] = {LengthPenaltyShapingConfig: length_penalty}
+"""Each ``RewardShapingConfig`` member's term."""

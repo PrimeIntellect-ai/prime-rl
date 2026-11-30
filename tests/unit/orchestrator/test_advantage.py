@@ -25,7 +25,7 @@ from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
 from prime_rl.orchestrator.envs import TrainEnv
-from prime_rl.orchestrator.reward_shaping import length_penalty_tokens
+from prime_rl.orchestrator.reward_shaping import RewardShaping, length_penalty_tokens
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -171,18 +171,27 @@ def _length_penalty_tokens(trace: vf.Trace, subagent_token_weight: float) -> tup
     return output + subagent_token_weight * subagent_output, input + subagent_token_weight * subagent_input
 
 
-def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
+def _score(algo, group: list[vf.Episode], shaping: RewardShaping | None = None) -> list[EpisodeHead]:
     """Drive ``algo.score_group`` over the group's heads."""
     heads = [episode_head(episode) for episode in group]
-    asyncio.run(algo.score_group(heads))
+    asyncio.run(algo.score_group(heads, shaping or RewardShaping()))
     return heads
+
+
+def _score_env(env: TrainEnv, group: list[vf.Episode]) -> list[EpisodeHead]:
+    """Drive the source's ``score_group``, with its reward shaping, over the group's heads."""
+    heads = [episode_head(episode) for episode in group]
+    asyncio.run(env.score_group(heads))
+    return heads
+
+
+def _length_penalty(penalty) -> RewardShaping:
+    return RewardShaping([LengthPenaltyShapingConfig(penalty=penalty)])
 
 
 def _grpo_heads(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[EpisodeHead]:
     algo = GRPOAlgorithm(GRPOAlgoConfig(length_weighted_baseline=length_weighted_baseline), clients=None)
-    if length_penalty is not None:
-        algo.reward_shaping = (LengthPenaltyShapingConfig(penalty=length_penalty),)
-    return _score(algo, group)
+    return _score(algo, group, _length_penalty(length_penalty) if length_penalty is not None else None)
 
 
 def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[float]:
@@ -321,7 +330,7 @@ def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
     algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
     for lengths in ([10, 30], [100, 300]):
         group = [received(episode) for episode in _make_group(rewards=[1.0, 0.0], completion_lengths=lengths)]
-        asyncio.run(algo.score_group(group))
+        asyncio.run(algo.score_group(group, RewardShaping()))
         weights = [w for episode in group for sample in train_trace(episode.traces[0]) for w in sample.rl_weights]
         assert sorted(set(weights)) == pytest.approx([0.0, 1.0 / sum(lengths)])
         assert sum(weights) == pytest.approx(1.0)
@@ -350,9 +359,7 @@ def test_source_reconfigure_applies_new_length_penalty():
     algo = GRPOAlgorithm(config.algo, clients=None)
     env = TrainEnv(config, None, [], None, None, algo)
     env.reconfigure(config.model_copy(update={"reward_shaping": [LengthPenaltyShapingConfig(penalty=cfg)]}), step=1)
-    group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30])]
-
-    asyncio.run(algo.score_group(group))
+    group = _score_env(env, _make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30]))
 
     assert [_scalar(episode) for episode in group] == pytest.approx(
         _grpo(_make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30]), length_penalty=cfg)
@@ -579,13 +586,13 @@ def test_source_shaping_terms_add_deltas_from_the_task_reward():
     env = TrainEnv(config, None, [], None, None, GRPOAlgorithm(config.algo, clients=None))
 
     group = _make_group([1.0, 0.0], completion_lengths=[10, 40])
-    heads = _score(env.algorithm, group)
+    heads = _score_env(env, group)
     assert [head.traces[0].reward for head in heads] == [1.0, 0.0]
     assert _shaped(heads) == [0.875, -0.5]
     assert [_scalar(head) for head in heads] == [0.6875, -0.6875]
 
     env.reconfigure(config.model_copy(update={"reward_shaping": []}), step=1)
-    assert _shaped(_score(env.algorithm, group)) == [1.0, 0.0]
+    assert _shaped(_score_env(env, group)) == [1.0, 0.0]
 
 
 @pytest.mark.parametrize(
@@ -599,12 +606,11 @@ def test_source_shaping_terms_add_deltas_from_the_task_reward():
     ],
 )
 def test_multi_agent_shaping_uses_separate_reward_cohorts(algorithm, expected_advantages):
-    algorithm.reward_shaping = (LengthPenaltyShapingConfig(penalty=LinearLengthPenaltyConfig(**OUTPUT_ONLY)),)
     heads = [episode_head(episode) for episode in _make_group([1.0, 0.0, 0.0], completion_lengths=[10, 40, 80])]
     trace = heads[2].traces[0]
     trace.agent = trace.agent.model_copy(update={"name": "other"})
 
-    asyncio.run(algorithm.score_group(heads))
+    asyncio.run(algorithm.score_group(heads, _length_penalty(LinearLengthPenaltyConfig(**OUTPUT_ONLY))))
 
     assert _shaped(heads) == [0.9375, -0.25, 0.0]
     assert [_scalar(head) for head in heads] == expected_advantages
@@ -633,7 +639,6 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
         baseline = (weights * shaped).sum() / weights.sum()
         advantages = [trace_advantage(trace) for trace in traces]
         assert advantages == pytest.approx(shaped - baseline, abs=1e-6)
-        assert advantages == np.asarray(advantages, dtype=np.float32).tolist()
 
 
 @pytest.mark.parametrize(

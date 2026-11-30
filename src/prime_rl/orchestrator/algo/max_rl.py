@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
+    from prime_rl.orchestrator.reward_shaping import RewardShaping
 
 
 class MaxRLAlgorithm(Algorithm):
@@ -21,12 +24,10 @@ class MaxRLAlgorithm(Algorithm):
     Assumes non-negative (canonically binary) rewards; a group with mean reward
     <= 0 carries no signal and gets zero advantages."""
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        import torch  # only the trainer-side extras ship torch; an eval process never scores a group
-
+    async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        rewards = np.array([trace.reward for trace in traces], dtype=np.float64)
         mean = rewards.mean()
-        advantages = torch.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean
+        advantages = np.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean
         for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)

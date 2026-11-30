@@ -143,7 +143,7 @@ At runtime, each env's `TrainEnv` (`prime_rl.orchestrator.envs`) resolves the al
 
 | `algo.type` | Class | hook(s) — stage |
 |---|---|---|
-| `grpo` | `GRPOAlgorithm` | `score_group`: group-norm credit (optional length penalty) |
+| `grpo` | `GRPOAlgorithm` | `score_group`: group-norm credit on the source's shaped rewards |
 | `echo` | `EchoAlgorithm` | `score_episode`: weighted ce on observation tokens; `score_group`: group-norm credit (inherited) |
 | `max_rl` | `MaxRLAlgorithm` | `score_group`: mean-normalized group credit |
 | `rae` | `RAEAlgorithm` | `score_group`: per-agent EMA-baseline credit |
@@ -156,9 +156,9 @@ Algorithms operate on native verifier artifacts and annotate their message graph
 
 - `async score_episode(episode)` — rollout-local, per-token work on the trace graph (loss weights), in the env worker that ran the episode, before it keeps the episode's training samples.
 - `async score_sample(token_ids, sampled, context)` — model-calling scoring of one kept sample (reference logprobs), in the replica's sample server, retried and bounded by `[serve.scoring]`. `sample_context(episode, trace)` gathers what it needs of the trace in the env worker; `bind(client, model)` connects its models in the sample server.
-- `async score_group(episodes)` — group-relative scoring after the cohort completes.
+- `async score_group(episodes, shaping)` — group-relative scoring after the cohort completes, with the source's [reward shaping](#reward-shaping).
 
-The env worker calls `score_episode` through `finalize_episode`, which skips episodes with no trainable sampled tokens, then keeps each trainable branch's per-token columns (tokens, masks, logprobs, policy versions, loss weights) as a sample in its replica's sample server, which runs `score_sample` on it. The orchestrator only references the samples: it calls `score_group` once a group completes. Credit is one advantage per trace (`assign_advantage`), plus an optional rl loss weight (`assign_rl_weight`), both kept in the trace head's `info`. An algorithm can call `self.training_rewards(traces, rewards)` on each cohort before assigning credit. This applies the source's shaping terms and records the resulting rewards for training metrics. An algorithm that credits tokens unevenly assigns one advantage per trainable token of a branch instead (`assign_advantages(trace, branch, values)`); `token_layout(trace)` gives each branch's trainable tokens per sampled node, which is how many values it takes and where its turns start. The head carries that layout, so the orchestrator never needs the rollout's tokens to size the values. A trace credited per token uses token advantages on every branch, and a branch assigned none gets 0.0. The trainer fetches each admitted sample and spreads the advantage and rl weight over its sampled tokens; token advantages the orchestrator writes into the sample in the sample server, as one more column, before the sample can ship.
+The env worker calls `score_episode` through `finalize_episode`, which skips episodes with no trainable sampled tokens, then keeps each trainable branch's per-token columns (tokens, masks, logprobs, policy versions, loss weights) as a sample in its replica's sample server, which runs `score_sample` on it. The orchestrator only references the samples: it calls `score_group` once a group completes. Credit is one advantage per trace (`assign_advantage`), plus an optional rl loss weight (`assign_rl_weight`), both kept in the trace head's `info`. An algorithm that credits rewards takes each cohort's rewards from `shaping.rewards(traces)`, which applies the source's shaping terms and records the resulting rewards for training metrics. An algorithm that credits tokens unevenly assigns one advantage per trainable token of a branch instead (`assign_advantages(trace, branch, values)`); `token_layout(trace)` gives each branch's trainable tokens per sampled node, which is how many values it takes and where its turns start. The head carries that layout, so the orchestrator never needs the rollout's tokens to size the values. A trace credited per token uses token advantages on every branch, and a branch assigned none gets 0.0. The trainer fetches each admitted sample and spreads the advantage and rl weight over its sampled tokens; token advantages the orchestrator writes into the sample in the sample server, as one more column, before the sample can ship.
 
 The algorithm config states which loss component its action tokens feed (`action_loss_type`, a class variable on each config class). Every class is constructed with its algorithm config plus the one host-owned resource it can't rebuild — the live policy clients (`self.clients`). Everything else an algorithm needs it builds from its own config in `setup()`: `opd` connects its frozen `teacher`; `opsd` builds the renderer for its demonstration hint from the policy's renderer config and tokenizer. Writing your own algorithm is subclassing `Algorithm` and overriding the hooks its signal needs (see [Authoring an Algorithm](#authoring-an-algorithm)).
 
@@ -375,7 +375,7 @@ The default advantage is per-group reward minus per-group baseline (DR-GRPO with
 
 ### Reward Shaping
 
-A training source can set `reward_shaping` to a list of terms. Each term reads the original task rewards and the cohort chosen by the algorithm. The training reward is the task reward plus the sum of the terms' deltas. Sources inherit the list from `orchestrator.train` unless they supply their own, and an empty list disables shaping. Live source updates apply when completed groups are scored.
+A training source can set `reward_shaping` to a list of terms, each selected by its `type`. Each term reads the original task rewards and the cohort chosen by the algorithm. The training reward is the task reward plus the sum of the terms' deltas, so the order of terms does not matter. Sources inherit the list from `orchestrator.train` unless they supply their own, and an empty list disables shaping. Live source updates apply when completed groups are scored.
 
 `grpo` and `echo` shape each rollout group. `hierarchical_grpo` shapes each solver or proposer peer group, and `rae` shapes each agent's rollouts within a group before updating that agent's moving baseline.
 
@@ -413,7 +413,9 @@ penalty.num_input_tokens_weight = 0.25
 penalty.skip_stop_conditions = ["max_turn_tokens"]
 ```
 
-Algorithms that use `training_rewards` log the resulting reward at `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. The `reward` metric reports the task reward, which gives the solve rate on binary tasks.
+A new term is a config class with its own `type` literal, added to `RewardShapingConfig` in `prime_rl.configs.reward_shaping`, and a function in `SHAPING_TERMS` in `prime_rl.orchestrator.reward_shaping`. The function takes the term's config, the cohort's trace heads, and their task rewards, and returns one delta per trace, or `None` to leave the cohort unchanged.
+
+Algorithms that take rewards from `shaping.rewards` log the resulting reward at `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. The `reward` metric reports the task reward, which gives the solve rate on binary tasks.
 
 ### GRPO Baseline and Loss Aggregation
 
@@ -506,16 +508,14 @@ There is no config hook that points at user code — a new credit-assignment sch
 
 ```python
 # src/prime_rl/orchestrator/algo/my_algo.py
-import torch
-
-from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage
 
 
 class MyAlgorithm(Algorithm):
-    async def score_group(self, episodes):
-        traces = [trace for episode in episodes for trace in episode.traces]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+    async def score_group(self, episodes, shaping):
+        traces = [trace for _, trace in iter_trainable_traces(episodes)]
+        rewards = shaping.rewards(traces)  # task rewards plus the source's shaping, as float64
         advantages = ...  # one value per trace
         for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)
@@ -525,7 +525,7 @@ Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated
 
 Curriculum admission and metrics read each trace's advantage after group scoring.
 
-To support source-level reward shaping, set `supports_reward_shaping = True` on the algorithm config class and call `self.training_rewards(traces, rewards)` with the cohort whose rewards and lengths the shaping terms should use.
+To support source-level reward shaping, set `supports_reward_shaping = True` on the algorithm config class and take rewards from `shaping.rewards(traces)` for each cohort whose rewards and lengths the shaping terms should use. A source with shaping terms fails loudly if its algorithm credits a trace without them.
 
 ### Reference Scoring
 

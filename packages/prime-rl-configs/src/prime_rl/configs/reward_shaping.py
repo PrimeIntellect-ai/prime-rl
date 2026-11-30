@@ -1,3 +1,8 @@
+"""Reward shaping terms: each one adds a delta to a cohort's task rewards to give the rewards a
+source trains on. A term is a config class with its own ``type``, a member of
+``RewardShapingConfig``, and a function in the orchestrator's ``SHAPING_TERMS``
+(``prime_rl.orchestrator.reward_shaping``)."""
+
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field
@@ -69,9 +74,12 @@ LengthPenaltyConfig: TypeAlias = Annotated[
 
 
 class LengthPenaltyShapingConfig(BaseConfig):
+    """Subtracts a length penalty from each rollout's task reward. A cohort where no rollout has a
+    positive task reward is not charged."""
+
     type: Literal["length_penalty"] = "length_penalty"
     penalty: LengthPenaltyConfig
     """Length penalty to subtract from each rollout's task reward."""
 
 
-RewardShapingConfig: TypeAlias = LengthPenaltyShapingConfig
+RewardShapingConfig: TypeAlias = Annotated[LengthPenaltyShapingConfig, Field(discriminator="type")]

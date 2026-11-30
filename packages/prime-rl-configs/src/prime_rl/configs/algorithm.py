@@ -132,6 +132,8 @@ class BaseAlgoConfig(BaseConfig):
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
     supports_reward_shaping: ClassVar[bool] = False
+    """Whether the algorithm's ``score_group`` credits each cohort from ``shaping.rewards(cohort)``,
+    so a source using it may set ``reward_shaping``."""
 
     @property
     def rollout_model(self) -> ModelReference:

@@ -6,6 +6,7 @@ import dataclasses
 import shutil
 import uuid
 from collections import deque
+from functools import partial
 from types import SimpleNamespace
 
 import msgspec
@@ -36,6 +37,7 @@ from prime_rl.orchestrator.ckpt import (
 )
 from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.orchestrator import Orchestrator
+from prime_rl.orchestrator.reward_shaping import RewardShaping
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
@@ -73,7 +75,7 @@ def sink(*, batch_size=100, names=("test",), group_size=None) -> TrainSink:
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
-        algorithm=Algorithm(GRPOAlgoConfig(), None),
+        score_group=partial(Algorithm(GRPOAlgoConfig(), None).score_group, shaping=RewardShaping()),
     )
     return TrainSink(
         config,

@@ -32,7 +32,10 @@ from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
+from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.credit import trace_shaped_reward
+from prime_rl.orchestrator.reward_shaping import RewardShaping
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
@@ -253,7 +256,7 @@ class TrainEnv(Env):
         self.renderer_config = renderer_config
         self.connected: InferenceClient | None = None
         self.algorithm = algorithm
-        self.algorithm.reward_shaping = tuple(config.reward_shaping)
+        self.reward_shaping = RewardShaping(config.reward_shaping)
         self.uses_live_policy = config.algo.rollout_model == "policy"
         self.sampling = self.build_sampling(config)
         # Sampling by the first step it applies to; live updates add entries.
@@ -283,10 +286,23 @@ class TrainEnv(Env):
         if config.sampling != self.config.sampling:
             self.sampling = self.build_sampling(config)
             self.sampling_by_step[step] = self.sampling
-        if config.algo != self.config.algo:
-            self.algorithm.reconfigure(config.algo)
-        self.algorithm.reward_shaping = tuple(config.reward_shaping)
+        self.reward_shaping = RewardShaping(config.reward_shaping)
         self.config = config
+
+    async def score_group(self, group: list[EpisodeHead]) -> None:
+        """Credit a finished group with the source's reward shaping as it is now."""
+        await self.algorithm.score_group(group, self.reward_shaping)
+        if self.reward_shaping.terms:
+            unshaped = sum(
+                1
+                for _, trace in iter_trainable_traces(group)
+                if trace.trainable_tokens and trace_shaped_reward(trace) is None
+            )
+            if unshaped:
+                raise RuntimeError(
+                    f"{type(self.algorithm).__name__} credited {unshaped} traces of {self.name} without "
+                    "applying its reward shaping: its score_group must take rewards from shaping.rewards()"
+                )
 
     async def setup(self) -> None:
         async def connect_source() -> None:

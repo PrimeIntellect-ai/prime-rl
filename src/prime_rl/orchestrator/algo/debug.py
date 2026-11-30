@@ -9,6 +9,7 @@ from prime_rl.orchestrator.algo.routing import assign_advantage
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
     from prime_rl.orchestrator.clients import InferenceClient
+    from prime_rl.orchestrator.reward_shaping import RewardShaping
 
 
 class DebugAlgorithm(Algorithm):
@@ -24,6 +25,6 @@ class DebugAlgorithm(Algorithm):
         super().__init__(config, clients)
         self.advantage = config.advantage
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
+    async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
         for _, trace in iter_trainable_traces(episodes):
             assign_advantage(trace, self.advantage)
