@@ -7,8 +7,12 @@ from prime_rl.trainer.optim.cpu_adam import (
     add_bfloat16_,
     copy_bfloat16_,
     copy_or_add_bfloat16_multi_,
+    muon_accumulate_multi_,
+    muon_apply_,
+    muon_update_input_,
     set_num_threads,
     sign_sgd_step,
+    squared_norm,
 )
 from prime_rl.trainer.optim.offload import _cast_full_offload_compute_parameters
 from prime_rl.trainer.optim.sign_sgd import SignSGD
@@ -237,3 +241,71 @@ def test_native_cpu_sign_sgd_matches_python_reference():
                 torch.testing.assert_close(native_param, reference_param, rtol=0, atol=0)
             for compute_param, native_param in zip(compute_params, native_params):
                 torch.testing.assert_close(compute_param, native_param.to(compute_param.dtype), rtol=0, atol=0)
+
+
+def test_native_cpu_muon_kernels_match_python_reference():
+    torch.manual_seed(0)
+    # Sizes deliberately off vector-width multiples to exercise the partial last block.
+    shapes = [(17,), (33, 65), (257, 129)]
+    gradient_dtypes = [torch.bfloat16, torch.float32, torch.bfloat16]
+    mus = [0.95, 0.9, 0.95]
+    for update_momentum in (True, False):
+        momentums = [torch.randn(shape) for shape in shapes]
+        expected_momentums = [momentum.clone() for momentum in momentums]
+        sums = [torch.empty(shape, dtype=torch.bfloat16) for shape in shapes]
+        expected_sums = [torch.zeros(shape) for shape in shapes]
+        for micro_step in range(3):
+            grads = [torch.randn(shape).to(dtype) for shape, dtype in zip(shapes, gradient_dtypes)]
+            muon_accumulate_multi_(
+                momentums,
+                sums,
+                grads,
+                [micro_step == 0] * len(shapes),
+                mus,
+                gradient_scale=0.37,
+                update_momentum=update_momentum,
+            )
+            for index, (grad, mu) in enumerate(zip(grads, mus)):
+                if update_momentum:
+                    decay = mu if micro_step == 0 else 1.0
+                    expected_momentums[index] = expected_momentums[index] * decay + grad.float() * 0.37
+                previous = expected_sums[index].float() if micro_step else 0.0
+                expected_sums[index] = (previous + grad.float()).bfloat16()
+        for actual, expected in zip(momentums + sums, expected_momentums + expected_sums):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    for nesterov in (True, False):
+        for decay, correction in ((1.0, 0.0), (1.0, -0.2), (0.95, 0.37)):
+            momentum = torch.randn(257, 129)
+            gradient_sum = torch.randn(257, 129).bfloat16()
+            update = torch.empty(257, 129, dtype=torch.bfloat16)
+            expected_momentum = momentum * decay + gradient_sum.float() * correction
+            expected_update = expected_momentum * 0.95 + gradient_sum.float() * 0.25 if nesterov else expected_momentum
+            muon_update_input_(
+                momentum,
+                gradient_sum,
+                update,
+                mu=0.95,
+                momentum_decay=decay,
+                momentum_correction=correction,
+                gradient_scale=0.25,
+                nesterov=nesterov,
+            )
+            torch.testing.assert_close(momentum, expected_momentum, rtol=0, atol=0)
+            torch.testing.assert_close(update, expected_update.bfloat16(), rtol=0, atol=0)
+
+    param = torch.randn(1000)
+    delta = torch.randn(1000).bfloat16()
+    expected = param * 0.75 + delta.float()
+    muon_apply_(param, delta, decay=0.75)
+    torch.testing.assert_close(param, expected, rtol=0, atol=0)
+
+    # One thread sums a long range in one call, where FP32 accumulation alone would drift.
+    tensors = [torch.randn(20_000_003).bfloat16(), torch.randn(1025, 67), torch.randn(17).bfloat16()]
+    expected_norm = sum(tensor.double().square().sum().item() for tensor in tensors)
+    default_threads = torch.get_num_threads()
+    try:
+        set_num_threads(1)
+        assert abs(squared_norm(tensors) - expected_norm) <= 1e-6 * expected_norm
+    finally:
+        set_num_threads(default_threads)

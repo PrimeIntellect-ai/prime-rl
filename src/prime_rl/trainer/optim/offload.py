@@ -10,6 +10,7 @@ from typing import Callable
 
 import torch
 import torch.distributed as dist
+from dion import Muon
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW, Optimizer
@@ -18,8 +19,11 @@ from prime_rl.trainer.optim.base import OffloadOptimizer
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
 from prime_rl.trainer.optim.cpu_adam import copy_or_add_bfloat16_multi_ as native_copy_or_add_bfloat16_multi_
 from prime_rl.trainer.optim.cpu_adam import load_cpu_adamw_kernel
+from prime_rl.trainer.optim.cpu_adam import muon_accumulate_multi_ as native_muon_accumulate_multi_
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.cpu_adam import sign_sgd_step as native_cpu_sign_sgd_step
+from prime_rl.trainer.optim.cpu_adam import squared_norm as native_squared_norm
+from prime_rl.trainer.optim.offload_muon import PinnedStagingRing, step_offloaded_muon
 from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.utils import empty_pinned
 from prime_rl.utils.logger import get_logger
@@ -28,7 +32,10 @@ from prime_rl.utils.logger import get_logger
 @dataclass
 class _CPUGradientBuffer:
     template: DTensor
+    # FP32 sum of the step's gradients, or the BF16 sum where gradients accumulate into a Muon momentum
     accumulator: torch.Tensor
+    momentum: torch.Tensor | None = None
+    mu: float = 0.0
     initialized: bool = False
     pending: bool = False
     pending_step: int = -1
@@ -77,7 +84,14 @@ class _MasterWeight:
 
 
 class GradientOffloadManager:
-    """Full-offload gradient pipeline with pageable FP32 accumulators and bounded pinned transfer buffers."""
+    """Full-offload gradient pipeline with pageable FP32 accumulators and bounded pinned transfer buffers.
+
+    Parameters in ``momentum_targets`` (model parameter id -> CPU momentum and its factor mu, for Muon) have no FP32
+    accumulator: each gradient goes straight into the momentum (``mu * momentum`` with the step's first one), scaled
+    by the step's gradient scale, and a BF16 sum of the gradients is kept for the Nesterov term and clipping. A step
+    begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the momenta alone and keeps
+    only the BF16 sums.
+    """
 
     def __init__(
         self,
@@ -90,8 +104,12 @@ class GradientOffloadManager:
         chunk_ready_callback: Callable[[int], None],
         gradient_dtypes: dict[int, torch.dtype],
         compute_dtypes: dict[int, torch.dtype],
+        supports_overlap: bool = True,
+        momentum_targets: dict[int, tuple[torch.Tensor, float]] | None = None,
     ):
+        momentum_targets = momentum_targets or {}
         self._chunks = chunks
+        self._supports_overlap = supports_overlap
         self._dp_replicate = dp_replicate
         self._chunk_ready_callback = chunk_ready_callback
         self._timeout_seconds = timeout_seconds
@@ -119,26 +137,34 @@ class GradientOffloadManager:
         if len(dtensor_params) != len(params):
             raise TypeError("Gradient offload requires FSDP2 DTensor parameters")
 
-        alignment = 256 // torch.empty((), dtype=torch.float32).element_size()
+        accumulator_dtypes = {
+            id(param): torch.bfloat16 if id(param) in momentum_targets else torch.float32 for param in dtensor_params
+        }
         offsets: dict[int, int] = {}
-        slab_numel = 0
+        slab_numel: dict[torch.dtype, int] = defaultdict(int)
         max_param_numel: dict[torch.dtype, int] = defaultdict(int)
         for param in dtensor_params:
             local = param.data.to_local()
-            offsets[id(param)] = slab_numel
-            slab_numel += (local.numel() + alignment - 1) // alignment * alignment
+            dtype = accumulator_dtypes[id(param)]
+            alignment = 256 // dtype.itemsize
+            offsets[id(param)] = slab_numel[dtype]
+            slab_numel[dtype] += (local.numel() + alignment - 1) // alignment * alignment
             gradient_dtype = gradient_dtypes[id(param)]
             max_param_numel[gradient_dtype] = max(max_param_numel[gradient_dtype], local.numel())
-        accumulator_slab = torch.empty(slab_numel, dtype=torch.float32, device="cpu")
+        accumulator_slabs = {
+            dtype: torch.empty(numel, dtype=dtype, device="cpu") for dtype, numel in slab_numel.items()
+        }
         self._buffers: dict[int, _CPUGradientBuffer] = {}
         self._ready_events: dict[int, list[torch.cuda.Event]] = {}
         for param in dtensor_params:
             data = param.data
             local = data.to_local()
+            accumulator_slab = accumulator_slabs[accumulator_dtypes[id(param)]]
             accumulator = accumulator_slab.narrow(0, offsets[id(param)], local.numel()).view(local.shape)
             template = copy.copy(data.detach())
             template._local_tensor = accumulator
-            self._buffers[id(param)] = _CPUGradientBuffer(template, accumulator)
+            momentum, mu = momentum_targets.get(id(param), (None, 0.0))
+            self._buffers[id(param)] = _CPUGradientBuffer(template, accumulator, momentum, mu)
             self._ready_events[id(param)] = [torch.cuda.Event() for _ in range(max_inflight_backwards)]
 
         max_chunk_numel: dict[torch.dtype, int] = defaultdict(int)
@@ -175,6 +201,8 @@ class GradientOffloadManager:
         self._release_tasks: queue.SimpleQueue[_PinnedTransferSlot | None] = queue.SimpleQueue()
         self._condition = threading.Condition()
         self._gradient_scale = 1.0
+        self._accumulation_scale = 1.0
+        self._momentum_in_backward = False
         self._final_backward = False
         self._overlap_optimizer = False
         self._step_generation = 0
@@ -213,11 +241,14 @@ class GradientOffloadManager:
         input_slots = [slot for slots in self._input_slots.values() for slot in slots]
         output_slots = [slot for slots in self._output_slots.values() for slot in slots]
         pinned_bytes = sum(slot.tensor.nbytes for slot in input_slots + output_slots)
+        accumulator_sizes = ", ".join(
+            f"{slab.nbytes / 1024**3:.2f} GiB {'BF16 (Muon)' if dtype == torch.bfloat16 else 'FP32'}"
+            for dtype, slab in accumulator_slabs.items()
+        )
         get_logger().info(
-            "Native full offload uses pageable FP32 gradients and bounded mixed-dtype transfer rings "
+            "Native full offload uses pageable gradient accumulators and bounded mixed-dtype transfer rings "
             f"({len(input_slots)} D2H slots, {len(output_slots)} H2D slots, "
-            f"{pinned_bytes / 1024**3:.2f} GiB pinned, "
-            f"{accumulator_slab.nbytes / 1024**3:.2f} GiB pageable accumulator)"
+            f"{pinned_bytes / 1024**3:.2f} GiB pinned, accumulators: {accumulator_sizes})"
         )
 
     @staticmethod
@@ -399,7 +430,22 @@ class GradientOffloadManager:
                 item.slot.tensor.narrow(0, 0, item.request.local_grad.numel()).view(item.request.local_grad.shape)
                 for item in batch
             ]
-            bfloat16_indices = [index for index, source in enumerate(sources) if source.dtype == torch.bfloat16]
+            momentum_indices = [index for index, buffer in enumerate(buffers) if buffer.momentum is not None]
+            if momentum_indices:
+                native_muon_accumulate_multi_(
+                    [buffers[index].momentum for index in momentum_indices],
+                    [buffers[index].accumulator for index in momentum_indices],
+                    [sources[index] for index in momentum_indices],
+                    [not buffers[index].initialized for index in momentum_indices],
+                    [buffers[index].mu for index in momentum_indices],
+                    gradient_scale=self._accumulation_scale,
+                    update_momentum=self._momentum_in_backward,
+                )
+            bfloat16_indices = [
+                index
+                for index, (buffer, source) in enumerate(zip(buffers, sources))
+                if source.dtype == torch.bfloat16 and buffer.momentum is None
+            ]
             if bfloat16_indices:
                 native_copy_or_add_bfloat16_multi_(
                     [buffers[index].accumulator for index in bfloat16_indices],
@@ -407,7 +453,7 @@ class GradientOffloadManager:
                     [buffers[index].initialized for index in bfloat16_indices],
                 )
             for buffer, source in zip(buffers, sources):
-                if source.dtype == torch.float32:
+                if source.dtype == torch.float32 and buffer.momentum is None:
                     if buffer.initialized:
                         buffer.accumulator.add_(source)
                     else:
@@ -491,7 +537,9 @@ class GradientOffloadManager:
                 raise RuntimeError("Cannot begin an optimizer step while a backward is open")
             self._step_generation += 1
             self._gradient_scale = gradient_scale
-            self._overlap_optimizer = overlap_optimizer
+            self._accumulation_scale = gradient_scale
+            self._momentum_in_backward = overlap_optimizer
+            self._overlap_optimizer = overlap_optimizer and self._supports_overlap
             self._final_backward = False
             self._pending_chunk_param_ids = []
             self._scheduled_chunks.clear()
@@ -609,6 +657,16 @@ class GradientOffloadManager:
     def gradient_scale(self) -> float:
         return self._gradient_scale
 
+    @property
+    def accumulation_scale(self) -> float:
+        """The scale the momentum targets accumulated their gradients with; clipping changes only ``gradient_scale``."""
+        return self._accumulation_scale
+
+    @property
+    def momentum_accumulated(self) -> bool:
+        """Whether this step's gradients went into the momentum targets (see the class docstring)."""
+        return self._momentum_in_backward
+
     @torch.no_grad()
     def scale_(self, factor: float) -> None:
         self.wait()
@@ -619,11 +677,11 @@ class GradientOffloadManager:
         if self._overlap_optimizer:
             raise RuntimeError("Gradient clipping cannot run after optimizer-in-backward has started")
         self.wait()
-        local_squared_norm = sum(
-            torch.linalg.vector_norm(buffer.accumulator, dtype=torch.float32).square().item()
-            for buffer in self._buffers.values()
-            if buffer.initialized
+        norm_start = time.perf_counter()
+        local_squared_norm = native_squared_norm(
+            [buffer.accumulator for buffer in self._buffers.values() if buffer.initialized]
         )
+        self._timings["clip_norm"] = time.perf_counter() - norm_start
         local_squared_norm *= self._gradient_scale**2
         total_norm = torch.tensor(local_squared_norm, dtype=torch.float32, device="cuda")
         dist.all_reduce(total_norm, op=dist.ReduceOp.SUM)
@@ -680,6 +738,7 @@ class GradientOffloadManager:
             buffer.initialized = False
             buffer.pending_generations.clear()
         self._gradient_scale = 1.0
+        self._accumulation_scale = 1.0
 
     def close(self) -> None:
         if self._closed:
@@ -734,12 +793,16 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._cuda_device = torch.cuda.current_device()
         self._chunk_groups = self._build_chunk_groups()
         self._adamw = isinstance(optimizer, AdamW)
+        # Muon's step communicates, so it runs at optimizer.step() on every rank instead of in backward.
+        self._muon = isinstance(optimizer, Muon)
+        self._muon_staging = PinnedStagingRing() if self._muon else None
         get_logger().info(
-            f"Loading native read-only-gradient multi-tensor CPU {'AdamW' if self._adamw else 'SignSGD'} kernel"
+            f"Loading native read-only-gradient multi-tensor CPU {'SignSGD' if isinstance(optimizer, SignSGD) else 'AdamW'} kernel"
         )
         load_cpu_adamw_kernel()
         # The synchronous step runs the kernels on this thread.
         set_cpu_kernel_threads(torch.get_num_threads())
+        self._initialize_cpu_optimizer_state()
         self._gradient_manager = GradientOffloadManager(
             [[master_weights[id(param)].model_param for param in chunk] for chunk in self._chunks],
             dp_replicate,
@@ -750,8 +813,18 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             chunk_ready_callback=self._step_cpu_chunk,
             gradient_dtypes={id(master.model_param): master.gradient_dtype for master in master_weights.values()},
             compute_dtypes={id(master.model_param): master.compute_dtype for master in master_weights.values()},
+            supports_overlap=not self._muon,
+            momentum_targets=self._muon_momentum_targets() if self._muon else None,
         )
-        self._initialize_cpu_optimizer_state()
+
+    def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor, float]]:
+        """Muon matrices accumulate their gradients straight into their momentum (see GradientOffloadManager)."""
+        return {
+            id(self._master_weights[id(param)].model_param): (self.optimizer.state[param]["momentum"], group["mu"])
+            for group in self.optimizer.param_groups
+            if group["algorithm"] == "muon"
+            for param in group["params"]
+        }
 
     def _build_chunks(self) -> list[list[nn.Parameter]]:
         """Group optimizer parameters into bounded, model-independent chunks."""
@@ -918,6 +991,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             self.optimizer._opt_called = True
             self._initialized = True
             return
+        if self._muon:
+            self._step_muon()
+            return
         # Synchronous path (validation steps and checkpoint boundaries).
         gradients_by_chunk = [self._gradient_manager.load_cpu_chunk(i) for i in range(len(self._chunks))]
         for i in range(len(self._chunks)):
@@ -927,6 +1003,38 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             self._gradient_manager.release_output_chunk(output_slots, self._h2d_stream)
         torch.cuda.current_stream().wait_stream(self._h2d_stream)
         torch.cuda.synchronize()
+        self.optimizer._opt_called = True
+        self._initialized = True
+
+    def _step_muon(self) -> None:
+        drain_start = time.perf_counter()
+        gradients = {}
+        for i, chunk in enumerate(self._chunks):
+            for param, gradient in zip(chunk, self._gradient_manager.load_cpu_chunk(i)):
+                if gradient is not None:
+                    gradients[id(param)] = gradient
+        model_params = {param_id: master.model_param for param_id, master in self._master_weights.items()}
+        step_start = time.perf_counter()
+        step_offloaded_muon(
+            self.optimizer,
+            model_params,
+            gradients,
+            self._muon_staging,
+            gradient_scale=self._gradient_manager.gradient_scale,
+            accumulation_scale=self._gradient_manager.accumulation_scale,
+            momentum_accumulated=self._gradient_manager.momentum_accumulated,
+        )
+        upload_start = time.perf_counter()
+        self._upload_compute_weights()
+        timings = self._gradient_manager.consume_timings()
+        timings.update(
+            drain=step_start - drain_start,
+            muon_step=upload_start - step_start,
+            upload=time.perf_counter() - upload_start,
+        )
+        get_logger().debug(
+            "Offload pipeline: " + " ".join(f"{key}={value:.3f}s" for key, value in sorted(timings.items()))
+        )
         self.optimizer._opt_called = True
         self._initialized = True
 
@@ -963,6 +1071,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             # SignSGD is stateless: no moments or step counters to materialize.
             return
         if self.optimizer.state:
+            return
+        if self._muon:
+            for group in self.optimizer.param_groups:
+                for param in group["params"]:
+                    self.optimizer._get_or_initialize_state(param, group["algorithm"])
             return
         alignment = 256 // torch.empty((), dtype=torch.float32).element_size()
         offsets = {}
@@ -1021,17 +1134,21 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         return checkpoint_optimizer
 
     @torch.no_grad()
+    def _upload_compute_weights(self) -> None:
+        for i in range(len(self._chunks)):
+            output_slots, compute_params = self._gradient_manager.acquire_output_chunk(i)
+            for param, compute_param in zip(self._chunks[i], compute_params):
+                compute_param.copy_(self._master_weights[id(param)].cpu_tensor)
+            self._update_compute_weights(i, self._h2d_stream, compute_params)
+            self._gradient_manager.release_output_chunk(output_slots, self._h2d_stream)
+        torch.cuda.current_stream().wait_stream(self._h2d_stream)
+        torch.cuda.synchronize()
+        self._gradient_manager.wait_for_output_slots()
+
+    @torch.no_grad()
     def finish_checkpoint_load(self) -> None:
         if self._master_weights is not None:
-            for i in range(len(self._chunks)):
-                output_slots, compute_params = self._gradient_manager.acquire_output_chunk(i)
-                for param, compute_param in zip(self._chunks[i], compute_params):
-                    compute_param.copy_(self._master_weights[id(param)].cpu_tensor)
-                self._update_compute_weights(i, self._h2d_stream, compute_params)
-                self._gradient_manager.release_output_chunk(output_slots, self._h2d_stream)
-            torch.cuda.current_stream().wait_stream(self._h2d_stream)
-            torch.cuda.synchronize()
-            self._gradient_manager.wait_for_output_slots()
+            self._upload_compute_weights()
         self._initialized = True
 
     def finish_model_only_checkpoint_load(self) -> None:

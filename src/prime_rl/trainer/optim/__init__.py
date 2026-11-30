@@ -29,9 +29,8 @@ def setup_optimizer(
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
-    if full_offload and config.type not in ("adamw", "sign_sgd"):
-        raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
-    if full_offload and config.max_norm is not None:
+    # Muon's offloaded step runs at optimizer.step(), after backward, so it can clip gradients.
+    if full_offload and config.type != "muon" and config.max_norm is not None:
         get_logger().warning("Disabling gradient clipping because CPU optimizer offload updates during backward")
         config.max_norm = None
     optimizer_named_params = named_params
@@ -159,13 +158,16 @@ def _create_muon_optimizer(
     # Runtime fusions pack several logical matrices into one physical parameter. Muon
     # orthogonalizes each of them separately, so a packed parameter trains exactly as the
     # matrices it replaces would. Packed biases and frozen parameters are not Muon's.
+    # Look parameters up by name: with full offload, the optimizer holds CPU masters, not model parameters.
     matrix_partitions = {}
     if model is not None:
         muon_params = {p for group in param_groups if group["algorithm"] == "muon" for p in group["params"]}
+        params_by_name = dict(named_params)
         for packed_info in get_model_packed_parameters(model):
             partitions = packed_info.spec.muon_matrix_partitions(packed_info.parameter)
-            if partitions is not None and packed_info.parameter in muon_params:
-                matrix_partitions[packed_info.parameter] = partitions
+            param = params_by_name.get(packed_info.fqn)
+            if partitions is not None and param in muon_params:
+                matrix_partitions[param] = partitions
 
     return Muon(
         param_groups,

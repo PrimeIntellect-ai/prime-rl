@@ -189,7 +189,9 @@ Every chunk runs the MoE's EP all-to-alls, so all ranks of an EP group must run 
 
 ### Optimizer Offloading
 
-State-only optimizer offload is enabled by default (`model.offload = "optimizer"`). For full offload, set `model.offload = "full"`; this keeps BF16 compute weights on GPU and runs CPU optimizer chunks as gradients become ready during backward. Full offload only supports AdamW and SignSGD (`optim.type = "sign_sgd"`) and disables gradient clipping. SignSGD is stateless, so it halves the host RAM footprint versus AdamW (8 instead of 16 bytes per parameter: FP32 master + FP32 accumulated gradient, no moments).
+State-only optimizer offload is enabled by default (`model.offload = "optimizer"`). For full offload, set `model.offload = "full"`; this keeps BF16 compute weights on GPU and runs CPU optimizer chunks as gradients become ready during backward. With AdamW and SignSGD (`optim.type = "sign_sgd"`), full offload disables gradient clipping. SignSGD is stateless, so it halves the host RAM footprint versus AdamW (8 instead of 16 bytes per parameter: FP32 master + FP32 accumulated gradient, no moments).
+
+With Muon, the optimizer step runs after backward instead, so gradient clipping stays available. A Muon matrix takes 10 bytes per parameter of host RAM: each micro-batch's gradient goes straight into the FP32 momentum, next to the FP32 master and a BF16 sum of the step's gradients for the Nesterov term and clipping (a clipped step corrects the momentum with that BF16 sum). Only the BF16 Newton-Schulz inputs and updates cross PCIe. The non-matrix parameters (embeddings, norms) take AdamW's 16 bytes.
 
 ### Muon
 

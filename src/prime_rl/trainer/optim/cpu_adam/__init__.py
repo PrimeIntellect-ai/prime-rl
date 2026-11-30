@@ -105,6 +105,53 @@ def adamw_step(
 
 
 @torch.no_grad()
+def squared_norm(tensors: list[torch.Tensor]) -> float:
+    """The sum of the squares of FP32 and BF16 CPU tensors, without upcasting copies."""
+    return _extension().squared_norm(tensors)
+
+
+@torch.no_grad()
+def muon_accumulate_multi_(
+    momentums: list[torch.Tensor],
+    gradient_sums: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    first: list[bool],
+    mus: list[float],
+    *,
+    gradient_scale: float,
+    update_momentum: bool,
+) -> None:
+    """``gradient_sum = grad`` for a step's first gradient and ``gradient_sum += grad`` after. With
+    ``update_momentum``, also ``momentum = mu * momentum + gradient_scale * grad`` for the first gradient and
+    ``momentum += gradient_scale * grad`` after."""
+    _extension().muon_accumulate_multi_(momentums, gradient_sums, grads, first, mus, gradient_scale, update_momentum)
+
+
+@torch.no_grad()
+def muon_update_input_(
+    momentum: torch.Tensor,
+    gradient_sum: torch.Tensor,
+    update: torch.Tensor,
+    *,
+    mu: float,
+    momentum_decay: float,
+    momentum_correction: float,
+    gradient_scale: float,
+    nesterov: bool,
+) -> None:
+    """``momentum = momentum_decay * momentum + momentum_correction * gradient_sum``, then the BF16 ``update`` is
+    ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov and ``momentum`` without."""
+    _extension().muon_update_input_(
+        momentum, gradient_sum, update, mu, momentum_decay, momentum_correction, gradient_scale, nesterov
+    )
+
+
+@torch.no_grad()
+def muon_apply_(param: torch.Tensor, delta: torch.Tensor, *, decay: float) -> None:
+    _extension().muon_apply_(param, delta, decay)
+
+
+@torch.no_grad()
 def sign_sgd_step(
     params: list[torch.Tensor],
     grads: list[torch.Tensor],
