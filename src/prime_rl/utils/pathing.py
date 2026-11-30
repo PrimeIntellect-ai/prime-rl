@@ -339,15 +339,16 @@ def set_save_root(root: Path | None) -> None:
     _save_root = None if root is None else os.path.realpath(root)
 
 
-def confined(path: str | Path) -> Path:
-    """``path`` with its links resolved, when it lies in the run directory
-    (``set_save_root``); a ``ValueError`` otherwise. The paths an env worker gets come
-    over the network, so they name no file outside its run."""
-    if _save_root is None:
+def confined(path: str | Path, *, root: str | Path | None = None) -> Path:
+    """``path`` with its links resolved, when it lies in ``root`` (or the process's
+    ``set_save_root`` directory when ``root`` is ``None``); a ``ValueError`` otherwise.
+    The paths an env worker gets come over the network, so they name no file outside its run."""
+    base = _save_root if root is None else os.path.realpath(root)
+    if base is None:
         raise ValueError("this process has no run directory to keep checkpoint files in")
     resolved = os.path.realpath(path)
-    if not resolved.startswith(_save_root + os.sep):
-        raise ValueError(f"{str(path)!r} is outside the run directory {_save_root!r}")
+    if not resolved.startswith(base + os.sep):
+        raise ValueError(f"{str(path)!r} is outside the run directory {base!r}")
     return Path(resolved)
 
 

@@ -502,11 +502,7 @@ class SnapshotLedger:
         # Re-read self.orphans after the await so concurrent orphan() / mark_deleted()
         # calls during discard() are neither dropped nor resurrected.
         merged: dict[str, dict] = {}
-        for snapshot in self.orphans:
-            sid = snapshot["id"]
-            if sid not in deleted:
-                merged.setdefault(sid, snapshot)
-        for snapshot in gone_unheld:
+        for snapshot in [*self.orphans, *gone_unheld]:
             sid = snapshot["id"]
             if sid not in deleted:
                 merged.setdefault(sid, snapshot)

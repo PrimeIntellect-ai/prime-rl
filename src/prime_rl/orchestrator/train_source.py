@@ -66,12 +66,13 @@ class TrainSource(Reconfigurable):
             self.prefix_replay.reconfigure(update.config.prefix_replay)
 
     def next_task(self, *, step: int) -> TaskRequest:
+        group_id = str(uuid.uuid4())
         fork_point: dict[str, Any] | None = None
         selected_fork = None
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
             env_name, task, group_size = self.reopened.popleft()
-        elif self.prefix_replay is not None and (selected_fork := self.prefix_replay.pop_next()) is not None:
+        elif self.prefix_replay is not None and (selected_fork := self.prefix_replay.pop_next(group_id)) is not None:
             env_name = selected_fork.env_name
             task = selected_fork.task
             group_size = selected_fork.group_size
@@ -80,11 +81,8 @@ class TrainSource(Reconfigurable):
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
             group_size = self.envs_by_name[env_name].config.group_size
-        group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
         self._group_meta[group_id] = (env_name, task, group_size, selected_fork is not None)
-        if selected_fork is not None and self.prefix_replay is not None:
-            self.prefix_replay.mark_dispatched(group_id, selected_fork)
         return TaskRequest(
             env_name=env_name,
             task=task,

@@ -108,6 +108,7 @@ from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    confined,
     get_all_ckpt_steps,
     get_broadcast_dir,
     get_config_dir,
@@ -849,7 +850,7 @@ class Orchestrator:
             if self.train_envs is not None:
                 min_group_size = min(env.config.group_size for env in self.train_envs)
                 num_groups = max(1, self.config.batch_size // min_group_size)
-                replay_cleanup = self.prefix_replay.advance_step(self.progress.step, num_groups)
+                replay_cleanup = self.prefix_replay.advance_step(num_groups)
                 if replay_cleanup:
                     await self.cleanup_prefix_replay(replay_cleanup)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
@@ -1407,18 +1408,13 @@ class Orchestrator:
 
     async def cleanup_prefix_replay(self, items: list[CleanupItem]) -> None:
         """Unlink confined restore files and discard sandbox snapshots no longer needed by prefix replay."""
-        run_root = os.path.realpath(self.config.output_dir)
         ledger = self.ckpt_manager.snapshots if self.ckpt_manager is not None else None
         for item in items:
             for path in item.restore_paths:
-                resolved = os.path.realpath(path)
-                if not resolved.startswith(run_root + os.sep):
-                    get_logger().warning(
-                        f"Refusing to remove prefix-replay restore file outside output_dir ({run_root}): {path!r}"
-                    )
-                    continue
                 try:
-                    Path(resolved).unlink(missing_ok=True)
+                    confined(path, root=self.config.output_dir).unlink(missing_ok=True)
+                except ValueError as exc:
+                    get_logger().warning(f"Refusing to remove prefix-replay restore file: {exc}")
                 except OSError as exc:
                     get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
             if item.snapshots and self.train_envs is not None:
@@ -1621,12 +1617,12 @@ class Orchestrator:
                 await self.watcher.stop()
                 # The stop lets a running pending hook finish, which may start a checkpoint.
                 await finish_ckpt()
-            if clean_exit and self.saves_rollouts:
-                await self.sweep_snapshots(final=True)
             if self.train_envs is not None:
                 replay_cleanup = self.prefix_replay.drain_all()
                 if replay_cleanup:
                     await self.cleanup_prefix_replay(replay_cleanup)
+            if clean_exit and self.saves_rollouts:
+                await self.sweep_snapshots(final=True)
             if self.periodic_logger is not None:
                 await self.periodic_logger.stop()
             if self.lag_task is not None:

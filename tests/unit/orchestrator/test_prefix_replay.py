@@ -186,8 +186,8 @@ def test_pool_disabled_stages_nothing_and_cleans_up_snapshots():
         _make_episode("env", "g1", 1.0, [], ep_id="e2"),
     ]
     pool.record_group("env", _make_task("t1"), 2, group)
-    cleanup = pool.advance_step(step=1, num_groups=4)
-    assert pool.pop_next() is None
+    cleanup = pool.advance_step(num_groups=4)
+    assert pool.pop_next("g") is None
     assert pool.metrics() == {}
     assert len(cleanup) == 1
     assert cleanup[0].snapshots == [{"id": "s1"}]
@@ -222,8 +222,8 @@ def test_pool_skips_all_one_and_enforces_max_fork_depth():
         is_fork=True,
     )
 
-    cleanup = pool.advance_step(step=1, num_groups=4)
-    assert pool.pop_next() is None
+    cleanup = pool.advance_step(num_groups=4)
+    assert pool.pop_next("g") is None
     snap_ids = {s["id"] for item in cleanup for s in item.snapshots}
     assert snap_ids == {"s_all1", "s_d1"}
 
@@ -256,16 +256,15 @@ def test_pool_prioritizes_mixed_and_backfills_from_all_zero():
     )
 
     # num_groups = 4, ratio = 0.5 -> K = 2: 1 mixed + 1 all-zero backfill, 1 all-zero pruned.
-    cleanup = pool.advance_step(step=1, num_groups=4)
+    cleanup = pool.advance_step(num_groups=4)
     selected = []
-    while (f := pool.pop_next()) is not None:
+    while (f := pool.pop_next(f"g-{len(selected)}")) is not None:
         selected.append(f)
 
     assert len(selected) == 2
     assert selected[0].task.key == "mixed"
-    assert selected[0].from_backfill is False
     assert selected[1].task.key in {"z1", "z2"}
-    assert selected[1].from_backfill is True
+    assert pool.metrics()["prefix_replay/backfilled"] == 1.0
 
     # Exactly the unselected all-0 group's snapshot was pruned.
     pruned_ids = {s["id"] for item in cleanup for s in item.snapshots}
@@ -302,11 +301,11 @@ def test_pool_deduplicates_per_example_and_filters_by_tag():
         ],
     )
 
-    cleanup = pool.advance_step(step=1, num_groups=4)
-    chosen = pool.pop_next()
+    cleanup = pool.advance_step(num_groups=4)
+    chosen = pool.pop_next("g-tag")
     assert chosen is not None
     assert chosen.fork_point.snapshot == {"id": "s_high"}
-    assert pool.pop_next() is None
+    assert pool.pop_next("g") is None
 
     pruned_ids = {s["id"] for item in cleanup for s in item.snapshots}
     assert pruned_ids == {"s_low", "s_wrong"}
@@ -328,8 +327,8 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
                 _make_episode("env", "g1", 0.0, [fp_fail], ep_id="e2"),
             ],
         )
-        pool.advance_step(step=1, num_groups=1)
-        chosen = pool.pop_next()
+        pool.advance_step(num_groups=1)
+        chosen = pool.pop_next("g-pick")
         assert chosen is not None
         picked_tags.add(chosen.fork_point.metadata["outcome"])
     assert picked_tags == {"pass", "fail"}
@@ -355,21 +354,21 @@ def test_pool_checkpoint_gc_lifecycle():
     )
 
     # Both selected for step 1; nothing pruned yet.
-    assert pool.advance_step(step=1, num_groups=2) == []
+    assert pool.advance_step(num_groups=2) == []
 
     # Dispatch only the first one; leave the second one queued.
-    first = pool.pop_next()
+    first = pool.pop_next("fork-gid-1")
     assert first is not None
-    pool.mark_dispatched("fork-gid-1", first)
     first_snap_id = first.fork_point.snapshot["id"]
     other_snap_id = "s2" if first_snap_id == "s1" else "s1"
 
     # Advancing to step 2 expires the un-dispatched second fork, while first stays in_use!
-    expired_cleanup = pool.advance_step(step=2, num_groups=2)
+    expired_cleanup = pool.advance_step(num_groups=2)
     assert {s["id"] for item in expired_cleanup for s in item.snapshots} == {other_snap_id}
 
-    # Closing fork-gid-1 finally releases the first snapshot.
-    released_cleanup = pool.release_groups(["fork-gid-1"])
+    # Closing fork-gid-1 queues the first snapshot for cleanup on the next drain.
+    pool.release_groups(["fork-gid-1"])
+    released_cleanup = pool.drain_cleanup()
     assert {s["id"] for item in released_cleanup for s in item.snapshots} == {first_snap_id}
 
 
@@ -409,7 +408,7 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
     source.close_groups([req0.group_id])
 
     # Step transition 0 -> 1: ratio=0.5, num_groups=2 -> K=1 forked group queued.
-    cleanup0 = pool.advance_step(step=1, num_groups=2)
+    cleanup0 = pool.advance_step(num_groups=2)
     assert cleanup0 == []
 
     # Step 1: first draw is the forked group; second draw backfills a fresh task.
@@ -433,7 +432,7 @@ def test_train_source_dispatches_forked_groups_then_backfills_fresh():
     assert m["prefix_replay/candidates"] == 1.0
     assert m["prefix_replay/selected"] == 1.0
     # Dispatched count is snapshotted at the end of the step when advance_step runs.
-    pool.advance_step(step=2, num_groups=2)
+    pool.advance_step(num_groups=2)
     assert source.metrics()["prefix_replay/dispatched"] == 1.0
 
 
@@ -467,7 +466,7 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
     assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
 
     # Step 1: forked group of the same task scores 1.0 -> must NOT overwrite sampler difficulty.
-    pool.advance_step(step=1, num_groups=2)
+    pool.advance_step(num_groups=2)
     fork_req = source.next_task(step=1)
     assert fork_req.fork_point is not None
     assert fork_req.task.key == req0.task.key
@@ -519,17 +518,16 @@ def test_pool_protects_shared_resources_and_cleans_distinct_ones():
             _make_episode("env", "g1", 0.0, [], ep_id="e2"),
         ],
     )
-    cleanup = pool.advance_step(step=1, num_groups=1)
+    cleanup = pool.advance_step(num_groups=1)
     assert len(cleanup) == 1
     # Distinct unselected snapshot "s_old" IS cleaned up; shared restore_path is protected while live.
     assert cleanup[0].snapshots == [{"id": "s_old"}]
     assert cleanup[0].restore_paths == []
 
-    picked = pool.pop_next()
+    picked = pool.pop_next("g-fork")
     assert picked is not None
-    pool.mark_dispatched("g-fork", picked)
     # Advancing step 2 reports the 1 dispatched fork from step 1.
-    pool.advance_step(step=2, num_groups=1)
+    pool.advance_step(num_groups=1)
     assert pool.metrics()["prefix_replay/dispatched"] == 1.0
 
     # Once the forked group finishes, the shared restore_path and picked snapshot are finally released.
@@ -582,10 +580,10 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
         ep.task = TaskHead(type="test", key="k1")
     source.on_result(resumed_fresh)
 
-    cleanup = pool.advance_step(step=1, num_groups=2)
+    cleanup = pool.advance_step(num_groups=2)
     assert len(cleanup) == 1
     assert cleanup[0].snapshots == [{"id": "s-resumed-fork"}]
-    picked = pool.pop_next()
+    picked = pool.pop_next("g-picked")
     assert picked is not None
     assert picked.task.key == "k1"
     assert picked.fork_point.snapshot == {"id": "s-resumed-fresh"}
@@ -773,7 +771,7 @@ async def test_snapshot_ledger_protects_live_prefix_replay_snapshots_and_sweeps_
     assert [s["id"] for s in ledger.orphans] == ["s-live"]
 
     # Advance step snapshots the emitted count metric.
-    pool.advance_step(step=1, num_groups=2)
+    pool.advance_step(num_groups=2)
     assert pool.metrics()["prefix_replay/snapshots_emitted"] == 2.0
     assert pool.live_snapshot_ids() == {"s-live"}
 

@@ -11,7 +11,7 @@ import json
 import math
 import random
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +50,6 @@ class SelectedFork:
     task: vf.Task
     group_size: int
     fork_point: ForkPoint
-    from_backfill: bool = False
 
 
 @dataclass
@@ -205,9 +204,8 @@ class PrefixReplayPool:
         else:
             self._pending_cleanup.append((env_name, all_fps))
 
-    def advance_step(self, step: int, num_groups: int) -> list[CleanupItem]:
-        """Select forks for ``step`` from staged candidates and return everything ready to discard."""
-        del step
+    def advance_step(self, num_groups: int) -> list[CleanupItem]:
+        """Select forks for the next step from staged candidates and return everything ready to discard."""
         # Expire any un-dispatched forks from the previous step (strict 1-step window).
         while self._queued:
             expired = self._queued.popleft()
@@ -224,12 +222,7 @@ class PrefixReplayPool:
         self._last_snapshots_emitted = self._snapshots_emitted_this_step
         self._snapshots_emitted_this_step = 0
 
-        if not self.enabled or not staged or num_groups <= 0:
-            for c in staged:
-                self._pending_cleanup.append((c.env_name, c.all_fork_points))
-            return self.drain_cleanup()
-
-        target_k = min(round(self.config.ratio * num_groups), len(staged))
+        target_k = min(round(self.config.ratio * num_groups), len(staged)) if (self.enabled and num_groups > 0) else 0
         if target_k <= 0:
             for c in staged:
                 self._pending_cleanup.append((c.env_name, c.all_fork_points))
@@ -241,14 +234,14 @@ class PrefixReplayPool:
         chosen_mixed = _weighted_sample(mixed, [c.variance_weight for c in mixed], target_k, self._rng)
         remaining = target_k - len(chosen_mixed)
         chosen_zeros = self._rng.sample(zeros, min(remaining, len(zeros))) if remaining > 0 else []
-        chosen = [(c, False) for c in chosen_mixed] + [(c, True) for c in chosen_zeros]
-        chosen_ids = {id(c) for c, _ in chosen}
+        chosen = [*chosen_mixed, *chosen_zeros]
+        chosen_ids = {id(c) for c in chosen}
 
         for c in staged:
             if id(c) not in chosen_ids:
                 self._pending_cleanup.append((c.env_name, c.all_fork_points))
 
-        for c, from_backfill in chosen:
+        for c in chosen:
             picked = self._rng.choice(c.fork_points)
             unpicked = [fp for fp in c.all_fork_points if fp is not picked]
             if unpicked:
@@ -259,7 +252,6 @@ class PrefixReplayPool:
                     task=c.task,
                     group_size=c.group_size,
                     fork_point=picked,
-                    from_backfill=from_backfill,
                 )
             )
 
@@ -280,22 +272,22 @@ class PrefixReplayPool:
             if ledger_snaps:
                 self._on_snapshots_seen(ledger_snaps)
 
-    def live_snapshot_ids(self) -> set[str]:
-        """Snapshot IDs currently needed by staged, queued, or in-flight prefix-replay forks."""
-        ids: set[str] = set()
-
-        def _add(fp: ForkPoint) -> None:
-            if isinstance(fp.snapshot, dict) and "id" in fp.snapshot:
-                ids.add(fp.snapshot["id"])
-
+    def _iter_live_fork_points(self) -> Iterator[tuple[str, ForkPoint]]:
         for c in self._staged.values():
             for fp in c.all_fork_points:
-                _add(fp)
+                yield c.env_name, fp
         for f in self._queued:
-            _add(f.fork_point)
+            yield f.env_name, f.fork_point
         for f in self._in_use.values():
-            _add(f.fork_point)
-        return ids
+            yield f.env_name, f.fork_point
+
+    def live_snapshot_ids(self) -> set[str]:
+        """Snapshot IDs currently needed by staged, queued, or in-flight prefix-replay forks."""
+        return {
+            fp.snapshot["id"]
+            for _, fp in self._iter_live_fork_points()
+            if isinstance(fp.snapshot, dict) and "id" in fp.snapshot
+        }
 
     def discard_group_fork_points(self, env_name: str, group: list[EpisodeHead]) -> None:
         """Queue any fork-point artifacts emitted by a group for cleanup without staging it."""
@@ -304,43 +296,30 @@ class PrefixReplayPool:
             self._register_emitted_snapshots(fps)
             self._pending_cleanup.append((env_name, fps))
 
-    def pop_next(self) -> SelectedFork | None:
+    def pop_next(self, group_id: str) -> SelectedFork | None:
+        """Pop the next queued fork and mark it in use for ``group_id``."""
         if not self._queued:
             return None
-        self._dispatched_this_step += 1
-        return self._queued.popleft()
-
-    def mark_dispatched(self, group_id: str, fork: SelectedFork) -> None:
+        fork = self._queued.popleft()
         self._in_use[group_id] = fork
+        self._dispatched_this_step += 1
+        return fork
 
-    def release_groups(self, group_ids: Iterable[str]) -> list[CleanupItem]:
-        """Mark closed groups' fork checkpoints as ready for cleanup and return newly released items."""
-        released: list[tuple[str, list[ForkPoint]]] = []
+    def release_groups(self, group_ids: Iterable[str]) -> None:
+        """Mark closed groups' fork checkpoints as ready for cleanup."""
         for gid in group_ids:
             fork = self._in_use.pop(gid, None)
             if fork is not None:
-                entry = (fork.env_name, [fork.fork_point])
-                released.append(entry)
-                self._pending_cleanup.append(entry)
-        return _collect_cleanup(released)
+                self._pending_cleanup.append((fork.env_name, [fork.fork_point]))
 
     def _live_resources(self) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
         live_snaps: set[tuple[str, str]] = set()
         live_paths: set[tuple[str, str]] = set()
-
-        def _add(env_name: str, fp: ForkPoint) -> None:
+        for env_name, fp in self._iter_live_fork_points():
             if fp.snapshot is not None:
                 live_snaps.add((env_name, _snapshot_key(fp.snapshot)))
             if fp.restore_path is not None:
                 live_paths.add((env_name, fp.restore_path))
-
-        for c in self._staged.values():
-            for fp in c.all_fork_points:
-                _add(c.env_name, fp)
-        for f in self._queued:
-            _add(f.env_name, f.fork_point)
-        for f in self._in_use.values():
-            _add(f.env_name, f.fork_point)
         return live_snaps, live_paths
 
     def drain_cleanup(self) -> list[CleanupItem]:
@@ -356,14 +335,10 @@ class PrefixReplayPool:
 
     def drain_all(self) -> list[CleanupItem]:
         """Release all staged, queued, and in-use checkpoints (for orchestrator teardown)."""
-        for c in self._staged.values():
-            self._pending_cleanup.append((c.env_name, c.all_fork_points))
+        for env_name, fp in self._iter_live_fork_points():
+            self._pending_cleanup.append((env_name, [fp]))
         self._staged.clear()
-        while self._queued:
-            f = self._queued.popleft()
-            self._pending_cleanup.append((f.env_name, [f.fork_point]))
-        for f in self._in_use.values():
-            self._pending_cleanup.append((f.env_name, [f.fork_point]))
+        self._queued.clear()
         self._in_use.clear()
         return self.drain_cleanup()
 
