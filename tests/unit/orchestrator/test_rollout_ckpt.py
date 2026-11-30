@@ -15,6 +15,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.configs.orchestrator import CheckpointConfig, CurriculumConfig, OrchestratorConfig
+from prime_rl.control.controller import Controller
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import orchestrator as orchestrator_module
@@ -658,6 +659,41 @@ def test_a_save_that_every_replica_answered_completes_before_the_next_barrier(tm
         # The next barrier has nothing left to close.
         await o.checkpoint_rollouts(3)
         assert "close_save" not in events
+
+    asyncio.run(run())
+
+
+def test_a_pause_while_pinning_closes_the_save_when_it_opens(tmp_path, monkeypatch):
+    async def run():
+        events: list = []
+        o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.controller = Controller(requires_step=True)
+        o.shipped_state = (2, {})
+        o.closing_tasks = set()
+        pinning = asyncio.Event()
+        unblocked = asyncio.Event()
+        pin_arrays = orchestrator_module.pin_arrays
+
+        async def pin(*args):
+            pinning.set()
+            await unblocked.wait()
+            return await pin_arrays(*args)
+
+        monkeypatch.setattr(orchestrator_module, "pin_arrays", pin)
+        barrier = asyncio.create_task(o.checkpoint_rollouts(2))
+        await asyncio.wait_for(pinning.wait(), 1)
+        action = o.controller.submit("pause", 2)
+        o.apply_control()
+        await asyncio.gather(*o.closing_tasks)
+        assert o.save_closed is None and action.state == "accepted"
+
+        unblocked.set()
+        o.persisted.set()
+        await asyncio.wait_for(barrier, 1)
+        await asyncio.wait_for(o.ckpt_task, 1)
+        assert events.index(("start_save", ["r1", "r2"], 5)) < events.index("close_save")
+        assert ("complete", ["r1"]) in events
+        o.train_envs[0].answered.set()
 
     asyncio.run(run())
 

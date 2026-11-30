@@ -5,6 +5,8 @@ planned, and the store must serve and free the bodies."""
 import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import msgspec
@@ -589,6 +591,34 @@ def test_crediting_a_stored_blob_leaves_its_pinned_and_persisted_files_alone(tmp
     store.delete("t1-0")
     assert not store.replace("t1-0", b"again")
     assert list((tmp_path / "store" / "live").iterdir()) == []
+
+
+def test_a_worker_delete_during_replacement_leaves_the_blob_deleted(tmp_path, monkeypatch):
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    writer = StoreWriter(store.directory, store.url)
+    writer.put("t1-0", b"sample")
+    deleting = Event()
+    deleted = Event()
+    replace = Path.replace
+
+    def delete():
+        deleting.set()
+        writer.delete("t1-0")
+        deleted.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def replace_while_deleting(source, target):
+            executor.submit(delete)
+            assert deleting.wait(2)
+            assert not deleted.wait(0.1)
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", replace_while_deleting)
+        assert store.replace("t1-0", b"scored")
+
+    assert deleted.is_set()
+    assert store.get("t1-0") is None
 
 
 def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):

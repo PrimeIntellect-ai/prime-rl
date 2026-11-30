@@ -1239,13 +1239,14 @@ class Orchestrator:
         await self.close_rollout_save()
         if self.controller is not None:
             self.apply_control()
-        self.barrier_step = step
         if not self.rollout_ckpt_due(step):
+            self.barrier_step = step
             return
         if self.ckpt_task is not None:
             # One checkpoint at a time; a failed one fails the run here.
             await self.ckpt_task
         held = step in self.control_steps
+        self.barrier_step = step
         self.ckpt_step, self.ckpt_task = step, None
         get_logger().info(f"Saving checkpoint at step {step} with its rollouts")
         rollouts = (self.ckpt_manager.get_ckpt_path(step) / ROLLOUTS_DIR).resolve()
@@ -1410,7 +1411,7 @@ class Orchestrator:
         timeout = self.config.ckpt.rollouts_save_timeout
         for env in envs:
             env.start_save(str(rollouts), save_id, listed[env.name], timeout)
-        if self.stopping:
+        if self.stopping or step in self.control_steps:
             await self.close_rollout_save()
         waiting = {task for env in envs for task in env.save_tasks}
         closed = asyncio.ensure_future(self.save_closed.wait())

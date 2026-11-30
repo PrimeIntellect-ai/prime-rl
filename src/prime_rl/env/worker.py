@@ -449,6 +449,9 @@ class EnvWorker:
             if point is not None and restore_entry(point)["time"]["start"] > window.closed_at:
                 unused.append((rollout, point))
                 point, reason = None, SKIP_CLOSED
+            elif point is not None and (len(slot.traces) != 1 or slot.traces[0].id != point["id"]):
+                unused.append((rollout, point))
+                point, reason = None, MULTI_TRACE
             elif point is not None and not is_file_name(point["id"]):
                 unused.append((rollout, point))
                 point, reason = None, "its trace id is no file name"

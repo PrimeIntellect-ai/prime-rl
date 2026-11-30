@@ -32,6 +32,7 @@ Nothing here imports torch: every env worker imports this module.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import queue
@@ -42,8 +43,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -361,6 +363,14 @@ class Trained(msgspec.Struct):
 _trained_decoder = msgspec.msgpack.Decoder(Trained)
 
 
+@contextmanager
+def _lock_rollout_store(directory: Path) -> Iterator[None]:
+    """Serialize sample replacement, deletion and moves across pool processes."""
+    with (directory / ".files.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 class RolloutStore(PayloadServer):
     """A pool replica's samples as files, kept until a trainer checkpoint covers them.
 
@@ -374,9 +384,6 @@ class RolloutStore(PayloadServer):
         self.live.mkdir(parents=True)
         self.steps: dict[str, int] = {}
         """The step each trained blob went into."""
-        self.files = threading.Lock()
-        """Held while a blob file is replaced, deleted or moved to its trained step, so a
-        replace neither brings back a deleted blob nor writes a file a move left behind."""
         super().__init__(bind_host, url_host)
 
     def path(self, key: str) -> Path:
@@ -404,7 +411,7 @@ class RolloutStore(PayloadServer):
         self.path(key)  # Validates the key.
         tmp = self.live / f".{key}.{uuid.uuid4().hex}.tmp"
         tmp.write_bytes(blob)
-        with self.files:
+        with _lock_rollout_store(self.directory):
             path = self.path(key)
             if path.exists():
                 tmp.replace(path)
@@ -414,7 +421,7 @@ class RolloutStore(PayloadServer):
 
     def delete(self, key: str) -> None:
         """Free a blob that will never ship. A trained blob stays until its step is committed."""
-        with self.files:
+        with _lock_rollout_store(self.directory):
             path = self.path(key)
             if path.parent == self.live:
                 path.unlink(missing_ok=True)
@@ -451,7 +458,7 @@ class RolloutStore(PayloadServer):
                     continue
                 # Another data rank may mark the same blob, and a step trained again after a
                 # trainer restart has its blobs there already.
-                with self.files:
+                with _lock_rollout_store(self.directory):
                     try:
                         path.rename(step_dir / key)
                     except FileNotFoundError:
@@ -494,7 +501,8 @@ class StoreWriter:
         tmp.rename(self.live / key)
 
     def delete(self, key: str) -> None:
-        (self.live / key).unlink(missing_ok=True)
+        with _lock_rollout_store(self.live.parent):
+            (self.live / key).unlink(missing_ok=True)
 
 
 def _arrays(values: np.ndarray | None, dtype: type[np.generic]) -> bytes | None:

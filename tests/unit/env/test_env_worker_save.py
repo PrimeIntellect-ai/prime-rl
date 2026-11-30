@@ -188,6 +188,25 @@ def test_a_listed_save_tries_again_until_a_rollout_can_take_its_memory_checkpoin
     asyncio.run(run())
 
 
+def test_a_listed_save_drops_a_point_if_another_trace_started_during_capture(tmp_path, monkeypatch):
+    episode = slot("e1", "t1")
+    rollout = FakeRollout("t1")
+    save = rollout.save
+
+    async def save_with_second_trace(*, hold):
+        episode.traces.append(SimpleNamespace(id="t2"))
+        return await save(hold=hold)
+
+    monkeypatch.setattr(rollout, "save", save_with_second_trace)
+    env_worker = listed_worker(tmp_path, monkeypatch, [rollout], {"r1": episode})
+    request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=["r1"], timeout=5)
+    response = asyncio.run(env_worker._save(request))
+
+    assert not response.restores
+    assert response.skipped == [worker.MULTI_TRACE]
+    assert rollout.released == 1 and [saved["id"] for saved in rollout.disowned] == ["t1"]
+
+
 def test_no_memory_checkpoint_that_starts_after_the_close_is_a_restore_point(tmp_path, monkeypatch):
     """A checkpoint the rollout started after the close may hold tokens of the next policy:
     the rollout takes its snapshot back. A run still waiting for its turn at the close
