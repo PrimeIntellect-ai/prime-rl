@@ -376,6 +376,17 @@ def is_complete_rl_ckpt(ckpt_dir: Path, orchestrator_ckpt_dir: Path, step: int) 
     return trainer.exists() and orchestrator.exists()
 
 
+def kept_rl_ckpt_steps(steps: list[int], directory: Path, keep_last: int | None, keep_interval: int | None) -> set[int]:
+    """Keep the newest recoverable RL checkpoint and steps whose other half may still be writing."""
+    kept = kept_ckpt_steps(steps, keep_last, keep_interval)
+    if len(kept) == len(steps):
+        return kept
+    newest_complete = next(
+        (step for step in sorted(steps, reverse=True) if is_complete_rl_ckpt(directory, directory, step)), -1
+    )
+    return kept | {step for step in steps if step >= newest_complete}
+
+
 def ckpt_output_dir(output_dir: Path, ckpt_config: BaseCheckpointConfig | None) -> Path:
     """Where a run's checkpoints live: ``ckpt.output_dir`` when set, else the run's ``output_dir``."""
     return (ckpt_config.output_dir if ckpt_config else None) or output_dir

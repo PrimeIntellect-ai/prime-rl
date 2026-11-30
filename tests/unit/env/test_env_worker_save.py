@@ -3,6 +3,7 @@ restore point continues."""
 
 import asyncio
 import time
+import weakref
 from collections import deque
 from types import SimpleNamespace
 
@@ -97,7 +98,7 @@ class FakeRollout:
     ``started``, or nothing for ``skipped``."""
 
     def __init__(self, trace_id: str, *, skipped: str | None = None, started: float = 0.0) -> None:
-        self.trace = SimpleNamespace(id=trace_id)
+        self.trace = SimpleNamespace(id=trace_id, nodes=[])
         self.save_skipped = skipped
         self.started = started
         self.saves: list[bool] = []
@@ -128,6 +129,8 @@ def listed_worker(tmp_path, monkeypatch, rollouts: list[FakeRollout], slots: dic
     env_worker._warned_skips = set()
     env_worker._windows = {}
     env_worker._closed_saves = deque(maxlen=worker.CLOSED_SAVES_KEPT)
+    env_worker._save_gate = asyncio.Semaphore(worker.SAVES_IN_FLIGHT)
+    env_worker._save_locks = weakref.WeakValueDictionary()
     env_worker._slots = slots
     return env_worker
 
@@ -227,7 +230,7 @@ def test_no_memory_checkpoint_that_starts_after_the_close_is_a_restore_point(tmp
         env_worker = listed_worker(
             tmp_path, monkeypatch, [late, waiting], {"r1": slot("e1", "t1"), "r2": slot("e2", "t2")}
         )
-        monkeypatch.setattr(worker, "SAVES_IN_FLIGHT", 1)
+        env_worker._save_gate = asyncio.Semaphore(1)
         gate_holder = asyncio.Event()
         original = late.save
 
@@ -246,6 +249,49 @@ def test_no_memory_checkpoint_that_starts_after_the_close_is_a_restore_point(tmp
         assert sorted(response.skipped) == [SKIP_CLOSED, SKIP_CLOSED]
         assert late.released == 1 and [saved["id"] for saved in late.disowned] == ["t1"]
         assert waiting.saves == []
+
+    asyncio.run(run())
+
+
+def test_only_fully_labeled_prefixes_can_save_after_the_first_cutoff(tmp_path, monkeypatch):
+    async def run():
+        captured = asyncio.Event()
+        attempts = asyncio.Queue()
+        rollouts = [FakeRollout(name) for name in ("labeled", "unlabeled", "partial", "too_new")]
+        slots = {r.trace.id: slot(r.trace.id, r.trace.id) for r in rollouts}
+        env_worker = listed_worker(tmp_path, monkeypatch, rollouts, slots)
+
+        def save_for(rollout):
+            async def after_cutoff(*, hold):
+                name = rollout.trace.id
+                attempts.put_nowait(name)
+                await captured.wait()
+                saved = point(name)
+                saved["checkpoints"][0].update(time={"start": time.time()}, node=0)
+                spans = {
+                    "labeled": [{"version": "3", "start": 0, "end": 2}],
+                    "unlabeled": [],
+                    "partial": [{"version": "3", "start": 0, "end": 1}],
+                    "too_new": [{"version": "4", "start": 0, "end": 2}],
+                }
+                saved["nodes"] = [{"sampled": True, "mask": [False, True, True], "weight_versions": spans[name]}]
+                return saved
+
+            return after_cutoff
+
+        for rollout in rollouts:
+            monkeypatch.setattr(rollout, "save", save_for(rollout))
+        request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=list(slots), timeout=5)
+        saving = asyncio.create_task(env_worker._save(request))
+        for _ in rollouts:
+            await asyncio.wait_for(attempts.get(), 1)
+        env_worker._close_save("s", max_labeled_version=3)
+        captured.set()
+        response = await saving
+
+        assert set(response.restores) == {"labeled"}
+        assert response.skipped == [SKIP_CLOSED] * 3
+        assert [len(rollout.disowned) for rollout in rollouts] == [0, 1, 1, 1]
 
     asyncio.run(run())
 

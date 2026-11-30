@@ -97,7 +97,9 @@ class ListedClient:
         await self.answer.wait()
         return self.reply
 
-    async def close_save(self, save_id: str, timeout: float | None = None) -> None:
+    async def close_save(
+        self, save_id: str, timeout: float | None = None, *, max_labeled_version: int | None = None
+    ) -> None:
         self.closes.append(save_id)
         if not self.confirms:
             raise TimeoutError
@@ -121,16 +123,16 @@ def test_a_listed_save_goes_to_the_replica_of_each_run_and_ends_at_the_close():
         env._env_clients = [answered, closed, silent]
         # r4 finished between the cut and the save.
         env._replica_of = {"r1": 0, "r2": 1, "r3": 1, "r5": 2}
-        env.start_save("/ckpt", "s", ["r1", "r2", "r3", "r4", "r5"], timeout=5)
+        listed = env.start_save("/ckpt", "s", ["r1", "r2", "r3", "r4", "r5"], timeout=5)
         await asyncio.sleep(0)
         assert [c.saves for c in env._env_clients] == [[["r1"]], [["r2", "r3"]], [["r5"]]]
         answered.answer.set()
         await asyncio.sleep(0)
 
-        await env.close_save()
+        await env.close_save(listed)
         assert answered.closes == [] and closed.closes == ["s"] and silent.closes == ["s"]
-        assert await env.finish_save() == {"r1": ref("r1"), "r2": ref("r2")}
-        assert env.save_missed == Counter(finished=1, deadline=1, no_reply=1)
+        assert await env.finish_save(listed) == {"r1": ref("r1"), "r2": ref("r2")}
+        assert listed.missed == Counter(finished=1, deadline=1, no_reply=1)
         # What the silent replica saved after all is kept apart, for its owner to delete.
         silent.answer.set()
         for _ in range(3):

@@ -33,6 +33,24 @@ def test_keep_last_ignores_a_step_cut_off_mid_write(tmp_path):
     assert get_step_path(ckpt_dir, 2).exists()
 
 
+def test_rl_retention_keeps_the_last_joint_checkpoint_until_the_next_is_complete(tmp_path):
+    ckpt_dir = get_ckpt_dir(tmp_path)
+    for step in (1, 2):
+        directory = get_step_path(ckpt_dir, step)
+        (directory / "trainer").mkdir(parents=True)
+        (directory / "trainer/.metadata").touch()
+        (directory / "orchestrator").mkdir()
+    (get_step_path(ckpt_dir, 1) / "orchestrator/progress.pt").touch()
+    manager = CheckpointManager(tmp_path, CheckpointConfig(keep_last=1), Mock(spec=ModelFiles))
+
+    manager.maybe_clean(joint_rl_checkpoint=True)
+    assert manager.ckpt_steps == [1, 2]
+    (get_step_path(ckpt_dir, 2) / "orchestrator/progress.pt").touch()
+    manager.maybe_clean(joint_rl_checkpoint=True)
+    assert manager.ckpt_steps == [2]
+    assert not get_step_path(ckpt_dir, 1).exists()
+
+
 @dataclass(frozen=True)
 class Run:
     """A run's optimizer and schedule config."""

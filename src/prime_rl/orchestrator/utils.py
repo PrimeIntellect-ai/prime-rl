@@ -55,8 +55,8 @@ def min_fresh_version(step: int, max_staleness: int) -> int:
 class Staleness(NamedTuple):
     """Staleness of one train rollout in batch ``training_step``.
 
-    A token's staleness is the version the batch trains on (v{step-1}) minus
-    the policy version that sampled it (``TraceHead.versions``). A
+    A token's staleness is the distance between the version the batch trains on
+    (v{step-1}) and the policy version that sampled it (``TraceHead.versions``). A
     rollout's staleness is the max staleness of its tokens. ``in_flight`` is
     its share from weight updates between the oldest token and completion;
     ``in_queue`` is its share from weight updates while it waited to ship.
@@ -68,6 +68,7 @@ class Staleness(NamedTuple):
     in_queue: int
     token_sum: int
     token_count: int
+    token_ahead: int = 0
 
 
 def rollout_staleness(episode: EpisodeHead, training_step: int) -> Staleness | None:
@@ -79,15 +80,18 @@ def rollout_staleness(episode: EpisodeHead, training_step: int) -> Staleness | N
     if policy is None:
         return None
     trained_version = training_step - 1
-    rollout = token_sum = token_count = 0
+    rollout = token_sum = token_count = token_ahead = 0
     for trace in episode.traces:
         for version, count in trace.versions.items():
-            staleness = max(0, trained_version - (policy.start if version == UNLABELED else version))
+            gap = trained_version - (policy.start if version == UNLABELED else version)
+            staleness = abs(gap)
             rollout = max(rollout, staleness)
             token_sum += staleness * count
             token_count += count
+            if gap < 0:
+                token_ahead += count
     in_queue = min(rollout, max(0, trained_version - policy.end))
-    return Staleness(rollout, rollout - in_queue, in_queue, token_sum, token_count)
+    return Staleness(rollout, rollout - in_queue, in_queue, token_sum, token_count, token_ahead)
 
 
 def max_rollout_staleness(episodes: Iterable[EpisodeHead], training_step: int) -> int:

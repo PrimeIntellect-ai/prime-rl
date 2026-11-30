@@ -123,7 +123,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `orchestrator.batch_size` | Tasks per trainer step. |
 | `orchestrator.constant_trainer_batch_size` | Keep trainer batches constant when samples have no training signal, such as zero advantage on all tokens. Enabled by default. Disable it for faster collection with variable trainer batch sizes. |
 | `orchestrator.train.group_size` | Rollouts generated per task. |
-| `orchestrator.max_staleness` | Maximum token staleness (default 8): the version a batch trains on minus the policy version that sampled the token, queue time included. Staler tokens are masked out of the loss; the rest of the sample still trains. Tokens without a policy label (Dynamo engines) take their rollout's dispatch version. A sample is dropped only when nothing is left to train, and rollouts are never cancelled for staleness. The main staleness dial on long agentic rollouts — bump for throughput, lower for tighter on-policyness. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
+| `orchestrator.max_staleness` | Maximum absolute distance (default 8) between the version a batch trains on and the policy version that sampled a token. Tokens outside the window are masked out of the loss. Tokens without a policy label (Dynamo engines) use their rollout's dispatch version. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
 | `[orchestrator.train.algo]` | Training algorithm — its `type` names it (`grpo` default, `max_rl`, `rae`, `hierarchical_grpo`, `opd`, `opsd`, `sft`, `echo`). See [Algorithms](#algorithms). |
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
 | `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Training sources](configuration.md#training-sources-orchestratortrainsource). |
@@ -583,14 +583,14 @@ By default a resumed run starts with an empty pipeline. Set `--ckpt.rollouts` to
 uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
 ```
 
-The orchestrator then cuts step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
+The orchestrator cuts the open work for step N when the trainer publishes the weights of N, before inference applies them. The running rollouts take their restore points separately.
 
 The cut takes well under a second, and then training and inference go on:
 
 1. At the publish barrier of N, the orchestrator records the open work at one instant. It pins the training arrays that the open work references on the env workers that keep them, so neither the trainer nor the orchestrator frees them before they are written.
 2. While training goes on, the arrays are written to the checkpoint and then unpinned. Each rollout that was running at the cut takes its memory checkpoint. It stops only while its own snapshot is taken.
-3. The publish barrier of N + 1 closes the save. No memory checkpoint starts after that, so every token that a restore point holds was sampled with the weights of N or older. A resumed run serves the weights of N.
-4. The checkpoint is complete once the env workers have answered and the arrays and files are written. A resume picks the newest complete checkpoint.
+3. The publish barrier of N + 1 ends captures of unlabeled prefixes. If `max_staleness` is positive, prefixes with complete engine version labels can still be captured until the publish barrier of N + 2. They can contain tokens sampled by N + 1. A resumed run starts by serving N and the trainer applies the usual per-token staleness window.
+4. The checkpoint is complete once the env workers have answered and the arrays and files are written. A resume picks the newest step whose trainer and orchestrator checkpoints are both complete.
 
 A checkpoint that a [pause or checkpoint request](#pausing-or-checkpointing-a-live-run) asks for keeps every running rollout at its restore point instead: the trainer waits in its broadcast while all running rollouts take their memory checkpoints, then the orchestrator records the open work and the rollouts go on.
 
@@ -610,7 +610,7 @@ These start over:
   - A rollout whose task has tool servers, shared tools or services of its own.
   - A rollout that has not booted its sandbox yet, or that is in setup or scoring. One that boots or is in setup is tried again every 10 seconds until the save closes.
 - A rollout that finished after the cut, before its memory checkpoint. The first run trained on it after the checkpoint; the resumed run runs it again.
-- A rollout whose memory checkpoint did not start before the next publish barrier closed the save. Each env worker takes up to 250 memory checkpoints at once, so a save of many rollouts can outlast a step.
+- A rollout whose memory checkpoint missed its publish cutoff. Each env worker takes up to 250 memory checkpoints at once, so a save of many rollouts can outlast the window.
 - A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again. At a checkpoint that a pause or checkpoint request asks for, the trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause for fewer rollouts that start over.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not confirm within 10 seconds that it closed the save, or did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
@@ -630,9 +630,9 @@ The orchestrator logs one line per checkpoint with the episode counts, the time 
 | `ckpt/rollouts/time/barrier` | Seconds the publish barrier spent on the checkpoint |
 | `ckpt/rollouts/time/window` | Seconds the save of the restore points was open |
 
-A high `missed/deadline` count means that the save does not fit into one step.
+A high `missed/deadline` count means many captures missed their publish cutoff.
 
-Until the arrays are written, the env workers keep the pinned arrays in memory, also those that the trainer or the orchestrator has already freed. A pin that its orchestrator never releases expires after 30 minutes. One rollout checkpoint runs at a time: a checkpoint that is due while the previous one is still being completed waits for it at its barrier.
+Until the arrays are written, the env workers keep the pinned arrays in memory, also those that the trainer or the orchestrator has already freed. A pin that its orchestrator never releases expires after 30 minutes. Consecutive checkpoints can overlap and publish in step order. Checkpoint retention preserves the latest jointly complete step while newer steps are still being written.
 
 The memory checkpoints are sandbox snapshots, and the run that takes them owns them. The file `checkpoints/rollout_snapshots.json` records the snapshots of each checkpoint step. After each checkpoint and at a clean shutdown, the orchestrator deletes the snapshots of the steps whose directory is gone (`keep_last` and `keep_interval` remove whole step directories). At a clean shutdown it also deletes the snapshots of the steps that `keep_last` and `keep_interval` remove once the trainer has written its last checkpoint. The snapshots of a checkpoint that stays on disk stay too. If you delete a run directory by hand, delete its snapshots on the sandbox provider as well. A run that forks another run's checkpoint with `--resume.dir` never deletes the snapshots of that run.
 

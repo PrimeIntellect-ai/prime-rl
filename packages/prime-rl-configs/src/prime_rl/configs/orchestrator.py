@@ -444,11 +444,11 @@ class CheckpointConfig(BaseCheckpointConfig):
     rollouts: bool = False
     """Also checkpoint the pipeline: the finished but unshipped train episodes, and the
     running train rollouts, each as a memory checkpoint of its sandbox. A resumed run
-    continues them, so it starts with the batches the checkpointed run would have
-    shipped. A rollout that cannot take a memory checkpoint starts over. The checkpoint
-    of step N is cut when the trainer publishes the weights of N, not when N ships. The
-    rollouts take their memory checkpoints after that, while training goes on, until the
-    weights of N + 1 are published. Eval rollouts are never checkpointed."""
+    continues those rollouts and consumes the saved open work. A rollout without a
+    memory checkpoint starts over. Step N is cut at its weight publish barrier.
+    Unlabeled prefixes can be captured until the next publish. With positive
+    `max_staleness`, fully labeled prefixes have one more publish and can include
+    tokens from N + 1. Eval rollouts are never checkpointed."""
 
     rollouts_save_timeout: int = Field(120, ge=1)
     """Seconds each running train rollout gets to take its memory checkpoint. A rollout
@@ -577,7 +577,7 @@ class OrchestratorConfig(BaseConfig):
     """Maximum training steps. If None, runs indefinitely."""
 
     max_staleness: Annotated[int, Live()] = Field(8, ge=0)
-    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+    """Maximum absolute difference between the version a batch trains on (v{step-1}) and the version that sampled each token. Engines label tokens with the policy step (vLLM ``weight_versions``). Unlabeled tokens use their episode's dispatch version. Tokens outside the window are masked out of every loss component. Eligible tokens train with their own advantages and inference logprobs. Rollouts are never cancelled for staleness."""
 
     heartbeat: HeartbeatConfig | None = None
     """BetterStack heartbeat configuration for monitoring training progress."""

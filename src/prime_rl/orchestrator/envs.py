@@ -84,6 +84,8 @@ class ListedSave:
     """Each replica's save, None where it holds no listed run."""
     unconfirmed: set[int] = field(default_factory=set)
     """The replicas that did not confirm the close."""
+    skipped: Counter[str] = field(default_factory=Counter)
+    missed: Counter[str] = field(default_factory=Counter)
 
 
 async def wait_for_address(path: Path, timeout: float) -> str:
@@ -124,10 +126,6 @@ class Env:
         """Runs in flight per replica, to route each run to the least loaded one."""
         self._replica_of: dict[str, int] = {}
         """The replica each run in flight with a ``request_id`` runs on."""
-        self._listed: ListedSave | None = None
-        self.save_missed: Counter[str] = Counter()
-        """The runs the last listed save took no restore point for, by ``missed_category``,
-        and ``no_reply`` for those of replicas that gave it none."""
         self.orphan_snapshots: list[dict] = []
         self.late_restores: list[RestoreRef] = []
         self.save_skipped: Counter[str] = Counter()
@@ -261,7 +259,7 @@ class Env:
             )
         return restores
 
-    def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> None:
+    def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> ListedSave:
         """Have each replica take a memory checkpoint of the listed runs it holds, each
         written as a restore file under ``directory`` (``EnvClient.save`` with
         ``request_ids``). The replicas save in the background until ``close_save``; a
@@ -275,25 +273,28 @@ class Env:
             asyncio.create_task(client.save(directory, timeout, save_id, held)) if held else None
             for client, held in zip(self.env_clients, runs)
         ]
-        self._listed = ListedSave(save_id=save_id, timeout=timeout, runs=runs, tasks=tasks)
-        self.save_skipped = Counter()
-        self.save_missed = Counter({"finished": len(request_ids) - sum(map(len, runs))})
+        return ListedSave(
+            save_id=save_id,
+            timeout=timeout,
+            runs=runs,
+            tasks=tasks,
+            missed=Counter({"finished": len(request_ids) - sum(map(len, runs))}),
+        )
 
-    @property
-    def save_tasks(self) -> list[asyncio.Task]:
-        """Each replica's answer to the listed save."""
-        return [task for task in self._listed.tasks if task is not None] if self._listed is not None else []
-
-    async def close_save(self) -> None:
-        """Close the listed save on the replicas that did not answer it yet: once this
-        returns, none of them starts a memory checkpoint for it. A replica that does not
-        confirm within ``CLOSE_SAVE_SECONDS`` gives the save no restore points."""
-        listed = self._listed
-        if listed is None:
-            return
-        waiting = [replica for replica, task in enumerate(listed.tasks) if task is not None and not task.done()]
+    async def close_save(self, listed: ListedSave, max_labeled_version: int | None = None) -> None:
+        """Close or limit the listed save. A replica that misses the acknowledgement contributes no points."""
+        waiting = [
+            replica
+            for replica, task in enumerate(listed.tasks)
+            if task is not None and not task.done() and replica not in listed.unconfirmed
+        ]
         results = await asyncio.gather(
-            *(self.env_clients[replica].close_save(listed.save_id, timeout=CLOSE_SAVE_SECONDS) for replica in waiting),
+            *(
+                self.env_clients[replica].close_save(
+                    listed.save_id, timeout=CLOSE_SAVE_SECONDS, max_labeled_version=max_labeled_version
+                )
+                for replica in waiting
+            ),
             return_exceptions=True,
         )
         for replica, result in zip(waiting, results):
@@ -305,14 +306,11 @@ class Env:
                     f"its {len(listed.runs[replica])} listed rollouts start over on resume"
                 )
 
-    async def finish_save(self) -> dict[str, RestoreRef]:
+    async def finish_save(self, listed: ListedSave) -> dict[str, RestoreRef]:
         """The restore points of the listed save, by the ``request_id`` of their run, once
         it is closed or every replica answered. A replica that confirmed the close gets
         the save's timeout plus ``SAVE_REPLY_SECONDS`` to answer. What it returns later,
         and what one that did not confirm returns, lands in ``late_restores``."""
-        listed, self._listed = self._listed, None
-        if listed is None:
-            return {}
         waiting = [
             task
             for replica, task in enumerate(listed.tasks)
@@ -328,21 +326,21 @@ class Env:
             if replica in listed.unconfirmed or not task.done():
                 self._late_saves.add(task)
                 task.add_done_callback(self._collect_late_save)
-                self.save_missed["no_reply"] += len(runs)
+                listed.missed["no_reply"] += len(runs)
             elif task.exception() is not None:
                 get_logger().warning(f"Saving the running rollouts of {self.name} failed: {task.exception()!r}")
-                self.save_missed["no_reply"] += len(runs)
+                listed.missed["no_reply"] += len(runs)
             else:
                 reply = task.result()
                 self.orphan_snapshots.extend(reply.orphans)
                 restores |= reply.restores
-                self.save_skipped.update(reply.skipped)
-                self.save_missed.update(missed_category(reason) for reason in reply.skipped)
+                listed.skipped.update(reply.skipped)
+                listed.missed.update(missed_category(reason) for reason in reply.skipped)
                 # A listed run its replica no longer held when it answered finished first.
-                self.save_missed["finished"] += len(runs) - len(reply.restores) - len(reply.skipped)
+                listed.missed["finished"] += len(runs) - len(reply.restores) - len(reply.skipped)
         if listed.unconfirmed or any(task is not None and not task.done() for task in listed.tasks):
             get_logger().warning(
-                f"{self.save_missed['no_reply']} listed rollouts of {self.name} took no restore point: "
+                f"{listed.missed['no_reply']} listed rollouts of {self.name} took no restore point: "
                 "their replica did not confirm the close or did not answer in time"
             )
         return restores

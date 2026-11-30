@@ -109,7 +109,7 @@ class StepBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     trained_version: int
     """The policy version this step trains (per-token staleness)."""
     min_version: int
-    """Tokens sampled by an older policy version leave every loss component."""
+    """Oldest policy in the window centered on `trained_version`."""
 
 
 class MicroBatchPlan(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
@@ -120,7 +120,7 @@ class MicroBatchPlan(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     trained_version: int
     """The policy version this step trains (per-token staleness)."""
     min_version: int
-    """Tokens sampled by an older policy version leave every loss component."""
+    """Oldest policy in the window centered on `trained_version`."""
     padding: int = 0
     """Trailing padding tokens."""
     dummy: bool = False

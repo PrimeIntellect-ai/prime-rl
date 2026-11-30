@@ -228,6 +228,27 @@ def test_partially_stale_trace_ships_fresh_tokens():
     asyncio.run(run())
 
 
+def test_ahead_of_trainer_tokens_use_the_same_staleness_budget():
+    async def run():
+        s = sink(batch_size=1, constant=False)
+        s.progress.step = 4
+        t = trace()
+        t.nodes[2].weight_versions = [
+            WeightVersionSpan(version="4", start=0, end=1),
+            WeightVersionSpan(version="5", start=1, end=2),
+        ]
+        t.nodes[2].loss_weights = {"ref_kl": np.ones(2, dtype=np.float32)}
+
+        [sample] = trained(await s.add(episode([t], version=3)), step=4)
+
+        assert sample.mask.tolist() == [False, False, True, False]
+        assert sample.ref_kl_weights.tolist() == [0.0, 0.0, 1.0, 0.0]
+        assert sample.staleness.tolist() == [-1, -1, 1, 2]
+        assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
+
+    asyncio.run(run())
+
+
 def test_deferred_pruning_and_multiple_batches_preserve_episode_boundaries():
     async def run():
         s = sink(constant=False, batch_size=2)

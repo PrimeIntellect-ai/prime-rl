@@ -61,28 +61,30 @@ class QueuedSample:
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
 
-    def is_fresh(self, version: int, min_version: int | None) -> bool:
-        """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
-        ``min_version`` (None: no version is too old)."""
-        if min_version is None or version == UNVERSIONED or self.ref.policy_start is None:
+    def is_fresh(self, version: int, min_version: int | None, max_version: int | None) -> bool:
+        """Whether this sample's tokens of ``version`` are inside the batch's policy window."""
+        if version == UNVERSIONED or self.ref.policy_start is None:
             return True
-        return (self.ref.policy_start if version == UNLABELED else version) >= min_version
+        effective = self.ref.policy_start if version == UNLABELED else version
+        return (min_version is None or effective >= min_version) and (max_version is None or effective <= max_version)
 
-    def has_loss(self, min_version: int | None) -> bool:
-        """Whether any of its tokens still trains once tokens older than ``min_version`` are out."""
+    def has_loss(self, min_version: int | None, max_version: int | None = None) -> bool:
+        """Whether any of its tokens still trains within the policy window."""
         for component, counts in self.loss.items():
             if component == "rl":
                 if self.pruned and self.zero_advantage:
                     continue
                 if self.ref.rl_weight is not None:
                     counts = self.trainable
-            if any(count and self.is_fresh(version, min_version) for version, count in counts.items()):
+            if any(count and self.is_fresh(version, min_version, max_version) for version, count in counts.items()):
                 return True
         return False
 
-    def stale_tokens(self, min_version: int) -> int:
-        """Trainable tokens older than ``min_version``."""
-        return sum(count for version, count in self.trainable.items() if not self.is_fresh(version, min_version))
+    def stale_tokens(self, min_version: int, max_version: int | None = None) -> int:
+        """Trainable tokens outside the policy window."""
+        return sum(
+            count for version, count in self.trainable.items() if not self.is_fresh(version, min_version, max_version)
+        )
 
     @property
     def num_trainable(self) -> int:
@@ -312,7 +314,7 @@ class TrainSink(Reconfigurable):
         return await self.process_batch() if len(self.pending_batch) >= self.batch_size else None
 
     def _drop_stale(self, trace_ids: Iterable[str] | None = None) -> None:
-        """Mask queued tokens past ``max_staleness`` out of the loss and
+        """Sweep queued tokens older than ``max_staleness`` and
         void the samples left with nothing to train. The batch being collected
         is ``progress.step`` and trains policy v{step-1}, so a token sampled by
         v{k} would ship at staleness ``(step-1) - k``. Tokens without a policy
@@ -320,8 +322,8 @@ class TrainSink(Reconfigurable):
         episode predates. Queued tokens only age when ``progress.step``
         advances, so the full sweep runs once per step; ``trace_ids`` scopes
         the check to a freshly inserted group. Frozen-sourced episodes (no
-        policy span) never go stale. The trainer masks the same tokens when it
-        builds the batch.
+        policy span) never go stale. The upper version bound is applied only when
+        cutting the batch, since ahead-of-trainer tokens can become eligible later.
 
         Queue outcomes are counted separately from completed groups; observing
         the episode again here would double-count rollout statistics."""
@@ -568,12 +570,14 @@ class TrainSink(Reconfigurable):
         )
 
     @staticmethod
-    def _prune(samples: list[QueuedSample], min_version: int | None = None) -> list[QueuedSample]:
+    def _prune(
+        samples: list[QueuedSample], min_version: int | None = None, max_version: int | None = None
+    ) -> list[QueuedSample]:
         """Take zero-advantage tokens out of the samples' rl component, and the samples left
-        with nothing to train (tokens older than ``min_version`` already out) out of the queue."""
+        with nothing to train within the policy window out of the queue."""
         for sample in samples:
             sample.pruned = True
-        return [sample for sample in samples if sample.has_loss(min_version)]
+        return [sample for sample in samples if sample.has_loss(min_version, max_version)]
 
     async def process_batch(self) -> TrainBatch:
         selected = list(self.pending_batch.items())[: self.batch_size]
@@ -584,8 +588,9 @@ class TrainSink(Reconfigurable):
             del self.pending_batch[trace_id]
 
         min_version = min_fresh_version(self.progress.step, self.config.max_staleness)
+        max_version = self.progress.step - 1 + self.config.max_staleness
         if not self.config.constant_trainer_batch_size:
-            pruned = {trace_id: self._prune(samples, min_version) for trace_id, samples in selected}
+            pruned = {trace_id: self._prune(samples, min_version, max_version) for trace_id, samples in selected}
             selected_by_trace = {trace_id: samples for trace_id, samples in pruned.items() if samples}
         samples = [sample for trace_samples in selected_by_trace.values() for sample in trace_samples]
         shipped = set(sample_payload_urls(sample.ref for sample in samples))
@@ -597,7 +602,7 @@ class TrainSink(Reconfigurable):
         )
 
         # Shared fork prefixes train only in their first branch, so each trainable token counts once.
-        masked = sum(sample.stale_tokens(min_version) for sample in samples)
+        masked = sum(sample.stale_tokens(min_version, max_version) for sample in samples)
         kept = sum(sample.num_trainable for sample in samples) - masked
         self.rollout_window.metrics.rate("staleness/token/masked", {"": float(masked)}, kept + masked)
 
