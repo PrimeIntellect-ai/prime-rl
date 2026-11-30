@@ -11,7 +11,7 @@ from prime_rl.configs.algorithm import (
     LinearSubagentLengthPenaltyConfig,
 )
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_advantage, assign_rl_weight
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -123,9 +123,8 @@ class GRPOAlgorithm(Algorithm):
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        advantages = shaped_rewards - baseline
-        for trace, advantage in zip(traces, advantages.tolist(), strict=True):
-            assign_advantage(trace, advantage)
+        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
+            assign_reward_advantage(trace, shaped_reward, baseline.item())
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the

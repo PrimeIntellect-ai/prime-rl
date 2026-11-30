@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
+from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
 from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id
 
@@ -252,6 +253,11 @@ class TraceMetrics(StatGroup):
         }
 
     @property
+    def shaped_reward(self) -> Stat:
+        """The rewards the traces' advantages derive from, over the traces that have one."""
+        return Stat([value for trace in self.traces if (value := trace_shaped_reward(trace)) is not None])
+
+    @property
     def timing(self) -> TimingMetrics:
         return TimingMetrics(self.records)
 
@@ -302,6 +308,7 @@ class TraceMetrics(StatGroup):
         out = MetricWindow()
         for name in self.DISTRIBUTIONS:
             out.distribution(f"{prefix}/{name}", stats[name])
+        out.distribution(f"{prefix}/shaped_reward", self.shaped_reward)
         for name in self.RATES:
             out.rate(f"{prefix}/{name}", {"mean": sum(stats[name].values)}, len(stats[name].values))
         for name, group in (("timing", self.timing), ("metrics", self.metrics), ("rewards", self.rewards)):
