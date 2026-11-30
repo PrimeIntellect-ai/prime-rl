@@ -73,35 +73,28 @@ def test_example_config_frozen_changes_are_rejected(example):
     ]
 
 
-@pytest.mark.parametrize("source_level", [False, True])
-def test_example_config_length_penalty_is_live(example, source_level):
+def test_example_config_reward_shaping_is_live(example):
     raw = dump_resolved_config(example)
-    source = raw["train"]["source"][0]
-    penalty = {"num_output_tokens_weight": 0.2}
-    if source_level:
-        source["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
-        path = "train.source[0].reward_shaping"
-    else:
-        source["algo"]["length_penalty"] = penalty
-        path = "train.source[0].algo.length_penalty"
+    penalty = {"type": "linear", "num_output_tokens_weight": 0.2}
+    raw["train"]["source"][0]["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
 
     config, changes = validate_update(example, raw)
 
-    assert [change.path for change in changes] == [path]
-    assert config.train.source[0].resolved_reward_shaping[0].penalty.num_output_tokens_weight == 0.2
+    assert [change.path for change in changes] == ["train.source[0].reward_shaping"]
+    assert config.train.source[0].reward_shaping[0].penalty.num_output_tokens_weight == 0.2
 
 
-def test_example_config_rest_of_algo_is_frozen(example):
+def test_example_config_algo_and_shaping_defaults_are_frozen(example):
     raw = dump_resolved_config(example)
     raw["train"]["source"][0]["algo"]["length_weighted_baseline"] = True
-    raw["train"]["algo"]["length_penalty"] = {"num_output_tokens_weight": 0.2}
+    raw["train"]["reward_shaping"] = [{"type": "length_penalty", "penalty": {"type": "linear"}}]
 
     with pytest.raises(InvalidConfigError) as error:
         validate_update(example, raw)
 
     assert error.value.detail["frozen"] == [
         "train.source[0].algo.length_weighted_baseline",
-        "train.algo.length_penalty",
+        "train.reward_shaping",
     ]
 
 

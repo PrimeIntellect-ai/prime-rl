@@ -12,7 +12,6 @@ from verifiers.v1.configs.agent import agent_config_fields
 from prime_rl.configs.algorithm import (
     AlgoConfig,
     GRPOAlgoConfig,
-    legacy_reward_shaping,
 )
 from prime_rl.configs.diff import Frozen, Live
 from prime_rl.configs.env_worker_pool import ServeConfig
@@ -253,21 +252,15 @@ class TrainSourceConfig(EnvConfig):
     """Training algorithm for this env: sampling plus the per-token training signal
     (credit assignment and loss routing, fused — its ``type`` names the algorithm).
     Setting only some params keeps the group's algorithm; a different ``type`` is
-    this env's own algorithm. Frozen except its live fields."""
+    this env's own algorithm. Frozen at launch."""
 
-    reward_shaping: Annotated[list[RewardShapingConfig] | None, Live()] = None
+    reward_shaping: Annotated[list[RewardShapingConfig], Live()] = Field(default_factory=list)
     """Additive reward shaping terms for this source. An empty list disables shaping.
     A live update applies to groups as they finish scoring."""
 
     curriculum: CurriculumConfig | None = None
     """User-authored task sampler and admission gates. The default cycles
     through the taskset and admits every finalized group."""
-
-    @property
-    def resolved_reward_shaping(self) -> tuple[RewardShapingConfig, ...]:
-        if self.reward_shaping is None:
-            return legacy_reward_shaping(self.algo)
-        return tuple(self.reward_shaping)
 
     @model_validator(mode="after")
     def validate_reward_shaping(self):
@@ -382,7 +375,7 @@ class TrainConfig(SourceGroupConfig):
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits. Defaults to ``grpo``."""
 
-    reward_shaping: Annotated[list[RewardShapingConfig] | None, Frozen()] = None
+    reward_shaping: Annotated[list[RewardShapingConfig], Frozen()] = Field(default_factory=list)
     """Default reward shaping terms for training sources that leave them unset."""
 
     @model_validator(mode="after")

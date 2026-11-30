@@ -39,22 +39,6 @@ from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 import verifiers.v1 as vf
 from pydantic import Field, model_validator
 
-from prime_rl.configs.diff import Live
-from prime_rl.configs.reward_shaping import (
-    CostLengthPenaltyConfig as CostLengthPenaltyConfig,
-)
-from prime_rl.configs.reward_shaping import (
-    LengthPenaltyConfig as LengthPenaltyConfig,
-)
-from prime_rl.configs.reward_shaping import (
-    LengthPenaltyShapingConfig,
-)
-from prime_rl.configs.reward_shaping import (
-    LinearLengthPenaltyConfig as LinearLengthPenaltyConfig,
-)
-from prime_rl.configs.reward_shaping import (
-    LinearSubagentLengthPenaltyConfig as LinearSubagentLengthPenaltyConfig,
-)
 from prime_rl.configs.shared import VLLMClientConfig
 from prime_rl.utils.config import BaseConfig
 
@@ -172,20 +156,11 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
     supports_reward_shaping: ClassVar[bool] = True
 
-    length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty used when the training source leaves reward shaping unset."""
-
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
 
     loss_aggregation: Literal["token", "prompt"] = "token"
     """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
-
-
-def legacy_reward_shaping(algo: BaseAlgoConfig) -> tuple[LengthPenaltyShapingConfig, ...]:
-    if isinstance(algo, GRPOAlgoConfig) and algo.length_penalty is not None:
-        return (LengthPenaltyShapingConfig(penalty=algo.length_penalty),)
-    return ()
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):

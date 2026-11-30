@@ -253,7 +253,7 @@ class TrainEnv(Env):
         self.renderer_config = renderer_config
         self.connected: InferenceClient | None = None
         self.algorithm = algorithm
-        self.algorithm.reward_shaping = config.resolved_reward_shaping
+        self.algorithm.reward_shaping = tuple(config.reward_shaping)
         self.uses_live_policy = config.algo.rollout_model == "policy"
         self.sampling = self.build_sampling(config)
         # Sampling by the first step it applies to; live updates add entries.
@@ -285,7 +285,7 @@ class TrainEnv(Env):
             self.sampling_by_step[step] = self.sampling
         if config.algo != self.config.algo:
             self.algorithm.reconfigure(config.algo)
-        self.algorithm.reward_shaping = config.resolved_reward_shaping
+        self.algorithm.reward_shaping = tuple(config.reward_shaping)
         self.config = config
 
     async def setup(self) -> None:

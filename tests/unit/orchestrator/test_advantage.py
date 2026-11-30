@@ -5,17 +5,19 @@ import pytest
 import verifiers.v1 as vf
 
 from prime_rl.configs.algorithm import (
-    CostLengthPenaltyConfig,
     DebugAlgoConfig,
     GRPOAlgoConfig,
     HierarchicalGRPOAlgoConfig,
-    LinearLengthPenaltyConfig,
-    LinearSubagentLengthPenaltyConfig,
     MaxRLAlgoConfig,
     RAEAlgoConfig,
 )
 from prime_rl.configs.orchestrator import TrainSourceConfig
-from prime_rl.configs.reward_shaping import LengthPenaltyShapingConfig
+from prime_rl.configs.reward_shaping import (
+    CostLengthPenaltyConfig,
+    LengthPenaltyShapingConfig,
+    LinearLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
@@ -177,8 +179,10 @@ def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
 
 
 def _grpo_heads(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[EpisodeHead]:
-    config = GRPOAlgoConfig(length_penalty=length_penalty, length_weighted_baseline=length_weighted_baseline)
-    return _score(GRPOAlgorithm(config, clients=None), group)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(length_weighted_baseline=length_weighted_baseline), clients=None)
+    if length_penalty is not None:
+        algo.reward_shaping = (LengthPenaltyShapingConfig(penalty=length_penalty),)
+    return _score(algo, group)
 
 
 def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[float]:
@@ -339,11 +343,13 @@ def test_linear_equal_lengths_reduce_to_plain_grpo():
     assert penalized == pytest.approx(plain, abs=1e-6)
 
 
-def test_grpo_reconfigure_applies_new_length_penalty():
+def test_source_reconfigure_applies_new_length_penalty():
     """A live update swaps the penalty for groups scored afterwards."""
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    algo = GRPOAlgorithm(GRPOAlgoConfig(), clients=None)
-    algo.reconfigure(GRPOAlgoConfig(length_penalty=cfg))
+    config = TrainSourceConfig.model_validate({"env": {"taskset": {"id": "reverse-text"}}})
+    algo = GRPOAlgorithm(config.algo, clients=None)
+    env = TrainEnv(config, None, [], None, None, algo)
+    env.reconfigure(config.model_copy(update={"reward_shaping": [LengthPenaltyShapingConfig(penalty=cfg)]}), step=1)
     group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30])]
 
     asyncio.run(algo.score_group(group))
@@ -561,11 +567,10 @@ def test_grpo_shaped_reward(length_penalty, rewards, expected):
 
 
 def test_source_shaping_terms_add_deltas_from_the_task_reward():
-    term = {"type": "length_penalty", "penalty": OUTPUT_ONLY}
+    term = {"type": "length_penalty", "penalty": {"type": "linear", **OUTPUT_ONLY}}
     config = TrainSourceConfig.model_validate(
         {
             "env": {"taskset": {"id": "reverse-text"}},
-            "algo": {"length_penalty": {"type": "cost", "weight": 1}},
             "reward_shaping": [term, term],
         }
     )

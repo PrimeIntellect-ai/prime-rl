@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, TypeVar
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig, legacy_reward_shaping
+from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 from prime_rl.orchestrator.credit import record_shaped_reward
 from prime_rl.orchestrator.reward_shaping import shape_rewards
@@ -60,7 +60,7 @@ class Algorithm:
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
-        self.reward_shaping: tuple[RewardShapingConfig, ...] = legacy_reward_shaping(config)
+        self.reward_shaping: tuple[RewardShapingConfig, ...] = ()
 
     def training_rewards(self, traces: list[TraceHead], rewards: RewardValues) -> RewardValues:
         """Return the source-shaped rewards for this cohort and record the values for metrics."""
@@ -115,7 +115,6 @@ class Algorithm:
 
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""
-        self.reward_shaping = legacy_reward_shaping(config)
 
     async def finalize_episode(self, episode: vf.Episode) -> None:
         """Run rollout-local scoring when the episode has trainable traces."""

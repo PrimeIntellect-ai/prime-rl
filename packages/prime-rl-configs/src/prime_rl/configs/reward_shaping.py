@@ -1,14 +1,8 @@
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BeforeValidator, Field
+from pydantic import Field
 
 from prime_rl.utils.config import BaseConfig
-
-
-def _default_length_penalty_type(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {"type": "linear", **value}
-    return value
 
 
 class LinearLengthPenaltyConfig(BaseConfig):
@@ -70,7 +64,6 @@ class CostLengthPenaltyConfig(BaseConfig):
 LengthPenaltyConfig: TypeAlias = Annotated[
     LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
     Field(discriminator="type"),
-    BeforeValidator(_default_length_penalty_type),
 ]
 
 
