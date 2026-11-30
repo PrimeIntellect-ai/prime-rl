@@ -42,6 +42,13 @@ async def log_arrival(episode: EpisodeHead, kind: Kind, step: int) -> None:
     await monitors.log_annotations(updates)
 
 
+def stamp_effective_traces(trace_ids: list[str], step: int) -> list[dict[str, Any]]:
+    """Ship-time annotations for effective eval traces, built from trace IDs alone."""
+    now = time.time()
+    info: dict[str, Any] = {"effective": True, "ship": {"step": step, "time": now}}
+    return [make_update(trace_id, info=dict(info)) for trace_id in trace_ids]
+
+
 def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
     """The updates a batched cohort adds over its arrival records: membership, the step
     it ties to, and the trace's advantage with the branches it credits; for a trace credited

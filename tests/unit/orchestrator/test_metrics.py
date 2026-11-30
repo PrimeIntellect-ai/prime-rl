@@ -6,7 +6,14 @@ import pytest
 import verifiers.v1 as vf
 
 from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
-from prime_rl.orchestrator.metrics import EvalEpisodes, MetricWindow, RolloutWindow, Stat, TrainEpisodes
+from prime_rl.orchestrator.metrics import (
+    EvalAccumulator,
+    EvalEpisodes,
+    MetricWindow,
+    RolloutWindow,
+    Stat,
+    TrainEpisodes,
+)
 from prime_rl.orchestrator.utils import compute_pass_metrics
 
 _ids = count()
@@ -372,3 +379,64 @@ def test_compute_pass_metrics_matches_closed_form():
     assert out["pass@2"] == 1.0 - math.comb(2, 2) / math.comb(4, 2)
     assert out["pass^2"] == math.comb(2, 2) / math.comb(4, 2)
     assert set(out) == {"pass@1", "pass@2", "pass@4", "pass^1", "pass^2", "pass^4"}
+
+
+def test_eval_accumulator_matches_eval_episodes():
+    import prime_runs as pr
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    from prime_rl.orchestrator.metrics import dispatch_failure_metrics
+    from prime_rl.orchestrator.types import DispatchFailure
+
+    episodes = [
+        mk(reward=1.0, group_id="g0", metrics={"acc": 1.0}, rewards={"correct": vf.Reward(score=1.0)}),
+        mk(reward=0.0, group_id="g0", is_truncated=True, stop_condition="length", metrics={"acc": 0.0}),
+        mk(reward=0.0, group_id="g1", has_error=True, error_type="TimeoutError", is_timeout=True),
+        mk(reward=1.0, group_id="g1", dropped="task_defect"),
+        combine(
+            mk(reward=1.0, group_id="g2", agent_name="solver"),
+            mk(reward=0.0, group_id="g2", agent_name="judge", trainable=False),
+        ),
+    ]
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+
+    failures = [
+        DispatchFailure(
+            kind="eval",
+            env_name="x",
+            group_id="gf",
+            step=0,
+            policy_version=1,
+            task_type="Task",
+            task_key="k",
+            task_hash="h",
+            error=vf.Error(type="RuntimeError", message="boom"),
+        )
+    ]
+
+    acc = EvalAccumulator("x", group_size=2)
+    for ep in episodes:
+        acc.add_episode(ep)
+    for failure in failures:
+        acc.add_failure(failure)
+    acc.add_cancellation(1)
+
+    ref = EvalEpisodes(episodes, group_size=2)
+    ref_eff = ref.effective
+    total = len(episodes) + len(failures) + 1
+    expected = (
+        ref.metrics.to_wandb(prefix="eval/x", subset="all")
+        | ref_eff.metrics.to_wandb(prefix="eval/x", subset="effective")
+        | dispatch_failure_metrics(failures, prefix="eval/x/all", total_attempts=total)
+        | {"eval/x/all/cancelled/count": 1.0, "eval/x/all/cancelled/mean": 1 / total}
+    )
+
+    got = acc.to_wandb()
+    assert set(got) == set(expected)
+    for key, value in expected.items():
+        assert got[key] == pytest.approx(value)
+
+    assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
+    assert acc.policy_versions == {1, 2}
+    assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]
