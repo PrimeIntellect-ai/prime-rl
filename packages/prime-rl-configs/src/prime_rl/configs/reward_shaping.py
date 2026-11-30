@@ -12,7 +12,8 @@ from prime_rl.utils.config import BaseConfig
 
 class LinearLengthPenaltyConfig(BaseConfig):
     """Length penalty scaled by the positive part of the group's mean task reward. Adds three terms
-    for completion tokens, input tokens, and turns, each normalized by the group's maximum for that quantity."""
+    for completion tokens, input tokens, and turns, each normalized by the group's maximum for that quantity.
+    It compares rollouts within their cohort, so a cohort of one rollout gets no length signal from it."""
 
     type: Literal["linear"] = "linear"
 

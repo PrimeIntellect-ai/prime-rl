@@ -379,6 +379,8 @@ A training source can set `reward_shaping` to a list of terms, each selected by 
 
 `grpo` and `echo` shape each rollout group. `hierarchical_grpo` shapes each solver or proposer peer group, and `rae` shapes each agent's rollouts within a group before updating that agent's moving baseline.
 
+A term that compares rollouts within their cohort, such as the `linear` length penalty below, needs more than one rollout per cohort. In a cohort of one, the `linear` penalty divides each count by itself, so it scales a positive reward by $1 - w_{out} - w_{in} - w_{turns}$ whatever the rollout's length (0.55 with the defaults). This matters under `rae` with `group_size = 1`, where each agent's cohort is a single rollout and its advantage is measured against a moving baseline. Use the `cost` penalty there, which charges each rollout for its own length. Under `grpo` and `hierarchical_grpo`, a cohort of one has zero advantage either way.
+
 A `length_penalty` term subtracts from the task reward. The `linear` penalty combines output tokens (`num_output_tokens_weight`), input tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`). Each quantity is normalized by the cohort's maximum, and the sum is scaled by the cohort's mean task reward, floored at zero. The input and turns weights default to `0.1`.
 
 ```toml
