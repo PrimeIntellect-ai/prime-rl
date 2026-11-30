@@ -39,6 +39,7 @@ def apply_shared_vllm_patches():
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
+    monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
@@ -543,6 +544,36 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
 
     get_dtype_for_flashinfer._prime_rl_maps_fp8_ds_mla = True
     FlashInferBackend.get_dtype_for_flashinfer = staticmethod(get_dtype_for_flashinfer)
+
+
+def monkey_patch_flashinfer_autotune_cache_per_environment():
+    """Give each environment its own FlashInfer autotune files.
+
+    vLLM keeps one autotune file per rank at ``<root>/<config hash>/autotune_configs_dp<d>_rank<r>.json``. FlashInfer
+    stamps each file with its environment (library versions, GPU, and a fingerprint of the CuTe DSL stack that changes
+    with the venv's location), ignores a file from another environment, and refuses to overwrite it. So the first
+    environment to write a path owns it, and every other environment re-tunes on every boot. Appending a hash of the
+    environment to the root gives each environment its own directory.
+    """
+    import hashlib
+    import json
+    from functools import wraps
+
+    from vllm.model_executor.warmup import flashinfer_autotune_cache
+
+    original = flashinfer_autotune_cache.flashinfer_autotune_root
+    if getattr(original, "_prime_rl_keyed_by_environment", False):
+        return
+
+    @wraps(original)
+    def flashinfer_autotune_root():
+        from flashinfer.autotuner.autotuner import _collect_metadata
+
+        environment = json.dumps(_collect_metadata(), sort_keys=True).encode()
+        return original() / f"env-{hashlib.sha256(environment).hexdigest()[:16]}"
+
+    flashinfer_autotune_root._prime_rl_keyed_by_environment = True
+    flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
 
 
 def monkey_patch_dspark_dp_compile_cache():
