@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.orchestrator.metrics import EvalEpisodes, MetricWindow, Stat, TrainEpisodes
+from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
+from prime_rl.orchestrator.metrics import EvalEpisodes, MetricWindow, RolloutWindow, Stat, TrainEpisodes
 from prime_rl.orchestrator.utils import compute_pass_metrics
 
 _ids = count()
@@ -35,6 +36,7 @@ def mk(
     trainable: bool = True,
     is_trainable: bool = True,
     is_admitted: bool = True,
+    shaped_reward: float | None = None,
     setup: float = 0.0,
     agent: float = 0.0,
     agent_model: float = 0.0,
@@ -62,7 +64,8 @@ def mk(
         stop_condition=stop_condition,
         metrics=metrics or {},
         agent=SimpleNamespace(trainable=trainable, name=agent_name),
-        info={"advantage": 1.0 if is_trainable else 0.0},
+        info={"advantage": 1.0 if is_trainable else 0.0}
+        | ({SHAPED_REWARD_KEY: shaped_reward} if shaped_reward is not None else {}),
         nodes=[SimpleNamespace(advantages=None, sampler_support=None)],
         branch_advantages={},
         calls=[],
@@ -295,6 +298,34 @@ def test_nested_timing():
     assert out["train/agg/all/agent/timing/total/mean"] == 4.0
     assert out["train/agg/all/agent/timing/agent/model/mean"] == 1.5
     assert out["train/agg/all/agent/timing/agent/harness/mean"] == 0.5
+
+
+def test_shaped_reward_in_all_and_effective_views():
+    """Shaped reward aggregates like reward, per agent, over the rollouts that carry one."""
+    rollouts = [
+        mk(reward=1.0, shaped_reward=0.9, env_name="a"),
+        mk(reward=0.0, shaped_reward=-0.4, env_name="a"),
+        mk(reward=0.0, has_error=True, env_name="a"),  # never scored
+        mk(reward=1.0, shaped_reward=0.7, env_name="b", is_admitted=False),
+        mk(reward=1.0, agent_name="judge", trainable=False, env_name="b"),
+    ]
+    episodes = train_episodes(rollouts)
+    window = RolloutWindow()
+    for env_name, env_episodes in episodes.by_env().items():
+        window.observe(env_episodes, [], None, env_name=env_name, queued_trace_ids=set())
+    out = window.metrics.to_dict()
+    assert out["train/agg/all/agent/shaped_reward/mean"] == pytest.approx(0.4)
+    assert out["train/agg/all/agent/reward/mean"] == 0.5
+    assert out["train/a/all/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/b/all/agent/shaped_reward/max"] == pytest.approx(0.7)
+    effective = episodes.effective
+    out = effective.metrics.to_wandb(prefix="train/agg", subset="effective")
+    assert out["train/agg/effective/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/agg/effective/agent/shaped_reward/min"] == -0.4
+    assert out["train/agg/effective/agent/shaped_reward/max"] == 0.9
+    out = effective.by_env()["a"].metrics.to_wandb(prefix="train/a", subset="effective")
+    assert out["train/a/effective/agent/shaped_reward/p90"] == pytest.approx(0.77)
+    assert not any("judge/shaped_reward" in key for key in train_wandb(rollouts))
 
 
 def test_train_only_metrics_absent_from_eval():
