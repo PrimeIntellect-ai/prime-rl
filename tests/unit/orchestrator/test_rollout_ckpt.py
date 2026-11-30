@@ -41,6 +41,7 @@ from prime_rl.orchestrator.ckpt import (
     write_state,
 )
 from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.envs import ListedSave
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -514,10 +515,12 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     env runs two rollouts, ``r1`` and ``r2``; only ``r1`` takes a restore point. The test
     owns the arrays (pinned, written, unpinned), the writer and ``finish_rollout_ckpt``."""
     o = orchestrator()
-    o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=2, rollouts_save_timeout=5), max_steps=None)
+    o.config = SimpleNamespace(
+        ckpt=SimpleNamespace(rollouts=True, interval=2, rollouts_save_timeout=5), max_steps=None, max_staleness=0
+    )
     o.controller = None
-    o.ckpt_task = o.writing = None
-    o.save_closed = o.save_closing = None
+    o.rollout_checkpoints = {}
+    o.writers = set()
     o.stopping = False
     o.gc = object()
     o.barrier_step = 0
@@ -530,7 +533,6 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
         name = "test"
         orphan_snapshots: list = []
         save_skipped: Counter = Counter()
-        save_missed: Counter = Counter()
         answered = asyncio.Event()
 
         async def save(self, directory: str, timeout: float) -> dict:
@@ -540,16 +542,16 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
         async def release(self) -> None:
             events.append("release")
 
-        def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> None:
+        def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> ListedSave:
             events.append(("start_save", request_ids, timeout))
-            self.save_tasks = [asyncio.ensure_future(self.answered.wait())]
+            return ListedSave(save_id, timeout, [request_ids], [asyncio.create_task(self.answered.wait())])
 
-        async def close_save(self) -> None:
-            events.append("close_save")
+        async def close_save(self, save: ListedSave, max_labeled_version: int | None = None) -> None:
+            events.append(("limit_save", max_labeled_version) if max_labeled_version is not None else "close_save")
 
-        async def finish_save(self) -> dict:
+        async def finish_save(self, save: ListedSave) -> dict:
             events.append("finish_save")
-            self.save_missed = Counter({"finished": 1})
+            save.missed["finished"] = 1
             return {"r1": restore}
 
     o.train_envs = [Env()]
@@ -603,7 +605,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     o.persisted = persisted
     o.finished = []
 
-    async def finish(step, work, unused, seconds, coverage) -> None:
+    async def finish(step, work, unused, seconds, coverage, skipped) -> None:
         o.finished.append((step, [e.restore for e in work["episodes"]], unused, sorted(seconds), coverage))
 
     o.finish_rollout_ckpt = finish
@@ -624,7 +626,7 @@ def test_the_publish_barrier_ends_after_the_cut_and_the_next_one_closes_the_save
         assert events == ["pin"] and o.sink_lock.locked()
         await asyncio.sleep(0)
         assert events[:3] == ["pin", "fork", ("start_save", ["r1", "r2"], 5)]
-        assert not o.sink_lock.locked() and not o.ckpt_task.done()
+        assert not o.sink_lock.locked() and not o.rollout_checkpoints[2].task.done()
         for _ in range(10):
             await asyncio.sleep(0)
         assert "close_save" not in events and "finish_save" not in events
@@ -634,9 +636,9 @@ def test_the_publish_barrier_ends_after_the_cut_and_the_next_one_closes_the_save
         while ("record", 2) not in events:
             await asyncio.sleep(0)
         assert events.index("close_save") < events.index("finish_save")
-        assert not o.ckpt_task.done()
+        assert not o.rollout_checkpoints[2].task.done()
         o.persisted.set()
-        await o.ckpt_task
+        await o.rollout_checkpoints[2].task
         assert ("writer", 42) in events and events[-3:] == ["persist", "unpin", ("complete", ["r1"])]
         ((step, restores, unused, seconds, coverage),) = o.finished
         assert step == 2 and [r and r.trace_id for r in restores] == ["t1", None] and unused == []
@@ -654,11 +656,36 @@ def test_a_save_that_every_replica_answered_completes_before_the_next_barrier(tm
         o.persisted.set()
         o.train_envs[0].answered.set()
         await o.checkpoint_rollouts(2)
-        await asyncio.wait_for(o.ckpt_task, 1)
+        await asyncio.wait_for(o.rollout_checkpoints[2].task, 1)
         assert "close_save" not in events and ("complete", ["r1"]) in events
         # The next barrier has nothing left to close.
         await o.checkpoint_rollouts(3)
         assert "close_save" not in events
+
+    asyncio.run(run())
+
+
+def test_consecutive_checkpoints_overlap_through_the_labeled_window(tmp_path, monkeypatch):
+    async def run():
+        events: list = []
+        o = barrier_orchestrator(tmp_path, monkeypatch, events)
+        o.config.ckpt.interval = 1
+        o.config.max_staleness = 1
+        o.config.max_steps = 4
+        o.persisted.set()
+        await asyncio.wait_for(o.checkpoint_rollouts(2), 1)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(o.checkpoint_rollouts(3), 1)
+        await asyncio.sleep(0)
+        assert events.count(("start_save", ["r1", "r2"], 5)) == 2
+        assert ("limit_save", 3) in events and "close_save" not in events
+        assert all(not save.task.done() for save in o.rollout_checkpoints.values())
+
+        await asyncio.wait_for(o.checkpoint_rollouts(4), 1)
+        assert ("limit_save", 4) in events and events.count("close_save") == 1
+        o.train_envs[0].answered.set()
+        await asyncio.wait_for(o.finish_rollout_checkpoints(), 1)
+        assert [step for step, *_ in o.finished] == [2, 3]
 
     asyncio.run(run())
 
@@ -685,12 +712,12 @@ def test_a_pause_while_pinning_closes_the_save_when_it_opens(tmp_path, monkeypat
         action = o.controller.submit("pause", 2)
         o.apply_control()
         await asyncio.gather(*o.closing_tasks)
-        assert o.save_closed is None and action.state == "accepted"
+        assert not o.rollout_checkpoints[2].saves and action.state == "accepted"
 
         unblocked.set()
         o.persisted.set()
         await asyncio.wait_for(barrier, 1)
-        await asyncio.wait_for(o.ckpt_task, 1)
+        await asyncio.wait_for(o.rollout_checkpoints[2].task, 1)
         assert events.index(("start_save", ["r1", "r2"], 5)) < events.index("close_save")
         assert ("complete", ["r1"]) in events
         o.train_envs[0].answered.set()
@@ -711,7 +738,7 @@ def test_a_requested_checkpoint_holds_every_rollout_at_its_restore_point_until_t
         await asyncio.wait_for(o.checkpoint_rollouts(3), 1)
         await asyncio.sleep(0)
         assert events[:5] == [("save", 5), ("record", 3), "release", "pin", "fork"]
-        await o.ckpt_task
+        await o.rollout_checkpoints[3].task
         assert not any(isinstance(event, tuple) and event[0] == "start_save" for event in events)
         assert ("complete", []) in events
         ((step, restores, unused, seconds, coverage),) = o.finished
@@ -735,7 +762,7 @@ def test_a_barrier_that_cannot_record_the_pipeline_fails_and_lets_the_rollouts_g
             await o.checkpoint_rollouts(2)
         assert events[-1] == "release" and not o.sink_lock.locked()
         with pytest.raises(RuntimeError, match="no open work"):
-            await o.ckpt_task
+            await o.rollout_checkpoints[2].task
 
     asyncio.run(run())
 
@@ -747,8 +774,7 @@ def test_teardown_closes_the_save_of_the_last_checkpoint(tmp_path, monkeypatch):
         o.persisted.set()
         await o.checkpoint_rollouts(2)
         o.stopping = True
-        await o.close_rollout_save()
-        await asyncio.wait_for(o.ckpt_task, 1)
+        await o.finish_rollout_checkpoints(timeout=1)
         assert events.count("close_save") == 1 and ("complete", ["r1"]) in events
 
     asyncio.run(run())

@@ -314,10 +314,13 @@ class EnvClient:
             get_logger().warning(f"Saving the running rollouts failed on some env workers: {response.error}")
         return response
 
-    async def close_save(self, save_id: str, timeout: float | None = None) -> None:
-        """Close the save `save_id` on every worker of the pool: once this returns, none
-        starts another memory checkpoint for it."""
-        await self._request(CloseSaveRequest(save_id=save_id), BaseResponse, timeout=timeout)
+    async def close_save(
+        self, save_id: str, timeout: float | None = None, *, max_labeled_version: int | None = None
+    ) -> None:
+        """Close the save or install its labeled-token cutoff on every worker."""
+        await self._request(
+            CloseSaveRequest(save_id=save_id, max_labeled_version=max_labeled_version), BaseResponse, timeout=timeout
+        )
 
     async def release(self, timeout: float | None = 30.0) -> None:
         """Let the rollouts the last `save` holds at their restore points go on, once the

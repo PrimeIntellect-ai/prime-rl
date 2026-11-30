@@ -855,7 +855,7 @@ def train(config: TrainerConfig):
                 controller.mark_saved(progress.step)
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
 
-            ckpt_manager.maybe_clean()
+            ckpt_manager.maybe_clean(joint_rl_checkpoint=not config.data.fake)
         else:
             save_ckpt_time = 0
 
@@ -981,7 +981,7 @@ def train(config: TrainerConfig):
         if step_action is not None:
             controller.mark_saved(progress.step)
         if not paused:
-            ckpt_manager.maybe_clean()
+            ckpt_manager.maybe_clean(joint_rl_checkpoint=not config.data.fake)
         ckpt_manager.close()
 
     if gradient_manager is not None:

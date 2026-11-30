@@ -129,11 +129,12 @@ class SaveRequest(BaseRequest):
 
 
 class CloseSaveRequest(BaseRequest):
-    """Close the save `save_id`: no memory checkpoint starts after the worker answers,
-    and one that started later is not a restore point."""
+    """Close the save `save_id`, or limit it to labeled prefixes before a publish."""
 
     method: ClassVar[str] = "close_save"
     save_id: str
+    max_labeled_version: int | None = None
+    """Allow later captures only when every sampled token is labeled at or below this version."""
 
 
 class RestoreRef(BaseModel):

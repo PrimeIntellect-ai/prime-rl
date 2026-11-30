@@ -831,8 +831,7 @@ def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> Trai
     """The first ``ref.num_tokens`` of a kept sample, with the orchestrator's decisions applied:
     the trace's advantage spread over the sampled tokens (or the sample's own per-token
     advantages) and its rl weight over the trainable ones, zero-advantage tokens out of the rl
-    component, and tokens of a policy older than the step's ``min_version`` out of every
-    component."""
+    component, and tokens outside the step's policy-version window out of every component."""
     n = ref.num_tokens
     mask = np.frombuffer(body.mask, np.bool_)[:n].copy()
     sampled = np.frombuffer(body.sampled, np.bool_)[:n]
@@ -864,13 +863,14 @@ def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> Trai
     if ref.policy_start is not None:
         versioned = versions != UNVERSIONED
         effective = np.where(versions == UNLABELED, ref.policy_start, versions)
-        stale = versioned & (effective < plan.min_version)
+        distance = np.abs(plan.trained_version - effective)
+        stale = versioned & (distance > plan.trained_version - plan.min_version)
         if stale.any():
             mask[stale] = False
             for weights in (rl_weights, ce_weights, ref_kl_weights):
                 if weights is not None:
                     weights[stale] = 0.0
-        staleness = np.where(versioned, np.maximum(0, plan.trained_version - effective), -1).astype(np.int16)
+        staleness = np.where(versioned, distance, -1).astype(np.int16)
     return TrainingSample(
         token_ids=np.frombuffer(body.token_ids, np.int32)[:n],
         mask=mask,

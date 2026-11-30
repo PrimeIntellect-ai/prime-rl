@@ -8,12 +8,14 @@ import pickle
 import tempfile
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import msgpack
+import numpy as np
 import zmq
 import zmq.asyncio
 from verifiers.v1.clients import ModelContext
@@ -25,6 +27,7 @@ from verifiers.v1.restore import LIVE, arm_hold_watchdogs, release_all, restore_
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
+from verifiers.v1.types import decode_ndarray
 from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.env.encoding import pack
@@ -110,16 +113,54 @@ MULTI_TRACE = "its episode has more than one trace, or it ended during the save"
 
 @dataclass
 class SaveWindow:
-    """A listed save, open until `close`: no memory checkpoint starts after it."""
+    """A listed save with a cutoff for unlabeled prefixes and a final close."""
 
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     closed_at: float = math.inf
     """Wall time of the close, on the clock a checkpoint's `time.start` uses."""
+    labeled_after: float = math.inf
+    max_labeled_version: int | None = None
 
-    def close(self) -> None:
-        if not self.closed.is_set():
+    def close(self, max_labeled_version: int | None = None) -> None:
+        if self.closed.is_set():
+            return
+        if max_labeled_version is None:
             self.closed_at = time.time()
             self.closed.set()
+        elif self.max_labeled_version is None:
+            self.labeled_after = time.time()
+            self.max_labeled_version = max_labeled_version
+
+    def accepts(self, point: dict) -> bool:
+        entry = restore_entry(point)
+        started = entry["time"]["start"]
+        if started >= self.closed_at:
+            return False
+        if started < self.labeled_after:
+            return True
+        return labeled_prefix(point, entry["node"], self.max_labeled_version)
+
+
+def labeled_prefix(point: dict, last_node: int | None, max_version: int | None) -> bool:
+    """Require complete engine version spans over the sampled tokens the box will restore."""
+    if last_node is None or max_version is None:
+        return False
+    saw_sample = False
+    for node in point["nodes"][: last_node + 1]:
+        if not node["sampled"]:
+            continue
+        mask = node["mask"]
+        sampled = np.count_nonzero(decode_ndarray(mask) if isinstance(mask, dict) else mask)
+        end = 0
+        for span in node.get("weight_versions") or []:
+            version = span["version"]
+            if not version.isdecimal() or int(version) > max_version or span["start"] != end or span["end"] <= end:
+                return False
+            end = span["end"]
+        if end == 0 or end != sampled:
+            return False
+        saw_sample = True
+    return saw_sample
 
 
 def set_sample_server(address: str | None) -> None:
@@ -277,7 +318,9 @@ class EnvWorker:
         # The listed saves running, by save id.
         self._windows: dict[str, SaveWindow] = {}
         # Listed saves closed before they arrived (or after they answered), newest last.
-        self._closed_saves: deque[str] = deque(maxlen=CLOSED_SAVES_KEPT)
+        self._closed_saves: deque[tuple[str, SaveWindow]] = deque(maxlen=CLOSED_SAVES_KEPT)
+        self._save_gate = asyncio.Semaphore(SAVES_IN_FLIGHT)
+        self._save_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # Episodes the hook kept, by run request, until their reply is sent.
         self._kept: dict[bytes, tuple[EpisodeHook, Episode]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
@@ -426,19 +469,15 @@ class EnvWorker:
     async def _save_listed(self, req: SaveRequest) -> SaveResponse:
         """Take a memory checkpoint of each listed run this worker holds, each rollout
         held only while its own is taken, and write their restore points. A rollout that
-        cannot take one yet is tried again until the save closes. A memory checkpoint
-        that started after the close is no restore point: the client relies on none
-        starting after it confirmed the close."""
+        cannot take one yet is tried again until the save closes. A capture that starts
+        after the first publish needs a fully labeled prefix. The final close ends all captures."""
         assert req.save_id is not None and req.request_ids is not None
-        window = self._windows[req.save_id] = SaveWindow()
-        if req.save_id in self._closed_saves:
-            # Its close overtook it: it takes no memory checkpoint.
-            window.close()
-        gate = asyncio.Semaphore(SAVES_IN_FLIGHT)
+        window = next((window for save_id, window in self._closed_saves if save_id == req.save_id), SaveWindow())
+        self._windows[req.save_id] = window
         listed = [(rid, slot) for rid in req.request_ids if (slot := self._slots.get(rid)) is not None]
         try:
             outcomes = await asyncio.gather(
-                *(self._save_run(request_id, slot, req.timeout, gate, window) for request_id, slot in listed)
+                *(self._save_run(request_id, slot, req.timeout, self._save_gate, window) for request_id, slot in listed)
             )
         finally:
             del self._windows[req.save_id]
@@ -446,7 +485,7 @@ class EnvWorker:
         saved: list[tuple[str, str, dict]] = []
         unused: list[tuple[Rollout | None, dict]] = []
         for (request_id, slot), (rollout, point, reason) in zip(listed, outcomes):
-            if point is not None and restore_entry(point)["time"]["start"] > window.closed_at:
+            if point is not None and not window.accepts(point):
                 unused.append((rollout, point))
                 point, reason = None, SKIP_CLOSED
             elif point is not None and (len(slot.traces) != 1 or slot.traces[0].id != point["id"]):
@@ -483,7 +522,7 @@ class EnvWorker:
     async def _try_save(
         self, request_id: str, slot: RunSlot, timeout: float | None, gate: asyncio.Semaphore, window: SaveWindow
     ) -> tuple[Rollout | None, dict | None, str]:
-        async with gate:
+        async with self._save_locks.setdefault(request_id, asyncio.Lock()), gate:
             if window.closed.is_set():
                 return None, None, SKIP_CLOSED
             if self._slots.get(request_id) is not slot:
@@ -492,7 +531,11 @@ class EnvWorker:
                 return None, None, "its episode has more than one trace"
             rollout = next((r for r in LIVE if slot.traces and r.trace.id == slot.traces[0].id), None)
             if rollout is None:
-                return None, None, NOT_BOOTED
+                return None, None, SKIP_CLOSED if window.max_labeled_version is not None else NOT_BOOTED
+            if window.max_labeled_version is not None and not any(
+                node.weight_versions for node in rollout.trace.nodes if node.sampled
+            ):
+                return None, None, SKIP_CLOSED
             try:
                 # Held while the checkpoint is taken: a recent periodic one does without a
                 # new snapshot. A save that raises, is cancelled (the timeout) or returns
@@ -510,14 +553,14 @@ class EnvWorker:
             rollout.release()
             return rollout, point, ""
 
-    def _close_save(self, save_id: str) -> None:
+    def _close_save(self, save_id: str, max_labeled_version: int | None = None) -> None:
         window = self._windows.get(save_id)
-        if window is not None:
-            window.close()
-        elif save_id not in self._closed_saves:
-            # The save already answered, or has not arrived yet: the client sends each
-            # request from its own task, so a close can overtake its save.
-            self._closed_saves.append(save_id)
+        if window is None:
+            window = next((window for closed_id, window in self._closed_saves if closed_id == save_id), None)
+            if window is None:
+                window = SaveWindow()
+                self._closed_saves.append((save_id, window))
+        window.close(max_labeled_version)
 
     async def _write_restores(
         self,
@@ -601,7 +644,8 @@ class EnvWorker:
                 release_all()
                 response = BaseResponse()
             elif route == "close_save":
-                self._close_save(CloseSaveRequest.model_validate(raw).save_id)
+                close = CloseSaveRequest.model_validate(raw)
+                self._close_save(close.save_id, close.max_labeled_version)
                 response = BaseResponse()
             elif route == "discard":
                 snapshots = DiscardRequest.model_validate(raw).snapshots

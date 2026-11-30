@@ -58,6 +58,7 @@ from prime_rl.utils.pathing import (
     get_step_path,
     is_ckpt_step_complete,
     kept_ckpt_steps,
+    kept_rl_ckpt_steps,
     try_rmtree,
 )
 
@@ -869,12 +870,17 @@ class CheckpointManager:
         )
         self._register(pending.step)
 
-    def maybe_clean(self) -> None:
+    def maybe_clean(self, *, joint_rl_checkpoint: bool = False) -> None:
         """Delete past checkpoints by the disk's and the remote's keep_last and keep_interval policies. With a remote,
         the deletions are queued on node 0's sync process after the uploads, so a step never leaves the disk before it
         is in the remote."""
         remote = self.config.remote
-        steps_to_keep = kept_ckpt_steps(self.ckpt_steps, self.config.keep_last, self.config.keep_interval)
+        if joint_rl_checkpoint:
+            steps_to_keep = kept_rl_ckpt_steps(
+                self.ckpt_steps, self.ckpt_dir, self.config.keep_last, self.config.keep_interval
+            )
+        else:
+            steps_to_keep = kept_ckpt_steps(self.ckpt_steps, self.config.keep_last, self.config.keep_interval)
         remote_steps_to_keep = kept_ckpt_steps(
             self.remote_steps, remote and remote.keep_last, remote and remote.keep_interval
         )
