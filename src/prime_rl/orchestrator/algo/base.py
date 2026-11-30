@@ -83,9 +83,9 @@ class Algorithm:
         finalized episode, in the env worker that ran it."""
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        """Credit a finalized cohort: one advantage (``assign_reward_advantage`` for a shaped reward
-        minus a baseline, else ``assign_advantage``) and optionally one rl weight
-        (``assign_rl_weight``) per trace."""
+        """Credit a finalized cohort: one advantage (``assign_advantage``) and optionally one rl
+        weight (``assign_rl_weight``) per trace. Use ``record_shaped_reward`` to report the reward
+        used for credit assignment."""
 
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""

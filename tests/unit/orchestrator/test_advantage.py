@@ -16,10 +16,11 @@ from prime_rl.configs.algorithm import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
-from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
+from prime_rl.orchestrator.reward_shaping import length_penalty_tokens
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -577,7 +578,9 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
             assert not np.allclose(shaped, rewards)
         weights = np.array([trace.trainable_tokens if length_weighted_baseline else 1 for trace in traces])
         baseline = (weights * shaped).sum() / weights.sum()
-        assert [trace_advantage(trace) for trace in traces] == pytest.approx(shaped - baseline, abs=1e-6)
+        advantages = [trace_advantage(trace) for trace in traces]
+        assert advantages == pytest.approx(shaped - baseline, abs=1e-6)
+        assert advantages == np.asarray(advantages, dtype=np.float32).tolist()
 
 
 @pytest.mark.parametrize(
@@ -591,7 +594,7 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
         ),
         # baseline: the agent's reward EMA from 0, updated after each trace
         (RAEAlgorithm(RAEAlgoConfig(decay=0.9), clients=None), [1.0, 0.0], [1.0, -0.1]),
-        # advantages that are not a reward minus a baseline record no shaped reward
+        # These algorithms do not record a shaped reward.
         (MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), [None, None], [1.0, -1.0]),
         (DebugAlgorithm(DebugAlgoConfig(), clients=None), [None, None], [1.0, 1.0]),
     ],

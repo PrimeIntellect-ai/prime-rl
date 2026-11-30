@@ -184,8 +184,8 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 
 def trace_head(trace: vf.Trace) -> TraceHead:
-    from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
+    from prime_rl.orchestrator.reward_shaping import length_penalty_tokens
     from prime_rl.orchestrator.trajectories import trainable_token_layout
 
     trainable = trainable_nodes(trace)
