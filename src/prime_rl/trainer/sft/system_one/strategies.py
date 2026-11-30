@@ -2,9 +2,10 @@
 
 from transformers import PretrainedConfig
 
+from prime_rl.trainer.sft.system_one.clef_flash import ClefFlashStrategy
 from prime_rl.trainer.sft.system_one.data import SystemOneStrategy
 
-SYSTEM_ONE_STRATEGIES: dict[str, type[SystemOneStrategy]] = {}
+SYSTEM_ONE_STRATEGIES: dict[str, type[SystemOneStrategy]] = {"ClefFlashForJointSchema": ClefFlashStrategy}
 """Architecture name -> strategy."""
 
 
