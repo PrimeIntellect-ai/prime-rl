@@ -611,6 +611,19 @@ class RLConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def auto_setup_dsv4_indexer_logits_dtype(self):
+        """A trainer on BF16 DeepSeek V4 indexer logits keeps the engines on vLLM's ``auto`` logits dtype, which like
+        the trainer reduces in BF16 on SM100 only, unless they set their own ``attention_config.indexer_logits_dtype``.
+        Otherwise the inference server sets ``float32`` for DeepSeek V4, the trainer's default."""
+        if self.inference is None or self.trainer.model.dsv4_indexer_logits_dtype != "bfloat16":
+            return self
+        vllm = self.inference.vllm
+        attention_config = getattr(vllm, "attention_config", None) or {}
+        if "indexer_logits_dtype" not in attention_config:
+            vllm.attention_config = {**attention_config, "indexer_logits_dtype": "auto"}
+        return self
+
+    @model_validator(mode="after")
     def validate_llmd_no_routed_experts(self):
         """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node).
 

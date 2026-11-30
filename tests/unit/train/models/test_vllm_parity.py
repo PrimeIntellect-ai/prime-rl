@@ -396,6 +396,8 @@ CASES = [
         ),
         max_abs=0.06,
         mismatch_kl=7e-5,
+        # FP32 indexer logits, as the trainer computes them and prime-rl's inference server sets for DeepSeek V4
+        engine=dict(attention_config={"indexer_logits_dtype": "float32"}),
         post_init=hash_routing_table,
     ),
     Case(

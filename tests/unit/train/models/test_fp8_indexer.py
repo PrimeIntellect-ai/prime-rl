@@ -144,6 +144,39 @@ def test_selection_matches_float64_on_quantized_inputs():
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="`logits_dtype` picks the SM100 logits dtype; other GPUs always compute FP32 logits",
+)
+def test_float32_logits_pick_the_float64_ranking():
+    """With FP32 logits (DeepSeek-V4's default) every query picks exactly the float64 top-k of the kernel's own
+    FP8-quantized inputs, unless its top-k boundary lies within FP32 rounding. BF16 logits round and tie at the
+    boundary and miss it in about half of these queries."""
+    ks, ke = ranges(SEGMENTS[0])
+    readable = readable_mask(ks, ke)
+
+    q = torch.randn(NUM_Q, HEADS, DIM, device="cuda").bfloat16()
+    k = torch.randn(NUM_K, DIM, device="cuda").bfloat16()
+    w = torch.randn(NUM_Q, HEADS, device="cuda").bfloat16()
+
+    q_fp8, q_scales = per_token_group_quant_fp8(q.reshape(NUM_Q * HEADS, DIM), DIM)
+    q_fp8, w = q_fp8.view(NUM_Q, HEADS, DIM), w.float() * q_scales.view(NUM_Q, HEADS)
+    k_fp8, k_scales = per_token_group_quant_fp8(k, DIM)
+    per_head = (q_fp8.double() @ k_fp8.double().T).relu_()
+    scores = torch.einsum("th,ths->ts", w.double(), per_head) * k_scales.double().view(1, NUM_K)
+    scores = scores.masked_fill(~readable, float("-inf"))
+    ref_selected = selected_mask(scores.topk(TOPK, dim=-1).indices) & readable
+    picks = fp8_indexer_prequantized(q_fp8, k, w, ks.int(), ke.int(), TOPK, logits_dtype="float32")
+    kernel_selected = selected_mask(picks.long())
+
+    ranked = scores.sort(dim=-1, descending=True).values
+    saturated = readable.sum(-1) > TOPK
+    boundary_gap = (ranked[:, TOPK - 1] - ranked[:, TOPK]) / ranked[:, 0].abs()
+    decided = ~saturated | (boundary_gap > 1e-5)
+    assert decided[saturated].float().mean() > 0.98, "vacuous probe: most top-k boundaries are near-ties"
+    assert torch.equal(kernel_selected[decided], ref_selected[decided])
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or not fp8_indexer_module._deep_select_supported(torch.device("cuda")),
     reason="DeepSelect not installed or not built for this GPU",
 )
@@ -203,8 +236,9 @@ def test_query_chunks_match_one_pass(segments, monkeypatch):
     assert torch.equal(chunked, one_pass)
 
 
+@pytest.mark.parametrize("logits_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("segments", SEGMENTS, ids=SEGMENT_IDS)
-def test_host_row_lengths_match_full_width(segments, monkeypatch):
+def test_host_row_lengths_match_full_width(segments, logits_dtype, monkeypatch):
     """Logits only as wide as each chunk's longest row, sized from the host row lengths, pick exactly
     what full-width logits pick. Chunks of 512 queries give each chunk its own width."""
     ks, ke = ranges(segments)
@@ -217,8 +251,10 @@ def test_host_row_lengths_match_full_width(segments, monkeypatch):
     q_fp8, w = q_fp8.view(NUM_Q, HEADS, DIM), w * q_scales.view(NUM_Q, HEADS)
     monkeypatch.setattr(fp8_indexer_module, "LOGITS_CHUNK_BYTES", 1)
 
-    full = fp8_indexer_prequantized(q_fp8, k, w, ks.int(), ke.int(), TOPK)
+    full = fp8_indexer_prequantized(q_fp8, k, w, ks.int(), ke.int(), TOPK, logits_dtype=logits_dtype)
     host_row_lengths = (ke - ks).clamp_min(0).int().cpu()[None]
-    narrow = fp8_indexer_prequantized(q_fp8, k, w, ks.int(), ke.int(), TOPK, host_row_lengths=host_row_lengths)
+    narrow = fp8_indexer_prequantized(
+        q_fp8, k, w, ks.int(), ke.int(), TOPK, host_row_lengths=host_row_lengths, logits_dtype=logits_dtype
+    )
 
     assert torch.equal(narrow, full)

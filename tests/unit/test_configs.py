@@ -1988,6 +1988,32 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
         rl(nvfp4, {"FLASHINFER_NVFP4_4OVER6": "0"})
 
 
+@pytest.mark.parametrize(
+    ("trainer_dtype", "attention_config", "expected"),
+    [
+        (None, None, None),
+        ("float32", None, None),
+        ("bfloat16", {"sparse_mla_shard_q": False}, {"sparse_mla_shard_q": False, "indexer_logits_dtype": "auto"}),
+        ("bfloat16", {"indexer_logits_dtype": "float32"}, {"indexer_logits_dtype": "float32"}),
+    ],
+)
+def test_rl_keeps_engines_on_bf16_indexer_logits_with_a_bf16_trainer(trainer_dtype, attention_config, expected):
+    """A BF16 trainer keeps engines that set no indexer logits dtype on vLLM's `auto` (BF16 on SM100). With the FP32
+    default the RL config sets nothing: the inference server picks FP32 once it reads the model type."""
+    model = {} if trainer_dtype is None else {"dsv4_indexer_logits_dtype": trainer_dtype}
+    vllm = {} if attention_config is None else {"attention_config": attention_config}
+    config = RLConfig.model_validate(
+        {
+            "trainer": {"model": model},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
+            "inference": {"vllm": vllm},
+        }
+    )
+    assert config.trainer.model.dsv4_indexer_logits_dtype == (trainer_dtype or "float32")
+    assert getattr(config.inference.vllm, "attention_config", None) == expected
+    assert RLConfig.model_validate_json(config.model_dump_json()) == config
+
+
 @pytest.mark.parametrize("rollouts", [False, True])
 def test_shared_ckpt_rollouts_reaches_the_orchestrator(rollouts):
     config = RLConfig.model_validate(

@@ -23,6 +23,7 @@ KEY_ALIGNMENT = 256
 LOGITS_CHUNK_BYTES = 1 << 30
 MIN_CHUNK_ROWS = 512
 DEEP_SELECT_MAX_TOPK = 4096
+LOGITS_DTYPES = {"bfloat16": torch.bfloat16, "float32": torch.float32}
 # Four packed UE8M0 bytes encoding 1.0.
 UNIT_UE8M0_X4 = 0x7F7F7F7F
 # Per-row cost: scored keys + TOPK_COST_PER_KEY * (top-k scan of the scored keys + -inf fill of the row), fitted on H200.
@@ -199,6 +200,7 @@ def fp8_indexer_prequantized(
     amax_floor: float = FP8_EPS,
     cp_group_name: str | None = None,
     host_row_lengths: torch.Tensor | None = None,
+    logits_dtype: str = "bfloat16",
 ) -> torch.Tensor:
     """`fp8_indexer` on queries already UE8M0-quantized per head, each head's scale folded into `w`.
 
@@ -211,6 +213,8 @@ def fp8_indexer_prequantized(
         host_row_lengths: optional CPU int32 [cp_world_size, S_q], `ke - ks` of every CP rank's rows. With it the
             logits of a chunk are only as wide as its longest row and the CP balance plan needs no collective or
             device sync.
+        logits_dtype: "bfloat16" or "float32", the dtype SM100 reduces the heads in and emits the logits in (vLLM's
+            `attention_config.indexer_logits_dtype`). Other GPUs always use FP32.
     """
     S_q, H, D = q_fp8.shape
     S_k = k.shape[0]
@@ -224,7 +228,7 @@ def fp8_indexer_prequantized(
     chunk_rows = max(MIN_CHUNK_ROWS, LOGITS_CHUNK_BYTES // (4 * S_k_aligned))
     if cp_group_name is None:
         widths = None if host_row_lengths is None else _chunk_widths(host_row_lengths[0], chunk_rows, S_k_aligned)
-        _select_topk(q_fp8, k_fp8, k_scales, w, ks, ke, S_k, chunk_rows, indices, widths)
+        _select_topk(q_fp8, k_fp8, k_scales, w, ks, ke, S_k, chunk_rows, indices, logits_dtype, widths)
         return indices
 
     group = dist.distributed_c10d._resolve_process_group(cp_group_name)
@@ -266,7 +270,17 @@ def fp8_indexer_prequantized(
         works = dist.batch_isend_irecv([dist.P2POp(dist.irecv, t, peer, group) for t in received])
 
     _select_topk(
-        q_fp8[:keep], k_fp8, k_scales, w[:keep], ks[:keep], ke[:keep], S_k, chunk_rows, indices[:keep], own_widths
+        q_fp8[:keep],
+        k_fp8,
+        k_scales,
+        w[:keep],
+        ks[:keep],
+        ke[:keep],
+        S_k,
+        chunk_rows,
+        indices[:keep],
+        logits_dtype,
+        own_widths,
     )
 
     if send_chunks:
@@ -288,6 +302,7 @@ def fp8_indexer_prequantized(
             S_k,
             chunk_rows,
             partner_indices,
+            logits_dtype,
             recv_widths,
         )
         dist.isend(partner_indices, peer, group).wait()
@@ -339,20 +354,22 @@ def _trailing_chunks_to_send(chunk_costs: list[int], partner_cost: int) -> int:
     return best_chunks
 
 
-def _select_topk(q_fp8, k_fp8, k_scales, w, ks, ke, S_k, chunk_rows, indices, widths=None):
+def _select_topk(q_fp8, k_fp8, k_scales, w, ks, ke, S_k, chunk_rows, indices, logits_dtype, widths=None):
     from vllm.third_party import deep_gemm
 
     q_scales = None
-    logits_dtype = torch.float32
+    out_dtype = LOGITS_DTYPES[logits_dtype]
     if torch.cuda.get_device_capability(q_fp8.device)[0] == 10:
         # SM100 takes MX inputs only: each key's UE8M0 scale repeated over its four 32-wide blocks, unit query
         # scales (they are folded into w) and weights in the logits dtype, as vLLM's `mqa_logits_mx_inputs`
-        # builds them. BF16 logits reduce in BF16: the cast is exact for bf16 head weights and rounds fp32 ones.
-        logits_dtype = torch.bfloat16
+        # builds them. The heads reduce in the logits dtype: the BF16 cast is exact for bf16 head weights and
+        # rounds fp32 ones, and BF16 logits tie often at the top-k cutoff.
         k_scales = (k_scales.view(torch.int32) >> 23).to(torch.uint8)[:, None].expand(-1, 4).contiguous()
         k_scales = k_scales.view(torch.int32).squeeze(-1)
         q_scales = torch.full(q_fp8.shape[:-1], UNIT_UE8M0_X4, dtype=torch.int32, device=q_fp8.device)
-        w = w.to(logits_dtype)
+        w = w.to(out_dtype)
+    else:
+        out_dtype = torch.float32
     lengths = (ke - ks).clamp_min(0)
     for chunk, start in enumerate(range(0, q_fp8.shape[0], chunk_rows)):
         end = min(start + chunk_rows, q_fp8.shape[0])
@@ -364,7 +381,7 @@ def _select_topk(q_fp8, k_fp8, k_scales, w, ks, ke, S_k, chunk_rows, indices, wi
             ks[start:end],
             ke[start:end],
             k_fp8.shape[0] if widths is None else widths[chunk],
-            logits_dtype,
+            out_dtype,
         ).float()
         row_lengths = lengths[start:end]
         chunk_indices = select_topk(logits, row_lengths, indices.shape[1], S_k) + ks[start:end, None]
@@ -381,6 +398,6 @@ def _fp8_indexer_fake(q, k, w, ks, ke, topk, weight_scale=1.0, amax_floor=FP8_EP
 
 @fp8_indexer_prequantized.register_fake
 def _fp8_indexer_prequantized_fake(
-    q_fp8, k, w, ks, ke, topk, amax_floor=FP8_EPS, cp_group_name=None, host_row_lengths=None
+    q_fp8, k, w, ks, ke, topk, amax_floor=FP8_EPS, cp_group_name=None, host_row_lengths=None, logits_dtype="bfloat16"
 ):
     return q_fp8.new_empty((q_fp8.shape[0], topk), dtype=torch.int32)

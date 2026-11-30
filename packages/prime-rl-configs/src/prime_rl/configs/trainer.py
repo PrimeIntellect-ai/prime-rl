@@ -454,6 +454,9 @@ class ModelConfig(BaseModelConfig):
     dsv4_compressor_backend: Literal["cudnn", "torch"] = "cudnn"
     """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` (default) runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
 
+    dsv4_indexer_logits_dtype: Literal["bfloat16", "float32"] = "float32"
+    """Dtype the DeepSeek V4 sparse-attention indexer reduces its heads in and emits its logits in on SM100 GPUs; other GPUs always use FP32. ``float32`` (default) matches vLLM's ``attention_config.indexer_logits_dtype = "float32"``, which prime-rl's inference server sets for DeepSeek V4 unless the engines set their own; FP32 logits rarely tie, so both sides pick the same keys. ``bfloat16`` matches vLLM's SM100 ``auto`` default, under which exact ties at the top-k cutoff are common at long context, so the trainer and vLLM pick different keys. In ``rl``, ``bfloat16`` also keeps the engines on vLLM's ``auto``, unless they set their own ``indexer_logits_dtype``."""
+
     freeze_moe_router: bool | Literal["auto"] = "auto"
     """Freeze MoE router gate parameters. ``auto`` (default): ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
 

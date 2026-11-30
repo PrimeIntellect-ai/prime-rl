@@ -19,7 +19,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from prime_rl.configs.inference import InferenceConfig
 from prime_rl.configs.shared import ADMIN_TOKEN_HEADER
-from prime_rl.inference.server import setup_model_source
+from prime_rl.inference.server import setup_model_defaults, setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 
@@ -278,6 +278,7 @@ def server(config: InferenceConfig):
         raise ValueError(f"server.require_admin_token is set but neither ${token_var} nor ${digest_var(token_var)} is")
 
     setup_model_source(config)
+    setup_model_defaults(config)
     namespace = config.to_namespace()
 
     parser = FlexibleArgumentParser(description="vLLM OpenAI-Compatible RESTful API server.")

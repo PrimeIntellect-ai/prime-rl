@@ -2,6 +2,7 @@ import logging.config
 import os
 
 from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
+from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 
 
@@ -17,6 +18,32 @@ def setup_model_source(config: InferenceConfig) -> None:
             "model.name to the export"
         )
     setup_dummy_load(config, dummy=True)
+
+
+def setup_model_defaults(config: InferenceConfig) -> None:
+    """vLLM settings prime-rl defaults per model, picked by the ``model_type`` in the served model's HF config (the
+    model is often a local path, so its name cannot tell). A setting made in the config always wins.
+
+    DeepSeek V4: the sparse-attention indexer computes its logits in FP32 (``attention_config.indexer_logits_dtype``),
+    as the trainer does by default (``trainer.model.dsv4_indexer_logits_dtype``). vLLM's own default on SM100 is BF16,
+    whose exact ties at the top-k cutoff are common at long context: vLLM then picks other keys than the trainer, and
+    other keys from one run to the next."""
+    attention_config = getattr(config.vllm, "attention_config", None) or {}
+    if "indexer_logits_dtype" in attention_config or hf_model_type(config) != "deepseek_v4":
+        return
+    config.vllm.attention_config = {**attention_config, "indexer_logits_dtype": "float32"}
+    get_logger().info("DeepSeek V4: the sparse-attention indexer computes its logits in FP32")
+
+
+def hf_model_type(config: InferenceConfig) -> str | None:
+    """The ``model_type`` of the served model's ``config.json``, local or on the Hub; None without one."""
+    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+    extra = config.vllm.model_extra or {}
+    hf_config = get_hf_file_to_dict(
+        "config.json", extra.get("hf_config_path") or config.vllm.model, extra.get("revision")
+    )
+    return (hf_config or {}).get("model_type")
 
 
 def setup_vllm_env(config: InferenceConfig):

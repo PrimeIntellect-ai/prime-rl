@@ -1,6 +1,10 @@
+import pytest
 import torch
 
+from prime_rl.configs.trainer import ModelConfig
+from prime_rl.trainer.model import get_model
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
+from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Indexer
 from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
 
 
@@ -53,3 +57,17 @@ def test_dequantize_weight_packed_mxfp4():
     expected = torch.tensor([[1.0, 2.0, -2.0, 8.0], [0.0, 24.0, -0.25, 0.75]], dtype=torch.bfloat16)
     assert result.dtype == torch.bfloat16
     assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("logits_dtype", [None, "bfloat16"])
+def test_get_model_hands_every_indexer_its_logits_dtype(tmp_path, logits_dtype):
+    """`dsv4_indexer_logits_dtype` reaches every Lightning Indexer, FP32 unless set."""
+    DeepseekV4Config(
+        num_hidden_layers=3, compress_ratios=[0, 4, 128], num_hash_layers=1, dsa_backend="tilelang"
+    ).save_pretrained(tmp_path)
+    overrides = {} if logits_dtype is None else {"dsv4_indexer_logits_dtype": logits_dtype}
+
+    model = get_model(ModelConfig(name=str(tmp_path), dsa_backend="tilelang", **overrides))
+
+    indexers = [module for module in model.modules() if isinstance(module, DeepseekV4Indexer)]
+    assert indexers and {indexer.logits_dtype for indexer in indexers} == {logits_dtype or "float32"}
