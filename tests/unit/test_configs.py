@@ -12,12 +12,6 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
-from prime_rl.configs.algorithm import (
-    CostLengthPenaltyConfig,
-    GRPOAlgoConfig,
-    LinearLengthPenaltyConfig,
-    LinearSubagentLengthPenaltyConfig,
-)
 from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
 from prime_rl.configs.inference import InferenceConfig
@@ -33,6 +27,12 @@ from prime_rl.configs.orchestrator import (
     ModelConfig as OrchestratorModelConfig,
 )
 from prime_rl.configs.pretrain import PretrainConfig, PretrainDataConfig
+from prime_rl.configs.reward_shaping import (
+    CostLengthPenaltyConfig,
+    LengthPenaltyShapingConfig,
+    LinearLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
 from prime_rl.configs.rl import RLConfig
 from prime_rl.configs.sft import SFTConfig, SFTDataConfig
 from prime_rl.configs.trainer import ModelConfig as TrainerModelConfig
@@ -349,27 +349,27 @@ def test_toml_discriminated_union_switch_variant(tmp_path):
 @pytest.mark.parametrize(
     "penalty,expected_type",
     [
-        ({}, LinearLengthPenaltyConfig),
-        ({"num_output_tokens_weight": 0.5}, LinearLengthPenaltyConfig),
         ({"type": "linear"}, LinearLengthPenaltyConfig),
+        ({"type": "linear", "num_output_tokens_weight": 0.5}, LinearLengthPenaltyConfig),
         ({"type": "linear-subagent"}, LinearSubagentLengthPenaltyConfig),
         ({"type": "linear-subagent", "subagent_token_weight": 0.2}, LinearSubagentLengthPenaltyConfig),
         ({"type": "cost", "weight": 4e-6, "num_input_tokens_weight": 0.25}, CostLengthPenaltyConfig),
     ],
 )
 def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
-    assert GRPOAlgoConfig().length_penalty is None
-    direct = GRPOAlgoConfig.model_validate({"length_penalty": penalty})
-    write_toml(tmp_path / "penalty.toml", {"length_penalty": penalty})
-    from_toml = cli(GRPOAlgoConfig, args=["@", str(tmp_path / "penalty.toml")])
-    assert type(direct.length_penalty) is expected_type
-    assert from_toml.length_penalty == direct.length_penalty
+    assert TrainConfig().reward_shaping == []
+    term = {"type": "length_penalty", "penalty": penalty}
+    direct = LengthPenaltyShapingConfig.model_validate(term)
+    write_toml(tmp_path / "penalty.toml", {"reward_shaping": [term]})
+    from_toml = cli(TrainConfig, args=["@", str(tmp_path / "penalty.toml")])
+    assert type(direct.penalty) is expected_type
+    assert from_toml.reward_shaping == [direct]
     if expected_type is LinearSubagentLengthPenaltyConfig:
-        assert direct.length_penalty.subagent_token_weight == penalty.get("subagent_token_weight", 0.0)
+        assert direct.penalty.subagent_token_weight == penalty.get("subagent_token_weight", 0.0)
     else:
-        assert "subagent_token_weight" not in direct.length_penalty.model_dump()
+        assert "subagent_token_weight" not in direct.penalty.model_dump()
     with pytest.raises(ValidationError):
-        GRPOAlgoConfig.model_validate({"length_penalty": {"type": "linear", "subagent_token_weight": 0.0}})
+        LengthPenaltyShapingConfig.model_validate({"penalty": {"type": "linear", "subagent_token_weight": 0.0}})
     for bad in (
         {},
         {"weight": -1},
@@ -378,7 +378,7 @@ def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
         {"weight": 4e-6, "subagent_token_weight": 0.0},
     ):
         with pytest.raises(ValidationError):
-            GRPOAlgoConfig.model_validate({"length_penalty": {"type": "cost", **bad}})
+            LengthPenaltyShapingConfig.model_validate({"penalty": {"type": "cost", **bad}})
 
 
 def test_toml_discriminated_union_override_switch_variant(tmp_path):
@@ -742,6 +742,47 @@ def test_env_algo_inherits_the_group_algo():
     dumped = config.model_dump(exclude_none=True)
     reloaded = OrchestratorConfig.model_validate(dumped)
     assert [env.algo.type for env in reloaded.train.source] == ["grpo", "echo", "echo"]
+
+
+def test_train_sources_resolve_additive_reward_shaping():
+    default = {"type": "length_penalty", "penalty": {"type": "linear", "num_output_tokens_weight": 0.3}}
+    override = {"type": "length_penalty", "penalty": {"type": "cost", "weight": 0.1}}
+    raw = {
+        "reward_shaping": [default],
+        "source": [
+            {"name": "inherit", "env": {"taskset": {"id": "reverse-text"}}},
+            {"name": "off", "env": {"taskset": {"id": "reverse-text"}}, "reward_shaping": []},
+            {
+                "name": "override",
+                "env": {"taskset": {"id": "reverse-text"}},
+                "reward_shaping": [override],
+            },
+        ],
+    }
+    config = TrainConfig.model_validate(raw)
+    inherited, off, override = config.source
+    assert inherited.reward_shaping == [LengthPenaltyShapingConfig.model_validate(default)]
+    assert off.reward_shaping == []
+    assert isinstance(override.reward_shaping[0].penalty, CostLengthPenaltyConfig)
+    assert TrainConfig.model_validate(config.model_dump()) == config
+
+    with pytest.raises(ValidationError, match="Algorithm 'max_rl' does not support reward shaping"):
+        TrainSourceConfig.model_validate({**raw["source"][0], "algo": {"type": "max_rl"}, "reward_shaping": [default]})
+
+
+@pytest.mark.parametrize("source_level", [False, True], ids=["train-default", "source"])
+def test_algo_length_penalty_is_rejected_even_with_source_reward_shaping(tmp_path, source_level):
+    source = {
+        "env": {"taskset": {"id": "reverse-text"}},
+        "reward_shaping": [{"type": "length_penalty", "penalty": {"type": "linear"}}],
+    }
+    train = {"source": [source]}
+    target = source if source_level else train
+    target["algo"] = {"type": "grpo", "length_penalty": {"type": "linear"}}
+    path = tmp_path / "penalty.toml"
+    write_toml(path, train)
+    with pytest.raises(ConfigFileError, match=r"length-penalty\n\s+Extra inputs are not permitted"):
+        cli(TrainConfig, args=["@", str(path)])
 
 
 @pytest.mark.parametrize("group_token_key", ["max_tokens", "max_completion_tokens"])

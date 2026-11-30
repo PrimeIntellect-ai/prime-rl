@@ -37,9 +37,8 @@ executes them.
 from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 import verifiers.v1 as vf
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, model_validator
 
-from prime_rl.configs.diff import Live
 from prime_rl.configs.shared import VLLMClientConfig
 from prime_rl.utils.config import BaseConfig
 
@@ -68,70 +67,8 @@ ActionLossType: TypeAlias = Literal["rl", "ce", "ref_kl"]
 
 
 # ---------------------------------------------------------------------------
-# Shared sub-configs (length penalty, echo roles)
+# Echo sub-configs
 # ---------------------------------------------------------------------------
-
-
-class LinearLengthPenaltyConfig(BaseConfig):
-    """Linear ``pass_rate``-scaled penalty subtracted from each reward before the GRPO baseline — the sum of three terms (completion tokens, input tokens, turns), each normalized by the group's own max for that quantity and disabled by setting its coefficient to 0."""
-
-    type: Literal["linear"] = "linear"
-
-    num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
-    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before the GRPO baseline subtraction. Finite and non-negative; 0 disables the term."""
-
-    num_input_tokens_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
-    """Scale on the input-token term — tokens the model conditioned on but did not generate (``num_total_tokens - num_output_tokens``: prompts, tool responses), as a fraction of the group's max input tokens. 0 disables the term."""
-
-    num_turns_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
-    """Scale on the turns term (``pass_rate * (rollout num_turns / group's max num_turns)``). 0 disables the term."""
-
-
-class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
-    """Linear penalty using per-call output and new input tokens, weighted by semantic subagent membership before group normalization. Assumes branches do not share physical prefixes."""
-
-    type: Literal["linear-subagent"] = "linear-subagent"  # type: ignore[assignment]
-
-    subagent_token_weight: float = Field(0.0, ge=0, le=1, allow_inf_nan=False)
-    """Multiplier on subagent input and output tokens before group normalization. Uses harness-declared ``subagent_call`` edges and their continuations, compaction attempts, and compacted contexts; unlabelled calls count at full weight. Nested subagents use the same multiplier. 0 excludes subagent tokens, 1 counts them fully. Does not change the turns term or training-token weights."""
-
-
-class CostLengthPenaltyConfig(BaseConfig):
-    """Linear cost penalty subtracted from every rollout's reward before the GRPO baseline:
-    ``r - clip(weight * cost, 0, 1)``, with
-    ``cost = num_output_tokens_weight * output + num_input_tokens_weight * input`` in tokens. Subagent tokens
-    count like the main agent's, so delegating work does not lower the cost. The reward
-    ``R = S - lambda_e * C`` of Cognition's SWE-2, where ``weight`` is lambda_e for the source's reasoning
-    effort, set to the slope of the base model's reward-vs-cost Pareto curve at that effort so that moving
-    along the curve leaves the objective unchanged to first order. It neither scales with the group's pass
-    rate nor depends on the rest of the group, and it reaches failed rollouts too, unless every rollout of
-    the group failed (no positive reward), in which case the group is not charged. A rollout whose stop condition
-    is in ``skip_stop_conditions`` is not charged either."""
-
-    type: Literal["cost"] = "cost"
-
-    weight: float = Field(ge=0, allow_inf_nan=False)
-    """lambda: reward subtracted per cost token, before the clip to 1 (e.g. 4e-6). 0 disables the penalty. Each
-    source sets its own, so sources sampled at different reasoning efforts can each use their frontier slope."""
-
-    num_output_tokens_weight: float = Field(1.0, ge=0, allow_inf_nan=False)
-    """Weight of an output (sampled) token in the cost."""
-
-    num_input_tokens_weight: float = Field(1.0, ge=0, allow_inf_nan=False)
-    """Weight of a new input token in the cost: tokens the model conditioned on but did not generate (prompts,
-    tool responses), each counted once per trainable branch, as the ``linear`` penalty counts them."""
-
-    skip_stop_conditions: list[str] = ["max_turn_tokens"]
-    """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the cost, so it keeps its reward as
-    is: framework limits or ``@vf.stop`` names. Pair one with a fixed reward for it in the env (``scoring.skip``
-    or ``@vf.stop(skip_scoring=...)``). Run-wide caps such as ``max_turns`` or the token budgets keep the cost by
-    default, since they bound every rollout alike."""
-
-
-LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
-    Field(discriminator="type"),
-]
 
 
 class EchoRoleConfig(BaseConfig):
@@ -194,6 +131,9 @@ class BaseAlgoConfig(BaseConfig):
     vetted setting."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
+    supports_reward_shaping: ClassVar[bool] = False
+    """Whether the algorithm's ``score_group`` credits each cohort from ``shaping.rewards(cohort)``,
+    so a source using it may set ``reward_shaping``."""
 
     @property
     def rollout_model(self) -> ModelReference:
@@ -216,16 +156,7 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     consumed by the ``rl`` loss component on the rollout's action tokens."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
-
-    length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. A group where no rollout has a positive reward is never charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
-
-    @field_validator("length_penalty", mode="before")
-    @classmethod
-    def default_length_penalty_type(cls, value: Any) -> Any:
-        if isinstance(value, dict):
-            return {"type": "linear", **value}
-        return value
+    supports_reward_shaping: ClassVar[bool] = True
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
@@ -278,6 +209,7 @@ class RAEAlgoConfig(BaseAlgoConfig):
     expected reward instead. Works with any ``group_size`` (including 1)."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
+    supports_reward_shaping: ClassVar[bool] = True
 
     decay: float = Field(0.95, ge=0.0, lt=1.0)
     """EMA decay of the per-agent baselines (SPIRAL's α): after a trace is
@@ -296,6 +228,7 @@ class HierarchicalGRPOAlgoConfig(BaseAlgoConfig):
     problems and different roles out of the same average."""
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
+    supports_reward_shaping: ClassVar[bool] = True
 
     episode_agents: list[str] = Field(min_length=1)
     """Roles compared within one proposed problem. Use ``["solver"]`` for

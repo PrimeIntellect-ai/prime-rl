@@ -73,27 +73,28 @@ def test_example_config_frozen_changes_are_rejected(example):
     ]
 
 
-def test_example_config_length_penalty_is_live(example):
+def test_example_config_reward_shaping_is_live(example):
     raw = dump_resolved_config(example)
-    raw["train"]["source"][0]["algo"]["length_penalty"] = {"num_output_tokens_weight": 0.2}
+    penalty = {"type": "linear", "num_output_tokens_weight": 0.2}
+    raw["train"]["source"][0]["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
 
     config, changes = validate_update(example, raw)
 
-    assert [change.path for change in changes] == ["train.source[0].algo.length_penalty"]
-    assert config.train.source[0].algo.length_penalty.num_output_tokens_weight == 0.2
+    assert [change.path for change in changes] == ["train.source[0].reward_shaping"]
+    assert config.train.source[0].reward_shaping[0].penalty.num_output_tokens_weight == 0.2
 
 
-def test_example_config_rest_of_algo_is_frozen(example):
+def test_example_config_algo_and_shaping_defaults_are_frozen(example):
     raw = dump_resolved_config(example)
     raw["train"]["source"][0]["algo"]["length_weighted_baseline"] = True
-    raw["train"]["algo"]["length_penalty"] = {"num_output_tokens_weight": 0.2}
+    raw["train"]["reward_shaping"] = [{"type": "length_penalty", "penalty": {"type": "linear"}}]
 
     with pytest.raises(InvalidConfigError) as error:
         validate_update(example, raw)
 
     assert error.value.detail["frozen"] == [
         "train.source[0].algo.length_weighted_baseline",
-        "train.algo.length_penalty",
+        "train.reward_shaping",
     ]
 
 
@@ -144,3 +145,19 @@ def test_resume_with_changed_eval_sources():
     ]
     source = EvalSource(envs, intervals=config.eval.intervals, is_resumed=True)
     assert [source.trigger(step)[0] for step in (13, 14, 15, 35)] == [[], ["added"], ["kept"], ["kept", "added"]]
+
+
+@pytest.mark.parametrize("edit_at_launch", [False, True])
+def test_resume_after_a_live_reward_shaping_variant_switch(example, edit_at_launch):
+    def snapshot(penalty):
+        raw = dump_resolved_config(example)
+        raw["train"]["source"][0]["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
+        return dump_resolved_config(OrchestratorConfig.model_validate(raw))
+
+    base = snapshot({"type": "linear"})
+    applied = snapshot({"type": "cost", "weight": 1e-4})
+    launch = snapshot({"type": "linear", "num_output_tokens_weight": 0.3}) if edit_at_launch else base
+
+    resumed = OrchestratorConfig.model_validate(merge_resumed_config(base, applied, launch))
+    expected = OrchestratorConfig.model_validate(launch if edit_at_launch else applied)
+    assert resumed.train.source[0].reward_shaping == expected.train.source[0].reward_shaping

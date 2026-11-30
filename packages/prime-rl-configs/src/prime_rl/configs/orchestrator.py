@@ -16,6 +16,7 @@ from prime_rl.configs.algorithm import (
 from prime_rl.configs.diff import Frozen, Live
 from prime_rl.configs.env_worker_pool import ServeConfig
 from prime_rl.configs.monitors import MonitorsConfig
+from prime_rl.configs.reward_shaping import RewardShapingConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
     BaseModelConfig,
@@ -251,11 +252,21 @@ class TrainSourceConfig(EnvConfig):
     """Training algorithm for this env: sampling plus the per-token training signal
     (credit assignment and loss routing, fused — its ``type`` names the algorithm).
     Setting only some params keeps the group's algorithm; a different ``type`` is
-    this env's own algorithm. Frozen except its live fields (the GRPO ``length_penalty``)."""
+    this env's own algorithm. Frozen at launch."""
+
+    reward_shaping: Annotated[list[RewardShapingConfig], Live()] = Field(default_factory=list)
+    """Additive reward shaping terms for this source. An empty list disables shaping.
+    A live update applies to groups as they finish scoring."""
 
     curriculum: CurriculumConfig | None = None
     """User-authored task sampler and admission gates. The default cycles
     through the taskset and admits every finalized group."""
+
+    @model_validator(mode="after")
+    def validate_reward_shaping(self):
+        if self.reward_shaping and not self.algo.supports_reward_shaping:
+            raise ValueError(f"Algorithm '{self.algo.type}' does not support reward shaping")
+        return self
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -363,6 +374,9 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits. Defaults to ``grpo``."""
+
+    reward_shaping: Annotated[list[RewardShapingConfig], Frozen()] = Field(default_factory=list)
+    """Default reward shaping terms for training sources that leave them unset."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):

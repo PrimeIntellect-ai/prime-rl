@@ -69,11 +69,12 @@ thinking_retention = "all"
 [orchestrator.train.algo]
 type = "grpo"
 
-[orchestrator.train.algo.length_penalty]
-type = "linear"
-num_output_tokens_weight = 0.0
-num_input_tokens_weight = 0.1
-num_turns_weight = 0.0
+[[orchestrator.train.reward_shaping]]
+type = "length_penalty"
+penalty.type = "linear"
+penalty.num_output_tokens_weight = 0.0
+penalty.num_input_tokens_weight = 0.1
+penalty.num_turns_weight = 0.0
 
 # --- Train: the search envs with usable training data (rlm `search` skill, prime sandbox) ---
 

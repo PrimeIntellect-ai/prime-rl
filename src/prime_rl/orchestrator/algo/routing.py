@@ -8,7 +8,7 @@ import numpy as np
 import verifiers.v1 as vf
 
 from prime_rl.configs.algorithm import ActionLossType
-from prime_rl.orchestrator.credit import ADVANTAGE_KEY, RL_WEIGHT_KEY, SHAPED_REWARD_KEY, advantage_values
+from prime_rl.orchestrator.credit import ADVANTAGE_KEY, RL_WEIGHT_KEY, advantage_values
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import TraceHead
@@ -26,15 +26,6 @@ def assign_advantage(trace: TraceHead, value: float) -> None:
     with no such token gets no credit."""
     if trace.trainable_tokens:
         trace.info[ADVANTAGE_KEY] = float(value)
-
-
-def assign_reward_advantage(trace: TraceHead, shaped_reward: float, baseline: float) -> None:
-    """Credit the trace with ``shaped_reward - baseline``, where ``shaped_reward`` is its reward
-    after all of the algorithm's shaping, and keep ``shaped_reward`` with the advantage, so the
-    logged value is always the one the advantage derives from."""
-    if trace.trainable_tokens:
-        trace.info[SHAPED_REWARD_KEY] = float(shaped_reward)
-    assign_advantage(trace, shaped_reward - baseline)
 
 
 def token_layout(trace: TraceHead) -> dict[int, list[int]]:

@@ -5,11 +5,12 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.algorithm import RAEAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_reward_advantage
+from prime_rl.orchestrator.algo.routing import assign_advantage
 
 if TYPE_CHECKING:
-    from prime_rl.env.heads import EpisodeHead
+    from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
+    from prime_rl.orchestrator.reward_shaping import RewardShaping
 
 
 class RAEAlgorithm(Algorithm):
@@ -35,8 +36,13 @@ class RAEAlgorithm(Algorithm):
         self.decay = config.decay
         self.baselines: dict[str, float] = defaultdict(float)
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
+    async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
+        peers: dict[str, list[TraceHead]] = defaultdict(list)
         for _, trace in iter_trainable_traces(episodes):
-            baseline = self.baselines[trace.agent.name]
-            assign_reward_advantage(trace, trace.reward, baseline)
-            self.baselines[trace.agent.name] = self.decay * baseline + (1.0 - self.decay) * trace.reward
+            peers[trace.agent.name].append(trace)
+        for name, members in peers.items():
+            baseline = self.baselines[name]
+            for trace, reward in zip(members, shaping.rewards(members).tolist(), strict=True):
+                assign_advantage(trace, reward - baseline)
+                baseline = self.decay * baseline + (1.0 - self.decay) * reward
+            self.baselines[name] = baseline

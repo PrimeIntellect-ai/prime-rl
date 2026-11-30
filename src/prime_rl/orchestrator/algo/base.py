@@ -12,6 +12,7 @@ from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
+    from prime_rl.orchestrator.reward_shaping import RewardShaping
 
 
 def has_sampled_tokens(trace: vf.Trace | TraceHead) -> bool:
@@ -36,6 +37,15 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 continue
             if has_sampled_tokens(trace):
                 yield episode, trace
+
+
+def center(values: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """``values`` minus their mean, or their ``weights``-weighted mean. The mean is taken of the
+    offsets from the first value, so a cohort whose values are all equal gets exact zeros: a
+    zero advantage is what marks a sample as carrying no signal."""
+    offsets = values - values[0]
+    mean = offsets.mean() if weights is None else (weights * offsets).sum() / weights.sum()
+    return offsets - mean
 
 
 class Algorithm:
@@ -82,13 +92,11 @@ class Algorithm:
         """Assign rollout-local, per-token annotations (loss weights) to the nodes of one
         finalized episode, in the env worker that ran it."""
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        """Credit a finalized cohort: one advantage (``assign_reward_advantage`` for a shaped reward
-        minus a baseline, else ``assign_advantage``) and optionally one rl weight
-        (``assign_rl_weight``) per trace."""
-
-    def reconfigure(self, config: AlgoConfig) -> None:
-        """Adopt a live config update, in which only fields marked LIVE can differ."""
+    async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
+        """Credit a finalized group: one advantage (``assign_advantage``) and optionally one rl
+        weight (``assign_rl_weight``) per trace. An algorithm whose config sets
+        ``supports_reward_shaping`` credits each cohort it compares from
+        ``shaping.rewards(cohort)``: the cohort's rewards after the source's shaping terms."""
 
     async def finalize_episode(self, episode: vf.Episode) -> None:
         """Run rollout-local scoring when the episode has trainable traces."""

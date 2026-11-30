@@ -119,10 +119,14 @@ def merge_resumed_config(base: Any, applied: Any, launch: Any) -> Any:
     with, ``applied`` what was live at the checkpoint, ``launch`` what this run is launched
     with. A value the launch config left as it was in ``base`` resumes from ``applied``; any
     value the launch config changed wins. Sources match by name, so a source that the
-    launch config adds is used as launched."""
+    launch config adds is used as launched. If a typed config changed variant, an explicit
+    launch edit selects the whole launch variant."""
     if launch == base:
         return applied
     if isinstance(launch, dict) and isinstance(base, dict) and isinstance(applied, dict):
+        # A variant switch changes the shape of the config. Use the complete launch variant.
+        if "type" in launch and (launch["type"] != base.get("type") or launch["type"] != applied.get("type")):
+            return launch
         return {
             key: merge_resumed_config(base.get(key, _MISSING), applied.get(key, value), value)
             for key, value in launch.items()

@@ -416,7 +416,7 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         if survivors:
-            await env.algorithm.score_group(group)
+            await env.score_group(group)
         admitted = self._admit(group) if group else False
         if not survivors or not admitted:
             self._close([group_id])

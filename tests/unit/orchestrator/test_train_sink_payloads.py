@@ -3,6 +3,7 @@ delivered trace is either shipped in a batch (the trainer deletes it) or deleted
 sink when it drops the sample or trace."""
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,6 +13,7 @@ from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.algo.base import Algorithm
 from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.reward_shaping import RewardShaping
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.types import Progress
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
@@ -35,7 +37,7 @@ def payload_sink(*, constant=True, batch_size=100) -> TrainSink:
         sampling_at=lambda step: SimpleNamespace(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
-        algorithm=Algorithm(GRPOAlgoConfig(), None),
+        score_group=partial(Algorithm(GRPOAlgoConfig(), None).score_group, shaping=RewardShaping()),
     )
     return TrainSink(
         config,
