@@ -123,7 +123,8 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `orchestrator.batch_size` | Tasks per trainer step. |
 | `orchestrator.constant_trainer_batch_size` | Keep trainer batches constant when samples have no training signal, such as zero advantage on all tokens. Enabled by default. Disable it for faster collection with variable trainer batch sizes. |
 | `orchestrator.train.group_size` | Rollouts generated per task. |
-| `orchestrator.max_staleness` | Maximum token staleness (default 8): the version a batch trains on minus the policy version that sampled the token, queue time included. Staler tokens are masked out of the loss; the rest of the sample still trains. Tokens without a policy label (Dynamo engines) take their rollout's dispatch version. A sample is dropped only when nothing is left to train, and rollouts are never cancelled for staleness. The main staleness dial on long agentic rollouts — bump for throughput, lower for tighter on-policyness. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
+| `orchestrator.max_staleness` | Maximum token staleness (default 8): the version a batch trains on minus the policy version that sampled the token, queue time included. Staler tokens are masked out of the loss; the rest of the sample still trains. Tokens without a policy label (Dynamo engines) take their rollout's dispatch version. A sample is dropped only when nothing is left to train, and rollouts are never cancelled for staleness unless `strict_staleness` is set. The main staleness dial on long agentic rollouts — bump for throughput, lower for tighter on-policyness. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
+| `orchestrator.strict_staleness` | Bound the staleness of every KV a trained token attends to (default `false`). A rollout counts as old as its dispatch version, since its earliest KVs come from that version. The orchestrator drops whole rollouts past `max_staleness`, and cancels in-flight groups past it before each weight update. Set it when attention to stale KVs destabilizes training; it trades throughput for strict on-policyness. Watch `staleness/rollout/dropped` and `dispatcher/cancelled/train`. |
 | `[orchestrator.train.algo]` | Training algorithm — its `type` names it (`grpo` default, `max_rl`, `rae`, `hierarchical_grpo`, `opd`, `opsd`, `sft`, `echo`). See [Algorithms](#algorithms). |
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
 | `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Training sources](configuration.md#training-sources-orchestratortrainsource). |
@@ -203,7 +204,7 @@ Pulled from the console logs and mirrored to W&B.
 | orchestrator | `staleness/token/mean`, `staleness/token/masked` | mean token staleness of the shipped batch, and the share of its tokens masked past `max_staleness` |
 | orchestrator | `staleness/rollout/{mean,max}` | rollout staleness (max token staleness) of the shipped batch |
 | orchestrator | `staleness/rollout/{in_flight,in_queue}/{mean,max}` | in-flight and in-queue split of rollout staleness |
-| orchestrator | `staleness/rollout/dropped` | queued rollouts dropped because every token passed `max_staleness` |
+| orchestrator | `staleness/rollout/dropped` | queued rollouts dropped because every token passed `max_staleness` (with `strict_staleness`: because the rollout's dispatch version passed it) |
 
 See [Async Training & Staleness](algorithms.md#async-training--staleness) for the token and rollout staleness definitions.
 
@@ -520,6 +521,24 @@ Some things to know:
 - **Completeness.** DCP writes `trainer/.metadata` after every rank has written its shards. A resume skips any step whose trainer checkpoint has no `.metadata`, for example one that was still being written when the job died. `keep_last` and `keep_interval` only count checkpoints that finished writing, so cleanup never deletes the newest finished checkpoint to make room for one that is still in flight.
 - **Failures.** If a background write fails, the trainer raises its error at the next optimizer step, the next save or the end of training, and stops. The final checkpoint, and any checkpoint requested through the control API, is written before the trainer exits or reports it as saved.
 
+#### Remote Checkpoints
+
+`[ckpt.remote]` mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own (`[trainer.ckpt.remote]` also works for `rl`):
+
+```toml
+[ckpt]
+keep_last = 2              # disk
+
+[ckpt.remote]
+dir = "s3://bucket/run/checkpoints"
+keep_last = 10             # remote; both None keeps every step
+keep_interval = 500
+```
+
+Credentials and the endpoint come from the `AWS_*` environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for R2). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk. Node 0's sync process also uploads the step's model files (`config.json`, tokenizer), and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
+
+On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. Only the trainer checkpoint is mirrored, so `rl` still resumes from the run directory, which needs the orchestrator checkpoint: `rl --resume` fails fast when the remote has a later step than the run directory.
+
 ### Resuming a Run
 
 Re-run the same launch command and pass `--resume` (latest checkpoint) or `--resume.step <N>`. Resuming reuses the run directory, so the run needs a name you can point back at — launch with `--run.name` (or pass the first run's auto-generated name). Make sure `--max-steps` is at least the target final step, not the remaining delta:
@@ -685,7 +704,7 @@ Only these fields are live; every other field is frozen:
 
 | Field | Effect |
 |---|---|
-| `batch_size`, `max_staleness` | The next batch uses the new size, and queued samples are checked against the new staleness bound. |
+| `batch_size`, `max_staleness`, `strict_staleness` | The next batch uses the new size, and queued samples are checked against the new staleness bound. With `strict_staleness`, the next weight update cancels the in-flight groups past the new bound. |
 | `concurrency.min_inflight`, `concurrency.max_inflight` | Moves the adaptive concurrency band. A lower limit cancels nothing; new rollouts wait until enough finish. A target set through the concurrency API stays in place. `concurrency.initial_inflight` only seeds the startup cap, so it may change (e.g. to stay below a lower `max_inflight`) without effect. |
 | `train.source[*].ratio` | Changes the env mix weights. |
 | `train.source[*].group_size` | Changes how many rollouts each new group of the source gets. Groups that already started keep the size they started with. `batch_size` must stay divisible by every source's group size, and `concurrency.max_inflight` must stay at least the largest. Set it per source: the group-level `train.group_size` is only a default for the sources and is frozen. |

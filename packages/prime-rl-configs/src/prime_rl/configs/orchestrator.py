@@ -187,6 +187,9 @@ class DifficultyPoolSamplerConfig(BaseConfig):
     pools: dict[str, DifficultyPoolConfig] = Field(default_factory=default_difficulty_pools)
     """Named pools ordered by their reward thresholds."""
 
+    unseen_weight: float = Field(1.0, ge=0)
+    """Relative per-task sampling weight of tasks without a score yet."""
+
     seed: int = 42
 
     @model_validator(mode="after")
@@ -572,7 +575,10 @@ class OrchestratorConfig(BaseConfig):
     """Maximum training steps. If None, runs indefinitely."""
 
     max_staleness: Annotated[int, Live()] = Field(8, ge=0)
-    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+
+    strict_staleness: Annotated[bool, Live()] = False
+    """Bound the staleness of every KV a trained token attends to, not only of the trained tokens. A train rollout counts as old as the policy version it was dispatched with, since its prompt and early-turn KVs come from that version. The orchestrator drops whole rollouts past ``max_staleness``: queued rollouts at the queue sweep, and in-flight groups before each weight update, which also saves their inference. Fresher tokens of a dropped rollout never train."""
 
     heartbeat: HeartbeatConfig | None = None
     """BetterStack heartbeat configuration for monitoring training progress."""
