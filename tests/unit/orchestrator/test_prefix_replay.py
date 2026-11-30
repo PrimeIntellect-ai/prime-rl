@@ -784,3 +784,52 @@ async def test_snapshot_ledger_protects_live_prefix_replay_snapshots_and_sweeps_
     assert n2 == 1
     assert deleted_ids == ["s-live"]
     assert reloaded.orphans == []
+
+
+@pytest.mark.asyncio
+async def test_fork_point_acknowledgement_propagates_from_child_tasks_and_threads():
+    import asyncio
+
+    from prime_rl.env.fork import acknowledge_fork_point, fork_point_scope, is_fork_point_acknowledged
+
+    fp = ForkPoint(messages=[{"role": "user", "content": "hi"}], prefix_nodes=1)
+
+    with fork_point_scope(fp):
+
+        async def _child_task() -> None:
+            acknowledge_fork_point()
+
+        await asyncio.create_task(_child_task())
+        assert is_fork_point_acknowledged()
+    assert not is_fork_point_acknowledged()
+
+    with fork_point_scope(fp):
+        await asyncio.to_thread(acknowledge_fork_point)
+        assert is_fork_point_acknowledged()
+    assert not is_fork_point_acknowledged()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_sweep_preserves_concurrent_orphan_and_mark_deleted(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+    ledger.orphan([{"id": "s-held"}, {"id": "s-sweep-ok"}, {"id": "s-marked-during-await"}])
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        # Simulate concurrent mutations while discard() is awaiting:
+        # 1. A new prefix-replay snapshot is orphaned.
+        ledger.orphan([{"id": "s-new-during-await"}])
+        # 2. cleanup_prefix_replay deletes s-marked-during-await and calls mark_deleted().
+        ledger.mark_deleted({"s-marked-during-await"})
+        # discard() only reports s-sweep-ok as deleted (e.g. s-marked-during-await was already gone).
+        return ["s-sweep-ok"]
+
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held"})
+    assert n == 1
+    assert {s["id"] for s in ledger.orphans} == {"s-held", "s-new-during-await"}
+    # Persisted on disk as well.
+    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
+    assert {s["id"] for s in reloaded.orphans} == {"s-held", "s-new-during-await"}

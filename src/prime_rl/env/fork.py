@@ -32,7 +32,7 @@ FORK_APPLIED_KEY = "prime_rl.fork_applied"
 """Optional boolean key in ``Trace.info`` acknowledging a message-only fork was consumed."""
 
 _current_fork_point: ContextVar[ForkPoint | None] = ContextVar("prime_rl_current_fork_point", default=None)
-_fork_point_acknowledged: ContextVar[bool] = ContextVar("prime_rl_fork_point_acknowledged", default=False)
+_fork_point_acknowledged: ContextVar[list[bool] | None] = ContextVar("prime_rl_fork_point_acknowledged", default=None)
 
 
 class ForkPoint(BaseModel):
@@ -84,19 +84,22 @@ def acknowledge_fork_point() -> None:
     rebuilt the prefix before applying :func:`mask_prefix_nodes` and stamping
     ``FORK_DEPTH_KEY``. Envs may alternatively set ``trace.info[FORK_APPLIED_KEY] = True``.
     """
-    _fork_point_acknowledged.set(True)
+    box = _fork_point_acknowledged.get()
+    if box is not None:
+        box[0] = True
 
 
 def is_fork_point_acknowledged() -> bool:
     """Whether the active rollout acknowledged consuming its :class:`ForkPoint`."""
-    return _fork_point_acknowledged.get()
+    box = _fork_point_acknowledged.get()
+    return bool(box and box[0])
 
 
 @contextmanager
 def fork_point_scope(fork_point: ForkPoint | None) -> Iterator[None]:
     """Bind ``fork_point`` for the duration of a forked rollout."""
     fp_token = _current_fork_point.set(fork_point)
-    ack_token = _fork_point_acknowledged.set(False)
+    ack_token = _fork_point_acknowledged.set([False])
     try:
         yield
     finally:

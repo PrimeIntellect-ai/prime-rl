@@ -492,20 +492,28 @@ class SnapshotLedger:
         held = {snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots}
         if held_ids:
             held |= held_ids
-        kept_orphans = list(
-            {snapshot["id"]: snapshot for snapshot in self.orphans if held_ids and snapshot["id"] in held_ids}.values()
-        )
+        gone_unheld = [snapshot for step in gone for snapshot in self.steps[step] if snapshot["id"] not in held]
         unheld = [
-            snapshot
-            for snapshot in [*self.orphans, *(snapshot for step in gone for snapshot in self.steps[step])]
-            if snapshot["id"] not in held
+            *(snapshot for snapshot in self.orphans if snapshot["id"] not in held),
+            *gone_unheld,
         ]
         candidates = list({snapshot["id"]: snapshot for snapshot in unheld}.values())
         deleted = set(await discard(candidates)) if candidates else set()
-        left = kept_orphans + [snapshot for snapshot in candidates if snapshot["id"] not in deleted]
+        # Re-read self.orphans after the await so concurrent orphan() / mark_deleted()
+        # calls during discard() are neither dropped nor resurrected.
+        merged: dict[str, dict] = {}
+        for snapshot in self.orphans:
+            sid = snapshot["id"]
+            if sid not in deleted:
+                merged.setdefault(sid, snapshot)
+        for snapshot in gone_unheld:
+            sid = snapshot["id"]
+            if sid not in deleted:
+                merged.setdefault(sid, snapshot)
+        left = list(merged.values())
         if left != self.orphans or gone:
             for step in gone:
-                del self.steps[step]
+                self.steps.pop(step, None)
             self.orphans = left
             self.write()
         return len(deleted)
