@@ -174,8 +174,8 @@ Some releases ship a family's stock `config.json` plus an extra JSON file next t
 Add the class to `_SELECTED_BY_EXTRA_CONFIG` (`models/__init__.py`). prime-rl then:
 
 - builds it for a checkpoint whose `config.json` has that model type, exactly that architecture and the file next to it, with the file's content on the config under `extra_config_attr` (for a Hub model whose weights are cached, the cache alone decides);
-- keeps `architectures` stock, so code that needs the model's architecture name uses `type(model).__name__`;
-- writes the file next to the stock `config.json` in checkpoint step directories and in `tools/convert_dcp_to_bf16.py` exports, while the FP8 tools refuse a class with `export_files`;
+- rewrites the config in memory as vLLM does: `architectures` names the class, so code that looks a model up by architecture name finds it;
+- writes the stock `config.json` (the stock architecture, without `extra_config_attr`) and the file next to it in checkpoint step directories and in `tools/convert_dcp_to_bf16.py` exports, while the FP8 tools refuse a class with `export_files`;
 - leaves a release that lacks a tensor the class keeps, or names its weights otherwise, to the class's `is_hf_state_dict`, `is_prime_state_dict` and `convert_to_prime`, which only `setup_model` runs;
 - refuses it in RL training, whose weight transfer to the inference server converts weights with the family's class rather than the selected one.
 

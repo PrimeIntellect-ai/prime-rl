@@ -8,6 +8,7 @@ import sys
 import time
 import types
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -377,6 +378,20 @@ class ExtraConfigSelection(NamedTuple):
     content: dict
 
 
+def apply_extra_config(config: PretrainedConfig, selection: ExtraConfigSelection) -> None:
+    """Rewrite ``config`` in memory as vLLM does: the selected class as its architecture, the file's content on it."""
+    config.architectures = [selection.cls.__name__]
+    setattr(config, selection.cls.extra_config_attr, selection.content)
+
+
+def stock_config(config: PretrainedConfig, cls: type[PreTrainedModelPrimeRL]) -> PretrainedConfig:
+    """A copy of ``config``, rewritten for ``cls``, as its config.json stores it."""
+    config = deepcopy(config)
+    config.architectures = [cls.stock_architecture]
+    vars(config).pop(cls.extra_config_attr)
+    return config
+
+
 def select_by_extra_config(
     model_type: str | None, architectures: list[str] | None, model_name: str
 ) -> ExtraConfigSelection | None:
@@ -476,7 +491,7 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
 
     selection = select_by_extra_config(model_config.model_type, model_config.architectures, config.name)
     if selection is not None:
-        setattr(model_config, selection.cls.extra_config_attr, selection.content)
+        apply_extra_config(model_config, selection)
 
     custom_vlm_cls = get_custom_vlm_cls(model_config)
     if custom_vlm_cls is None and not supports_custom_impl(model_config):
