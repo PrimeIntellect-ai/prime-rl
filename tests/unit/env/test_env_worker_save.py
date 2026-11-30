@@ -168,6 +168,16 @@ def test_a_listed_save_tries_again_until_a_rollout_can_take_its_memory_checkpoin
         rollouts: list = []
         slots = {"r1": slot("e1", "t1"), "r2": slot("e2", "t2"), "r3": slot("e3", "t3")}
         env_worker = listed_worker(tmp_path, monkeypatch, rollouts, slots)
+        still_booting = asyncio.Event()
+        try_save = env_worker._try_save
+
+        async def observe_retry(request_id, *args):
+            result = await try_save(request_id, *args)
+            if request_id == "r2" and result[2] == worker.NOT_BOOTED and booting.released:
+                still_booting.set()
+            return result
+
+        monkeypatch.setattr(env_worker, "_try_save", observe_retry)
         request = SaveRequest(dir=str(tmp_path / "rollouts"), save_id="s", request_ids=["r1", "r2", "r3"], timeout=5)
         save = asyncio.create_task(env_worker._save(request))
         # None has booted its box yet; r3 ends, then t1 boots, in setup, and starts its program.
@@ -177,9 +187,8 @@ def test_a_listed_save_tries_again_until_a_rollout_can_take_its_memory_checkpoin
         await asyncio.sleep(0.05)
         assert booting.saves and not save.done()
         booting.save_skipped = None
-        while not booting.released:
-            await asyncio.sleep(0.01)
         # t2 never boots: the save closes while it cannot take one yet.
+        await asyncio.wait_for(still_booting.wait(), 1)
         env_worker._close_save("s")
         response = await save
         assert set(response.restores) == {"r1"}
