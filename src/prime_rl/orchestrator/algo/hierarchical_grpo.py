@@ -4,7 +4,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from prime_rl.configs.algorithm import HierarchicalGRPOAlgoConfig
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, center, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage
 
 if TYPE_CHECKING:
@@ -37,6 +37,5 @@ class HierarchicalGRPOAlgorithm(Algorithm):
             key = (trace.agent.name, episode.id if episode_scoped else None)
             peers[key].append(trace)
         for members in peers.values():
-            rewards = shaping.rewards(members)
-            for trace, advantage in zip(members, (rewards - rewards.mean()).tolist(), strict=True):
+            for trace, advantage in zip(members, center(shaping.rewards(members)).tolist(), strict=True):
                 assign_advantage(trace, advantage)

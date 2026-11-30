@@ -225,6 +225,23 @@ def test_grpo_singleton_group_is_zero():
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
 
 
+@pytest.mark.parametrize(
+    "algo",
+    [
+        GRPOAlgorithm(GRPOAlgoConfig(), clients=None),
+        GRPOAlgorithm(GRPOAlgoConfig(length_weighted_baseline=True), clients=None),
+        HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=None),
+        MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None),
+    ],
+    ids=["grpo", "grpo-length-weighted", "hierarchical_grpo", "max_rl"],
+)
+def test_equal_rewards_give_exactly_zero_advantages(algo):
+    """A group without reward spread carries no signal, and only an advantage of exactly 0.0 marks
+    its samples as such (the plain mean of twelve 0.1s, in float32 or float64, is not 0.1)."""
+    group = _make_group(rewards=[0.1] * 12, completion_lengths=range(1, 13))
+    assert [_scalar(head) for head in _score(algo, group)] == [0.0] * 12
+
+
 def test_grpo_length_weighted_baseline():
     # L = [10 + 20 (two turns, observation excluded), 10]: b = (30 * 1 + 10 * 0) / 40 = 0.75
     group = [

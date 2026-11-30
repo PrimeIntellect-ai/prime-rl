@@ -39,6 +39,15 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
+def center(values: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """``values`` minus their mean, or their ``weights``-weighted mean. The mean is taken of the
+    offsets from the first value, so a cohort whose values are all equal gets exact zeros: a
+    zero advantage is what marks a sample as carrying no signal."""
+    offsets = values - values[0]
+    mean = offsets.mean() if weights is None else (weights * offsets).sum() / weights.sum()
+    return offsets - mean
+
+
 class Algorithm:
     """An algorithm's training signal, computed where each part's data lives.
 

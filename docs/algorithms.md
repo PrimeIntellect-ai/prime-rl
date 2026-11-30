@@ -525,7 +525,7 @@ Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated
 
 Curriculum admission and metrics read each trace's advantage after group scoring.
 
-To support source-level reward shaping, set `supports_reward_shaping = True` on the algorithm config class and take rewards from `shaping.rewards(traces)` for each cohort whose rewards and lengths the shaping terms should use. A source with shaping terms fails loudly if its algorithm credits a trace without them.
+To support source-level reward shaping, set `supports_reward_shaping = True` on the algorithm config class and take rewards from `shaping.rewards(traces)` for each cohort whose rewards and lengths the shaping terms should use. A source with shaping terms fails loudly if its algorithm credits a trace without them. `center(values, weights=None)` in `prime_rl.orchestrator.algo.base` subtracts a cohort's (weighted) mean so that a cohort with equal rewards gets advantages of exactly 0.0, which is what marks its samples as carrying no signal.
 
 ### Reference Scoring
 

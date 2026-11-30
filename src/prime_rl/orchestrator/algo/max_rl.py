@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, center, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage
 
 if TYPE_CHECKING:
@@ -28,6 +28,6 @@ class MaxRLAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = np.array([trace.reward for trace in traces], dtype=np.float64)
         mean = rewards.mean()
-        advantages = np.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean
+        advantages = np.zeros_like(rewards) if mean <= 0 else center(rewards) / mean
         for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)

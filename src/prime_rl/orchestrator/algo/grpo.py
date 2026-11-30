@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, center, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
@@ -27,12 +27,10 @@ class GRPOAlgorithm(Algorithm):
     async def score_group(self, episodes: list[EpisodeHead], shaping: RewardShaping) -> None:
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = shaping.rewards(traces)
+        lengths = None
         if self.length_weighted_baseline:
             lengths = np.array([trace.trainable_tokens for trace in traces], dtype=np.float64)
-            baseline = (lengths * rewards).sum() / lengths.sum()
-        else:
-            baseline = rewards.mean()
-        for trace, advantage in zip(traces, (rewards - baseline).tolist(), strict=True):
+        for trace, advantage in zip(traces, center(rewards, lengths).tolist(), strict=True):
             assign_advantage(trace, advantage)
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
