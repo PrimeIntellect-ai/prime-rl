@@ -18,14 +18,14 @@ from prime_rl.configs.reward_shaping import (
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
 )
-from prime_rl.env.heads import EpisodeHead, episode_head
+from prime_rl.env.heads import EpisodeHead, episode_head, length_tokens
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
 from prime_rl.orchestrator.envs import TrainEnv
-from prime_rl.orchestrator.reward_shaping import RewardShaping, length_penalty_tokens
+from prime_rl.orchestrator.reward_shaping import RewardShaping
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -166,9 +166,12 @@ def _scalar(episode: vf.Episode) -> float:
 
 
 def _length_penalty_tokens(trace: vf.Trace, subagent_token_weight: float) -> tuple[float, float]:
-    """The output and new input tokens GRPO's length penalty weighs."""
-    output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
-    return output + subagent_token_weight * subagent_output, input + subagent_token_weight * subagent_input
+    """The output and new input tokens the length penalty weighs."""
+    length = length_tokens(trace)
+    return (
+        length.output + subagent_token_weight * length.subagent_output,
+        length.input + subagent_token_weight * length.subagent_input,
+    )
 
 
 def _score(algo, group: list[vf.Episode], shaping: RewardShaping | None = None) -> list[EpisodeHead]:
@@ -267,8 +270,8 @@ def _cost_shaped(group: list[vf.Episode], weight: float, w_out: float, w_in: flo
     """Each rollout's reward minus its own clipped cost: weight per weighted token."""
     shaped = []
     for episode in group:
-        output, input, subagent_output, subagent_input = length_penalty_tokens(episode.traces[0])
-        cost = w_out * (output + subagent_output) + w_in * (input + subagent_input)
+        length = length_tokens(episode.traces[0])
+        cost = w_out * (length.output + length.subagent_output) + w_in * (length.input + length.subagent_input)
         shaped.append(episode.traces[0].reward - min(1.0, weight * cost))
     return shaped
 
@@ -277,8 +280,8 @@ def test_cost_penalty_charges_each_rollout_its_own_cost():
     def group():
         return [_make_episode(1.0, 10), _make_episode(1.0, 40), _make_episode(0.0, 10), _make_episode(0.0, 40)]
 
-    lengths = [length_penalty_tokens(episode.traces[0]) for episode in group()]
-    assert lengths[0][0] < lengths[1][0] and lengths[0] == lengths[2] and lengths[1] == lengths[3]
+    lengths = [length_tokens(episode.traces[0]) for episode in group()]
+    assert lengths[0].output < lengths[1].output and lengths[0] == lengths[2] and lengths[1] == lengths[3]
     cfg = CostLengthPenaltyConfig(weight=5e-3, num_output_tokens_weight=1.0, num_input_tokens_weight=0.25)
     shaped = _cost_shaped(group(), 5e-3, 1.0, 0.25)
     # solved and failed rollouts pay the same for the same length: no pass-rate scaling, no correctness gating

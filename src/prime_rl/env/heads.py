@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import verifiers.v1 as vf
 from pydantic import BaseModel, Field, PrivateAttr
-from verifiers.v1.trace import Error, RunInfo, Timing
+from verifiers.v1.trace import Error, RunInfo, Timing, min_new_input_tokens
 from verifiers.v1.types import Usage
 
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNLABELED
@@ -37,7 +37,7 @@ class TaskHead(BaseModel):
 
 class LengthTokens(BaseModel):
     """Model-generated and new input tokens on the trace's trainable branches, counted once
-    per call, split by whether a sub-agent made the call (GRPO's length penalty)."""
+    per call, split by whether a sub-agent made the call (the ``length_penalty`` shaping term)."""
 
     output: float = 0.0
     input: float = 0.0
@@ -183,14 +183,50 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     return counts
 
 
+def length_tokens(trace: vf.Trace) -> LengthTokens:
+    """The trace's output and new input tokens on trainable branches, counted once per call."""
+    subagents: set[int] = set()
+    successors: dict[int, list[int]] = {}
+    for node_id, node in enumerate(trace.nodes):
+        for link in node.semantic_parents:
+            if link.type == "subagent_call":
+                subagents.add(node_id)
+            # Return, cancel, and message edges cross agent boundaries.
+            if link.type in {"subagent_call", "continuation", "compaction_attempt", "compaction"}:
+                successors.setdefault(link.node, []).append(node_id)
+    pending = list(subagents)
+    while pending:
+        for child in successors.get(pending.pop(), []):
+            if child not in subagents:
+                subagents.add(child)
+                pending.append(child)
+
+    output = input = subagent_output = subagent_input = 0.0
+    seen: set[int] = set()
+    for branch in trace.branches:
+        if not branch.trainable:
+            continue
+        # Count increments before weighting: a discounted predecessor still
+        # contributes its full history to the next call's prompt.
+        for call, increment in min_new_input_tokens(branch.calls):
+            if id(call) in seen:
+                continue
+            seen.add(id(call))
+            if call.node in subagents:
+                subagent_output += call.usage.completion_tokens
+                subagent_input += increment
+            else:
+                output += call.usage.completion_tokens
+                input += increment
+    return LengthTokens(output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input)
+
+
 def trace_head(trace: vf.Trace) -> TraceHead:
     from prime_rl.orchestrator.algo.routing import trainable_nodes
-    from prime_rl.orchestrator.reward_shaping import length_penalty_tokens
     from prime_rl.orchestrator.trajectories import trainable_token_layout
 
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
-    output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
     info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
     return TraceHead(
         id=trace.id,
@@ -219,9 +255,7 @@ def trace_head(trace: vf.Trace) -> TraceHead:
         trainable_turns=sum(node.sampled for node in on_trainable_branch.values()),
         trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
         token_layout=trainable_token_layout(trace),
-        length_tokens=LengthTokens(
-            output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
-        ),
+        length_tokens=length_tokens(trace),
         versions=_versions(trace),
     )
 

@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.reward_shaping import (
     CostLengthPenaltyConfig,
@@ -17,8 +16,6 @@ from prime_rl.configs.reward_shaping import (
 from prime_rl.orchestrator.credit import record_shaped_reward
 
 if TYPE_CHECKING:
-    import verifiers.v1 as vf
-
     from prime_rl.configs.reward_shaping import RewardShapingConfig
     from prime_rl.env.heads import TraceHead
 
@@ -47,45 +44,6 @@ class RewardShaping:
 ShapingTerm = Callable[[Any, list["TraceHead"], np.ndarray], "np.ndarray | None"]
 """A term's delta to a cohort's rewards, from the term's config, the cohort's traces and their
 task rewards. None adds nothing."""
-
-
-def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
-    """Output and new input tokens on trainable branches, counted once per call: those of
-    the main agent's calls, then those of sub-agent calls."""
-    subagents: set[int] = set()
-    successors: dict[int, list[int]] = {}
-    for node_id, node in enumerate(trace.nodes):
-        for link in node.semantic_parents:
-            if link.type == "subagent_call":
-                subagents.add(node_id)
-            # Return, cancel, and message edges cross agent boundaries.
-            if link.type in {"subagent_call", "continuation", "compaction_attempt", "compaction"}:
-                successors.setdefault(link.node, []).append(node_id)
-    pending = list(subagents)
-    while pending:
-        for child in successors.get(pending.pop(), []):
-            if child not in subagents:
-                subagents.add(child)
-                pending.append(child)
-
-    output = input = subagent_output = subagent_input = 0.0
-    seen: set[int] = set()
-    for branch in trace.branches:
-        if not branch.trainable:
-            continue
-        # Count increments before weighting: a discounted predecessor still
-        # contributes its full history to the next call's prompt.
-        for call, increment in min_new_input_tokens(branch.calls):
-            if id(call) in seen:
-                continue
-            seen.add(id(call))
-            if call.node in subagents:
-                subagent_output += call.usage.completion_tokens
-                subagent_input += increment
-            else:
-                output += call.usage.completion_tokens
-                input += increment
-    return output, input, subagent_output, subagent_input
 
 
 def length_penalty(
