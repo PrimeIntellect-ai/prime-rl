@@ -2,7 +2,7 @@
 # H200, cp 4 peaked at 56.5 GiB allocated on fake 256k samples and 60 GiB on ScaleSWE, so this uses
 # cp 8 (52.2 GiB reserved on H200) for headroom.
 #
-#   uv run rl @ recipes/muse-glimmer-30b/rl.toml @ recipes/muse-glimmer-30b/gpu/h100.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/muse-glimmer-30b/rl.toml @ recipes/muse-glimmer-30b/gpu/h100.toml @ recipes/data/rl/math.toml
 
 [deployment]
 type = "multi_node"

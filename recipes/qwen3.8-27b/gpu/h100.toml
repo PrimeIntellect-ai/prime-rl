@@ -2,7 +2,7 @@
 # H200, cp 8 without activation offloading peaked at 59.7 GiB allocated, so this keeps cp 8 with the
 # default activation offloading.
 #
-#   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h100.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/h100.toml @ recipes/data/rl/math.toml
 
 [deployment]
 type = "multi_node"

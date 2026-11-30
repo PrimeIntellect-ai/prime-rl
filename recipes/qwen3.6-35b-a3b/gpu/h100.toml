@@ -1,9 +1,9 @@
 # H100 80GB overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. The H200
 # layout (cp 4, no activation offloading) peaks at 87 GiB, so this one uses cp 8 with the default
-# activation offloading. Math RL (data/math.toml, 5 steps, Model Factory): 61.9 GiB peak allocated,
+# activation offloading. Math RL (data/rl/math.toml, 5 steps, Model Factory): 61.9 GiB peak allocated,
 # 16-18.5k tok/s (2.0-2.3k per GPU), steady steps of 12-29 min with the trainer waiting 45-75% of each.
 #
-#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h100.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h100.toml @ recipes/data/rl/math.toml
 
 [deployment]
 type = "multi_node"

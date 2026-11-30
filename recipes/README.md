@@ -11,13 +11,14 @@ The layered RL recipes have three layers:
 2. `<model>/gpu/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB; its header gives the node counts): trainer nodes and parallelism, fit to one
    262144-token sample per micro batch, and one inference node per trainer node. The trainer keeps
    the defaults: optimizer offload, full activation checkpointing and activation offloading.
-3. `data/`: one representative data overlay per domain, updated as models get stronger: `swe.toml`
+3. `data/rl/`: one representative data overlay per domain, updated as models get stronger: `swe.toml`
    (ScaleSWE with the bash harness, bash + edit tools, eval on SWE-bench Verified), `tool-use.toml`
    (general-agent tiers 3-4 with native tool calls, eval on 128 held-out tasks) and `math.toml`
-   (INTELLECT-3 math, eval on AIME 2025, for functional tests).
+   (INTELLECT-3 math, eval on AIME 2025, for functional tests). `data/sft/` holds the SFT data
+   overlays (see [SFT](#sft)).
 
 ```bash
-uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/data/swe.toml \
+uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/data/rl/swe.toml \
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
@@ -72,7 +73,7 @@ These configs run without overlays. Each header or README gives its launch comma
 
 ## ScaleSWE RL
 
-Real weights, `data/swe.toml` (batch 128, group 8), steady steps after warm-up:
+Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-up:
 
 | Model | Trainer + inference | Step time | Trainer waiting | Decode per inference node | Peak allocated | Mismatch KL |
 |---|---|---|---|---|---|---|
@@ -115,10 +116,10 @@ Inkling 2 Small (TP8 + EP, online FP8 experts, 32k window, one node, synthetic a
 ## SFT
 
 Each model also has an `sft.toml` (its trainer setup from `gpu/h200.toml` and sequence length from
-`rl.toml`) for SFT on `PrimeIntellect/INTELLECT-3-SFT-10K` (math split) with `data/sft.toml`:
+`rl.toml`) for SFT on `PrimeIntellect/INTELLECT-3-SFT-10K` (math split) with `data/sft/math.toml`:
 
 ```bash
-uv run sft @ recipes/<model>/sft.toml @ recipes/data/sft.toml --slurm.partition <partition> --output-dir <shared-dir>
+uv run sft @ recipes/<model>/sft.toml @ recipes/data/sft/math.toml --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
 The SFT configs are not tested; they reuse the trainer setups fitted for RL. DeepSeek-V4-Flash is the

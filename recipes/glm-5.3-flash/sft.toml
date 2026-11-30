@@ -1,7 +1,7 @@
 # SFT for glm-5.3-flash: the model and the trainer setup of gpu/h200.toml (its trainer nodes,
 # parallelism, offload and precision), with the sequence length of rl.toml. Not tested as SFT.
 #
-#   uv run sft @ recipes/glm-5.3-flash/sft.toml @ recipes/data/sft.toml
+#   uv run sft @ recipes/glm-5.3-flash/sft.toml @ recipes/data/sft/math.toml
 
 [model]
 name = "zai-org/GLM-5.3-Flash-BF16"

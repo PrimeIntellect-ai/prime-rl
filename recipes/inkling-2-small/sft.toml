@@ -1,7 +1,7 @@
 # SFT for inkling-2-small: the model and the trainer setup of gpu/h200.toml (its trainer nodes,
 # parallelism, offload and precision), with the sequence length of rl.toml. Not tested as SFT.
 #
-#   uv run sft @ recipes/inkling-2-small/sft.toml @ recipes/data/sft.toml
+#   uv run sft @ recipes/inkling-2-small/sft.toml @ recipes/data/sft/math.toml
 
 [model]
 name = "PrimeIntellect/Inkling-2-Small-bf16"
