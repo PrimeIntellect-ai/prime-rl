@@ -487,6 +487,21 @@ def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedToken
     return tokenizer
 
 
+def _even_expert_shard_placement(parameter: nn.Parameter, shard_size: int) -> Shard | None:
+    """Shard an expert parameter on its last dimension that splits evenly when its local experts do not.
+
+    FSDP shards dim 0 in ``torch.chunk`` sizes, so e.g. 32 local experts over 6 ranks shard 6/6/6/6/6/2 and five of
+    the six ranks hold 12.5% more than an even share, on the GPU and in the CPU offload alike.
+    """
+    local_shape = parameter.to_local().shape
+    if local_shape[0] % shard_size == 0:
+        return None
+    for dim in reversed(range(1, len(local_shape))):
+        if local_shape[dim] % shard_size == 0:
+            return Shard(dim)
+    return None
+
+
 def _expert_shard_placement_fn(
     experts: nn.Module,
     expert_mesh_info: FSDPMeshInfo,
@@ -498,6 +513,8 @@ def _expert_shard_placement_fn(
     def placement_fn(parameter: nn.Parameter) -> ShardPlacementResult | Shard | None:
         placement = shard_placement_fn(parameter)
         if parameter in expert_params:
+            if placement is None:
+                placement = _even_expert_shard_placement(parameter, expert_mesh_info.shard_mesh_size)
             return ShardPlacementResult(placement=placement, mesh_info=expert_mesh_info)
         return placement
 

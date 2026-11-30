@@ -193,6 +193,8 @@ State-only optimizer offload is enabled by default (`model.offload = "optimizer"
 
 With Muon, the optimizer step runs after backward instead, so gradient clipping stays available. A Muon matrix takes 10 bytes per parameter of host RAM: each micro-batch's gradient goes straight into the FP32 momentum, next to the FP32 master and a BF16 sum of the step's gradients for the Nesterov term and clipping (a clipped step corrects the momentum with that BF16 sum). Only the BF16 Newton-Schulz inputs and updates cross PCIe. The non-matrix parameters (embeddings, norms) take AdamW's 16 bytes.
 
+With expert parallelism, FSDP shards each rank's experts over the remaining data-parallel ranks. When the expert count does not divide evenly (e.g. 32 experts over 6 ranks would shard 6/6/6/6/6/2), the expert weights are sharded on their last dimension that does, so every rank holds an even share on the GPU and in the CPU offload.
+
 ### Muon
 
 `optim.type = "muon"` updates matrices with the orthogonalized (Newton-Schulz) Nesterov momentum and the remaining parameters with AdamW. Orthogonalization needs whole matrices, and the optimizer gets them without any setting:
