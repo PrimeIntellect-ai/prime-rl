@@ -11,7 +11,7 @@ import json
 import math
 import random
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -119,9 +119,16 @@ def _collect_cleanup(
 class PrefixReplayPool:
     """Manages the 1-step ``t -> t + 1`` prefix replay lifecycle."""
 
-    def __init__(self, config: PrefixReplayConfig, seed: int = 42) -> None:
+    def __init__(
+        self,
+        config: PrefixReplayConfig,
+        seed: int = 42,
+        *,
+        on_snapshots_seen: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> None:
         self.config = config
         self._rng = random.Random(seed)
+        self._on_snapshots_seen = on_snapshots_seen
         self._staged: dict[tuple[str, str], _Candidate] = {}
         self._queued: deque[SelectedFork] = deque()
         self._in_use: dict[str, SelectedFork] = {}
@@ -132,6 +139,8 @@ class PrefixReplayPool:
         self._last_backfilled = 0
         self._dispatched_this_step = 0
         self._last_dispatched = 0
+        self._snapshots_emitted_this_step = 0
+        self._last_snapshots_emitted = 0
         self._last_pruned = 0
 
     @property
@@ -167,6 +176,8 @@ class PrefixReplayPool:
 
         if not all_fps:
             return
+
+        self._register_emitted_snapshots(all_fps)
 
         depth = max((_episode_fork_depth(ep) for ep in group), default=0)
         mean_reward = sum(_episode_reward(ep) for ep in group) / len(group)
@@ -210,6 +221,8 @@ class PrefixReplayPool:
         self._last_backfilled = 0
         self._last_dispatched = self._dispatched_this_step
         self._dispatched_this_step = 0
+        self._last_snapshots_emitted = self._snapshots_emitted_this_step
+        self._snapshots_emitted_this_step = 0
 
         if not self.enabled or not staged or num_groups <= 0:
             for c in staged:
@@ -254,10 +267,41 @@ class PrefixReplayPool:
         self._last_backfilled = len(chosen_zeros)
         return self.drain_cleanup()
 
+    def _register_emitted_snapshots(self, fork_points: list[ForkPoint]) -> None:
+        unique_snaps: dict[str, dict[str, Any]] = {}
+        for fp in fork_points:
+            if fp.snapshot is not None:
+                unique_snaps[_snapshot_key(fp.snapshot)] = fp.snapshot
+        if not unique_snaps:
+            return
+        self._snapshots_emitted_this_step += len(unique_snaps)
+        if self._on_snapshots_seen is not None:
+            ledger_snaps = [s for s in unique_snaps.values() if isinstance(s, dict) and "id" in s]
+            if ledger_snaps:
+                self._on_snapshots_seen(ledger_snaps)
+
+    def live_snapshot_ids(self) -> set[str]:
+        """Snapshot IDs currently needed by staged, queued, or in-flight prefix-replay forks."""
+        ids: set[str] = set()
+
+        def _add(fp: ForkPoint) -> None:
+            if isinstance(fp.snapshot, dict) and "id" in fp.snapshot:
+                ids.add(fp.snapshot["id"])
+
+        for c in self._staged.values():
+            for fp in c.all_fork_points:
+                _add(fp)
+        for f in self._queued:
+            _add(f.fork_point)
+        for f in self._in_use.values():
+            _add(f.fork_point)
+        return ids
+
     def discard_group_fork_points(self, env_name: str, group: list[EpisodeHead]) -> None:
         """Queue any fork-point artifacts emitted by a group for cleanup without staging it."""
         fps = [fp for ep in group for t in ep.traces for fp in extract_fork_points(t.info)]
         if fps:
+            self._register_emitted_snapshots(fps)
             self._pending_cleanup.append((env_name, fps))
 
     def pop_next(self) -> SelectedFork | None:
@@ -331,6 +375,7 @@ class PrefixReplayPool:
             "prefix_replay/selected": float(self._last_selected),
             "prefix_replay/backfilled": float(self._last_backfilled),
             "prefix_replay/dispatched": float(self._last_dispatched),
+            "prefix_replay/snapshots_emitted": float(self._last_snapshots_emitted),
             "prefix_replay/pruned_checkpoints": float(self._last_pruned),
             "prefix_replay/in_use": float(len(self._in_use)),
         }

@@ -210,7 +210,8 @@ class Orchestrator:
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
-        self.prefix_replay = PrefixReplayPool(self.config.prefix_replay)
+        on_snapshots_seen = self.ckpt_manager.snapshots.orphan if self.ckpt_manager is not None else None
+        self.prefix_replay = PrefixReplayPool(self.config.prefix_replay, on_snapshots_seen=on_snapshots_seen)
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
@@ -1405,17 +1406,27 @@ class Orchestrator:
         await self.sweep_snapshots()
 
     async def cleanup_prefix_replay(self, items: list[CleanupItem]) -> None:
-        """Unlink local restore files and discard sandbox snapshots no longer needed by prefix replay."""
+        """Unlink confined restore files and discard sandbox snapshots no longer needed by prefix replay."""
+        run_root = os.path.realpath(self.config.output_dir)
+        ledger = self.ckpt_manager.snapshots if self.ckpt_manager is not None else None
         for item in items:
             for path in item.restore_paths:
+                resolved = os.path.realpath(path)
+                if not resolved.startswith(run_root + os.sep):
+                    get_logger().warning(
+                        f"Refusing to remove prefix-replay restore file outside output_dir ({run_root}): {path!r}"
+                    )
+                    continue
                 try:
-                    Path(path).unlink(missing_ok=True)
+                    Path(resolved).unlink(missing_ok=True)
                 except OSError as exc:
                     get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
             if item.snapshots and self.train_envs is not None:
                 try:
                     env = self.train_envs.get(item.env_name)
-                    await env.discard(item.snapshots)
+                    deleted = await env.discard(item.snapshots)
+                    if ledger is not None and deleted:
+                        ledger.mark_deleted(set(deleted))
                 except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not interrupt training
                     get_logger().warning(
                         f"Failed to discard {len(item.snapshots)} prefix-replay snapshot(s) for {item.env_name}: {exc!r}"
@@ -1443,7 +1454,10 @@ class Orchestrator:
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
         try:
-            deleted = await ledger.sweep(self.ckpt_manager.ckpt_dir, next(iter(self.train_envs)).discard, kept)
+            held_ids = None if final else self.prefix_replay.live_snapshot_ids()
+            deleted = await ledger.sweep(
+                self.ckpt_manager.ckpt_dir, next(iter(self.train_envs)).discard, kept, held_ids=held_ids
+            )
         except Exception as error:  # noqa: BLE001 - the snapshots stay in the ledger
             get_logger().warning(f"Deleting unused rollout snapshots failed: {error!r}")
             return

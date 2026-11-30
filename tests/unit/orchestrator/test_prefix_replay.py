@@ -589,3 +589,198 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     assert picked is not None
     assert picked.task.key == "k1"
     assert picked.fork_point.snapshot == {"id": "s-resumed-fresh"}
+
+
+def test_fork_point_acknowledgement_scope():
+    from prime_rl.env.fork import acknowledge_fork_point, fork_point_scope, is_fork_point_acknowledged
+
+    assert not is_fork_point_acknowledged()
+    fp = ForkPoint(messages=[{"role": "user", "content": "hi"}], prefix_nodes=1)
+    with fork_point_scope(fp):
+        assert not is_fork_point_acknowledged()
+        acknowledge_fork_point()
+        assert is_fork_point_acknowledged()
+    # Scope exit resets the flag.
+    assert not is_fork_point_acknowledged()
+
+
+@pytest.mark.asyncio
+async def test_worker_requires_fork_acknowledgement_without_restore_path():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.fork import FORK_APPLIED_KEY, acknowledge_fork_point
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker
+
+    async def _run_with_mode(mode: str) -> vf.Episode:
+        trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
+        ep = vf.Episode(
+            id="ep-1",
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[trace],
+            reward=1.0,
+        )
+        dummy_slot = SimpleNamespace(traces=[])
+
+        async def _run_slot(slot, ctx, gate, on_trace=None):
+            if mode == "ack_fn":
+                acknowledge_fork_point()
+            elif mode == "ack_info":
+                ep.traces[0].info[FORK_APPLIED_KEY] = True
+            return ep
+
+        worker = EnvWorker.__new__(EnvWorker)
+        worker._build_task = lambda task_data: _make_task("k0")
+        worker.env = SimpleNamespace(
+            slots=lambda task: (dummy_slot,),
+            run_slot=_run_slot,
+        )
+        worker._gate = None
+        worker._slots = {}
+        worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+        fp = ForkPoint(messages=[{"role": "user", "content": "check"}], prefix_nodes=1, tag="reflection")
+        req = RunRequest(
+            task_data={},
+            client=EvalClientConfig(),
+            model="test-model",
+            sampling=SamplingConfig(),
+            env_name="test_env",
+            group_id="g1",
+            fork_point=fp.model_dump(mode="json"),
+        )
+        await worker._run(req, b"client-1", b"req-1")
+        return ep
+
+    ep_unack = await _run_with_mode("none")
+    assert FORK_DEPTH_KEY not in ep_unack.traces[0].info
+    assert np.all(ep_unack.traces[0].nodes[0].mask)
+    assert ep_unack.traces[0].nodes[0].sampled is True
+
+    ep_ack_fn = await _run_with_mode("ack_fn")
+    assert ep_ack_fn.traces[0].info[FORK_DEPTH_KEY] == 1
+    assert not np.any(ep_ack_fn.traces[0].nodes[0].mask)
+    assert ep_ack_fn.traces[0].nodes[0].sampled is False
+    assert np.all(ep_ack_fn.traces[0].nodes[1].mask)
+
+    ep_ack_info = await _run_with_mode("ack_info")
+    assert ep_ack_info.traces[0].info[FORK_DEPTH_KEY] == 1
+    assert not np.any(ep_ack_info.traces[0].nodes[0].mask)
+    assert ep_ack_info.traces[0].nodes[0].sampled is False
+    assert np.all(ep_ack_info.traces[0].nodes[1].mask)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_prefix_replay_confines_restore_paths_and_updates_ledger(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+    from prime_rl.orchestrator.orchestrator import Orchestrator
+    from prime_rl.orchestrator.prefix_replay import CleanupItem
+
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+    inside = out_dir / "ep.restore"
+    inside.write_text("ok")
+
+    outside = tmp_path / "outside.restore"
+    outside.write_text("do-not-delete")
+
+    escape_link = out_dir / "escape.restore"
+    escape_link.symlink_to(outside)
+
+    ledger = SnapshotLedger(tmp_path / "ckpt" / "snapshots.json")
+    ledger.orphan([{"id": "s-ok"}, {"id": "s-fail"}])
+
+    env_mock = SimpleNamespace(discard=AsyncMock(return_value=["s-ok"]))
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.config = SimpleNamespace(output_dir=out_dir)
+    orch.ckpt_manager = SimpleNamespace(snapshots=ledger)
+    orch.train_envs = SimpleNamespace(get=lambda name: env_mock)
+
+    await orch.cleanup_prefix_replay(
+        [
+            CleanupItem(
+                env_name="test_env",
+                snapshots=[{"id": "s-ok"}, {"id": "s-fail"}],
+                restore_paths=[str(inside), str(outside), str(escape_link)],
+            )
+        ]
+    )
+
+    assert not inside.exists()
+    assert outside.exists()
+    assert escape_link.exists()
+    # s-ok removed from ledger.orphans; s-fail retained for next sweep.
+    assert [s["id"] for s in ledger.orphans] == ["s-fail"]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_protects_live_prefix_replay_snapshots_and_sweeps_after_crash(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+
+    pool = PrefixReplayPool(
+        PrefixReplayConfig(ratio=0.5),
+        seed=0,
+        on_snapshots_seen=ledger.orphan,
+    )
+    fp_live = ForkPoint(snapshot={"id": "s-live"})
+    fp_discarded = ForkPoint(snapshot={"id": "s-discarded"})
+
+    # Mixed group -> staged; all-1 group -> immediately queued for cleanup.
+    pool.record_group(
+        "test_env",
+        _make_task("k0"),
+        2,
+        [
+            _make_episode("test_env", "g0", 1.0, [fp_live], ep_id="e0"),
+            _make_episode("test_env", "g0", 0.0, [], ep_id="e1"),
+        ],
+    )
+    pool.record_group(
+        "test_env",
+        _make_task("k1"),
+        2,
+        [
+            _make_episode("test_env", "g1", 1.0, [fp_discarded], ep_id="e2"),
+            _make_episode("test_env", "g1", 1.0, [], ep_id="e3"),
+        ],
+    )
+
+    assert pool.live_snapshot_ids() == {"s-live"}
+    assert {s["id"] for s in ledger.orphans} == {"s-live", "s-discarded"}
+
+    # Sweep with live held_ids deletes s-discarded while preserving s-live in orphans.
+    deleted_ids: list[str] = []
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        ids = [s["id"] for s in snaps]
+        deleted_ids.extend(ids)
+        return ids
+
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids=pool.live_snapshot_ids())
+    assert n == 1
+    assert deleted_ids == ["s-discarded"]
+    assert [s["id"] for s in ledger.orphans] == ["s-live"]
+
+    # Advance step snapshots the emitted count metric.
+    pool.advance_step(step=1, num_groups=2)
+    assert pool.metrics()["prefix_replay/snapshots_emitted"] == 2.0
+    assert pool.live_snapshot_ids() == {"s-live"}
+
+    # Simulate crash + resume: reloaded ledger with empty held_ids sweeps s-live.
+    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
+    deleted_ids.clear()
+    n2 = await reloaded.sweep(ckpt_dir, _discard, held_ids=set())
+    assert n2 == 1
+    assert deleted_ids == ["s-live"]
+    assert reloaded.orphans == []

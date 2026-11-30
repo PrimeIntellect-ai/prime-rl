@@ -26,7 +26,14 @@ from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.env.encoding import pack
-from prime_rl.env.fork import FORK_DEPTH_KEY, ForkPoint, fork_point_scope, mask_prefix_nodes
+from prime_rl.env.fork import (
+    FORK_APPLIED_KEY,
+    FORK_DEPTH_KEY,
+    ForkPoint,
+    fork_point_scope,
+    is_fork_point_acknowledged,
+    mask_prefix_nodes,
+)
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -328,13 +335,25 @@ class EnvWorker:
         self._slots[request_id.decode()] = slot
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
+                fork_acknowledged = restored is not None
                 with fork_point_scope(fork_point):
                     episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
-                if prefix_nodes > 0:
-                    mask_prefix_nodes(episode, prefix_nodes, trace_id=restored_trace_id)
+                    if fork_point is not None and not fork_acknowledged:
+                        fork_acknowledged = is_fork_point_acknowledged() or any(
+                            bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
+                        )
                 if fork_point is not None:
-                    for trace in episode.traces:
-                        trace.info[FORK_DEPTH_KEY] = 1
+                    if fork_acknowledged:
+                        if prefix_nodes > 0:
+                            mask_prefix_nodes(episode, prefix_nodes, trace_id=restored_trace_id)
+                        for trace in episode.traces:
+                            trace.info[FORK_DEPTH_KEY] = 1
+                    else:
+                        get_logger().warning(
+                            f"Fork point dispatched without restore_path for env={req.env_name!r} was not "
+                            "acknowledged via acknowledge_fork_point() or trace.info[FORK_APPLIED_KEY]; "
+                            "skipping prefix masking and fork-depth stamp."
+                        )
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the

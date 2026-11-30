@@ -499,12 +499,16 @@ class SpeculativeDecodingConfig(BaseConfig):
 
 class PrefixReplayConfig(BaseConfig):
     ratio: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
-    """Fraction of each step's task groups to fork from previous-step rollouts that emitted a fork point.
-    ``0.0`` disables prefix replay."""
+    """Target fraction of each step's task groups to fork from previous-step rollouts that emitted
+    a fork point (``0.0`` disables prefix replay). Under async pipelining (``max_async_level > 0``),
+    tasks drawn ahead before step ``t`` ships cannot use step-``t`` forks, so effective
+    ``prefix_replay/dispatched`` can be lower than ``prefix_replay/selected``."""
 
     fork_tag: str | None = None
     """Optional fork-point tag filter (e.g. ``"post_compaction"`` or ``"end_of_rollout"``).
-    When ``None``, any emitted fork point is eligible."""
+    When ``None``, any emitted fork point is eligible. Environments should take sandbox snapshots
+    only at tagged fork points to keep snapshot overhead proportional to
+    ``prefix_replay/snapshots_emitted``."""
 
 
 class OrchestratorConfig(BaseConfig):

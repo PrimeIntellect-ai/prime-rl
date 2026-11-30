@@ -28,7 +28,11 @@ FORK_POINTS_KEY = "prime_rl.fork_points"
 FORK_DEPTH_KEY = "prime_rl.fork_depth"
 """Key in ``Trace.info`` recording how many times a trace was forked (0 = fresh)."""
 
+FORK_APPLIED_KEY = "prime_rl.fork_applied"
+"""Optional boolean key in ``Trace.info`` acknowledging a message-only fork was consumed."""
+
 _current_fork_point: ContextVar[ForkPoint | None] = ContextVar("prime_rl_current_fork_point", default=None)
+_fork_point_acknowledged: ContextVar[bool] = ContextVar("prime_rl_fork_point_acknowledged", default=False)
 
 
 class ForkPoint(BaseModel):
@@ -73,14 +77,31 @@ def current_fork_point() -> ForkPoint | None:
     return _current_fork_point.get()
 
 
+def acknowledge_fork_point() -> None:
+    """Mark the active message-only :class:`ForkPoint` as consumed by the environment/harness.
+
+    Required when a fork point has no ``restore_path`` so the worker knows the env
+    rebuilt the prefix before applying :func:`mask_prefix_nodes` and stamping
+    ``FORK_DEPTH_KEY``. Envs may alternatively set ``trace.info[FORK_APPLIED_KEY] = True``.
+    """
+    _fork_point_acknowledged.set(True)
+
+
+def is_fork_point_acknowledged() -> bool:
+    """Whether the active rollout acknowledged consuming its :class:`ForkPoint`."""
+    return _fork_point_acknowledged.get()
+
+
 @contextmanager
 def fork_point_scope(fork_point: ForkPoint | None) -> Iterator[None]:
     """Bind ``fork_point`` for the duration of a forked rollout."""
-    token = _current_fork_point.set(fork_point)
+    fp_token = _current_fork_point.set(fork_point)
+    ack_token = _fork_point_acknowledged.set(False)
     try:
         yield
     finally:
-        _current_fork_point.reset(token)
+        _current_fork_point.reset(fp_token)
+        _fork_point_acknowledged.reset(ack_token)
 
 
 def mask_prefix_nodes(episode: vf.Episode, prefix_nodes: int, *, trace_id: str | None = None) -> None:
