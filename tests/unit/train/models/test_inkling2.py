@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from torch.nn.attention.flex_attention import AuxOutput
+from torch.nn.attention.flex_attention import AuxOutput, create_block_mask
 from transformers import AutoConfig
 
 from prime_rl.trainer.models import custom_causal_lm_from_config
@@ -575,3 +575,55 @@ def test_convert_release_to_bf16(tmp_path, monkeypatch):
     (release / "hf_quant_config.json").write_text(json.dumps(quant_config))
     with pytest.raises(ValueError, match="disagree"):
         convert(release, tmp_path / "other")
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "sliding_window"),
+    [([9, 1, 3, 12], 8), ([150, 70, 200], 128)],
+    ids=["short_packed", "multi_block_packed"],
+)
+def test_build_block_masks_matches_create_block_mask(seq_lens, sliding_window, monkeypatch):
+    cu_seqlens = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32)
+    doc_ids = modeling_inkling2._doc_ids_from_cu_seqlens(cu_seqlens, sum(seq_lens))
+    B, S = doc_ids.shape
+
+    def _fail_if_compiled(*args, **kwargs):
+        raise AssertionError("_build_block_masks should stay eager on CPU")
+
+    assert modeling_inkling2._compiled_create_block_mask is not create_block_mask
+    monkeypatch.setattr(modeling_inkling2, "_compiled_create_block_mask", _fail_if_compiled)
+    masks = modeling_inkling2._build_block_masks(doc_ids, sliding_window)
+    assert set(masks) == {"sliding", "full"}
+
+    b_idx = torch.arange(B)[:, None, None, None]
+    h_idx = torch.zeros((1, 1, 1, 1), dtype=torch.long)
+    q_idx = torch.arange(S)[None, None, :, None]
+    kv_idx = torch.arange(S)[None, None, None, :]
+
+    for key, window in (("sliding", sliding_window), ("full", None)):
+
+        def ref_mask_mod(b, h, q, kv, _window=window):
+            same_doc = doc_ids[b, q] == doc_ids[b, kv]
+            causal = q >= kv
+            if _window is None:
+                return same_doc & causal
+            return same_doc & causal & ((q - kv) < _window)
+
+        expected = create_block_mask(ref_mask_mod, B, None, S, S, device=doc_ids.device)
+        actual = masks[key]
+        assert torch.equal(actual.mask_mod(b_idx, h_idx, q_idx, kv_idx), expected.mask_mod(b_idx, h_idx, q_idx, kv_idx))
+        for attr in (
+            "kv_num_blocks",
+            "kv_indices",
+            "full_kv_num_blocks",
+            "full_kv_indices",
+            "q_num_blocks",
+            "q_indices",
+            "full_q_num_blocks",
+            "full_q_indices",
+        ):
+            act_val, exp_val = getattr(actual, attr), getattr(expected, attr)
+            if exp_val is None:
+                assert act_val is None, f"{key}.{attr}"
+            else:
+                assert act_val is not None and torch.equal(act_val, exp_val), f"{key}.{attr}"

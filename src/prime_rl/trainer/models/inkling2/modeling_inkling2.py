@@ -48,6 +48,10 @@ from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 # 8-KV-head attention with the relative-bias score_mod. Shapes are static (padding to seq_len).
 flex_attention = torch.compile(_flex_attention, dynamic=False)
 
+# Compile once at module level so Inductor fuses mask_mod into block-sparse kernels on CUDA
+# instead of materializing a dense [B, 1, S, S] mask (avoids deprecated _compile=True).
+_compiled_create_block_mask = torch.compile(create_block_mask)
+
 
 class Inkling2UnweightedRMSNorm(nn.Module):
     def __init__(self, eps: float = 1e-6):
@@ -462,6 +466,8 @@ def _build_block_masks(
     sliding_window: int | None,
 ) -> dict[str, BlockMask]:
     B, S = doc_ids.shape
+    # Keep CPU eager to avoid Inductor C++ compilation overhead in unit tests.
+    builder = _compiled_create_block_mask if doc_ids.is_cuda else create_block_mask
 
     def make(window: int | None):
         def mask_mod(b, h, q_idx, kv_idx):
@@ -472,10 +478,9 @@ def _build_block_masks(
             return same_doc & causal & ((q_idx - kv_idx) < window)
 
         # The mask is head-independent (the head-dependent relative bias lives in
-        # score_mod), so build it once for a single head: the dense [B, S, S]
-        # intermediate and its int64 copy stay O(S^2) instead of O(H * S^2), and
-        # flex_attention broadcasts the BlockMask over the query heads.
-        return create_block_mask(mask_mod, B, None, S, S, device=doc_ids.device)
+        # score_mod), so build it once for a single head and let flex_attention
+        # broadcast the BlockMask over the query heads.
+        return builder(mask_mod, B, None, S, S, device=doc_ids.device)
 
     return {"sliding": make(sliding_window), "full": make(None)}
 
