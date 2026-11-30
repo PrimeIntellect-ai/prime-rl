@@ -744,6 +744,37 @@ def test_env_algo_inherits_the_group_algo():
     assert [env.algo.type for env in reloaded.train.source] == ["grpo", "echo", "echo"]
 
 
+def test_train_sources_resolve_additive_reward_shaping():
+    raw = {
+        "algo": {"length_penalty": {"num_output_tokens_weight": 0.3}},
+        "source": [
+            {"name": "inherit", "env": {"taskset": {"id": "reverse-text"}}},
+            {"name": "off", "env": {"taskset": {"id": "reverse-text"}}, "reward_shaping": []},
+            {
+                "name": "override",
+                "env": {"taskset": {"id": "reverse-text"}},
+                "algo": {"length_penalty": {"num_output_tokens_weight": 0.2}},
+            },
+        ],
+    }
+    config = TrainConfig.model_validate(raw)
+    inherited, off, override = config.source
+    assert inherited.resolved_reward_shaping[0].penalty.num_output_tokens_weight == 0.3
+    assert off.resolved_reward_shaping == ()
+    assert override.resolved_reward_shaping[0].penalty.num_output_tokens_weight == 0.2
+
+    terms = [{"type": "length_penalty", "penalty": {"type": "cost", "weight": 0.1}}]
+    config = TrainConfig.model_validate({**raw, "reward_shaping": terms})
+    inherited, off, override = config.source
+    assert isinstance(inherited.resolved_reward_shaping[0].penalty, CostLengthPenaltyConfig)
+    assert off.resolved_reward_shaping == ()
+    assert override.resolved_reward_shaping == inherited.resolved_reward_shaping
+    assert TrainConfig.model_validate(config.model_dump()) == config
+
+    with pytest.raises(ValidationError, match="Algorithm 'max_rl' does not support reward shaping"):
+        TrainSourceConfig.model_validate({**raw["source"][0], "algo": {"type": "max_rl"}, "reward_shaping": terms})
+
+
 @pytest.mark.parametrize("group_token_key", ["max_tokens", "max_completion_tokens"])
 @pytest.mark.parametrize("source_token_key", ["max_tokens", "max_completion_tokens"])
 @pytest.mark.parametrize("source_token_limit", [200, None])

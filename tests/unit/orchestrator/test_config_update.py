@@ -73,14 +73,22 @@ def test_example_config_frozen_changes_are_rejected(example):
     ]
 
 
-def test_example_config_length_penalty_is_live(example):
+@pytest.mark.parametrize("source_level", [False, True])
+def test_example_config_length_penalty_is_live(example, source_level):
     raw = dump_resolved_config(example)
-    raw["train"]["source"][0]["algo"]["length_penalty"] = {"num_output_tokens_weight": 0.2}
+    source = raw["train"]["source"][0]
+    penalty = {"num_output_tokens_weight": 0.2}
+    if source_level:
+        source["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
+        path = "train.source[0].reward_shaping"
+    else:
+        source["algo"]["length_penalty"] = penalty
+        path = "train.source[0].algo.length_penalty"
 
     config, changes = validate_update(example, raw)
 
-    assert [change.path for change in changes] == ["train.source[0].algo.length_penalty"]
-    assert config.train.source[0].algo.length_penalty.num_output_tokens_weight == 0.2
+    assert [change.path for change in changes] == [path]
+    assert config.train.source[0].resolved_reward_shaping[0].penalty.num_output_tokens_weight == 0.2
 
 
 def test_example_config_rest_of_algo_is_frozen(example):

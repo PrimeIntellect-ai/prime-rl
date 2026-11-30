@@ -14,12 +14,15 @@ from prime_rl.configs.algorithm import (
     MaxRLAlgoConfig,
     RAEAlgoConfig,
 )
+from prime_rl.configs.orchestrator import TrainSourceConfig
+from prime_rl.configs.reward_shaping import LengthPenaltyShapingConfig
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
+from prime_rl.orchestrator.envs import TrainEnv
 from prime_rl.orchestrator.reward_shaping import length_penalty_tokens
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
@@ -555,6 +558,49 @@ OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, nu
 def test_grpo_shaped_reward(length_penalty, rewards, expected):
     heads = _grpo_heads(_make_group(rewards, completion_lengths=[10, 40]), length_penalty=length_penalty)
     assert _shaped(heads) == pytest.approx(expected)
+
+
+def test_source_shaping_terms_add_deltas_from_the_task_reward():
+    term = {"type": "length_penalty", "penalty": OUTPUT_ONLY}
+    config = TrainSourceConfig.model_validate(
+        {
+            "env": {"taskset": {"id": "reverse-text"}},
+            "algo": {"length_penalty": {"type": "cost", "weight": 1}},
+            "reward_shaping": [term, term],
+        }
+    )
+    env = TrainEnv(config, None, [], None, None, GRPOAlgorithm(config.algo, clients=None))
+
+    group = _make_group([1.0, 0.0], completion_lengths=[10, 40])
+    heads = _score(env.algorithm, group)
+    assert [head.traces[0].reward for head in heads] == [1.0, 0.0]
+    assert _shaped(heads) == [0.875, -0.5]
+    assert [_scalar(head) for head in heads] == [0.6875, -0.6875]
+
+    env.reconfigure(config.model_copy(update={"reward_shaping": []}), step=1)
+    assert _shaped(_score(env.algorithm, group)) == [1.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "algorithm,expected_advantages",
+    [
+        (
+            HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=None),
+            [0.59375, -0.59375, 0.0],
+        ),
+        (RAEAlgorithm(RAEAlgoConfig(decay=0.5), clients=None), [0.9375, -0.71875, 0.0]),
+    ],
+)
+def test_multi_agent_shaping_uses_separate_reward_cohorts(algorithm, expected_advantages):
+    algorithm.reward_shaping = (LengthPenaltyShapingConfig(penalty=LinearLengthPenaltyConfig(**OUTPUT_ONLY)),)
+    heads = [episode_head(episode) for episode in _make_group([1.0, 0.0, 0.0], completion_lengths=[10, 40, 80])]
+    trace = heads[2].traces[0]
+    trace.agent = trace.agent.model_copy(update={"name": "other"})
+
+    asyncio.run(algorithm.score_group(heads))
+
+    assert _shaped(heads) == [0.9375, -0.25, 0.0]
+    assert [_scalar(head) for head in heads] == expected_advantages
 
 
 @pytest.mark.parametrize("length_weighted_baseline", [False, True])

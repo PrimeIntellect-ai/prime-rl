@@ -6,10 +6,9 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.algorithm import RAEAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage
-from prime_rl.orchestrator.credit import record_shaped_reward
 
 if TYPE_CHECKING:
-    from prime_rl.env.heads import EpisodeHead
+    from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
@@ -37,8 +36,13 @@ class RAEAlgorithm(Algorithm):
         self.baselines: dict[str, float] = defaultdict(float)
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
+        peers: dict[str, list[TraceHead]] = defaultdict(list)
         for _, trace in iter_trainable_traces(episodes):
-            baseline = self.baselines[trace.agent.name]
-            record_shaped_reward(trace, trace.reward)
-            assign_advantage(trace, trace.reward - baseline)
-            self.baselines[trace.agent.name] = self.decay * baseline + (1.0 - self.decay) * trace.reward
+            peers[trace.agent.name].append(trace)
+        for name, members in peers.items():
+            rewards = self.training_rewards(members, [trace.reward for trace in members])
+            baseline = self.baselines[name]
+            for trace, reward in zip(members, rewards, strict=True):
+                assign_advantage(trace, reward - baseline)
+                baseline = self.decay * baseline + (1.0 - self.decay) * reward
+            self.baselines[name] = baseline

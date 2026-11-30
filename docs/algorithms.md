@@ -158,7 +158,7 @@ Algorithms operate on native verifier artifacts and annotate their message graph
 - `async score_sample(token_ids, sampled, context)` — model-calling scoring of one kept sample (reference logprobs), in the replica's sample server, retried and bounded by `[serve.scoring]`. `sample_context(episode, trace)` gathers what it needs of the trace in the env worker; `bind(client, model)` connects its models in the sample server.
 - `async score_group(episodes)` — group-relative scoring after the cohort completes.
 
-The env worker calls `score_episode` through `finalize_episode`, which skips episodes with no trainable sampled tokens, then keeps each trainable branch's per-token columns (tokens, masks, logprobs, policy versions, loss weights) as a sample in its replica's sample server, which runs `score_sample` on it. The orchestrator only references the samples: it calls `score_group` once a group completes. Credit is one advantage per trace (`assign_advantage`), plus an optional rl loss weight (`assign_rl_weight`), both kept in the trace head's `info`. GRPO uses `shape_rewards` to apply the length penalty to the cohort's rewards before computing its baseline. Algorithms can use `record_shaped_reward(trace, reward)` to log the reward used for credit assignment. An algorithm that credits tokens unevenly assigns one advantage per trainable token of a branch instead (`assign_advantages(trace, branch, values)`); `token_layout(trace)` gives each branch's trainable tokens per sampled node, which is how many values it takes and where its turns start. The head carries that layout, so the orchestrator never needs the rollout's tokens to size the values. A trace credited per token uses token advantages on every branch, and a branch assigned none gets 0.0. The trainer fetches each admitted sample and spreads the advantage and rl weight over its sampled tokens; token advantages the orchestrator writes into the sample in the sample server, as one more column, before the sample can ship.
+The env worker calls `score_episode` through `finalize_episode`, which skips episodes with no trainable sampled tokens, then keeps each trainable branch's per-token columns (tokens, masks, logprobs, policy versions, loss weights) as a sample in its replica's sample server, which runs `score_sample` on it. The orchestrator only references the samples: it calls `score_group` once a group completes. Credit is one advantage per trace (`assign_advantage`), plus an optional rl loss weight (`assign_rl_weight`), both kept in the trace head's `info`. An algorithm can call `self.training_rewards(traces, rewards)` on each cohort before assigning credit. This applies the source's shaping terms and records the resulting rewards for training metrics. An algorithm that credits tokens unevenly assigns one advantage per trainable token of a branch instead (`assign_advantages(trace, branch, values)`); `token_layout(trace)` gives each branch's trainable tokens per sampled node, which is how many values it takes and where its turns start. The head carries that layout, so the orchestrator never needs the rollout's tokens to size the values. A trace credited per token uses token advantages on every branch, and a branch assigned none gets 0.0. The trainer fetches each admitted sample and spreads the advantage and rl weight over its sampled tokens; token advantages the orchestrator writes into the sample in the sample server, as one more column, before the sample can ship.
 
 The algorithm config states which loss component its action tokens feed (`action_loss_type`, a class variable on each config class). Every class is constructed with its algorithm config plus the one host-owned resource it can't rebuild — the live policy clients (`self.clients`). Everything else an algorithm needs it builds from its own config in `setup()`: `opd` connects its frozen `teacher`; `opsd` builds the renderer for its demonstration hint from the policy's renderer config and tokenizer. Writing your own algorithm is subclassing `Algorithm` and overriding the hooks its signal needs (see [Authoring an Algorithm](#authoring-an-algorithm)).
 
@@ -373,45 +373,51 @@ The per-token training signal is set by `algo.type` and the [algorithm](#the-alg
 
 The default advantage is per-group reward minus per-group baseline (DR-GRPO without std normalization). For each prompt's group of `group_size` rollouts, every token in rollout $i$ receives advantage $s_i - \bar{s}$ where $\bar{s}$ is the group mean.
 
-This is intentionally simple — it does the right thing for most envs. Write a named algorithm class when you need group-aware shaping that depends on trajectory metadata (sub-agent rollouts, relative-rank shaping, …) — see [Authoring an Algorithm](#authoring-an-algorithm).
+### Reward Shaping
 
-A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
+A training source can set `reward_shaping` to a list of terms. Each term reads the original task rewards and the cohort chosen by the algorithm. The training reward is the task reward plus the sum of the terms' deltas. Sources inherit the list from `orchestrator.train` unless they supply their own, and an empty list disables shaping. Live source updates apply when completed groups are scored.
+
+`grpo` and `echo` shape each rollout group. `hierarchical_grpo` shapes each solver or proposer peer group, and `rae` shapes each agent's rollouts within a group before updating that agent's moving baseline.
+
+A `length_penalty` term contributes a negative delta. The `linear` penalty combines output tokens (`num_output_tokens_weight`), input tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`). Each quantity is normalized by the cohort's maximum, and the sum is scaled by the cohort's mean task reward. The input and turns weights default to `0.1`.
 
 ```toml
-[orchestrator.train.algo]
-type = "grpo"
-
-[orchestrator.train.algo.length_penalty]
-type = "linear"
+[[orchestrator.train.reward_shaping]]
+type = "length_penalty"
+penalty.type = "linear"
 ```
 
 The opt-in `linear-subagent` penalty uses the same coefficients and group normalization, summing output and newly introduced input tokens within each branch. It assumes branches do not share physical prefixes. Its `subagent_token_weight` defaults to `0`, excluding subagent input and output tokens; `1` counts them fully. An empty length-penalty block selects `linear`.
 
 ```toml
-[orchestrator.train.algo.length_penalty]
-type = "linear-subagent"
-subagent_token_weight = 0.0
-num_turns_weight = 0.0
+[[orchestrator.train.reward_shaping]]
+type = "length_penalty"
+penalty.type = "linear-subagent"
+penalty.subagent_token_weight = 0.0
+penalty.num_turns_weight = 0.0
 ```
 
 Subagent membership follows harness-declared `subagent_call`, `continuation`, `compaction_attempt`, and `compaction` edges, including nested subagents at the same weight. Return, cancel, message, and unknown edges do not propagate membership. Calls without subagent attribution count fully. Root coordination tokens still count. The multiplier does not change the turns term, training-token weights, or the length-weighted baseline's token counts; set `num_turns_weight = 0` to disable the turns term, as above.
 
 The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout, solved or not, and does not scale with the group's pass rate, except that a group where every rollout failed (no positive reward) is not charged: with no success to keep, the penalty would only teach shorter failures. The penalty is linear, so a token budget would only rescale $\lambda$.
 
-A rollout whose stop condition is in `skip_stop_conditions` keeps its reward as is. List a framework limit or a `@vf.stop` name there, and give that stop a fixed reward in the env (`scoring.skip` or `@vf.stop(skip_scoring=...)`). The default is `["max_turn_tokens"]`: a rollout that hits the per-turn cap gets its fixed reward with no cost on top. Run-wide caps such as `max_turns` or the token budgets bound every rollout alike, so they keep the cost by default.
+A rollout whose stop condition matches `skip_stop_conditions` is exempt from that cost term. The default exempts `max_turn_tokens`. You can set a fixed task reward for a stop in the environment through `scoring.skip` or `@vf.stop(skip_scoring=...)`.
 
 ```toml
-[orchestrator.train.source.algo.length_penalty]
-type = "cost"
-weight = 4e-6                # reward per cost token (lambda_e)
-num_output_tokens_weight = 1.0
-num_input_tokens_weight = 0.25
-skip_stop_conditions = ["max_turn_tokens"]
+[[orchestrator.train.source.reward_shaping]]
+type = "length_penalty"
+penalty.type = "cost"
+penalty.weight = 4e-6
+penalty.num_output_tokens_weight = 1.0
+penalty.num_input_tokens_weight = 0.25
+penalty.skip_stop_conditions = ["max_turn_tokens"]
 ```
 
-A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
+Algorithms that use `training_rewards` log the resulting reward at `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. The `reward` metric reports the task reward, which gives the solve rate on binary tasks.
 
-The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo` and `echo` log the reward after any length penalty. `hierarchical_grpo` and `rae` log the raw reward they use.
+### GRPO Baseline and Loss Aggregation
+
+A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 **Prompt-mean loss aggregation** (`loss_aggregation = "prompt"` on `grpo` and `echo`; default `"token"`). By default every `rl` token in the batch weighs the same, so prompts whose groups produce long trajectories dominate the gradient. With `"prompt"`, the loss is MiMo-V2.6's prompt-mean (Eq. 1): the mean over prompt groups $q$ of $\frac{1}{T_q}\sum_{t \in q} \mathcal{L}_{rl,t}$, where $T_q$ is the group's total trainable tokens. MiMo uses it to keep response length from growing too fast. `score_group` gives each trainable token of the group the `rl` weight $1/T_q$, so each group's weights sum to 1 and $N_{rl}$ (the summed weights) is the number of groups in the step. Zero-advantage tokens are still dropped from the `rl` component, so a group with a zero-advantage rollout keeps less than its full weight of 1. All envs with an `rl` loss in a run must use the same `loss_aggregation`.
 
@@ -518,6 +524,8 @@ class MyAlgorithm(Algorithm):
 Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated union, then register `"my_algo": MyAlgorithm` in `ALGORITHM_CLASSES`. Pick `score_episode` for rollout-local work on the trace graph, `score_sample` for model calls on a rollout's samples, and `score_group` for group-relative credit. `assign_advantage` credits every sampled token on the trace's trainable branches with one value.
 
 Curriculum admission and metrics read each trace's advantage after group scoring.
+
+To support source-level reward shaping, set `supports_reward_shaping = True` on the algorithm config class and call `self.training_rewards(traces, rewards)` with the cohort whose rewards and lengths the shaping terms should use.
 
 ### Reference Scoring
 

@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
+from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig, legacy_reward_shaping
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.credit import record_shaped_reward
+from prime_rl.orchestrator.reward_shaping import shape_rewards
 
 if TYPE_CHECKING:
+    import torch
+
+    from prime_rl.configs.reward_shaping import RewardShapingConfig
     from prime_rl.env.heads import EpisodeHead, TraceHead
+
+
+RewardValues = TypeVar("RewardValues", list[float], "torch.Tensor")
 
 
 def has_sampled_tokens(trace: vf.Trace | TraceHead) -> bool:
@@ -52,6 +60,24 @@ class Algorithm:
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
+        self.reward_shaping: tuple[RewardShapingConfig, ...] = legacy_reward_shaping(config)
+
+    def training_rewards(self, traces: list[TraceHead], rewards: RewardValues) -> RewardValues:
+        """Return the source-shaped rewards for this cohort and record the values for metrics."""
+        if isinstance(rewards, list):
+            if self.reward_shaping:
+                import torch
+
+                rewards = shape_rewards(
+                    traces, torch.tensor(rewards, dtype=torch.float64), self.reward_shaping
+                ).tolist()
+            values = rewards
+        else:
+            rewards = shape_rewards(traces, rewards, self.reward_shaping)
+            values = rewards.tolist()
+        for trace, reward in zip(traces, values, strict=True):
+            record_shaped_reward(trace, reward)
+        return rewards
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
@@ -84,11 +110,12 @@ class Algorithm:
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         """Credit a finalized cohort: one advantage (``assign_advantage``) and optionally one rl
-        weight (``assign_rl_weight``) per trace. Use ``record_shaped_reward`` to report the reward
-        used for credit assignment."""
+        weight (``assign_rl_weight``) per trace. Use ``training_rewards`` to apply the source's
+        shaping terms and record the rewards used for credit assignment."""
 
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""
+        self.reward_shaping = legacy_reward_shaping(config)
 
     async def finalize_episode(self, episode: vf.Episode) -> None:
         """Run rollout-local scoring when the episode has trainable traces."""

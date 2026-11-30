@@ -253,6 +253,7 @@ class TrainEnv(Env):
         self.renderer_config = renderer_config
         self.connected: InferenceClient | None = None
         self.algorithm = algorithm
+        self.algorithm.reward_shaping = config.resolved_reward_shaping
         self.uses_live_policy = config.algo.rollout_model == "policy"
         self.sampling = self.build_sampling(config)
         # Sampling by the first step it applies to; live updates add entries.
@@ -277,13 +278,14 @@ class TrainEnv(Env):
     def reconfigure(self, config: TrainSourceConfig, step: int) -> None:
         """Adopt this source's new config. Its sampling applies to work dispatched from
         ``step`` on; earlier groups keep sampling, and train, with the old settings. Its
-        algorithm's length penalty applies to every group scored from now on, including
+        reward shaping applies to every group scored from now on, including
         groups that started before the update."""
         if config.sampling != self.config.sampling:
             self.sampling = self.build_sampling(config)
             self.sampling_by_step[step] = self.sampling
         if config.algo != self.config.algo:
             self.algorithm.reconfigure(config.algo)
+        self.algorithm.reward_shaping = config.resolved_reward_shaping
         self.config = config
 
     async def setup(self) -> None:

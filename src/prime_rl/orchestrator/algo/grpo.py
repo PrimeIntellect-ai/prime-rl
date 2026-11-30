@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.algorithm import GRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_advantage, assign_rl_weight
-from prime_rl.orchestrator.credit import record_shaped_reward
-from prime_rl.orchestrator.reward_shaping import shape_rewards
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -20,27 +18,22 @@ class GRPOAlgorithm(Algorithm):
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
-        self.length_penalty = config.length_penalty
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
-
-    def reconfigure(self, config: GRPOAlgoConfig) -> None:
-        self.length_penalty = config.length_penalty
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
-        shaped_rewards = shape_rewards(traces, rewards, self.length_penalty)
+        shaped_rewards = self.training_rewards(traces, rewards)
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=shaped_rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
         else:
             baseline = shaped_rewards.mean()
         advantages = shaped_rewards - baseline
-        for trace, shaped_reward, advantage in zip(traces, shaped_rewards.tolist(), advantages.tolist(), strict=True):
-            record_shaped_reward(trace, shaped_reward)
+        for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
