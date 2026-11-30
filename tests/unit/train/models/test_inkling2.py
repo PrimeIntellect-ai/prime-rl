@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from torch.nn.attention.flex_attention import AuxOutput
+from torch.nn.attention.flex_attention import AuxOutput, create_block_mask
 from transformers import AutoConfig
 
 from prime_rl.trainer.models import custom_causal_lm_from_config
@@ -575,3 +575,100 @@ def test_convert_release_to_bf16(tmp_path, monkeypatch):
     (release / "hf_quant_config.json").write_text(json.dumps(quant_config))
     with pytest.raises(ValueError, match="disagree"):
         convert(release, tmp_path / "other")
+
+
+def _assert_block_masks_equal(actual, expected) -> None:
+    assert actual.seq_lengths == expected.seq_lengths
+    assert actual.BLOCK_SIZE == expected.BLOCK_SIZE
+    for num_attr, idx_attr in (
+        ("kv_num_blocks", "kv_indices"),
+        ("full_kv_num_blocks", "full_kv_indices"),
+        ("q_num_blocks", "q_indices"),
+        ("full_q_num_blocks", "full_q_indices"),
+    ):
+        a_num, e_num = getattr(actual, num_attr), getattr(expected, num_attr)
+        a_idx, e_idx = getattr(actual, idx_attr), getattr(expected, idx_attr)
+        assert a_num.dtype == e_num.dtype and a_idx.dtype == e_idx.dtype
+        torch.testing.assert_close(a_num, e_num)
+        for b in range(a_num.shape[0]):
+            for h in range(a_num.shape[1]):
+                for row in range(a_num.shape[2]):
+                    k = int(a_num[b, h, row].item())
+                    assert torch.equal(a_idx[b, h, row, :k].sort().values, e_idx[b, h, row, :k].sort().values)
+
+
+@pytest.mark.parametrize("seq_len", [19, 127, 128, 129, 512, 1000])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("window", [128, 300, 1024, None])
+def test_build_block_masks_matches_create_block_mask(seq_len: int, batch_size: int, window: int | None):
+    gen = torch.Generator().manual_seed(seq_len * 31 + batch_size * 7 + (window or 0))
+    rows = []
+    for b in range(batch_size):
+        if b == 0 and seq_len >= 512:
+            # Mix of 1-token doc, exact-128 doc, boundary-crossing doc, and trailing pad doc.
+            lens = [1, 127, 128, 130]
+            rem = seq_len - sum(lens)
+            if rem > 10:
+                lens.extend([rem - 7, 7])
+            else:
+                lens.append(rem)
+        else:
+            lens = []
+            rem = seq_len
+            while rem > 0:
+                n = int(torch.randint(1, min(rem, 260) + 1, (1,), generator=gen).item())
+                lens.append(n)
+                rem -= n
+        rows.append(torch.cat([torch.full((n,), i, dtype=torch.int32) for i, n in enumerate(lens)]))
+    doc_ids = torch.stack(rows, dim=0)
+
+    masks = modeling_inkling2._build_block_masks(doc_ids, window)
+
+    def ref_make(w: int | None):
+        def mask_mod(b, h, q_idx, kv_idx):
+            same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
+            causal = q_idx >= kv_idx
+            if w is None:
+                return same_doc & causal
+            return same_doc & causal & ((q_idx - kv_idx) < w)
+
+        return create_block_mask(mask_mod, batch_size, None, seq_len, seq_len, device=doc_ids.device)
+
+    _assert_block_masks_equal(masks["sliding"], ref_make(window))
+    _assert_block_masks_equal(masks["full"], ref_make(None))
+
+
+def test_build_block_masks_non_monotonic_is_conservative():
+    # Non-monotonic doc_ids: direct builder must never drop valid pairs (ref_any <= new_any)
+    # and never falsely mark a mixed tile as full (new_full <= ref_full).
+    gen = torch.Generator().manual_seed(42)
+    seq_len = 300
+    doc_ids = torch.randint(0, 4, (2, seq_len), generator=gen, dtype=torch.int32)
+    # Force one uniform block pair to also exercise full blocks.
+    doc_ids[:, :256] = 0
+
+    for window in (128, 300, None):
+        masks = modeling_inkling2._build_block_masks(doc_ids, window)
+
+        def ref_make(w: int | None):
+            def mask_mod(b, h, q_idx, kv_idx):
+                same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
+                causal = q_idx >= kv_idx
+                if w is None:
+                    return same_doc & causal
+                return same_doc & causal & ((q_idx - kv_idx) < w)
+
+            return create_block_mask(mask_mod, 2, None, seq_len, seq_len, device=doc_ids.device)
+
+        for key, w in (("sliding", window), ("full", None)):
+            actual, expected = masks[key], ref_make(w)
+            n = actual.kv_num_blocks.shape[-1]
+            for b in range(2):
+                for qi in range(n):
+                    a_part = set(actual.kv_indices[b, 0, qi, : actual.kv_num_blocks[b, 0, qi]].tolist())
+                    a_full = set(actual.full_kv_indices[b, 0, qi, : actual.full_kv_num_blocks[b, 0, qi]].tolist())
+                    e_part = set(expected.kv_indices[b, 0, qi, : expected.kv_num_blocks[b, 0, qi]].tolist())
+                    e_full = set(expected.full_kv_indices[b, 0, qi, : expected.full_kv_num_blocks[b, 0, qi]].tolist())
+                    assert a_part.isdisjoint(a_full)
+                    assert a_full <= e_full
+                    assert (e_part | e_full) <= (a_part | a_full)

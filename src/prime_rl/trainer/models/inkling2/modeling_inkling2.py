@@ -25,7 +25,7 @@ from typing import Union
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask
+from torch.nn.attention.flex_attention import AuxRequest, BlockMask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput, count_active_params
@@ -457,13 +457,72 @@ class Inkling2DecoderLayer(nn.Module):
         return ((residual.float() + mlp_out.float()).to(dtype), block_states)
 
 
+_BLOCK_MASK_SIZE = 128
+
+
+def _dense_to_ordered(dense_mask: Tensor) -> tuple[Tensor, Tensor]:
+    dense_i32 = dense_mask.to(dtype=torch.int32)
+    num_blocks = dense_i32.sum(dim=-1, dtype=torch.int32).contiguous()
+    col_indices = torch.argsort(dense_i32, dim=-1, descending=True, stable=True).to(dtype=torch.int32).contiguous()
+    return num_blocks, col_indices
+
+
 def _build_block_masks(
     doc_ids: Tensor,
     sliding_window: int | None,
 ) -> dict[str, BlockMask]:
-    B, S = doc_ids.shape
+    """Build sliding-window and full-causal FlexAttention block masks directly at block granularity.
 
-    def make(window: int | None):
+    Eager ``create_block_mask`` materializes a dense ``[B, 1, S, S]`` mask and int64 index
+    intermediates (48 GiB peak at ``S = 65536``). Computing full/partial tiles directly from
+    per-block ``[d_min, d_max]`` document-ID bounds matches ``create_block_mask`` exactly for
+    packed monotonic ``doc_ids`` (and is a conservative superset for non-monotonic ``doc_ids``) in
+    ``O(B * (S / 128)^2)`` memory (~22 MiB peak at ``S = 65536``).
+    """
+    B, S = doc_ids.shape
+    device = doc_ids.device
+    bs = _BLOCK_MASK_SIZE
+    num_blocks = (S + bs - 1) // bs
+
+    # Replicate-pad tail with the last valid token's doc_id so the tail block's
+    # [d_min, d_max] only reflects valid tokens in [0, S).
+    padded_len = num_blocks * bs
+    if padded_len > S:
+        doc_padded = torch.cat([doc_ids, doc_ids[:, -1:].expand(B, padded_len - S)], dim=1)
+    else:
+        doc_padded = doc_ids
+    doc_blocks = doc_padded.view(B, num_blocks, bs)
+    d_min = doc_blocks.amin(dim=-1)  # [B, N]
+    d_max = doc_blocks.amax(dim=-1)  # [B, N]
+
+    # Broadcast to [B, 1, N, N] (H=1; flex_attention broadcasts over query heads).
+    d_min_q = d_min[:, None, :, None]
+    d_max_q = d_max[:, None, :, None]
+    d_min_k = d_min[:, None, None, :]
+    d_max_k = d_max[:, None, None, :]
+
+    doc_overlap = (d_min_q <= d_max_k) & (d_min_k <= d_max_q)
+    doc_uniform = (d_min_q == d_max_q) & (d_min_k == d_max_k) & (d_min_q == d_min_k)
+
+    block_idx = torch.arange(num_blocks, device=device, dtype=torch.int32)
+    qi = block_idx[None, None, :, None]
+    ki = block_idx[None, None, None, :]
+
+    # A tile touching out-of-bounds tail padding is never marked full.
+    complete = ((block_idx + 1) * bs) <= S
+    tile_complete = complete[None, None, :, None] & complete[None, None, None, :]
+
+    causal_any = qi >= ki
+    causal_full = qi > ki
+
+    block_diff = qi - ki
+    min_dist = ((block_diff - 1) * bs + 1).clamp(min=0)
+    max_dist = (block_diff + 1) * bs - 1
+
+    base_any = doc_overlap & causal_any
+    base_full = tile_complete & doc_uniform & causal_full
+
+    def make(window: int | None) -> BlockMask:
         def mask_mod(b, h, q_idx, kv_idx):
             same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
             causal = q_idx >= kv_idx
@@ -471,11 +530,25 @@ def _build_block_masks(
                 return same_doc & causal
             return same_doc & causal & ((q_idx - kv_idx) < window)
 
-        # The mask is head-independent (the head-dependent relative bias lives in
-        # score_mod), so build it once for a single head: the dense [B, S, S]
-        # intermediate and its int64 copy stay O(S^2) instead of O(H * S^2), and
-        # flex_attention broadcasts the BlockMask over the query heads.
-        return create_block_mask(mask_mod, B, None, S, S, device=doc_ids.device)
+        if window is None:
+            has_any = base_any
+            is_full = base_full
+        else:
+            has_any = base_any & (min_dist < window)
+            is_full = base_full & (max_dist < window)
+
+        is_partial = has_any & ~is_full
+        kv_num_blocks, kv_indices = _dense_to_ordered(is_partial)
+        full_kv_num_blocks, full_kv_indices = _dense_to_ordered(is_full)
+        return BlockMask.from_kv_blocks(
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+            BLOCK_SIZE=(bs, bs),
+            mask_mod=mask_mod,
+            seq_lengths=(S, S),
+        )
 
     return {"sliding": make(sliding_window), "full": make(None)}
 
