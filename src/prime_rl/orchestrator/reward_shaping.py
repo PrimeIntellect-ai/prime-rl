@@ -100,4 +100,4 @@ def _length_penalty_delta(
         + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
         + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
     )
-    return -(rewards.mean() * penalty_frac)
+    return -(rewards.mean().clamp_min(0) * penalty_frac)

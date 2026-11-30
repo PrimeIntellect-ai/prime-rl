@@ -145,3 +145,19 @@ def test_resume_with_changed_eval_sources():
     ]
     source = EvalSource(envs, intervals=config.eval.intervals, is_resumed=True)
     assert [source.trigger(step)[0] for step in (13, 14, 15, 35)] == [[], ["added"], ["kept"], ["kept", "added"]]
+
+
+@pytest.mark.parametrize("edit_at_launch", [False, True])
+def test_resume_after_a_live_reward_shaping_variant_switch(example, edit_at_launch):
+    def snapshot(penalty):
+        raw = dump_resolved_config(example)
+        raw["train"]["source"][0]["reward_shaping"] = [{"type": "length_penalty", "penalty": penalty}]
+        return dump_resolved_config(OrchestratorConfig.model_validate(raw))
+
+    base = snapshot({"type": "linear"})
+    applied = snapshot({"type": "cost", "weight": 1e-4})
+    launch = snapshot({"type": "linear", "num_output_tokens_weight": 0.3}) if edit_at_launch else base
+
+    resumed = OrchestratorConfig.model_validate(merge_resumed_config(base, applied, launch))
+    expected = OrchestratorConfig.model_validate(launch if edit_at_launch else applied)
+    assert resumed.train.source[0].reward_shaping == expected.train.source[0].reward_shaping

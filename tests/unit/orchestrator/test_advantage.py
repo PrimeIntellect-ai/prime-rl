@@ -556,6 +556,8 @@ OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, nu
         (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
         # weight * output, whatever the rest of the group
         (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
+        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, -3.0], [1.0, -3.0]),
+        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, -3.0], [0.9, -3.4]),
         # a group where every rollout failed is not charged
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
         (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),

@@ -6,18 +6,19 @@ from prime_rl.utils.config import BaseConfig
 
 
 class LinearLengthPenaltyConfig(BaseConfig):
-    """Linear ``pass_rate``-scaled penalty subtracted from each reward before advantage estimation — the sum of three terms (completion tokens, input tokens, turns), each normalized by the group's own max for that quantity and disabled by setting its coefficient to 0."""
+    """Length penalty scaled by the positive part of the group's mean task reward. Adds three terms
+    for completion tokens, input tokens, and turns, each normalized by the group's maximum for that quantity."""
 
     type: Literal["linear"] = "linear"
 
     num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
-    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before advantage estimation subtraction. Finite and non-negative; 0 disables the term."""
+    """Weight of the output-token term. Zero disables the term."""
 
     num_input_tokens_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
     """Scale on the input-token term — tokens the model conditioned on but did not generate (``num_total_tokens - num_output_tokens``: prompts, tool responses), as a fraction of the group's max input tokens. 0 disables the term."""
 
     num_turns_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
-    """Scale on the turns term (``pass_rate * (rollout num_turns / group's max num_turns)``). 0 disables the term."""
+    """Weight of the turns term. Zero disables the term."""
 
 
 class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):

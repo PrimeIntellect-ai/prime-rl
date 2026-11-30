@@ -379,7 +379,7 @@ A training source can set `reward_shaping` to a list of terms. Each term reads t
 
 `grpo` and `echo` shape each rollout group. `hierarchical_grpo` shapes each solver or proposer peer group, and `rae` shapes each agent's rollouts within a group before updating that agent's moving baseline.
 
-A `length_penalty` term contributes a negative delta. The `linear` penalty combines output tokens (`num_output_tokens_weight`), input tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`). Each quantity is normalized by the cohort's maximum, and the sum is scaled by the cohort's mean task reward. The input and turns weights default to `0.1`.
+A `length_penalty` term subtracts from the task reward. The `linear` penalty combines output tokens (`num_output_tokens_weight`), input tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`). Each quantity is normalized by the cohort's maximum, and the sum is scaled by the cohort's mean task reward, floored at zero. The input and turns weights default to `0.1`.
 
 ```toml
 [[orchestrator.train.reward_shaping]]
