@@ -242,7 +242,7 @@ For large MoE serving, splitting prefill and decode onto separate vLLM groups ca
 | Agentic (SWE, Lean) | 3:1 | Long growing contexts → prefill-heavy |
 | Non-agentic (math, chat) | 1:2 | Short prompts, long generations → decode-heavy |
 
-Example config: [`recipes/glm-5.3/gpu/h200.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/gpu/h200.toml) — the compute overlay of a full RL run on `GLM-5` with P/D disaggregation behind a `vllm-router`, FP8 inference, and NCCL weight broadcast, paired with an inference config from [`recipes/glm-5.3/inference/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3/inference).
+Example config: [`recipes/glm-5.3/gpu/rl/h200.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/gpu/rl/h200.toml) — the compute overlay of a full RL run on `GLM-5` with P/D disaggregation behind a `vllm-router`, FP8 inference, and NCCL weight broadcast, paired with an inference config from [`recipes/glm-5.3/inference/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3/inference).
 
 Monitor live queue depths to detect imbalance:
 

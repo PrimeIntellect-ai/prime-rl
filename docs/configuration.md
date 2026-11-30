@@ -45,7 +45,7 @@ uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
 A checked-in TOML that only parses on top of a base is an overlay. Document how to compose it with a launch command in its header comment, using repo-relative paths:
 
 ```toml
-#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 ```
 
 CI parses every such command with its entrypoint's config class, and fails on an overlay that no command covers.

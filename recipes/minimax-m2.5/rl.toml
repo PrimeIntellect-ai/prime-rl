@@ -1,7 +1,7 @@
 # MiniMax-M2.5 (MoE) RL at 128k context. Model settings only: compose it with a compute overlay
-# from `gpu/` and a data config from `recipes/data/rl/`:
+# from `gpu/rl/` and a data config from `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/minimax-m2.5/rl.toml @ recipes/minimax-m2.5/gpu/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/minimax-m2.5/rl.toml @ recipes/minimax-m2.5/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
 seq_len = 131072
 

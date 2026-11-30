@@ -1,10 +1,10 @@
 # DeepSeek-V4-Flash (284B MoE, 256 experts, sparse attention over compressed KV) RL at 256k context.
-# Model settings only: compose it with a compute overlay from `gpu/` and a data config from
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
 # `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/h200.toml @ recipes/data/rl/math.toml
-#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/b300.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b300.toml @ recipes/data/rl/swe.toml
 #
 # DeepSeek V4 needs bf16 weights (below), an fp8 KV cache in vLLM, ring context parallelism in the
 # trainer (the only kind it supports; the overlays set cp), and an explicit renderer and parsers.

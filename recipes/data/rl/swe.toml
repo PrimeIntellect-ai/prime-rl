@@ -2,7 +2,7 @@
 # sandboxes, evaluated on SWE-bench Verified. Update the tasksets as models get stronger.
 # Compose it after a model's rl.toml and compute overlay:
 #
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
 [orchestrator]
 batch_size = 128

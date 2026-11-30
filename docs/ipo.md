@@ -71,7 +71,7 @@ ABLATION="--no-trainer.enable-router-replay --orchestrator.max-staleness 64 \
   --orchestrator.train.algo.length-penalty.num-output-tokens-weight 0.1 \
   --orchestrator.train.algo.length-penalty.num-input-tokens-weight 0.1 \
   --orchestrator.train.algo.length-penalty.num-turns-weight 0.1"
-RECIPE="@ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/h200.toml @ recipes/data/rl/swe.toml"
+RECIPE="@ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml"
 
 uv run rl $RECIPE $ABLATION --trainer.loss.type ipo
 uv run rl $RECIPE $ABLATION --trainer.loss.type ipo --trainer.loss.eps 0.2

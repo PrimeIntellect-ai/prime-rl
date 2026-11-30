@@ -1,22 +1,16 @@
-# SFT for qwen3-30b-a3b on 2 H200 nodes at 32k, trainer only.
+# SFT for qwen3-30b-a3b. Model settings only: compose it with a compute overlay from `gpu/sft/` and
+# a data config from `recipes/data/sft/`:
 #
-#   uv run sft @ recipes/qwen3-30b-a3b/sft.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/qwen3-30b-a3b/sft.toml @ recipes/qwen3-30b-a3b/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 
 [model]
 name = "Qwen/Qwen3-30B-A3B-Instruct-2507"
-ep = 8
 
 [optim]
 type = "adamw"
 weight_decay = 0.01
 
 [data]
-batch_size = 16
-micro_batch_size = 1
 seq_len = 32768
-
-[deployment]
-type = "multi_node"
-num_train_nodes = 2
 
 [slurm]

@@ -3,7 +3,7 @@
 # source needs SERPER_API_KEY in the launch shell. Compose it after a model's rl.toml and compute
 # overlay:
 #
-#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/h200.toml @ recipes/data/rl/mix.toml
+#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/rl/h200.toml @ recipes/data/rl/mix.toml
 
 [orchestrator]
 batch_size = 2048

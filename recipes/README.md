@@ -1,15 +1,16 @@
 # Recipes
 
-Configs for frontier models, one folder per model. Every recipe composes a model config with a data
-overlay; RL recipes add a compute overlay between them:
+Configs for frontier models, one folder per model. Every recipe composes a model config, a compute
+overlay and a data overlay:
 
 ```
 recipes/
 ├── <model>/
-│   ├── rl.toml          # RL model layer
-│   ├── sft.toml         # SFT model and trainer setup
-│   ├── gpu/<hw>.toml    # RL compute overlay
-│   └── inference/       # inference-only pre-flights (some models)
+│   ├── rl.toml           # RL model layer
+│   ├── sft.toml          # SFT model layer
+│   ├── gpu/rl/<hw>.toml  # RL compute overlay
+│   ├── gpu/sft/<hw>.toml # SFT compute overlay
+│   └── inference/        # inference-only pre-flights (some models)
 └── data/
     ├── rl/<domain>.toml
     └── sft/<domain>.toml
@@ -19,10 +20,10 @@ The RL recipes have three layers:
 
 1. `<model>/rl.toml`: the model definition: the model, its optimizer, and its inference engine
    settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
-2. `<model>/gpu/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
+2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
    its header gives the node counts): trainer nodes and parallelism, and the inference layout. Some
-   models have more overlays, for example `glm-4.5-air/gpu/h200-1-node.toml` (one trainer node) and
-   `glm-5.3/gpu/h200-llmd.toml` (llm-d router and Mooncake KV offload).
+   models have more overlays, for example `glm-4.5-air/gpu/rl/h200-1-node.toml` (one trainer node) and
+   `glm-5.3/gpu/rl/h200-llmd.toml` (llm-d router and Mooncake KV offload).
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
    stronger:
    - `swe.toml`: ScaleSWE with the bash harness, eval on SWE-bench Verified.
@@ -34,7 +35,7 @@ The RL recipes have three layers:
    - `fake.toml`: no data; runs the trainer alone (see [Fit a trainer](#fit-a-trainer)).
 
 ```bash
-uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/data/rl/swe.toml \
+uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes/data/rl/swe.toml \
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
@@ -121,23 +122,24 @@ Inkling 2 Small (TP8 + EP, online FP8 experts, 32k window, one node, synthetic a
 
 ## SFT
 
-Each `sft.toml` holds the model and its trainer setup: nodes, parallelism, offload, precision,
-batch and sequence length. Compose it with a data overlay from `data/sft/`:
+SFT recipes have the same three layers: `<model>/sft.toml` (model, renderer, optimizer, sequence
+length), `<model>/gpu/sft/<hw>.toml` (trainer nodes, parallelism, offload, precision, batch) and a
+data overlay from `data/sft/`:
 
 ```bash
-uv run sft @ recipes/<model>/sft.toml @ recipes/data/sft/math.toml --slurm.partition <partition> --output-dir <shared-dir>
+uv run sft @ recipes/<model>/sft.toml @ recipes/<model>/gpu/sft/h200.toml @ recipes/data/sft/math.toml --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
 `data/sft/math.toml` trains on the math split of `PrimeIntellect/INTELLECT-3-SFT-10K`, and
 `data/sft/fake.toml` runs 3 steps on fake samples of the model's sequence length.
 
-Most SFT configs reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
+Most SFT overlays reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
 
-- `deepseek-v4-flash-0731/sft.toml`: 4 H200 nodes at seq_len 2048, ~94% of GPU memory.
-- `glm-5.3/sft.toml`: 8 H200 nodes at 128k. `gpu/h200-sft-12-node.toml` runs 16k samples on 12
+- `deepseek-v4-flash-0731/gpu/sft/h200.toml`: 4 H200 nodes at seq_len 2048, ~94% of GPU memory.
+- `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k. `gpu/sft/h200-12-node.toml` runs 16k samples on 12
   nodes without CP or offloading, at about 115 GiB per GPU.
-- `qwen3-30b-a3b/sft.toml`: 2 H200 nodes at 32k.
-- `qwen3-235b-a22b/sft.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
+- `qwen3-30b-a3b/gpu/sft/h200.toml`: 2 H200 nodes at 32k.
+- `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
 
 ## Fit a trainer
@@ -145,7 +147,7 @@ Most SFT configs reuse the trainer setups fitted for RL and are not tested as SF
 `data/rl/fake.toml` runs the trainer alone on fake 256k samples with random weights and balanced routing:
 
 ```bash
-uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/data/rl/fake.toml \
+uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes/data/rl/fake.toml \
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 

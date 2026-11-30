@@ -1,23 +1,15 @@
-# SFT for deepseek-v4-flash-0731 at full depth (all 43 layers) on 4 H200 nodes, trainer only.
-# Tested at seq_len 2048 on reverse-text; near the memory limit (~94% of GPU memory). To fit fewer
-# nodes, set `offload = "full"` under `[model]`: it keeps the fp32 master weights, moments and
-# gradients in CPU RAM and disables gradient clipping.
+# SFT for deepseek-v4-flash-0731. Model settings only: compose it with a compute overlay from
+# `gpu/sft/` and a data config from `recipes/data/sft/`:
 #
-#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 #
 # A 43-layer checkpoint (fp32 master weights plus two fp32 AdamW moments) is ~3 TiB, and the trainer
 # saves one at the last step. Point `ckpt.output_dir` at a volume that can hold it.
 
 [model]
 name = "deepseek-ai/DeepSeek-V4-Flash-0731"
-ep = 8
 
 [data]
 seq_len = 2048
-batch_size = 32
-
-[deployment]
-type = "multi_node"
-num_train_nodes = 4
 
 [slurm]

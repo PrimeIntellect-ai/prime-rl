@@ -1,14 +1,15 @@
 # GLM-5 family at scale
 
-Large-scale RL and serving for the GLM-5 family — `zai-org/GLM-5.3-BF16` for training and serving alike, quantized to per-block FP8 online on the vLLM side — at 131k context: 16 trainer nodes on the custom MoE implementation (expert + context parallelism) and P/D-disaggregated FP8 inference. The [`gpu/h200-llmd.toml`](gpu/h200-llmd.toml) append fronts the same inference plane with the [**llm-d**](https://llm-d.ai) router (Endpoint Picker + Envoy): its `active-request-scorer` load-balances in flight — instead of reacting to delayed metrics like the default `vllm-router` — which, combined with prefix-cache affinity for grouped rollouts, keeps prefill and decode ranks evenly loaded under RL's bursty request pattern. It also offloads KV to a Mooncake distributed CPU pool (1TB per node by default).
+Large-scale RL and serving for the GLM-5 family — `zai-org/GLM-5.3-BF16` for training and serving alike, quantized to per-block FP8 online on the vLLM side — at 131k context: 16 trainer nodes on the custom MoE implementation (expert + context parallelism) and P/D-disaggregated FP8 inference. The [`gpu/rl/h200-llmd.toml`](gpu/rl/h200-llmd.toml) append fronts the same inference plane with the [**llm-d**](https://llm-d.ai) router (Endpoint Picker + Envoy): its `active-request-scorer` load-balances in flight — instead of reacting to delayed metrics like the default `vllm-router` — which, combined with prefix-cache affinity for grouped rollouts, keeps prefill and decode ranks evenly loaded under RL's bursty request pattern. It also offloads KV to a Mooncake distributed CPU pool (1TB per node by default).
 
 | Config | What it runs | Topology |
 |---|---|---|
 | [`rl.toml`](rl.toml) | The model layer: `GLM-5.3-BF16` at 131k, AdamW, renderer and parsers. | – |
-| [`gpu/h200.toml`](gpu/h200.toml) | FP8 trainer (`deepgemm_fp8` MoE compute) and P/D-disaggregated inference that serves `GLM-5.3-BF16` with online per-block FP8 quantization behind the default `vllm-router`. | 16 train + 16 infer nodes |
-| [`gpu/h200-llmd.toml`](gpu/h200-llmd.toml) | Append for `gpu/h200.toml`: swaps in the llm-d router (EPP scorer tuning) and Mooncake KV offload. | same |
-| [`sft.toml`](sft.toml) | SFT at 131k: CP 8, EP 8, optimizer offload. | 8 train nodes |
-| [`gpu/h200-sft-12-node.toml`](gpu/h200-sft-12-node.toml) | Append for SFT at 16k without CP or offloading. | 12 train nodes |
+| [`gpu/rl/h200.toml`](gpu/rl/h200.toml) | FP8 trainer (`deepgemm_fp8` MoE compute) and P/D-disaggregated inference that serves `GLM-5.3-BF16` with online per-block FP8 quantization behind the default `vllm-router`. | 16 train + 16 infer nodes |
+| [`gpu/rl/h200-llmd.toml`](gpu/rl/h200-llmd.toml) | Append for `gpu/rl/h200.toml`: swaps in the llm-d router (EPP scorer tuning) and Mooncake KV offload. | same |
+| [`sft.toml`](sft.toml) | The SFT model layer: `GLM-5.3-BF16` at 131k, Sign-SGD, renderer. | – |
+| [`gpu/sft/h200.toml`](gpu/sft/h200.toml) | SFT at 131k: CP 8, EP 8, optimizer offload. | 8 train nodes |
+| [`gpu/sft/h200-12-node.toml`](gpu/sft/h200-12-node.toml) | SFT at 16k without CP or offloading. | 12 train nodes |
 | [`inference/pd.toml`](inference/pd.toml) | Inference-only pre-flight: P/D-disaggregated `GLM-5-FP8`. | 6 infer nodes |
 | [`inference/pd-llmd.toml`](inference/pd-llmd.toml) | Inference-only pre-flight: `GLM-5.2-FP8` with llm-d + Mooncake. | 16 infer nodes |
 
@@ -52,8 +53,8 @@ uv sync --all-extras --all-packages
 ## Tweak before launching
 
 - Pass `--slurm.partition <your-partition>` and `--output-dir` on your shared filesystem.
-- `gpu/h200-llmd.toml` `[inference.kv_cache_offload] device_name` — the RDMA NIC list for Mooncake. Auto-detection is unreliable; set it by hand from `nvidia-smi topo -m` on your nodes.
-- `gpu/h200-llmd.toml` `[inference.kv_cache_offload.cpu] num_bytes` — 1TB per node by default; lower it if your nodes have less RAM.
+- `gpu/rl/h200-llmd.toml` `[inference.kv_cache_offload] device_name` — the RDMA NIC list for Mooncake. Auto-detection is unreliable; set it by hand from `nvidia-smi topo -m` on your nodes.
+- `gpu/rl/h200-llmd.toml` `[inference.kv_cache_offload.cpu] num_bytes` — 1TB per node by default; lower it if your nodes have less RAM.
 
 ## Start the run
 
@@ -61,11 +62,11 @@ The `rl` entrypoint submits an sbatch job whenever the config has a `[slurm]` ta
 
 ```bash
 # GLM-5.3 RL behind the default vllm-router
-uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/h200.toml @ recipes/data/rl/swe.toml \
+uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/data/rl/swe.toml \
   --slurm.partition <partition> --output-dir /shared/outputs
 
 # with the llm-d router + Mooncake KV offload appended
-uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/h200.toml @ recipes/glm-5.3/gpu/h200-llmd.toml \
+uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/glm-5.3/gpu/rl/h200-llmd.toml \
   @ recipes/data/rl/swe.toml --slurm.partition <partition> --output-dir /shared/outputs
 ```
 
@@ -108,10 +109,10 @@ See [Scaling](../../docs/scaling.md) for SLURM details and [Inference](../../doc
 
 ## SFT
 
-[`sft.toml`](sft.toml) is tuned for 8-GPU H200 nodes. Compose it with a data overlay:
+Compose [`sft.toml`](sft.toml) with the H200 overlay [`gpu/sft/h200.toml`](gpu/sft/h200.toml) and a data overlay:
 
 ```bash
-uv run sft @ recipes/glm-5.3/sft.toml @ recipes/data/sft/math.toml
+uv run sft @ recipes/glm-5.3/sft.toml @ recipes/glm-5.3/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 ```
 
 This starts an SFT run with the following setup:
@@ -125,10 +126,10 @@ For a fake-data dry run, use [`data/sft/fake.toml`](../data/sft/fake.toml) inste
 
 ### 12 nodes at 16k
 
-For 16k-token samples, append [`gpu/h200-sft-12-node.toml`](gpu/h200-sft-12-node.toml) after the data overlay:
+For 16k-token samples, use [`gpu/sft/h200-12-node.toml`](gpu/sft/h200-12-node.toml) instead of `gpu/sft/h200.toml`:
 
 ```bash
-uv run sft @ recipes/glm-5.3/sft.toml @ recipes/data/sft/math.toml @ recipes/glm-5.3/gpu/h200-sft-12-node.toml
+uv run sft @ recipes/glm-5.3/sft.toml @ recipes/glm-5.3/gpu/sft/h200-12-node.toml @ recipes/data/sft/math.toml
 ```
 
 On 12 nodes the sharded model state fits in GPU memory without CP or any offloading. Each GPU runs one 16k sequence per step (batch 96), and transformer blocks compile with `fullgraph = true`. Full activation checkpointing stays on; peak memory is about 115 GiB per GPU.

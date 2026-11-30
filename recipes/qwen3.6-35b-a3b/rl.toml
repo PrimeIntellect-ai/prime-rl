@@ -1,9 +1,9 @@
 # Qwen3.6-35B-A3B (256-expert MoE, hybrid Gated DeltaNet, 10 of 40 layers full attention) RL at
-# 256k context. Model settings only: compose it with a compute overlay from `gpu/` and a data config
+# 256k context. Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config
 # from `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144
 

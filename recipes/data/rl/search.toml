@@ -3,7 +3,7 @@
 # BrowseComp. Needs SERPER_API_KEY in the launch shell. Compose it after a model's rl.toml and
 # compute overlay:
 #
-#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/h200.toml @ recipes/data/rl/search.toml
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/search.toml
 
 [orchestrator]
 batch_size = 256

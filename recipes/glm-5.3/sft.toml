@@ -1,28 +1,21 @@
-# SFT for glm-5.3 on 8 H200 nodes at 128k, trainer only: cp 8, ep 8, optimizer offload, full
-# activation checkpointing with activation offloading. For 16k samples on 12 nodes, append
-# `gpu/h200-sft-12-node.toml`.
+# SFT for glm-5.3. Model settings only: compose it with a compute overlay from `gpu/sft/` and a data
+# config from `recipes/data/sft/`:
 #
-#   uv run sft @ recipes/glm-5.3/sft.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/glm-5.3/sft.toml @ recipes/glm-5.3/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+#
+# For 16k samples on 12 nodes, use `gpu/sft/h200-12-node.toml` instead of `gpu/sft/h200.toml`.
 
 [model]
 name = "zai-org/GLM-5.3-BF16"
-cp = 8
-ep = 8
 
 [optim]
 type = "sign_sgd"
 weight_decay = 0.01
 
 [data]
-batch_size = 8
-micro_batch_size = 1
 seq_len = 131072
 
 [renderer]
 name = "glm-5.3"
-
-[deployment]
-type = "multi_node"
-num_train_nodes = 8
 
 [slurm]

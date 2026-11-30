@@ -1,9 +1,9 @@
 # GLM-5.3 (MoE with DSA) RL at 128k context. Model settings only: compose it with a compute overlay
-# from `gpu/` and a data config from `recipes/data/rl/`. Append `gpu/h200-llmd.toml` to front the
+# from `gpu/rl/` and a data config from `recipes/data/rl/`. Append `gpu/rl/h200-llmd.toml` to front the
 # inference plane with the llm-d router and Mooncake KV offload:
 #
-#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/h200.toml @ recipes/glm-5.3/gpu/h200-llmd.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/glm-5.3/gpu/rl/h200-llmd.toml @ recipes/data/rl/swe.toml
 
 seq_len = 131072
 

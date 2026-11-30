@@ -3,7 +3,7 @@
 # Every micro batch is one full-length sample, the worst case a real run can send. Read tok/s and
 # `perf/peak_allocated_memory` of steps 2 and 3 (step 1 includes torch.compile).
 #
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing
 
 max_steps = 3
 # Drop the inference server of the model config.

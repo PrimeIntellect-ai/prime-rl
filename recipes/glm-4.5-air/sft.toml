@@ -1,30 +1,19 @@
-# SFT for glm-4.5-air: the model and the trainer setup of gpu/h200.toml (its trainer nodes,
-# parallelism, offload and precision), with the sequence length of rl.toml. Not tested as SFT.
+# SFT for glm-4.5-air. Model settings only: compose it with a compute overlay from `gpu/sft/` and a
+# data config from `recipes/data/sft/`:
 #
-#   uv run sft @ recipes/glm-4.5-air/sft.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/glm-4.5-air/sft.toml @ recipes/glm-4.5-air/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 
 [model]
 name = "zai-org/GLM-4.5-Air"
-cp = 4
-
-[model.ac_offloading]
-max_inflight_activations = 1
 
 [optim]
 type = "muon"
 
 [data]
-# Two packed rows per data-parallel rank per step (4 ranks at cp 4).
-batch_size = 8
-micro_batch_size = 1
 seq_len = 131072
 
 [renderer]
 name = "glm-4.5"
 thinking_retention = "all"
-
-[deployment]
-type = "multi_node"
-num_train_nodes = 2
 
 [slurm]
