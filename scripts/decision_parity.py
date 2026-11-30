@@ -15,7 +15,14 @@ steps and the limits.
     uv run python scripts/decision_parity.py served --url http://localhost:8100 \\
         --records data/typed-decisions/test.jsonl --out served.jsonl
 
-    uv run python scripts/decision_parity.py compare trainer.jsonl served.jsonl
+    # The model's own noise: vLLM 16 requests at once, the trainer with another attention kernel, and vLLM on one
+    # GPU if it serves on several
+    uv run python scripts/decision_parity.py served --concurrency 16 --records ... --out served-16.jsonl
+    uv run torchrun --nproc-per-node 1 scripts/decision_parity.py trainer --attn flash_attention_2 ... \\
+        --out trainer-fa2.jsonl
+
+    uv run python scripts/decision_parity.py compare trainer.jsonl served.jsonl \\
+        --noise served.jsonl served-16.jsonl --noise trainer.jsonl trainer-fa2.jsonl
     uv run python scripts/decision_parity.py compare trainer-release.jsonl trainer-export.jsonl --changed
     uv run python scripts/decision_parity.py score trainer.jsonl --records data/typed-decisions/test.jsonl
 
@@ -36,8 +43,11 @@ from pathlib import Path
 from statistics import fmean
 
 MAX_KL = 2e-4
-"""Mean KL(vLLM || trainer) per question type, the direction of the trainer's mismatch_kl. About 4x the largest clean value
-measured on Clef-Flash (4.7e-5), the size of vLLM's own noise between one request at a time and 16 at once."""
+"""Mean KL(vLLM || trainer) per question type, the direction of the trainer's mismatch_kl, below which parity holds
+whatever the noise: about 4x the largest clean value measured on Clef-Flash (4.7e-5)."""
+NOISE_FACTOR = 2
+"""Above MAX_KL, the mean KL may be up to this many times the model's own noise: the largest KL, per question type, of
+two of its runs that differ only in kernels, batching or GPUs."""
 MIN_AGREEMENT = 0.998
 """Share of the decided questions, of every type, whose top option is the same."""
 DECIDED = 0.04
@@ -245,9 +255,8 @@ def top(p: dict[str, float]) -> str:
     return max(p, key=p.get)
 
 
-def compare_answers(a: list[dict], b: list[dict], changed: bool = False) -> tuple[list[str], list[str]]:
-    """The comparison as a Markdown table's lines, and what fails. With ``changed``, two checkpoints on one side that
-    must differ."""
+def paired(a: list[dict], b: list[dict]) -> tuple[dict[str, list[tuple[dict, dict]]], list[str]]:
+    """Both files' answers to each question, by question type, and what does not match."""
     a, b = {row["id"]: row for row in a}, {row["id"]: row for row in b}
     failures = []
     if a.keys() != b.keys():
@@ -271,37 +280,70 @@ def compare_answers(a: list[dict], b: list[dict], changed: bool = False) -> tupl
                 failures.append(f"record {key!r}, question {question!r}: other options, or not finite")
                 continue
             pairs[answer["type"]].append((p, q))
+    return pairs, failures
+
+
+def mean_kls(pairs: dict[str, list[tuple[dict, dict]]]) -> dict[str, float]:
+    """Mean KL(b || a) per question type, and over all questions."""
+    kls = {name: fmean(kl(q, p) for p, q in rows) for name, rows in pairs.items()}
+    kls["all"] = fmean(kl(q, p) for rows in pairs.values() for p, q in rows)
+    return kls
+
+
+def compare_answers(
+    a: list[dict], b: list[dict], changed: bool = False, noise: list[tuple[list[dict], list[dict]]] = ()
+) -> tuple[list[str], list[str]]:
+    """The comparison as a Markdown table's lines, and what fails. With ``changed``, two checkpoints on one side that
+    must differ. ``noise`` holds pairs of the model's own runs that differ only in kernels, batching or GPUs."""
+    pairs, failures = paired(a, b)
     if not pairs:
         return [], [*failures, "no question is answered on both sides"]
+    floor: dict[str, float] = defaultdict(float)
+    for left, right in noise:
+        noise_pairs, noise_failures = paired(left, right)
+        failures += [f"noise pair: {failure}" for failure in noise_failures]
+        for name, value in mean_kls(noise_pairs).items():
+            floor[name] = max(floor[name], value)
 
     lines = [
-        "| Questions | Count | Mean KL | Largest difference | Decided | Same top option, of the decided |",
-        "|---|---|---|---|---|---|",
+        "| Questions | Count | Mean KL | Limit | Largest difference | Decided | Same top option, of the decided |",
+        "|---|---|---|---|---|---|---|",
     ]
+    kls = mean_kls(pairs)
     for name in [*sorted(pairs), "all"]:
         rows = [pair for group in pairs.values() for pair in group] if name == "all" else pairs[name]
-        mean_kl = fmean(kl(q, p) for p, q in rows)
+        limit = max(MAX_KL, NOISE_FACTOR * floor[name])
         largest = max(abs(p[option] - q[option]) for p, q in rows for option in p)
         decided = [(p, q) for p, q in rows if min(lead(p), lead(q)) > DECIDED]
         agreement = fmean(top(p) == top(q) for p, q in decided) if decided else 0.0
         share = len(decided) / len(rows)
-        lines.append(f"| {name} | {len(rows)} | {mean_kl:.1e} | {largest:.3f} | {share:.1%} | {agreement:.2%} |")
+        shown = "-" if changed else f"{limit:.1e}"
+        lines.append(
+            f"| {name} | {len(rows)} | {kls[name]:.1e} | {shown} | {largest:.3f} | {share:.1%} | {agreement:.2%} |"
+        )
         if changed:
-            if name == "all" and mean_kl < MIN_CHANGE:
-                failures.append(f"mean KL {mean_kl:.1e} is under {MIN_CHANGE:.0e}: the weights barely differ")
+            if name == "all" and kls[name] < MIN_CHANGE:
+                failures.append(f"mean KL {kls[name]:.1e} is under {MIN_CHANGE:.0e}: the weights barely differ")
             continue
-        if mean_kl > MAX_KL:
-            failures.append(f"{name}: mean KL {mean_kl:.1e} is over {MAX_KL:.0e}")
+        if kls[name] > limit:
+            failures.append(f"{name}: mean KL {kls[name]:.1e} is over {limit:.1e}")
         # A model that decides nothing agrees with anything
         if len(decided) < len(rows) / 2:
             failures.append(f"{name}: only {len(decided)} of {len(rows)} questions are decided")
         elif name == "all" and agreement < MIN_AGREEMENT:
             failures.append(f"{agreement:.2%} of the decided questions agree, under {MIN_AGREEMENT:.1%}")
+    if noise and not changed:
+        lines.append("")
+        lines.append(
+            "Noise floor, the largest mean KL of the noise pairs: "
+            + ", ".join(f"{name} {value:.1e}" for name, value in floor.items())
+        )
     return lines, failures
 
 
 def compare(args: argparse.Namespace) -> None:
-    lines, failures = compare_answers(read_jsonl(args.a), read_jsonl(args.b), args.changed)
+    noise = [(read_jsonl(Path(left)), read_jsonl(Path(right))) for left, right in args.noise]
+    lines, failures = compare_answers(read_jsonl(args.a), read_jsonl(args.b), args.changed, noise)
     print("\n".join(lines))
     for failure in failures[:20]:
         print(f"FAIL {failure}")
@@ -369,6 +411,14 @@ def main() -> None:
     command.add_argument("a", type=Path)
     command.add_argument("b", type=Path)
     command.add_argument("--changed", action="store_true", help="two checkpoints that must differ")
+    command.add_argument(
+        "--noise",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("A", "B"),
+        help="two of the model's own runs that differ only in kernels, batching or GPUs; may be repeated",
+    )
     command.set_defaults(run=compare)
     command = commands.add_parser("score")
     command.add_argument("answers", type=Path)
