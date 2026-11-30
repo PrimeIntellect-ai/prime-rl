@@ -22,8 +22,7 @@ The RL recipes have three layers:
    settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
 2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
    its header gives the node counts): trainer nodes and parallelism, and the inference layout. Some
-   models have more overlays, for example `glm-4.5-air/gpu/rl/h200-1-node.toml` (one trainer node) and
-   `glm-5.3/gpu/rl/h200-llmd.toml` (llm-d router and Mooncake KV offload).
+   models have more overlays, for example `glm-4.5-air/gpu/rl/h200-1-node.toml` (one trainer node).
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
    stronger:
    - `swe.toml`: ScaleSWE with the bash harness, eval on SWE-bench Verified.

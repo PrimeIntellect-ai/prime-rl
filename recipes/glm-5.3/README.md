@@ -1,12 +1,11 @@
 # GLM-5 family at scale
 
-Large-scale RL and serving for the GLM-5 family — `zai-org/GLM-5.3-BF16` for training and serving alike, quantized to per-block FP8 online on the vLLM side — at 131k context: 16 trainer nodes on the custom MoE implementation (expert + context parallelism) and P/D-disaggregated FP8 inference. The [`gpu/rl/h200-llmd.toml`](gpu/rl/h200-llmd.toml) append fronts the same inference plane with the [**llm-d**](https://llm-d.ai) router (Endpoint Picker + Envoy): its `active-request-scorer` load-balances in flight — instead of reacting to delayed metrics like the default `vllm-router` — which, combined with prefix-cache affinity for grouped rollouts, keeps prefill and decode ranks evenly loaded under RL's bursty request pattern. It also offloads KV to a Mooncake distributed CPU pool (1TB per node by default).
+Large-scale RL and serving for the GLM-5 family — `zai-org/GLM-5.3-BF16` for training and serving alike, quantized to per-block FP8 online on the vLLM side — at 131k context: 16 trainer nodes on the custom MoE implementation (expert + context parallelism) and P/D-disaggregated FP8 inference. The [`inference/pd-llmd.toml`](inference/pd-llmd.toml) pre-flight serves `GLM-5.2-FP8` behind the [**llm-d**](https://llm-d.ai) router (Endpoint Picker + Envoy) with KV offloaded to a Mooncake distributed CPU pool.
 
 | Config | What it runs | Topology |
 |---|---|---|
 | [`rl.toml`](rl.toml) | The model layer: `GLM-5.3-BF16` at 131k, AdamW, renderer and parsers. | – |
 | [`gpu/rl/h200.toml`](gpu/rl/h200.toml) | FP8 trainer (`deepgemm_fp8` MoE compute) and P/D-disaggregated inference that serves `GLM-5.3-BF16` with online per-block FP8 quantization behind the default `vllm-router`. | 16 train + 16 infer nodes |
-| [`gpu/rl/h200-llmd.toml`](gpu/rl/h200-llmd.toml) | Append for `gpu/rl/h200.toml`: swaps in the llm-d router (EPP scorer tuning) and Mooncake KV offload. | same |
 | [`sft.toml`](sft.toml) | The SFT model layer: `GLM-5.3-BF16` at 131k, Sign-SGD, renderer. | – |
 | [`gpu/sft/h200.toml`](gpu/sft/h200.toml) | SFT at 131k: CP 8, EP 8, optimizer offload. | 8 train nodes |
 | [`gpu/sft/h200-12-node.toml`](gpu/sft/h200-12-node.toml) | SFT at 16k without CP or offloading. | 12 train nodes |
@@ -16,7 +15,7 @@ Large-scale RL and serving for the GLM-5 family — `zai-org/GLM-5.3-BF16` for t
 ## Requirements
 
 - A Slurm cluster with 8-GPU nodes, a shared filesystem, and at least **32 nodes** (16 trainer + 16 inference) for the RL configs. This guide assumes the shared filesystem is mounted at `/shared` — adjust to your own path. If you have fewer nodes, drop `seq_len`, lower `num_train_nodes`, and reduce `cp` accordingly.
-- InfiniBand/RDMA NICs for the Mooncake KV pool (llm-d append).
+- InfiniBand/RDMA NICs for the Mooncake KV pool (`inference/pd-llmd.toml`).
 - **Sandboxes.** Rollout and eval agents run in sandboxes, wired for [Prime Intellect Sandboxes](https://docs.primeintellect.ai/sandboxes/overview) by default. If you use those, install the `prime` CLI separately and log in:
 
 ```bash
@@ -31,7 +30,7 @@ prime login   # or: prime config set-api-key <your-key>
   - `HF_TOKEN` — the GLM-5 family checkpoints are gated models.
   - `WANDB_API_KEY` — if you log to W&B (`--monitors.wandb`).
 
-### Install llm-d (llm-d append only)
+### Install llm-d (`inference/pd-llmd.toml` only)
 
 The llm-d router ships as vendored binaries (`epp`, `envoy`, `pd-sidecar`). Build them once into `third_party/llmd/bin`:
 
@@ -53,21 +52,16 @@ uv sync --all-extras --all-packages
 ## Tweak before launching
 
 - Pass `--slurm.partition <your-partition>` and `--output-dir` on your shared filesystem.
-- `gpu/rl/h200-llmd.toml` `[inference.kv_cache_offload] device_name` — the RDMA NIC list for Mooncake. Auto-detection is unreliable; set it by hand from `nvidia-smi topo -m` on your nodes.
-- `gpu/rl/h200-llmd.toml` `[inference.kv_cache_offload.cpu] num_bytes` — 1TB per node by default; lower it if your nodes have less RAM.
+- `inference/pd-llmd.toml` `[kv_cache_offload] device_name` — the RDMA NIC list for Mooncake. Auto-detection is unreliable; set it by hand from `nvidia-smi topo -m` on your nodes.
+- `inference/pd-llmd.toml` `[kv_cache_offload.cpu] num_bytes` — 1TB per node by default; lower it if your nodes have less RAM.
 
 ## Start the run
 
 The `rl` entrypoint submits an sbatch job whenever the config has a `[slurm]` table — there is no separate launcher. From the shared checkout:
 
 ```bash
-# GLM-5.3 RL behind the default vllm-router
 uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/data/rl/swe.toml \
   --slurm.partition <partition> --output-dir /shared/outputs
-
-# with the llm-d router + Mooncake KV offload appended
-uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/glm-5.3/gpu/rl/h200-llmd.toml \
-  @ recipes/data/rl/swe.toml --slurm.partition <partition> --output-dir /shared/outputs
 ```
 
 The inference configs are standalone pre-flights: they serve the FP8 checkpoint through the same entrypoint the trainer uses (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster` included — never call `vllm serve` directly), and are a fast way to check that this cluster can serve the model at all before committing it to a run:
