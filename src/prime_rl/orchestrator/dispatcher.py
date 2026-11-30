@@ -22,8 +22,10 @@
   schedule next. Transitions are level-triggered (driven by the eval
   source's emptiness), so in-flight episodes of the opposite kind drain
   naturally on either side of an eval boundary.
-- Staleness never cancels a rollout: tokens past ``max_staleness`` are
-  masked by the sink's queue sweep. Eval episodes are measurements for the
+- By default staleness never cancels a rollout: tokens past ``max_staleness``
+  are masked by the sink's queue sweep. With ``strict_staleness``,
+  ``on_version_pending`` drops the train groups whose dispatch version can no
+  longer train (``min_version``). Eval episodes are measurements for the
   policy version they started with. Online evals may explicitly cancel them
   when a newer checkpoint is ready.
 """
@@ -171,6 +173,7 @@ class Dispatcher:
         unconsumed_train_rollouts: Callable[[], int] | None = None,
         batch_size: Callable[[], int] | None = None,
         trainer_rate: Callable[[], float | None] | None = None,
+        min_version: Callable[[], int | None] | None = None,
     ) -> None:
         self.policy = policy
         self.policy_weights_change = policy_weights_change
@@ -198,6 +201,9 @@ class Dispatcher:
         self.unconsumed_train_rollouts = unconsumed_train_rollouts
         self.batch_size = batch_size
         self.trainer_rate = trainer_rate
+        # The oldest dispatch version a train group may have and still train, or None when staleness never
+        # cancels a rollout
+        self.min_version = min_version
         # Rollouts of the train episodes waiting in ``out_q``, and of every train episode finished so far
         self.queued_train_rollouts = 0
         self.finished_train_rollouts = 0
@@ -464,9 +470,12 @@ class Dispatcher:
             await self.flush_live()
 
     async def on_version_pending(self, step: int) -> None:
-        """Block train scheduling across the weight update. Staleness never
-        cancels a rollout: it keeps sampling fresh tokens, and the sink masks
-        the ones that age past ``max_staleness``."""
+        """Block train scheduling across the weight update, and drop the
+        train groups that can no longer train (``drop_stale_groups``).
+
+        Runs *before* the inference engines pause for the weight update, so
+        the aborts settle while the engines still step (see
+        ``WeightWatcher``)."""
         self.policy_update_pending = True
         if self.on_pause is not None:
             self.on_pause()
@@ -474,6 +483,31 @@ class Dispatcher:
         # No rollout can cross the inference weight swap after this barrier.
         async with self.scheduling_lock:
             pass
+        await self.drop_stale_groups()
+
+    async def drop_stale_groups(self) -> None:
+        """Drop the live-policy train groups dispatched before ``min_version``.
+        Every KV of a group's episodes is at most as old as its dispatch
+        version, so the group ships at earliest in the batch being collected,
+        already past ``max_staleness``. The sink's queue sweep guarantees the
+        bound; this cut saves the inference the group would still spend."""
+        min_version = self.min_version() if self.min_version is not None else None
+        if min_version is None or self.train_envs is None:
+            return
+        stale = [
+            group_id
+            for group_id, group in self.groups.items()
+            if group.kind == "train"
+            and self.train_envs.get(group.env_name).uses_live_policy
+            and group.policy_version_at_start < min_version
+        ]
+        cancelled = 0
+        for group_id in stale:
+            cancelled += await self.drop_group(group_id, reason="stale")
+        if cancelled:
+            get_logger().warning(
+                f"Cancelled {cancelled} train episodes dispatched before policy v{min_version} (strict_staleness)"
+            )
 
     async def on_new_version(self, step: int) -> None:
         """Resume rollout scheduling after inference applies the new policy."""
