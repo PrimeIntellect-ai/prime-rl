@@ -27,9 +27,9 @@ class NGramTable(nn.Module):
         self.weight = nn.Parameter(torch.empty(num_rows, head_dim))
         for name, length in zip(LAYOUT_BUFFERS, (max_ngram_size, num_heads, num_heads), strict=True):
             self.register_buffer(name, torch.zeros(length, dtype=torch.long))
-        self.lookup: NGramLookup = LocalLookup()
+        self.lookup: NGramLookup[Any, Any] = LocalLookup()
 
-    def set_lookup(self, lookup: NGramLookup) -> None:
+    def set_lookup(self, lookup: NGramLookup[Any, Any]) -> None:
         self.lookup = lookup
 
     def set_layout(self, multipliers: list[int], sizes: list[int], offsets: list[int]) -> None:
@@ -187,7 +187,7 @@ class NGramEmbeddings(nn.Module):
         once per forward, and each table's rows travel while the layers before its consumer run."""
         if ngram_ids is None:
             return NGramRows({})
-        groups: dict[int, tuple[NGramLookup, list[int]]] = {}
+        groups: dict[int, tuple[NGramLookup[Any, Any], list[int]]] = {}
         for layer_index in self.hash_positions:
             lookup = self.tables[str(layer_index)].lookup
             groups.setdefault(id(lookup), (lookup, []))[1].append(layer_index)
@@ -203,15 +203,23 @@ class NGramEmbeddings(nn.Module):
 
 @dataclass(frozen=True)
 class NGramRows:
-    """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan)."""
+    """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan).
 
-    started: dict[int, tuple[NGramLookup, Any, Any]]
+    `embed` drops a layer's entry as it reads it, so its rows in flight are freed as soon as the layer is done with
+    them instead of living until the end of the forward (the backward reads neither)."""
+
+    started: dict[int, tuple[NGramLookup[Any, Any], Any, Any] | None]
 
     def embed(self, layer_index: int) -> torch.Tensor | None:
-        """The rows of layer ``layer_index``'s table for the forward's n-grams, or None for a layer without a table."""
+        """The rows of layer ``layer_index``'s table for the forward's n-grams, or None for a layer without a table.
+        Each layer's rows can be read once."""
         if layer_index not in self.started:
             return None
-        lookup, rows, plan = self.started[layer_index]
+        entry = self.started[layer_index]
+        if entry is None:
+            raise RuntimeError(f"Layer {layer_index}'s n-gram rows were already read in this forward")
+        self.started[layer_index] = None
+        lookup, rows, plan = entry
         return lookup.receive(rows, plan).flatten(-2).unsqueeze(0)
 
 

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
 import torch
 import torch.distributed._functional_collectives as funcol
@@ -17,7 +17,7 @@ def count_ids_per_rank(sorted_ids: Int[Tensor, "ids"], rows_per_rank: int, num_r
     return torch.searchsorted(sorted_ids, first_rows).diff()
 
 
-class NGramLookup(Protocol):
+class NGramLookup[PlanT, RowsT](Protocol):
     """Looks rows of a table up in three phases, so a model can start every table's lookup before its first layer:
 
     - `plan`, once for all tables of a forward: what each table's ids need (for a row-sharded mesh, one host sync);
@@ -26,11 +26,11 @@ class NGramLookup(Protocol):
     - `receive`, at the layer that reads the rows: wait for them, in the ids' order.
     """
 
-    def plan(self, num_rows: Sequence[int], ids: Sequence[Tensor]) -> list[Any]: ...
+    def plan(self, num_rows: Sequence[int], ids: Sequence[Tensor]) -> list[PlanT]: ...
 
-    def send(self, weight: Tensor, plan: Any) -> Any: ...
+    def send(self, weight: Tensor, plan: PlanT) -> RowsT: ...
 
-    def receive(self, rows: Any, plan: Any) -> Tensor: ...
+    def receive(self, rows: RowsT, plan: PlanT) -> Tensor: ...
 
 
 class LocalLookup:
@@ -46,7 +46,8 @@ class LocalLookup:
 
 @dataclass(frozen=True)
 class RowDispatchState:
-    sorted_ids: Int[Tensor, "ids"]
+    owned_ids: Int[Tensor, "owned_ids"]
+    """The ids this rank owns, received from every rank (an all-to-all started in `plan`)."""
     original_positions: Int[Tensor, "ids"]
     send_splits: list[int]
     recv_splits: list[int]
@@ -61,8 +62,10 @@ class RowShardedLookup:
         self.mesh = mesh
 
     def plan(self, num_rows: Sequence[int], ids: Sequence[Int[Tensor, "..."]]) -> list[RowDispatchState]:
-        """Sort every table's ids by owner and exchange the per-rank counts of all tables at once: one count
-        all-to-all and one host sync per call, however many tables."""
+        """Sort every table's ids by owner, exchange the per-rank counts of all tables at once (one count all-to-all
+        and one host sync per call, however many tables), then send every table's ids to their owners. The ids
+        don't need the weight, so their all-to-alls start here, all together, instead of each queueing behind the
+        previous table's rows in `send`."""
         num_ranks = self.mesh.size()
         rows_per_rank = [(rows + num_ranks - 1) // num_ranks for rows in num_rows]
         sorted_ids, original_positions, send_counts = [], [], []
@@ -72,10 +75,14 @@ class RowShardedLookup:
             original_positions.append(table_positions)
             send_counts.append(count_ids_per_rank(table_sorted_ids, table_rows_per_rank, num_ranks))
         send_splits, recv_splits = self.exchange_counts(send_counts)
+        owned_ids = [
+            funcol.all_to_all_single(table_sorted_ids, recv, send, self.mesh)
+            for table_sorted_ids, send, recv in zip(sorted_ids, send_splits, recv_splits, strict=True)
+        ]
         return [
             RowDispatchState(*state)
             for state in zip(
-                sorted_ids, original_positions, send_splits, recv_splits, (i.shape for i in ids), rows_per_rank
+                owned_ids, original_positions, send_splits, recv_splits, (i.shape for i in ids), rows_per_rank
             )
         ]
 
@@ -91,13 +98,12 @@ class RowShardedLookup:
     def send(
         self, weight: DTensor, plan: RowDispatchState
     ) -> tuple[Float[Tensor, "owned_ids head_dim"], Float[Tensor, "ids head_dim"]]:
-        """Send the ids to their owners, gather the owned rows and start their way back.
+        """Gather the owned rows of the ids `plan` sent here and start their way back.
 
         Returns the owned rows (the autograd link to the weight) and the rows on their way back (an in-flight
         all-to-all outside autograd), which `receive` joins at the layer that reads them."""
-        owned_ids = funcol.all_to_all_single(plan.sorted_ids, plan.recv_splits, plan.send_splits, self.mesh)
         local_weight = weight.to_local(grad_placements=weight.placements)
-        owned_rows = F.embedding(owned_ids - self.mesh.get_local_rank() * plan.rows_per_rank, local_weight)
+        owned_rows = F.embedding(plan.owned_ids - self.mesh.get_local_rank() * plan.rows_per_rank, local_weight)
         sorted_rows = funcol.all_to_all_single(owned_rows.detach(), plan.send_splits, plan.recv_splits, self.mesh)
         return owned_rows, sorted_rows
 
