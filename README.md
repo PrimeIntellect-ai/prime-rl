@@ -28,18 +28,18 @@ prime-rl: Async RL Training at Scale
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
-1. Fully asynchronous RL for high-throughput agentic training at scale.
-2. Performant: built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference:
-   - Low-precision training and inference: FP8, MXFP8 and NVFP4 for dense layers and routed experts ([details](docs/advanced.md#low-precision-training)).
-   - Expert parallelism with DeepEP and MegaMoE, and context parallelism for long sequences ([scaling](docs/scaling.md)).
-   - RDMA weight transfer from trainer to inference with [ModelExpress](docs/model-express.md).
-   - P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload ([inference](docs/inference.md)).
-   - Custom kernels for sparse attention, MegaMoE and low-precision MoE, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
-3. Agentic environments, batteries included: native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
-4. End-to-end training: pretraining, SFT, RL and evals.
-5. Multi-node deployment with Slurm support.
-6. Broad [model support](#models), including multimodal models.
-7. Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
+1. **Async**: Fully asynchronous RL for high-throughput agentic training at scale.
+2. **Performant**: Built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference:
+   - **Low precision**: FP8, MXFP8 and NVFP4 for dense layers and routed experts, in training and inference ([details](docs/advanced.md#low-precision-training)).
+   - **Parallelism**: Expert parallelism with DeepEP and MegaMoE, and context parallelism for long sequences ([scaling](docs/scaling.md)).
+   - **Weight transfer**: RDMA weight transfer from trainer to inference with [ModelExpress](docs/model-express.md).
+   - **Inference**: P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload ([inference](docs/inference.md)).
+   - **Kernels**: Custom kernels for sparse attention, MegaMoE and low-precision MoE, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
+3. **Environments**: Batteries-included agentic environments, with native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
+4. **End-to-end**: Pretraining, SFT, RL and evals.
+5. **Multi-node**: Deployment with Slurm support.
+6. **Models**: Broad [model support](#models), including multimodal models.
+7. **Recipes**: Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
 
 
 ## Models
