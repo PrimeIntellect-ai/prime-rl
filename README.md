@@ -45,23 +45,21 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 ## Models
 
-The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Other architectures fail at trainer setup. To add one, see [Adding a New Model](docs/development.md#adding-a-new-model).
-
-The latest supported models per provider:
+The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP).
 
 | Provider | Models |
 |---|---|
-| DeepSeek | `DeepSeek-V4-Flash` |
-| Z.ai | `GLM-5`, `GLM-5.3`, `GLM-5.3-Flash` |
-| Qwen | `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` |
-| MiniMax | `MiniMax-M2.5` |
-| NVIDIA | `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B` |
-| Thinking Machines | `Inkling-2-Small`, `Inkling-2-Mini` |
+| DeepSeek | `DeepSeek-V4-Flash` (284B), `DeepSeek-V4-Pro` (1.6T) |
+| Z.ai | `GLM-5.3-Flash` (321B), `GLM-5.3` (753B), `GLM-5` (754B) |
+| Qwen | `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-2.4T-A95B` |
+| MiniMax | `MiniMax-M2.5` (229B), `MiniMax-M2.7` (229B) |
+| NVIDIA | `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B` |
+| Thinking Machines | `Inkling-2-Mini` (26B), `Inkling-2-Small` (594B) |
 | Meta | `Muse-Glimmer-30B` |
-| Poolside | `Laguna-XS.2` |
-| Arcee | `Trinity-Mini` |
-| OpenAI | `gpt-oss` |
-| Prime Intellect | `INTELLECT-3.1` |
+| Poolside | `Laguna-XS.2` (33B), `Laguna-XS-2.1` (33B), `Laguna-S-2.1` (118B), `Laguna-M.1` (226B) |
+| Arcee | `Trinity-Nano` (6B), `Trinity-Mini` (26B), `Trinity-Large` (399B) |
+| OpenAI | `gpt-oss-20b`, `gpt-oss-120b` |
+| Prime Intellect | `INTELLECT-3.1` (107B) |
 
 ## Setup
 
@@ -164,7 +162,7 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 3. [**Alphabet Sort**](examples/basic/alphabet-sort/README.md): Train `Qwen3-4B-Instruct-2507` to sort names alphabetically. Multi-turn LoRA RL without SFT warmup on one H100.
 4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia by searching Wikipedia. Multi-turn tool use.
 5. [**Hendrycks Sanity**](examples/basic/hendrycks-sanity/README.md): Train `Qwen3-1.7B` on a MATH subset that `DeepSeek-R1-Distill-Qwen-1.5B` partially solves (20-80%). Useful for algorithm ablations.
-6. [**Color Codeword**](examples/extra/vlm/README.md): Train `Qwen3.8-Flash-Next` or `Qwen3.5-122B-A10B` on the `color-codeword` image task. Multi-node image RL, plus LoRA SFT for dense and MoE VLMs.
+6. [**Color Codeword**](examples/color-codeword/README.md): Train `Qwen3.8-Flash-Next` or `Qwen3.5-122B-A10B` on the `color-codeword` image task. Multi-node image RL, plus LoRA SFT for dense and MoE VLMs.
 
 ## Recipes
 
