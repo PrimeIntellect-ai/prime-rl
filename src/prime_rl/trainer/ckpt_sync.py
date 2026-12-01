@@ -37,8 +37,8 @@ from prime_rl.utils.pathing import get_step_path, try_rmtree
 METADATA_FILE = ".metadata"
 # R2 needs equal-size multipart parts. 64 MB parts with this many in flight reach the link rate
 TRANSFER_PART_BYTES = 64 << 20
-UPLOAD_PARTS_PER_FILE = 32
-DOWNLOAD_PARTS_IN_FLIGHT = 256
+UPLOAD_PARTS_PER_FILE = 8
+DOWNLOAD_PARTS_IN_FLIGHT = 64
 # Other nodes' uploads are only visible in the remote, so node 0 lists the step until they are in
 UPLOADS_POLL_SECONDS = 1
 UPLOADS_LOG_SECONDS = 60
