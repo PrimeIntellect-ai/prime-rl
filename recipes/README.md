@@ -85,11 +85,25 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
-## One model per family and size
+## Design rules
 
-Keep one recipe per model family and size class. When a newer model of a family arrives at the same
-size (for example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in
-the same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+Every recipe follows these rules:
+
+1. **Minimal and balanced.** An RL compute overlay uses the fewest nodes of its GPU type that fit
+   the model at its context, and enough inference nodes that a trainer step and an inference step
+   take about the same time (1:1). For example, the DeepSeek-V4-Flash B200 trainer is one 8-node
+   FSDP island. To scale up, add replicas: trainer islands (`trainer.model.dp_replicate`) and
+   inference replicas. An SFT overlay uses the fewest nodes that fit.
+2. **One model per family and size.** When a newer model of a family arrives at the same size (for
+   example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
+   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+3. **Trainer defaults.** Model layers do not set the optimizer, learning rate, weight decay or router
+   replay.
+4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
+   shorter. Compute overlays do not change the context length.
+5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
+   (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
+   the [coverage grid](#coverage) when you add one.
 
 ## Inference pre-flights
 
