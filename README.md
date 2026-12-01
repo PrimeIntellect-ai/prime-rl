@@ -43,19 +43,19 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP).
 [Recipes](recipes/README.md) are launch-ready multi-node configs for RL, SFT and inference.
 
-| Provider | Models | EP | CP | Recipes |
+| Provider | Models | Recipes | EP | CP |
 |---|---|---|---|---|
-| DeepSeek | [`DeepSeek-V4-Flash`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash), [`DeepSeek-V4-Pro`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) | ✅ | ✅ | [`deepseek-v4-flash-0731`](recipes/deepseek-v4-flash-0731/) |
-| Z.ai | [`GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash), [`GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3), [`GLM-5`](https://huggingface.co/zai-org/GLM-5) | ✅ | ✅ | [`glm-5.3-flash`](recipes/glm-5.3-flash/), [`glm-5.3`](recipes/glm-5.3/), [`glm-4.5-air`](recipes/glm-4.5-air/) |
-| Qwen | [`Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B), [`Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), [`Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B), [`Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), [`Qwen3.8-2.4T-A95B`](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B) | ✅ | ✅ | [`qwen3.6-35b-a3b`](recipes/qwen3.6-35b-a3b/), [`qwen3.8-27b`](recipes/qwen3.8-27b/), [`qwen3.8-flash-next`](recipes/qwen3.8-flash-next/), [`qwen3-30b-a3b`](recipes/qwen3-30b-a3b/), [`qwen3-235b-a22b`](recipes/qwen3-235b-a22b/) |
-| MiniMax | [`MiniMax-M2.5`](https://huggingface.co/MiniMaxAI/MiniMax-M2.5), [`MiniMax-M2.7`](https://huggingface.co/MiniMaxAI/MiniMax-M2.7) | ✅ | ✅ | [`minimax-m2.5`](recipes/minimax-m2.5/) |
-| NVIDIA | [`Nemotron-3.5-Lightning-30B-A3B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16), [`Nemotron-3-Super-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16), [`Nemotron-3.5-Super-VL-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) | ✅ | ✅ | [`nemotron-3-super`](recipes/nemotron-3-super/), [`nemotron-3.5-super`](recipes/nemotron-3.5-super/) |
-| TML | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini), [`Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small) | ✅ | ✅ | [`inkling-2-small`](recipes/inkling-2-small/) |
-| Meta | [`Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-Glimmer-30B) | — | ✅ | [`muse-glimmer-30b`](recipes/muse-glimmer-30b/) |
-| Poolside | [`Laguna-XS.2`](https://huggingface.co/poolside/Laguna-XS.2), [`Laguna-XS-2.1`](https://huggingface.co/poolside/Laguna-XS-2.1), [`Laguna-S-2.1`](https://huggingface.co/poolside/Laguna-S-2.1), [`Laguna-M.1`](https://huggingface.co/poolside/Laguna-M.1) | ✅ | ✅ | — |
-| Arcee | [`Trinity-Nano`](https://huggingface.co/arcee-ai/Trinity-Nano-Preview), [`Trinity-Mini`](https://huggingface.co/arcee-ai/Trinity-Mini), [`Trinity-Large`](https://huggingface.co/arcee-ai/Trinity-Large-Thinking) | ✅ | ✅ | — |
-| OpenAI | [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b), [`gpt-oss-120b`](https://huggingface.co/openai/gpt-oss-120b) | ✅ | ✅ | — |
-| Prime Intellect | [`INTELLECT-3.1`](https://huggingface.co/PrimeIntellect/INTELLECT-3.1) | ✅ | ✅ | [`intellect-3.1`](recipes/intellect-3.1/) |
+| DeepSeek | [`DeepSeek-V4-Flash`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash), [`DeepSeek-V4-Pro`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) | [`deepseek-v4-flash-0731`](recipes/deepseek-v4-flash-0731/) | ✅ | ✅ |
+| Z.ai | [`GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash), [`GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3), [`GLM-5`](https://huggingface.co/zai-org/GLM-5) | [`glm-5.3-flash`](recipes/glm-5.3-flash/), [`glm-5.3`](recipes/glm-5.3/), [`glm-4.5-air`](recipes/glm-4.5-air/) | ✅ | ✅ |
+| Qwen | [`Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B), [`Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), [`Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B), [`Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), [`Qwen3.8-2.4T-A95B`](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B) | [`qwen3.6-35b-a3b`](recipes/qwen3.6-35b-a3b/), [`qwen3.8-27b`](recipes/qwen3.8-27b/), [`qwen3.8-flash-next`](recipes/qwen3.8-flash-next/), [`qwen3-30b-a3b`](recipes/qwen3-30b-a3b/), [`qwen3-235b-a22b`](recipes/qwen3-235b-a22b/) | ✅ | ✅ |
+| MiniMax | [`MiniMax-M2.5`](https://huggingface.co/MiniMaxAI/MiniMax-M2.5), [`MiniMax-M2.7`](https://huggingface.co/MiniMaxAI/MiniMax-M2.7) | [`minimax-m2.5`](recipes/minimax-m2.5/) | ✅ | ✅ |
+| NVIDIA | [`Nemotron-3.5-Lightning-30B-A3B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16), [`Nemotron-3-Super-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16), [`Nemotron-3.5-Super-VL-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) | [`nemotron-3-super`](recipes/nemotron-3-super/), [`nemotron-3.5-super`](recipes/nemotron-3.5-super/) | ✅ | ✅ |
+| TML | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini), [`Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small) | [`inkling-2-small`](recipes/inkling-2-small/) | ✅ | ✅ |
+| Meta | [`Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-Glimmer-30B) | [`muse-glimmer-30b`](recipes/muse-glimmer-30b/) | — | ✅ |
+| Poolside | [`Laguna-XS.2`](https://huggingface.co/poolside/Laguna-XS.2), [`Laguna-XS-2.1`](https://huggingface.co/poolside/Laguna-XS-2.1), [`Laguna-S-2.1`](https://huggingface.co/poolside/Laguna-S-2.1), [`Laguna-M.1`](https://huggingface.co/poolside/Laguna-M.1) | — | ✅ | ✅ |
+| Arcee | [`Trinity-Nano`](https://huggingface.co/arcee-ai/Trinity-Nano-Preview), [`Trinity-Mini`](https://huggingface.co/arcee-ai/Trinity-Mini), [`Trinity-Large`](https://huggingface.co/arcee-ai/Trinity-Large-Thinking) | — | ✅ | ✅ |
+| OpenAI | [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b), [`gpt-oss-120b`](https://huggingface.co/openai/gpt-oss-120b) | — | ✅ | ✅ |
+| Prime Intellect | [`INTELLECT-3.1`](https://huggingface.co/PrimeIntellect/INTELLECT-3.1) | [`intellect-3.1`](recipes/intellect-3.1/) | ✅ | ✅ |
 
 ## Setup
 
