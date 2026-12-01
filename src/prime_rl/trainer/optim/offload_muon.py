@@ -101,6 +101,12 @@ def _lr_ratios(matrix: _Matrix, update_rms: float) -> list[tuple[int, int, float
     return ranges
 
 
+def _unit_buffer(unit: MuonUnit, stream: torch.cuda.Stream) -> Tensor:
+    """The unit's BF16 input buffer, the shards of ``unit.inputs`` back to back, allocated on ``stream``."""
+    with torch.cuda.stream(stream):
+        return torch.empty(sum(_local(m.param).numel() for m in unit.inputs), dtype=torch.bfloat16, device="cuda")
+
+
 def _prepare(
     unit: MuonUnit,
     optimizer: Muon,
@@ -110,10 +116,12 @@ def _prepare(
     staging: PinnedStagingRing,
     scales_of,
     streams: Streams,
-    staged: dict[int, Tensor] | None = None,
+    buffer: Tensor | None = None,
+    staged: set[int] = frozenset(),
 ) -> tuple[Tensor, torch.cuda.Event]:
-    """Form the unit's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, in its input buffer, except
-    those already there in ``staged`` (by model parameter id). Returns the buffer and an event after its copies.
+    """Form the unit's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, into its input buffer
+    (``buffer``, where the gradient pipeline already staged those of ``staged``, by model parameter id). Returns the
+    buffer and an event after its copies.
 
     ``masters`` and ``groups`` map each model parameter's id to its master and param group, and ``gradients`` each
     master's id to its unscaled gradient sum. ``scales_of(group)`` are ``(decay, correction, scale)``:
@@ -121,15 +129,11 @@ def _prepare(
     Nesterov and ``momentum`` without.
     """
     matrices = unit.inputs
-    with torch.cuda.stream(streams.h2d):
-        buffer = torch.empty(sum(_local(m.param).numel() for m in matrices), dtype=torch.bfloat16, device="cuda")
+    if buffer is None:
+        buffer = _unit_buffer(unit, streams.h2d)
     for matrix, view in zip(matrices, Muon._shard_views(buffer, matrices)):
         param_id = id(matrix.param)
-        if staged is not None and param_id in staged:
-            with torch.cuda.stream(streams.h2d):
-                view.copy_(staged.pop(param_id))
-            continue
-        if not view.numel():
+        if param_id in staged or not view.numel():
             continue
         master, group = masters[param_id], groups[param_id]
         momentum_decay, momentum_correction, gradient_scale = scales_of(group)
@@ -348,6 +352,9 @@ class OffloadedMuon:
     LAUNCH_LAG = 96
     # Launched units whose orthogonalized matrices wait on the GPU to be applied, at most
     MAX_IN_FLIGHT = 3
+    # Whole matrices each rank receives per bucket: smaller than the native step's, since up to MAX_IN_FLIGHT + 1
+    # units hold GPU memory next to the backward's
+    BUCKET_BYTES = 64 * 2**20
 
     def __init__(
         self,
@@ -381,7 +388,7 @@ class OffloadedMuon:
             lr=0.0,
             update_rms=optimizer.update_rms,
             matrix_partitions=matrix_partitions,
-            bucket_bytes=optimizer.bucket_bytes,
+            bucket_bytes=self.BUCKET_BYTES,
         )
         self._planner.schedule = optimizer.schedule
         self._lr_ratios = {
@@ -399,8 +406,10 @@ class OffloadedMuon:
         self._condition = threading.Condition()
         self._hidden: _HiddenStep | None = None
         self._warmed_up = False
-        # Newton-Schulz inputs the gradient pipeline formed and copied to the GPU this step, by model parameter id
-        self._staged: dict[int, Tensor] = {}
+        # The gradient pipeline copies the Newton-Schulz inputs it forms into their unit's buffer (see stage): the
+        # buffers and their views by model parameter id, by unit index, and the staged model parameter ids
+        self._buffers: dict[int, tuple[Tensor, dict[int, Tensor]]] = {}
+        self._staged: set[int] = set()
         self._nesterov = {
             param_id: optimizer.param_groups[index]["nesterov"] for param_id, index in self._group_index.items()
         }
@@ -420,10 +429,19 @@ class OffloadedMuon:
             for param in reversed(params)
             if param in self._planner._matrices and (include is None or id(param) in include)
         ]
-        plan = self._planner._plan(selected)
-        units = [MuonUnit(bucket, bucket.sent) for bucket in plan.buckets] + [
-            MuonUnit(None, chunk) for chunk in plan.local
-        ]
+        by_group, local = defaultdict(list), []
+        for param in selected:
+            sharding = self._planner._matrices[param].sharding
+            (local if sharding is None else by_group[sharding.group]).append(param)
+        units = []
+        bucket_bytes = self._planner.bucket_bytes
+        for members in by_group.values():
+            # Every bucket holds at least one matrix per rank of the group, so that its owners orthogonalize at once:
+            # a matrix larger than the native bucket (an expert stack) shares its bucket with as many others.
+            self._planner.bucket_bytes = max(bucket_bytes, max(2 * param.numel() for param in members))
+            units += [MuonUnit(bucket, bucket.sent) for bucket in self._planner._plan(members).buckets]
+        self._planner.bucket_bytes = bucket_bytes
+        units += [MuonUnit(None, chunk) for chunk in self._planner._plan(local).local]
         for unit in units:
             unit.ready_at = min(position[param_id] for param_id in unit.param_ids)
         # Stable: units that complete together keep the plan's order
@@ -541,15 +559,24 @@ class OffloadedMuon:
         return self._nesterov.get(param_id, False)
 
     def stage(self, param_id: int, update: Tensor) -> torch.cuda.Event:
-        """Copy the Newton-Schulz input the gradient pipeline formed in pinned memory to the GPU, for its unit's
-        preparation. Returns an event after the copy."""
+        """Copy the Newton-Schulz input the gradient pipeline formed in pinned memory to the GPU, into its unit's
+        input buffer. Returns an event after the copy."""
+        index = self._unit_index[param_id]
+        with self._condition:
+            if index not in self._buffers:
+                unit = self.plan[index]
+                buffer = _unit_buffer(unit, self._streams.h2d)
+                views = Muon._shard_views(buffer, unit.inputs)
+                self._buffers[index] = buffer, {id(m.param): view for m, view in zip(unit.inputs, views)}
+            view = self._buffers[index][1].get(param_id)
         with torch.cuda.stream(self._streams.h2d):
-            staged = torch.empty(update.shape, dtype=torch.bfloat16, device="cuda")
-            staged.copy_(update, non_blocking=True)
+            # A local chunk's buffer leaves out empty shards
+            if view is not None:
+                view.copy_(update, non_blocking=True)
             copied = torch.cuda.Event()
             copied.record()
         with self._condition:
-            self._staged[param_id] = staged
+            self._staged.add(param_id)
         return copied
 
     @property
@@ -640,7 +667,7 @@ class OffloadedMuon:
     def _prepare_loop(self, hidden: "_HiddenStep", manager) -> None:
         """Prepare the units in the plan's order as their gradients complete, ahead of their launch."""
         scales = (1.0, 0.0, hidden.scale)
-        for state in hidden.states:
+        for index, state in enumerate(hidden.states):
             unit = state.unit
             with self._condition:
                 while not unit.param_ids <= hidden.ready:
@@ -656,9 +683,9 @@ class OffloadedMuon:
                 state.skipped = True
             else:
                 with self._condition:
-                    staged = {
-                        param_id: self._staged.pop(param_id) for param_id in unit.param_ids if param_id in self._staged
-                    }
+                    buffer, _ = self._buffers.pop(index, (None, None))
+                    staged = unit.param_ids & self._staged
+                    self._staged -= staged
                 state.buffer, state.copied = _prepare(
                     unit,
                     self.optimizer,
@@ -668,6 +695,7 @@ class OffloadedMuon:
                     self._prepare_staging,
                     lambda group: scales,
                     self._streams,
+                    buffer,
                     staged,
                 )
             state.prepared.set()
@@ -701,6 +729,7 @@ class OffloadedMuon:
             if not self._condition.wait_for(lambda: hidden.workers_done == 2, timeout=self._timeout):
                 raise TimeoutError(f"The Muon step during backward did not finish in {self._timeout:.0f} s")
             self._hidden = None
+            self._buffers.clear()
             self._staged.clear()
         timings["muon_wait"] += time.perf_counter() - wait_start
         torch.cuda.current_stream().wait_stream(self._stream)
