@@ -538,11 +538,19 @@ class PayloadHook:
             raise
 
     def discard(self, episode: vf.Episode) -> None:
+        self.discard_keys(
+            [
+                reference["id"]
+                for trace in episode.traces
+                for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values()
+            ]
+        )
+
+    def discard_keys(self, keys: Iterable[str]) -> None:
         if self._server is None:
             return
-        for trace in episode.traces:
-            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values():
-                self.server.delete(reference["id"])
+        for key in keys:
+            self.server.delete(key)
 
 
 def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
