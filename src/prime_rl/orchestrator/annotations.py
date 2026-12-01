@@ -63,6 +63,6 @@ def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
                 info["advantage"] = advantage
                 info["advantage_branches"] = trace.trainable_branches
                 if (values := branch_token_advantages(trace)) is not None:
-                    branches = {branch: {"token_advantages": v.tolist()} for branch, v in values.items()}
+                    branches = {branch: {"token_advantages": v} for branch, v in values.items()}
             updates.append(make_update(trace.id, info=info, branches=branches))
     return updates
