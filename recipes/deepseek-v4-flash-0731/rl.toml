@@ -3,7 +3,7 @@
 # `recipes/data/rl/`:
 #
 #   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b200.toml @ recipes/data/rl/swe.toml
 #   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b300.toml @ recipes/data/rl/swe.toml
 #
 # DeepSeek V4 needs bf16 weights (below), an fp8 KV cache in vLLM, ring context parallelism in the
@@ -20,6 +20,14 @@ name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
 
 [weight_broadcast]
 type = "nccl"
+
+# Full fp32 matmuls on both sides, so the fp32 hyper-connections compute the same values in the
+# trainer and in vLLM.
+[trainer]
+matmul_precision = "highest"
+
+[inference.env_vars]
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
 
 [trainer.optim]
 type = "muon"

@@ -1,7 +1,6 @@
 # B300 overlay for rl.toml: 4 trainer nodes and 4 one-node DEP8 inference replicas, MXFP8 on both
-# sides. Not tested in this layout, and not run on B300 nodes in this form: the settings come from
-# this example's earlier `gpu/rl/b300.toml` (#4525) at 131k with cp 4. Its MXFP8 settings ran on B300 at
-# 131k in research-prod #295 (4 + 4 nodes, cp 8, AdamW).
+# sides. Not tested in this layout: the settings come from this example's earlier `gpu/rl/b300.toml`
+# (#4525) at 131k with cp 4. Its MXFP8 settings ran on B300 at 131k (4 + 4 nodes, cp 8, AdamW).
 #
 #   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b300.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 4
 
