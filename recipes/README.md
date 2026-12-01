@@ -1,27 +1,43 @@
 # Recipes
 
-Configs for frontier models, one folder per model. Most folders hold a layered RL recipe at 256k
-context (below). Some folders also hold, or only hold, self-contained configs (see
-[Self-contained configs](#self-contained-configs)).
+Configs for frontier models, one folder per model. Every recipe composes a model config, a compute
+overlay and a data overlay:
 
-The layered RL recipes have three layers:
+```
+recipes/
+├── <model>/
+│   ├── rl.toml              # RL model layer
+│   ├── sft.toml             # SFT model layer
+│   ├── infer.toml           # inference model layer (some models)
+│   ├── gpu/rl/<hw>.toml     # RL compute overlay
+│   ├── gpu/sft/<hw>.toml    # SFT compute overlay
+│   └── gpu/infer/<hw>.toml  # inference compute overlay
+└── data/
+    ├── rl/<domain>.toml
+    └── sft/<domain>.toml
+```
 
-1. `<model>/rl.toml`: the model definition: the model, its optimizer, and its inference engine
-   settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
-2. `<model>/gpu/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB; its header gives the node counts): trainer nodes and parallelism, fit to one
-   262144-token sample per micro batch, and one inference node per trainer node. The trainer keeps
-   the defaults: optimizer offload, full activation checkpointing and activation offloading.
-3. `data/`: one representative data overlay per domain, updated as models get stronger: `swe.toml`
-   (ScaleSWE with the bash harness, bash + edit tools, eval on SWE-bench Verified), `tool-use.toml`
-   (general-agent tiers 3-4 with native tool calls, eval on 128 held-out tasks) and `math.toml`
-   (INTELLECT-3 math, eval on AIME 2025, for functional tests).
+The RL recipes have three layers:
+
+1. `<model>/rl.toml`: the model definition: the model and its inference engine settings that do
+   not depend on hardware (context length, parsers, prefix caching), and its optimizer.
+2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
+   its header gives the node counts): trainer nodes and parallelism, and the inference layout.
+3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
+   stronger:
+   - `swe.toml`: ScaleSWE with the bash harness, eval on SWE-bench Verified.
+   - `tool-use.toml`: general-agent tiers 3-4 with native tool calls, eval on 128 held-out tasks.
+   - `math.toml`: INTELLECT-3 math, eval on AIME 2025, for functional tests.
+   - `fake.toml`: no data; runs the trainer alone (see [Fit a trainer](#fit-a-trainer)).
 
 ```bash
-uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/data/swe.toml \
+uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes/data/rl/swe.toml \
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
-For a trainer-only run, replace the data overlay with `fake.toml` (see [Fit a trainer](#fit-a-trainer)).
+Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
+GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 runs
+at 128k because its overlays do not fit 256k yet.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -31,13 +47,12 @@ checkpointing and activation offloading.
 |---|---|---|---|---|---|
 | [Muse Glimmer 30B](muse-glimmer-30b/rl.toml) | 1 | 12.5k tok/s | 1,569 tok/s | 52.2 GiB (reserved) | lots of headroom |
 | [Qwen3.8 27B](qwen3.8-27b/rl.toml) | 1 | 8.7k tok/s | 1,084 tok/s | 73.2 GiB (reserved) | |
-| [Nemotron 3 Super](nemotron-3-super/rl.toml) | 2 | 29.5k tok/s | 1,842 tok/s | 106.3 GiB (reserved) | |
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | | | | not tested in this layout |
-| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | | | | not tested in this layout; FP8 trainer and inference, also on B300 (MXFP8) |
+| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | | | | not tested in this layout; FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
 | [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
-| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 41.7k tok/s | 870 tok/s | 107.6 GiB allocated | fake 16k samples (no context parallelism for Inkling 2), FP8 routed experts, full offload, Sign-SGD; RL not tested in this layout |
+| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
 live tensors (`perf/peak_allocated_memory`). Both include memory outside the allocator (NCCL, CUDA
@@ -49,30 +64,68 @@ H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. 
 node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
 Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
 
-## Self-contained configs
+## Coverage
 
-These configs run without overlays. Each header or README gives its launch command.
+Each mark links the compute overlay for that model, entrypoint and GPU:
 
-- [`qwen3-30b-a3b/`](qwen3-30b-a3b/README.md): `Qwen3-30B-A3B` RL on math, SWE and agentic tool use,
-  and SFT on H200. 2 train + 2 infer nodes.
-- [`glm-4.5-air/`](glm-4.5-air/README.md): `GLM-4.5-Air` RL on search, SWE and terminal at 131k
-  context, a two-node SWE budget variant, and an IPO ablation.
-- [`glm-5.3/`](glm-5.3/README.md): the GLM-5 family at scale: 16 trainer nodes, P/D-disaggregated FP8
-  inference, an llm-d router + Mooncake KV-offload variant, `infer/` pre-flights and H200 SFT.
-- [`glm-5.3-flash/swe.toml`](glm-5.3-flash/swe.toml): SWE RL at 128k on 2 trainer nodes + 4 replicas.
-- [`inkling-2-small/`](inkling-2-small): `math-rl.toml` and `swe-rl.toml`, 6 trainer nodes + 2
-  replicas at 8k and 16k.
-- [`deepseek-v4-flash-0731/`](deepseek-v4-flash-0731): `sft.toml`, the vLLM serving pre-flight
-  `inference.toml`, P/D inference `inference_pd.toml`, and the DSpark draft overlay `dspark.toml`.
-- [`minimax-m2.5/swe.toml`](minimax-m2.5/swe.toml): `MiniMax-M2.5` SWE RL.
-- [`intellect-3.1/reproduce.toml`](intellect-3.1/reproduce.toml): reproduce the `INTELLECT-3.1` run, 4 train + 12
-  infer nodes.
-- [`qwen3-235b-a22b/`](qwen3-235b-a22b/README.md): `Qwen3-235B-A22B` SFT on 4 trainer nodes at 16k,
-  a max trainer throughput reference.
+| Model | SFT H100 | SFT H200 | SFT B200 | SFT B300 | RL H100 | RL H200 | RL B200 | RL B300 | Inference H100 | Inference H200 | Inference B200 | Inference B300 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
+| `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `muse-glimmer-30b` |  | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+
+## Design rules
+
+Every recipe follows these rules:
+
+1. **Minimal and balanced.** An RL compute overlay uses the fewest nodes of its GPU type that fit
+   the model at its context, and enough inference nodes that a trainer step and an inference step
+   take about the same time (1:1). For example, the DeepSeek-V4-Flash B200 trainer is one 8-node
+   FSDP island. To scale up, add replicas: trainer islands (`trainer.model.dp_replicate`) and
+   inference replicas. An SFT overlay uses the fewest nodes that fit.
+2. **One model per family and size.** When a newer model of a family arrives at the same size (for
+   example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
+   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
+   tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
+   known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
+   base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
+   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only saves memory; replace it when an overlay fits
+   without it.
+4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
+   shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
+   (GLM-5.3: 128k). Compute overlays do not change the context length.
+5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
+   (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
+   the [coverage grid](#coverage) when you add one.
+
+## Inference pre-flights
+
+An inference recipe composes `<model>/infer.toml` (the model, context length, KV cache and
+parsers) with a compute overlay from `<model>/gpu/infer/`. It checks that a cluster can serve the
+model before a run:
+
+```bash
+uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.toml
+```
+
+- [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
+  H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
+- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
 
 ## ScaleSWE RL
 
-Real weights, `data/swe.toml` (batch 128, group 8), steady steps after warm-up:
+Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-up:
 
 | Model | Trainer + inference | Step time | Trainer waiting | Decode per inference node | Peak allocated | Mismatch KL |
 |---|---|---|---|---|---|---|
@@ -80,7 +133,6 @@ Real weights, `data/swe.toml` (batch 128, group 8), steady steps after warm-up:
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
 | GLM-5.3 Flash | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
-| Nemotron 3 Super | 2 (cp 8, no AC offload) + 4 (DEP8) | 5-6.5 min | ~75% | 3.5k tok/s | 105 GiB | 0.0005 |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
 
 The hybrid linear-attention and Mamba models decode several times slower per inference node than
@@ -112,12 +164,34 @@ Inkling 2 Small (TP8 + EP, online FP8 experts, 32k window, one node, synthetic a
 | 256 / 8,192 / 0.85 | 97k tokens | 2.4k tok/s, 10 s | collapses (1.0k at 256) |
 | **128 / 4,096 / 0.85** | 201k tokens | 2.5k tok/s, 10 s | 2.5k tok/s, 16 s |
 
-## Fit a trainer
+## SFT
 
-`fake.toml` runs the trainer alone on fake 256k samples with random weights and balanced routing:
+SFT recipes have the same three layers: `<model>/sft.toml` (model, renderer, optimizer, sequence
+length), `<model>/gpu/sft/<hw>.toml` (trainer nodes, parallelism, offload, precision, batch) and a
+data overlay from `data/sft/`:
 
 ```bash
-uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/h200.toml @ recipes/fake.toml \
+uv run sft @ recipes/<model>/sft.toml @ recipes/<model>/gpu/sft/h200.toml @ recipes/data/sft/math.toml --slurm.partition <partition> --output-dir <shared-dir>
+```
+
+`data/sft/math.toml` trains on the math split of `PrimeIntellect/INTELLECT-3-SFT-10K`, and
+`data/sft/fake.toml` runs 3 steps on fake samples of the model's sequence length.
+
+Most SFT overlays reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
+
+- `deepseek-v4-flash-0731/gpu/sft/h200.toml`: the 32 H200 node layout (cp 8, ep 16) of a 256k Muon
+  SFT run. `gpu/sft/b200.toml` and `gpu/sft/b300.toml` use the trainer of `gpu/rl/b200.toml` (one
+  8-node island, MXFP8) and are not tested as SFT.
+- `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
+- `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
+  [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
+
+## Fit a trainer
+
+`data/rl/fake.toml` runs the trainer alone on fake 256k samples with random weights and balanced routing:
+
+```bash
+uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes/data/rl/fake.toml \
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 

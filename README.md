@@ -35,7 +35,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 5. Multi-node deployment with Slurm support.
 6. Multimodal support for Qwen3.5 and Qwen3.8 VLMs, with [image RL and SFT examples](examples/extra/vlm/README.md).
 7. Hackable, modular, and extensible by design.
-8. One-line SLURM deployment for frontier models — e.g. [`GLM-5` FP8 with P/D disaggregation, the `llm-d` router, and Mooncake KV offload](recipes/glm-5.3/).
+8. One-line SLURM deployment for frontier models — e.g. [`GLM-5.3` FP8 with P/D disaggregation](recipes/glm-5.3/infer.toml).
 
 
 ## Models support
@@ -59,7 +59,7 @@ The trainer runs the PrimeRL model implementations under `src/prime_rl/trainer/m
 | Trinity (`afmoe`) | `arcee-ai/Trinity-Mini`, … | yes | ✅ | ✅ |
 | GLM-4 · GLM-4.5 MoE · INTELLECT-3 (`glm4_moe`) | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5-Air`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | yes | ✅ | ✅ |
 | GPT-OSS (`gpt_oss`) | `unsloth/gpt-oss-20b-BF16`, … | yes | ✅ | ✅ |
-| Inkling 2, text only (`inkling2`, `inkling2_loop`) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini`, [converted to bf16](docs/advanced.md#custom-modeling) | yes | ✅ | ❌ |
+| Inkling 2, text only (`inkling2`, `inkling2_loop`) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini`, [converted to bf16](docs/advanced.md#custom-modeling) | yes | ✅ | ✅ |
 
 ## Setup
 
@@ -183,7 +183,7 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 
 ## Recipes
 
-The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Most recipes compose a model config, a GPU overlay and a data overlay; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results.
+The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Each recipe composes a model config and a data overlay, plus a GPU overlay for RL; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results.
 
 | Model | Recipe |
 |---|---|
@@ -195,9 +195,7 @@ The [`recipes`](recipes) directory holds the configs for frontier RL, one folder
 | `Inkling-2-Small` | [`inkling-2-small`](recipes/inkling-2-small/) |
 | `MiniMax-M2.5` | [`minimax-m2.5`](recipes/minimax-m2.5/) |
 | `Muse-Glimmer-30B` | [`muse-glimmer-30b`](recipes/muse-glimmer-30b/) |
-| `Nemotron-3-Super-120B-A12B` | [`nemotron-3-super`](recipes/nemotron-3-super/) |
 | `Nemotron-3.5-Super-VL-120B-A12B` | [`nemotron-3.5-super`](recipes/nemotron-3.5-super/) |
-| `Qwen3-30B-A3B` | [`qwen3-30b-a3b`](recipes/qwen3-30b-a3b/) |
 | `Qwen3-235B-A22B` | [`qwen3-235b-a22b`](recipes/qwen3-235b-a22b/) |
 | `Qwen3.6-35B-A3B` | [`qwen3.6-35b-a3b`](recipes/qwen3.6-35b-a3b/) |
 | `Qwen3.8-27B` | [`qwen3.8-27b`](recipes/qwen3.8-27b/) |

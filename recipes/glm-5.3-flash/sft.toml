@@ -1,0 +1,15 @@
+# SFT for glm-5.3-flash. Model settings only: compose it with a compute overlay from `gpu/sft/` and
+# a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/glm-5.3-flash/sft.toml @ recipes/glm-5.3-flash/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+name = "zai-org/GLM-5.3-Flash-BF16"
+
+[optim]
+type = "muon"
+
+[data]
+seq_len = 262144
+
+[slurm]

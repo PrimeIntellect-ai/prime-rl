@@ -1,9 +1,9 @@
 # Qwen3.8 Flash Next (512-expert MoE, hybrid Gated DeltaNet + sparse attention) RL at 256k context.
-# Model settings only: compose it with a compute overlay from `gpu/` and a data config from
-# `recipes/data/`:
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/swe.toml
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144
 
@@ -11,12 +11,6 @@ seq_len = 262144
 
 [model]
 name = "Qwen/Qwen3.8-Flash-Next"
-
-[weight_broadcast]
-type = "nccl"
-
-[trainer]
-enable_router_replay = true
 
 [trainer.optim]
 type = "muon"

@@ -45,7 +45,7 @@ uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
 A checked-in TOML that only parses on top of a base is an overlay. Document how to compose it with a launch command in its header comment, using repo-relative paths:
 
 ```toml
-#   uv run rl @ recipes/glm-4.5-air/swe-budget.toml @ recipes/glm-4.5-air/swe-2-node.toml
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 ```
 
 CI parses every such command with its entrypoint's config class, and fails on an overlay that no command covers.
@@ -264,11 +264,10 @@ The repo ships TOMLs in three places:
 
 **Advanced** (32–2048 GPUs, SLURM):
 
-- [**Qwen3-30B-A3B**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/qwen3-30b-a3b) — `Qwen3-30B-A3B` on math, SWE, and tool use.
-- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` on search, SWE, and terminal; includes a variant that trains the 100B+ MoE on only two nodes.
-- [**Nemotron-3-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3-super) — `Nemotron-3-Super-120B` hybrid-Mamba MoE on SWE at 256k context.
-- [**MiniMax-M2.5 SWE**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/minimax-m2.5) — `MiniMax-M2.5` on agentic SWE.
-- [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/intellect-3.1) — reproduces our INTELLECT-3.1 training run.
+- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k.
+- [**Nemotron-3.5-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — `Nemotron-3.5-Super-120B` hybrid-Mamba MoE RL at 256k context.
+- [**MiniMax-M2.5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/minimax-m2.5) — `MiniMax-M2.5` RL at 128k.
+- [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/intellect-3.1) — the INTELLECT-3.1 model and the compute layout of its training run.
 - [**High-throughput GLM-5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale `GLM-5`/`GLM-5.3` inference with P/D disaggregation and FP8.
 
 ### Worked Example: Compose, Override, Dry-Run
