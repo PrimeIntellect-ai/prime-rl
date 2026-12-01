@@ -33,6 +33,7 @@ Walk-throughs for the core environments (baseline eval → optional SFT warmup �
 Examples that don't follow the basic eval → SFT → RL walk-through pattern:
 
 - [`dynamo/`](extra/dynamo/README.md) — five-step Qwen3 math training with external Dynamo inference and NCCL weight updates
+- `decision/` — SFT on decision records for Clef-Flash (text and images), a stock Qwen3.5 and elephant-1, the runs of [Adding a Decision Model](../docs/development.md#adding-a-decision-model)
 - [`vlm/`](extra/vlm/README.md) — Qwen3.5 / Qwen3.8 multi-node image RL and dense + MoE LoRA SFT
 
 ## Related config folders
