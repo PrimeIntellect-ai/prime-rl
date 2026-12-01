@@ -19,8 +19,8 @@ recipes/
 
 The RL recipes have three layers:
 
-1. `<model>/rl.toml`: the model definition: the model, its optimizer, and its inference engine
-   settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
+1. `<model>/rl.toml`: the model definition: the model and its inference engine settings that do
+   not depend on hardware (context length, parsers, prefix caching), and its optimizer.
 2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
    its header gives the node counts): trainer nodes and parallelism, and the inference layout.
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
@@ -35,8 +35,9 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
-Most models run at 256k context. GLM-4.5-Air, GLM-5.3, MiniMax-M2.5 and INTELLECT-3.1
-run at 128k and are not in the trainer fit table below.
+Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
+GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 runs
+at 128k because its overlays do not fit 256k yet.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -63,11 +64,50 @@ H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. 
 node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
 Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
 
-## One model per family and size
+## Coverage
 
-Keep one recipe per model family and size class. When a newer model of a family arrives at the same
-size (for example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in
-the same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+Each mark links the compute overlay for that model, entrypoint and GPU:
+
+| Model | SFT H100 | SFT H200 | SFT B200 | SFT B300 | RL H100 | RL H200 | RL B200 | RL B300 | Inference H100 | Inference H200 | Inference B200 | Inference B300 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
+| `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `muse-glimmer-30b` |  | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+
+## Design rules
+
+Every recipe follows these rules:
+
+1. **Minimal and balanced.** An RL compute overlay uses the fewest nodes of its GPU type that fit
+   the model at its context, and enough inference nodes that a trainer step and an inference step
+   take about the same time (1:1). For example, the DeepSeek-V4-Flash B200 trainer is one 8-node
+   FSDP island. To scale up, add replicas: trainer islands (`trainer.model.dp_replicate`) and
+   inference replicas. An SFT overlay uses the fewest nodes that fit.
+2. **One model per family and size.** When a newer model of a family arrives at the same size (for
+   example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
+   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
+   tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
+   known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
+   base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
+   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only saves memory; replace it when an overlay fits
+   without it.
+4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
+   shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
+   (GLM-5.3: 128k). Compute overlays do not change the context length.
+5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
+   (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
+   the [coverage grid](#coverage) when you add one.
 
 ## Inference pre-flights
 
