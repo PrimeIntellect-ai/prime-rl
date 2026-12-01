@@ -3,7 +3,7 @@
 # the final state (no judge). 128 tasks are held out for eval. Compose it after a model's rl.toml
 # and compute overlay:
 #
-#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h200.toml @ recipes/data/tool-use.toml
+#   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/h200.toml @ recipes/data/rl/tool-use.toml
 
 [orchestrator]
 batch_size = 128
