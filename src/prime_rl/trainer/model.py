@@ -1100,7 +1100,7 @@ def setup_model(
         apply_force_balanced_routing(model)
 
     configure_moe_runtime(model, config, parallel_dims)
-    configure_ngram_runtime(model, parallel_dims)
+    configure_ngram_runtime(model, parallel_dims, fast_lookup=config.engram_fast_lookup)
     if parallel_dims.ep_enabled:
         # EP replaces params with DTensors that default to requires_grad=True,
         # re-freeze base params that LoRA froze earlier.

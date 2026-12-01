@@ -10,6 +10,12 @@ from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
+from prime_rl.trainer.distributed.engram_kernels import (
+    chunked_segmented_reduce_triton,
+    fast_deduplicate_sorted,
+    gather_rows_triton,
+)
+
 
 def count_ids_per_rank(sorted_ids: Int[Tensor, "ids"], rows_per_rank: int, num_ranks: int) -> Int[Tensor, "ranks"]:
     """How many of `sorted_ids` fall in each rank's rows [rank * rows_per_rank, (rank + 1) * rows_per_rank)."""
@@ -235,8 +241,80 @@ def deduplicate_sorted(
     return unique_ids, inverse, counts
 
 
+class _FastExpandRows(torch.autograd.Function):
+    """`rows[inverse]` as a coalesced int32 gather, whose backward sums the gradients of repeated ids in fp32 with a
+    deterministic, atomic-free segmented reduction (`chunked_segmented_reduce_triton`)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        rows: Float[Tensor, "unique head_dim"],
+        inverse: Int[Tensor, "..."],
+        positions: Int[Tensor, "ids"],
+        unique_idx: Int[Tensor, "ids"],
+    ) -> Float[Tensor, "... head_dim"]:
+        ctx.save_for_backward(positions, unique_idx)
+        ctx.num_rows = rows.shape[0]
+        return gather_rows_triton(rows, inverse)
+
+    @staticmethod
+    def backward(ctx, grad: Float[Tensor, "... head_dim"]) -> tuple[Float[Tensor, "unique head_dim"], None, None, None]:
+        positions, unique_idx = ctx.saved_tensors
+        grad_rows = chunked_segmented_reduce_triton(grad, positions, unique_idx, ctx.num_rows, out_dtype=grad.dtype)
+        return grad_rows, None, None, None
+
+
+@dataclass(frozen=True)
+class FastDeduplicatedPlan:
+    unique: RowDispatchState
+    inverse: Int[Tensor, "..."]
+    positions: Int[Tensor, "ids"]
+    """The permutation that sorts the ids."""
+    unique_idx: Int[Tensor, "ids"]
+    """Each sorted id's index among the distinct ids."""
+
+
+class FastDeduplicatingRowShardedLookup(RowShardedLookup):
+    """`DeduplicatingRowShardedLookup` on int32 ids with Triton kernels (`model.engram_fast_lookup`).
+
+    The ids travel as int32, halving the ids all-to-all; the distinct ids come from a conflict-free Triton
+    compaction, the rows expand with a coalesced gather, and the backward sums repeated ids with a deterministic
+    segmented reduction instead of atomics, so hot n-gram rows do not serialize. Tables must have fewer than 2**31
+    rows."""
+
+    def plan(self, num_rows: Sequence[int], ids: Sequence[Int[Tensor, "..."]]) -> list[FastDeduplicatedPlan]:
+        if max(num_rows, default=0) > torch.iinfo(torch.int32).max:
+            raise ValueError(f"FastDeduplicatingRowShardedLookup needs tables of < 2**31 rows, got {max(num_rows)}")
+        num_ranks = self.mesh.size()
+        rows_per_rank = [(rows + num_ranks - 1) // num_ranks for rows in num_rows]
+        tables = [
+            fast_deduplicate_sorted(table_ids, table_rows_per_rank, num_ranks)
+            for table_ids, table_rows_per_rank in zip(ids, rows_per_rank, strict=True)
+        ]
+        send_splits, recv_splits = self.exchange_counts([counts for *_, counts in tables])
+        plans = []
+        for (unique_ids, inverse, positions, unique_idx, _), send, recv, table_rows_per_rank in zip(
+            tables, send_splits, recv_splits, rows_per_rank, strict=True
+        ):
+            # The distinct ids fill the front of `unique_ids`, already sorted by owner.
+            unique_ids = unique_ids[: sum(send)].contiguous()
+            owned_ids = funcol.all_to_all_single(unique_ids, recv, send, self.mesh)
+            unique = RowDispatchState(owned_ids, None, send, recv, unique_ids.shape, table_rows_per_rank)
+            plans.append(FastDeduplicatedPlan(unique, inverse, positions, unique_idx))
+        return plans
+
+    def send(self, weight: DTensor, plan: FastDeduplicatedPlan) -> tuple[Tensor, Tensor]:
+        return super().send(weight, plan.unique)
+
+    def receive(self, rows: tuple[Tensor, Tensor], plan: FastDeduplicatedPlan) -> Float[Tensor, "... head_dim"]:
+        unique_rows = super().receive(rows, plan.unique)
+        return _FastExpandRows.apply(unique_rows, plan.inverse, plan.positions, plan.unique_idx)
+
+
 __all__ = [
     "DeduplicatingRowShardedLookup",
+    "FastDeduplicatedPlan",
+    "FastDeduplicatingRowShardedLookup",
     "LocalLookup",
     "NGramLookup",
     "RowShardedLookup",
