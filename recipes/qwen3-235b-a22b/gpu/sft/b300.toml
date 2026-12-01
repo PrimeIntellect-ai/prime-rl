@@ -1,16 +1,19 @@
-# B300 overlay for sft.toml: 4 trainer nodes at 16k, the Max Trainer Throughput Recipe
-# (docs/scaling.md#max-trainer-throughput-recipe). FSDP over 32 GPUs with ep 8, one packed 16k
-# sample per GPU per step, full activation checkpointing, fp32 AdamW states, fullgraph compile per
-# block, and no CPU offloading.
+# B300 overlay for sft.toml: 4 trainer nodes, FSDP over 32 GPUs with ep 8 and cp 16, full activation
+# checkpointing, fp32 AdamW states, fullgraph compile per block, and no CPU offloading. cp 16 splits
+# each 256k sample into 16k tokens per GPU, the load of the Max Trainer Throughput Recipe
+# (docs/scaling.md#max-trainer-throughput-recipe): one packed 16k sample per GPU at cp 1, around
+# 46% MFU. Not tested at 256k.
 #
 #   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/qwen3-235b-a22b/gpu/sft/b300.toml @ recipes/data/sft/math.toml
 #
-# As a throughput reference (around 46% MFU), run 20 steps on balanced routing:
+# The throughput reference, 20 steps at 16k on balanced routing:
 #
-#   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/qwen3-235b-a22b/gpu/sft/b300.toml @ recipes/data/sft/fake.toml --model.debug.force-balanced-routing --max-steps 20
+#   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/qwen3-235b-a22b/gpu/sft/b300.toml @ recipes/data/sft/fake.toml --model.seq-len 16384 --data.seq-len 16384 --model.cp 1 --data.batch-size 32 --model.debug.force-balanced-routing --max-steps 20
 
 [model]
 ep = 8
+# Ulysses: 64 query heads give 4 per rank; the 4 KV heads replicate to 16.
+cp = 16
 offload = "none"
 ac_offloading = "None"
 
@@ -25,7 +28,8 @@ fullgraph = true
 type = "torch"
 
 [data]
-batch_size = 32
+# One 256k sample per data-parallel group (32 GPUs / cp 16 = 2).
+batch_size = 2
 micro_batch_size = 1
 
 [deployment]
