@@ -155,7 +155,7 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 1. [**Reverse Text**](examples/basic/reverse-text/README.md): Train `Qwen3-0.6B` to reverse a small chunk of text.
 2. [**Wordle**](examples/basic/wordle/README.md): Train `Qwen3-1.7B` to play Wordle.
 3. [**Alphabet Sort**](examples/basic/alphabet-sort/README.md): Train `Qwen3-4B-Instruct-2507` to sort names alphabetically.
-4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia by searching Wikipedia. Multi-turn tool use.
+4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia by searching Wikipedia.
 5. [**Hendrycks Sanity**](examples/basic/hendrycks-sanity/README.md): Train `Qwen3-1.7B` on a MATH subset that `DeepSeek-R1-Distill-Qwen-1.5B` partially solves (20-80%). Useful for algorithm ablations.
 6. [**Color Codeword**](examples/color-codeword/README.md): Train `Qwen3.8-Flash-Next` or `Qwen3.5-122B-A10B` on the `color-codeword` image task. Multi-node image RL, plus LoRA SFT for dense and MoE VLMs.
 
