@@ -60,6 +60,9 @@ def seal(path: Path) -> None:
     path.unlink()
 
 
+_MAX_CONCURRENT_SEALS = 2
+
+
 class ChunkedJsonl:
     """Appends records to the live chunk of a stream and reports where each one landed:
     JSONL lines by default, raw bytes in ``.bin`` chunks."""
@@ -71,6 +74,7 @@ class ChunkedJsonl:
         self.compress = compress
         self.suffix = suffix
         self._sealing: list[threading.Thread] = []
+        self._seal_gate = threading.BoundedSemaphore(_MAX_CONCURRENT_SEALS)
         numbers = chunk_numbers(directory, suffix)
         last = max(numbers, default=-1)
         # A relaunch appends to the live chunk it finds and starts a new one after a sealed
@@ -116,7 +120,14 @@ class ChunkedJsonl:
         self.size = 0
 
     def _seal(self, number: int) -> None:
+        self._sealing = [thread for thread in self._sealing if thread.is_alive()]
+        path = chunk_path(self.directory, number, self.suffix)
+
+        def run() -> None:
+            with self._seal_gate:
+                seal(path)
+
         # not a daemon: a process that exits mid-seal waits for it rather than leaving a torn twin
-        thread = threading.Thread(target=seal, args=(chunk_path(self.directory, number, self.suffix),))
+        thread = threading.Thread(target=run)
         thread.start()
         self._sealing.append(thread)
