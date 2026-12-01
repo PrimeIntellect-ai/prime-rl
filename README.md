@@ -35,7 +35,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
    - RDMA weight transfer from trainer to inference with [ModelExpress](docs/model-express.md).
    - P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload ([inference](docs/inference.md)).
    - Custom kernels for sparse attention, MegaMoE and low-precision MoE, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
-3. Agentic environments, batteries included: native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments through the [Environments Hub](https://app.primeintellect.ai/dashboard/environments?ex_sort=most_stars), plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
+3. Agentic environments, batteries included: native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
 4. End-to-end training: pretraining, SFT, RL and evals.
 5. Multi-node deployment with Slurm support.
 6. Broad [model support](#models), including multimodal models.
