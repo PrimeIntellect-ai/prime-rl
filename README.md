@@ -42,19 +42,19 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a launch-ready [recipe](recipes/README.md) for multi-node RL, SFT and inference.
 
-| | Provider | Models | EP | CP |
-|:-:|---|---|:-:|:-:|
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png" width="16" height="16" alt=""> | Z.ai | [`GLM-5.3-Flash`](recipes/glm-5.3-flash/), [`GLM-5.3`](recipes/glm-5.3/), `GLM-5`, [`GLM-4.5-Air`](recipes/glm-4.5-air/) | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" width="16" height="16" alt=""> | TML | `Inkling-2-Mini`, [`Inkling-2-Small`](recipes/inkling-2-small/) | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6538815d1bdb3c40db94fbfa/xMBly9PUMphrFVMxLX4kq.png" width="16" height="16" alt=""> | DeepSeek | [`DeepSeek-V4-Flash`](recipes/deepseek-v4-flash-0731/), `DeepSeek-V4-Pro` | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" width="16" height="16" alt=""> | Qwen | `Qwen3.6-27B`, [`Qwen3.6-35B-A3B`](recipes/qwen3.6-35b-a3b/), [`Qwen3.8-27B`](recipes/qwen3.8-27b/), [`Qwen3.8-Flash-Next`](recipes/qwen3.8-flash-next/), `Qwen3.8-2.4T-A95B`, [`Qwen3-235B-A22B`](recipes/qwen3-235b-a22b/) | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/676e38ad04af5bec20bc9faf/dUd-LsZEX0H_d4qefO_g6.jpeg" width="16" height="16" alt=""> | MiniMax | [`MiniMax-M2.5`](recipes/minimax-m2.5/), `MiniMax-M2.7` | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" width="16" height="16" alt=""> | NVIDIA | `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, [`Nemotron-3.5-Super-VL-120B-A12B`](recipes/nemotron-3.5-super/) | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" width="16" height="16" alt=""> | Meta | [`Muse-Glimmer-30B`](recipes/muse-glimmer-30b/) | — | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/699484cbe85a4b61cbc5ee0f/GpYWuz-CovEFgbPOW21dZ.png" width="16" height="16" alt=""> | Poolside | `Laguna-XS.2`, `Laguna-XS-2.1`, `Laguna-S-2.1`, `Laguna-M.1` | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6435718aaaef013d1aec3b8b/GZPnGkfMn8Ino6JbkL4fJ.png" width="16" height="16" alt=""> | Arcee | `Trinity-Nano`, `Trinity-Mini`, `Trinity-Large` | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/68783facef79a05727260de3/UPX5RQxiPGA-ZbBmArIKq.png" width="16" height="16" alt=""> | OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✓ | ✓ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/61e020e4a343274bb132e138/H2mcdPRWtl4iKLd-OYYBc.jpeg" width="16" height="16" alt=""> | Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✓ | ✓ |
+| Provider | Models | EP | CP |
+|---|---|:-:|:-:|
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png" width="16" height="16" alt="" align="absmiddle">&nbsp;Z.ai | [`GLM-5.3-Flash`](recipes/glm-5.3-flash/), [`GLM-5.3`](recipes/glm-5.3/), `GLM-5`, [`GLM-4.5-Air`](recipes/glm-4.5-air/) | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" width="16" height="16" alt="" align="absmiddle">&nbsp;TML | `Inkling-2-Mini`, [`Inkling-2-Small`](recipes/inkling-2-small/) | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6538815d1bdb3c40db94fbfa/xMBly9PUMphrFVMxLX4kq.png" width="16" height="16" alt="" align="absmiddle">&nbsp;DeepSeek | [`DeepSeek-V4-Flash`](recipes/deepseek-v4-flash-0731/), `DeepSeek-V4-Pro` | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" width="16" height="16" alt="" align="absmiddle">&nbsp;Qwen | `Qwen3.6-27B`, [`Qwen3.6-35B-A3B`](recipes/qwen3.6-35b-a3b/), [`Qwen3.8-27B`](recipes/qwen3.8-27b/), [`Qwen3.8-Flash-Next`](recipes/qwen3.8-flash-next/), `Qwen3.8-2.4T-A95B`, [`Qwen3-235B-A22B`](recipes/qwen3-235b-a22b/) | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/676e38ad04af5bec20bc9faf/dUd-LsZEX0H_d4qefO_g6.jpeg" width="16" height="16" alt="" align="absmiddle">&nbsp;MiniMax | [`MiniMax-M2.5`](recipes/minimax-m2.5/), `MiniMax-M2.7` | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png" width="16" height="16" alt="" align="absmiddle">&nbsp;NVIDIA | `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, [`Nemotron-3.5-Super-VL-120B-A12B`](recipes/nemotron-3.5-super/) | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" width="16" height="16" alt="" align="absmiddle">&nbsp;Meta | [`Muse-Glimmer-30B`](recipes/muse-glimmer-30b/) | — | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/699484cbe85a4b61cbc5ee0f/GpYWuz-CovEFgbPOW21dZ.png" width="16" height="16" alt="" align="absmiddle">&nbsp;Poolside | `Laguna-XS.2`, `Laguna-XS-2.1`, `Laguna-S-2.1`, `Laguna-M.1` | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6435718aaaef013d1aec3b8b/GZPnGkfMn8Ino6JbkL4fJ.png" width="16" height="16" alt="" align="absmiddle">&nbsp;Arcee | `Trinity-Nano`, `Trinity-Mini`, `Trinity-Large` | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/68783facef79a05727260de3/UPX5RQxiPGA-ZbBmArIKq.png" width="16" height="16" alt="" align="absmiddle">&nbsp;OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✓ | ✓ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/61e020e4a343274bb132e138/H2mcdPRWtl4iKLd-OYYBc.jpeg" width="16" height="16" alt="" align="absmiddle">&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✓ | ✓ |
 
 ## Setup
 
