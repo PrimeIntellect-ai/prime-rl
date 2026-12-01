@@ -11,7 +11,7 @@ type = "sign_sgd"
 weight_decay = 0.01
 
 [data]
-seq_len = 262144
+seq_len = 131072
 
 [renderer]
 name = "glm-5.3"

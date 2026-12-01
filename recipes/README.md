@@ -36,7 +36,8 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
 ```
 
 Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
-GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k.
+GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 runs
+at 128k because its overlays do not fit 256k yet.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -102,7 +103,8 @@ Every recipe follows these rules:
    AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only saves memory; replace it when an overlay fits
    without it.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
-   shorter. Compute overlays do not change the context length.
+   shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
+   (GLM-5.3: 128k). Compute overlays do not change the context length.
 5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
    (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
    the [coverage grid](#coverage) when you add one.
