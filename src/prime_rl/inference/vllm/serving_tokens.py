@@ -45,6 +45,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.logprobs import FlatLogprobs
 from vllm.outputs import RequestOutput
 
+from prime_rl.inference.patches import PREFILL_PROMPT_TOKENS_KEY
 from prime_rl.inference.vllm.paired_capture import serialize_paired_support
 
 # vLLM's clamp for missing or -inf logprobs; renderers treat it as "no sampling evidence".
@@ -113,8 +114,11 @@ class _PackedOutputs:
                 fields = self.fields.setdefault(output.index, {})
                 if output.routed_experts is not None:
                     # vLLM's capturer picks uint8 or uint16 from the model's expert count. Rows end at the
-                    # last forwarded token; a P/D decode instance's rows begin at its first forward.
-                    num_tokens = len(request_output.prompt_token_ids) + len(output.token_ids)
+                    # last forwarded token; a P/D decode instance's rows begin at its first forward, and a
+                    # P/D prefill instance may forward fewer prompt tokens than the request holds.
+                    params = request_output.kv_transfer_params or {}
+                    num_prompt_tokens = params.get(PREFILL_PROMPT_TOKENS_KEY, len(request_output.prompt_token_ids))
+                    num_tokens = num_prompt_tokens + len(output.token_ids)
                     fields["routed_experts"] = {
                         **encode_array(output.routed_experts),
                         "start": num_tokens - 1 - len(output.routed_experts),
