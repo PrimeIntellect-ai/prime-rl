@@ -257,6 +257,9 @@ def test_native_cpu_muon_kernels_match_python_reference():
         squared_norms = torch.zeros(len(shapes), dtype=torch.float64)
         for micro_step in range(3):
             grads = [torch.randn(shape).to(dtype) for shape, dtype in zip(shapes, gradient_dtypes)]
+            originals = [grad.clone() for grad in grads]
+            # The last accumulation also writes the Newton-Schulz inputs over the BF16 gradients.
+            write = update_momentum and micro_step == 2
             muon_accumulate_multi_(
                 momentums,
                 sums,
@@ -266,8 +269,10 @@ def test_native_cpu_muon_kernels_match_python_reference():
                 gradient_scale=0.37,
                 update_momentum=update_momentum,
                 squared_norms=squared_norms if micro_step == 2 else None,
+                write_updates=[dtype == torch.bfloat16 for dtype in gradient_dtypes] if write else None,
+                nesterov=[True, False, True] if write else None,
             )
-            for index, (grad, mu) in enumerate(zip(grads, mus)):
+            for index, (grad, mu) in enumerate(zip(originals, mus)):
                 if update_momentum:
                     decay = mu if micro_step == 0 else 1.0
                     expected_momentums[index] = expected_momentums[index] * decay + grad.float() * 0.37
@@ -279,6 +284,22 @@ def test_native_cpu_muon_kernels_match_python_reference():
             [total.double().square().sum().item() for total in expected_sums], dtype=torch.float64
         )
         torch.testing.assert_close(squared_norms, expected_norms, rtol=1e-6, atol=0)
+        if update_momentum:
+            for momentum, total, grad, mu, nesterov in zip(momentums, sums, grads, mus, [True, False, True]):
+                if grad.dtype != torch.bfloat16:
+                    continue
+                expected = torch.empty_like(total)
+                muon_update_input_(
+                    momentum.clone(),
+                    total,
+                    expected,
+                    mu=mu,
+                    momentum_decay=1.0,
+                    momentum_correction=0.0,
+                    gradient_scale=0.37,
+                    nesterov=nesterov,
+                )
+                torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
     for nesterov in (True, False):
         for decay, correction in ((1.0, 0.0), (1.0, -0.2), (0.95, 0.37)):
