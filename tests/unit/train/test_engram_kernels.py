@@ -23,6 +23,15 @@ from prime_rl.trainer.optim.muon import Muon, _adamw_
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 
 
+@pytest.fixture(autouse=True)
+def _drop_compiled_graphs():
+    """These tests compile Muon's update helpers for devices and dtypes other test files do not use. Drop those
+    graphs so later tests in the same process stay within dynamo's recompile limit, past which the helpers run
+    eagerly and round differently."""
+    yield
+    torch._dynamo.reset()
+
+
 def _skip_without(device: str, gpus: int = 1) -> None:
     if device == "cuda" and torch.cuda.device_count() < gpus:
         pytest.skip(f"needs {gpus} GPU(s)")
