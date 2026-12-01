@@ -90,7 +90,8 @@ FULL_SUITE_CASES = [
     Case("inkling2_loop-cp2_ep2-compile", "inkling2_loop", cp=2, ep=2, compile=True, overrides={"ac_offloading": None}),
 ]
 SUITES = {"tiny": CASES, "full": FULL_SUITE_CASES}
-TIMEOUTS = {"tiny": 5 * 60, "full": 20 * 60}
+# The full suite takes about 10 min with warm compile caches; a uv.lock change starts CI from cold caches, which takes longer
+TIMEOUTS = {"tiny": 5 * 60, "full": 45 * 60}
 
 # Relative errors against the unsharded reference, about 5x the largest seen. "grad" is the worst parameter's.
 TOLERANCES = {"loss": 1e-5, "grad_norm": 1e-3, "grad": 2e-2}
