@@ -28,18 +28,17 @@ prime-rl: Async RL Training at Scale
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
-1. **Async**: Fully asynchronous RL for high-throughput agentic training at scale.
-2. **Performant**: Built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference:
-   - **Low precision**: FP8, MXFP8 and NVFP4 for dense layers and routed experts, in training and inference ([details](docs/advanced.md#low-precision-training)).
-   - **Parallelism**: Expert parallelism with DeepEP and MegaMoE, and context parallelism for long sequences ([scaling](docs/scaling.md)).
-   - **Weight transfer**: RDMA weight transfer from trainer to inference with [ModelExpress](docs/model-express.md).
-   - **Inference**: P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload ([inference](docs/inference.md)).
-   - **Kernels**: Custom kernels for sparse attention, MegaMoE and low-precision MoE, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
-3. **Environments**: Batteries-included agentic environments, with native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
-4. **End-to-end**: Pretraining, SFT, RL and evals.
-5. **Multi-node**: Deployment with Slurm support.
-6. **Models**: Broad [model support](#models), including multimodal models.
-7. **Recipes**: Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
+- **Fully async RL.** Inference and training run overlapped with a configurable staleness bound, so neither side idles. See [Async Training & Staleness](docs/algorithms.md#async-training--staleness).
+- **Scale.** FSDP2 for training and vLLM for inference train 1T+ MoE models on 1000+ GPUs. Expert parallelism with DeepEP and MegaMoE and context parallelism for long sequences come built in. See [Scaling](docs/scaling.md).
+- **Fast weight updates.** New weights reach the inference engines over NCCL. With [ModelExpress](docs/model-express.md), the engines pull them over RDMA instead, with no collective between trainer and inference.
+- **Low-precision training and inference.** FP8 and MXFP8 for dense layers, and FP8, MXFP8 and NVFP4 for routed experts. NVFP4 experts match the numerics of the vLLM engines. See [Low-precision training](docs/advanced.md#low-precision-training).
+- **Agentic inference.** vLLM engines sit behind one global router (vLLM router or llm-d), with P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload. See [Inference](docs/inference.md).
+- **Custom kernels.** Sparse attention, MegaMoE and low-precision MoE kernels, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
+- **Batteries-included environments.** Native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
+- **End-to-end training.** Pretraining, SFT, RL and evals in one framework. See [Training](docs/training.md) and [Eval](docs/eval.md).
+- **LoRA.** Train low-rank adapters with SFT and RL, and load them straight into vLLM for rollouts. See [LoRA Training](docs/advanced.md#lora-training).
+- **Broad model support.** Custom implementations for frontier models, including multimodal models. See [Models](#models).
+- **Launch-ready recipes.** RL, SFT and inference configs for frontier models on H100, H200, B200 and B300, launched multi-node on Slurm. See [Recipes](recipes/README.md).
 
 
 ## Models
