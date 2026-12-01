@@ -2,8 +2,6 @@
 # from `gpu/rl/` and a data config from `recipes/data/rl/`:
 #
 #   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/search.toml
-#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/terminal.toml
 
 seq_len = 131072
 

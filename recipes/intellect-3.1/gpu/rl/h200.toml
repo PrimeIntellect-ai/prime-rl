@@ -1,7 +1,7 @@
 # H200 overlay for rl.toml: 4 trainer nodes and 12 TP8 inference nodes, the layout of the
 # INTELLECT-3.1 run.
 #
-#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/rl/h200.toml @ recipes/data/rl/mix.toml
+#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
 [deployment]
 type = "multi_node"

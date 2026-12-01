@@ -27,9 +27,6 @@ The RL recipes have three layers:
    - `swe.toml`: ScaleSWE with the bash harness, eval on SWE-bench Verified.
    - `tool-use.toml`: general-agent tiers 3-4 with native tool calls, eval on 128 held-out tasks.
    - `math.toml`: INTELLECT-3 math, eval on AIME 2025, for functional tests.
-   - `search.toml`: openseeker and redsearcher with the rlm `search` skill, eval on BrowseComp.
-   - `terminal.toml`: tmax with the rlm harness, eval on SWE-bench Verified and Terminal-Bench 2.
-   - `mix.toml`: the INTELLECT-3.1 mix of SWE, search, math, logic and code.
    - `fake.toml`: no data; runs the trainer alone (see [Fit a trainer](#fit-a-trainer)).
 
 ```bash
