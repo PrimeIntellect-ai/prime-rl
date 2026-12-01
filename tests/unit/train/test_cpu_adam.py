@@ -324,9 +324,9 @@ def test_native_cpu_muon_kernels_match_python_reference():
     for write_compute in (False, True):
         param = torch.randn(1000)
         delta = torch.randn(1000).bfloat16()
-        expected = param * 0.75 + delta.float()
+        expected = param * 0.75 + delta.float() * -0.3
         # The BF16 copy may overwrite the update it was computed from.
-        muon_apply_(param, delta, decay=0.75, compute=delta if write_compute else None)
+        muon_apply_(param, delta, decay=0.75, scale=-0.3, compute=delta if write_compute else None)
         torch.testing.assert_close(param, expected, rtol=0, atol=0)
         if write_compute:
             torch.testing.assert_close(delta, expected.bfloat16(), rtol=0, atol=0)

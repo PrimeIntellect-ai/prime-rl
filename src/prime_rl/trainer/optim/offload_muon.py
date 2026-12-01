@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 from collections import defaultdict, deque
@@ -5,16 +6,13 @@ from dataclasses import dataclass, field
 
 import torch
 import torch.distributed as dist
-from dion import Muon
-from dion.muon import adjust_lr_for_shape, muon_orthogonalize_update, partition_row_learning_rates
-from dion.opt_utils import create_param_batches, pad_batch
 from torch import Tensor
-from torch.distributed import ProcessGroup
 from torch.distributed.tensor import DTensor
 
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
 from prime_rl.trainer.optim.cpu_adam import muon_apply_, muon_update_input_
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
+from prime_rl.trainer.optim.muon import Muon, _Bucket, _local, _Matrix, _offsets, _shape_class, orthogonalize
 from prime_rl.trainer.utils import empty_pinned
 
 # Wall time per phase of the Muon steps since the last read, for the offload pipeline's debug log.
@@ -51,195 +49,101 @@ class Streams:
     d2h: torch.cuda.Stream
 
 
-@dataclass(eq=False)
-class MuonBatch:
-    """One of dion's batches: matrices of one shape and sharding that are orthogonalized together."""
+class CPUMasterMuon(Muon):
+    """Muon's param groups, hyperparameters and state over the CPU masters of a full offload. The masters are local
+    shards, so they get no matrices: ``OffloadedMuon`` plans and orthogonalizes the model parameters instead."""
 
-    group: dict
-    masters: list[Tensor]
-    model_params: list[DTensor]
-    partitions: tuple[int, ...] | None
-    device_rank: int
-    world_size: int
-    process_group: ProcessGroup | None
-    shard_dim: int | None
-    is_local: bool
-    # The earliest position of its matrices in the model: backward completes the batch's gradients there.
+    def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> None:
+        return None
+
+
+@dataclass(eq=False)
+class MuonUnit:
+    """A unit of the native Muon's plan: a bucket of matrices sharded along a matrix dim, which their owners
+    orthogonalize between two all-to-alls, or a chunk of matrices that every rank holds whole."""
+
+    bucket: _Bucket | None
+    # The bucket's matrices, or the chunk's
+    matrices: list[_Matrix]
+    # The earliest position of its matrices in the model: backward completes the unit's gradients there.
     ready_at: int = 0
     param_ids: frozenset[int] = field(init=False)
 
     def __post_init__(self):
-        self.param_ids = frozenset(id(param) for param in self.model_params)
+        self.param_ids = frozenset(id(matrix.param) for matrix in self.matrices)
+
+    @property
+    def inputs(self) -> list[_Matrix]:
+        """The matrices whose shards the unit's input buffer holds, in its order (``Muon._gather`` and
+        ``Muon._update_local``)."""
+        if self.bucket is not None:
+            return self.bucket.sent
+        return sorted((matrix for matrix in self.matrices if _local(matrix.param).numel()), key=_shape_class)
 
 
-def _duplicate_group(group: ProcessGroup | None, cache: dict) -> ProcessGroup | None:
-    """A communicator of the same ranks, so that Muon's collectives run alongside FSDP's instead of queueing behind
-    them on one communicator."""
-    if group is None or dist.get_world_size(group) == 1:
-        return group
-    if group not in cache:
-        # A few CTAs are enough for the step's all-to-alls and leave the GPU to the backward they overlap with.
-        options = dist.ProcessGroupNCCL.Options()
-        options.config.max_ctas = 8
-        cache[group] = dist.new_group(
-            dist.get_process_group_ranks(group),
-            backend="nccl",
-            pg_options=options,
-            use_local_synchronization=True,
-            group_desc="muon",
-        )
-    return cache[group]
-
-
-def build_muon_plan(
-    optimizer: Muon, model_params: dict[int, DTensor], group_cache: dict, include: set[int] | None = None
-) -> list[MuonBatch]:
-    """Every Muon matrix (or those whose master's id is in ``include``) in dion's batches, ordered by when their
-    gradients complete in backward (the reverse of the model's parameter order, which ``model_params`` follows),
-    and identical on every rank.
-
-    ``model_params`` maps each master's id to its FSDP2 model parameter, which supplies the global shape and
-    placements.
-    """
-    position = {master_id: index for index, master_id in enumerate(model_params)}
-    partitions = {model_params[id(param)]: parts for param, parts in optimizer._matrix_partitions.items()}
-    keyed = []
-    for group_index, group in enumerate(optimizer.param_groups):
-        if group["algorithm"] != "muon":
-            continue
-        device_rank, world_size, process_group, _ = optimizer._get_group_mesh_info(group)
-        process_group = _duplicate_group(process_group, group_cache)
-        masters = [master for master in group["params"] if include is None or id(master) in include]
-        if not masters:
-            continue
-        masters.sort(key=lambda param: position[id(param)], reverse=True)
-        master_by_model = {model_params[id(master)]: master for master in masters}
-        model_batches = create_param_batches(list(master_by_model), batch_size=world_size, matrix_partitions=partitions)
-        for batch_index, model_batch in enumerate(model_batches):
-            shard_dim, is_local = optimizer._get_matrix_shard_dim(model_batch[0], group["flatten"], process_group)
-            batch = MuonBatch(
-                group=group,
-                masters=[master_by_model[param] for param in model_batch],
-                model_params=model_batch,
-                partitions=partitions.get(model_batch[0]),
-                device_rank=device_rank,
-                world_size=world_size,
-                process_group=process_group,
-                shard_dim=shard_dim,
-                is_local=is_local,
-            )
-            batch.ready_at = min(position[id(master)] for master in batch.masters)
-            keyed.append((-batch.ready_at, group_index, batch_index, batch))
-    keyed.sort(key=lambda item: item[:3])
-    return [batch for *_, batch in keyed]
-
-
-def _orthogonalized_updates(batch: MuonBatch, inputs: list[Tensor], newton_schulz):
-    """``-adjusted_lr * orthogonalize(input)`` in BF16 for each local input shard of ``batch``: the update dion's
-    ``muon_update_batch_async`` makes to a zero parameter with zero momentum and weight decay, through the same
-    communication and arithmetic but without the parameter and momentum buffers. Consumes ``inputs``.
-    """
-    group, world_size, process_group = batch.group, batch.world_size, batch.process_group
-    shard_dim, partitions, shape = batch.shard_dim, batch.partitions, batch.model_params[0].shape
-    lr, epsilon = torch.tensor(group["lr"]), torch.tensor(group["epsilon"])
-    count = len(inputs)
-
-    def orthogonalize(matrix: Tensor) -> Tensor:
-        return muon_orthogonalize_update(
-            matrix, partitions=partitions, newton_schulz_func=newton_schulz, flatten=group["flatten"], epsilon=epsilon
-        )
-
-    if batch.is_local:
-        updates = [u if u.numel() == 0 else orthogonalize(u) for u in inputs]
-        inputs.clear()
-    elif shard_dim is not None:
-        # Like dion: pad the batch with dummy matrices and every shard to one size for NCCL, all-to-all so that each
-        # rank orthogonalizes one whole matrix, and back.
-        updates = pad_batch(inputs, world_size)
-        padded_local_size = (shape[shard_dim] + world_size - 1) // world_size
-        local_shard_size = updates[0].size(shard_dim)
-
-        def pad_to_size(tensor: Tensor, size: int) -> Tensor:
-            pad_amount = size - tensor.size(shard_dim)
-            if pad_amount == 0:
-                return tensor
-            return torch.nn.functional.pad(tensor, [0, 0] * (tensor.ndim - 1 - shard_dim) + [0, pad_amount])
-
-        padded = [pad_to_size(u, padded_local_size) for u in updates]
-        shards = [torch.empty_like(padded[0]) for _ in padded]
-        dist.all_to_all(shards, padded, group=process_group, async_op=True).wait()
-        del padded
-        inputs.clear()
-        matrix = torch.cat(shards, dim=shard_dim).narrow(shard_dim, 0, shape[shard_dim])
-        del shards
-        matrix = pad_to_size(orthogonalize(matrix), padded_local_size * world_size)
-        shards = [x.contiguous() for x in torch.tensor_split(matrix, world_size, dim=shard_dim)]
-        del matrix
-        received = [torch.empty_like(shards[0]) for _ in shards]
-        dist.all_to_all(received, shards, group=process_group, async_op=True).wait()
-        del shards
-        updates = [u.narrow(shard_dim, 0, local_shard_size) for u in received[:count]]
-    else:
-        # Replicated matrices: each rank orthogonalizes one and all-gathers the others.
-        updates = pad_batch(inputs, world_size)
-        matrix = orthogonalize(updates[batch.device_rank])
-        if process_group is not None and process_group.size() > 1:
-            updates = [torch.empty_like(u) for u in updates]
-            dist.all_gather(updates, matrix.contiguous(), group=process_group, async_op=True).wait()
-        else:
-            updates = [matrix]
-        inputs.clear()
-        updates = updates[:count]
-
-    # Scale as dion's post-orthogonalize update of a zero parameter: X - adjusted_lr * U.
-    if partitions is None:
-        adjusted_lr = adjust_lr_for_shape(lr, shape, group["adjust_lr"])
-        return [u.mul_(adjusted_lr).neg_() for u in updates]
-    row_lr = partition_row_learning_rates(partitions, shape[-1], lr, group["adjust_lr"])
-    if shard_dim == len(shape) - 2:
-        padded_local_size = (shape[shard_dim] + world_size - 1) // world_size
-        start = min(batch.device_rank * padded_local_size, row_lr.numel())
-        row_lr = row_lr.narrow(0, start, min(padded_local_size, row_lr.numel() - start))
-    row_lr = row_lr.unsqueeze(-1).to(updates[0].device)
-    return [(u * row_lr).neg_().to(torch.bfloat16) for u in updates]
+def _lr_ratios(matrix: _Matrix, update_rms: float) -> list[tuple[int, int, float]]:
+    """The update's scale relative to the lr over element ranges of this rank's shard: ``update_rms · √max(m, n)``
+    of each m x n matrix packed along dim -2, as ``Muon._matrix`` scales them."""
+    param, local = matrix.param, _local(matrix.param)
+    ratios = [update_rms * math.sqrt(max(rows, param.size(-1))) for rows in matrix.partitions]
+    if len(set(ratios)) == 1:
+        return [(0, local.numel(), ratios[0])]
+    if local.ndim != 2:
+        raise NotImplementedError(f"Full offload scales packed matrices of 2-D parameters, got {tuple(param.shape)}")
+    sharding = matrix.sharding
+    first = sharding.offsets[sharding.rank] if sharding is not None and sharding.dim == param.ndim - 2 else 0
+    rows, columns = local.shape
+    ranges = []
+    for start, count, ratio in zip(_offsets(matrix.partitions), matrix.partitions, ratios):
+        low, high = max(start, first) - first, min(start + count, first + rows) - first
+        if low < high:
+            ranges.append((low * columns, high * columns, ratio))
+    return ranges
 
 
 def _prepare(
-    batch: MuonBatch,
+    unit: MuonUnit,
     optimizer: Muon,
+    masters: dict[int, Tensor],
+    groups: dict[int, dict],
     gradients: dict[int, Tensor],
     staging: PinnedStagingRing,
-    scales: tuple[float, float, float],
+    scales_of,
     streams: Streams,
     staged: dict[int, Tensor] | None = None,
-) -> tuple[list[Tensor], torch.cuda.Event]:
-    """Form the batch's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, except those already there
-    in ``staged`` (by model parameter id). Returns the inputs and an event after their copies.
+) -> tuple[Tensor, torch.cuda.Event]:
+    """Form the unit's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, in its input buffer, except
+    those already there in ``staged`` (by model parameter id). Returns the buffer and an event after its copies.
 
-    ``gradients`` maps each master's id to its unscaled gradient sum. ``scales`` are ``(decay, correction, scale)``:
+    ``masters`` and ``groups`` map each model parameter's id to its master and param group, and ``gradients`` each
+    master's id to its unscaled gradient sum. ``scales_of(group)`` are ``(decay, correction, scale)``:
     ``momentum = decay * momentum + correction * sum``, then the input is ``mu * momentum + scale * sum`` with
     Nesterov and ``momentum`` without.
     """
-    group = batch.group
-    momentum_decay, momentum_correction, gradient_scale = scales
-    inputs = []
-    for master, param in zip(batch.masters, batch.model_params):
-        if staged is not None and id(param) in staged:
-            inputs.append(staged.pop(id(param)))
+    matrices = unit.inputs
+    with torch.cuda.stream(streams.h2d):
+        buffer = torch.empty(sum(_local(m.param).numel() for m in matrices), dtype=torch.bfloat16, device="cuda")
+    for matrix, view in zip(matrices, Muon._shard_views(buffer, matrices)):
+        param_id = id(matrix.param)
+        if staged is not None and param_id in staged:
+            with torch.cuda.stream(streams.h2d):
+                view.copy_(staged.pop(param_id))
             continue
+        if not view.numel():
+            continue
+        master, group = masters[param_id], groups[param_id]
+        momentum_decay, momentum_correction, gradient_scale = scales_of(group)
         momentum = optimizer.state[master]["momentum"].view(-1)
         gradient_sum = gradients[id(master)].view(-1)
-        with torch.cuda.stream(streams.h2d):
-            update = torch.empty(master.shape, dtype=torch.bfloat16, device="cuda")
         for start in range(0, master.numel(), staging.numel):
             end = min(start + staging.numel, master.numel())
-            buffer, event = staging.acquire()
-            staged = buffer[: end - start]
+            chunk, event = staging.acquire()
+            chunk = chunk[: end - start]
             prepare_start = time.perf_counter()
             muon_update_input_(
                 momentum[start:end],
                 gradient_sum[start:end],
-                staged,
+                chunk,
                 mu=group["mu"],
                 momentum_decay=momentum_decay,
                 momentum_correction=momentum_correction,
@@ -248,78 +152,118 @@ def _prepare(
             )
             timings["muon_prepare"] += time.perf_counter() - prepare_start
             with torch.cuda.stream(streams.h2d):
-                update.view(-1)[start:end].copy_(staged, non_blocking=True)
+                view.view(-1)[start:end].copy_(chunk, non_blocking=True)
                 event.record()
-        inputs.append(update)
     copied = torch.cuda.Event()
     copied.record(streams.h2d)
-    return inputs, copied
+    return buffer, copied
 
 
 def _launch(
-    batch: MuonBatch, optimizer: Muon, inputs: list[Tensor], copied: torch.cuda.Event, negate: bool = False
+    unit: MuonUnit,
+    planner: Muon,
+    buffer: Tensor,
+    copied: torch.cuda.Event,
+    epsilons: dict[int, float],
+    negate: bool = False,
 ) -> tuple[list[Tensor], torch.cuda.Event]:
-    """Queue the batch's orthogonalization, collectives included, on the current stream. Returns the BF16 updates
-    and an event after them; ``negate`` flips their sign. Every rank must launch the same batches in the same order
-    and at the same point of its program, as it does FSDP's collectives."""
+    """Queue the unit's orthogonalization, its all-to-alls included, on the current stream, as the native Muon's
+    step does it. Returns the BF16 orthogonalized shards of ``unit.inputs`` and an event after them; ``negate``
+    flips their sign. Every rank must launch the same units in the same order and at the same point of its program,
+    as it does FSDP's collectives. ``epsilons`` maps each model parameter's id to its Newton-Schulz epsilon."""
     torch.cuda.current_stream().wait_event(copied)
-    for update in inputs:
-        update.record_stream(torch.cuda.current_stream())
-    updates = _orthogonalized_updates(batch, inputs, optimizer._newton_schulz_func)
-    if negate:
-        torch._foreach_neg_(updates)
+    buffer.record_stream(torch.cuda.current_stream())
+    if unit.bucket is not None:
+        bucket = unit.bucket
+        received = buffer.new_empty(sum(bucket.recv_splits))
+        work = dist.all_to_all_single(
+            received, buffer, bucket.recv_splits, bucket.send_splits, group=bucket.group, async_op=True
+        )
+        hyperparameters = {m.param: {"ns_epsilon": epsilons[id(m.param)]} for m in bucket.owned}
+        work, received, _ = planner._orthogonalize_and_scatter(bucket, work, received, buffer, hyperparameters)
+        work.wait()
+        outputs = Muon._shard_views(received, bucket.sent)
+    else:
+        matrices = unit.inputs
+        outputs = orthogonalize(
+            Muon._shard_views(buffer, matrices),
+            [m.partitions for m in matrices],
+            planner.schedule,
+            [epsilons[id(m.param)] for m in matrices],
+        )
+    if negate and outputs:
+        torch._foreach_neg_(outputs)
     updated = torch.cuda.Event()
     updated.record()
-    return updates, updated
+    return outputs, updated
 
 
 def _apply(
-    batch: MuonBatch,
-    updates: list[Tensor],
+    unit: MuonUnit,
+    outputs: list[Tensor],
     updated: torch.cuda.Event,
+    masters: dict[int, Tensor],
+    scales_of,
     staging: PinnedStagingRing,
     streams: Streams,
-    decay: float | None = None,
     upload: bool = True,
 ):
-    """Copy the updates to the CPU, apply them to the masters with dion's arithmetic
-    (``master = decay * master + update``, by default with dion's weight decay ``1 - lr * weight_decay``) and upload
-    the BF16 model parameters from the staged chunk each update arrived in. Yields after each applied chunk, so
-    that the caller can do more urgent work in between."""
-    group = batch.group
-    if decay is None:
-        # dion computes the decay factor in FP32.
-        decay = (1 - torch.tensor(group["lr"]) * torch.tensor(group["weight_decay"])).item()
+    """Copy the orthogonalized shards to the CPU, apply them to the masters with the native Muon's arithmetic
+    (``master = decay * master - adjusted_lr * U``) and upload the BF16 model parameters from the staged chunk each
+    shard arrived in. ``scales_of(matrix)`` gives the matrix's decay and its ``(start, end, -adjusted_lr)`` element
+    ranges. Yields after each applied chunk, so that the caller can do more urgent work in between."""
     streams.d2h.wait_event(updated)
     # Keep every staging buffer busy: apply the oldest chunk only when its buffer is needed again.
     pending = deque()
-    for master, update, param in zip(batch.masters, updates, batch.model_params):
-        local = param.to_local() if upload and param.dtype == torch.bfloat16 else None
+    for matrix, output in zip(unit.inputs, outputs):
+        master = masters[id(matrix.param)]
+        if not master.numel():
+            continue
+        decay, ranges = scales_of(matrix)
+        local = _local(matrix.param) if upload and matrix.param.dtype == torch.bfloat16 else None
         for start in range(0, master.numel(), staging.numel):
             end = min(start + staging.numel, master.numel())
             if len(pending) == len(staging):
-                _apply_chunk(*pending.popleft(), decay, streams.h2d)
+                _apply_chunk(*pending.popleft(), streams.h2d)
                 yield
             buffer, event = staging.acquire()
             staged = buffer[: end - start]
             with torch.cuda.stream(streams.d2h):
-                staged.copy_(update.view(-1)[start:end], non_blocking=True)
+                staged.copy_(output.view(-1)[start:end], non_blocking=True)
                 event.record()
+            chunk_ranges = [
+                (max(a, start) - start, min(b, end) - start, s) for a, b, s in ranges if a < end and b > start
+            ]
             pending.append(
-                (master.view(-1)[start:end], staged, event, None if local is None else local.view(-1)[start:end])
+                (
+                    master.view(-1)[start:end],
+                    staged,
+                    event,
+                    None if local is None else local.view(-1)[start:end],
+                    decay,
+                    chunk_ranges,
+                )
             )
     while pending:
-        _apply_chunk(*pending.popleft(), decay, streams.h2d)
+        _apply_chunk(*pending.popleft(), streams.h2d)
         yield
 
 
 def _apply_chunk(
-    master: Tensor, staged: Tensor, event: torch.cuda.Event, local: Tensor | None, decay: float, h2d: torch.cuda.Stream
+    master: Tensor,
+    staged: Tensor,
+    event: torch.cuda.Event,
+    local: Tensor | None,
+    decay: float,
+    ranges: list[tuple[int, int, float]],
+    h2d: torch.cuda.Stream,
 ) -> None:
     start = time.perf_counter()
     event.synchronize()
     apply_start = time.perf_counter()
-    muon_apply_(master, staged, decay=decay, compute=staged if local is not None else None)
+    for low, high, scale in ranges:
+        update = staged[low:high]
+        muon_apply_(master[low:high], update, decay=decay, scale=scale, compute=update if local is not None else None)
     timings["muon_d2h_wait"] += apply_start - start
     timings["muon_apply"] += time.perf_counter() - apply_start
     if local is not None:
@@ -328,17 +272,17 @@ def _apply_chunk(
             event.record()
 
 
-def _step_adamw_group(optimizer, group, gradients, gradient_scale):
+def _step_adamw_group(optimizer: Muon, group: dict, gradients: dict[int, Tensor], gradient_scale: float) -> None:
     params = [param for param in group["params"] if id(param) in gradients]
     if not params:
         return
-    states = [optimizer._get_or_initialize_state(param, "adamw") for param in params]
-    # dion keeps one step count per group; the kernel increments the per-parameter counts it is given.
+    moments = [optimizer._state(param, "momentum", "variance") for param in params]
+    # The native Muon keeps one step count per group; the kernel increments the per-parameter counts it is given.
     native_cpu_adamw_step(
         params,
         [gradients[id(param)] for param in params],
-        [state["momentum"] for state in states],
-        [state["variance"] for state in states],
+        [momentum for momentum, _ in moments],
+        [variance for _, variance in moments],
         [torch.full((), group["step"] - 1, dtype=torch.float32) for _ in params],
         lr=group["lr"],
         beta1=group["beta1"],
@@ -350,17 +294,17 @@ def _step_adamw_group(optimizer, group, gradients, gradient_scale):
 
 
 @dataclass(eq=False)
-class _BatchState:
-    batch: MuonBatch
+class _UnitState:
+    unit: MuonUnit
     # Matrices whose gradient the final backward has not offloaded yet
     missing: int = field(init=False)
-    # The count of offloaded gradients when the batch's last one was
+    # The count of offloaded gradients when the unit's last one was
     complete_at: int | None = None
     prepared: threading.Event = field(default_factory=threading.Event)
     skipped: bool = False
-    inputs: list[Tensor] | None = None
+    buffer: Tensor | None = None
     copied: torch.cuda.Event | None = None
-    updates: list[Tensor] | None = None
+    outputs: list[Tensor] | None = None
     updated: torch.cuda.Event | None = None
 
 
@@ -368,9 +312,9 @@ class _BatchState:
 class _HiddenStep:
     """The progress of a step during backward."""
 
-    plan: list[MuonBatch]
+    plan: list[MuonUnit]
     scale: float
-    states: list[_BatchState] = field(init=False)
+    states: list[_UnitState] = field(init=False)
     # Model parameters whose gradient sum is complete
     ready: set[int] = field(default_factory=set)
     # Gradients the final backward offloaded so far
@@ -382,36 +326,70 @@ class _HiddenStep:
     error: BaseException | None = None
 
     def __post_init__(self):
-        self.states = [_BatchState(batch) for batch in self.plan]
+        self.states = [_UnitState(unit) for unit in self.plan]
         for state in self.states:
-            state.missing = len(state.batch.masters)
+            state.missing = len(state.unit.param_ids)
 
 
 class OffloadedMuon:
-    """Muon's step on CPU-resident FP32 masters and momenta, batch by batch: the CPU forms the BF16 Newton-Schulz
-    inputs (``_prepare``), the GPU orthogonalizes them with dion's collectives and arithmetic (``_launch``), and the
-    CPU applies the updates to the masters and uploads the BF16 model parameters (``_apply``).
+    """The native Muon's step on CPU-resident FP32 masters and momenta, unit by unit of its plan: the CPU forms the
+    BF16 Newton-Schulz inputs (``_prepare``), the GPU orthogonalizes them with the native Muon's all-to-alls and
+    Newton-Schulz (``_launch``), and the CPU applies them to the masters and uploads the BF16 model parameters
+    (``_apply``).
 
-    During the final backward (``progress`` and ``param_ready`` drive it), one worker thread prepares each batch once
-    its gradients are complete and another applies it once its updates are; the backward thread launches the batches in the
-    plan's order at fixed points of the backward, ``LAUNCH_LAG`` offloaded gradients after the batch's last one, so
-    that their collectives keep the same order relative to FSDP's on every rank. The step assumes that clipping
-    leaves the gradients unscaled; ``finish_hidden`` completes it and, when clipping does scale them, replaces every
-    hidden update with the clipped one.
+    During the final backward (``progress`` and ``param_ready`` drive it), one worker thread prepares each unit once
+    its gradients are complete and another applies it once it is orthogonalized; the backward thread launches the
+    units in the plan's order at fixed points of the backward, ``LAUNCH_LAG`` offloaded gradients after the unit's
+    last one, so that their collectives keep the same order relative to FSDP's on every rank. The step assumes that
+    clipping leaves the gradients unscaled; ``finish_hidden`` completes it and, when clipping does scale them,
+    replaces every hidden update with the clipped one.
     """
 
     LAUNCH_LAG = 96
-    # Launched batches whose updates wait on the GPU to be applied, at most
+    # Launched units whose orthogonalized matrices wait on the GPU to be applied, at most
     MAX_IN_FLIGHT = 3
 
-    def __init__(self, optimizer: Muon, model_params: dict[int, DTensor], num_threads: int, timeout: float):
+    def __init__(
+        self,
+        optimizer: Muon,
+        model_params: dict[int, DTensor],
+        matrix_partitions: dict[Tensor, tuple[int, ...]],
+        num_threads: int,
+        timeout: float,
+    ):
+        """``optimizer`` holds the CPU masters, ``model_params`` maps each master's id to its FSDP2 model parameter
+        (in the model's order), and ``matrix_partitions`` each packed model parameter to its matrices' row counts."""
+        if optimizer.schedule.dtype != torch.bfloat16:
+            raise NotImplementedError("Full offload streams BF16 Newton-Schulz outputs: use a BF16 schedule")
         self.optimizer = optimizer
         self._timeout = timeout
         self._model_params = model_params
-        self._groups: dict = {}
-        self.plan = build_muon_plan(optimizer, model_params, self._groups)
-        self._batch_index = {id(param): index for index, batch in enumerate(self.plan) for param in batch.model_params}
-        # Preparing a batch can interrupt applying another, so each has its own staging buffers.
+        # By model parameter id: its master and the index of its param group
+        self._masters: dict[int, Tensor] = {}
+        self._group_index: dict[int, int] = {}
+        planner_groups = []
+        for index, group in enumerate(optimizer.param_groups):
+            params = [model_params[id(master)] for master in group["params"]]
+            for master, param in zip(group["params"], params):
+                self._masters[id(param)] = master
+                self._group_index[id(param)] = index
+            planner_groups.append(dict(params=params, algorithm=group["algorithm"]))
+        # The same Muon over the model parameters plans the step: their placements decide how each matrix moves,
+        # and the plan is the same on every rank. It holds no state and never steps.
+        self._planner = Muon(
+            planner_groups,
+            lr=0.0,
+            update_rms=optimizer.update_rms,
+            matrix_partitions=matrix_partitions,
+            bucket_bytes=optimizer.bucket_bytes,
+        )
+        self._planner.schedule = optimizer.schedule
+        self._lr_ratios = {
+            id(param): _lr_ratios(matrix, optimizer.update_rms) for param, matrix in self._planner._matrices.items()
+        }
+        self.plan = self._build_plan()
+        self._unit_index = {param_id: index for index, unit in enumerate(self.plan) for param_id in unit.param_ids}
+        # Preparing a unit can interrupt applying another, so each has its own staging buffers.
         self._prepare_staging = PinnedStagingRing()
         self._apply_staging = PinnedStagingRing()
         self._streams = Streams(h2d=torch.cuda.Stream(), d2h=torch.cuda.Stream())
@@ -423,47 +401,107 @@ class OffloadedMuon:
         self._warmed_up = False
         # Newton-Schulz inputs the gradient pipeline formed and copied to the GPU this step, by model parameter id
         self._staged: dict[int, Tensor] = {}
-        self._nesterov = {id(param): batch.group["nesterov"] for batch in self.plan for param in batch.model_params}
-        _warm_up(self._groups.values())
+        self._nesterov = {
+            param_id: optimizer.param_groups[index]["nesterov"] for param_id, index in self._group_index.items()
+        }
 
-    def _gradients(self, batch: MuonBatch, gradients: dict[int, Tensor]) -> dict[int, Tensor] | None:
-        """The batch's gradient sums, or None if a matrix has none, as dion skips those."""
-        if any(id(master) not in gradients for master in batch.masters):
+    def _group(self, param_id: int) -> dict:
+        """The param group of a model parameter's master, read at every use: a checkpoint load replaces the groups."""
+        return self.optimizer.param_groups[self._group_index[param_id]]
+
+    def _build_plan(self, include: set[int] | None = None) -> list[MuonUnit]:
+        """The native plan of every Muon matrix (or those whose model parameter's id is in ``include``), its units
+        ordered by when backward completes their gradients, the same on every rank."""
+        params = list(self._model_params.values())
+        position = {id(param): index for index, param in enumerate(params)}
+        # Backward's order, so that each bucket holds matrices whose gradients complete close together
+        selected = [
+            param
+            for param in reversed(params)
+            if param in self._planner._matrices and (include is None or id(param) in include)
+        ]
+        plan = self._planner._plan(selected)
+        units = [MuonUnit(bucket, bucket.sent) for bucket in plan.buckets] + [
+            MuonUnit(None, chunk) for chunk in plan.local
+        ]
+        for unit in units:
+            unit.ready_at = min(position[param_id] for param_id in unit.param_ids)
+        # Stable: units that complete together keep the plan's order
+        units.sort(key=lambda unit: -unit.ready_at)
+        return units
+
+    def _gradients(self, unit: MuonUnit, gradients: dict[int, Tensor]) -> dict[int, Tensor] | None:
+        """The unit's gradient sums, or None if a matrix has none; ``_run_leftovers`` plans the others anew."""
+        if any(id(self._masters[param_id]) not in gradients for param_id in unit.param_ids):
             return None
         return gradients
 
+    def _epsilons(self) -> dict[int, float]:
+        return {param_id: self._group(param_id)["epsilon"] for param_id in self._group_index}
+
+    def _scales(self, decay: float | None):
+        """``scales_of(matrix)`` for ``_apply``: the decay (by default the native Muon's ``1 - lr * weight_decay``,
+        in FP32) and the element ranges with ``-adjusted_lr``, ``adjusted_lr = lr_ratio * lr`` in FP32."""
+
+        def scales_of(matrix: _Matrix) -> tuple[float, list[tuple[int, int, float]]]:
+            group = self._group(id(matrix.param))
+            lr = torch.tensor(group["lr"])
+            matrix_decay = decay if decay is not None else (1 - lr * torch.tensor(group["weight_decay"])).item()
+            return matrix_decay, [
+                (low, high, -(lr * ratio).item()) for low, high, ratio in self._lr_ratios[id(matrix.param)]
+            ]
+
+        return scales_of
+
     def _run(
         self,
-        batches: list[MuonBatch],
+        units: list[MuonUnit],
         gradients: dict[int, Tensor],
         scales_of,
         *,
         negate: bool = False,
         decay: float | None = None,
         upload: bool = True,
-    ) -> list[MuonBatch]:
-        """Update ``batches`` in order on the current thread, the CPU work of one batch overlapping the GPU work of
-        the next. Returns the batches skipped for a matrix without a gradient."""
+    ) -> list[MuonUnit]:
+        """Update ``units`` in order on the current thread, the CPU work of one unit overlapping the GPU work of the
+        next. Returns the units skipped for a matrix without a gradient."""
         skipped, launched = [], deque()
-        for batch in batches:
-            if self._gradients(batch, gradients) is None:
-                skipped.append(batch)
+        apply_scales = self._scales(decay)
+        epsilons = self._epsilons()
+        for unit in units:
+            if self._gradients(unit, gradients) is None:
+                skipped.append(unit)
                 continue
-            inputs, copied = _prepare(
-                batch, self.optimizer, gradients, self._prepare_staging, scales_of(batch.group), self._streams
+            buffer, copied = _prepare(
+                unit,
+                self.optimizer,
+                self._masters,
+                {param_id: self._group(param_id) for param_id in unit.param_ids},
+                gradients,
+                self._prepare_staging,
+                scales_of,
+                self._streams,
             )
-            launched.append((batch, *_launch(batch, self.optimizer, inputs, copied, negate)))
+            launched.append((unit, *_launch(unit, self._planner, buffer, copied, epsilons, negate)))
             if len(launched) > 1:
-                deque(_apply(*launched.popleft(), self._apply_staging, self._streams, decay, upload), maxlen=0)
+                self._apply_now(*launched.popleft(), apply_scales, upload)
         while launched:
-            deque(_apply(*launched.popleft(), self._apply_staging, self._streams, decay, upload), maxlen=0)
+            self._apply_now(*launched.popleft(), apply_scales, upload)
         return skipped
 
-    def _run_leftovers(self, skipped: list[MuonBatch], gradients: dict[int, Tensor], scales_of) -> None:
-        """Batch anew the matrices with a gradient whose batch had a matrix without one."""
-        include = {id(master) for batch in skipped for master in batch.masters if id(master) in gradients}
+    def _apply_now(self, unit, outputs, updated, scales_of, upload: bool = True) -> None:
+        deque(
+            _apply(unit, outputs, updated, self._masters, scales_of, self._apply_staging, self._streams, upload),
+            maxlen=0,
+        )
+
+    def _run_leftovers(self, skipped: list[MuonUnit], gradients: dict[int, Tensor], scales_of) -> None:
+        """Plan anew the matrices with a gradient whose unit had a matrix without one."""
+        include = {
+            param_id for unit in skipped for param_id in unit.param_ids if id(self._masters[param_id]) in gradients
+        }
         if include:
-            self._run(build_muon_plan(self.optimizer, self._model_params, self._groups, include), gradients, scales_of)
+            self._run(self._build_plan(include), gradients, scales_of)
 
     def step(
         self,
@@ -503,7 +541,7 @@ class OffloadedMuon:
         return self._nesterov.get(param_id, False)
 
     def stage(self, param_id: int, update: Tensor) -> torch.cuda.Event:
-        """Copy the Newton-Schulz input the gradient pipeline formed in pinned memory to the GPU, for the batch's
+        """Copy the Newton-Schulz input the gradient pipeline formed in pinned memory to the GPU, for its unit's
         preparation. Returns an event after the copy."""
         with torch.cuda.stream(self._streams.h2d):
             staged = torch.empty(update.shape, dtype=torch.bfloat16, device="cuda")
@@ -538,7 +576,7 @@ class OffloadedMuon:
 
     def progress(self, param_id: int | None, manager) -> None:
         """The final backward produced the gradient of the model parameter ``param_id``, or ended (None). Called on
-        the backward thread in the backward's order, which is the same on every rank: launches the batches whose
+        the backward thread in the backward's order, which is the same on every rank: launches the units whose
         launch point the backward passed."""
         if not self._warmed_up:
             return
@@ -546,7 +584,7 @@ class OffloadedMuon:
             hidden = self._hidden_step(manager)
         if param_id is not None:
             hidden.offloaded += 1
-            index = self._batch_index.get(param_id)
+            index = self._unit_index.get(param_id)
             if index is not None:
                 state = hidden.states[index]
                 state.missing -= 1
@@ -560,7 +598,7 @@ class OffloadedMuon:
                 break
             wait_start = time.perf_counter()
             if not state.prepared.wait(timeout=self._timeout):
-                raise TimeoutError(f"A Muon batch was not prepared within {self._timeout:.0f} s")
+                raise TimeoutError(f"A Muon unit was not prepared within {self._timeout:.0f} s")
             prepared = time.perf_counter()
             timings["muon_launch_wait_prepare"] += prepared - wait_start
             with self._condition:
@@ -568,14 +606,16 @@ class OffloadedMuon:
                     lambda: hidden.next_launch - hidden.applied < self.MAX_IN_FLIGHT or hidden.error is not None,
                     timeout=self._timeout,
                 ):
-                    raise TimeoutError(f"No Muon batch was applied within {self._timeout:.0f} s")
+                    raise TimeoutError(f"No Muon unit was applied within {self._timeout:.0f} s")
             timings["muon_launch_wait_apply"] += time.perf_counter() - prepared
             if hidden.error is not None:
                 raise RuntimeError("The Muon step during backward failed") from hidden.error
             if not state.skipped:
                 with torch.no_grad(), torch.cuda.stream(self._stream):
-                    state.updates, state.updated = _launch(state.batch, self.optimizer, state.inputs, state.copied)
-                state.inputs = None
+                    state.outputs, state.updated = _launch(
+                        state.unit, self._planner, state.buffer, state.copied, self._epsilons()
+                    )
+                state.buffer = None
             hidden.next_launch += 1
             with self._condition:
                 hidden.launched.append(state)
@@ -598,36 +638,44 @@ class OffloadedMuon:
             self._condition.notify_all()
 
     def _prepare_loop(self, hidden: "_HiddenStep", manager) -> None:
-        """Prepare the batches in the plan's order as their gradients complete, ahead of their launch."""
+        """Prepare the units in the plan's order as their gradients complete, ahead of their launch."""
         scales = (1.0, 0.0, hidden.scale)
         for state in hidden.states:
+            unit = state.unit
             with self._condition:
-                while not state.batch.param_ids <= hidden.ready:
+                while not unit.param_ids <= hidden.ready:
                     if hidden.error is not None:
                         return
                     self._condition.wait(timeout=1.0)
             gradients = {}
-            for master, param in zip(state.batch.masters, state.batch.model_params):
-                gradient = manager.gradient(id(param))
+            for param_id in unit.param_ids:
+                gradient = manager.gradient(param_id)
                 if gradient is not None:
-                    gradients[id(master)] = gradient
-            if self._gradients(state.batch, gradients) is None:
+                    gradients[id(self._masters[param_id])] = gradient
+            if self._gradients(unit, gradients) is None:
                 state.skipped = True
             else:
                 with self._condition:
                     staged = {
-                        id(param): self._staged.pop(id(param))
-                        for param in state.batch.model_params
-                        if id(param) in self._staged
+                        param_id: self._staged.pop(param_id) for param_id in unit.param_ids if param_id in self._staged
                     }
-                state.inputs, state.copied = _prepare(
-                    state.batch, self.optimizer, gradients, self._prepare_staging, scales, self._streams, staged
+                state.buffer, state.copied = _prepare(
+                    unit,
+                    self.optimizer,
+                    self._masters,
+                    {param_id: self._group(param_id) for param_id in unit.param_ids},
+                    gradients,
+                    self._prepare_staging,
+                    lambda group: scales,
+                    self._streams,
+                    staged,
                 )
             state.prepared.set()
 
     def _apply_loop(self, hidden: "_HiddenStep", manager) -> None:
-        """Apply the launched batches in order as their updates complete on the GPU."""
+        """Apply the launched units in order as their orthogonalization completes on the GPU."""
         started = time.perf_counter()
+        scales_of = self._scales(None)
         while hidden.applied < len(hidden.states):
             with self._condition:
                 if hidden.error is not None:
@@ -638,8 +686,8 @@ class OffloadedMuon:
                     continue
                 hidden.launched.popleft()
             if not state.skipped:
-                deque(_apply(state.batch, state.updates, state.updated, self._apply_staging, self._streams), maxlen=0)
-                state.updates = None
+                self._apply_now(state.unit, state.outputs, state.updated, scales_of)
+                state.outputs = None
             with self._condition:
                 hidden.applied += 1
                 self._condition.notify_all()
@@ -664,14 +712,14 @@ class OffloadedMuon:
         scales = (1.0, gradient_scale - accumulation_scale, gradient_scale)
         self._stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._stream):
-            self._run_leftovers([state.batch for state in hidden.states if state.skipped], gradients, lambda g: scales)
+            self._run_leftovers([state.unit for state in hidden.states if state.skipped], gradients, lambda g: scales)
             if gradient_scale != accumulation_scale:
                 # Clipping scaled the gradients: take back each hidden update, recomputed exactly, and apply the
                 # clipped one. The momentum takes the clipped gradients through their BF16 sum.
-                batches = [state.batch for state in hidden.states if not state.skipped]
+                units = [state.unit for state in hidden.states if not state.skipped]
                 unclipped = (1.0, 0.0, accumulation_scale)
-                self._run(batches, gradients, lambda g: unclipped, decay=1.0, negate=True, upload=False)
-                self._run(batches, gradients, lambda g: scales, decay=1.0)
+                self._run(units, gradients, lambda g: unclipped, decay=1.0, negate=True, upload=False)
+                self._run(units, gradients, lambda g: scales, decay=1.0)
         torch.cuda.current_stream().wait_stream(self._stream)
         torch.cuda.current_stream().wait_stream(self._streams.h2d)
         self._step_adamw(gradients, gradient_scale)
@@ -684,15 +732,3 @@ class OffloadedMuon:
             elif group["algorithm"] != "muon":
                 raise ValueError(f"Full offload does not support Muon's {group['algorithm']} groups")
         timings["muon_adamw"] += time.perf_counter() - start
-
-
-def _warm_up(groups) -> None:
-    """Connect each communicator before Muon's first bulk all-to-all on it (see ``_warmup_muon_mesh``)."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    for group in groups:
-        inputs = [
-            torch.zeros(3 * 1024 * 1024, dtype=torch.bfloat16, device=device) for _ in range(dist.get_world_size(group))
-        ]
-        outputs = [torch.empty_like(tensor) for tensor in inputs]
-        dist.all_to_all(outputs, inputs, group=group, async_op=True).wait()
-    torch.cuda.synchronize()

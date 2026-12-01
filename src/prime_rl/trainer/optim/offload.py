@@ -10,7 +10,6 @@ from typing import Callable
 
 import torch
 import torch.distributed as dist
-from dion import Muon
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW, Optimizer
@@ -23,6 +22,7 @@ from prime_rl.trainer.optim.cpu_adam import muon_accumulate_multi_ as native_muo
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.cpu_adam import sign_sgd_step as native_cpu_sign_sgd_step
 from prime_rl.trainer.optim.cpu_adam import squared_norm as native_squared_norm
+from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.offload_muon import OffloadedMuon
 from prime_rl.trainer.optim.offload_muon import timings as muon_timings
 from prime_rl.trainer.optim.sign_sgd import SignSGD
@@ -849,7 +849,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         optimizer: Optimizer,
         master_weights: dict[int, _MasterWeight],
         dp_replicate: int = 1,
+        matrix_partitions: dict[torch.Tensor, tuple[int, ...]] | None = None,
     ):
+        """``matrix_partitions`` maps each packed model parameter to the row counts of its matrices (Muon)."""
         self.optimizer = optimizer
         self._initialized = False
         self._master_weights = master_weights
@@ -862,8 +864,8 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._cuda_device = torch.cuda.current_device()
         self._chunk_groups = self._build_chunk_groups()
         self._adamw = isinstance(optimizer, AdamW)
-        # Muon's step communicates and needs whole matrices: it updates dion's batches in the same order on every
-        # rank, during the final backward as their gradients complete (see OffloadedMuon).
+        # Muon's step communicates and needs whole matrices: it updates the units of the native Muon's plan in the
+        # same order on every rank, during the final backward as their gradients complete (see OffloadedMuon).
         self._muon = isinstance(optimizer, Muon)
         self._muon_param_ids = {
             id(param)
@@ -885,8 +887,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             OffloadedMuon(
                 optimizer,
                 {param_id: master.model_param for param_id, master in master_weights.items()},
+                matrix_partitions or {},
                 num_threads=num_threads,
-                # The first step also compiles dion's update functions.
+                # The first step also compiles Newton-Schulz.
                 timeout=5 * self._TIMEOUT_SECONDS,
             )
             if self._muon
@@ -1182,8 +1185,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             return
         if self._muon:
             for group in self.optimizer.param_groups:
+                keys = ("momentum",) if group["algorithm"] == "muon" else ("momentum", "variance")
                 for param in group["params"]:
-                    self.optimizer._get_or_initialize_state(param, group["algorithm"])
+                    self.optimizer._state(param, *keys)
             return
         alignment = 256 // torch.empty((), dtype=torch.float32).element_size()
         offsets = {}
