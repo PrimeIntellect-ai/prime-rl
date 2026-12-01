@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import verifiers.v1 as vf
 
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
+from prime_rl.env.fork import FORK_DEPTH_KEY
 from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.types import TaskRequest
@@ -19,6 +20,7 @@ from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
+    from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
 
 
 class TrainSource(Reconfigurable):
@@ -30,9 +32,10 @@ class TrainSource(Reconfigurable):
     the number of its groups that finished plus the open groups the resume re-runs.
     """
 
-    def __init__(self, train_envs: TrainEnvs) -> None:
+    def __init__(self, train_envs: TrainEnvs, prefix_replay: PrefixReplayPool | None = None) -> None:
         self.rng = random.Random(42)
         self.envs = list(train_envs)
+        self.prefix_replay = prefix_replay
         if not self.envs:
             raise ValueError("TrainSource needs at least one train env")
 
@@ -52,23 +55,42 @@ class TrainSource(Reconfigurable):
         # Group id -> (env name, task key, group size), in draw order. The size is fixed at
         # draw time, so a live group size change never resizes an open group.
         self.open_groups: dict[str, tuple[str, str, int]] = {}
+        # Group id -> (env name, task, group size, is_fork) for prefix replay staging.
+        self._group_meta: dict[str, tuple[str, vf.Task, int, bool]] = {}
         self.reopened: deque[tuple[str, vf.Task, int]] = deque()
 
     def reconfigure(self, update: ConfigUpdate) -> None:
         ratios = {source.resolved_name: source.ratio for source in update.config.train.source}
         self.weights = [float(ratios[name]) for name in self.env_names]
+        if self.prefix_replay is not None:
+            self.prefix_replay.reconfigure(update.config.prefix_replay)
 
     def next_task(self, *, step: int) -> TaskRequest:
+        group_id = str(uuid.uuid4())
+        fork_point: dict[str, Any] | None = None
+        selected_fork = None
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
             env_name, task, group_size = self.reopened.popleft()
+        elif self.prefix_replay is not None and (selected_fork := self.prefix_replay.pop_next(group_id)) is not None:
+            env_name = selected_fork.env_name
+            task = selected_fork.task
+            group_size = selected_fork.group_size
+            fork_point = selected_fork.fork_point.model_dump(mode="json", exclude_none=True)
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
             group_size = self.envs_by_name[env_name].config.group_size
-        group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
-        return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
+        self._group_meta[group_id] = (env_name, task, group_size, selected_fork is not None)
+        return TaskRequest(
+            env_name=env_name,
+            task=task,
+            step=step,
+            rollouts=group_size,
+            group_id=group_id,
+            fork_point=fork_point,
+        )
 
     def group_size(self, group_id: str) -> int | None:
         """The size an open group was drawn with; None once the group closed."""
@@ -77,21 +99,45 @@ class TrainSource(Reconfigurable):
 
     def close_groups(self, group_ids: Iterable[str]) -> None:
         """Close groups that shipped samples or finalized without training."""
-        for group_id in group_ids:
+        closed = list(group_ids)
+        for group_id in closed:
             self.open_groups.pop(group_id, None)
+            self._group_meta.pop(group_id, None)
+        if self.prefix_replay is not None and closed:
+            self.prefix_replay.release_groups(closed)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Report a finalized group and return whether it should train."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         env_name = episode_env_name(group[0])
-        admitted = self.curricula[env_name].on_result(group)
+        group_id = group[0].group.id if group[0].group is not None else None
+        meta = self._group_meta.get(group_id) if group_id is not None else None
+        is_fork = (meta[3] if meta is not None else False) or any(
+            int(trace.info.get(FORK_DEPTH_KEY, 0)) > 0 for ep in group for trace in ep.traces
+        )
+        admitted = self.curricula[env_name].on_result(group, observe_sampler=not is_fork)
         if not isinstance(admitted, bool):
             raise TypeError(f"Curriculum.on_result() must return bool, got {type(admitted).__name__}")
         if admitted:
             self._admitted[env_name] += 1
         else:
             self._rejected[env_name] += 1
+        if self.prefix_replay is not None:
+            if meta is not None:
+                meta_env, task, group_size, _ = meta
+                self.prefix_replay.record_group(meta_env, task, group_size, group, is_fork=is_fork)
+            else:
+                # Adopted in-flight group after rollout-checkpoint resume: recover task if possible,
+                # otherwise ensure any emitted fork-point checkpoints are still cleaned up.
+                task_key = group[0].task.key
+                task = self.curricula[env_name].sampler.find_task(task_key) if task_key is not None else None
+                if task is not None:
+                    open_entry = self.open_groups.get(group_id) if group_id is not None else None
+                    group_size = open_entry[2] if open_entry is not None else len(group)
+                    self.prefix_replay.record_group(env_name, task, group_size, group, is_fork=is_fork)
+                else:
+                    self.prefix_replay.discard_group_fork_points(env_name, group)
         return admitted
 
     def metrics(self) -> dict[str, float]:
@@ -103,6 +149,8 @@ class TrainSource(Reconfigurable):
             if total:
                 metrics[f"curriculum/{env_name}/admission_rate"] = admitted / total
             metrics |= {f"curriculum/{env_name}/{name}": float(value) for name, value in curriculum.metrics().items()}
+        if self.prefix_replay is not None:
+            metrics |= self.prefix_replay.metrics()
         return metrics
 
     def state_dict(self) -> dict[str, Any]:

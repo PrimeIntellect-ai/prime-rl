@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from verifiers.v1.trace import Error, RunInfo, Timing
 from verifiers.v1.types import Usage
 
+from prime_rl.env.fork import FORK_DEPTH_KEY, FORK_POINTS_KEY
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNLABELED
 
 MAX_ERROR_CHARS = 4000
@@ -191,7 +192,7 @@ def trace_head(trace: vf.Trace) -> TraceHead:
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
-    info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    info = {key: trace.info[key] for key in (PAYLOAD_INFO_KEY, FORK_POINTS_KEY, FORK_DEPTH_KEY) if key in trace.info}
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),

@@ -148,6 +148,7 @@ class Env:
         group_id: str | None = None,
         restore: str | None = None,
         request_id: str | None = None,
+        fork_point: dict | None = None,
     ) -> EpisodeHead:
         """Run and return the head of the episode, holding its record when ``record`` asks
         for it. ``on_delta`` sees each delta of the env worker pool's stream — a turn or a
@@ -175,6 +176,7 @@ class Env:
                 group_id=group_id,
                 restore=restore,
                 request_id=request_id,
+                fork_point=fork_point,
             )
         finally:
             self._in_flight[replica] -= 1

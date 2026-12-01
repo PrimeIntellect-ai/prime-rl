@@ -75,6 +75,7 @@ from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
+from prime_rl.orchestrator.prefix_replay import CleanupItem, PrefixReplayPool
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
@@ -106,6 +107,7 @@ from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    confined,
     get_all_ckpt_steps,
     get_broadcast_dir,
     get_config_dir,
@@ -208,6 +210,8 @@ class Orchestrator:
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
+        on_snapshots_seen = self.ckpt_manager.snapshots.orphan if self.ckpt_manager is not None else None
+        self.prefix_replay = PrefixReplayPool(self.config.prefix_replay, on_snapshots_seen=on_snapshots_seen)
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
@@ -346,7 +350,7 @@ class Orchestrator:
                 if not (self.ckpt_manager.get_ckpt_path(step) / "progress.pt").is_file():
                     ledger.record(step, [])
             await self.sweep_snapshots()
-        self.train_source = TrainSource(self.train_envs)
+        self.train_source = TrainSource(self.train_envs, prefix_replay=self.prefix_replay)
         open_work = None
         if self.resume_step is not None:
             open_work = self.ckpt_manager.load(
@@ -846,6 +850,13 @@ class Orchestrator:
                 self.apply_config_update()
                 self.shipped_state = (step, build_state(self.progress, self.train_source, self.config_state()))
                 self.apply_control()
+            # Advance the 1-step prefix replay pool for the next step and discard unselected checkpoints.
+            if self.train_envs is not None:
+                min_group_size = min(env.config.group_size for env in self.train_envs)
+                num_groups = max(1, self.config.batch_size // min_group_size)
+                replay_cleanup = self.prefix_replay.advance_step(num_groups)
+                if replay_cleanup:
+                    await self.cleanup_prefix_replay(replay_cleanup)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
             save_ckpt_time = await self.maybe_save_ckpt(step)
 
@@ -1381,6 +1392,28 @@ class Orchestrator:
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
 
+    async def cleanup_prefix_replay(self, items: list[CleanupItem]) -> None:
+        """Unlink confined restore files and discard sandbox snapshots no longer needed by prefix replay."""
+        ledger = self.ckpt_manager.snapshots if self.ckpt_manager is not None else None
+        for item in items:
+            for path in item.restore_paths:
+                try:
+                    confined(path, root=self.config.output_dir).unlink(missing_ok=True)
+                except ValueError as exc:
+                    get_logger().warning(f"Refusing to remove prefix-replay restore file: {exc}")
+                except OSError as exc:
+                    get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
+            if item.snapshots and self.train_envs is not None:
+                try:
+                    env = self.train_envs.get(item.env_name)
+                    deleted = await env.discard(item.snapshots)
+                    if ledger is not None and deleted:
+                        ledger.mark_deleted(set(deleted))
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not interrupt training
+                    get_logger().warning(
+                        f"Failed to discard {len(item.snapshots)} prefix-replay snapshot(s) for {item.env_name}: {exc!r}"
+                    )
+
     async def sweep_snapshots(self, final: bool = False) -> None:
         """Delete the box snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
@@ -1403,7 +1436,10 @@ class Orchestrator:
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
         try:
-            deleted = await ledger.sweep(self.ckpt_manager.ckpt_dir, next(iter(self.train_envs)).discard, kept)
+            held_ids = None if final else self.prefix_replay.live_snapshot_ids()
+            deleted = await ledger.sweep(
+                self.ckpt_manager.ckpt_dir, next(iter(self.train_envs)).discard, kept, held_ids=held_ids
+            )
         except Exception as error:  # noqa: BLE001 - the snapshots stay in the ledger
             get_logger().warning(f"Deleting unused rollout snapshots failed: {error!r}")
             return
@@ -1567,6 +1603,10 @@ class Orchestrator:
                 await self.watcher.stop()
                 # The stop lets a running pending hook finish, which may start a checkpoint.
                 await finish_ckpt()
+            if self.train_envs is not None:
+                replay_cleanup = self.prefix_replay.drain_all()
+                if replay_cleanup:
+                    await self.cleanup_prefix_replay(replay_cleanup)
             if clean_exit and self.saves_rollouts:
                 await self.sweep_snapshots(final=True)
             if self.periodic_logger is not None:

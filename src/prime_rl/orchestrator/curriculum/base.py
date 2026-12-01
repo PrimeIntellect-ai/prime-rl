@@ -51,7 +51,7 @@ class Curriculum:
                 raise TypeError(f"Unsupported admission gate config: {type(gate_config).__name__}")
             self.gates[name] = gate
 
-    def on_result(self, group: list[EpisodeHead]) -> bool:
+    def on_result(self, group: list[EpisodeHead], *, observe_sampler: bool = True) -> bool:
         """Observe every result and admit trainable groups that pass every gate."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")
@@ -60,7 +60,8 @@ class Curriculum:
             raise ValueError("A finalized group is missing Task.key")
         if len(task_keys) != 1:
             raise ValueError(f"A finalized group contains multiple task keys: {task_keys}")
-        self.sampler.observe(group)
+        if observe_sampler:
+            self.sampler.observe(group)
         decisions: list[bool] = []
         for name, gate in self.gates.items():
             decision = gate.admit(group)
