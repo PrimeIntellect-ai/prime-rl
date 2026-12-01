@@ -139,7 +139,7 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 |---|---|---|---|---|---|---|
 | Muse Glimmer 30B | 1 (cp 4) + 1 (TP2 × DP4) | 12-14 min | ~65% | 13.5k tok/s | 48 GiB | 0.0003 |
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
-| GLM-5.3 Flash | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
+| GLM-5.3 Flash (previous overlay, before P/D) | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
 | GLM-5.3 | 6 (cp 8) + 4 (P/D: 2 prefill + 2 decode nodes), 64 episodes in flight | 1-1.6 h | 91-95% | 0.8-1k tok/s per decode node | 85 GiB | 0.0032-0.0035 (run with router replay) |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
@@ -203,6 +203,21 @@ GLM-5.3 (online FP8 from the BF16 weights, 128k window, synthetic multi-turn age
 In DEP16 every prefill stalls the decode of all 16 ranks. P/D decodes about as much per node with 2-4x lower
 inter-token latency. Both collapse once the KV cache or the prefill prefix cache overflows: DEP16 fell to 173 tok/s at
 128 sessions, and P/D degrades above ~80 sessions, so `gpu/rl/h200_10nodes.toml` caps episodes in flight at 64.
+
+GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
+tool waits), per GPU with prefill GPUs included:
+
+| Layout | Router replay | Sessions per GPU | Turns/s | Decode tok/s | Turn p50 / p90 | ITL |
+|---|---|---|---|---|---|---|
+| DEP8 per node, 0.85 (previous overlay) | on | 12.5 | 0.33 | 155 | 28 / 64 s | 71 ms |
+| DEP8 per node, 0.90 | off | 20 | 0.46 | 222 | 31 / 76 s | 81 ms |
+| **P/D, 1 prefill + 2 decode nodes, 0.90, bidirectional KV** | off | 25 | **1.14** | 560 | 14 / 33 s | 34 ms |
+| P/D, 1 prefill + 2 decode nodes, 0.90, bidirectional KV | off | 30 | 1.26 | 625 | 16 / 37 s | 36 ms |
+
+DEP8 runs out of KV cache above ~13 sessions per GPU, because sessions waiting on tools keep their
+prefix caches. With P/D, prefill reads each session's previous turn back from decode instead of
+recomputing it, and decode KV becomes the limit. Those reads don't work with router replay, so the
+P/D overlay runs without it.
 
 ## SFT
 
