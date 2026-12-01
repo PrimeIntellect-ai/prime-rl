@@ -13,6 +13,7 @@ from prime_rl.trainer.models.layers.lora import (
 )
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.weights import resolve_fqn
 
 
 class LoRAState:
@@ -42,6 +43,14 @@ class LoRAState:
         if self._adapter_state_dict_converter is not None:
             state_dict = self._adapter_state_dict_converter(state_dict)
         return state_dict
+
+    def merged_weights(self) -> dict[str, torch.Tensor]:
+        """Every adapted base weight with its adapter merged in, keyed by FQN. Every rank must call it."""
+        return {
+            f"{prefix}.{name}": tensor
+            for prefix, module in self._modules
+            for name, tensor in module.merged_weights().items()
+        }
 
     def reset_adapter_parameters(self) -> None:
         """Reset the adapter to fresh initialization across all registered modules."""
@@ -188,6 +197,22 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
 
 def has_lora_layers(model: nn.Module) -> bool:
     return any(isinstance(module, LoRAModule) for module in model.modules())
+
+
+def policy_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The weights inference serves, keyed like ``model.state_dict()``. With LoRA, the adapters are merged into the
+    weights they adapt and their keys dropped, so a full-weight transport sends them like a full fine-tune's weights;
+    every rank must call it then."""
+    state_dict = model.state_dict()
+    if not has_lora_layers(model):
+        return state_dict
+    merged = get_lora_state().merged_weights()
+    state_dict = {
+        key: merged.pop(resolve_fqn(model, key), value) for key, value in strip_lora_from_state_dict(state_dict).items()
+    }
+    if merged:
+        raise RuntimeError(f"Merged LoRA weights without a state dict entry: {sorted(merged)}")
+    return state_dict
 
 
 def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropout: float) -> None:

@@ -7,6 +7,8 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
+from prime_rl.configs.components.trainer.model import LoRAConfig
+from prime_rl.trainer.lora import apply_lora_to_model, policy_state_dict
 from prime_rl.trainer.models.layers.lora import LoRAGptOssGroupedExperts, LoRALinear
 from prime_rl.trainer.models.layers.lora.base import merge_lora_weight
 from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -41,6 +43,19 @@ def test_gpt_oss_merge_splits_the_interleaved_gate_up_adapter():
         for proj, rows in (("gate_proj", slice(0, None, 2)), ("up_proj", slice(1, None, 2))):
             expected = x @ getattr(base, proj)[expert].T + gate_up[:, rows]
             torch.testing.assert_close(x @ merged[proj][expert].T, expected, **TOLERANCES)
+
+
+@torch.no_grad()
+def test_policy_state_dict_serves_merged_weights_under_the_base_names():
+    model = nn.ModuleDict({"q_proj": nn.Linear(16, 16), "o_proj": nn.Linear(16, 16)})
+    base_keys = model.state_dict().keys()
+    apply_lora_to_model(model, LoRAConfig(rank=4, alpha=8.0, target_modules=["q_proj"]))
+    model.q_proj.lora_B.normal_()
+
+    state_dict = policy_state_dict(model)
+
+    assert state_dict.keys() == base_keys
+    assert torch.equal(state_dict["q_proj.weight"], model.q_proj.merged_weights()["weight"])
 
 
 def _sharded_worker(rank: int, world_size: int, tmp_dir: str) -> None:

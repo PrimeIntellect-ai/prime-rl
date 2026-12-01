@@ -24,6 +24,7 @@ from modelexpress_rl import (
 from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
@@ -50,7 +51,7 @@ class ModelExpressWeightSender(WeightSender):
 
     def _initialize(self, model: nn.Module) -> None:
         tensors = self._tensors
-        tensors.update(model.state_dict())
+        tensors.update(policy_state_dict(model))
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
         host = resolve_weight_broadcast_host(self.config.host)
@@ -103,9 +104,10 @@ class ModelExpressWeightSender(WeightSender):
             self._initialize(model)
         else:
             # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
-            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards),
-            # so refresh the values in place instead of publishing the copies from the first broadcast.
-            self._tensors.update(model.state_dict())
+            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
+            # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
+            # broadcast.
+            self._tensors.update(policy_state_dict(model))
         assert self._trainer is not None
         offered = None
         if self.world.is_master:
