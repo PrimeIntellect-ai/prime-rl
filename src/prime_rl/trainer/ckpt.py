@@ -679,11 +679,8 @@ class CheckpointManager:
         # Before the sharded state, so the mapping is in place once .metadata appears
         self._save_mapping(path, model)
         if not self.config.async_save:
-            if app_state._has_cpu_offload():
-                writer = CheckpointWriter(path, per_thread_copy_ahead=0)
-                dcp_save({"app": app_state.save_state_dict()}, storage_writer=writer, process_group=get_dcp_group())
-            else:
-                dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            state = app_state.save_state_dict() if app_state._has_cpu_offload() else app_state
+            dcp_save({"app": state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, start_time)
