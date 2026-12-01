@@ -42,17 +42,17 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP).
 
-- **DeepSeek**: `DeepSeek-V4-Flash` (284B), `DeepSeek-V4-Pro` (1.6T)
-- **Z.ai**: `GLM-5.3-Flash` (321B), `GLM-5.3` (753B), `GLM-5` (754B)
-- **Qwen**: `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-2.4T-A95B`
-- **MiniMax**: `MiniMax-M2.5` (229B), `MiniMax-M2.7` (229B)
-- **NVIDIA**: `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B`
-- **Thinking Machines**: `Inkling-2-Mini` (26B), `Inkling-2-Small` (594B)
-- **Meta**: `Muse-Glimmer-30B`
-- **Poolside**: `Laguna-XS.2` (33B), `Laguna-XS-2.1` (33B), `Laguna-S-2.1` (118B), `Laguna-M.1` (226B)
-- **Arcee**: `Trinity-Nano` (6B), `Trinity-Mini` (26B), `Trinity-Large` (399B)
-- **OpenAI**: `gpt-oss-20b`, `gpt-oss-120b`
-- **Prime Intellect**: `INTELLECT-3.1` (107B)
+- **DeepSeek**: [`DeepSeek-V4-Flash`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) (284B), [`DeepSeek-V4-Pro`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro) (1.6T)
+- **Z.ai**: [`GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) (321B), [`GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3) (753B), [`GLM-5`](https://huggingface.co/zai-org/GLM-5) (754B)
+- **Qwen**: [`Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B), [`Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), [`Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B), [`Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (180B), [`Qwen3.8-2.4T-A95B`](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B)
+- **MiniMax**: [`MiniMax-M2.5`](https://huggingface.co/MiniMaxAI/MiniMax-M2.5) (229B), [`MiniMax-M2.7`](https://huggingface.co/MiniMaxAI/MiniMax-M2.7) (229B)
+- **NVIDIA**: [`Nemotron-3.5-Lightning-30B-A3B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16), [`Nemotron-3-Super-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16), [`Nemotron-3.5-Super-VL-120B-A12B`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16)
+- **Thinking Machines**: [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B), [`Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B)
+- **Meta**: [`Muse-Glimmer-30B`](https://huggingface.co/meta-models/Muse-Glimmer-30B)
+- **Poolside**: [`Laguna-XS.2`](https://huggingface.co/poolside/Laguna-XS.2) (33B), [`Laguna-XS-2.1`](https://huggingface.co/poolside/Laguna-XS-2.1) (33B), [`Laguna-S-2.1`](https://huggingface.co/poolside/Laguna-S-2.1) (118B), [`Laguna-M.1`](https://huggingface.co/poolside/Laguna-M.1) (226B)
+- **Arcee**: [`Trinity-Nano`](https://huggingface.co/arcee-ai/Trinity-Nano-Preview) (6B), [`Trinity-Mini`](https://huggingface.co/arcee-ai/Trinity-Mini) (26B), [`Trinity-Large`](https://huggingface.co/arcee-ai/Trinity-Large-Thinking) (399B)
+- **OpenAI**: [`gpt-oss-20b`](https://huggingface.co/openai/gpt-oss-20b), [`gpt-oss-120b`](https://huggingface.co/openai/gpt-oss-120b)
+- **Prime Intellect**: [`INTELLECT-3.1`](https://huggingface.co/PrimeIntellect/INTELLECT-3.1) (107B)
 
 ## Setup
 
