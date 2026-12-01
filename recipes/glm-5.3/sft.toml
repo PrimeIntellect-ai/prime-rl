@@ -6,9 +6,9 @@
 [model]
 name = "zai-org/GLM-5.3-BF16"
 
-# The GLM-5 family is pretrained with Muon. Keep it for fine-tuning.
 [optim]
-type = "muon"
+type = "sign_sgd"
+weight_decay = 0.01
 
 [data]
 seq_len = 262144

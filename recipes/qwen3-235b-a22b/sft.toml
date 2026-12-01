@@ -15,6 +15,9 @@ name = "qwen3"
 name = "Qwen/Qwen3-235B-A22B-Thinking-2507"
 seq_len = 262144
 
+[optim]
+type = "adamw"
+
 [data]
 seq_len = 262144
 

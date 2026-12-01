@@ -15,7 +15,6 @@ name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
 # out of memory on H200; 2048 keeps ~2.5 GiB.
 fused_lm_head_token_chunk_size = 2048
 
-# DeepSeek-V4 was pretrained with Muon. Keep it for fine-tuning.
 [optim]
 type = "muon"
 

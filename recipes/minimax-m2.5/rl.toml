@@ -10,6 +10,11 @@ seq_len = 196608
 [model]
 name = "PrimeIntellect/MiniMax-M2.5-bf16"
 
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+weight_decay = 0.01
+
 [orchestrator.renderer]
 name = "minimax-m2"
 

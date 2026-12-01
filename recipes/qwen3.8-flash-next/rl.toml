@@ -12,9 +12,9 @@ seq_len = 262144
 [model]
 name = "Qwen/Qwen3.8-Flash-Next"
 
-# Qwen3.8-Flash-Next was pretrained with Muon. Keep it for fine-tuning.
 [trainer.optim]
 type = "muon"
+lr = 1e-6
 
 [inference]
 enable_fp32_lm_head = true

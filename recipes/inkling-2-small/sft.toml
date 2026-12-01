@@ -8,6 +8,11 @@ name = "PrimeIntellect/Inkling-2-Small-bf16"
 # Compiled flex attention hits the saved-tensor tracker assertion under activation offloading.
 ac_offloading = "None"
 
+# Full optimizer offload, which the compute overlay needs, supports only AdamW and Sign-SGD.
+[optim]
+type = "sign_sgd"
+weight_decay = 0.01
+
 [data]
 seq_len = 262144
 # The trainer compiles flex attention for static shapes.

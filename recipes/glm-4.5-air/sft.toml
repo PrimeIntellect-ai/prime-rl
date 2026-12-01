@@ -6,7 +6,6 @@
 [model]
 name = "zai-org/GLM-4.5-Air"
 
-# GLM-4.5 was pretrained with Muon. Keep it for fine-tuning.
 [optim]
 type = "muon"
 

@@ -12,6 +12,10 @@ seq_len = 131072
 [model]
 name = "meta-models/Muse-Glimmer-30B"
 
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+
 [inference.vllm]
 max_model_len = 131072
 enable_prefix_caching = true
