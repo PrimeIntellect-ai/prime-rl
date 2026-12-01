@@ -62,7 +62,7 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 
 ## Setup
 
-> *We develop and test on NVIDIA RTX 3090/4090/5090, A100, H100, H200, and B200. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
+> *We develop and test on NVIDIA GPUs. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
 
 ### Prerequisites
 
