@@ -195,9 +195,7 @@ The [`recipes`](recipes) directory holds the configs for frontier RL, one folder
 | `Inkling-2-Small` | [`inkling-2-small`](recipes/inkling-2-small/) |
 | `MiniMax-M2.5` | [`minimax-m2.5`](recipes/minimax-m2.5/) |
 | `Muse-Glimmer-30B` | [`muse-glimmer-30b`](recipes/muse-glimmer-30b/) |
-| `Nemotron-3-Super-120B-A12B` | [`nemotron-3-super`](recipes/nemotron-3-super/) |
 | `Nemotron-3.5-Super-VL-120B-A12B` | [`nemotron-3.5-super`](recipes/nemotron-3.5-super/) |
-| `Qwen3-30B-A3B` | [`qwen3-30b-a3b`](recipes/qwen3-30b-a3b/) |
 | `Qwen3-235B-A22B` | [`qwen3-235b-a22b`](recipes/qwen3-235b-a22b/) |
 | `Qwen3.6-35B-A3B` | [`qwen3.6-35b-a3b`](recipes/qwen3.6-35b-a3b/) |
 | `Qwen3.8-27B` | [`qwen3.8-27b`](recipes/qwen3.8-27b/) |

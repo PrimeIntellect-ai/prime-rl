@@ -264,9 +264,8 @@ The repo ships TOMLs in three places:
 
 **Advanced** (32–2048 GPUs, SLURM):
 
-- [**Qwen3-30B-A3B**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/qwen3-30b-a3b) — `Qwen3-30B-A3B` RL at 128k and SFT on 2 H200 nodes.
-- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k; includes an overlay that trains the 100B+ MoE on only two nodes.
-- [**Nemotron-3-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3-super) — `Nemotron-3-Super-120B` hybrid-Mamba MoE RL at 256k context.
+- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k.
+- [**Nemotron-3.5-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — `Nemotron-3.5-Super-120B` hybrid-Mamba MoE RL at 256k context.
 - [**MiniMax-M2.5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/minimax-m2.5) — `MiniMax-M2.5` RL at 128k.
 - [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/intellect-3.1) — the INTELLECT-3.1 model and the compute layout of its training run.
 - [**High-throughput GLM-5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale `GLM-5`/`GLM-5.3` inference with P/D disaggregation and FP8.
