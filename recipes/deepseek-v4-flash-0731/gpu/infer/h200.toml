@@ -1,5 +1,5 @@
-# H200 overlay for infer.toml: one node, TP8 + EP, online blockwise FP8 through DeepGEMM, as the
-# inference side of gpu/rl/h200.toml.
+# H200 overlay for infer.toml: one node, DEP8 (attention data parallel, experts sharded 8 ways),
+# online blockwise FP8 through DeepGEMM: the inference side of gpu/rl/h200.toml.
 #
 #   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/h200.toml
 
@@ -7,7 +7,8 @@
 use_deep_gemm = true
 
 [vllm]
-tensor_parallel_size = 8
+tensor_parallel_size = 1
+data_parallel_size = 8
 enable_expert_parallel = true
 quantization = "fp8_per_block"
 # The indexer's top-k key selection is discrete; keep its projections bf16.
