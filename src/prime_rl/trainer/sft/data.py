@@ -553,6 +553,8 @@ def setup_sft_dataset(
     renderer_config: RendererConfig | None = None,
     processor: Any | None = None,
     multimodal: bool = False,
+    clef: bool = False,
+    image_token_id: int | None = None,
 ) -> SFTDataset:
     if config.fake is not None:
         fake = FakeSource(
@@ -563,6 +565,21 @@ def setup_sft_dataset(
             seed=config.seed,
         )
         return SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
+    if clef:
+        # Clef's data module imports this one
+        from prime_rl.trainer.sft.clef_flash.data import setup_clef_flash_dataset
+
+        return setup_clef_flash_dataset(
+            tokenizer,
+            config,
+            dp_rank=dp_rank,
+            dp_size=dp_size,
+            max_epochs=max_epochs,
+            raw_datasets=raw_datasets,
+            processor=processor,
+            images=multimodal,
+            image_token_id=image_token_id,
+        )
     if renderer_config is None:
         raise ValueError("SFT data requires a renderer config.")
     if raw_datasets is None:

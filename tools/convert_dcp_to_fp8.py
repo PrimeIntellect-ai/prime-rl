@@ -14,6 +14,7 @@ from convert_dcp_to_bf16 import (
     write_weights,
 )
 
+from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import ClefFlashForJointSchema
 from prime_rl.utils.logger import get_logger, setup_logger
 
 
@@ -31,6 +32,8 @@ def convert(
     if block_size <= 0:
         raise ValueError("block_size must be positive")
     checkpoint = open_checkpoint(ckpt_dir)
+    if isinstance(checkpoint.model, ClefFlashForJointSchema):
+        raise ValueError("Clef-Flash exports to BF16 only: FP8 export would drop its joint schema head")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
     modules_to_not_convert: list[str] = []
 

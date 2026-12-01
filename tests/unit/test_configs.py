@@ -1539,6 +1539,63 @@ def test_sft_val_rejects_fake_data():
         SFTConfig.model_validate({"val": {"data": {"fake": {}}}})
 
 
+CLEF_SOURCE = {"name": "decisions", "dataset": "org/clef-records"}
+
+
+def clef_sft(**sections: dict) -> dict:
+    """A Clef-Flash SFT config, with ``sections`` merged into its top-level tables."""
+    config = {"model": {"name": "Cloudflare/clef-flash"}, "clef": {}, "data": {"source": [CLEF_SOURCE]}}
+    for key, value in sections.items():
+        config[key] = {**config.get(key, {}), **value}
+    return config
+
+
+def test_sft_clef_needs_no_typed_renderer():
+    config = SFTConfig.model_validate(clef_sft())
+    assert config.clef.brier_weight == 0.0
+    assert config.renderer.name == "auto"
+    config = SFTConfig.model_validate(
+        clef_sft(
+            clef={"brier_weight": 0.5},
+            tokenizer={"name": "Cloudflare/clef-flash"},
+            val={"data": {"source": [{**CLEF_SOURCE, "split": "validation"}]}},
+        )
+    )
+    assert config.clef.brier_weight == 0.5
+    with pytest.raises(ValidationError, match="requires a typed renderer"):
+        SFTConfig.model_validate({**clef_sft(), "clef": None})
+
+
+@pytest.mark.parametrize("brier_weight", [-1.0, float("inf"), float("nan")])
+def test_sft_clef_rejects_invalid_brier_weights(brier_weight: float):
+    with pytest.raises(ValidationError, match="brier_weight"):
+        SFTConfig.model_validate(clef_sft(clef={"brier_weight": brier_weight}))
+
+
+@pytest.mark.parametrize(
+    ("sections", "message"),
+    [
+        ({"data": {"fake": {}}}, "remove data.fake"),
+        ({"data": {"columns": {"messages": "chat"}}}, "remove data.columns"),
+        ({"data": {"loss_mask": {"user": True}}}, "remove data.loss_mask"),
+        ({"data": {"source": [{**CLEF_SOURCE, "columns": {"prompt": "p"}}]}}, "columns of data.source 'decisions'"),
+        ({"data": {"source": [{**CLEF_SOURCE, "renderer": {"effort": "high"}}]}}, "renderer of data.source"),
+        ({"val": {"data": {"source": [{**CLEF_SOURCE, "columns": {"prompt": "p"}}]}}}, "columns of val.data.source"),
+        ({"val": {"data": {"source": [CLEF_SOURCE], "columns": {"tools": "t"}}}}, "remove val.data.columns"),
+        ({"renderer": {"name": "qwen3"}}, r"remove \[renderer\]"),
+        ({"tokenizer": {"name": "Qwen/Qwen3-0.6B"}}, "remove tokenizer.name"),
+        ({"model": {"lora": {}}}, r"remove \[model.lora\]"),
+        ({"model": {"quantization": {"type": "fp8"}}}, r"\[model.quantization\]"),
+        ({"model": {"cp": 2}}, "set model.cp = 1"),
+        ({"model": {"init": {"type": "scratch"}}}, "remove model.init.type = 'scratch'"),
+        ({"eval": {"source": [{"name": "harbor", "env": {"taskset": {"id": "harbor"}}}]}}, r"remove \[eval\]"),
+    ],
+)
+def test_sft_clef_refusals(sections: dict, message: str):
+    with pytest.raises(ValidationError, match=message):
+        SFTConfig.model_validate(clef_sft(**sections))
+
+
 def test_orchestrator_explicit_renderer_skips_unmapped_check():
     """Explicit renderer.name bypasses the auto-resolution check — user opted in."""
     config = OrchestratorConfig.model_validate(
