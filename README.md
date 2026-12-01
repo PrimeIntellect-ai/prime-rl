@@ -29,37 +29,39 @@ prime-rl: Async RL Training at Scale
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
 1. Fully asynchronous RL for high-throughput agentic training at scale.
-2. Performant: built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference, with FP8 inference, PD disaggregation, EP and CP parallelism, and more.
-3. Native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments through the [Environments Hub](https://app.primeintellect.ai/dashboard/environments?ex_sort=most_stars), including built-in support for SWE and agentic environments.
-4. End-to-end post-training: SFT, RL training, and evals.
+2. Performant: built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference:
+   - Low-precision training and inference: FP8, MXFP8 and NVFP4 for dense layers and routed experts ([details](docs/advanced.md#low-precision-training)).
+   - Expert parallelism with DeepEP and MegaMoE, and context parallelism for long sequences ([scaling](docs/scaling.md)).
+   - RDMA weight transfer from trainer to inference with [ModelExpress](docs/model-express.md).
+   - P/D disaggregation, wide-EP, speculative decoding, router replay and KV cache offload ([inference](docs/inference.md)).
+   - Custom kernels for sparse attention, MegaMoE and low-precision MoE, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [quack-kernels](https://github.com/quack-kernels/quack-kernels) and SonicMoE.
+3. Agentic environments, batteries included: native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments through the [Environments Hub](https://app.primeintellect.ai/dashboard/environments?ex_sort=most_stars), plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
+4. End-to-end training: pretraining, SFT, RL and evals.
 5. Multi-node deployment with Slurm support.
-6. Multimodal support for Qwen3.5 and Qwen3.8 VLMs, with [image RL and SFT examples](examples/extra/vlm/README.md).
+6. Broad [model support](#models), including multimodal models.
 7. Hackable, modular, and extensible by design.
-8. One-line SLURM deployment for frontier models — e.g. [`GLM-5.3` FP8 with P/D disaggregation](recipes/glm-5.3/infer.toml).
+8. Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
 
 
-## Models support
+## Models
 
+The trainer runs custom PrimeRL model implementations with expert parallelism (EP) and context parallelism (CP). Other architectures fail at trainer setup. To add one, see [Adding a New Model](docs/development.md#adding-a-new-model).
 
-The trainer runs the PrimeRL model implementations under `src/prime_rl/trainer/models/`: dense Llama, Qwen3 and Qwen3.5, plus the families in the table below, with expert parallelism (EP) for MoE layers, context parallelism (CP) for long sequences, and additional kernels like [quack-kernels](https://github.com/quack-kernels/quack-kernels). Other architectures fail at trainer setup.
+The latest supported models per provider:
 
-| Family | Example IDs | MoE | EP | CP |
-|--------|-------------|-----|----|-----|
-| GLM-5 (`glm_moe_dsa`) | `zai-org/GLM-5`, `zai-org/GLM-5-FP8` | yes | ✅ | ✅ |
-| GLM-5.3 Flash, text only (`glm5_next`) | `zai-org/GLM-5.3-Flash-BF16` | yes | ✅ | ✅ |
-| Qwen3 MoE (`qwen3_moe`) | `Qwen/Qwen3-30B-A3B`, … | yes | ✅ | ✅ |
-| Qwen3.5 MoE (`qwen3_5_moe`) | `Qwen/Qwen3.5-35B-A3B`, … | yes | ✅ | ✅ |
-| Qwen3.5 VLMs | see [advanced.md](docs/advanced.md#multimodal-training) (`qwen3_5`, `qwen3_5_moe`) | MoE only on MoE VLMs | MoE only | ✅ |
-| Qwen3.8 Flash Next VLM (`qwen4_exp`) | `Qwen/Qwen3.8-Flash-Next` | yes | ✅ | ✅ |
-| Poolside Laguna (`laguna`) | `poolside/Laguna-XS.2` | yes | ✅ | ✅ |
-| MiniMax M2 (`minimax_m2`) | `MiniMax/MiniMax-M2` | yes | ✅ | ✅ |
-| Muse Glimmer, text only (`muse_glimmer`) | `meta-models/Muse-Glimmer-30B` | no | — | ✅ |
-| Nemotron H (`nemotron_h`) | `nvidia/Nemotron-3-Nano-30B-A3B`, `nvidia/Nemotron-3-Super-120B-A12B`, … | yes | ✅ | ✅ |
-| Nemotron H Omni (`nemotron_h_omni`, text only) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | yes | ✅ | ✅ |
-| Trinity (`afmoe`) | `arcee-ai/Trinity-Mini`, … | yes | ✅ | ✅ |
-| GLM-4 · GLM-4.5 MoE · INTELLECT-3 (`glm4_moe`) | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5-Air`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | yes | ✅ | ✅ |
-| GPT-OSS (`gpt_oss`) | `unsloth/gpt-oss-20b-BF16`, … | yes | ✅ | ✅ |
-| Inkling 2, text only (`inkling2`, `inkling2_loop`) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini`, [converted to bf16](docs/advanced.md#custom-modeling) | yes | ✅ | ✅ |
+| Provider | Models |
+|---|---|
+| DeepSeek | `DeepSeek-V4-Flash` |
+| Z.ai | `GLM-5`, `GLM-5.3`, `GLM-5.3-Flash` |
+| Qwen | `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` |
+| MiniMax | `MiniMax-M2.5` |
+| NVIDIA | `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B` |
+| Thinking Machines | `Inkling-2-Small`, `Inkling-2-Mini` |
+| Meta | `Muse-Glimmer-30B` |
+| Poolside | `Laguna-XS.2` |
+| Arcee | `Trinity-Mini` |
+| OpenAI | `gpt-oss` |
+| Prime Intellect | `INTELLECT-3.1` |
 
 ## Setup
 
@@ -153,22 +155,6 @@ uv run rl @ examples/basic/reverse-text/rl.toml
 
 </details>
 
-### Additional Setup
-
-1. If you want to log your runs to [W&B](https://wandb.ai), log in
-
-```bash
-uv run wandb login
-# Or set `export WANDB_API_KEY=...`
-```
-
-2. If you require gated/ private models or datasets from [HuggingFace](https://huggingface.co), log in
-
-```bash
-uv run hf auth login
-# Or set `export HF_TOKEN=...`
-```
-
 ## Examples
 
 The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPUs. Each one has a README that takes you from a baseline eval through training to a final eval. Start here to learn prime-rl.
@@ -178,8 +164,7 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 3. [**Alphabet Sort**](examples/basic/alphabet-sort/README.md): Train `Qwen3-4B-Instruct-2507` to sort names alphabetically. Multi-turn LoRA RL without SFT warmup on one H100.
 4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia by searching Wikipedia. Multi-turn tool use.
 5. [**Hendrycks Sanity**](examples/basic/hendrycks-sanity/README.md): Train `Qwen3-1.7B` on a MATH subset that `DeepSeek-R1-Distill-Qwen-1.5B` partially solves (20-80%). Useful for algorithm ablations.
-6. [**VLM**](examples/extra/vlm/README.md): Image RL for Qwen3.5 and Qwen3.8, and LoRA SFT for dense and MoE models.
-7. [**Dynamo**](examples/extra/dynamo/README.md): Train with external Dynamo inference and NCCL weight updates.
+6. [**Color Codeword**](examples/extra/vlm/README.md): Train `Qwen3.8-Flash-Next` or `Qwen3.5-122B-A10B` on the `color-codeword` image task. Multi-node image RL, plus LoRA SFT for dense and MoE VLMs.
 
 ## Recipes
 
