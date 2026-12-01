@@ -47,19 +47,17 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP).
 
-| Provider | Models |
-|---|---|
-| DeepSeek | `DeepSeek-V4-Flash` (284B), `DeepSeek-V4-Pro` (1.6T) |
-| Z.ai | `GLM-5.3-Flash` (321B), `GLM-5.3` (753B), `GLM-5` (754B) |
-| Qwen | `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-2.4T-A95B` |
-| MiniMax | `MiniMax-M2.5` (229B), `MiniMax-M2.7` (229B) |
-| NVIDIA | `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B` |
-| Thinking Machines | `Inkling-2-Mini` (26B), `Inkling-2-Small` (594B) |
-| Meta | `Muse-Glimmer-30B` |
-| Poolside | `Laguna-XS.2` (33B), `Laguna-XS-2.1` (33B), `Laguna-S-2.1` (118B), `Laguna-M.1` (226B) |
-| Arcee | `Trinity-Nano` (6B), `Trinity-Mini` (26B), `Trinity-Large` (399B) |
-| OpenAI | `gpt-oss-20b`, `gpt-oss-120b` |
-| Prime Intellect | `INTELLECT-3.1` (107B) |
+- **DeepSeek**: `DeepSeek-V4-Flash` (284B), `DeepSeek-V4-Pro` (1.6T)
+- **Z.ai**: `GLM-5.3-Flash` (321B), `GLM-5.3` (753B), `GLM-5` (754B)
+- **Qwen**: `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (180B), `Qwen3.8-2.4T-A95B`
+- **MiniMax**: `MiniMax-M2.5` (229B), `MiniMax-M2.7` (229B)
+- **NVIDIA**: `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, `Nemotron-3.5-Super-VL-120B-A12B`
+- **Thinking Machines**: `Inkling-2-Mini` (26B), `Inkling-2-Small` (594B)
+- **Meta**: `Muse-Glimmer-30B`
+- **Poolside**: `Laguna-XS.2` (33B), `Laguna-XS-2.1` (33B), `Laguna-S-2.1` (118B), `Laguna-M.1` (226B)
+- **Arcee**: `Trinity-Nano` (6B), `Trinity-Mini` (26B), `Trinity-Large` (399B)
+- **OpenAI**: `gpt-oss-20b`, `gpt-oss-120b`
+- **Prime Intellect**: `INTELLECT-3.1` (107B)
 
 ## Setup
 
