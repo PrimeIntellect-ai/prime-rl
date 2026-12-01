@@ -35,8 +35,8 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
-Most models run at 256k context. GLM-4.5-Air, GLM-5.3, Qwen3-30B-A3B, MiniMax-M2.5 and
-INTELLECT-3.1 run at 128k and are not in the trainer fit table below.
+Most models run at 256k context. GLM-4.5-Air, GLM-5.3, MiniMax-M2.5 and INTELLECT-3.1
+run at 128k and are not in the trainer fit table below.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -46,7 +46,6 @@ checkpointing and activation offloading.
 |---|---|---|---|---|---|
 | [Muse Glimmer 30B](muse-glimmer-30b/rl.toml) | 1 | 12.5k tok/s | 1,569 tok/s | 52.2 GiB (reserved) | lots of headroom |
 | [Qwen3.8 27B](qwen3.8-27b/rl.toml) | 1 | 8.7k tok/s | 1,084 tok/s | 73.2 GiB (reserved) | |
-| [Nemotron 3 Super](nemotron-3-super/rl.toml) | 2 | 29.5k tok/s | 1,842 tok/s | 106.3 GiB (reserved) | |
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | | | | not tested in this layout |
@@ -63,6 +62,12 @@ headers.
 H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. They keep the H200
 node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
 Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
+
+## One model per family and size
+
+Keep one recipe per model family and size class. When a newer model of a family arrives at the same
+size (for example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in
+the same PR. Also remove the older model from the recipes table in the top-level `README.md`.
 
 ## Inference pre-flights
 
@@ -88,7 +93,6 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
 | GLM-5.3 Flash | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
-| Nemotron 3 Super | 2 (cp 8, no AC offload) + 4 (DEP8) | 5-6.5 min | ~75% | 3.5k tok/s | 105 GiB | 0.0005 |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
 
 The hybrid linear-attention and Mamba models decode several times slower per inference node than
@@ -139,7 +143,6 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
   SFT run. `gpu/sft/b200.toml` and `gpu/sft/b300.toml` use the trainer of `gpu/rl/b200.toml` (one
   8-node island, MXFP8) and are not tested as SFT.
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
-- `qwen3-30b-a3b/gpu/sft/h200.toml`: 2 H200 nodes at 32k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
 
