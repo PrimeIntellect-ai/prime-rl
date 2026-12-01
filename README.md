@@ -28,20 +28,14 @@ prime-rl: Async RL Training at Scale
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
-- **Fully async RL.** Inference and training run overlapped with a configurable staleness bound, so neither side idles. See [Async Training & Staleness](docs/algorithms.md#async-training--staleness).
-- **Scale.** FSDP2 for training and vLLM for inference train 1T+ MoE models on 1000+ GPUs. Expert parallelism with DeepEP and MegaMoE and context parallelism for long sequences come built in. See [Scaling](docs/scaling.md).
-- **Fast weight updates.** New weights reach the inference engines over NCCL. With [ModelExpress](docs/model-express.md), the engines pull them over RDMA instead, with no collective between trainer and inference.
-- **Low-precision training and inference.** FP8 and MXFP8 for dense layers, and FP8, MXFP8 and NVFP4 for routed experts. NVFP4 experts match the numerics of the vLLM engines. See [Low-precision training](docs/advanced.md#low-precision-training).
-- **Agentic inference.** vLLM engines sit behind one global router (vLLM router or llm-d), with P/D disaggregation, wide-EP, speculative decoding, router replay, sampling replay and adaptive concurrency. KV cache offload to CPU and disk (native or Mooncake) and experimental HiSparse for DSA models raise decode concurrency. See [Inference](docs/inference.md).
-- **Custom kernels.** Sparse attention, MegaMoE and low-precision MoE kernels, plus [`prime-kernels`](https://github.com/PrimeIntellect-ai/prime-kernels), [QuACK](https://github.com/Dao-AILab/quack) and SonicMoE.
-- **Algorithms and plugins.** Built-in IPO and IcePop losses, hierarchical GRPO, self-play advantages and curricula. Plug in a custom loss or advantage, or give each environment its own algorithm. See [Algorithms](docs/algorithms.md).
-- **Live run control.** Pause a run, take a checkpoint on demand, or change config values such as temperature or `max_staleness` mid-run. See [Pausing or Checkpointing a Live Run](docs/training.md#pausing-or-checkpointing-a-live-run) and [Updating the Config Live](docs/training.md#updating-the-config-live).
-- **Run dashboard.** `uv run dashboard` serves a local web UI with metrics, configs, logs and a trace viewer with transcript, timeline and terminal-replay views. See [Dashboard](docs/training.md#dashboard).
-- **Batteries-included environments.** Native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs) for SWE, search, tool use, math, code, Lean, long context and multimodal tasks.
-- **End-to-end training.** Pretraining, SFT, RL and evals in one framework. See [Training](docs/training.md) and [Eval](docs/eval.md).
-- **LoRA.** Train low-rank adapters with SFT and RL, and load them straight into vLLM for rollouts. See [LoRA Training](docs/advanced.md#lora-training).
-- **Broad model support.** Custom implementations for frontier models, including multimodal models. See [Models](#models).
-- **Launch-ready recipes.** RL, SFT and inference configs for frontier models on H100, H200, B200 and B300, launched multi-node on Slurm. See [Recipes](recipes/README.md).
+- **Fully async RL.** Inference and training overlap with bounded staleness, and new weights reach inference over NCCL or RDMA ([ModelExpress](docs/model-express.md)).
+- **Scale.** FSDP2 and vLLM train 1T+ MoE models on 1000+ GPUs, with EP, CP and custom kernels. See [Scaling](docs/scaling.md).
+- **Low precision.** FP8, MXFP8 and NVFP4 in training and inference. See [Advanced](docs/advanced.md#low-precision-training).
+- **Agentic inference.** One router over all engines, with P/D disaggregation, wide-EP, speculative decoding and KV cache offload. See [Inference](docs/inference.md).
+- **Algorithms.** Built-in losses, advantages and curricula, plus plugins for your own. See [Algorithms](docs/algorithms.md).
+- **Environments.** [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) integration, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs).
+- **End-to-end.** Pretraining, SFT, RL, LoRA and evals, with live run control and a local dashboard. See [Training](docs/training.md).
+- **Models and recipes.** Custom implementations for frontier models, including multimodal ones, with launch-ready [recipes](recipes/README.md).
 
 
 ## Models
