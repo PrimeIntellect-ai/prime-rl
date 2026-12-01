@@ -45,7 +45,6 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.logprobs import FlatLogprobs
 from vllm.outputs import RequestOutput
 
-from prime_rl.inference.patches import PREFILL_PROMPT_TOKENS_KEY
 from prime_rl.inference.vllm.paired_capture import serialize_paired_support
 
 # vLLM's clamp for missing or -inf logprobs; renderers treat it as "no sampling evidence".
@@ -96,6 +95,7 @@ class _PackedOutputs:
         self._generator = generator
         self._paired = extra_args.get("prl_paired_capture", False)
         self._sampler_rows = extra_args.get("prl_sampler_rows", 0)
+        self._routed_experts_prompt_start = sampling_params.routed_experts_prompt_start
         # ``serve_tokens`` asks for flat logprobs, so the engine returns FlatLogprobs here.
         self._flat = (
             sampling_params.flat_logprobs
@@ -113,15 +113,14 @@ class _PackedOutputs:
             for output in request_output.outputs:
                 fields = self.fields.setdefault(output.index, {})
                 if output.routed_experts is not None:
-                    # vLLM's capturer picks uint8 or uint16 from the model's expert count. Rows end at the
-                    # last forwarded token; a P/D decode instance's rows begin at its first forward, and a
-                    # P/D prefill instance may forward fewer prompt tokens than the request holds.
-                    params = request_output.kv_transfer_params or {}
-                    num_prompt_tokens = params.get(PREFILL_PROMPT_TOKENS_KEY, len(request_output.prompt_token_ids))
-                    num_tokens = num_prompt_tokens + len(output.token_ids)
+                    # vLLM's capturer picks uint8 or uint16 from the model's expert count. Rows begin at the
+                    # request's emit start (vllm-project/vllm#62056): ``routed_experts_prompt_start``, capped at
+                    # the prompt. That holds on a P/D prefill instance, which may forward fewer prompt tokens
+                    # than the request holds, and on a decode instance, whose start the P/D router sets to
+                    # where the prefill rows end.
                     fields["routed_experts"] = {
                         **encode_array(output.routed_experts),
-                        "start": num_tokens - 1 - len(output.routed_experts),
+                        "start": min(self._routed_experts_prompt_start, len(request_output.prompt_token_ids)),
                     }
                     output.routed_experts = None
                 mask = output.sampling_mask
