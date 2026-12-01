@@ -182,9 +182,7 @@ Check out the [docs](docs) directory for in-depth guides on how to use prime-rl.
 - [**Eval**](docs/eval.md) - Standalone evals against any inference server, online evals, resume, platform upload
 - [**Inference**](docs/inference.md) - Single-node to multi-node serving, P/D disaggregation, router, KV cache offload, speculative decoding
 - [**Scaling**](docs/scaling.md) - Single-GPU through multi-node, FSDP/EP/CP, SLURM, benchmarking
-- [**ModelExpress**](docs/model-express.md) - RDMA weight transfer from trainer to inference
 - [**Algorithms**](docs/algorithms.md) - Async training and staleness, losses, advantages, curricula, trajectory merging
-- [**IPO**](docs/ipo.md) - The default RL loss, its probability masking and the ablation behind its defaults
 - [**Advanced**](docs/advanced.md) - Custom modeling, low-precision training, multimodal training, LoRA
 - [**Development**](docs/development.md) - Test suite, pre-commit hooks, adding a new model
 
