@@ -34,7 +34,7 @@ Field values come from three sources — Pydantic defaults, TOML files (passed w
 The `@` token introduces a TOML file. Multiple `@` arguments compose left-to-right, deep-merged — unset fields in an overlay keep the base value:
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml                      # one file
+uv run rl @ dev/examples/reverse-text/rl.toml                      # one file
 uv run rl @ base.toml @ overlay.toml                           # left to right
 uv run rl --trainer @ trainer.toml --orchestrator @ orch.toml  # per-section
 uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
@@ -45,7 +45,7 @@ uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
 A checked-in TOML that only parses on top of a base is an overlay. Document how to compose it with a launch command in its header comment, using repo-relative paths:
 
 ```toml
-#   uv run rl @ examples/advanced/glm-4.5-air/swe-budget.toml @ examples/advanced/glm-4.5-air/swe-2-node.toml
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 ```
 
 CI parses every such command with its entrypoint's config class, and fails on an overlay that no command covers.
@@ -108,14 +108,12 @@ Overlay TOMLs **replace** lists wholesale — an overlay that wants to add one i
 CLI takes a JSON literal. TOML uses a table. CLI dicts deep-merge with TOML dicts — CLI keys win on conflict but don't wipe the file's keys:
 
 ```bash
-uv run rl @ rl.toml --orchestrator.train.source.0.args \
-  '{"dataset_name": "openai/gsm8k", "dataset_subset": "main"}'
+uv run rl @ rl.toml --trainer.env_vars '{"NCCL_DEBUG": "INFO"}'
 ```
 
 ```toml
-[[orchestrator.train.source]]
-args.dataset_name = "openai/gsm8k"
-args.dataset_subset = "main"
+[trainer.env_vars]
+NCCL_DEBUG = "INFO"
 ```
 
 ### Optional Sub-Configs
@@ -125,7 +123,7 @@ Many sub-configs are typed `SomeConfig | None`. Two patterns enable them:
 - **Bare flag with defaults**: `--model.compile` or, in TOML, an empty section `[model.compile]`. The sub-config materializes with all-default values.
 - **Enable and set fields together**: `--model.compile.fullgraph` (CLI) or any populated `[model.compile]` table (TOML).
 
-To **disable** a sub-config that's on by default, use `--no-<name>` on the CLI or assign the string `"None"` in TOML (see [None](#none)). This is how `[ckpt]`, `[model.lora]`, `[model.compile]`, `[trainer.wandb]`, etc. are turned on and off.
+To **disable** a sub-config that's on by default, use `--no-<name>` on the CLI or assign the string `"None"` in TOML (see [None](#none)). This is how `[ckpt]`, `[model.lora]`, `[model.compile]`, `[monitors.wandb]`, etc. are turned on and off.
 
 ### None
 
@@ -250,31 +248,25 @@ For standalone `sft` and `inference` configs, `[env_vars]` applies to that entry
 
 ## Examples
 
-The shipped end-to-end examples in [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are the canonical, kept-up-to-date references — the rest of the repo's TOMLs (under `configs/`) are CI- and debug-internal and may drift. Each basic example directory has its own README with the full launch story; the advanced examples are config-only.
+The repo ships TOMLs in two places:
 
-**Basic** (1–8 GPUs):
+- [`recipes/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes) — frontier-model configs, one folder per model.
+- [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — configs for developing the framework: smokes and small environment runs such as [`reverse-text/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev/examples/reverse-text). They may drift.
 
-- [**Reverse Text**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/reverse-text) — `Qwen3-0.6B` reversing a chunk of text. Tiny single-turn SFT + RL; runs on a single consumer GPU in minutes.
-- [**Wordle**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/wordle) — `Qwen3-1.7B` playing Wordle. Multi-turn SFT + RL; 2–4 H100s.
-- [**Alphabet Sort**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/alphabet-sort) — `Qwen3-4B-Instruct-2507` sorting names alphabetically. Multi-turn LoRA RL without SFT warmup; one H100.
-- [**Wiki Search**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/wiki-search) — `Qwen3-4B-Instruct-2507` answering trivia by searching a Wikipedia corpus. Multi-turn with tool use.
-- [**Hendrycks Sanity**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/hendrycks-sanity) — `Qwen3-1.7B` on a filtered MATH subset. Useful for algorithm ablations.
+Recipes:
 
-**Advanced** (32–2048 GPUs, SLURM):
-
-- [**Qwen3-30B-A3B**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/advanced/qwen3-30b-a3b) — `Qwen3-30B-A3B` on math, SWE, and tool use.
-- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/advanced/glm-4.5-air) — `GLM-4.5-Air` on search, SWE, and terminal; includes a variant that trains the 100B+ MoE on only two nodes.
-- [**Nemotron-3-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/configs/advanced/nemotron-3-super) — `Nemotron-3-Super-120B` hybrid-Mamba MoE on SWE at 131k context.
-- [**MiniMax-M2.5 SWE**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/configs/advanced/minimax-m2.5) — `MiniMax-M2.5` on agentic SWE.
-- [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/advanced/intellect-3.1) — reproduces our INTELLECT-3.1 training run.
-- [**High-throughput GLM-5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/advanced/glm-5.3) — large-scale `GLM-5`/`GLM-5.3` inference with P/D disaggregation and FP8.
+- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k.
+- [**Nemotron-3.5-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — `Nemotron-3.5-Super-120B` hybrid-Mamba MoE RL at 256k context.
+- [**MiniMax-M2.5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/minimax-m2.5) — `MiniMax-M2.5` RL at 128k.
+- [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/intellect-3.1) — the INTELLECT-3.1 model and the compute layout of its training run.
+- [**High-throughput GLM-5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale `GLM-5`/`GLM-5.3` inference with P/D disaggregation and FP8.
 
 ### Worked Example: Compose, Override, Dry-Run
 
 Start from a shipped base config, override two fields on the CLI, and dry-run:
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml \
+uv run rl @ dev/examples/reverse-text/rl.toml \
   --monitors.wandb.name my-experiment \
   --trainer.optim.lr 5e-6 \
   --output-dir /tmp/reverse-dry \

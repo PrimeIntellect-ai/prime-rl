@@ -76,9 +76,9 @@ artifacts as the default recipe.
 
 | Task | Starting point |
 | --- | --- |
-| Small RL run | [examples/basic/reverse-text/rl.toml](../../examples/basic/reverse-text/rl.toml) |
-| SFT | [examples/basic/reverse-text/sft.toml](../../examples/basic/reverse-text/sft.toml) |
-| Larger model or environment | Select a matching checked-in TOML under [examples/advanced](../../examples/advanced) |
+| Small RL run | [dev/examples/reverse-text/rl.toml](../../dev/examples/reverse-text/rl.toml) |
+| SFT | [dev/examples/reverse-text/sft.toml](../../dev/examples/reverse-text/sft.toml) |
+| Larger model or environment | Select a matching checked-in TOML under [recipes](../../recipes) |
 
 ```bash
 prime train models --plain -o json

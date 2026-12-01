@@ -1,11 +1,13 @@
 import prime_rl._compat  # noqa: F401
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 import time
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -16,10 +18,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
-from prime_rl.trainer.ckpt import Progress, ckpt_output_dir, setup_ckpt_manager, setup_model_files
+from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
-from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.configs.trainer import TrainerConfig, rl_micro_batch_multiple
 from prime_rl.trainer.rl.data import (
     DataLoader,
     FakeDataLoader,
@@ -52,6 +54,7 @@ from prime_rl.trainer.rl.loss import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.trainer.rl.annotations import AnnotationWriter
+from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
     forward,
     get_full_offload_dtype_policy,
@@ -96,6 +99,7 @@ from prime_rl.control.server import ControlServer
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.worker_pool import WorkerPool
 from prime_rl.utils.pathing import (
+    ckpt_output_dir,
     get_ckpt_dir,
     get_step_path,
     is_checkpoint_step_dir,
@@ -106,9 +110,10 @@ from prime_rl.utils.pathing import (
 from prime_rl.utils.utils import clean_exit
 
 
-def sparse_head_backward(micro_batch: TensorMicroBatch) -> bool:
+def sparse_head_backward(micro_batch: TensorMicroBatch, cp_rank: int = 0, cp_size: int = 1) -> bool:
     """Whether the LM head may skip its dense softmax backward: only rl tokens carry gradient (no ce / ref_kl
-    stream), and each is replayed against a support holding its label."""
+    stream), and each is replayed against a support holding its label. Under CP a rank's LM head only sees the
+    labels of its own shard, so it checks only those tokens."""
     if (
         micro_batch["support_offsets"] is None
         or micro_batch["ce_weights"] is not None
@@ -121,8 +126,21 @@ def sparse_head_backward(micro_batch: TensorMicroBatch) -> bool:
     rl_tokens = micro_batch["loss_mask"][0]
     if micro_batch["rl_weights"] is not None:
         rl_tokens = rl_tokens & (micro_batch["rl_weights"][0] != 0)
-    replay = support_replay_mask(support, micro_batch["input_ids"][0], support.row_index())
-    return bool(replay[rl_tokens].all())
+    tokens = micro_batch["input_ids"][0]
+    # The labels of shard r are the tokens one past its positions.
+    shard_len = tokens.numel() // cp_size
+    start, end = cp_rank * shard_len + 1, min((cp_rank + 1) * shard_len + 1, tokens.numel())
+    support = support.rows(start, end)
+    replay = support_replay_mask(support, tokens[start:end], support.row_index())
+    return bool(replay[rl_tokens[start:end]].all())
+
+
+class ForwardBackwardResult(NamedTuple):
+    tensor_stats: TensorStats
+    routing_stats: list[torch.Tensor]
+    num_tokens: int
+    flops: float
+    grad_scale: float
 
 
 @clean_exit
@@ -167,7 +185,9 @@ def train(config: TrainerConfig):
                 # A trainer restarted on its own: the orchestrator may be steps ahead.
                 checkpoint_step = resolve_latest_trainer_ckpt_step(ckpt_dir)
             elif checkpoint_step is None:
-                checkpoint_step = resolve_latest_ckpt_step(ckpt_dir)
+                # Fake data runs without an orchestrator, so there is no second half to wait for.
+                orchestrator_ckpt_dir = None if config.data.fake else ckpt_dir
+                checkpoint_step = resolve_latest_ckpt_step(ckpt_dir, orchestrator_ckpt_dir)
     if checkpoint_step is not None:
         resume_step_dir = config.resume.dir or get_step_path(ckpt_dir, checkpoint_step)
         use_resumed_model_files(config.model, config.tokenizer, resume_step_dir)
@@ -201,6 +221,13 @@ def train(config: TrainerConfig):
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, model_files, resume=config.resume)
 
+    # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
+    if config.resume is not None and config.resume.dir is None:
+        if config.resume.step is None:
+            checkpoint_step = ckpt_manager.resolve_latest_step(checkpoint_step)
+        if checkpoint_step is not None:
+            ckpt_manager.prefetch(checkpoint_step)
+
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
@@ -217,9 +244,17 @@ def train(config: TrainerConfig):
     # A custom loss may put gradient on any token, so only the built-in losses take the sparse head backward
     sparse_backward_allowed = config.loss.type != "custom"
 
+    prep_cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
+
     def prepare(micro_batch: TensorMicroBatch) -> TensorMicroBatch:
         micro_batch = prepare_micro_batch(micro_batch, materialize_images)
-        micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(micro_batch)
+        micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
+            micro_batch, prep_cp_rank, parallel_dims.cp
+        )
+        # Pinned here, on the worker thread, so the training loop copies the support to the GPU without blocking.
+        for key in ("support_ids", "support_logprobs", "support_replayed"):
+            if micro_batch[key] is not None:
+                micro_batch[key] = micro_batch[key].pin_memory()
         return micro_batch
 
     micro_batch_workers = WorkerPool(config.data.num_workers)
@@ -242,23 +277,7 @@ def train(config: TrainerConfig):
     logger.debug(f"Initialized optimizer in {format_time(time.perf_counter() - t0)}")
 
     logger.info(f"Initializing scheduler ({config.scheduler})")
-    scheduler = setup_scheduler(optimizer, config.scheduler, config.max_steps, config.optim.lr)
-
-    # Set up weight broadcast (skip when using fake data since there's no inference server)
-    if config.data.fake:
-        weight_sender = None
-        logger.info("Skipping weight broadcast setup (fake data mode)")
-    else:
-        logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
-        t0 = time.perf_counter()
-        weight_sender = setup_weight_sender(
-            config.output_dir,
-            config.weight_broadcast,
-            parallel_dims,
-            config.model.lora,
-            model_name=config.model.name,
-        )
-        logger.debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
+    scheduler = setup_scheduler(optimizer, config.scheduler, config.max_steps, config.optim.lr, checkpoint_step)
 
     if parallel_dims.cp_enabled:
         setup_context_parallel(model, config.model, parallel_dims)
@@ -280,7 +299,6 @@ def train(config: TrainerConfig):
             checkpoint_step,
             model,
             [optimizer],
-            scheduler,
             progress,
             path=resume_dir / "trainer" if resume_dir is not None else None,
         )
@@ -295,6 +313,22 @@ def train(config: TrainerConfig):
     else:
         logger.info("Starting from scratch")
 
+    # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
+    # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
+    if config.data.fake:
+        weight_sender = None
+        logger.info("Skipping weight broadcast setup (fake data mode)")
+    else:
+        logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
+        t0 = time.perf_counter()
+        weight_sender = setup_weight_sender(
+            config.output_dir,
+            config.weight_broadcast,
+            config.model.lora,
+            model_name=config.model.name,
+        )
+        logger.debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
+
     # Set up the data loader (Optionally, use a fake data loader for debugging)
     logger.info(f"Initializing data loader ({config.data})")
     t0 = time.perf_counter()
@@ -306,6 +340,12 @@ def train(config: TrainerConfig):
             progress.step,
             parallel_dims.get_mesh("dp").size(),
             config.rollout_transport,
+            seq_len=config.model.seq_len,
+            # Rows hold at most `seq_len` tokens, so padding to a multiple of it pads every row to exactly `seq_len`
+            pad_to_multiple_of=config.model.seq_len
+            if config.data.pad_to_seq_len
+            else rl_micro_batch_multiple(config.model),
+            bin_cost=get_perf_counter(model).flop_counter,
         )
     logger.debug(f"Initialized data loader in {format_time(time.perf_counter() - t0)}")
 
@@ -337,86 +377,17 @@ def train(config: TrainerConfig):
     controller = Controller(requires_step=False)
     control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
     control_server.start()
-    while True:
-        # Reset peak memory stats
-        torch.cuda.reset_peak_memory_stats()
-        if gc_handler is not None:
-            gc_handler.run(progress.step)
-        is_last_step = config.max_steps is not None and progress.step >= config.max_steps
-        step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
-        paused = step_action == "pause"
-        is_last_step = is_last_step or paused
+    dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
-        logger.debug(f"Starting training step {progress.step}")
-        step_start_time = time.perf_counter()
-
-        # Broadcast the incoming policy (v{progress.step-1}) before waiting for its
-        # rollouts so the trainer and inference pool join the same update lifecycle,
-        # and so a broken broadcast path fails at startup instead of after the first
-        # optimizer step.
-        if progress.step == start_step and weight_sender is not None and progress.step - 1 > published:
-            startup_version = progress.step - 1
-            if world.is_master:
-                prune_broadcasts_beyond(config.output_dir, startup_version)
-            logger.info(f"Broadcasting startup policy weights (v{startup_version}) to inference engines")
-            t0 = time.perf_counter()
-            weight_sender.broadcast(model, startup_version)
-            logger.debug(
-                f"Broadcast startup policy weights (v{startup_version}) in {format_time(time.perf_counter() - t0)}"
-            )
-
-        # Wait for the batch to be available
-        logger.debug("Waiting for training batch to arrive")
-        wait_for_batch_start_time = time.perf_counter()
-        dataloader.wait_for_batch()
-        wait_for_batch_time = time.perf_counter() - wait_for_batch_start_time
-        logger.debug(f"Waited for batch for {format_time(wait_for_batch_time)}")
-
-        # Load the training batch
-        logger.debug("Loading batch")
-        load_data_start_time = time.perf_counter()
-        micro_batches = dataloader.get_batch()
-        dropped_micro_batches = 0
-        if not config.data.fake:
-            # Ranks that share a data rank train the same micro batches, so they must drop
-            # the same ones even when only one of them failed to fetch.
-            failed = torch.zeros(dataloader.dp_world_size, len(micro_batches), device="cuda")
-            failed[dataloader.dp_rank, dataloader.failed_micro_batches] = 1
-            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
-            # An NCCL all-reduce returns once it is enqueued, not once every rank joined it.
-            # Reading the result on the host waits for every rank's contribution, which each
-            # rank makes only after its fetch: without this, a data master that finished
-            # fetching first deleted the arrays while its CP peers were still fetching them.
-            failed = failed.cpu()
-            # Every rank has fetched its arrays now, so one rank per data rank frees them
-            # (dummy micro batches may reuse another data rank's, hence after the world
-            # all-reduce).
-            if is_data_master:
-                dataloader.release_payloads()
-            # A step where no micro batch's arrays could be fetched anywhere is not a
-            # transient failure (unreachable or mismatched env worker pools): stop instead of
-            # training on nothing.
-            if failed.numel() and bool(failed.all()):
-                raise RuntimeError(
-                    "Could not fetch the training arrays of any micro batch this step; check that "
-                    "trainer ranks reach the env worker pools' payload URLs (see the trainer and env-worker-pool logs)"
-                )
-            dropped = failed[dataloader.dp_rank].nonzero().flatten().tolist()
-            drop_micro_batches(micro_batches, dropped)
-            dropped_micro_batches = int(failed.sum().item())
-            if dropped:
-                logger.warning(f"Dropped {len(dropped)} micro batches whose payloads could not be fetched")
-        load_data_time = time.perf_counter() - load_data_start_time
-        logger.debug(f"Loaded batch in {format_time(load_data_time)}")
-
-        batch_size = len(micro_batches)
-        memory_profiler = None
-        if config.memory_profiler_path is not None:
-            memory_profiler = MemoryProfiler(progress.step, config.memory_profiler_path)
-
-        forward_backward_start_time = time.perf_counter()
+    def forward_backward(
+        micro_batches: list[TensorMicroBatch],
+        prepare: Callable[[TensorMicroBatch], TensorMicroBatch] = prepare,
+        overlap_optimizer: bool = True,
+        annotate: bool = True,
+    ) -> ForwardBackwardResult:
+        """Run forward and backward on one step's micro batches. Returns their stats and the factor that scales
+        the accumulated gradients to the per-token mean over the global batch."""
         perf_counter = get_perf_counter(model)
-
         # Each loss component c (rl, ce, ref_kl) is normalized by its global count N_c. A per-rank
         # count would upweight ranks with fewer tokens after FSDP averaging. rl counts the sum of
         # its weights (tokens for 0/1 weights, groups under prompt-mean aggregation). ce and
@@ -440,16 +411,15 @@ def train(config: TrainerConfig):
         global_scales = torch.tensor(
             [local_rl_scale, local_ce_scale, local_ref_kl_scale], dtype=torch.float64, device="cuda"
         )
-        dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
         dist.all_reduce(global_scales, op=dist.ReduceOp.SUM, group=dp_cp_group)
         rl_scale, ce_scale, ref_kl_scale = (scale if scale > 0 else 1 for scale in global_scales.tolist())
         max_scale = max(rl_scale, ce_scale, ref_kl_scale)
         grad_scale = parallel_dims.fsdp_gradient_divide_factor / max_scale
         # Backward divides each component by its count relative to the largest count.
         rl_scale, ce_scale, ref_kl_scale = (scale / max_scale for scale in (rl_scale, ce_scale, ref_kl_scale))
-        prepare_gradient_offload(gradient_manager, grad_scale, overlap_optimizer=True)
+        prepare_gradient_offload(gradient_manager, grad_scale, overlap_optimizer=overlap_optimizer)
 
-        logger.debug(f"Starting forward and backward pass ({batch_size=})")
+        logger.debug(f"Starting forward and backward pass (batch_size={len(micro_batches)})")
         tensor_stats = TensorStats()  # Accumulates metrics across micro-batches and ranks for logging
         cp_enabled = parallel_dims.cp_enabled
         cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
@@ -505,7 +475,7 @@ def train(config: TrainerConfig):
                     replayed=micro_batch["support_replayed"],
                     logprobs=micro_batch["support_logprobs"],
                     sparse_backward=micro_batch["sparse_head_backward"],
-                ).to("cuda")
+                ).to("cuda", non_blocking=True)
                 label_support = support.shift_left()
             if score_centering:
                 vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
@@ -686,7 +656,7 @@ def train(config: TrainerConfig):
                     fold_all=False,
                 )
 
-            if annotation_writer is not None:
+            if annotate and annotation_writer is not None:
                 annotation_writer.export(micro_batch, out)
 
             if is_moe_model:
@@ -704,12 +674,118 @@ def train(config: TrainerConfig):
                 lambda: mismatch_kl[mismatch_mask].mean().item(),
             )
 
-        if annotation_writer is not None:
+        if annotate and annotation_writer is not None:
             annotation_writer.flush()
-        # Free this batch before the next one is received and converted
-        del micro_batches, micro_batch
         # Invalid sampler evidence fails the step before the optimizer applies its gradients
         raise_score_centering_data_errors(score_centering_errors)
+
+        return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
+
+    while True:
+        # Reset peak memory stats
+        torch.cuda.reset_peak_memory_stats()
+        if gc_handler is not None:
+            gc_handler.run(progress.step)
+        is_last_step = config.max_steps is not None and progress.step >= config.max_steps
+        step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
+        paused = step_action == "pause"
+        is_last_step = is_last_step or paused
+
+        logger.debug(f"Starting training step {progress.step}")
+        step_start_time = time.perf_counter()
+
+        # Broadcast the incoming policy (v{progress.step-1}) before waiting for its
+        # rollouts so the trainer and inference pool join the same update lifecycle,
+        # and so a broken broadcast path fails at startup instead of after the first
+        # optimizer step.
+        if progress.step == start_step and weight_sender is not None and progress.step - 1 > published:
+            startup_version = progress.step - 1
+            if world.is_master:
+                prune_broadcasts_beyond(config.output_dir, startup_version)
+            logger.info(f"Broadcasting startup policy weights (v{startup_version}) to inference engines")
+            t0 = time.perf_counter()
+            weight_sender.broadcast(model, startup_version)
+            logger.debug(
+                f"Broadcast startup policy weights (v{startup_version}) in {format_time(time.perf_counter() - t0)}"
+            )
+
+        # Warm up while the first batch is still being generated
+        if progress.step == start_step and config.warmup:
+            with maybe_record_function("warmup"):
+                warmup_time = warmup(model, optimizer, config, forward_backward)
+            asyncio.run(monitors.log({"time/warmup": warmup_time, "step": progress.step}, step=progress.step))
+
+        # Wait for the batch to be available
+        logger.debug("Waiting for training batch to arrive")
+        wait_for_batch_start_time = time.perf_counter()
+        dataloader.wait_for_batch()
+        wait_for_batch_time = time.perf_counter() - wait_for_batch_start_time
+        logger.debug(f"Waited for batch for {format_time(wait_for_batch_time)}")
+
+        # Load the training batch
+        logger.debug("Loading batch")
+        load_data_start_time = time.perf_counter()
+        micro_batches = dataloader.get_batch()
+        dropped_micro_batches = 0
+        if not config.data.fake:
+            # Every rank plans the step from the same samples, so all plan the same; ranks that
+            # did not would run collectives of different sizes and hang, so they stop here.
+            digests = torch.tensor([dataloader.plan_digest, -dataloader.plan_digest], device="cuda")
+            dist.all_reduce(digests, op=dist.ReduceOp.MAX)
+            if digests.tolist() != [dataloader.plan_digest, -dataloader.plan_digest]:
+                raise RuntimeError(f"Trainer ranks planned step {progress.step} differently")
+            # Ranks that share a data rank train the same micro batches, so they must drop
+            # the same ones even when only one of them failed to fetch.
+            # 1: keep the micro batch out of the loss; 2: no rank can train this step.
+            failed = torch.zeros(dataloader.dp_world_size, len(micro_batches), device="cuda")
+            failed[dataloader.dp_rank, dataloader.failed_micro_batches] = 1
+            failed[dataloader.dp_rank, dataloader.unbuildable_micro_batches] = 2
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            # An NCCL all-reduce returns once it is enqueued, not once every rank joined it.
+            # Reading the result on the host waits for every rank's contribution, which each
+            # rank makes only after its fetch: without this, a data master that finished
+            # fetching first deleted the arrays while its CP peers were still fetching them.
+            failed = failed.cpu()
+            # Every rank has fetched its samples now, so one rank per data rank frees them
+            # (dummy micro batches may reuse another data rank's, hence after the world
+            # all-reduce).
+            if is_data_master:
+                dataloader.release_payloads()
+            # A step where no micro batch's samples could be fetched anywhere is not a
+            # transient failure (unreachable or mismatched env worker pools): stop instead of
+            # training on nothing.
+            # Every rank raises together, after the all-reduce, so none waits on the others.
+            if bool((failed == 2).any()):
+                raise RuntimeError(
+                    "Could not fetch a multimodal sample, and no other multimodal sample of its rank's step could "
+                    "stand in for it to run the vision encoder; check that trainer ranks reach the env worker pools"
+                )
+            if failed.numel() and bool(failed.all()):
+                raise RuntimeError(
+                    "Could not fetch the training samples of any micro batch this step; check that "
+                    "trainer ranks reach the env worker pools' payload URLs (see the trainer and env-worker-pool logs)"
+                )
+            dropped = failed[dataloader.dp_rank].nonzero().flatten().tolist()
+            drop_micro_batches(micro_batches, dropped)
+            dropped_micro_batches = int(failed.sum().item())
+            if dropped:
+                logger.warning(f"Dropped {len(dropped)} micro batches whose samples could not be fetched")
+        load_data_time = time.perf_counter() - load_data_start_time
+        logger.debug(f"Loaded batch in {format_time(load_data_time)}")
+
+        batch_size = len(micro_batches)
+        memory_profiler = None
+        if config.memory_profiler_path is not None:
+            memory_profiler = MemoryProfiler(progress.step, config.memory_profiler_path)
+
+        forward_backward_start_time = time.perf_counter()
+        perf_counter = get_perf_counter(model)
+
+        tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale = forward_backward(
+            micro_batches
+        )
+        # Free this batch before the next one is received and converted
+        del micro_batches
 
         # Divide by max_scale and undo FSDP's per-rank averaging across dp_cp so the final
         # gradient is the true per-token mean over the global batch.
@@ -718,8 +794,9 @@ def train(config: TrainerConfig):
 
         # Optionally, clip the gradients
         grad_norm: torch.Tensor | None = None
+        group_grad_norms: dict[str, torch.Tensor] = {}
         if config.optim.max_norm is not None:
-            grad_norm = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
+            grad_norm, group_grad_norms = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
@@ -729,9 +806,9 @@ def train(config: TrainerConfig):
         optimizer.zero_grad()
 
         # Update learning rate scheduler
+        current_lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
 
-        current_lr = optimizer.param_groups[0]["lr"]
         forward_backward_time = time.perf_counter() - forward_backward_start_time
 
         # Broadcast the model just produced (policy v{progress.step}). The final
@@ -740,15 +817,18 @@ def train(config: TrainerConfig):
             broadcast_weights_time = 0
         else:
             broadcast_weights_start_time = time.perf_counter()
-            # The per-layer gather + fp8 conversion peaks ~50 GiB above the
-            # resident weights; release cached blocks (incl. offload-stream
-            # pools) so the broadcast gets the full headroom. Drain all
-            # pending work first: empty_cache returns blocks to the driver,
-            # so a still-running kernel holding a cached block (e.g. the
-            # optimizer step's tail) faults with an illegal memory access
-            # once its block is freed under it.
+            # Drain all pending work first (e.g. the optimizer step's tail), so
+            # no running kernel holds a block that empty_cache frees under it.
             torch.cuda.synchronize()
-            torch.cuda.empty_cache()
+            # The filesystem and NCCL broadcasts gather and convert each layer
+            # (fp8 included), peaking ~50 GiB above the resident weights:
+            # release cached blocks (incl. offload-stream pools) to give them
+            # the full headroom. ModelExpress publishes rank-local shards with
+            # no gather, so it keeps the cache. With expandable segments the
+            # release hands every segment back to the driver and the next step
+            # maps them back in, which costs seconds each way.
+            if config.weight_broadcast.type != "modelexpress":
+                torch.cuda.empty_cache()
             weight_sender.broadcast(model, step=progress.step)
             broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
 
@@ -766,7 +846,7 @@ def train(config: TrainerConfig):
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
+            ckpt_manager.save(progress.step, model, [optimizer], progress)
             if step_action == "checkpoint" or config.rollout_transport.retain:
                 # The action and the release of retained rollouts both need the checkpoint on storage
                 ckpt_manager.wait()
@@ -798,7 +878,7 @@ def train(config: TrainerConfig):
         mfu_6dn = perf_counter.get_step_mfu(
             perf_counter.flop_counter.flops_per_token_6dn * num_tokens, forward_backward_time
         )
-        peak_memory, non_torch_memory = get_peak_memory_across_ranks()
+        peak_memory, non_torch_memory, peak_allocated_memory = get_peak_memory_across_ranks()
         max_peak_memory = max(max_peak_memory, peak_memory)
 
         # Log step metrics
@@ -815,7 +895,7 @@ def train(config: TrainerConfig):
             step_message += f" | Mismatch KL {tensor_metrics['mismatch_kl/all/mean']:.4f}"
         if grad_norm is not None:
             step_message += f" | Grad. Norm {grad_norm:.4f}"
-        step_message += f" | LR {current_lr:.2e} | Throughput {throughput:.0f} tokens/s | MFU {mfu:.1f}% | MFU 6DN {mfu_6dn:.1f}% | Peak Mem. {peak_memory:.1f} GiB"
+        step_message += f" | LR {current_lr:.2e} | Throughput {throughput:.0f} tokens/s | MFU {mfu:.1f}% | MFU 6DN {mfu_6dn:.1f}% | Peak Mem. {peak_memory:.1f} GiB (allocated {peak_allocated_memory:.1f})"
         if "max_vio/mean" in tensor_metrics:
             step_message += f" | Max Vio {tensor_metrics['max_vio/mean']:.4f}"
         if "ep_imbalance/rank/mean" in tensor_metrics:
@@ -832,6 +912,7 @@ def train(config: TrainerConfig):
             "perf/mfu_6dn": mfu_6dn,
             "perf/peak_memory": peak_memory,
             "perf/non_torch_memory": non_torch_memory,
+            "perf/peak_allocated_memory": peak_allocated_memory,
             "step": progress.step,
         }
         asyncio.run(monitors.log(perf_metrics, step=progress.step))
@@ -843,6 +924,9 @@ def train(config: TrainerConfig):
         }
         if grad_norm is not None:
             optim_metrics["optim/grad_norm"] = grad_norm.item()
+        if group_grad_norms:
+            values = torch.stack(list(group_grad_norms.values())).tolist()
+            optim_metrics.update({f"optim/grad_norm/{group}": value for group, value in zip(group_grad_norms, values)})
         asyncio.run(monitors.log(optim_metrics, step=progress.step))
 
         # Compute derived metrics
@@ -891,13 +975,14 @@ def train(config: TrainerConfig):
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
+        ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
         if step_action is not None:
             controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
+        ckpt_manager.close()
 
     if gradient_manager is not None:
         gradient_manager.close()

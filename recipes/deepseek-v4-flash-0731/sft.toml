@@ -1,0 +1,28 @@
+# SFT for deepseek-v4-flash-0731 at 256k context. Model settings only: compose it with a compute
+# overlay from `gpu/sft/` and a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/b200.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/b300.toml @ recipes/data/sft/math.toml
+#
+# A checkpoint (fp32 master weights plus the optimizer state) is several TiB, and the trainer saves
+# one at the last step. Point `ckpt.output_dir` at a volume that can hold it.
+
+[model]
+# The bf16 re-export that rl.toml trains.
+name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
+# The loss holds one chunk of full-vocabulary fp32 logits: 8192 tokens (~10 GiB of transients) ran
+# out of memory on H200; 2048 keeps ~2.5 GiB.
+fused_lm_head_token_chunk_size = 2048
+
+[optim]
+type = "muon"
+
+[data]
+seq_len = 262144
+
+# The bf16 re-export is not in the renderer map; same renderer as rl.toml.
+[renderer]
+name = "deepseek-v4"
+
+[slurm]

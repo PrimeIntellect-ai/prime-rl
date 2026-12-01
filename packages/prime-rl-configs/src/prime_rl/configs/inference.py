@@ -25,13 +25,19 @@ class ServerConfig(BaseConfig):
     liveness_timeout_seconds: float = Field(30.0, gt=0)
     """Timeout in seconds for the ``/liveness`` endpoint's internal vLLM worker RPC. Health checks polling this endpoint should use a timeout at least this high."""
 
+    admin_token_var: str = "PRIME_RL_ADMIN_TOKEN"
+    """Name of the environment variable holding the admin token. When it, or ``<name>_SHA256`` holding the token's SHA-256 digest, is set, the admin routes (weight updates, pause/resume, broadcaster setup, LoRA loading) reject requests whose ``X-Prime-Admin-Token`` header does not match it."""
+
+    require_admin_token: bool = False
+    """Refuse to start when neither ``admin_token_var`` nor its ``_SHA256`` digest variable is set, instead of serving the admin routes without authentication."""
+
 
 # Valid vLLM max_lora_rank values (`vllm.config.lora.MaxLoRARanks`), excluding 1 so
 # tiny adapters round up to 8. Hardcoded rather than imported: prime-rl-configs does
 # not depend on vLLM, and importing it costs seconds in every config-parsing process.
 VALID_VLLM_LORA_RANKS = (8, 16, 32, 64, 128, 256, 320, 512)
 
-QuantizationType = Literal["fp8_per_block", "mxfp8"]
+QuantizationType = Literal["fp8_per_block", "mxfp8", "online"]
 
 
 class VllmConfig(BaseConfig):
@@ -89,7 +95,8 @@ class VllmConfig(BaseConfig):
     """Enable prefix caching."""
 
     quantization: QuantizationType | None = None
-    """Online inference quantization method. If None, vLLM infers it from the checkpoint."""
+    """Online inference quantization method. If None, vLLM infers it from the checkpoint. ``"online"`` takes the
+    per-layer-kind schemes from ``quantization_config``, e.g. ``{linear = "mxfp8", moe = "nvfp4_per_token"}``."""
 
     enable_lora: bool = False
     """Enable LoRA."""
@@ -202,7 +209,7 @@ class VllmConfig(BaseConfig):
 
 
 class WeightBroadcastConfig(BaseConfig):
-    type: Literal["nccl", "filesystem", "nixl", "modelexpress"] = "filesystem"
+    type: Literal["nccl", "filesystem", "modelexpress"] = "filesystem"
     """Weight broadcast transport."""
 
 
@@ -271,6 +278,12 @@ class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
     own ``kv_lease_duration``, not this lease. Under P/D the larger of the two roles' values applies, since one
     master serves both."""
 
+    lookup_async: bool = True
+    """Look up a request's prefix in the store on a background thread (``lookup_async``), starting when the request
+    arrives. A synchronous lookup blocks the scheduler for its whole duration (tens of ms for a long prompt, one key
+    per KV block and group), and with data parallelism the ranks of a node step together, so one rank's lookup
+    stalls them all."""
+
     def to_connector_dict(self) -> dict[str, Any]:
         # Addresses/sizes/tiers are realized by the per-node store launch in the sbatch
         # template (MOONCAKE_CONFIG_PATH JSON); blocks are keyed by model + parallel rank +
@@ -278,7 +291,7 @@ class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
         return {
             "kv_connector": "MooncakeStoreConnector",
             "kv_role": "kv_both",
-            "kv_connector_extra_config": {},
+            "kv_connector_extra_config": {"lookup_async": self.lookup_async},
         }
 
 
@@ -322,6 +335,9 @@ class VllmRouterConfig(BaseConfig):
 
     policy: str = "sticky_least_loaded"
     """Routing policy. Defaults to session-affine least-loaded routing; alternatives include ``consistent_hash`` and ``round_robin``."""
+
+    pd_turn_retries: int = Field(2, ge=0)
+    """Disaggregated P/D only: how often the router reruns a turn whose prefill or decode request failed with a connection error (``--pd-turn-retries``). A retry runs a fresh prefill and then decode, without the previous turn's decode KV. 0 returns the first error to the client."""
 
 
 class LlmdRouterConfig(BaseConfig):
@@ -372,6 +388,73 @@ class LlmdRouterConfig(BaseConfig):
 
 # Discriminated on ``type`` so the launch path can pick the router backend.
 RouterConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, Field(discriminator="type")]
+
+
+class SpillToStoreConfig(BaseConfig):
+    """Write a finished turn's KV from decode to the Mooncake store shortly before its lease ends unread, and let a
+    turn that returns later fetch it from there (``prime_rl.inference.kv_spill``).
+
+    Without it, decode pins every idle session's KV for the whole ``decode_blocks_ttl_s``, and a turn that returns
+    after the lease is recomputed in full. With it the lease can be a few tens of seconds: decode's KV cache then
+    holds mostly running requests, and late turns cost one store read. Both roles need a Mooncake
+    ``kv_cache_offload``; it only provides the store, vLLM's own store lookups, loads and saves stay off."""
+
+    start_before_expiry_s: float = Field(10.0, gt=5)
+    """How long before the lease ends the put starts. Prefill stops reading from decode 5 s before the lease ends,
+    so the put must be done by then."""
+
+    fetch_wait_s: float = Field(6.0, ge=0)
+    """How long a fetch waits for the objects of a put that is still in flight before it gives up and the turn is
+    recomputed."""
+
+    fetchable_for_s: int = Field(3600, ge=1)
+    """How long the router keeps a session's handle, and so how long after a turn its KV can still be fetched from
+    the store (if the store has not evicted it)."""
+
+
+class BidirectionalKVTransferConfig(BaseConfig):
+    """Bidirectional NIXL KV transfer for multi-turn P/D (vLLM ``bidirectional_kv_xfer``).
+
+    After a turn, decode keeps the turn's KV blocks (prompt and completion) for ``decode_blocks_ttl_s``. The router
+    remembers them per session (``x-session-id``) and hands them to the next turn's prefill, which reads them from
+    decode over NIXL and computes only the new tokens, instead of recomputing the conversation. Each handle is used at
+    most once: decode frees the blocks after the first read, so a retried turn falls back to a plain prefill."""
+
+    decode_blocks_ttl_s: int = Field(480, ge=1)
+    """How long decode keeps a finished turn's blocks for the next turn (``decoder_kv_blocks_ttl``). Retained blocks
+    occupy decode's KV cache until read or expired, so a long TTL with many idle sessions costs decode capacity."""
+
+    router_ttl_s: int | None = Field(None, ge=1)
+    """How long the router keeps a session's decode handle. Must be shorter than ``decode_blocks_ttl_s`` so the router
+    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s."""
+
+    spill_to_store: SpillToStoreConfig | None = None
+    """Spill expiring turns to the Mooncake store. The router then keeps handles for
+    ``spill_to_store.fetchable_for_s``, past the lease: prefill finds such a handle expired and reads the store."""
+
+    @property
+    def effective_router_ttl_s(self) -> int:
+        if self.router_ttl_s is not None:
+            return self.router_ttl_s
+        if self.spill_to_store is not None:
+            return self.spill_to_store.fetchable_for_s
+        return max(1, self.decode_blocks_ttl_s - 30)
+
+    @model_validator(mode="after")
+    def router_ttl_below_decode_ttl(self):
+        if self.spill_to_store is not None:
+            if self.decode_blocks_ttl_s <= self.spill_to_store.start_before_expiry_s:
+                raise ValueError(
+                    "bidirectional_kv_transfer.decode_blocks_ttl_s must be longer than "
+                    "spill_to_store.start_before_expiry_s: the spill would otherwise start as the turn finishes."
+                )
+            return self
+        if self.effective_router_ttl_s >= self.decode_blocks_ttl_s:
+            raise ValueError(
+                "bidirectional_kv_transfer.router_ttl_s must be shorter than decode_blocks_ttl_s: the router would "
+                "otherwise hand out decode blocks that are already released."
+            )
+        return self
 
 
 class BaseInferenceDeploymentConfig(BaseConfig):
@@ -433,6 +516,16 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     decode_kv_cache_offload: KVCacheOffloadConfig | Literal["inherit"] | None = "inherit"
     """KV cache offload on decode instances. ``inherit`` uses ``inference.kv_cache_offload``; None disables it."""
 
+    bidirectional_kv_transfer: BidirectionalKVTransferConfig | None = None
+    """Bidirectional KV transfer: the next turn's prefill reads the previous turn's KV back from decode. Requires the
+    ``vllm-router`` router. None (default) keeps one-way prefill-to-decode transfer."""
+
+    nixl_nic_affinity: bool = True
+    """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail
+    (``UCX_NET_DEVICES``, ``UCX_MAX_RMA_RAILS=1``). Spreading GPUDirect RDMA over every NIC sends traffic across
+    CPU sockets, which can stall the GPU under sustained P/D transfer load. Engines spanning several GPUs keep all
+    ports."""
+
     @property
     def num_prefill_nodes(self) -> int:
         return self.prefill_nodes_per_replica * self.num_prefill_replicas
@@ -483,6 +576,15 @@ class InferenceConfig(BaseConfig):
 
     use_pd_kv_transfer: bool = False
     """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
+
+    pd_decode_blocks_ttl_s: int | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
+    pd_spill_to_store: SpillToStoreConfig | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
+    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
+
+    kv_load_failure_policy: Literal["recompute", "fail"] | None = None
+    """What vLLM does when a KV load from another instance fails or is declined (``kv_transfer_config.kv_load_failure_policy``): ``recompute`` computes the missing tokens locally, ``fail`` ends the request with an error. None keeps vLLM's default (``fail``). Under bidirectional P/D, prefill defaults to ``recompute``: it declines reading decode blocks that are about to expire, and that turn should then prefill locally instead of failing."""
 
     enable_return_sampling_mask: bool = False
     """Return per-token sampling masks (``sampling_mask``) on ``/inference/v1/generate`` responses via vLLM's native ``--return-sampling-mask`` (>= 0.28). The ``rl`` entrypoint enables this field for truncated policy sampling and for recorded sampler logprobs (``sampling.logprobs``, set by score centering), which are captured next to the mask. Standalone inference must set it explicitly because no orchestrator sampling config is available. The field persists into per-node configs. Requests opt in with ``extra_args.prl_replay = true``; only these requests require positive temperature. Their supports are captured whole, so top-p alone needs no top-k. Evaluation requests need not opt in. Under speculative decoding each accepted position carries its own support, and sampler logprobs need truncated (replayed) sampling."""
@@ -541,6 +643,25 @@ class InferenceConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_bidirectional_kv_transfer(self):
+        """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
+        regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
+        if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
+            return self
+        if self.router is None or self.router.type != "vllm-router":
+            raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
+        if self.hisparse is not None:
+            raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
+        if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
+            offloads = self.kv_cache_offload_by_role
+            if any(offloads[role] is None or offloads[role].type != "mooncake" for role in ("prefill", "decode")):
+                raise ValueError(
+                    "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
+                    "decode: it provides the store that expiring turns are written to."
+                )
+        return self
+
+    @model_validator(mode="after")
     def validate_router_deployment(self):
         """The llm-d router (EPP + Envoy) is launched by the SLURM templates only; multi-node deployments need a router to front the per-rank engines."""
         if self.router is not None and self.router.type == "llm-d" and self.deployment.type == "single_node":
@@ -573,6 +694,9 @@ class InferenceConfig(BaseConfig):
         """Auto-configure inference for disaggregated P/D: enable EP and compute DP."""
         if self.deployment.type == "disaggregated":
             self.use_pd_kv_transfer = True
+            if self.deployment.bidirectional_kv_transfer is not None:
+                self.pd_decode_blocks_ttl_s = self.deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
+                self.pd_spill_to_store = self.deployment.bidirectional_kv_transfer.spill_to_store
             if "enable_expert_parallel" not in self.vllm.model_fields_set:
                 self.vllm.enable_expert_parallel = True
             if "enable_eplb" not in self.vllm.model_fields_set:
@@ -616,6 +740,8 @@ class InferenceConfig(BaseConfig):
         config.kv_cache_offload = self.kv_cache_offload_by_role[role]
         if role == "prefill":
             config.hisparse = None
+            if self.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
+                config.kv_load_failure_policy = "recompute"
         return config
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
@@ -626,17 +752,28 @@ class InferenceConfig(BaseConfig):
         via ``MultiConnector``. Returns None when none applies.
         """
         connectors: list[dict[str, Any]] = []
+        bidirectional = self.use_pd_kv_transfer and self.pd_decode_blocks_ttl_s is not None
+        spill = self.pd_spill_to_store if bidirectional else None
         if self.use_pd_kv_transfer:
-            connectors.append(
-                {
-                    "kv_connector": "NixlConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"num_threads": 1},
+            nixl_extra: dict[str, Any] = {"num_threads": 1}
+            if bidirectional:
+                nixl_extra |= {"bidirectional_kv_xfer": True, "decoder_kv_blocks_ttl": self.pd_decode_blocks_ttl_s}
+            if spill is not None:
+                nixl_extra |= {
+                    "prime_rl_spill_lead_s": spill.start_before_expiry_s,
+                    "prime_rl_spill_fetch_wait_s": spill.fetch_wait_s,
                 }
+            connectors.append(
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both", "kv_connector_extra_config": nixl_extra}
             )
         if self.kv_cache_offload is not None:
             connector = self.kv_cache_offload.to_connector_dict()
-            if self.use_pd_kv_transfer and connector["kv_connector"] == "MooncakeStoreConnector":
+            if spill is not None and connector["kv_connector"] == "MooncakeStoreConnector":
+                # Capacity-only: the connector mounts the store client for the spill and does no lookups, loads or
+                # saves of its own.
+                connector["kv_role"] = "kv_consumer"
+                connector["kv_connector_extra_config"]["enable_lookup"] = False
+            elif self.use_pd_kv_transfer and connector["kv_connector"] == "MooncakeStoreConnector":
                 # Decode instances also store the KV they generate, so the next turn's prefill can load it.
                 connector["kv_connector_extra_config"]["save_decode_cache"] = True
             connectors.append(connector)
@@ -652,12 +789,17 @@ class InferenceConfig(BaseConfig):
         if not connectors:
             return None
         if len(connectors) == 1:
-            return connectors[0]
-        return {
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"connectors": connectors},
-        }
+            config = connectors[0]
+        else:
+            config = {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"connectors": connectors},
+            }
+        if self.kv_load_failure_policy is not None:
+            # The scheduler reads the policy from the top-level config only, also under MultiConnector.
+            config["kv_load_failure_policy"] = self.kv_load_failure_policy
+        return config
 
     # Fields vLLM rejects as None — omitted from the namespace so vLLM applies its
     # own default (e.g. quantization is inferred from the checkpoint).
@@ -671,6 +813,7 @@ class InferenceConfig(BaseConfig):
             host=self.server.host,
             port=self.server.port,
             liveness_timeout_seconds=self.server.liveness_timeout_seconds,
+            admin_token_var=self.server.admin_token_var,
         )
 
         extra_fields = self.vllm.model_extra or {}

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import verifiers.v1 as vf
-
-from prime_rl.orchestrator.algo.routing import is_trainable, scalar_advantage
+from prime_rl.orchestrator.algo.routing import is_trainable
+from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
-from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id
+from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id, eval_work
+
+if TYPE_CHECKING:
+    from prime_rl.env.heads import EpisodeHead, TraceHead
 
 Subset = Literal["all", "effective"]
 
@@ -34,15 +37,15 @@ class TraceRecord:
     ``cancelled`` marks episodes the pipeline voided (stale or shutdown) — a
     selection verdict disjoint from trace errors."""
 
-    episode: vf.Episode
-    trace: vf.Trace
+    episode: EpisodeHead
+    trace: TraceHead
     sampled: bool
     admitted: bool
     cancelled: bool
 
 
 def _records(
-    episodes: list[vf.Episode],
+    episodes: list[EpisodeHead],
     sampled_trace_ids: set[str],
     admitted: set[str],
     cancelled: set[str],
@@ -63,7 +66,7 @@ def _records(
 class Stat:
     """A distribution with mean, extrema, and percentile accessors."""
 
-    def __init__(self, values: list[float]) -> None:
+    def __init__(self, values: list[float] | Any) -> None:
         self.values = values
 
     def mean(self) -> float:
@@ -106,17 +109,18 @@ class Stat:
 class MetricWindow:
     """Mergeable numeric observations, owned by a finite reporting window.
 
-    Distributions retain scalars for exact percentiles. Rate families share a
-    denominator so categories absent from a group still count toward its total.
-    No episode, trace, or error objects survive extraction.
+    Distributions retain compact float64 arrays for exact percentiles without per-float
+    Python object overhead. Rate families share a denominator so categories absent from
+    a group still count toward its total. No episode, trace, or error objects survive
+    extraction.
     """
 
-    distributions: dict[str, list[float]] = field(default_factory=dict)
+    distributions: dict[str, array] = field(default_factory=dict)
     counts: dict[str, float] = field(default_factory=dict)
     rates: dict[str, tuple[dict[str, float], int]] = field(default_factory=dict)
 
     def distribution(self, key: str, stat: Stat) -> None:
-        self.distributions.setdefault(key, []).extend(stat.values)
+        self.distributions.setdefault(key, array("d")).extend(stat.values)
 
     def rate(self, prefix: str, counts: dict[str, float], total: int) -> None:
         current, denominator = self.rates.get(prefix, ({}, 0))
@@ -129,7 +133,7 @@ class MetricWindow:
 
     def extend(self, other: MetricWindow) -> None:
         for key, values in other.distributions.items():
-            self.distributions.setdefault(key, []).extend(values)
+            self.distributions.setdefault(key, array("d")).extend(values)
         for key, value in other.counts.items():
             self.count(key, value)
         for prefix, (counts, total) in other.rates.items():
@@ -152,7 +156,7 @@ class StatGroup:
         self.records = records
 
     @property
-    def traces(self) -> list[vf.Trace]:
+    def traces(self) -> list[TraceHead]:
         return [record.trace for record in self.records]
 
     def stats(self) -> dict[str, Stat]:
@@ -251,6 +255,11 @@ class TraceMetrics(StatGroup):
         }
 
     @property
+    def shaped_reward(self) -> Stat:
+        """The rewards the traces' advantages derive from, over the traces that have one."""
+        return Stat([value for trace in self.traces if (value := trace_shaped_reward(trace)) is not None])
+
+    @property
     def timing(self) -> TimingMetrics:
         return TimingMetrics(self.records)
 
@@ -296,11 +305,12 @@ class TraceMetrics(StatGroup):
             "solved_some": 1 - (solved_none + solved_all) / num_groups,
         }
 
-    def snapshot(self, prefix: str, *, subset: Subset) -> MetricWindow:
+    def snapshot(self, prefix: str, *, subset: Subset, include_solve_rates: bool = True) -> MetricWindow:
         stats = self.stats()
         out = MetricWindow()
         for name in self.DISTRIBUTIONS:
             out.distribution(f"{prefix}/{name}", stats[name])
+        out.distribution(f"{prefix}/shaped_reward", self.shaped_reward)
         for name in self.RATES:
             out.rate(f"{prefix}/{name}", {"mean": sum(stats[name].values)}, len(stats[name].values))
         for name, group in (("timing", self.timing), ("metrics", self.metrics), ("rewards", self.rewards)):
@@ -314,8 +324,9 @@ class TraceMetrics(StatGroup):
             out.rate(f"{prefix}/dropped", {"mean": sum(self.is_dropped.values)}, len(self.records))
             for reason, value in self.drop_reasons().items():
                 out.count(f"{prefix}/dropped/{reason}", float(value))
-            num_groups = len({episode_group_id(record.episode) for record in self.records})
-            out.rate(prefix, {key: value * num_groups for key, value in self.solve_rates().items()}, num_groups)
+            if include_solve_rates:
+                num_groups = len({episode_group_id(record.episode) for record in self.records})
+                out.rate(prefix, {key: value * num_groups for key, value in self.solve_rates().items()}, num_groups)
         # Truncation uses all traces; named stop conditions use only recorded conditions.
         out.rate(
             f"{prefix}/stop_condition/generation_truncated",
@@ -337,7 +348,7 @@ class TraceMetrics(StatGroup):
 class EpisodeMetrics:
     def __init__(
         self,
-        episodes: list[vf.Episode],
+        episodes: list[EpisodeHead],
         records: list[TraceRecord],
         cancelled: set[str] | None = None,
     ) -> None:
@@ -398,7 +409,7 @@ class EpisodeMetrics:
         trace-less episodes still count."""
         return Stat([float(episode.id in self.cancelled_ids) for episode in self.episodes])
 
-    def snapshot(self, *, prefix: str, subset: Subset) -> MetricWindow:
+    def snapshot(self, *, prefix: str, subset: Subset, include_solve_rates: bool = True) -> MetricWindow:
         out = MetricWindow()
         if not self.episodes:
             return out
@@ -409,7 +420,9 @@ class EpisodeMetrics:
             out.rate(f"{metric_prefix}/has_error", {"mean": sum(self.has_error.values)}, len(self.episodes))
             out.rate(f"{metric_prefix}/cancelled", {"mean": sum(self.cancelled.values)}, len(self.episodes))
         for agent, metrics in self.by_agent().items():
-            out.extend(metrics.snapshot(f"{metric_prefix}/{agent}", subset=subset))
+            out.extend(
+                metrics.snapshot(f"{metric_prefix}/{agent}", subset=subset, include_solve_rates=include_solve_rates)
+            )
         return out
 
     def to_wandb(self, *, prefix: str, subset: Subset) -> dict[str, float]:
@@ -454,7 +467,7 @@ def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
 
 
 class EvalMetrics(EpisodeMetrics):
-    def __init__(self, episodes: list[vf.Episode], records: list[TraceRecord], group_size: int) -> None:
+    def __init__(self, episodes: list[EpisodeHead], records: list[TraceRecord], group_size: int) -> None:
         super().__init__(episodes, records)
         self.group_size = group_size
 
@@ -475,7 +488,7 @@ class EvalMetrics(EpisodeMetrics):
 class EpisodeCollection:
     def __init__(
         self,
-        episodes: list[vf.Episode] | None = None,
+        episodes: list[EpisodeHead] | None = None,
         sampled_trace_ids: set[str] | None = None,
         admitted: set[str] | None = None,
         cancelled: set[str] | None = None,
@@ -495,7 +508,7 @@ class EpisodeCollection:
         return [record for record in records if self._predicate(record)]
 
     @property
-    def selected_episodes(self) -> list[vf.Episode]:
+    def selected_episodes(self) -> list[EpisodeHead]:
         if self._predicate is None:
             return self.episodes
         selected = {id(record.episode) for record in self.records}
@@ -510,16 +523,13 @@ class EpisodeCollection:
         return sum(record.trace.num_total_tokens for record in self.records)
 
     @property
-    def vf_episodes(self) -> list[vf.Episode]:
+    def trimmed_episodes(self) -> list[EpisodeHead]:
+        """The selected episodes, each with only its selected traces."""
         if self._predicate is None:
             return self.selected_episodes
-        by_episode: dict[int, list[vf.Trace]] = {}
+        by_episode: dict[int, list[TraceHead]] = {}
         for record in self.records:
-            trace = record.trace
-            advantage = scalar_advantage(trace)
-            if advantage is not None:
-                trace = trace.model_copy(update={"info": {**trace.info, "advantage": advantage}})
-            by_episode.setdefault(id(record.episode), []).append(trace)
+            by_episode.setdefault(id(record.episode), []).append(record.trace)
         return [
             episode.model_copy(update={"traces": by_episode[id(episode)]})
             for episode in self.selected_episodes
@@ -528,7 +538,7 @@ class EpisodeCollection:
 
     def append(
         self,
-        episode: vf.Episode,
+        episode: EpisodeHead,
         *,
         sampled_trace_ids: set[str] | None = None,
         admitted: bool = True,
@@ -543,7 +553,7 @@ class EpisodeCollection:
 
     def extend(
         self,
-        episodes: list[vf.Episode],
+        episodes: list[EpisodeHead],
         *,
         sampled_trace_ids: set[str] | None = None,
         admitted: bool = True,
@@ -559,7 +569,7 @@ class EpisodeCollection:
     def __len__(self) -> int:
         return len(self.selected_episodes)
 
-    def __iter__(self) -> Iterator[vf.Episode]:
+    def __iter__(self) -> Iterator[EpisodeHead]:
         return iter(self.selected_episodes)
 
 
@@ -582,7 +592,7 @@ class TrainEpisodes(EpisodeCollection):
         )
 
     def by_env(self) -> dict[str, TrainEpisodes]:
-        grouped: dict[str, list[vf.Episode]] = {}
+        grouped: dict[str, list[EpisodeHead]] = {}
         for episode in self.selected_episodes:
             grouped.setdefault(episode_env_name(episode), []).append(episode)
         return {
@@ -650,7 +660,7 @@ class RolloutWindow:
 class EvalEpisodes(EpisodeCollection):
     def __init__(
         self,
-        episodes: list[vf.Episode],
+        episodes: list[EpisodeHead],
         group_size: int,
         predicate: Callable[[TraceRecord], bool] | None = None,
     ) -> None:
@@ -670,3 +680,155 @@ class EvalEpisodes(EpisodeCollection):
     @property
     def metrics(self) -> EvalMetrics:
         return EvalMetrics(self.selected_episodes, self.records, self.group_size)
+
+
+class EvalAccumulator:
+    """Incremental numeric accumulator for one eval epoch.
+
+    Folds each arriving ``EpisodeHead``, ``DispatchFailure``, or cancellation into
+    ``MetricWindow`` (compact ``array('d')`` distributions) + per-group reward lists,
+    immediately dropping the head instead of retaining all episodes across the epoch.
+    """
+
+    def __init__(self, env_name: str, group_size: int) -> None:
+        self.env_name = env_name
+        self.group_size = group_size
+        self.prefix = f"eval/{env_name}"
+        self.window = MetricWindow()
+        self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
+        self.failure_types: dict[str, int] = {}
+        self.effective_trace_ids: list[str] = []
+        self.policy_versions: set[int] = set()
+        self.missing_policy = False
+        self._all_groups: dict[str, dict[str, list[float]]] = {}
+        self._eff_groups: dict[str, dict[str, list[float]]] = {}
+        self._eff_non_binary: set[str] = set()
+        self._agents_all: set[str] = set()
+        self._agents_eff: set[str] = set()
+        # Running sums for console log line and prime_runs.metrics.from_episodes.
+        self._eff_reward: list[float] = [0.0, 0.0]  # [sum, count]
+        self._eff_truncated: list[float] = [0.0, 0.0]
+        self._all_timeout: list[float] = [0.0, 0.0]
+        self._prime: dict[bool, tuple[list[float], dict[str, list[float]]]] = {
+            True: ([0.0, 0.0], {}),
+            False: ([0.0, 0.0], {}),
+        }
+
+    @property
+    def total_attempts(self) -> int:
+        return self.num_episodes + self.num_failures + self.cancelled
+
+    def add_episode(self, episode: EpisodeHead) -> None:
+        self.num_episodes += 1
+        self.num_not_ok += int(not episode.ok)
+        span = eval_work(episode).policy
+        if span is None:
+            self.missing_policy = True
+        else:
+            self.policy_versions.add(span.start)
+
+        ep_all = EvalEpisodes([episode], self.group_size)
+        ep_eff = ep_all.effective
+        self.window.extend(ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False))
+        self.window.extend(ep_eff.metrics.snapshot(prefix=self.prefix, subset="effective", include_solve_rates=False))
+
+        group_id = episode_group_id(episode) if episode.traces else None
+        for trace in episode.traces:
+            reward = float(trace.reward)
+            self._agents_all.add(trace.agent.name)
+            self._all_timeout[0] += float(trace.is_timeout)
+            self._all_timeout[1] += 1
+            if group_id is not None:
+                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(reward)
+
+            # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
+            merged = {k: float(r.score) for k, r in trace.rewards.items() if r is not None} | {
+                k: float(v) for k, v in trace.metrics.items() if v is not None
+            }
+            for bucket in (False, True) if trace.agent.trainable else (False,):
+                totals, metrics = self._prime[bucket]
+                totals[0] += reward
+                totals[1] += 1
+                for k, v in merged.items():
+                    pair = metrics.setdefault(k, [0.0, 0.0])
+                    pair[0] += v
+                    pair[1] += 1
+
+        for record in ep_eff.records:
+            trace = record.trace
+            reward = float(trace.reward)
+            agent = trace.agent.name
+            self._agents_eff.add(agent)
+            self.effective_trace_ids.append(trace.id)
+            self._eff_reward[0] += reward
+            self._eff_reward[1] += 1
+            self._eff_truncated[0] += float(trace.is_truncated)
+            self._eff_truncated[1] += 1
+            if reward not in (0.0, 1.0):
+                self._eff_non_binary.add(agent)
+                self._eff_groups.pop(agent, None)
+            elif agent not in self._eff_non_binary and group_id is not None:
+                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append(reward)
+
+    def add_failure(self, failure: DispatchFailure) -> None:
+        self.num_failures += 1
+        self.failure_types[failure.error.type] = self.failure_types.get(failure.error.type, 0) + 1
+        self.policy_versions.add(failure.policy_version)
+
+    def add_cancellation(self, count: int) -> None:
+        self.cancelled += count
+
+    def summary_means(self) -> dict[str, float]:
+        """Scalar means for the console log line."""
+        dist = self.window.distributions
+        err_counts, err_total = self.window.rates.get(f"{self.prefix}/all/has_error", ({}, 0))
+        return {
+            "reward": self._eff_reward[0] / self._eff_reward[1] if self._eff_reward[1] else 0.0,
+            "turns": Stat(dist.get(f"{self.prefix}/effective/num_turns", ())).mean(),
+            "branches": Stat(dist.get(f"{self.prefix}/effective/num_branches", ())).mean(),
+            "error": err_counts.get("mean", 0.0) / err_total if err_total else 0.0,
+            "truncation": self._eff_truncated[0] / self._eff_truncated[1] if self._eff_truncated[1] else 0.0,
+            "timeout": self._all_timeout[0] / self._all_timeout[1] if self._all_timeout[1] else 0.0,
+        }
+
+    def to_wandb(self) -> dict[str, float]:
+        out = self.window.to_dict()
+        for agent in sorted(self._agents_all):
+            prefix = f"{self.prefix}/all/{agent}"
+            out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
+            if groups := self._all_groups.get(agent):
+                num_groups = len(groups)
+                solved_none = sum(sum(rs) == 0 for rs in groups.values())
+                solved_all = sum(all(r == 1.0 for r in rs) for rs in groups.values())
+                out[f"{prefix}/solved_none"] = solved_none / num_groups
+                out[f"{prefix}/solved_all"] = solved_all / num_groups
+                out[f"{prefix}/solved_some"] = 1.0 - (solved_none + solved_all) / num_groups
+
+        for agent in sorted(self._agents_eff):
+            prefix = f"{self.prefix}/effective/{agent}"
+            out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
+            if groups := self._eff_groups.get(agent):
+                per_example = [compute_pass_metrics(rs) for rs in groups.values()]
+                for key in sorted({k for r in per_example for k in r}):
+                    out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
+                        key in r for r in per_example
+                    )
+
+        if total := self.total_attempts:
+            fail_prefix = f"{self.prefix}/all"
+            out[f"{fail_prefix}/dispatch_failure/mean"] = self.num_failures / total
+            for error_type in sorted(self.failure_types):
+                out[f"{fail_prefix}/dispatch_failure/{error_type}"] = float(self.failure_types[error_type])
+            if self.cancelled:
+                out[f"{fail_prefix}/cancelled/count"] = float(self.cancelled)
+                out[f"{fail_prefix}/cancelled/mean"] = self.cancelled / total
+        return out
+
+    def prime_summary(self) -> dict[str, Any]:
+        """Run summary in the exact shape of ``prime_runs.metrics.from_episodes``."""
+        totals, metrics = self._prime[True] if self._prime[True][0][1] else self._prime[False]
+        return {
+            "avg_reward": totals[0] / totals[1] if totals[1] else 0.0,
+            "avg_metrics": {k: s / c for k, (s, c) in metrics.items()},
+            "avg_error": self.num_not_ok / self.num_episodes if self.num_episodes else 0.0,
+        }

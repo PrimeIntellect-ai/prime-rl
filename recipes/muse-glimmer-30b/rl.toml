@@ -1,0 +1,23 @@
+# Muse Glimmer 30B (dense, 13 of 52 layers full attention) RL at 128k context, its native maximum.
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/muse-glimmer-30b/rl.toml @ recipes/muse-glimmer-30b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/muse-glimmer-30b/rl.toml @ recipes/muse-glimmer-30b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "meta-models/Muse-Glimmer-30B"
+
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+
+[inference.vllm]
+max_model_len = 131072
+enable_prefix_caching = true
+# Text-only RL: skip the vision encoder.
+language_model_only = true

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from verifiers.v1.configs.client import EvalClientConfig
 
-from prime_rl.configs.shared import ClientConfig
+from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
     AdminPlane,
     _is_retryable_lora_error,
@@ -89,6 +89,16 @@ def test_admin_plane_initializes_nccl():
     asyncio.run(admin_plane.aclose())
 
 
+def test_admin_plane_sends_the_admin_token_to_engines_only(monkeypatch):
+    monkeypatch.setenv("PRIME_RL_ADMIN_TOKEN", "secret")
+    config = VLLMClientConfig(base_url="http://router:8000/v1", admin_base_url=["http://engine:8100/v1"])
+    admin_plane = AdminPlane(config)
+
+    assert [client.headers.get(ADMIN_TOKEN_HEADER) for client in admin_plane.clients] == ["secret"]
+    assert [client.headers.get(ADMIN_TOKEN_HEADER) for client in admin_plane._router_clients] == [None]
+    asyncio.run(admin_plane.aclose())
+
+
 def test_update_draft_weights_fails_fast_on_a_failed_load():
     admin_plane = AdminPlane(ClientConfig())
     request = httpx.Request("POST", "http://engine/update_draft_weights")
@@ -106,6 +116,28 @@ def test_update_draft_weights_fails_fast_on_a_failed_load():
     client.post.assert_awaited_once()
     assert client.post.await_args.args == ("/update_draft_weights",)
     assert client.post.await_args.kwargs["json"] == {"weight_dir": "/drafts/v2"}
+    asyncio.run(admin_plane.aclose())
+
+
+def test_modelexpress_update_swaps_the_draft_before_the_engines_resume():
+    events = []
+
+    async def post(path, **kwargs):
+        events.append(path)
+        return MagicMock()
+
+    async def swap_draft():
+        events.append("swap draft")
+
+    client = create_autospec(httpx.AsyncClient, instance=True)
+    client.post.side_effect = post
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.clients = [client]
+    admin_plane.after_transfer = swap_draft
+
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+
+    assert events == ["/pause", "/update_weights_from_modelexpress", "swap draft", "/resume"]
     asyncio.run(admin_plane.aclose())
 
 
