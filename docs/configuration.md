@@ -34,7 +34,7 @@ Field values come from three sources — Pydantic defaults, TOML files (passed w
 The `@` token introduces a TOML file. Multiple `@` arguments compose left-to-right, deep-merged — unset fields in an overlay keep the base value:
 
 ```bash
-uv run rl @ dev/rl/reverse-text/rl.toml                      # one file
+uv run rl @ dev/examples/reverse-text/rl.toml                      # one file
 uv run rl @ base.toml @ overlay.toml                           # left to right
 uv run rl --trainer @ trainer.toml --orchestrator @ orch.toml  # per-section
 uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
@@ -251,7 +251,7 @@ For standalone `sft` and `inference` configs, `[env_vars]` applies to that entry
 The repo ships TOMLs in two places:
 
 - [`recipes/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes) — frontier-model configs, one folder per model.
-- [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — configs for developing the framework: smokes and small environment runs such as [`reverse-text/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev/rl/reverse-text). They may drift.
+- [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — configs for developing the framework: smokes and small environment runs such as [`reverse-text/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev/examples/reverse-text). They may drift.
 
 Recipes:
 
@@ -266,7 +266,7 @@ Recipes:
 Start from a shipped base config, override two fields on the CLI, and dry-run:
 
 ```bash
-uv run rl @ dev/rl/reverse-text/rl.toml \
+uv run rl @ dev/examples/reverse-text/rl.toml \
   --monitors.wandb.name my-experiment \
   --trainer.optim.lr 5e-6 \
   --output-dir /tmp/reverse-dry \

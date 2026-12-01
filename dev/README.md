@@ -9,7 +9,7 @@ frontier-model configs, see [`recipes/`](../recipes). CI configs live in
 - **`eval/`** — `uv run eval` smokes against Prime Inference, one per shape: `single-turn`
   (gsm8k), `multi-turn` (terminal-bench-2 fix-git in sandboxes against a local vLLM deployment with
   the adaptive band), `resume`, `multi-env`.
-- **`rl/`** — environment runs on 1-8 GPUs, one folder per environment, with `eval.toml`, `sft.toml`
+- **`examples/`** — environment runs on 1-8 GPUs, one folder per environment, with `eval.toml`, `sft.toml`
   and `rl.toml` where they apply:
   - `reverse-text/` — `Qwen3-0.6B`, single-turn; the smallest end-to-end loop (2 GPUs).
   - `wordle/` — `Qwen3-1.7B`, multi-turn games.
@@ -22,5 +22,5 @@ frontier-model configs, see [`recipes/`](../recipes). CI configs live in
 uv run rl   @ dev/algo/<algo>.toml
 uv run sft  @ dev/setup/sft.toml
 uv run eval @ dev/eval/<shape>.toml
-uv run rl   @ dev/rl/reverse-text/rl.toml
+uv run rl   @ dev/examples/reverse-text/rl.toml
 ```

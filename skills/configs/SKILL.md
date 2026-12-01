@@ -10,8 +10,8 @@ prime-rl uses [`pydantic-config`](https://github.com/PrimeIntellect-ai/pydantic-
 ## Loading and composition
 
 ```bash
-uv run rl @ dev/rl/reverse-text/rl.toml                                  # single TOML
-uv run rl @ dev/rl/reverse-text/rl.toml --max-steps 50                   # CLI override
+uv run rl @ dev/examples/reverse-text/rl.toml                                  # single TOML
+uv run rl @ dev/examples/reverse-text/rl.toml --max-steps 50                   # CLI override
 uv run rl @ base.toml @ overlay.toml                                       # left-to-right merge
 uv run rl --model @ model.toml --orchestrator @ orch.toml                  # nested section files
 uv run rl @ base.toml --trainer @ trainer.toml --trainer.optim.lr 1e-3     # mixed
@@ -93,5 +93,5 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 ## Key files
 
 - `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
-- `dev/` — debug configs and small environment runs (e.g. `rl/reverse-text/`)
+- `dev/` — debug configs and small environment runs (e.g. `examples/reverse-text/`)
 - `recipes/` — frontier-model configs, one folder per model

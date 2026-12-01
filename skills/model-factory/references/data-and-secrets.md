@@ -64,7 +64,7 @@ the mount; a training volume is not automatically mounted in rollout sandboxes.
 
 ## Private Hugging Face datasets for SFT
 
-Start from [dev/rl/reverse-text/sft.toml](../../../dev/rl/reverse-text/sft.toml)
+Start from [dev/examples/reverse-text/sft.toml](../../../dev/examples/reverse-text/sft.toml)
 in the selected revision. Model Factory SFT requires real datasets on a named volume;
 `HF_TOKEN` alone does not turn a Hub ID in a source's `dataset` into a volume dataset.
 Use HF `load_dataset`-readable Parquet/JSON with `messages` or
