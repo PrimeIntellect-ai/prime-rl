@@ -15,10 +15,10 @@ type = "nccl"
 port = 29502
 timeout = 12000
 
+# The GLM-5 family is pretrained with Muon, which also keeps less optimizer state than AdamW.
 [trainer.optim]
-type = "adamw"
+type = "muon"
 lr = 1e-6
-weight_decay = 0.0
 
 [orchestrator.renderer]
 name = "glm-5.3"

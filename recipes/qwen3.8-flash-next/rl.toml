@@ -12,12 +12,6 @@ seq_len = 262144
 [model]
 name = "Qwen/Qwen3.8-Flash-Next"
 
-[weight_broadcast]
-type = "nccl"
-
-[trainer]
-enable_router_replay = true
-
 [trainer.optim]
 type = "muon"
 lr = 1e-6

@@ -17,6 +17,7 @@ num_train_nodes = 8
 num_infer_replicas = 1
 
 [weight_broadcast]
+type = "nccl"
 # A cold start of the P/D engines (cold file caches, decode CUDA graphs, FlashInfer autotune) took
 # 83 min until the last decode node served.
 timeout = 7200

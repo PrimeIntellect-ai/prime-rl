@@ -11,7 +11,7 @@ type = "adamw"
 weight_decay = 0.01
 
 [data]
-seq_len = 131072
+seq_len = 196608
 
 [renderer]
 name = "minimax-m2"

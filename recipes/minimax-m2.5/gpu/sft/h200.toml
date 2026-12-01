@@ -1,5 +1,5 @@
 # H200 overlay for sft.toml: 4 trainer nodes, cp 4, ep 8. Same trainer setup as gpu/rl/h200.toml;
-# not tested as SFT.
+# not tested as SFT or at 192k.
 #
 #   uv run sft @ recipes/minimax-m2.5/sft.toml @ recipes/minimax-m2.5/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 

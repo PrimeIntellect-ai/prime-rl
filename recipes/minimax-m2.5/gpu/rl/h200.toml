@@ -1,4 +1,5 @@
-# H200 overlay for rl.toml: 4 trainer nodes and 12 TP8 inference nodes.
+# H200 overlay for rl.toml: 4 trainer nodes and 12 TP8 inference nodes. Fitted at 128k; not tested
+# at 192k.
 #
 #   uv run rl @ recipes/minimax-m2.5/rl.toml @ recipes/minimax-m2.5/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 

@@ -18,9 +18,6 @@ seq_len = 262144
 # inference overlays quantize them online, so both sides start from the same checkpoint.
 name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
 
-[weight_broadcast]
-type = "nccl"
-
 # Full fp32 matmuls on both sides, so the fp32 hyper-connections compute the same values in the
 # trainer and in vLLM.
 [trainer]

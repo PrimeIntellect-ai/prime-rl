@@ -1,5 +1,5 @@
-# H200 overlay for sft.toml: 32 trainer nodes, cp 8, ep 16. H200 needs ep 16 to fit 256k samples
-# with Muon and no CPU offload. 32 nodes, not 28: the trainer needs batch_size * cp to divide by
+# H200 overlay for sft.toml: 32 trainer nodes, cp 8, ep 16. H200 needed ep 16 to fit 256k samples
+# with Muon and no CPU offload; AdamW, the default, keeps one more state per parameter. 32 nodes, not 28: the trainer needs batch_size * cp to divide by
 # world_size * micro_batch_size, and 32 * 8 leaves a remainder at 28 nodes.
 #
 #   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/h200.toml @ recipes/data/sft/math.toml
