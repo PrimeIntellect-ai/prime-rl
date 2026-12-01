@@ -79,8 +79,8 @@ model before a run:
 uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.toml
 ```
 
-- [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one TP8 + EP node with online FP8 on
-  H200, P/D inference on 4 nodes on B200, and 8 TP8 + EP replicas on B300 (online MXFP8 on Blackwell).
+- [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
+  H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
 - [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
 
 ## ScaleSWE RL
@@ -140,8 +140,8 @@ uv run sft @ recipes/<model>/sft.toml @ recipes/<model>/gpu/sft/h200.toml @ reci
 Most SFT overlays reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
 
 - `deepseek-v4-flash-0731/gpu/sft/h200.toml`: the 32 H200 node layout (cp 8, ep 16) of a 256k Muon
-  SFT run. `gpu/sft/b300.toml` is the 18 B300 node layout (cp 8, ep 8) of a 512k run; `gpu/sft/b200.toml`
-  reuses the H200 layout and is not tested.
+  SFT run. `gpu/sft/b200.toml` and `gpu/sft/b300.toml` use the trainer of `gpu/rl/b200.toml` (one
+  8-node island, MXFP8) and are not tested as SFT.
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
