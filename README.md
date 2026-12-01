@@ -38,10 +38,10 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 - **Models and recipes.** Custom implementations for frontier models, including multimodal ones, with launch-ready [recipes](recipes/README.md).
 
 
-## Models
+## Models & Recipes
 
 The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP).
-Recipes are launch-ready multi-node configs; see [Recipes](#recipes).
+[Recipes](recipes/README.md) are launch-ready multi-node configs for RL, SFT and inference.
 
 | Provider | Models | Recipes |
 |---|---|---|
@@ -155,10 +155,6 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia by searching Wikipedia.
 5. [**Hendrycks Sanity**](examples/basic/hendrycks-sanity/README.md): Train `Qwen3-1.7B` on a MATH subset.
 6. [**Color Codeword**](examples/color-codeword/README.md): Train `Qwen3.8-Flash-Next` to decode a codeword from colored squares in images.
-
-## Recipes
-
-The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Each recipe composes a model config and a data overlay, plus a GPU overlay for RL; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results. The [Models](#models) table lists the recipes per provider.
 
 ## Docs
 
