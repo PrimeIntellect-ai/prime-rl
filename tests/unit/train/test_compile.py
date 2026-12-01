@@ -94,6 +94,8 @@ CP_MODELS = [
     "gpt_oss",
     "nemotron_h",
     "afmoe",
+    "inkling2",
+    "inkling2_loop",
 ]
 # MoE models, whose routers pick `num_experts_per_tok` experts per token
 MOE_MODELS = [model for model, config in TINY_CONFIGS.items() if hasattr(config, "num_experts_per_tok")]

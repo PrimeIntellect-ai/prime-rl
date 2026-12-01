@@ -5,6 +5,7 @@
 
 [model]
 name = "PrimeIntellect/Inkling-2-Small-bf16"
+cp = 8
 ep = 8
 offload = "full"
 ac_offloading = "None"
@@ -17,12 +18,12 @@ type = "sign_sgd"
 weight_decay = 0.01
 
 [data]
-# Two packed rows per data-parallel rank per step (48 ranks at cp 1).
-batch_size = 96
+# Two packed rows per data-parallel rank per step (6 ranks at cp 8).
+batch_size = 12
 micro_batch_size = 1
 # The trainer compiles flex attention for static shapes.
 pad_to_seq_len = true
-seq_len = 16384
+seq_len = 262144
 
 # The checkpoint is not in the renderer map; same renderer as rl.toml.
 [renderer]
