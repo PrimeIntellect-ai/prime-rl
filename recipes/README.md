@@ -21,7 +21,7 @@ The RL recipes have three layers:
 
 1. `<model>/rl.toml`: the model definition: the model and its inference engine settings that do
    not depend on hardware (context length, parsers, prefix caching). Every model uses the trainer
-   defaults for the optimizer, learning rate and router replay.
+   defaults for the learning rate and router replay, and AdamW unless it was pretrained with Muon.
 2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
    its header gives the node counts): trainer nodes and parallelism, and the inference layout.
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
@@ -41,8 +41,8 @@ GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
-checkpointing and activation offloading. The recipes now use the default optimizer (AdamW), which
-keeps one more state per parameter than Muon, so peak memory can be higher than measured.
+checkpointing and activation offloading. Recipes for models not pretrained with Muon now use AdamW,
+which keeps one more state per parameter, so their peak memory can be higher than measured.
 
 | Model | Trainer nodes | Throughput | Throughput per GPU | Peak memory | Notes |
 |---|---|---|---|---|---|
@@ -97,8 +97,11 @@ Every recipe follows these rules:
 2. **One model per family and size.** When a newer model of a family arrives at the same size (for
    example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
    same PR. Also remove the older model from the recipes table in the top-level `README.md`.
-3. **Trainer defaults.** Model layers do not set the optimizer, learning rate, weight decay or router
-   replay.
+3. **Trainer defaults.** Model layers do not set the learning rate, weight decay or router replay.
+   They keep the default optimizer (AdamW), with one exception: set Muon (`type = "muon"`) when the
+   model is known to be pretrained with Muon, and name the source in a comment. Muon models today:
+   DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air base), GLM-5.3, GLM-5.3 Flash and
+   Qwen3.8 Flash Next.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
    shorter. Compute overlays do not change the context length.
 5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint

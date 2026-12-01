@@ -23,6 +23,10 @@ name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
 [trainer]
 matmul_precision = "highest"
 
+# DeepSeek-V4 was pretrained with Muon. Keep it for fine-tuning.
+[trainer.optim]
+type = "muon"
+
 [inference.env_vars]
 VLLM_FLOAT32_MATMUL_PRECISION = "highest"
 

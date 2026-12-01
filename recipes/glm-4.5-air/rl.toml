@@ -10,6 +10,10 @@ seq_len = 131072
 [model]
 name = "zai-org/GLM-4.5-Air"
 
+# GLM-4.5 was pretrained with Muon. Keep it for fine-tuning.
+[trainer.optim]
+type = "muon"
+
 [orchestrator.renderer]
 name = "glm-4.5"
 thinking_retention = "all"

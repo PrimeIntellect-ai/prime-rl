@@ -6,6 +6,10 @@
 [model]
 name = "Qwen/Qwen3.8-Flash-Next"
 
+# Qwen3.8-Flash-Next was pretrained with Muon. Keep it for fine-tuning.
+[optim]
+type = "muon"
+
 [data]
 seq_len = 262144
 

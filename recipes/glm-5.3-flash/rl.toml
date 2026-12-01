@@ -16,6 +16,10 @@ name = "zai-org/GLM-5.3-Flash-BF16"
 type = "nccl"
 timeout = 12000
 
+# The GLM-5 family is pretrained with Muon. Keep it for fine-tuning.
+[trainer.optim]
+type = "muon"
+
 [inference.vllm]
 max_model_len = 262144
 tool_call_parser = "glm47"

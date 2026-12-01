@@ -15,6 +15,10 @@ type = "nccl"
 port = 29502
 timeout = 12000
 
+# The GLM-5 family is pretrained with Muon. Keep it for fine-tuning.
+[trainer.optim]
+type = "muon"
+
 [orchestrator.renderer]
 name = "glm-5.3"
 clear_thinking = false

@@ -10,6 +10,10 @@ seq_len = 131072
 [model]
 name = "PrimeIntellect/INTELLECT-3-Base"
 
+# Its base, GLM-4.5-Air, was pretrained with Muon. Keep it for fine-tuning.
+[trainer.optim]
+type = "muon"
+
 [orchestrator.renderer]
 name = "default"
 

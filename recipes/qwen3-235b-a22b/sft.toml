@@ -13,6 +13,7 @@ name = "qwen3"
 
 [model]
 name = "Qwen/Qwen3-235B-A22B-Thinking-2507"
+seq_len = 262144
 
 [data]
 seq_len = 262144
