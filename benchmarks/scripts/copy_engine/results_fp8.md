@@ -58,4 +58,4 @@ Both FP8 arms are 0.079 from bf16 at step 1, before any update. From step 2 the 
 - Layer bench: `BENCH_ARGS="--fsdp --arms default torch+fused_gather copy_engine+fused_gather copy_engine+fp8_fused_gather" bash benchmarks/scripts/copy_engine/sweep.sh <out dir> none full`.
 - Traces: `torchrun --nproc-per-node=8 benchmarks/scripts/copy_engine/bench_copy_engine.py --fsdp --tokens-per-rank 8192 --ac none --profile-arm <copy_engine+fused_gather | copy_engine+fp8_fused_gather> --profile-dir <dir>`, then `python benchmarks/scripts/copy_engine/trace_summary.py <dir>/*.json`.
 - Ties: `python benchmarks/scripts/copy_engine/fp8_ties.py <checkpoint dir> --layers 0 12 47`.
-- End-to-end, on a scratch copy of the checkout: `[SPREAD_ROUTING=1] [FP32_CAST=1] bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <copy_engine | copy_engine_fp8> <run name> <out dir> [--data.length fixed]`, adding `--no-monitors.prime` where no Prime account is configured.
+- End-to-end, on a scratch copy of the checkout: `[SPREAD_ROUTING=1] [FP32_CAST=1] bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <copy_engine | copy_engine_fp8> <run name> <out dir> [--data.fake.length fixed]`.
