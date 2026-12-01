@@ -1,16 +1,18 @@
-# H200 overlay for rl.toml: 4 trainer nodes and 4 one-node inference replicas. Not tested in this
-# layout: the trainer parallelism and the TP8 + EP inference come from an earlier run (4 trainer
-# nodes, cp 8, ep 8, at 131k). Nemotron 3 Super, the same 120B-A12B language model, fit 256k at cp 8
-# on 2 nodes.
+# H200 overlay for rl.toml: 2 trainer nodes and 16 one-node inference replicas. The trainer
+# parallelism and the TP8 + EP inference come from an earlier run (4 trainer nodes, cp 8, ep 8, at
+# 131k).
+# Sized from Nemotron 3 Super, the same 120B-A12B language model: its trainer fit 256k on
+# 2 nodes at cp 8, and it waited ~75% of each step at 2 + 4, so 2 + 16 is balanced. Not run at
+# 2 + 16.
 #
 #   uv run rl @ recipes/nemotron-3.5-super/rl.toml @ recipes/nemotron-3.5-super/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 4
 
 [deployment]
 type = "multi_node"
-num_train_nodes = 4
+num_train_nodes = 2
 num_infer_nodes = 1
 # As many inference nodes as trainer nodes.
-num_infer_replicas = 4
+num_infer_replicas = 16
 
 [trainer.model]
 # The Mamba layers split their 8 groups across CP ranks, so cp is at most 8.

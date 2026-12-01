@@ -1,6 +1,8 @@
-# H200 overlay for rl.toml: 6 trainer nodes and 6 one-node inference
-# replicas (inference not fitted yet). Trainer fit on fake 256k samples:
-# 6 nodes, ep 8, cp 8: 61.0k tok/s (1,270 per GPU), 94.6 GiB peak allocated. 4 and 5 nodes OOM.
+# H200 overlay for rl.toml: 6 trainer nodes and 30 one-node inference replicas. Trainer fit on fake
+# 256k samples: 6 nodes, ep 8, cp 8: 61.0k tok/s (1,270 per GPU), 94.6 GiB peak allocated; 4 and 5
+# nodes OOM. ScaleSWE RL at 6 + 6 had the trainer waiting ~80% of each step; 30 replicas aim for
+# about 1:1. Not run at 6 + 30. max_inflight keeps 100 episodes per inference node, which fit the
+# KV cache.
 #
 #   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 6
 
@@ -9,7 +11,7 @@ type = "multi_node"
 num_train_nodes = 6
 num_infer_nodes = 1
 # As many inference nodes as trainer nodes.
-num_infer_replicas = 6
+num_infer_replicas = 30
 # Trainer nodes peak near 3 TB host RAM with the optimizer offloaded; keep the orchestrator off them.
 orchestrator_on_inference = true
 
@@ -33,4 +35,4 @@ max_num_seqs = 256
 # The KV cache holds ~0.9M tokens per DP rank. At 1,536 ScaleSWE episodes in flight it filled and
 # preempted ~17k requests (steps 29-50 min); at 600 it peaked at 87-98% with no preemptions (12-17 min).
 [orchestrator.concurrency]
-max_inflight = 600
+max_inflight = 3000

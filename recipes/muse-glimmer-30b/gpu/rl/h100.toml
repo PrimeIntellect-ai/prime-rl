@@ -1,6 +1,8 @@
-# H100 80GB overlay for rl.toml: 1 trainer node and 1 one-node inference replica. Not tested: on
+# H100 80GB overlay for rl.toml: 1 trainer node and 3 one-node inference replicas. Not tested: on
 # H200, cp 4 peaked at 56.5 GiB allocated on fake 256k samples and 60 GiB on ScaleSWE, so this uses
 # cp 8 (52.2 GiB reserved on H200) for headroom.
+# Balanced at 1 + 3, as on H200 (the trainer waited ~65% of each step at 1 + 1). Not run
+# at 1 + 3.
 #
 #   uv run rl @ recipes/muse-glimmer-30b/rl.toml @ recipes/muse-glimmer-30b/gpu/rl/h100.toml @ recipes/data/rl/math.toml
 
@@ -8,7 +10,7 @@
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
-num_infer_replicas = 1
+num_infer_replicas = 3
 
 [trainer.model]
 cp = 8

@@ -35,9 +35,6 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
-Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
-GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 runs
-at 128k because its overlays do not fit 256k yet.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -64,6 +61,79 @@ H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. 
 node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
 Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
 
+## Rules
+
+Every recipe follows these rules. `tests/unit/test_configs.py` checks that every file and every
+launch command parses; the rest is checked by review.
+
+**Layout**
+
+1. **Layered, never self-contained.** A recipe composes a model layer (`<model>/{rl,sft,infer}.toml`),
+   a compute overlay (`<model>/gpu/{rl,sft,infer}/<hw>.toml`, `<hw>` one of `h100`, `h200`, `b200`,
+   `b300`) and, for RL and SFT, a data overlay (`data/{rl,sft}/<domain>.toml`).
+2. **Each layer owns its settings.** The model layer holds what does not depend on hardware: the
+   model, context length, parsers, renderer and optimizer. The compute overlay holds nodes,
+   parallelism, offload, precision, the SFT batch, the inference layout and concurrency; it never
+   changes the context length or the model. The data overlay holds data, algorithm and evals, and no
+   model or hardware settings.
+3. **One config per role and GPU type.** Each model has at most one model layer per entrypoint and
+   one compute overlay per entrypoint and GPU type.
+4. **Every file states its launch command** in its header.
+
+**Sizing**
+
+5. **Minimal and balanced.** An RL compute overlay uses the fewest trainer nodes of its GPU type that
+   fit the model at its context, and enough inference nodes that a trainer step and an inference step
+   take about the same time (1:1). An SFT overlay uses the fewest nodes that fit. To scale up, add
+   replicas: trainer islands (`trainer.model.dp_replicate`) and inference replicas.
+6. **Valid parallelism.** Expert parallelism is a multiple of context parallelism (`ep % cp == 0`);
+   the trainer checks this only at startup.
+
+**Models**
+
+7. **One model per family and size.** When a newer model of a family arrives at the same size (for
+   example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
+   same PR.
+8. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
+   shorter: GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. A
+   model whose overlays do not fit 256k yet runs at the longest context that fits (GLM-5.3: 128k).
+9. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
+   tested with. Use Muon for a model that is known to be pretrained with Muon: DeepSeek-V4-Flash,
+   GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next.
+   Muon also keeps less optimizer state than AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only
+   saves memory; replace it when an overlay fits without it.
+10. **No router replay.** Model layers leave router replay at the trainer default (off).
+
+**Maintenance**
+
+11. **Keep the tables current.** When you add or remove a model or an overlay, update the
+    [coverage grid](#coverage) and the recipes table in the top-level `README.md`.
+
+### Sizing check
+
+How each RL overlay meets rule 5. "Measured" means a run at the old shape gave the trainer's wait
+per step; the new inference count scales by 1 / (1 - wait). None of the rescaled layouts has run.
+
+| Model | GPU | Trainer + inference | Trainer nodes | Inference nodes |
+|---|---|---|---|---|
+| DeepSeek-V4-Flash | B200 | 8 + 8 (P/D 3 + 5) | smallest without CPU offload | scaled down from a 24 + 33 run |
+| DeepSeek-V4-Flash | B300 | 4 + 4 | ran at 131k; smaller not tried | not measured |
+| DeepSeek-V4-Flash | H200 | 4 + 4 | ran at 131k (118-122 GiB); smaller not tried | not measured |
+| GLM-4.5-Air | H200 | 2 + 4 | not measured | not measured |
+| GLM-5.3 | H200 | 16 + 16 (P/D) | not measured | not measured |
+| GLM-5.3 Flash | H200 | 6 + 30 | minimal: 4 and 5 nodes OOM | measured: ~80% wait at 6 + 6 |
+| Inkling 2 Small | H200 | 6 + 6 | fits; smaller not tried | not measured |
+| INTELLECT-3.1 | H200 | 4 + 12 | layout of a long run; smaller not tried | layout of a long run |
+| MiniMax-M2.5 | H200 | 4 + 12 | not measured | not measured |
+| Muse Glimmer 30B | H200 | 1 + 3 | minimal (one node) | measured: ~65% wait at 1 + 1 |
+| Muse Glimmer 30B | H100 | 1 + 3 | minimal (one node) | as H200 |
+| Nemotron 3.5 Super | H200 | 2 + 16 | Nemotron 3 Super fit on 2 | Nemotron 3 Super: ~75% wait at 2 + 4 |
+| Qwen3.6-35B-A3B | H100 | 1 + 3 | minimal (one node) | measured: 45-75% wait at 1 + 1 |
+| Qwen3.6-35B-A3B | H200 | 1 + 3 | minimal (one node) | as H100 |
+| Qwen3.8 27B | H200 | 1 + 8 | minimal (one node) | measured: 85-90% wait at 1 + 1 |
+| Qwen3.8 27B | H100 | 1 + 8 | minimal (one node) | as H200 |
+| Qwen3.8 Flash Next | H200 | 3 + 20 | minimal: 2 nodes OOM | measured: ~85% wait at 3 + 3 |
+
 ## Coverage
 
 Each mark links the compute overlay for that model, entrypoint and GPU:
@@ -83,31 +153,6 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
-
-## Design rules
-
-Every recipe follows these rules:
-
-1. **Minimal and balanced.** An RL compute overlay uses the fewest nodes of its GPU type that fit
-   the model at its context, and enough inference nodes that a trainer step and an inference step
-   take about the same time (1:1). For example, the DeepSeek-V4-Flash B200 trainer is one 8-node
-   FSDP island. To scale up, add replicas: trainer islands (`trainer.model.dp_replicate`) and
-   inference replicas. An SFT overlay uses the fewest nodes that fit.
-2. **One model per family and size.** When a newer model of a family arrives at the same size (for
-   example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
-   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
-3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
-   tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
-   known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
-   base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
-   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only saves memory; replace it when an overlay fits
-   without it.
-4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
-   shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
-   (GLM-5.3: 128k). Compute overlays do not change the context length.
-5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
-   (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
-   the [coverage grid](#coverage) when you add one.
 
 ## Inference pre-flights
 

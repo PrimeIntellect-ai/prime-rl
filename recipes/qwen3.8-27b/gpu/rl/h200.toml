@@ -1,7 +1,7 @@
-# H200 overlay for rl.toml: 1 trainer node and 1 one-node inference replica. ScaleSWE RL with this
-# shape took 1-2.5 h per step with the trainer waiting 85-90% of it: inference decodes ~3-6k tok/s per
-# node, so add replicas with `--deployment.num-infer-replicas`. Trainer fit on fake 256k samples:
-# 1 node, cp 8, no activation offload: 8.5k tok/s (1,060 per GPU), 59.7 GiB peak allocated.
+# H200 overlay for rl.toml: 1 trainer node and 8 one-node inference replicas. ScaleSWE RL at 1 + 1
+# took 1-2.5 h per step with the trainer waiting 85-90% of it (inference decodes ~3-6k tok/s per
+# node); 8 replicas aim for about 1:1. Not run at 1 + 8. Trainer fit on fake 256k samples: 1 node,
+# cp 8, no activation offload: 8.5k tok/s (1,060 per GPU), 59.7 GiB peak allocated.
 #
 #   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/rl/h200.toml @ recipes/data/rl/fake.toml
 
@@ -9,7 +9,7 @@
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
-num_infer_replicas = 1
+num_infer_replicas = 8
 
 [trainer.model]
 cp = 8
@@ -23,4 +23,4 @@ tensor_parallel_size = 2
 data_parallel_size = 4
 
 [orchestrator.concurrency]
-max_inflight = 256
+max_inflight = 2048

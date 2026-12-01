@@ -1,6 +1,8 @@
-# H100 80GB overlay for rl.toml: 1 trainer node and 1 one-node inference replica. Not tested: on
+# H100 80GB overlay for rl.toml: 1 trainer node and 8 one-node inference replicas. Not tested: on
 # H200, cp 8 without activation offloading peaked at 59.7 GiB allocated, so this keeps cp 8 with the
 # default activation offloading.
+# Balanced at 1 + 8, as on H200 (the trainer waited 85-90% of each step at 1 + 1). Not run
+# at 1 + 8.
 #
 #   uv run rl @ recipes/qwen3.8-27b/rl.toml @ recipes/qwen3.8-27b/gpu/rl/h100.toml @ recipes/data/rl/math.toml
 
@@ -8,7 +10,7 @@
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
-num_infer_replicas = 1
+num_infer_replicas = 8
 
 [trainer.model]
 cp = 8
@@ -20,4 +22,4 @@ data_parallel_size = 4
 # An H100 holds about half the KV cache of an H200 next to the same 27 GB of weights per GPU (TP2), so
 # this halves the H200 cap of 256 episodes in flight.
 [orchestrator.concurrency]
-max_inflight = 128
+max_inflight = 1024
