@@ -124,6 +124,7 @@ def warmup(
 
     peak_memory, _, _ = get_peak_memory_across_ranks()
     torch.cuda.empty_cache()
+    torch.accelerator.memory.empty_host_cache()
     torch.cuda.reset_peak_memory_stats()
     warmup_time = time.perf_counter() - start_time
     logger.info(f"Warmed up the trainer in {format_time(warmup_time)} (peak memory {peak_memory:.1f} GiB)")
