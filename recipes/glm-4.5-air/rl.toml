@@ -1,0 +1,25 @@
+# GLM-4.5-Air (100B MoE) RL at 128k context. Model settings only: compose it with a compute overlay
+# from `gpu/rl/` and a data config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "zai-org/GLM-4.5-Air"
+
+[trainer]
+# Replays the experts vLLM routed to (glm4_moe returns routed experts).
+enable_router_replay = true
+
+[trainer.optim]
+type = "muon"
+
+[orchestrator.renderer]
+name = "glm-4.5"
+thinking_retention = "all"
+
+[inference.vllm]
+max_model_len = 131072

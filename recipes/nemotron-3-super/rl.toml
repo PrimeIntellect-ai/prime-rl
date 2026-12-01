@@ -1,9 +1,9 @@
 # Nemotron 3 Super 120B-A12B (hybrid Mamba + 512-expert MoE) RL at 256k context.
-# Model settings only: compose it with a compute overlay from `gpu/` and a data config from
-# `recipes/data/`:
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/nemotron-3-super/rl.toml @ recipes/nemotron-3-super/gpu/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/nemotron-3-super/rl.toml @ recipes/nemotron-3-super/gpu/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/nemotron-3-super/rl.toml @ recipes/nemotron-3-super/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/nemotron-3-super/rl.toml @ recipes/nemotron-3-super/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144
 

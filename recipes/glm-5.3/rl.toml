@@ -1,0 +1,36 @@
+# GLM-5.3 (MoE with DSA) RL at 128k context. Model settings only: compose it with a compute overlay
+# from `gpu/rl/` and a data config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "zai-org/GLM-5.3-BF16"
+
+[weight_broadcast]
+type = "nccl"
+port = 29502
+timeout = 12000
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+weight_decay = 0.0
+
+[orchestrator.renderer]
+name = "glm-5.3"
+clear_thinking = false
+
+[orchestrator.train.sampling.extra_body.chat_template_kwargs]
+clear_thinking = false
+
+[inference]
+enable_fp32_lm_head = true
+
+[inference.vllm]
+max_model_len = 131072
+tool_call_parser = "glm47"
+reasoning_parser = "glm45"

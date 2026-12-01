@@ -1,11 +1,11 @@
 # Inkling 2 Small (594B-A17B MoE, 384 experts; sliding-window and global relative attention, short
-# convolutions) RL at 256k context. Model settings only: compose it with a compute overlay from `gpu/`
-# and a data config from `recipes/data/`:
+# convolutions) RL at 256k context. Model settings only: compose it with a compute overlay from
+# `gpu/rl/` and a data config from `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/inkling-2-small/rl.toml @ recipes/inkling-2-small/gpu/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/inkling-2-small/rl.toml @ recipes/inkling-2-small/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 #
-# RL not tested in this layout. The settings come from {math-rl,swe-rl}.toml in this folder,
-# which ran end to end at 8k and 16k (#4551).
+# RL not tested in this layout. The settings come from the math and SWE recipes of #4551, which
+# ran end to end at 8k and 16k.
 
 seq_len = 262144
 

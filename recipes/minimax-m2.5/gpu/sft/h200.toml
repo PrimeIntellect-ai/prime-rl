@@ -1,0 +1,17 @@
+# H200 overlay for sft.toml: 4 trainer nodes, cp 4, ep 8. Same trainer setup as gpu/rl/h200.toml;
+# not tested as SFT.
+#
+#   uv run sft @ recipes/minimax-m2.5/sft.toml @ recipes/minimax-m2.5/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+ep = 8
+cp = 4
+
+[data]
+# Two packed rows per data-parallel rank per step (8 ranks at cp 4).
+batch_size = 16
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4

@@ -1,0 +1,16 @@
+# H200 overlay for sft.toml: 4 trainer nodes, ep 8, all 43 layers. Tested at seq_len 2048 on
+# reverse-text, near the memory limit (~94% of GPU memory). To fit fewer nodes, set `offload =
+# "full"` under `[model]`: it keeps the fp32 master weights, moments and gradients in CPU RAM and
+# disables gradient clipping.
+#
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+ep = 8
+
+[data]
+batch_size = 32
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4

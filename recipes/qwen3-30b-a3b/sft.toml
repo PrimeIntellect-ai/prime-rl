@@ -1,0 +1,16 @@
+# SFT for qwen3-30b-a3b. Model settings only: compose it with a compute overlay from `gpu/sft/` and
+# a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/qwen3-30b-a3b/sft.toml @ recipes/qwen3-30b-a3b/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+name = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+
+[optim]
+type = "adamw"
+weight_decay = 0.01
+
+[data]
+seq_len = 32768
+
+[slurm]

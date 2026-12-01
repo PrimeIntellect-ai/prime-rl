@@ -1,38 +1,27 @@
-# SFT for inkling-2-small: the model and the trainer setup of gpu/h200.toml (its trainer nodes,
-# parallelism, offload and precision), with the sequence length of rl.toml. Not tested as SFT.
+# SFT for inkling-2-small. Model settings only: compose it with a compute overlay from `gpu/sft/`
+# and a data config from `recipes/data/sft/`:
 #
-#   uv run sft @ recipes/inkling-2-small/sft.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/inkling-2-small/sft.toml @ recipes/inkling-2-small/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 
 [model]
 name = "PrimeIntellect/Inkling-2-Small-bf16"
-cp = 8
-ep = 8
-offload = "full"
+# Compiled flex attention hits the saved-tensor tracker assertion under activation offloading.
 ac_offloading = "None"
 
-[model.moe.compute]
-type = "deepgemm_fp8"
-
+# Full optimizer offload, which the compute overlay needs, supports only AdamW and Sign-SGD.
 [optim]
 type = "sign_sgd"
 weight_decay = 0.01
 
 [data]
-# Two packed rows per data-parallel rank per step (6 ranks at cp 8).
-batch_size = 12
-micro_batch_size = 1
+seq_len = 262144
 # The trainer compiles flex attention for static shapes.
 pad_to_seq_len = true
-seq_len = 262144
 
 # The checkpoint is not in the renderer map; same renderer as rl.toml.
 [renderer]
 name = "inkling-2"
 reasoning_effort = "low"
 tool_parser = "inkling2"
-
-[deployment]
-type = "multi_node"
-num_train_nodes = 6
 
 [slurm]

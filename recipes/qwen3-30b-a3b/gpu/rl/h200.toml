@@ -1,0 +1,19 @@
+# H200 overlay for rl.toml: 2 trainer nodes and 2 TP8 inference nodes.
+#
+#   uv run rl @ recipes/qwen3-30b-a3b/rl.toml @ recipes/qwen3-30b-a3b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 2
+num_infer_nodes = 2
+
+[trainer.model]
+ep = 8
+# cp 2 keeps 64k tokens per GPU at 128k context.
+cp = 2
+
+[inference.vllm]
+tensor_parallel_size = 8
+
+[orchestrator.concurrency]
+initial_inflight = 1024
