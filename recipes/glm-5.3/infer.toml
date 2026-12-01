@@ -21,6 +21,7 @@ partition = "cluster"
 
 [vllm]
 model = "zai-org/GLM-5.3"
+max_model_len = 131072
 tool_call_parser = "auto"
 reasoning_parser = "glm45"
 gpu_memory_utilization = 0.85
