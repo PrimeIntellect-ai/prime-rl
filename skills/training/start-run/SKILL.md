@@ -38,8 +38,8 @@ SLURM launches write generated scripts and coordination files under `<run_dir>/l
 Launches inference server, orchestrator, and trainer as subprocesses.
 
 ```bash
-uv run rl @ dev/reverse-text/rl.toml
-uv run rl @ dev/reverse-text/rl.toml --dry-run                                # write scripts, don't run
+uv run rl @ dev/rl/reverse-text/rl.toml
+uv run rl @ dev/rl/reverse-text/rl.toml --dry-run                                # write scripts, don't run
 ```
 
 - Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/rl.py`)
@@ -62,9 +62,9 @@ uv run rl @ dev/reverse-text/rl.toml --dry-run                                # 
 Launches torchrun internally — never call torchrun directly.
 
 ```bash
-uv run sft @ dev/reverse-text/sft.toml
-uv run sft @ dev/reverse-text/sft.toml --slurm
-uv run sft @ dev/reverse-text/sft.toml --dry-run
+uv run sft @ dev/rl/reverse-text/sft.toml
+uv run sft @ dev/rl/reverse-text/sft.toml --slurm
+uv run sft @ dev/rl/reverse-text/sft.toml --dry-run
 ```
 
 - Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/sft.py`)
@@ -113,7 +113,7 @@ Standalone evals (`uv run eval`) are covered by the `eval` skill.
 
 - `src/prime_rl/entrypoints/` — `rl`, `sft`, `inference` (+ `trainer`, `orchestrator` for direct launches)
 - `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
-- `dev/` — debug configs and small environment runs (e.g. `reverse-text/`)
+- `dev/` — debug configs and small environment runs (e.g. `rl/reverse-text/`)
 - `recipes/` — frontier-model configs, one folder per model
 
 ## Dashboard

@@ -43,7 +43,7 @@ Namespaces are one honking great idea -- let's do more of those!
 Each config folder has one audience. Put a new TOML in the folder that matches its audience:
 
 - `recipes/`: configs for frontier models, one folder per model (`recipes/<model>/`). An RL recipe composes `<model>/rl.toml` (model settings), `<model>/gpu/rl/<hw>.toml` (compute) and `recipes/data/rl/<domain>.toml` (data). An SFT recipe composes `<model>/sft.toml` (model settings), `<model>/gpu/sft/<hw>.toml` (compute) and `recipes/data/sft/<domain>.toml` (data). An inference recipe composes `<model>/infer.toml` (model settings) and `<model>/gpu/infer/<hw>.toml` (compute). Do not add self-contained configs. When you add a model or an overlay, also update the recipes table in `README.md` and the coverage grid in `recipes/README.md`. Follow the design rules in `recipes/README.md`: minimal, balanced compute overlays (fewest nodes that fit, about 1:1 trainer and inference step time, scale up with replicas), one model per family and size, tested optimizers (Muon for models pretrained with Muon), and 256k context.
-- `dev/`: internal configs for developing the framework: smokes (`algo/`, `fake/`, `eval/`) and small environment runs on 1-8 GPUs, one folder per environment (e.g. `reverse-text/`). They may drift.
+- `dev/`: internal configs for developing the framework: smokes (`algo/`, `fake/`, `eval/`) and small environment runs on 1-8 GPUs under `rl/`, one folder per environment (e.g. `rl/reverse-text/`). They may drift.
 - `tests/integration/configs/` and `tests/regression/configs/`: configs that CI runs. Put a config here only if a test uses it.
 
 ## Docs

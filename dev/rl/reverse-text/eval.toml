@@ -2,7 +2,7 @@
 # (`uv run inference --vllm.model Qwen/Qwen3-0.6B`). Override the model
 # with `-m` to evaluate a trained checkpoint.
 #
-#   uv run eval @ dev/reverse-text/eval.toml
+#   uv run eval @ dev/rl/reverse-text/eval.toml
 
 mode = "eval"
 model = "Qwen/Qwen3-0.6B"

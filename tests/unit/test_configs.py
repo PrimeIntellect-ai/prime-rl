@@ -184,7 +184,7 @@ def test_rl_launcher_config_roundtrip(tmp_path):
         RLConfig,
         args=[
             "@",
-            "dev/reverse-text/rl.toml",
+            "dev/rl/reverse-text/rl.toml",
             "--output-dir",
             str(tmp_path / "outputs"),
             "--run.name",

@@ -76,8 +76,8 @@ artifacts as the default recipe.
 
 | Task | Starting point |
 | --- | --- |
-| Small RL run | [dev/reverse-text/rl.toml](../../dev/reverse-text/rl.toml) |
-| SFT | [dev/reverse-text/sft.toml](../../dev/reverse-text/sft.toml) |
+| Small RL run | [dev/rl/reverse-text/rl.toml](../../dev/rl/reverse-text/rl.toml) |
+| SFT | [dev/rl/reverse-text/sft.toml](../../dev/rl/reverse-text/sft.toml) |
 | Larger model or environment | Select a matching checked-in TOML under [recipes](../../recipes) |
 
 ```bash
