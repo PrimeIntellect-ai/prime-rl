@@ -817,7 +817,8 @@ void muon_apply_(
     torch::Tensor& param,
     const torch::Tensor& delta,
     const c10::optional<torch::Tensor>& compute,
-    double decay) {
+    double decay,
+    double scale) {
   check_tensor(param, "param");
   TORCH_CHECK(delta.device().is_cpu(), "delta must be on CPU");
   TORCH_CHECK(delta.scalar_type() == torch::kBFloat16, "delta must be bfloat16");
@@ -838,13 +839,14 @@ void muon_apply_(
   // compute may alias delta: each block of delta is read before the block of compute is written.
   const at::BFloat16* delta_data = delta.const_data_ptr<at::BFloat16>();
   const Vec decay_vec(static_cast<float>(decay));
+  const Vec scale_vec(static_cast<float>(scale));
 
   auto block = [&](int64_t i, int64_t count) {
     const int64_t count0 = std::min<int64_t>(count, Vec::size());
     const int64_t count1 = count - count0;
     auto [delta0, delta1] = at::vec::convert_to_float<at::BFloat16>(BVec::loadu(delta_data + i, count));
-    const Vec param0 = Vec::loadu(param_data + i, count0) * decay_vec + delta0;
-    const Vec param1 = Vec::loadu(param_data + i + Vec::size(), count1) * decay_vec + delta1;
+    const Vec param0 = Vec::loadu(param_data + i, count0) * decay_vec + delta0 * scale_vec;
+    const Vec param1 = Vec::loadu(param_data + i + Vec::size(), count1) * decay_vec + delta1 * scale_vec;
     param0.store(param_data + i, count0);
     param1.store(param_data + i + Vec::size(), count1);
     if (compute_data != nullptr) {
@@ -912,6 +914,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def(
       "muon_apply_",
       &muon_apply_,
-      "Apply decoupled weight decay and a BF16 Muon update to FP32 parameters, optionally writing their BF16 copy",
+      "Apply decoupled weight decay and a scaled BF16 Muon update to FP32 parameters, optionally writing their BF16 copy",
       pybind11::call_guard<pybind11::gil_scoped_release>());
 }

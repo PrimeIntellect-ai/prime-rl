@@ -164,9 +164,16 @@ def muon_update_input_(
 
 
 @torch.no_grad()
-def muon_apply_(param: torch.Tensor, delta: torch.Tensor, *, decay: float, compute: torch.Tensor | None = None) -> None:
-    """``param = decay * param + delta``; with ``compute`` (which may be ``delta``), also its BF16 copy."""
-    _extension().muon_apply_(param, delta, compute, decay)
+def muon_apply_(
+    param: torch.Tensor,
+    delta: torch.Tensor,
+    *,
+    decay: float,
+    scale: float = 1.0,
+    compute: torch.Tensor | None = None,
+) -> None:
+    """``param = decay * param + scale * delta``; with ``compute`` (which may be ``delta``), also its BF16 copy."""
+    _extension().muon_apply_(param, delta, compute, decay, scale)
 
 
 @torch.no_grad()
