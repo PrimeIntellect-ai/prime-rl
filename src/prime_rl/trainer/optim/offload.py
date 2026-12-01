@@ -111,7 +111,7 @@ class GradientOffloadManager:
         momentum_targets: dict[int, tuple[torch.Tensor, float]] | None = None,
         param_ready_callback: Callable[[int], None] | None = None,
         progress_callback: Callable[[int | None], None] | None = None,
-        input_stager=None,
+        input_stager: OffloadedMuon | None = None,
         num_threads: int | None = None,
     ):
         momentum_targets = momentum_targets or {}
@@ -478,8 +478,7 @@ class GradientOffloadManager:
                 for position, index in enumerate(momentum_indices):
                     if write_updates is not None and write_updates[position]:
                         # The slot holds the input now: it returns to the free slots once copied to the GPU.
-                        staged = self._input_stager.stage(batch[index].request.param_id, sources[index])
-                        staged_slots[index] = staged
+                        staged_slots[index] = self._input_stager.stage(batch[index].request.param_id, sources[index])
                 if final:
                     for position, index in enumerate(momentum_indices):
                         if batch[index].request.final_backward:
