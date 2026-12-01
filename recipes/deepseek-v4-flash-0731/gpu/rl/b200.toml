@@ -1,0 +1,125 @@
+# B200 overlay for rl.toml: 24 trainer nodes and P/D-disaggregated inference on 33 nodes (13 prefill,
+# 20 decode, one DP8 + EP instance per node), MXFP8 on both sides. This is the layout of a long
+# agentic RL run at 256k. That run also used fused Mega MoE expert kernels, which need an extra
+# package, and speculative decoding with a fine-tuned draft. This overlay uses the torch MXFP8
+# expert path and no draft.
+#
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b200.toml @ recipes/data/rl/swe.toml
+#
+# For fewer nodes, lower `num_train_nodes` with `dp_replicate` (8 nodes per replica) and the prefill
+# and decode replicas, and scale `[orchestrator.concurrency]` with the prefill nodes.
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 24
+num_infer_replicas = 1
+
+[weight_broadcast]
+# A cold start of the P/D engines (cold file caches, decode CUDA graphs, FlashInfer autotune) took
+# 83 min until the last decode node served.
+timeout = 7200
+
+[orchestrator.model.client]
+wait_for_ready_timeout = 7200
+
+# --- Trainer: MXFP8 to match vLLM's online MXFP8 ---
+
+[trainer]
+dist_timeout_seconds = 14400
+
+[trainer.model]
+# Ring CP. 262144 / 8 = 32k tokens per rank.
+cp = 8
+# HSDP: 3 replicas of 8 nodes. Parameters and gradients shard within a replica, and the replicas
+# all-reduce gradients once per step instead of running FSDP collectives over all 24 nodes.
+dp_replicate = 3
+offload = "none"
+ac_offloading = "None"
+
+# What vLLM keeps bf16 (wo_a, compressors, indexer, router, lm_head) stays bf16 here too.
+[trainer.model.quantization]
+type = "mxfp8"
+recipe = "mxfp8_rceil_wgrad_with_hp"
+extra_ignore_patterns = ["o_a_proj", 'compressor\.', 'indexer\.']
+
+[trainer.model.moe.compute]
+type = "mxfp8"
+
+# --- Orchestrator ---
+
+# Prefill's GPU cache limits the rollouts in flight, not decode. 13 prefill nodes keep about
+# 1.4-1.6B prompt tokens cached: 13,000-16,000 rollouts at ~113k tokens ran cleanly, and above
+# ~220 rollouts per prefill GPU the prefill cache hit rate collapsed.
+[orchestrator.concurrency]
+initial_inflight = 13000
+min_inflight = 10000
+max_inflight = 22000
+
+# --- Inference: P/D with bidirectional KV transfer. Each turn's prefill reads the previous turn's KV
+# back from decode over NIXL and computes only the new tokens ---
+
+[inference.deployment]
+type = "disaggregated"
+prefill_nodes_per_replica = 1
+num_prefill_replicas = 13
+decode_nodes_per_replica = 1
+num_decode_replicas = 20
+
+[inference.deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 480
+
+# The P/D launcher defaults to DeepEP all2all per role, which the MXFP8 MoE kernels do not run behind.
+# Prefill CUDA graphs stop at 512 tokens: larger captures fail next to the NIXL buffers.
+[inference.deployment.prefill_vllm_overrides]
+all2all_backend = "flashinfer_nvlink_one_sided"
+prefill_schedule_interval = 1
+max_num_seqs = 256
+max_num_batched_tokens = 16384
+# Kernels that load lazily mid-inference allocate outside vLLM's budget; at 0.78 a prefill engine
+# ran out of memory.
+gpu_memory_utilization = 0.74
+compilation_config = { cudagraph_mode = "FULL_AND_PIECEWISE", max_cudagraph_capture_size = 512 }
+
+[inference.deployment.decode_vllm_overrides]
+all2all_backend = "flashinfer_nvlink_one_sided"
+prefill_schedule_interval = 1
+max_num_seqs = 512
+max_num_batched_tokens = 4096
+compilation_config = { cudagraph_mode = "FULL_AND_PIECEWISE", max_cudagraph_capture_size = 2048 }
+
+[inference.deployment.prefill_env_vars]
+UCX_TLS = "cuda_ipc,cuda_copy,rc"
+UCX_PROTO_ENABLE = "y"
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+UCX_MEMTYPE_CACHE = "n"
+UCX_CUDA_COPY_REG_WHOLE_ALLOC = "off"
+
+[inference.deployment.decode_env_vars]
+UCX_TLS = "cuda_ipc,cuda_copy,rc"
+UCX_PROTO_ENABLE = "y"
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+UCX_MEMTYPE_CACHE = "n"
+UCX_CUDA_COPY_REG_WHOLE_ALLOC = "off"
+
+[inference.env_vars]
+# Each DP coordinator imports from the shared filesystem; under load that took more than the default
+# 300 s and the engine exited.
+PRIME_DP_COORDINATOR_STARTUP_TIMEOUT = "3600"
+
+[inference.vllm]
+data_parallel_size = 8
+enable_expert_parallel = true
+dtype = "bfloat16"
+quantization = "mxfp8"
+moe_backend = "flashinfer_trtllm"
+all2all_backend = "flashinfer_nvlink_one_sided"
+# wo_a: vLLM's grouped o_proj treats an MXFP8 `wo_a` as blockwise FP8. indexer: kept bf16 to match
+# the trainer.
+quantization_config = { ignore = ["*.wo_a", "*.indexer.*"] }
+safetensors_load_strategy = "prefetch"
+gpu_memory_utilization = 0.78
+attention_config = { indexer_kv_dtype = "fp8" }
+compilation_config = { cudagraph_mode = "FULL_AND_PIECEWISE", max_cudagraph_capture_size = 2048 }
+prefix_cache_retention_interval = 1024
+max_num_seqs = 512
+max_num_batched_tokens = 12288

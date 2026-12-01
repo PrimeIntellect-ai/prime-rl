@@ -1,0 +1,24 @@
+# B300 overlay for sft.toml: 18 trainer nodes, cp 8, ep 8, no CPU offload. The batch must be a
+# multiple of the node count at cp 8 and micro_batch_size 1; 72 divides by 18 and by 24. This layout
+# trained at 512k with MXFP8 quantization-aware training; this overlay trains in bf16 at 256k.
+#
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/b300.toml @ recipes/data/sft/math.toml
+
+[model]
+cp = 8
+ep = 8
+offload = "none"
+ac_offloading = "None"
+
+[data]
+batch_size = 72
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 18
+
+[env_vars]
+# TileLang otherwise builds the sparse attention backward with the venv's pip nvcc, which fails
+# CCCL's compiler/toolkit version check on sm_103. Point it at the system CUDA 13.0.
+CUDA_HOME = "/usr/local/cuda-13.0"

@@ -1,0 +1,23 @@
+# B200 overlay for sft.toml: the H200 layout (32 trainer nodes, cp 8, ep 16, no CPU offload). Not
+# tested on B200; B200 has more memory per GPU than H200 (180 GB against 141 GB).
+#
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/b200.toml @ recipes/data/sft/math.toml
+
+[model]
+cp = 8
+ep = 16
+offload = "none"
+ac_offloading = "None"
+
+[data]
+batch_size = 32
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 32
+
+[env_vars]
+# TileLang otherwise builds the sparse attention backward with the venv's pip nvcc, which fails
+# CCCL's compiler/toolkit version check. Point it at the system CUDA 13.0.
+CUDA_HOME = "/usr/local/cuda-13.0"

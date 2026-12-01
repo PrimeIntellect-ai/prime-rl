@@ -6,11 +6,12 @@ overlay and a data overlay:
 ```
 recipes/
 ├── <model>/
-│   ├── rl.toml           # RL model layer
-│   ├── sft.toml          # SFT model layer
-│   ├── gpu/rl/<hw>.toml  # RL compute overlay
-│   ├── gpu/sft/<hw>.toml # SFT compute overlay
-│   └── infer.toml        # inference-only pre-flight (some models)
+│   ├── rl.toml              # RL model layer
+│   ├── sft.toml             # SFT model layer
+│   ├── infer.toml           # inference model layer (some models)
+│   ├── gpu/rl/<hw>.toml     # RL compute overlay
+│   ├── gpu/sft/<hw>.toml    # SFT compute overlay
+│   └── gpu/infer/<hw>.toml  # inference compute overlay
 └── data/
     ├── rl/<domain>.toml
     └── sft/<domain>.toml
@@ -49,7 +50,7 @@ checkpointing and activation offloading.
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | | | | not tested in this layout |
-| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | | | | not tested in this layout; FP8 trainer and inference, also on B300 (MXFP8) |
+| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | | | | not tested in this layout; FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is the 24 + 33 node layout of a long B200 run |
 | [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
 | [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
 
@@ -65,12 +66,17 @@ Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s
 
 ## Inference pre-flights
 
-`<model>/infer.toml` is an inference-only config: it checks that a cluster can serve the model
-before a run. Its header gives the launch command.
+An inference recipe composes `<model>/infer.toml` (the model, context length, KV cache and
+parsers) with a compute overlay from `<model>/gpu/infer/`. It checks that a cluster can serve the
+model before a run:
 
-- [`deepseek-v4-flash-0731/infer.toml`](deepseek-v4-flash-0731/infer.toml): P/D inference on 4 B200
-  nodes, DP8 + EP per node.
-- [`glm-5.3/infer.toml`](glm-5.3/infer.toml): P/D-disaggregated GLM-5.3 FP8 on 6 nodes.
+```bash
+uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.toml
+```
+
+- [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one TP8 + EP node with online FP8 on
+  H200, P/D inference on 4 nodes on B200, and 8 TP8 + EP replicas on B300 (online MXFP8 on Blackwell).
+- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
 
 ## ScaleSWE RL
 
@@ -129,7 +135,9 @@ uv run sft @ recipes/<model>/sft.toml @ recipes/<model>/gpu/sft/h200.toml @ reci
 
 Most SFT overlays reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
 
-- `deepseek-v4-flash-0731/gpu/sft/h200.toml`: 4 H200 nodes at seq_len 2048, ~94% of GPU memory.
+- `deepseek-v4-flash-0731/gpu/sft/h200.toml`: the 32 H200 node layout (cp 8, ep 16) of a 256k Muon
+  SFT run. `gpu/sft/b300.toml` is the 18 B300 node layout (cp 8, ep 8) of a 512k run; `gpu/sft/b200.toml`
+  reuses the H200 layout and is not tested.
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-30b-a3b/gpu/sft/h200.toml`: 2 H200 nodes at 32k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the

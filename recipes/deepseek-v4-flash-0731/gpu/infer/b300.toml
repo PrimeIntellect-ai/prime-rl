@@ -1,0 +1,37 @@
+# B300 overlay for infer.toml: 8 nodes, one TP8 + EP replica per node behind vllm-router, online
+# MXFP8 through DeepGEMM. This layout served offline evals of fine-tuned checkpoints.
+#
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b300.toml
+
+# DeepSeek V4's grouped output projection needs DeepGEMM.
+use_deep_gemm = true
+
+[deployment]
+type = "multi_node"
+num_nodes = 8
+
+[router]
+type = "vllm-router"
+request_timeout_secs = 7200
+
+[vllm]
+tensor_parallel_size = 8
+enable_expert_parallel = true
+quantization = "mxfp8"
+moe_backend = "deep_gemm"
+# The projections the trainer keeps bf16: the indexer, the grouped output projection and the
+# attention compressors.
+quantization_config = { ignore = ["re:.*indexer.*", "re:.*wo_a.*", "re:.*compressor.*"] }
+# 256 sequences per replica; the vLLM default of 1024 captures CUDA graphs up to 1024 and makes
+# FlashInfer MoE autotuning long.
+max_num_seqs = 256
+max_num_batched_tokens = 4096
+# Leaves room for the ~12 GiB transient of a weight update.
+gpu_memory_utilization = 0.75
+
+[env_vars]
+# Blackwell DeepGEMM uses UE8M0 expert scales.
+VLLM_USE_DEEP_GEMM_E8M0 = "1"
+# TileLang otherwise builds with the venv's pip nvcc, which fails CCCL's compiler/toolkit version
+# check on sm_103. Point it at the system CUDA 13.0.
+CUDA_HOME = "/usr/local/cuda-13.0"
