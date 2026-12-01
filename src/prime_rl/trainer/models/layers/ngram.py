@@ -20,13 +20,27 @@ def consecutive_primes_from(minimum: int, skip: int, count: int) -> list[int]:
 
 
 class NGramTable(nn.Module):
-    """One hashed n-gram embedding table and its hash layout, looked up through a swappable strategy."""
+    """One hashed n-gram embedding table and its hash layout, looked up through a swappable strategy.
 
-    def __init__(self, num_rows: int, head_dim: int, max_ngram_size: int, num_heads: int) -> None:
+    With ``persistent_layout=False`` the layout buffers stay out of the state dict, for checkpoints that carry none.
+    With ``deduplicate_lookups``, a row-sharded table fetches each distinct id once (`DeduplicatingRowShardedLookup`).
+    """
+
+    def __init__(
+        self,
+        num_rows: int,
+        head_dim: int,
+        max_ngram_size: int,
+        num_heads: int,
+        *,
+        persistent_layout: bool = True,
+        deduplicate_lookups: bool = False,
+    ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.empty(num_rows, head_dim))
         for name, length in zip(LAYOUT_BUFFERS, (max_ngram_size, num_heads, num_heads), strict=True):
-            self.register_buffer(name, torch.zeros(length, dtype=torch.long))
+            self.register_buffer(name, torch.zeros(length, dtype=torch.long), persistent=persistent_layout)
+        self.deduplicate_lookups = deduplicate_lookups
         self.lookup: NGramLookup[Any, Any] = LocalLookup()
 
     def set_lookup(self, lookup: NGramLookup[Any, Any]) -> None:
@@ -152,6 +166,9 @@ class NGramEmbeddings(nn.Module):
         hasher: NGramHasher,
         table_indices: Mapping[int, int],
         head_dim: int,
+        *,
+        persistent_layout: bool = True,
+        deduplicate_lookups: bool = False,
     ) -> None:
         super().__init__()
         self.hasher = hasher
@@ -160,7 +177,12 @@ class NGramEmbeddings(nn.Module):
         self.tables = nn.ModuleDict(
             {
                 str(layer_index): NGramTable(
-                    hasher.num_table_rows(table_index), head_dim, hasher.max_ngram_size, hasher.num_heads
+                    hasher.num_table_rows(table_index),
+                    head_dim,
+                    hasher.max_ngram_size,
+                    hasher.num_heads,
+                    persistent_layout=persistent_layout,
+                    deduplicate_lookups=deduplicate_lookups,
                 )
                 for layer_index, table_index in self.table_indices.items()
             }
@@ -183,8 +205,10 @@ class NGramEmbeddings(nn.Module):
     def start(self, ngram_ids: torch.Tensor | None) -> "NGramRows":
         """Start every table's lookup now, before the first layer; `NGramRows.embed` reads a layer's rows.
 
-        Tables that share a lookup plan together: a row-sharded mesh then exchanges counts and syncs with the host
-        once per forward, and each table's rows travel while the layers before its consumer run."""
+        Tables that share a lookup are planned together: a row-sharded mesh then exchanges counts and syncs with the
+        host once per forward, and sends every table's ids before any table's rows, so no row gather waits for an
+        earlier table's rows and each table's rows travel while the layers before its consumer run. Collectives issued
+        later on the mesh's process group (FSDP's, when it shards over the head mesh) can still queue behind them."""
         if ngram_ids is None:
             return NGramRows({})
         groups: dict[int, tuple[NGramLookup[Any, Any], list[int]]] = {}
@@ -203,16 +227,17 @@ class NGramEmbeddings(nn.Module):
 
 @dataclass(frozen=True)
 class NGramRows:
-    """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan).
-
-    `embed` drops a layer's entry as it reads it, so its rows in flight are freed as soon as the layer is done with
-    them instead of living until the end of the forward (the backward reads neither)."""
+    """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan),
+    or None once the layer has read its rows."""
 
     started: dict[int, tuple[NGramLookup[Any, Any], Any, Any] | None]
 
     def embed(self, layer_index: int) -> torch.Tensor | None:
         """The rows of layer ``layer_index``'s table for the forward's n-grams, or None for a layer without a table.
-        Each layer's rows can be read once."""
+
+        A layer reads its rows once: clearing its entry here frees the owned and received rows, which the backward
+        does not read. A second read raises instead of returning None, which would silently drop the layer's
+        n-gram input."""
         if layer_index not in self.started:
             return None
         entry = self.started[layer_index]

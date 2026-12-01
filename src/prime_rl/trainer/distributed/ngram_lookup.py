@@ -20,7 +20,8 @@ def count_ids_per_rank(sorted_ids: Int[Tensor, "ids"], rows_per_rank: int, num_r
 class NGramLookup[PlanT, RowsT](Protocol):
     """Looks rows of a table up in three phases, so a model can start every table's lookup before its first layer:
 
-    - `plan`, once for all tables of a forward: what each table's ids need (for a row-sharded mesh, one host sync);
+    - `plan`, once for all tables of a forward: what each table's ids need (for a row-sharded mesh, one host sync,
+      and the ids on their way to their rows' owners);
     - `send`, inside each table's own forward (where FSDP's hooks see the weight): start the table's lookup,
       returning the rows in flight;
     - `receive`, at the layer that reads the rows: wait for them, in the ids' order.
@@ -47,8 +48,9 @@ class LocalLookup:
 @dataclass(frozen=True)
 class RowDispatchState:
     owned_ids: Int[Tensor, "owned_ids"]
-    """The ids this rank owns, received from every rank (an all-to-all started in `plan`)."""
-    original_positions: Int[Tensor, "ids"]
+    """The ids this rank receives to look up, in flight."""
+    original_positions: Int[Tensor, "ids"] | None
+    """Where each sorted id sits in the ids; None when the ids are the sorted ids."""
     send_splits: list[int]
     recv_splits: list[int]
     ids_shape: torch.Size
@@ -62,10 +64,9 @@ class RowShardedLookup:
         self.mesh = mesh
 
     def plan(self, num_rows: Sequence[int], ids: Sequence[Int[Tensor, "..."]]) -> list[RowDispatchState]:
-        """Sort every table's ids by owner, exchange the per-rank counts of all tables at once (one count all-to-all
-        and one host sync per call, however many tables), then send every table's ids to their owners. The ids
-        don't need the weight, so their all-to-alls start here, all together, instead of each queueing behind the
-        previous table's rows in `send`."""
+        """Sort every table's ids by owner and exchange the per-rank counts of all tables at once: one count
+        all-to-all and one host sync per call, however many tables. Then send every table's ids to their owners, so
+        that no table's ids wait behind an earlier table's rows on the mesh's stream."""
         num_ranks = self.mesh.size()
         rows_per_rank = [(rows + num_ranks - 1) // num_ranks for rows in num_rows]
         sorted_ids, original_positions, send_counts = [], [], []
@@ -98,7 +99,7 @@ class RowShardedLookup:
     def send(
         self, weight: DTensor, plan: RowDispatchState
     ) -> tuple[Float[Tensor, "owned_ids head_dim"], Float[Tensor, "ids head_dim"]]:
-        """Gather the owned rows of the ids `plan` sent here and start their way back.
+        """Gather the owned rows and start their way back.
 
         Returns the owned rows (the autograd link to the weight) and the rows on their way back (an in-flight
         all-to-all outside autograd), which `receive` joins at the layer that reads them."""
@@ -135,6 +136,11 @@ class _ReturnRows(torch.autograd.Function):
     ) -> Float[Tensor, "... head_dim"]:
         ctx.plan, ctx.mesh = plan, mesh
         head_dim = sorted_rows.shape[-1]
+        if plan.original_positions is None:
+            # Already in the ids' order: wait for the all-to-all on the GPU stream, as the reordering would.
+            if isinstance(sorted_rows, funcol.AsyncCollectiveTensor):
+                sorted_rows = sorted_rows.wait()
+            return sorted_rows.view(*plan.ids_shape, head_dim)
         output = sorted_rows.new_empty((*plan.ids_shape, head_dim))
         output.view(-1, head_dim)[plan.original_positions] = sorted_rows
         return output
@@ -144,10 +150,96 @@ class _ReturnRows(torch.autograd.Function):
         ctx, grad: Float[Tensor, "... head_dim"]
     ) -> tuple[Float[Tensor, "owned_ids head_dim"], None, None, None]:
         plan = ctx.plan
-        sorted_grad = grad.reshape(-1, grad.shape[-1])[plan.original_positions]
+        sorted_grad = grad.reshape(-1, grad.shape[-1])
+        if plan.original_positions is not None:
+            sorted_grad = sorted_grad[plan.original_positions]
         # An in-flight all-to-all: its first reader, the embedding backward, waits for it on the GPU stream.
         owned_grad = funcol.all_to_all_single(sorted_grad, plan.recv_splits, plan.send_splits, ctx.mesh)
         return owned_grad, None, None, None
 
 
-__all__ = ["LocalLookup", "NGramLookup", "RowShardedLookup", "count_ids_per_rank"]
+class _ExpandRows(torch.autograd.Function):
+    """`rows[inverse]`, whose backward sums the gradients of repeated ids in fp32."""
+
+    @staticmethod
+    def forward(
+        ctx, rows: Float[Tensor, "unique head_dim"], inverse: Int[Tensor, "..."]
+    ) -> Float[Tensor, "... head_dim"]:
+        ctx.save_for_backward(inverse)
+        ctx.num_rows = rows.shape[0]
+        return rows[inverse]
+
+    @staticmethod
+    def backward(ctx, grad: Float[Tensor, "... head_dim"]) -> tuple[Float[Tensor, "unique head_dim"], None]:
+        (inverse,) = ctx.saved_tensors
+        grad_rows = grad.new_zeros((ctx.num_rows, grad.shape[-1]), dtype=torch.float32)
+        grad_rows.index_add_(0, inverse.flatten(), grad.reshape(-1, grad.shape[-1]).float())
+        return grad_rows.to(grad.dtype), None
+
+
+@dataclass(frozen=True)
+class DeduplicatedPlan:
+    unique: RowDispatchState
+    inverse: Int[Tensor, "..."]
+
+
+class DeduplicatingRowShardedLookup(RowShardedLookup):
+    """`RowShardedLookup` that sends each distinct id once, for tables whose ids repeat a lot (DeepSeek-V4.1's engram).
+
+    Finds the distinct ids without `torch.unique`, whose output size makes it wait for the GPU: the per-rank counts
+    of distinct ids go through `RowShardedLookup`'s count exchange, whose one host sync serves every table."""
+
+    def plan(self, num_rows: Sequence[int], ids: Sequence[Int[Tensor, "..."]]) -> list[DeduplicatedPlan]:
+        num_ranks = self.mesh.size()
+        rows_per_rank = [(rows + num_ranks - 1) // num_ranks for rows in num_rows]
+        tables = [
+            deduplicate_sorted(table_ids, table_rows_per_rank, num_ranks)
+            for table_ids, table_rows_per_rank in zip(ids, rows_per_rank, strict=True)
+        ]
+        send_splits, recv_splits = self.exchange_counts([send_counts for _, _, send_counts in tables])
+        plans = []
+        for (unique_ids, inverse, _), send, recv, table_rows_per_rank in zip(
+            tables, send_splits, recv_splits, rows_per_rank, strict=True
+        ):
+            # The distinct ids fill the front of `unique_ids`, already sorted by owner.
+            unique_ids = unique_ids[: sum(send)]
+            owned_ids = funcol.all_to_all_single(unique_ids, recv, send, self.mesh)
+            unique = RowDispatchState(owned_ids, None, send, recv, unique_ids.shape, table_rows_per_rank)
+            plans.append(DeduplicatedPlan(unique, inverse))
+        return plans
+
+    def receive(self, rows: tuple[Tensor, Tensor], plan: DeduplicatedPlan) -> Float[Tensor, "... head_dim"]:
+        return _ExpandRows.apply(super().receive(rows, plan.unique), plan.inverse)
+
+    def send(self, weight: DTensor, plan: DeduplicatedPlan) -> tuple[Tensor, Tensor]:
+        return super().send(weight, plan.unique)
+
+
+def deduplicate_sorted(
+    ids: Int[Tensor, "..."], rows_per_rank: int, num_ranks: int
+) -> tuple[Int[Tensor, "ids"], Int[Tensor, "..."], Int[Tensor, "ranks"]]:
+    """`torch.unique(ids, sorted=True, return_inverse=True)` without waiting for the GPU: every size stays that of
+    ``ids``. Returns a buffer whose first `sum(counts)` elements are the distinct ids in ascending order (the rest is
+    unspecified), the inverse (each id's index among the distinct ids, in ``ids``'s shape), and how many distinct ids
+    fall in each rank's rows."""
+    sorted_ids, positions = ids.flatten().sort()
+    is_first = torch.ones_like(sorted_ids, dtype=torch.bool)
+    is_first[1:] = sorted_ids[1:] != sorted_ids[:-1]
+    distinct_before = F.pad(is_first.cumsum(0), (1, 0))
+    unique_index = distinct_before[1:] - 1
+    # Every copy of an id writes the same value to its distinct id's slot.
+    unique_ids = torch.empty_like(sorted_ids).index_put_((unique_index,), sorted_ids)
+    inverse = torch.empty_like(unique_index).index_put_((positions,), unique_index).view(ids.shape)
+    first_rows = torch.arange(num_ranks + 1, device=ids.device) * rows_per_rank
+    counts = distinct_before[torch.searchsorted(sorted_ids, first_rows)].diff()
+    return unique_ids, inverse, counts
+
+
+__all__ = [
+    "DeduplicatingRowShardedLookup",
+    "LocalLookup",
+    "NGramLookup",
+    "RowShardedLookup",
+    "count_ids_per_rank",
+    "deduplicate_sorted",
+]
