@@ -10,7 +10,7 @@ recipes/
 │   ├── sft.toml          # SFT model layer
 │   ├── gpu/rl/<hw>.toml  # RL compute overlay
 │   ├── gpu/sft/<hw>.toml # SFT compute overlay
-│   └── inference/        # inference-only pre-flights (some models)
+│   └── infer.toml        # inference-only pre-flight (some models)
 └── data/
     ├── rl/<domain>.toml
     └── sft/<domain>.toml
@@ -21,8 +21,7 @@ The RL recipes have three layers:
 1. `<model>/rl.toml`: the model definition: the model, its optimizer, and its inference engine
    settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
 2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
-   its header gives the node counts): trainer nodes and parallelism, and the inference layout. Some
-   models have more overlays, for example `glm-4.5-air/gpu/rl/h200-1-node.toml` (one trainer node).
+   its header gives the node counts): trainer nodes and parallelism, and the inference layout.
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
    stronger:
    - `swe.toml`: ScaleSWE with the bash harness, eval on SWE-bench Verified.
@@ -69,13 +68,12 @@ Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s
 
 ## Inference pre-flights
 
-`<model>/inference/` holds inference-only configs: they check that a cluster can serve the model
-before a run. Each header gives its launch command.
+`<model>/infer.toml` is an inference-only config: it checks that a cluster can serve the model
+before a run. Its header gives the launch command.
 
-- [`deepseek-v4-flash-0731/inference/`](deepseek-v4-flash-0731/inference): a single-node TP8
-  pre-flight, P/D inference on 4 nodes, and the DSpark draft overlay.
-- [`glm-5.3/inference/`](glm-5.3/inference): P/D-disaggregated GLM-5 FP8, with and without the
-  llm-d router and Mooncake KV offload.
+- [`deepseek-v4-flash-0731/infer.toml`](deepseek-v4-flash-0731/infer.toml): P/D inference on 4 B200
+  nodes, DP8 + EP per node.
+- [`glm-5.3/infer.toml`](glm-5.3/infer.toml): P/D-disaggregated GLM-5.3 FP8 on 6 nodes.
 
 ## ScaleSWE RL
 
@@ -135,8 +133,7 @@ uv run sft @ recipes/<model>/sft.toml @ recipes/<model>/gpu/sft/h200.toml @ reci
 Most SFT overlays reuse the trainer setups fitted for RL and are not tested as SFT. These ran:
 
 - `deepseek-v4-flash-0731/gpu/sft/h200.toml`: 4 H200 nodes at seq_len 2048, ~94% of GPU memory.
-- `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k. `gpu/sft/h200-12-node.toml` runs 16k samples on 12
-  nodes without CP or offloading, at about 115 GiB per GPU.
+- `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-30b-a3b/gpu/sft/h200.toml`: 2 H200 nodes at 32k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).

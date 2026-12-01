@@ -35,7 +35,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 5. Multi-node deployment with Slurm support.
 6. Multimodal support for Qwen3.5 and Qwen3.8 VLMs, with [image RL and SFT examples](examples/extra/vlm/README.md).
 7. Hackable, modular, and extensible by design.
-8. One-line SLURM deployment for frontier models — e.g. [`GLM-5` FP8 with P/D disaggregation, the `llm-d` router, and Mooncake KV offload](recipes/glm-5.3/).
+8. One-line SLURM deployment for frontier models — e.g. [`GLM-5.3` FP8 with P/D disaggregation](recipes/glm-5.3/infer.toml).
 
 
 ## Models support

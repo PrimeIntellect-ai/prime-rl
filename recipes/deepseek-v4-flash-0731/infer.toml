@@ -5,7 +5,7 @@
 #   back over NIXL, so prefill computes only the new tokens (tool output, user message) instead of the conversation.
 # - Each rank's NIXL traffic stays on the RDMA port nearest its GPU (deployment.nixl_nic_affinity, on by default).
 #
-#   uv run inference @ recipes/deepseek-v4-flash-0731/inference/pd.toml
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml
 use_deep_gemm = true
 
 [slurm]
