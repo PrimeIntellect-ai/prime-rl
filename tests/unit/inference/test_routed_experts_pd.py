@@ -4,9 +4,9 @@ import numpy as np
 import pybase64
 import pytest
 
+from prime_rl.inference import patches
 from prime_rl.inference.patches import (
-    _emit_floors,
-    monkey_patch_nixl_report_truncated_prefill,
+    monkey_patch_aux_output_pd_backport,
     monkey_patch_nixl_sliding_window_backoff,
     monkey_patch_routed_experts_with_pd_connectors,
     skip_remote_prefill_partial_block,
@@ -23,62 +23,35 @@ def _kv_cache_manager(block_size=4):
     return KVCacheManager(config, max_model_len=1024, scheduler_block_size=block_size, hash_block_size=block_size)
 
 
-def test_remote_prefill_rows_start_at_first_forward():
+def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 
-    monkey_patch_routed_experts_with_pd_connectors()
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager())
-    request = SimpleNamespace(
-        request_id="r",
-        block_hashes=[b"a" * 32],
-        num_tokens=6,
-        num_prompt_tokens=6,
-        num_output_tokens=0,
-        num_computed_tokens=5,  # tokens [0, 5) were loaded from the prefill instance
-        sampling_params=SimpleNamespace(routed_experts_prompt_start=0),
-        kv_transfer_params={"do_remote_prefill": False, "remote_engine_id": "p0"},
-        is_finished=lambda: False,
-    )
-
-    def emit_start():
-        step = SimpleNamespace(num_scheduled_tokens={"r": request.num_tokens - request.num_computed_tokens})
-        return connector.build_connector_meta(step, {"r": request}).requests["r"]
-
-    assert emit_start() == 5
-    # A preempted request recomputes from scratch but still emits from its first forward.
-    connector.request_finished(request)
-    request.num_computed_tokens = 0
-    assert emit_start() == 5
-    request.is_finished = lambda: True
-    connector.request_finished(request)
-    assert not _emit_floors(connector)
-
-
-def test_pd_decode_requests_skip_retained_row_caps():
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
-
+    monkey_patch_aux_output_pd_backport()
     monkey_patch_routed_experts_with_pd_connectors()
     connector = AuxOutputSchedulerConnector(_kv_cache_manager(), kv_connector=object())
+    refused = patches._PD_DECODE_LOADS_REFUSED
 
-    def request(kv_transfer_params):
+    def decode(prompt_start):
         return SimpleNamespace(
             request_id="r",
             block_hashes=[],
             num_tokens=10,
+            num_prompt_tokens=10,
             num_output_tokens=0,
-            kv_transfer_params=kv_transfer_params,
-            # Rows from token 0 on: no load is free of the retained-rows check.
-            sampling_params=SimpleNamespace(routed_experts_prompt_start=0),
+            kv_transfer_params={"do_remote_prefill": True, "remote_engine_id": "p0"},
+            sampling_params=SimpleNamespace(routed_experts_prompt_start=prompt_start),
         )
 
-    # A decode instance has no rows for a remotely prefilled prompt: the NIXL load must not be zeroed.
-    decode = request({"do_remote_prefill": True, "remote_engine_id": "p0"})
-    assert connector.cap_external_hit(decode, 0, 9) == 9
-    assert connector.max_cache_hit(decode) is None
-    # Other requests keep upstream's caps (no retained rows -> no hit).
-    local = request(None)
-    assert connector.cap_external_hit(local, 0, 8) == 0
-    assert connector.max_cache_hit(local) == 0
+    # The P/D router starts the decode request where the prefill rows end (prompt minus the prefill backoff):
+    # the NIXL load of those 9 tokens needs no rows here, so it is admitted, and a local hit may reach it too.
+    refused.update(count=0, last_warning=float("inf"))
+    assert connector.cap_external_hit(decode(9), 0, 9) == 9
+    assert connector.max_cache_hit(decode(9)) == 9
+    assert refused["count"] == 0
+    # A decode request that wants rows from earlier on (a router that does not set its start) cannot take an
+    # unaligned load without retained rows: it recomputes the prompt to produce them, which is counted and logged.
+    assert connector.cap_external_hit(decode(0), 0, 9) == 0
+    assert refused["count"] == 1
 
 
 def test_remote_prefill_partial_first_block_is_not_buffered():
@@ -101,7 +74,7 @@ def test_remote_prefill_partial_first_block_is_not_buffered():
     np.testing.assert_array_equal(block, rows[8:12])
 
 
-def _generate_routed_experts(prompt_ids, output_ids, rows, kv_transfer_params):
+def _generate_routed_experts(prompt_ids, output_ids, rows, prompt_start):
     """The ``routed_experts`` payload ``/generate`` returns for one finished engine output."""
     import asyncio
 
@@ -118,13 +91,14 @@ def _generate_routed_experts(prompt_ids, output_ids, rows, kv_transfer_params):
         None,
         [CompletionOutput(0, "", output_ids, None, None, routed_experts=rows, finish_reason="length")],
         True,
-        kv_transfer_params=kv_transfer_params,
     )
 
     async def outputs():
         yield output
 
-    request = GenerateRequest(model="m", token_ids=prompt_ids, sampling_params=SamplingParams())
+    request = GenerateRequest(
+        model="m", token_ids=prompt_ids, sampling_params=SamplingParams(routed_experts_prompt_start=prompt_start)
+    )
     packed = _PackedOutputs(outputs(), request)
 
     async def drain():
@@ -141,7 +115,8 @@ def _decode_rows(payload) -> np.ndarray:
 
 
 def _router_merge(prefill, decode) -> tuple[int, np.ndarray]:
-    """vllm-router's P/D merge: the prefill rows, then the decode rows from where the prefill rows end."""
+    """vllm-router's P/D merge: the prefill rows, then the decode rows from where the prefill rows end (rows of an
+    older decode engine that start earlier overlap the prefill rows and are dropped)."""
     prefill_rows, decode_rows = _decode_rows(prefill), _decode_rows(decode)
     prefill_end = prefill["start"] + len(prefill_rows)
     skip = max(prefill_end - decode["start"], 0)
@@ -154,15 +129,11 @@ def _router_merge(prefill, decode) -> tuple[int, np.ndarray]:
 def test_pd_routed_experts_cover_every_token_once(monkeypatch, backoff, prompt_start):
     from vllm import SamplingParams
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlConnector
     from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowMLASpec
     from vllm.v1.request import Request
 
-    for name in ("request_finished", "request_finished_all_groups"):
-        monkeypatch.setattr(NixlConnector, name, getattr(NixlConnector, name))
     monkeypatch.setattr(NixlBaseConnectorScheduler, "_prefill_backoff", NixlBaseConnectorScheduler._prefill_backoff)
     monkey_patch_nixl_sliding_window_backoff()
-    monkey_patch_nixl_report_truncated_prefill()
 
     # Prefill side: the NIXL scheduler truncates the prompt when a KV group is sliding-window (DeepSeek V4).
     specs = [object.__new__(FullAttentionSpec)] + ([object.__new__(SlidingWindowMLASpec)] if backoff else [])
@@ -185,21 +156,20 @@ def test_pd_routed_experts_cover_every_token_once(monkeypatch, backoff, prompt_s
     def rows(start, end):
         return np.arange(start, end, dtype=np.uint8).reshape(-1, 1, 1)
 
-    connector = object.__new__(NixlConnector)
-    connector.connector_scheduler = SimpleNamespace(request_finished=lambda request, block_ids: (True, {}))
-    _, params = connector.request_finished_all_groups(prefill, ([1, 2, 3],))
     prefill_payload = _generate_routed_experts(
-        prompt_ids, completion_ids[:1], rows(prompt_start, prefill.num_tokens - 1), params
+        prompt_ids, completion_ids[:1], rows(prompt_start, prefill.num_tokens - 1), prompt_start
     )
     assert prefill_payload["start"] == prompt_start
-    assert prefill_payload["start"] + prefill_payload["shape"][0] == len(prompt_ids) - backoff
+    prefill_end = prefill_payload["start"] + prefill_payload["shape"][0]
+    assert prefill_end == len(prompt_ids) - backoff
 
-    # Decode side: loads the truncated prompt and recomputes the rest, emitting rows from its first forward.
+    # Decode side: the router asks for rows from the prefill rows' end; the decode instance loads the truncated
+    # prompt and emits rows from there.
     num_tokens = len(prompt_ids) + len(completion_ids)
     decode_payload = _generate_routed_experts(
-        prompt_ids, completion_ids, rows(len(prompt_ids) - backoff, num_tokens - 1), None
+        prompt_ids, completion_ids, rows(prefill_end, num_tokens - 1), prefill_end
     )
-    assert decode_payload["start"] == len(prompt_ids) - backoff
+    assert decode_payload["start"] == prefill_end
 
     start, merged = _router_merge(prefill_payload, decode_payload)
     assert start == prompt_start
