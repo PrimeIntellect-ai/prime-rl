@@ -129,7 +129,7 @@ class SFTValConfig(BaseValConfig):
 
 class ClefConfig(BaseConfig):
     """Train Clef-Flash: the rows of ``[[data.source]]`` and ``[[val.data.source]]`` are Clef records (``state``,
-    ``questions``, ``label``, ``soft_label``, ``images``), each one structured decision request with its labels."""
+    ``questions``, ``label``, ``soft_label``), each one structured decision request with its labels."""
 
     brier_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Loss per labelled question: cross-entropy + ``brier_weight`` * Brier score."""
@@ -213,6 +213,8 @@ class SFTConfig(SupervisedTrainerConfig):
             raise ValueError("[clef] renders Clef-Flash's own prompt; remove [renderer]")
         if self.tokenizer.name not in (None, self.model.name):
             raise ValueError("[clef] renders with the tokenizer Clef-Flash is served with; remove tokenizer.name")
+        if self.model.vlm is not None:
+            raise ValueError("[clef] trains on text records only; remove [model.vlm]")
         if self.model.lora is not None:
             raise ValueError("[clef] trains every weight; remove [model.lora]")
         if self.model.quantization is not None:

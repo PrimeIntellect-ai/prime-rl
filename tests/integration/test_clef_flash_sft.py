@@ -1,16 +1,13 @@
 """Clef-Flash SFT end to end on a tiny release: training with validation, a resume, the export, and vLLM reading the
 export as the trainer does."""
 
-import base64
 import json
 import math
-from io import BytesIO
 from pathlib import Path
 from typing import Callable
 
 import pytest
 import torch
-from PIL import Image
 from safetensors.torch import load_file, save_file
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.checkpoint import load as dcp_load
@@ -29,6 +26,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
 CONFIGS = Path("tests/integration/configs/clef-flash-sft")
 TIMEOUT = 600  # 10 minutes
+RUN_NAME = "clef-flash-sft"
 STEPS = [1, 2, 3, 4]
 VALIDATION_STEPS = [2, 4]
 RESUME_STEP = 2
@@ -82,16 +80,8 @@ def servable_config():
     return config
 
 
-def image(i: int) -> str:
-    """A small image as a data URL."""
-    buffer = BytesIO()
-    Image.new("RGB", (64, 64 + 32 * (i % 3)), (i % 256, 128, 0)).save(buffer, "PNG")
-    return f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
-
-
-def records(split: str, count: int, images: bool) -> list[dict]:
-    """Clef records with some questions labelled hard, some soft and some not at all. With ``images``, half of them
-    have one or two images."""
+def records(split: str, count: int) -> list[dict]:
+    """Clef records with some questions labelled hard, some soft and some not at all."""
     return [
         {
             "id": f"{split}-{i}",
@@ -99,7 +89,6 @@ def records(split: str, count: int, images: bool) -> list[dict]:
             "questions": json.dumps(QUESTIONS),
             "label": json.dumps({"outage": i % 2 == 0, "urgency": i % 3}),
             "soft_label": json.dumps({"team": {"technical": 0.75, "billing": 0.25}} if i % 4 else {}),
-            **({"images": json.dumps([image(i)] * (i % 4 % 3))} if images else {}),
         }
         for i in range(count)
     ]
@@ -116,24 +105,14 @@ def metrics(run_dir: Path) -> dict[int, dict]:
     return steps
 
 
-@pytest.fixture(scope="module", params=["text", "images"])
-def images(request: pytest.FixtureRequest) -> bool:
-    return request.param == "images"
+@pytest.fixture(scope="module")
+def run_dir(output_dir: Path) -> Path:
+    return output_dir / RUN_NAME
 
 
 @pytest.fixture(scope="module")
-def run_name(images: bool) -> str:
-    return "clef-flash-sft-images" if images else "clef-flash-sft"
-
-
-@pytest.fixture(scope="module")
-def run_dir(output_dir: Path, run_name: str) -> Path:
-    return output_dir / run_name
-
-
-@pytest.fixture(scope="module")
-def wandb_name(branch_name: str, run_name: str) -> str:
-    return f"test-{run_name}:{branch_name}"
+def wandb_name(branch_name: str) -> str:
+    return f"test-{RUN_NAME}:{branch_name}"
 
 
 @pytest.fixture(scope="module")
@@ -150,26 +129,24 @@ def release(output_dir: Path) -> Path:
 
 
 @pytest.fixture(scope="module")
-def dataset(output_dir: Path, images: bool) -> Path:
-    path = output_dir / f"clef-flash-records-{'images' if images else 'text'}"
+def dataset(output_dir: Path) -> Path:
+    path = output_dir / "clef-flash-records"
     path.mkdir(parents=True, exist_ok=True)
     for split, count in (("train", 64), ("validation", 16)):
-        rows = records(split, count, images)
+        rows = records(split, count)
         (path / f"{split}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     return path
 
 
 @pytest.fixture(scope="module")
-def sft_command(
-    release: Path, dataset: Path, images: bool, wandb_project: str, output_dir: Path
-) -> Callable[..., list[str]]:
+def sft_command(release: Path, dataset: Path, wandb_project: str, output_dir: Path) -> Callable[..., list[str]]:
     def command(run_name: str, wandb_name: str, *args: str) -> list[str]:
-        configs = ["start.toml", *(["images.toml"] if images else [])]
         return [
             "uv",
             "run",
             "sft",
-            *[arg for config in configs for arg in ("@", (CONFIGS / config).as_posix())],
+            "@",
+            (CONFIGS / "start.toml").as_posix(),
             "--model.name",
             release.as_posix(),
             "--data.source",
@@ -194,14 +171,14 @@ def sft_command(
 
 @pytest.fixture(scope="module")
 def sft_process(
-    run_process: Callable[..., ProcessResult], sft_command: Callable[..., list[str]], run_name: str, wandb_name: str
+    run_process: Callable[..., ProcessResult], sft_command: Callable[..., list[str]], wandb_name: str
 ) -> ProcessResult:
-    return run_process(sft_command(run_name, wandb_name, "--clean"), timeout=TIMEOUT)
+    return run_process(sft_command(RUN_NAME, wandb_name, "--clean"), timeout=TIMEOUT)
 
 
 @pytest.fixture(scope="module")
-def resume_dir(output_dir: Path, run_name: str) -> Path:
-    return output_dir / f"{run_name}-resume"
+def resume_dir(output_dir: Path) -> Path:
+    return output_dir / f"{RUN_NAME}-resume"
 
 
 @pytest.fixture(scope="module")
@@ -293,7 +270,7 @@ def vllm_requests(tokenizer) -> list[dict]:
     """The prompts and schemas of validation records, rendered as vLLM renders their requests."""
     prompt = ClefFlashPrompt(tokenizer)
     requests = []
-    for record in records("validation", 4, images=False):
+    for record in records("validation", 4):
         questions = parse_questions(json.loads(record["questions"]), prompt.limits())
         ids, schema, _ = prompt.encode(questions, prompt.render_state(json.loads(record["state"])))
         requests.append({"prompt": ids, "schema": schema})
@@ -326,10 +303,8 @@ def trainer_probabilities(weights: Path, requests: list[dict]) -> list[torch.Ten
 
 
 def test_vllm_serves_the_export_as_the_trainer_reads_it(
-    export: Path, images: bool, run_process: Callable[..., ProcessResult], tmp_path: Path
+    export: Path, run_process: Callable[..., ProcessResult], tmp_path: Path
 ):
-    if images:
-        pytest.skip("The text run's export covers the head; vLLM reads it on text prompts")
     requests = vllm_requests(AutoTokenizer.from_pretrained(export))
     requests_path, output_path = tmp_path / "requests.json", tmp_path / "probabilities.json"
     requests_path.write_text(json.dumps(requests))

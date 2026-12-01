@@ -1584,6 +1584,7 @@ def test_sft_clef_rejects_invalid_brier_weights(brier_weight: float):
         ({"val": {"data": {"source": [CLEF_SOURCE], "columns": {"tools": "t"}}}}, "remove val.data.columns"),
         ({"renderer": {"name": "qwen3"}}, r"remove \[renderer\]"),
         ({"tokenizer": {"name": "Qwen/Qwen3-0.6B"}}, "remove tokenizer.name"),
+        ({"model": {"vlm": {}}}, r"remove \[model.vlm\]"),
         ({"model": {"lora": {}}}, r"remove \[model.lora\]"),
         ({"model": {"quantization": {"type": "fp8"}}}, r"\[model.quantization\]"),
         ({"model": {"cp": 2}}, "set model.cp = 1"),

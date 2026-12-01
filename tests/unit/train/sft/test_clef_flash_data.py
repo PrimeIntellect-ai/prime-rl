@@ -171,8 +171,6 @@ def test_the_id_falls_back_to_the_source_split_and_row_index():
         pytest.param(row(soft_label={"team": {"technical": "0.5", "billing": 0.5}}), id="soft-not-numbers"),
         pytest.param(row(soft_label={"team": {"technical": 0, "billing": 0}}), id="soft-all-zero"),
         pytest.param(row(soft_label={"outage": {"yes": 1.0, "no": 0.0}}), id="soft-noul-yes-no"),
-        pytest.param(row(images=json.dumps(["https://example.com/a.png"])), id="image-not-a-data-url"),
-        pytest.param(row(images=json.dumps("data:image/png;base64,AAAA")), id="images-not-a-list"),
         pytest.param({**ROW, "questions": json.dumps(["outage"])}, id="questions-not-an-object"),
         pytest.param({**ROW, "state": "Checkout fails."}, id="state-not-json"),
         pytest.param({**ROW, "state": None}, id="state-null"),
@@ -189,34 +187,28 @@ def test_rejects_malformed_records(example):
 def test_check_records_parses_the_ranks_share_of_the_rows():
     dataset = Dataset.from_list([ROW, {**ROW, "id": "bad", "label": "{"}, ROW])
     with pytest.raises(ValueError, match="record 'bad': column 'label'"):
-        check_records(dataset, 0, 1, source="records", split="train", images=False)
-    check_records(dataset, 0, 2, source="records", split="train", images=False)  # rows 0 and 2
+        check_records(dataset, 0, 1, source="records", split="train")
+    check_records(dataset, 0, 2, source="records", split="train")  # rows 0 and 2
     with pytest.raises(ValueError, match="record 'bad'"):
-        check_records(dataset, 1, 2, source="records", split="train", images=False)
+        check_records(dataset, 1, 2, source="records", split="train")
     unnamed = Dataset.from_list([{**ROW, "id": None, "label": "{", "__index": 0}])
     with pytest.raises(ValueError, match="record 'records/validation/0': column 'label'"):
-        check_records(unnamed, 0, 1, source="records", split="validation", images=False)
+        check_records(unnamed, 0, 1, source="records", split="validation")
 
 
-def test_check_records_checks_labels_and_images_but_not_refused_requests():
+def test_check_records_checks_labels_and_columns_but_not_refused_requests():
     bad_label = Dataset.from_list([row(label={"team": "sales"})])
     with pytest.raises(ValueError, match="record 'r': question 'team'"):
-        check_records(bad_label, 0, 1, source="records", split="train", images=False)
-    with_images = Dataset.from_list([row(label=LABEL, images=json.dumps(["data:image/png;base64,AAAA"]))])
-    with pytest.raises(ValueError, match=r"record 'r' has images, which need \[model.vlm\]"):
-        check_records(with_images, 0, 1, source="records", split="train", images=False)
-    check_records(with_images, 0, 1, source="records", split="train", images=True)
+        check_records(bad_label, 0, 1, source="records", split="train")
+    # Even with no image in any row, as the column is refused before a row is read
+    with_images = Dataset.from_list([row(label=LABEL, images=None)])
+    with pytest.raises(ValueError, match="cannot have a 'images' column"):
+        check_records(with_images, 0, 1, source="records", split="train")
     refused = Dataset.from_list([row(questions={"q": {"type": "rank"}}, label={"q": "x"})])
-    check_records(refused, 0, 1, source="records", split="train", images=False)
+    check_records(refused, 0, 1, source="records", split="train")
 
 
-def test_images_without_vlm_raise(prompt):
-    example = row(label=LABEL, images=json.dumps(["data:image/png;base64,AAAA"]))
-    with pytest.raises(ValueError, match=r"record 'r' has images, which need \[model.vlm\]"):
-        source(prompt, [example])._process(example)
-
-
-@pytest.mark.parametrize("column", ["instructions", "videos", "audio"])
+@pytest.mark.parametrize("column", ["instructions", "images", "videos", "audio"])
 def test_refuses_request_fields_clef_flash_does_not_take(prompt, column):
     with pytest.raises(ValueError, match=f"cannot have a '{column}' column"):
         source(prompt, [{**ROW, column: None}])

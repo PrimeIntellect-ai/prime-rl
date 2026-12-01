@@ -94,8 +94,8 @@ def head_weights() -> dict[str, torch.Tensor]:
 
 
 def write_processor(directory: Path) -> None:
-    """A processor of a Clef release's classes, with smaller bounds on an image, and the tokenizer. The video processor
-    is there as Qwen3VLProcessor does not load without one."""
+    """A processor of a Clef release's classes, which step directories and exports save, and the tokenizer. The video
+    processor is there as Qwen3VLProcessor does not load without one."""
     processor = {
         "do_convert_rgb": True,
         "do_normalize": True,
@@ -107,7 +107,6 @@ def write_processor(directory: Path) -> None:
         "patch_size": 16,
         "resample": 3,
         "rescale_factor": 1 / 255,
-        "size": {"longest_edge": 65536, "shortest_edge": 1024},
         "temporal_patch_size": 2,
     }
     config = {

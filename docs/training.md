@@ -310,7 +310,6 @@ See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectorie
 ```toml
 [model]
 name = "Cloudflare/clef-flash"
-# [model.vlm]              # only for records with images; needs micro_batch_size = 1
 
 [clef]
 brier_weight = 0.0         # loss per labelled question: cross-entropy + brier_weight * Brier score
@@ -324,7 +323,7 @@ name = "decisions"
 dataset = "org/clef-records"
 ```
 
-Each row of a source (and of `[[val.data.source]]`) is one structured decision request with its labels. The column names are fixed. Every column but `id` holds JSON text, so a text state is stored as a JSON string; a null or absent `label`, `soft_label` or `images` means none. A dataset with an `instructions`, `videos` or `audio` column is refused:
+Each row of a source (and of `[[val.data.source]]`) is one structured decision request with its labels. The column names are fixed. Every column but `id` holds JSON text, so a text state is stored as a JSON string; a null or absent `label` or `soft_label` means none. A dataset with an `instructions`, `images`, `videos` or `audio` column is refused:
 
 | Column | Content |
 |---|---|
@@ -332,10 +331,9 @@ Each row of a source (and of `[[val.data.source]]`) is one structured decision r
 | `questions` | Required. `{question_id: {"type": "noul" \| "choice" \| "score", "instructions": ..., "criteria": ...}}`, asked in this order. |
 | `label` | `{question_id: label}`: `true`/`false` for noul, an option name for choice, a level index for score. |
 | `soft_label` | `{question_id: {option: probability}}`, with keys `"true"`/`"false"`, the option names, or `"0"`..`"n-1"`. The probabilities must sum to 1 within `max(0.05, 0.005 * n)`; they are renormalised and win over `label`. |
-| `images` | A list of `data:image/...;base64,...` URLs. Needs `[model.vlm]`; without it, a record with images stops the run. |
 | `id` | Optional, any value (converted with `str()`); names the record in log messages. Without it, a record is named by its source, split and row index. |
 
-The prompt is Clef-Flash's own, so `[renderer]`, a `tokenizer.name` other than `model.name`, `data.columns`, `data.loss_mask` and a source's `columns` or `renderer` are refused. The loss of a labelled question is its cross-entropy against the per-question softmax that vLLM serves; an unlabelled question is still in the prompt but not in the loss. As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse, a record without a labelled question, a record whose prompt is then longer than `data.seq_len` and, with `[model.vlm]`, a record whose text holds the model's image token are skipped with a warning. A malformed row (bad JSON, a label for an unknown question or option, a bad soft label) stops the run at startup. `[model.lora]`, `[model.quantization]`, `model.cp > 1`, scratch init, `[eval]`, `data.fake` and RL are refused. The run logs `loss/ce`, `loss/brier` and `loss/accuracy` instead of `loss/perplexity`, and `val/ce`, `val/brier` and `val/accuracy` instead of `val/perplexity`.
+The prompt is Clef-Flash's own, so `[renderer]`, a `tokenizer.name` other than `model.name`, `data.columns`, `data.loss_mask` and a source's `columns` or `renderer` are refused. The loss of a labelled question is its cross-entropy against the per-question softmax that vLLM serves; an unlabelled question is still in the prompt but not in the loss. As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse, a record without a labelled question, and a record whose prompt is then longer than `data.seq_len` are skipped with a warning. A malformed row (bad JSON, a label for an unknown question or option, a bad soft label) stops the run at startup. `[model.vlm]`, `[model.lora]`, `[model.quantization]`, `model.cp > 1`, scratch init, `[eval]`, `data.fake` and RL are refused. The run logs `loss/ce`, `loss/brier` and `loss/accuracy` instead of `loss/perplexity`, and `val/ce`, `val/brier` and `val/accuracy` instead of `val/perplexity`.
 
 Step directories hold the stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads: the stock `config.json`, `joint_head_config.json`, the backbone with its vision encoder in `model-*.safetensors` and their index, and the head in `joint_head.safetensors`, outside the index and without the `pooler.head.` prefix. The FP8 tools refuse Clef-Flash checkpoints.
 

@@ -135,29 +135,9 @@ class ClefFlashForJointSchema(Qwen3_5ForCausalLM):
         ]
         return [*super().conversion_chain(config), *scalars]
 
-    def forward(
-        self,
-        input_ids: Tensor,
-        position_ids: Tensor,
-        *,
-        seq_lens: Tensor,
-        clef: list[dict],
-        pixel_values: Tensor | None = None,
-        image_grid_thw: Tensor | None = None,
-        mm_token_type_ids: Tensor | None = None,
-    ) -> Tensor:
+    def forward(self, input_ids: Tensor, position_ids: Tensor, *, seq_lens: Tensor, clef: list[dict]) -> Tensor:
         """The ``[O_total]`` float32 option logits of every record in the row, record by record."""
-        if self.is_vlm:
-            outputs = self.model(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                mm_token_type_ids=mm_token_type_ids,
-                seq_lens=seq_lens,
-            )
-        else:
-            outputs = self.model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens)
+        outputs = self.model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens)
         hidden_states = outputs.last_hidden_state[0]
 
         # Records end where their own lengths say: the row's last segment also holds the packing's padding

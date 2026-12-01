@@ -6,8 +6,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
-
 
 class StructuredDecisionError(ValueError):
     """An invalid request, which vLLM answers with a 400. Training skips its record."""
@@ -168,9 +166,9 @@ def parse_questions(questions: dict[str, Any], limits: DecisionLimits) -> list[Q
 
 
 class ClefFlashPrompt:
-    """The whole request as one prompt: the system prompt, the images if there are any, the state, then every question
-    with its options, as the model was trained to read them. Each piece is tokenized on its own, so the spans of the
-    questions and the options are known; they count from the prompt's end, so they hold after the images expand."""
+    """The whole request as one prompt: the system prompt, the state, then every question with its options, as the
+    model was trained to read them. Each piece is tokenized on its own, so the spans of the questions and the options
+    are known; they count from the prompt's end."""
 
     SYSTEM_PROMPT = (
         "Read the complete state and schema. Decide every field jointly. Each "
@@ -230,13 +228,9 @@ class ClefFlashPrompt:
             return [(i, str(i), o.name) for i, o in enumerate(q.options)]
         raise StructuredDecisionError(f"question {q.id!r}: this model does not answer {q.type.name!r} questions")
 
-    def encode(
-        self, questions: list[Question], state: str, prefix: list[int] | None = None
-    ) -> tuple[list[int], dict[str, list[Any]], list[list[int]]]:
+    def encode(self, questions: list[Question], state: str) -> tuple[list[int], dict[str, list[Any]], list[list[int]]]:
         """The prompt, the schema for the head, and each question's option
-        indices in the order of the output. ``prefix`` is what precedes the
-        state: the system prompt, and the images if there are any."""
-        prefix = self.prefix if prefix is None else prefix
+        indices in the order of the output."""
         schema_ids = self._tokens("\n\nSCHEMA FIELDS:\n")
         question_spans, option_spans, orders = [], [], []
         for n, q in enumerate(questions, start=1):
@@ -258,13 +252,13 @@ class ClefFlashPrompt:
             schema_ids += self._tokens("END FIELD\n")
             orders.append([i for i, _, _ in options])
 
-        fixed = len(prefix) + len(schema_ids) + len(self.suffix)
+        fixed = len(self.prefix) + len(schema_ids) + len(self.suffix)
         if fixed > self.max_length:
             raise StructuredDecisionError(
                 f"the questions take {fixed} tokens, more than the {self.max_length} this model reads"
             )
         state_ids = self._tokens(state)[: self.max_length - fixed]
-        prompt = prefix + state_ids + schema_ids + self.suffix
+        prompt = self.prefix + state_ids + schema_ids + self.suffix
         # The schema ends len(self.suffix) tokens before the prompt does.
         end = len(schema_ids) + len(self.suffix)
         schema: dict[str, list[Any]] = {

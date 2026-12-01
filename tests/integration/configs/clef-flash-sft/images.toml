@@ -1,3 +1,0 @@
-# The same run on records with images:
-#   uv run sft @ tests/integration/configs/clef-flash-sft/start.toml @ tests/integration/configs/clef-flash-sft/images.toml
-[model.vlm]

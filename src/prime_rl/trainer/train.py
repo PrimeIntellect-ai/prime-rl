@@ -203,14 +203,7 @@ def train(config: SFTConfig | PretrainConfig):
             record_sources += [(val_raw_datasets, source) for source in config.val.data.source]
         check_start = time.perf_counter()
         for datasets, source in record_sources:
-            check_records(
-                datasets[source.name],
-                world.rank,
-                world.world_size,
-                source=source.name,
-                split=source.split,
-                images=config.model.vlm is not None,
-            )
+            check_records(datasets[source.name], world.rank, world.world_size, source=source.name, split=source.split)
         logger.info(f"Checked the Clef records in {format_time(time.perf_counter() - check_start)}")
 
     # Initialize the model
@@ -303,7 +296,6 @@ def train(config: SFTConfig | PretrainConfig):
             processor=processor,
             multimodal=multimodal,
             clef=clef,
-            image_token_id=model.config.image_token_id if clef else None,
         )
     dataloader = setup_dataloader(dataset, config.data, config.model.cp)
 
@@ -384,14 +376,7 @@ def train(config: SFTConfig | PretrainConfig):
 
         if clef:
             with maybe_activation_offloading(config.model.ac_offloading, model):
-                logits = model(
-                    input_ids,
-                    position_ids,
-                    seq_lens=seq_lens,
-                    clef=micro_batch["clef"],
-                    **(mm_kwargs or {}),
-                    mm_token_type_ids=mm_type_ids,
-                )
+                logits = model(input_ids, position_ids, seq_lens=seq_lens, clef=micro_batch["clef"])
             result = clef_flash_loss(logits, micro_batch["clef"], config.clef.brier_weight)
             # A NaN micro-batch stays out of the metrics, as out of the logged loss
             keep = ~torch.isnan(result.loss.detach())
@@ -486,7 +471,6 @@ def train(config: SFTConfig | PretrainConfig):
             processor=processor,
             multimodal=multimodal,
             clef=clef,
-            image_token_id=model.config.image_token_id if clef else None,
         )
         val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
         mean_loss, nan_count, clef_metrics = run_eval_loop(val_dataloader)
