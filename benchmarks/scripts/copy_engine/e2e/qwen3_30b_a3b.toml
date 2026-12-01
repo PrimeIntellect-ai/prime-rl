@@ -14,11 +14,12 @@ num_layers = 24
 force_balanced_routing = true
 
 [data]
-type = "fake"
-length = "variable"
 seq_len = 8192
 batch_size = 16
 micro_batch_size = 1
+
+[data.fake]
+length = "variable"
 
 [deployment]
 num_train_gpus = 8
