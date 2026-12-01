@@ -120,11 +120,15 @@ def muon_accumulate_multi_(
     *,
     gradient_scale: float,
     update_momentum: bool,
+    squared_norms: torch.Tensor | None = None,
 ) -> None:
     """``gradient_sum = grad`` for a step's first gradient and ``gradient_sum += grad`` after. With
     ``update_momentum``, also ``momentum = mu * momentum + gradient_scale * grad`` for the first gradient and
-    ``momentum += gradient_scale * grad`` after."""
-    _extension().muon_accumulate_multi_(momentums, gradient_sums, grads, first, mus, gradient_scale, update_momentum)
+    ``momentum += gradient_scale * grad`` after. With ``squared_norms`` (FP64, one per tensor), the squared norm of
+    each new sum is added to it."""
+    _extension().muon_accumulate_multi_(
+        momentums, gradient_sums, grads, first, mus, gradient_scale, update_momentum, squared_norms
+    )
 
 
 @torch.no_grad()
@@ -147,8 +151,9 @@ def muon_update_input_(
 
 
 @torch.no_grad()
-def muon_apply_(param: torch.Tensor, delta: torch.Tensor, *, decay: float) -> None:
-    _extension().muon_apply_(param, delta, decay)
+def muon_apply_(param: torch.Tensor, delta: torch.Tensor, *, decay: float, compute: torch.Tensor | None = None) -> None:
+    """``param = decay * param + delta``; with ``compute`` (which may be ``delta``), also its BF16 copy."""
+    _extension().muon_apply_(param, delta, compute, decay)
 
 
 @torch.no_grad()
