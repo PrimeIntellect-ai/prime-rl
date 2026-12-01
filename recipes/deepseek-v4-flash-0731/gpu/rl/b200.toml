@@ -1,17 +1,19 @@
-# B200 overlay for rl.toml: 24 trainer nodes and P/D-disaggregated inference on 33 nodes (13 prefill,
-# 20 decode, one DP8 + EP instance per node), MXFP8 on both sides. This is the layout of a long
-# agentic RL run at 256k. That run also used fused Mega MoE expert kernels, which need an extra
-# package, and speculative decoding with a fine-tuned draft. This overlay uses the torch MXFP8
+# B200 overlay for rl.toml: one 8-node FSDP trainer island and P/D-disaggregated inference on 11 nodes
+# (4 prefill, 7 decode, one DP8 + EP instance per node), MXFP8 on both sides. 8 nodes is the smallest
+# trainer that fits the model at 256k without CPU offload. The settings come from a long agentic RL
+# run at 256k with 3 such islands (24 nodes) and 13 prefill + 20 decode nodes; this overlay is a third
+# of it. Not tested at this size. That run also used fused Mega MoE expert kernels, which need an
+# extra package, and speculative decoding with a fine-tuned draft. This overlay uses the torch MXFP8
 # expert path and no draft.
 #
 #   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b200.toml @ recipes/data/rl/swe.toml
 #
-# For fewer nodes, lower `num_train_nodes` with `dp_replicate` (8 nodes per replica) and the prefill
-# and decode replicas, and scale `[orchestrator.concurrency]` with the prefill nodes.
+# To scale up, add trainer islands (`num_train_nodes` = 8 x `dp_replicate`) and prefill and decode
+# replicas, and scale `[orchestrator.concurrency]` with the prefill nodes.
 
 [deployment]
 type = "multi_node"
-num_train_nodes = 24
+num_train_nodes = 8
 num_infer_replicas = 1
 
 [weight_broadcast]
@@ -31,9 +33,6 @@ dist_timeout_seconds = 14400
 [trainer.model]
 # Ring CP. 262144 / 8 = 32k tokens per rank.
 cp = 8
-# HSDP: 3 replicas of 8 nodes. Parameters and gradients shard within a replica, and the replicas
-# all-reduce gradients once per step instead of running FSDP collectives over all 24 nodes.
-dp_replicate = 3
 offload = "none"
 ac_offloading = "None"
 
@@ -48,13 +47,13 @@ type = "mxfp8"
 
 # --- Orchestrator ---
 
-# Prefill's GPU cache limits the rollouts in flight, not decode. 13 prefill nodes keep about
-# 1.4-1.6B prompt tokens cached: 13,000-16,000 rollouts at ~113k tokens ran cleanly, and above
-# ~220 rollouts per prefill GPU the prefill cache hit rate collapsed.
+# Prefill's GPU cache limits the rollouts in flight, not decode. At 13 prefill nodes, 13,000-16,000
+# rollouts at ~113k tokens ran cleanly (about 1,000-1,200 per prefill node), and above ~220 rollouts
+# per prefill GPU the prefill cache hit rate collapsed. These values scale that to 4 prefill nodes.
 [orchestrator.concurrency]
-initial_inflight = 13000
-min_inflight = 10000
-max_inflight = 22000
+initial_inflight = 4000
+min_inflight = 3000
+max_inflight = 6800
 
 # --- Inference: P/D with bidirectional KV transfer. Each turn's prefill reads the previous turn's KV
 # back from decode over NIXL and computes only the new tokens ---
@@ -62,9 +61,9 @@ max_inflight = 22000
 [inference.deployment]
 type = "disaggregated"
 prefill_nodes_per_replica = 1
-num_prefill_replicas = 13
+num_prefill_replicas = 4
 decode_nodes_per_replica = 1
-num_decode_replicas = 20
+num_decode_replicas = 7
 
 [inference.deployment.bidirectional_kv_transfer]
 decode_blocks_ttl_s = 480
