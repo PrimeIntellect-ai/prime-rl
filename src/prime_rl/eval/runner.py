@@ -215,8 +215,15 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        for episode in restored:
-            await self.land(restored_head(episode), pending)
+        if isinstance(restored, list):
+            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
+            restored.reverse()
+            while restored:
+                await self.land(restored_head(restored.pop()), pending)
+        else:
+            for episode in restored:
+                await self.land(restored_head(episode), pending)
+        del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
 
