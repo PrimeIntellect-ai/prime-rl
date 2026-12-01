@@ -13,6 +13,8 @@ from prime_rl.trainer.ckpt import setup_model_files
 from prime_rl.trainer.model import get_model
 from prime_rl.trainer.models.qwen3_5 import ClefFlashForJointSchema, Qwen3_5ForCausalLM, Qwen3_5ForSlotDecision
 from prime_rl.trainer.models.qwen3_5.modeling_qwen3_5_slot import get_n_slots
+from prime_rl.trainer.sft.system_one.slot_lm import SlotLMStrategy
+from prime_rl.trainer.sft.system_one.strategies import get_system_one_strategy_cls
 from tests.unit.train.models.qwen3_5.clef_flash_release import JOINT_HEAD_CONFIG, tiny_config, tokenizer
 
 SERVED = {"attention": {"full_attention": "block_bidirectional", "linear_attention": "causal"}, "readout": "slot_lm"}
@@ -34,13 +36,17 @@ def test_modeling_overrides_select_the_class(tmp_path):
     model = get_model(config)
     assert type(model) is Qwen3_5ForSlotDecision
     assert model.config.modeling_overrides == OVERRIDES and get_n_slots(model.config) == 256
-    # No rename and no tensors of its own: the checkpoint stays a stock Qwen3.5 one
-    assert model.config.architectures == ["Qwen3_5ForConditionalGeneration"]
+    # Renamed in memory, as vLLM main does; no tensors of its own, so the checkpoint stays a stock Qwen3.5 one
+    assert model.config.architectures == ["Qwen3_5ForSlotDecision"]
+    assert get_system_one_strategy_cls(model.config) is SlotLMStrategy
     stock = get_model(write_config(tmp_path / "stock"))
     assert type(stock) is Qwen3_5ForCausalLM and model.state_dict().keys() == stock.state_dict().keys()
 
     files = setup_model_files(config, tokenizer(), None)
     assert files.selection == (Qwen3_5ForSlotDecision, OVERRIDES) and files.config.modeling_overrides == OVERRIDES
+    assert get_system_one_strategy_cls(files.config) is SlotLMStrategy
+    assert files.saved_config.architectures == ["Qwen3_5ForConditionalGeneration"]
+    assert files.saved_config.modeling_overrides == OVERRIDES
 
 
 def test_only_a_stock_config_with_the_key_selects_the_class(tmp_path):

@@ -37,7 +37,7 @@ from prime_rl.configs.shared import ResumeConfig
 from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
 from prime_rl.trainer.data import with_workers
 from prime_rl.trainer.lora import has_lora_layers
-from prime_rl.trainer.model import ExtraConfigSelection, select_by_extra_config
+from prime_rl.trainer.model import ExtraConfigSelection, apply_extra_config, select_by_extra_config, stock_config
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -73,11 +73,16 @@ class ModelFiles:
     generation_config: GenerationConfig | None
     selection: ExtraConfigSelection | None = None
     """The class an extra config file next to config.json or one of its keys selects, with the file's content or the
-    key's value, if any."""
+    key's value, if any. ``config`` is then rewritten for it (``apply_extra_config``)."""
+
+    @property
+    def saved_config(self) -> PretrainedConfig:
+        """``config`` as config.json stores it."""
+        return self.config if self.selection is None else stock_config(self.config, self.selection.cls)
 
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "config.json").write_text(self.config.to_json_string(use_diff=False))
+        (directory / "config.json").write_text(self.saved_config.to_json_string(use_diff=False))
         if self.generation_config is not None:
             self.generation_config.to_json_file(directory / "generation_config.json")
         # The processor saves its own tokenizer, which the configured one (pad token, chat template) overrides.
@@ -142,6 +147,8 @@ def setup_model_files(
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
     selection = select_by_extra_config(model_config.to_dict(), config.name)
+    if selection is not None:
+        apply_extra_config(model_config, selection)
     return ModelFiles(model_config, tokenizer, processor, generation_config, selection)
 
 
@@ -737,7 +744,7 @@ class CheckpointManager:
         ckpt_path = path if path is not None else self.get_ckpt_path(step)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
-        check_model_config(self.model_files.config, ckpt_path.parent)
+        check_model_config(self.model_files.saved_config, ckpt_path.parent)
         self.load_from_path(ckpt_path, model, optimizers, progress, dataloader)
         if progress is not None and progress.step != step:
             raise RuntimeError(

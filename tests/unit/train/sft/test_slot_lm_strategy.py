@@ -11,7 +11,7 @@ from datasets import Dataset
 from torch import nn
 
 from prime_rl.configs.sft import SystemOneColumnsConfig
-from prime_rl.trainer.model import ExtraConfigSelection
+from prime_rl.trainer.model import ExtraConfigSelection, apply_extra_config
 from prime_rl.trainer.models.qwen3_5 import Qwen3_5ForSlotDecision
 from prime_rl.trainer.sft.system_one import slot_lm
 from prime_rl.trainer.sft.system_one.data import RenderedRequest, SystemOneSource, render_sample
@@ -191,8 +191,10 @@ def test_option_logits_are_the_lm_heads_for_the_slots_of_the_options(strategy):
 
 
 def test_a_slot_checkpoint_finds_the_strategy():
-    selection = ExtraConfigSelection(Qwen3_5ForSlotDecision, MODELING_OVERRIDES)
-    assert get_system_one_strategy_cls(slot_config(), selection) is SlotLMStrategy
+    # Selection rewrites the stock config.json in memory to the class's name
+    config = slot_config()
+    apply_extra_config(config, ExtraConfigSelection(Qwen3_5ForSlotDecision, MODELING_OVERRIDES))
+    assert get_system_one_strategy_cls(config) is SlotLMStrategy
 
 
 def test_renders_what_vllm_renders(strategy):

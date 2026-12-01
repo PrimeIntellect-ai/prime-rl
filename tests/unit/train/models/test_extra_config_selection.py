@@ -83,13 +83,16 @@ def test_the_extra_config_file_selects_the_class(tmp_path, monkeypatch):
     write_stub(tmp_path / "stub")
     model = get_model(model_config(tmp_path / "stub"))
     assert type(model) is HeadStub and model.head.weight.shape == (3, 16)
-    assert getattr(model.config, EXTRA_CONFIG_ATTR) == EXTRA_CONFIG
-    # No rename: the config keeps the stock architecture
-    assert model.config.architectures == ["Qwen3ForCausalLM"]
+    # Rewritten in memory, as vLLM does
+    assert getattr(model.config, EXTRA_CONFIG_ATTR) == EXTRA_CONFIG and model.config.architectures == ["HeadStub"]
 
     files = setup_model_files(model_config(tmp_path / "stub"), AutoTokenizer.from_pretrained(tmp_path / "stub"), None)
     assert files.selection == (HeadStub, EXTRA_CONFIG)
-    assert files.config.architectures == ["Qwen3ForCausalLM"] and not hasattr(files.config, EXTRA_CONFIG_ATTR)
+    assert files.config.architectures == ["HeadStub"] and getattr(files.config, EXTRA_CONFIG_ATTR) == EXTRA_CONFIG
+    saved = files.saved_config
+    assert saved.architectures == ["Qwen3ForCausalLM"] and not hasattr(saved, EXTRA_CONFIG_ATTR)
+    # saved_config is a copy
+    assert files.config.architectures == ["HeadStub"] and hasattr(files.config, EXTRA_CONFIG_ATTR)
 
     write_stub(tmp_path / "stock", extra_config=None)
     assert type(get_model(model_config(tmp_path / "stock"))) is Qwen3ForCausalLM
@@ -107,12 +110,15 @@ def test_a_config_key_selects_the_class(tmp_path, monkeypatch):
     write_config_key(tmp_path / "stub")
     model = get_model(model_config(tmp_path / "stub"))
     assert type(model) is KeyStub and getattr(model.config, EXTRA_CONFIG_KEY) == KEY_VALUE
-    # No rename: the config keeps the stock architecture
-    assert model.config.architectures == ["Qwen3ForCausalLM"]
+    # Renamed in memory, as vLLM main does for a key
+    assert model.config.architectures == ["KeyStub"]
 
     files = setup_model_files(model_config(tmp_path / "stub"), AutoTokenizer.from_pretrained(tmp_path / "stub"), None)
     assert files.selection == (KeyStub, KEY_VALUE)
-    assert files.config.architectures == ["Qwen3ForCausalLM"] and getattr(files.config, EXTRA_CONFIG_KEY) == KEY_VALUE
+    assert files.config.architectures == ["KeyStub"] and getattr(files.config, EXTRA_CONFIG_KEY) == KEY_VALUE
+    # The key stays in the stored config.json
+    saved = files.saved_config
+    assert saved.architectures == ["Qwen3ForCausalLM"] and getattr(saved, EXTRA_CONFIG_KEY) == KEY_VALUE
 
     # Any value but null selects the class, which checks the value itself
     write_config_key(tmp_path / "stub", {})

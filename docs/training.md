@@ -412,7 +412,7 @@ soft_label  {"team": {"technical": 0.75, "billing": 0.25}}
 
 With several data ranks, validation stops when one rank runs out of packed rows, so some validation records can go unscored.
 
-**Writing a strategy.** A decision model is a prime-rl model class, registered like any other, and a `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`), registered in `SYSTEM_ONE_STRATEGIES` (`src/prime_rl/trainer/sft/system_one/strategies.py`) under the first architecture name in the checkpoint's `config.json`, or under its class's name if the class is [selected by an extra config file or a config.json key](development.md#selecting-a-model-class-by-an-extra-config-file). The readout is a head of the class's own, whose weights the class holds, or a head it already has, such as the LM head read at the option tokens. The trainer builds the strategy once, as `MyStrategy(tokenizer, model.config)`. A strategy that reads images has `modalities = frozenset({"image"})` and gets the model's processor as a third argument with `[model.vlm]`; for a request with images it also returns `mm_kwargs` (their inputs to the model's forward) and `mm_token_type_ids` (1 at their tokens, else 0). `load_image` (`src/prime_rl/trainer/sft/system_one/images.py`) loads an image as vLLM does.
+**Writing a strategy.** A decision model is a prime-rl model class, registered like any other, and a `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`), registered in `SYSTEM_ONE_STRATEGIES` (`src/prime_rl/trainer/sft/system_one/strategies.py`) under the model's first architecture name: the first entry of `config.json`'s `architectures`, or the class's name for a class [selected by an extra config file or a config.json key](development.md#selecting-a-model-class-by-an-extra-config-file), which rewrites `architectures` in memory as vLLM does. The readout is a head of the class's own, whose weights the class holds, or a head it already has, such as the LM head read at the option tokens. The trainer builds the strategy once, as `MyStrategy(tokenizer, model.config)`. A strategy that reads images has `modalities = frozenset({"image"})` and gets the model's processor as a third argument with `[model.vlm]`; for a request with images it also returns `mm_kwargs` (their inputs to the model's forward) and `mm_token_type_ids` (1 at their tokens, else 0). `load_image` (`src/prime_rl/trainer/sft/system_one/images.py`) loads an image as vLLM does.
 
 - `render_request(request, max_tokens)` returns the request's tokens, attention segments (`seq_lens`), the token spans each question is read from (`read_spans`) and optionally each question's option order and each segment's prefix length (`prefix_lens`, for a model with [two-block attention](advanced.md#two-block-attention)), or `None` to skip the record. It never sees labels and must be deterministic. It may shorten its own content to fit `max_tokens`; a longer rendering is skipped.
 - `option_logits(model, hidden_states, input_ids, questions)` runs once per micro-batch inside the forward, on the packed row's final hidden states. Each `ReadQuestion` gives its option order, its reads and its record's span in row positions. It returns one 1-D tensor: each question's option logits in turn.
@@ -445,19 +445,17 @@ class MyStrategy(SystemOneStrategy):
         return torch.cat([row[: len(question.options)] for row, question in zip(logits, questions)])
 ```
 
-**Scoring outside the trainer.** `model` is built from `model_name` by `setup_model` (`src/prime_rl/trainer/model.py`), as in the trainer:
+**Scoring outside the trainer.** `model` is built by `setup_model` (`src/prime_rl/trainer/model.py`), as in the trainer:
 
 ```python
-from prime_rl.trainer.model import forward, select_by_extra_config
+from prime_rl.trainer.model import forward
 from prime_rl.trainer.sft.system_one.data import render_sample
 from prime_rl.trainer.sft.system_one.loss import build_decision_loss_inputs, build_prefix_lens, checked_option_logits
 from prime_rl.trainer.sft.system_one.record import parse_record
 from prime_rl.trainer.sft.system_one.strategies import get_system_one_strategy_cls
 
-# As the trainer does, a class selected by an extra config file or key (e.g. Clef-Flash) finds its strategy by its name
-selection = select_by_extra_config(model.config.to_dict(), model_name)
 # With [model.vlm], a strategy that reads images takes the model's processor as a third argument
-strategy = get_system_one_strategy_cls(model.config, selection)(tokenizer, model.config)
+strategy = get_system_one_strategy_cls(model.config)(tokenizer, model.config)
 source = data_config.source[0]  # the source the row is from
 request, _ = parse_record(row, source.columns, source.name, source.split)
 sample = render_sample(strategy, request, data_config.seq_len)  # None when skipped

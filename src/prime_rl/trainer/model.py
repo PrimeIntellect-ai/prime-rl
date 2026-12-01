@@ -8,6 +8,7 @@ import sys
 import time
 import types
 from collections.abc import Callable, Iterator, Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
@@ -377,6 +378,23 @@ class ExtraConfigSelection(NamedTuple):
     content: Any
 
 
+def apply_extra_config(config: PretrainedConfig, selection: ExtraConfigSelection) -> None:
+    """Rewrite ``config`` in memory as vLLM does: the selected class as its architecture, a file's content on it."""
+    config.architectures = [selection.cls.__name__]
+    # The config already holds a key's value
+    if selection.cls.extra_config_file is not None:
+        setattr(config, selection.cls.extra_config_attr, selection.content)
+
+
+def stock_config(config: PretrainedConfig, cls: type[PreTrainedModelPrimeRL]) -> PretrainedConfig:
+    """A copy of ``config``, rewritten for ``cls``, as its config.json stores it."""
+    config = deepcopy(config)
+    config.architectures = [cls.stock_architecture]
+    if cls.extra_config_file is not None:
+        vars(config).pop(cls.extra_config_attr)
+    return config
+
+
 def select_by_extra_config(config_dict: Mapping[str, Any], model_name: str) -> ExtraConfigSelection | None:
     """The listed class that the config.json of ``model_name`` (``config_dict``) selects, by an extra config file next
     to it or by one of its keys that is not null, with the file's content or the key's value, or None."""
@@ -484,9 +502,8 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
             target_config.layer_types = target_config.layer_types[:num_hidden_layers]
 
     selection = select_by_extra_config(model_config.to_dict(), config.name)
-    # The config already holds a key's value
-    if selection is not None and selection.cls.extra_config_file is not None:
-        setattr(model_config, selection.cls.extra_config_attr, selection.content)
+    if selection is not None:
+        apply_extra_config(model_config, selection)
 
     custom_vlm_cls = get_custom_vlm_cls(model_config)
     if custom_vlm_cls is None and not supports_custom_impl(model_config):

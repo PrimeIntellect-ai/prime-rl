@@ -13,7 +13,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from prime_rl.configs.sft import SystemOneColumnsConfig
-from prime_rl.trainer.model import ExtraConfigSelection
+from prime_rl.trainer.model import ExtraConfigSelection, apply_extra_config
 from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import ClefFlashForJointSchema
 from prime_rl.trainer.sft.system_one import next_token
 from prime_rl.trainer.sft.system_one.clef_flash import ClefFlashStrategy
@@ -170,9 +170,10 @@ def test_option_logits_are_the_lm_heads_at_the_last_token_of_each_prompt(strateg
 
 def test_a_stock_qwen3_5_checkpoint_finds_the_strategy():
     assert get_system_one_strategy_cls(tiny_config()) is NextTokenStrategy
-    # A Clef-Flash release has the same config.json: its strategy is found by the selected class's name
-    selection = ExtraConfigSelection(ClefFlashForJointSchema, {})
-    assert get_system_one_strategy_cls(tiny_config(), selection) is ClefFlashStrategy
+    # A Clef-Flash release has the same config.json, which selection rewrites in memory to the class's name
+    config = tiny_config()
+    apply_extra_config(config, ExtraConfigSelection(ClefFlashForJointSchema, {}))
+    assert get_system_one_strategy_cls(config) is ClefFlashStrategy
     # As in vLLM, a text-only checkpoint has no strategy
     with pytest.raises(ValueError, match=r"architectures \['Qwen3_5ForCausalLM'\] do not start with one"):
         get_system_one_strategy_cls(PretrainedConfig(architectures=["Qwen3_5ForCausalLM"]))
