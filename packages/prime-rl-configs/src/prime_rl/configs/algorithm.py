@@ -233,6 +233,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     loss_aggregation: Literal["token", "prompt"] = "token"
     """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
 
+    mask_truncated: bool = False
+    """Overlong filtering (DAPO): a rollout with ``Trace.is_truncated`` gets zero advantage, so the rl loss drops it, and the group baseline (and ``T_q`` under ``prompt`` aggregation) is taken over the remaining rollouts only. A group whose every rollout is truncated trains nothing."""
+
 
 class EchoAlgoConfig(GRPOAlgoConfig):
     type: Literal["echo"] = "echo"  # type: ignore[assignment]

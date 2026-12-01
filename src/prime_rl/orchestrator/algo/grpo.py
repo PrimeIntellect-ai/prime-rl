@@ -67,6 +67,7 @@ class GRPOAlgorithm(Algorithm):
         self.length_penalty = config.length_penalty
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
+        self.mask_truncated = config.mask_truncated
 
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
@@ -119,13 +120,18 @@ class GRPOAlgorithm(Algorithm):
             )
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty
-        baseline = shaped_rewards.mean()
-        if self.length_weighted_baseline:
-            lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
-            baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
-        num_tokens = sum(trace.trainable_tokens for trace in traces)
+        kept = torch.tensor([not (self.mask_truncated and trace.is_truncated) for trace in traces], dtype=torch.bool)
+        baseline = 0.0
+        if kept.any():
+            kept_rewards = shaped_rewards[kept]
+            baseline = kept_rewards.mean().item()
+            if self.length_weighted_baseline:
+                lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)[kept]
+                baseline = ((lengths * kept_rewards).sum() / lengths.sum()).item()
+        for trace, shaped_reward, keep in zip(traces, shaped_rewards.tolist(), kept.tolist(), strict=True):
+            # A masked rollout's baseline is its own reward: zero advantage, so pruning drops it from the rl loss.
+            assign_reward_advantage(trace, shaped_reward, baseline if keep else shaped_reward)
+        num_tokens = sum(trace.trainable_tokens for trace, keep in zip(traces, kept.tolist(), strict=True) if keep)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
             # rl loss by the sum of rl weights, i.e. the number of groups.

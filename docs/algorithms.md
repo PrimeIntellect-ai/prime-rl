@@ -411,6 +411,14 @@ skip_stop_conditions = ["max_turn_tokens"]
 
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
+**Overlong filtering** (`mask_truncated = true` on `grpo` and `echo`; DAPO, [arXiv:2503.14476](https://arxiv.org/abs/2503.14476)) takes truncated rollouts (`Trace.is_truncated`, e.g. cut at `max_completion_tokens`) out of the `rl` loss instead of training on whatever reward they got. Each one gets zero advantage, so the orchestrator's zero-advantage pruning drops it. The group baseline, plain or length-weighted, is the mean over the rollouts that remain, and under `loss_aggregation = "prompt"` so is $T_q$. A group whose every rollout is truncated trains nothing. The length penalty still sees the whole group. Compare `scoring.skip.truncated` on the env, which gives truncated rollouts a fixed reward and keeps them in the loss.
+
+```toml
+[orchestrator.train.algo]
+type = "grpo"
+mask_truncated = true
+```
+
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.
 
 **Prompt-mean loss aggregation** (`loss_aggregation = "prompt"` on `grpo` and `echo`; default `"token"`). By default every `rl` token in the batch weighs the same, so prompts whose groups produce long trajectories dominate the gradient. With `"prompt"`, the loss is MiMo-V2.6's prompt-mean (Eq. 1): the mean over prompt groups $q$ of $\frac{1}{T_q}\sum_{t \in q} \mathcal{L}_{rl,t}$, where $T_q$ is the group's total trainable tokens. MiMo uses it to keep response length from growing too fast. `score_group` gives each trainable token of the group the `rl` weight $1/T_q$, so each group's weights sum to 1 and $N_{rl}$ (the summed weights) is the number of groups in the step. Zero-advantage tokens are still dropped from the `rl` component, so a group with a zero-advantage rollout keeps less than its full weight of 1. All envs with an `rl` loss in a run must use the same `loss_aggregation`.
