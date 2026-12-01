@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -570,11 +571,13 @@ struct MuonAccumulateSpan {
   bool grad_bfloat16;
   bool first;
   float mu;
+  // With a pointer, the squared norm of the new sum is added to it.
+  double* squared_norm;
   int64_t begin;
   int64_t end;
 };
 
-void muon_accumulate_span(
+double muon_accumulate_span(
     const MuonAccumulateSpan& span,
     int64_t begin,
     int64_t end,
@@ -592,6 +595,10 @@ void muon_accumulate_span(
   // The step's first gradient also applies the momentum decay.
   const Vec decay_vec(span.first ? span.mu : 1.0f);
   const Vec gradient_scale_vec(gradient_scale);
+  // Squares sum in FP32 over runs of up to 4K elements and the runs in FP64, as in squared_norm.
+  Vec norm0(0.0f);
+  Vec norm1(0.0f);
+  double norm = 0.0;
 
   auto block = [&](int64_t i, int64_t count) {
     const int64_t count0 = std::min<int64_t>(count, Vec::size());
@@ -614,17 +621,36 @@ void muon_accumulate_span(
       grad0 = grad0 + sum0;
       grad1 = grad1 + sum1;
     }
-    at::vec::convert_from_float<at::BFloat16>(grad0, grad1).store(gradient_sum + i, count);
+    const BVec sum = at::vec::convert_from_float<at::BFloat16>(grad0, grad1);
+    sum.store(gradient_sum + i, count);
+    if (span.squared_norm != nullptr) {
+      auto [rounded0, rounded1] = at::vec::convert_to_float<at::BFloat16>(sum);
+      norm0 = norm0 + rounded0 * rounded0;
+      norm1 = norm1 + rounded1 * rounded1;
+    }
+  };
+  auto flush = [&]() {
+    norm += at::vec::vec_reduce_all<float>([](Vec& a, Vec& b) { return a + b; }, norm0 + norm1);
+    norm0 = Vec(0.0f);
+    norm1 = Vec(0.0f);
   };
 
   constexpr int64_t block_size = 2 * Vec::size();
+  constexpr int64_t run_size = 4 * 1024;
   int64_t i = 0;
   for (; i + block_size <= size; i += block_size) {
     block(i, block_size);
+    if (span.squared_norm != nullptr && (i + block_size) % run_size == 0) {
+      flush();
+    }
   }
   if (i < size) {
     block(i, size - i);
   }
+  if (span.squared_norm != nullptr) {
+    flush();
+  }
+  return norm;
 }
 
 void muon_accumulate_multi_(
@@ -634,12 +660,21 @@ void muon_accumulate_multi_(
     const std::vector<bool>& first,
     const std::vector<double>& mus,
     double gradient_scale,
-    bool update_momentum) {
+    bool update_momentum,
+    const c10::optional<torch::Tensor>& squared_norms) {
   const auto count = momentums.size();
   TORCH_CHECK(gradient_sums.size() == count, "gradient_sums and momentums must have the same length");
   TORCH_CHECK(grads.size() == count, "grads and momentums must have the same length");
   TORCH_CHECK(first.size() == count, "first and momentums must have the same length");
   TORCH_CHECK(mus.size() == count, "mus and momentums must have the same length");
+  double* norm_data = nullptr;
+  if (squared_norms.has_value()) {
+    TORCH_CHECK(squared_norms->device().is_cpu(), "squared_norms must be on CPU");
+    TORCH_CHECK(squared_norms->scalar_type() == torch::kFloat64, "squared_norms must be float64");
+    TORCH_CHECK(squared_norms->is_contiguous(), "squared_norms must be contiguous");
+    TORCH_CHECK(squared_norms->numel() == static_cast<int64_t>(count), "squared_norms needs one value per tensor");
+    norm_data = squared_norms->data_ptr<double>();
+  }
 
   std::vector<MuonAccumulateSpan> spans;
   spans.reserve(count);
@@ -660,6 +695,7 @@ void muon_accumulate_multi_(
         grads[i].scalar_type() == torch::kBFloat16,
         first[i],
         static_cast<float>(mus[i]),
+        norm_data == nullptr ? nullptr : norm_data + i,
         total_numel,
         total_numel + numel,
     });
@@ -667,6 +703,7 @@ void muon_accumulate_multi_(
   }
 
   const float gradient_scale_value = static_cast<float>(gradient_scale);
+  std::mutex norm_mutex;
   constexpr int64_t grain_size = 32 * 1024;
   at::parallel_for(0, total_numel, grain_size, [&](int64_t begin, int64_t end) {
     auto span_it = std::upper_bound(
@@ -678,7 +715,11 @@ void muon_accumulate_multi_(
       TORCH_INTERNAL_ASSERT(span_it != spans.end());
       const int64_t span_begin = begin - span_it->begin;
       const int64_t span_end = std::min(end, span_it->end) - span_it->begin;
-      muon_accumulate_span(*span_it, span_begin, span_end, gradient_scale_value, update_momentum);
+      const double norm = muon_accumulate_span(*span_it, span_begin, span_end, gradient_scale_value, update_momentum);
+      if (span_it->squared_norm != nullptr) {
+        std::lock_guard<std::mutex> lock(norm_mutex);
+        *span_it->squared_norm += norm;
+      }
       begin = std::min(end, span_it->end);
       ++span_it;
     }
@@ -744,19 +785,51 @@ void muon_update_input_(
   });
 }
 
-void muon_apply_(torch::Tensor& param, const torch::Tensor& delta, double decay) {
+void muon_apply_(
+    torch::Tensor& param,
+    const torch::Tensor& delta,
+    const c10::optional<torch::Tensor>& compute,
+    double decay) {
   check_tensor(param, "param");
   TORCH_CHECK(delta.device().is_cpu(), "delta must be on CPU");
   TORCH_CHECK(delta.scalar_type() == torch::kBFloat16, "delta must be bfloat16");
   TORCH_CHECK(delta.is_contiguous(), "delta must be contiguous");
   TORCH_CHECK(param.numel() == delta.numel(), "delta shape must match param shape");
+  at::BFloat16* compute_data = nullptr;
+  if (compute.has_value()) {
+    TORCH_CHECK(compute->device().is_cpu(), "compute must be on CPU");
+    TORCH_CHECK(compute->scalar_type() == torch::kBFloat16, "compute must be bfloat16");
+    TORCH_CHECK(compute->is_contiguous(), "compute must be contiguous");
+    TORCH_CHECK(compute->numel() == param.numel(), "compute shape must match param shape");
+    compute_data = compute->data_ptr<at::BFloat16>();
+  }
 
+  using Vec = at::vec::Vectorized<float>;
+  using BVec = at::vec::Vectorized<at::BFloat16>;
   float* param_data = param.data_ptr<float>();
+  // compute may alias delta: each block of delta is read before the block of compute is written.
   const at::BFloat16* delta_data = delta.const_data_ptr<at::BFloat16>();
-  const float decay_value = static_cast<float>(decay);
-  at::parallel_for(0, param.numel(), 32 * 1024, [&](int64_t begin, int64_t end) {
-    for (int64_t i = begin; i < end; ++i) {
-      param_data[i] = param_data[i] * decay_value + static_cast<float>(delta_data[i]);
+  const Vec decay_vec(static_cast<float>(decay));
+
+  auto block = [&](int64_t i, int64_t count) {
+    const int64_t count0 = std::min<int64_t>(count, Vec::size());
+    const int64_t count1 = count - count0;
+    auto [delta0, delta1] = at::vec::convert_to_float<at::BFloat16>(BVec::loadu(delta_data + i, count));
+    const Vec param0 = Vec::loadu(param_data + i, count0) * decay_vec + delta0;
+    const Vec param1 = Vec::loadu(param_data + i + Vec::size(), count1) * decay_vec + delta1;
+    param0.store(param_data + i, count0);
+    param1.store(param_data + i + Vec::size(), count1);
+    if (compute_data != nullptr) {
+      at::vec::convert_from_float<at::BFloat16>(param0, param1).store(compute_data + i, count);
+    }
+  };
+
+  constexpr int64_t block_size = 2 * Vec::size();
+  const int64_t numel = param.numel();
+  at::parallel_for(0, (numel + block_size - 1) / block_size, 1024, [&](int64_t begin, int64_t end) {
+    for (int64_t block_index = begin; block_index < end; ++block_index) {
+      const int64_t i = block_index * block_size;
+      block(i, std::min(block_size, numel - i));
     }
   });
 }
@@ -811,6 +884,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def(
       "muon_apply_",
       &muon_apply_,
-      "Apply decoupled weight decay and a BF16 Muon update to FP32 parameters",
+      "Apply decoupled weight decay and a BF16 Muon update to FP32 parameters, optionally writing their BF16 copy",
       pybind11::call_guard<pybind11::gil_scoped_release>());
 }

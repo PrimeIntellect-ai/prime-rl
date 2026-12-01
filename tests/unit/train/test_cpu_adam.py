@@ -254,6 +254,7 @@ def test_native_cpu_muon_kernels_match_python_reference():
         expected_momentums = [momentum.clone() for momentum in momentums]
         sums = [torch.empty(shape, dtype=torch.bfloat16) for shape in shapes]
         expected_sums = [torch.zeros(shape) for shape in shapes]
+        squared_norms = torch.zeros(len(shapes), dtype=torch.float64)
         for micro_step in range(3):
             grads = [torch.randn(shape).to(dtype) for shape, dtype in zip(shapes, gradient_dtypes)]
             muon_accumulate_multi_(
@@ -264,6 +265,7 @@ def test_native_cpu_muon_kernels_match_python_reference():
                 mus,
                 gradient_scale=0.37,
                 update_momentum=update_momentum,
+                squared_norms=squared_norms if micro_step == 2 else None,
             )
             for index, (grad, mu) in enumerate(zip(grads, mus)):
                 if update_momentum:
@@ -273,6 +275,10 @@ def test_native_cpu_muon_kernels_match_python_reference():
                 expected_sums[index] = (previous + grad.float()).bfloat16()
         for actual, expected in zip(momentums + sums, expected_momentums + expected_sums):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        expected_norms = torch.tensor(
+            [total.double().square().sum().item() for total in expected_sums], dtype=torch.float64
+        )
+        torch.testing.assert_close(squared_norms, expected_norms, rtol=1e-6, atol=0)
 
     for nesterov in (True, False):
         for decay, correction in ((1.0, 0.0), (1.0, -0.2), (0.95, 0.37)):
@@ -294,11 +300,15 @@ def test_native_cpu_muon_kernels_match_python_reference():
             torch.testing.assert_close(momentum, expected_momentum, rtol=0, atol=0)
             torch.testing.assert_close(update, expected_update.bfloat16(), rtol=0, atol=0)
 
-    param = torch.randn(1000)
-    delta = torch.randn(1000).bfloat16()
-    expected = param * 0.75 + delta.float()
-    muon_apply_(param, delta, decay=0.75)
-    torch.testing.assert_close(param, expected, rtol=0, atol=0)
+    for write_compute in (False, True):
+        param = torch.randn(1000)
+        delta = torch.randn(1000).bfloat16()
+        expected = param * 0.75 + delta.float()
+        # The BF16 copy may overwrite the update it was computed from.
+        muon_apply_(param, delta, decay=0.75, compute=delta if write_compute else None)
+        torch.testing.assert_close(param, expected, rtol=0, atol=0)
+        if write_compute:
+            torch.testing.assert_close(delta, expected.bfloat16(), rtol=0, atol=0)
 
     # One thread sums a long range in one call, where FP32 accumulation alone would drift.
     tensors = [torch.randn(20_000_003).bfloat16(), torch.randn(1025, 67), torch.randn(17).bfloat16()]

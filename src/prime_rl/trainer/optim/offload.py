@@ -23,7 +23,8 @@ from prime_rl.trainer.optim.cpu_adam import muon_accumulate_multi_ as native_muo
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.cpu_adam import sign_sgd_step as native_cpu_sign_sgd_step
 from prime_rl.trainer.optim.cpu_adam import squared_norm as native_squared_norm
-from prime_rl.trainer.optim.offload_muon import PinnedStagingRing, step_offloaded_muon
+from prime_rl.trainer.optim.offload_muon import OffloadedMuon
+from prime_rl.trainer.optim.offload_muon import timings as muon_timings
 from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.utils import empty_pinned
 from prime_rl.utils.logger import get_logger
@@ -36,6 +37,8 @@ class _CPUGradientBuffer:
     accumulator: torch.Tensor
     momentum: torch.Tensor | None = None
     mu: float = 0.0
+    # The squared norm of the complete sum, from its final-backward accumulation; None until then this step.
+    final_squared_norm: float | None = None
     initialized: bool = False
     pending: bool = False
     pending_step: int = -1
@@ -106,10 +109,19 @@ class GradientOffloadManager:
         compute_dtypes: dict[int, torch.dtype],
         supports_overlap: bool = True,
         momentum_targets: dict[int, tuple[torch.Tensor, float]] | None = None,
+        param_ready_callback: Callable[[int], None] | None = None,
+        progress_callback: Callable[[int | None], None] | None = None,
+        num_threads: int | None = None,
     ):
         momentum_targets = momentum_targets or {}
         self._chunks = chunks
         self._supports_overlap = supports_overlap
+        # Called with each parameter's id once its final-backward gradient is accumulated. The optimizer it serves
+        # steps during backward but corrects for clipping afterwards, so clipping stays allowed.
+        self._param_ready_callback = param_ready_callback
+        # Called on the backward thread with each parameter's id as the final backward offloads its gradient, in the
+        # backward's order, and with None at the end of the final backward.
+        self._progress_callback = progress_callback
         self._dp_replicate = dp_replicate
         self._chunk_ready_callback = chunk_ready_callback
         self._timeout_seconds = timeout_seconds
@@ -117,7 +129,7 @@ class GradientOffloadManager:
         self._timings: dict[str, float] = {}
         self._cuda_device = torch.cuda.current_device()
         # Read now: the dataloader's pin-memory thread later lowers torch's process-wide default to 1.
-        self._num_threads = torch.get_num_threads()
+        self._num_threads = num_threads or torch.get_num_threads()
         self._optimizer_param_ids = {id(param) for chunk in chunks for param in chunk}
         self._chunk_param_ids = [{id(param) for param in chunk} for chunk in chunks]
         self._chunk_by_param_id = {
@@ -432,6 +444,9 @@ class GradientOffloadManager:
             ]
             momentum_indices = [index for index, buffer in enumerate(buffers) if buffer.momentum is not None]
             if momentum_indices:
+                # A final-backward gradient completes its sum: the clipping norm takes the sum's squares from here.
+                final = any(batch[index].request.final_backward for index in momentum_indices)
+                squared_norms = torch.zeros(len(momentum_indices), dtype=torch.float64) if final else None
                 native_muon_accumulate_multi_(
                     [buffers[index].momentum for index in momentum_indices],
                     [buffers[index].accumulator for index in momentum_indices],
@@ -440,7 +455,12 @@ class GradientOffloadManager:
                     [buffers[index].mu for index in momentum_indices],
                     gradient_scale=self._accumulation_scale,
                     update_momentum=self._momentum_in_backward,
+                    squared_norms=squared_norms,
                 )
+                if final:
+                    for position, index in enumerate(momentum_indices):
+                        if batch[index].request.final_backward:
+                            buffers[index].final_squared_norm = squared_norms[position].item()
             bfloat16_indices = [
                 index
                 for index, (buffer, source) in enumerate(zip(buffers, sources))
@@ -514,6 +534,8 @@ class GradientOffloadManager:
             if not pending and chunk_idx not in self._scheduled_chunks:
                 self._scheduled_chunks.add(chunk_idx)
                 should_run = True
+        if self._param_ready_callback is not None:
+            self._param_ready_callback(param_id)
         if should_run:
             self._run_optimizer_chunk(chunk_idx)
 
@@ -611,6 +633,8 @@ class GradientOffloadManager:
                 )
             )
             param.grad = None
+            if self._progress_callback is not None and self._final_backward and self._overlap_optimizer:
+                self._progress_callback(param_id)
 
     def _offload_hook(self, param: torch.Tensor) -> None:
         if not isinstance(param, nn.Parameter):
@@ -636,6 +660,8 @@ class GradientOffloadManager:
             )
             self._backward_open = False
         self._transfer_requests.put(boundary)
+        if self._progress_callback is not None and boundary.final_backward:
+            self._progress_callback(None)
         if wait_for_copies:
             self.wait()
 
@@ -674,13 +700,16 @@ class GradientOffloadManager:
 
     @torch.no_grad()
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
-        if self._overlap_optimizer:
+        if self._overlap_optimizer and self._param_ready_callback is None:
             raise RuntimeError("Gradient clipping cannot run after optimizer-in-backward has started")
+        wait_start = time.perf_counter()
         self.wait()
         norm_start = time.perf_counter()
-        local_squared_norm = native_squared_norm(
-            [buffer.accumulator for buffer in self._buffers.values() if buffer.initialized]
-        )
+        self._timings["clip_wait"] = norm_start - wait_start
+        buffers = [buffer for buffer in self._buffers.values() if buffer.initialized]
+        local_squared_norm = sum(
+            buffer.final_squared_norm for buffer in buffers if buffer.final_squared_norm is not None
+        ) + native_squared_norm([buffer.accumulator for buffer in buffers if buffer.final_squared_norm is None])
         self._timings["clip_norm"] = time.perf_counter() - norm_start
         local_squared_norm *= self._gradient_scale**2
         total_norm = torch.tensor(local_squared_norm, dtype=torch.float32, device="cuda")
@@ -689,6 +718,11 @@ class GradientOffloadManager:
         clip_coefficient = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0).item()
         self._gradient_scale *= clip_coefficient
         return total_norm
+
+    def gradient(self, param_id: int) -> torch.Tensor | None:
+        """The parameter's accumulated gradient, or None without one this step; complete once it is ready."""
+        buffer = self._buffers[param_id]
+        return buffer.accumulator if buffer.initialized else None
 
     def load_cpu_chunk(self, chunk_idx: int, *, wait: bool = True) -> list[torch.Tensor | None]:
         if wait:
@@ -736,6 +770,7 @@ class GradientOffloadManager:
         self.wait()
         for buffer in self._buffers.values():
             buffer.initialized = False
+            buffer.final_squared_norm = None
             buffer.pending_generations.clear()
         self._gradient_scale = 1.0
         self._accumulation_scale = 1.0
@@ -793,9 +828,15 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._cuda_device = torch.cuda.current_device()
         self._chunk_groups = self._build_chunk_groups()
         self._adamw = isinstance(optimizer, AdamW)
-        # Muon's step communicates, so it runs at optimizer.step() on every rank instead of in backward.
+        # Muon's step communicates and needs whole matrices: it updates dion's batches in the same order on every
+        # rank, during the final backward as their gradients complete (see OffloadedMuon).
         self._muon = isinstance(optimizer, Muon)
-        self._muon_staging = PinnedStagingRing() if self._muon else None
+        self._muon_param_ids = {
+            id(param)
+            for group in optimizer.param_groups
+            if self._muon and group["algorithm"] == "muon"
+            for param in group["params"]
+        }
         get_logger().info(
             f"Loading native read-only-gradient multi-tensor CPU {'SignSGD' if isinstance(optimizer, SignSGD) else 'AdamW'} kernel"
         )
@@ -803,6 +844,20 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         # The synchronous step runs the kernels on this thread.
         set_cpu_kernel_threads(torch.get_num_threads())
         self._initialize_cpu_optimizer_state()
+        # With Muon, the gradient pipeline and the Muon step share the threads during the final backward: the
+        # kernels are memory-bound, and eight ranks per node saturate host memory with about eight threads each.
+        num_threads = max(1, torch.get_num_threads() // 2) if self._muon else torch.get_num_threads()
+        self._offloaded_muon = (
+            OffloadedMuon(
+                optimizer,
+                {param_id: master.model_param for param_id, master in master_weights.items()},
+                num_threads=num_threads,
+                # The first step also compiles dion's update functions.
+                timeout=5 * self._TIMEOUT_SECONDS,
+            )
+            if self._muon
+            else None
+        )
         self._gradient_manager = GradientOffloadManager(
             [[master_weights[id(param)].model_param for param in chunk] for chunk in self._chunks],
             dp_replicate,
@@ -810,12 +865,20 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             max_inflight_backwards=self._MAX_INFLIGHT_BACKWARDS,
             timeout_seconds=self._TIMEOUT_SECONDS,
             target_chunk_numel=self._TARGET_CPU_CHUNK_NUMEL,
-            chunk_ready_callback=self._step_cpu_chunk,
+            chunk_ready_callback=(lambda chunk_idx: None) if self._muon else self._step_cpu_chunk,
             gradient_dtypes={id(master.model_param): master.gradient_dtype for master in master_weights.values()},
             compute_dtypes={id(master.model_param): master.compute_dtype for master in master_weights.values()},
-            supports_overlap=not self._muon,
             momentum_targets=self._muon_momentum_targets() if self._muon else None,
+            param_ready_callback=self._muon_param_ready if self._muon else None,
+            progress_callback=self._muon_progress if self._muon else None,
+            num_threads=num_threads,
         )
+
+    def _muon_param_ready(self, param_id: int) -> None:
+        self._offloaded_muon.param_ready(param_id, self._gradient_manager)
+
+    def _muon_progress(self, param_id: int | None) -> None:
+        self._offloaded_muon.progress(param_id, self._gradient_manager)
 
     def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor, float]]:
         """Muon matrices accumulate their gradients straight into their momentum (see GradientOffloadManager)."""
@@ -978,6 +1041,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
     def step(self, closure=None):
         if closure is not None:
             raise ValueError("Optimizer closures are not supported with CPU optimizer offload")
+        if self._muon:
+            self._step_muon()
+            return
         if self._gradient_manager.optimizer_overlapped:
             drain_start = time.perf_counter()
             self._gradient_manager.wait_for_optimizer()
@@ -991,9 +1057,6 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             self.optimizer._opt_called = True
             self._initialized = True
             return
-        if self._muon:
-            self._step_muon()
-            return
         # Synchronous path (validation steps and checkpoint boundaries).
         gradients_by_chunk = [self._gradient_manager.load_cpu_chunk(i) for i in range(len(self._chunks))]
         for i in range(len(self._chunks)):
@@ -1006,6 +1069,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self.optimizer._opt_called = True
         self._initialized = True
 
+    @torch.no_grad()
     def _step_muon(self) -> None:
         drain_start = time.perf_counter()
         gradients = {}
@@ -1013,20 +1077,29 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             for param, gradient in zip(chunk, self._gradient_manager.load_cpu_chunk(i)):
                 if gradient is not None:
                     gradients[id(param)] = gradient
-        model_params = {param_id: master.model_param for param_id, master in self._master_weights.items()}
+        manager = self._gradient_manager
         step_start = time.perf_counter()
-        step_offloaded_muon(
-            self.optimizer,
-            model_params,
-            gradients,
-            self._muon_staging,
-            gradient_scale=self._gradient_manager.gradient_scale,
-            accumulation_scale=self._gradient_manager.accumulation_scale,
-            momentum_accumulated=self._gradient_manager.momentum_accumulated,
-        )
+        if manager.optimizer_overlapped:
+            manager.wait_for_optimizer()
+        if self._offloaded_muon.hidden:
+            self._offloaded_muon.finish_hidden(
+                gradients, gradient_scale=manager.gradient_scale, accumulation_scale=manager.accumulation_scale
+            )
+        else:
+            self._offloaded_muon.step(
+                gradients,
+                gradient_scale=manager.gradient_scale,
+                accumulation_scale=manager.accumulation_scale,
+                momentum_accumulated=manager.momentum_accumulated,
+            )
         upload_start = time.perf_counter()
-        self._upload_compute_weights()
-        timings = self._gradient_manager.consume_timings()
+        # The Muon step uploads its BF16 matrices; the rest are the small AdamW parameters.
+        for param_id, master in self._master_weights.items():
+            if param_id not in self._muon_param_ids or master.compute_dtype != torch.bfloat16:
+                master.model_param.to_local().copy_(master.cpu_tensor)
+        timings = manager.consume_timings()
+        timings.update(muon_timings)
+        muon_timings.clear()
         timings.update(
             drain=step_start - drain_start,
             muon_step=upload_start - step_start,
