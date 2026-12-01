@@ -28,7 +28,7 @@ prime-rl: Async RL Training at Scale
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
-- **Fully async RL.** Inference and training overlap with bounded staleness, and new weights reach inference over NCCL or RDMA ([ModelExpress](docs/model-express.md)).
+- **Fully async RL.** Fully asynchronous RL for high-throughput agentic training at scale.
 - **Scale.** FSDP2 and vLLM train 1T+ MoE models on 1000+ GPUs, with EP, CP and custom kernels. See [Scaling](docs/scaling.md).
 - **Low precision.** FP8, MXFP8 and NVFP4 in training and inference. See [Advanced](docs/advanced.md#low-precision-training).
 - **Agentic inference.** One router over all engines, with P/D disaggregation, wide-EP, spec dec and KV cache offload. See [Inference](docs/inference.md).
