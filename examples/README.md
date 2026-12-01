@@ -14,12 +14,9 @@ Walk-throughs for the core environments (baseline eval → optional SFT warmup �
 - [`wordle/`](basic/wordle/README.md) — multi-turn (~6-turn games)
 - [`hendrycks-sanity/`](basic/hendrycks-sanity/README.md) — single-turn math, long-running
 
-## extra/ — beyond the core loop
+## color-codeword/ — multimodal
 
-Examples that don't follow the basic eval → SFT → RL walk-through pattern:
-
-- [`dynamo/`](extra/dynamo/README.md) — five-step Qwen3 math training with external Dynamo inference and NCCL weight updates
-- [`vlm/`](extra/vlm/README.md) — Qwen3.5 / Qwen3.8 multi-node image RL and dense + MoE LoRA SFT
+- [`color-codeword/`](color-codeword/README.md) — Qwen3.5 / Qwen3.8 multi-node image RL and dense + MoE LoRA SFT
 
 ## Frontier models
 
