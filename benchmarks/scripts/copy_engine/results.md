@@ -101,4 +101,4 @@ Run each command from the root of the checkout at the commit named above, on one
 
 - Layer bench: `bash benchmarks/scripts/copy_engine/sweep.sh <out dir>`. For the selective memory table: `ROUNDS=3 ITERS=10 SHARED=0 bash benchmarks/scripts/copy_engine/sweep.sh <out dir> selective`.
 - Trace: `torchrun --nproc-per-node=8 benchmarks/scripts/copy_engine/bench_copy_engine.py --shared-intermediate 2048 --tokens-per-rank 8192 --ac none --profile-arm copy_engine+fused_gather --profile-dir <dir>`.
-- End-to-end, on a scratch copy of the checkout: `SPREAD_ROUTING=1 bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <default | fused_gather | copy_engine> <run name> <out dir> --data.length fixed`, adding `--no-monitors.prime` where no Prime account is configured. For the default arm on main, run from a copy of main with this branch's `e2e/` directory.
+- End-to-end, on a scratch copy of the checkout: `SPREAD_ROUTING=1 bash benchmarks/scripts/copy_engine/e2e/run_e2e.sh <default | fused_gather | copy_engine> <run name> <out dir> --data.fake.length fixed`. For the default arm on main, run from a copy of main with this branch's `e2e/` directory.

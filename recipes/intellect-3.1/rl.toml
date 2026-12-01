@@ -1,0 +1,22 @@
+# INTELLECT-3.1 (INTELLECT-3-Base, MoE) RL at 128k context, its native maximum. Model settings only: compose it with a
+# compute overlay from `gpu/rl/` and a data config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/intellect-3.1/rl.toml @ recipes/intellect-3.1/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+
+seq_len = 131072
+
+[slurm]
+
+[model]
+name = "PrimeIntellect/INTELLECT-3-Base"
+
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+weight_decay = 0.01
+
+[orchestrator.renderer]
+name = "default"
+
+[inference.vllm]
+max_model_len = 131072

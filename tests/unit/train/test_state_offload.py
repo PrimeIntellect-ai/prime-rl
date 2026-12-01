@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 from unittest.mock import Mock
 
-import dion
 import pytest
 import torch
 import torch.distributed as dist
@@ -13,6 +12,7 @@ from torch.optim import Optimizer
 
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress
+from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.utils import get_dcp_group
 
@@ -135,7 +135,7 @@ def test_offload_reuses_pinned_buffers_across_steps() -> None:
 
 
 def test_checkpoint_resume_restores_param_groups(tmp_path) -> None:
-    """dion's Muon keeps its step count in the param groups, which an in-place offloaded load does not reach."""
+    """Muon keeps its step count in the param groups, which an in-place offloaded load does not reach."""
 
     def setup():
         model = make_model(0)
@@ -143,16 +143,16 @@ def test_checkpoint_resume_restores_param_groups(tmp_path) -> None:
             dict(params=[p for p in model.parameters() if p.ndim == 2], algorithm="muon"),
             dict(params=[p for p in model.parameters() if p.ndim == 1], algorithm="adamw"),
         ]
-        optimizer = dion.Muon(groups, lr=1e-2, fsdp_mesh_dim=0, world_mesh=None, adjust_lr="rms_norm")
+        optimizer = Muon(groups, lr=1e-2)
         return model, CPUOffloadOptimizer(optimizer)
 
     model, optimizer = setup()
     run_steps(model, optimizer, num_steps=3, seed=1)
-    dcp_save({"app": AppState(model, [optimizer], None, None)}, checkpoint_id=tmp_path)
+    dcp_save({"app": AppState(model, [optimizer], progress=None)}, checkpoint_id=tmp_path)
     run_steps(model, optimizer, num_steps=2, seed=2)
 
     resumed_model, resumed_optimizer = setup()
-    dcp_load({"app": AppState(resumed_model, [resumed_optimizer], None, None)}, checkpoint_id=tmp_path)
+    dcp_load({"app": AppState(resumed_model, [resumed_optimizer], progress=None)}, checkpoint_id=tmp_path)
     assert [group["step"] for group in resumed_optimizer.param_groups] == [3, 3]
     run_steps(resumed_model, resumed_optimizer, num_steps=2, seed=2)
     assert_params_equal(model, resumed_model)
@@ -174,7 +174,7 @@ def test_offloaded_async_save_writes_after_it_returned(tmp_path) -> None:
         release = threading.Event()
         manager.writer.submit(release.wait)
 
-        manager.save(1, model, [optimizer], None, Progress(step=1))
+        manager.save(1, model, [optimizer], Progress(step=1))
         release.set()
         manager.wait()
 

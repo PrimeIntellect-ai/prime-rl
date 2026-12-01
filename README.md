@@ -28,45 +28,37 @@ prime-rl: Async RL Training at Scale
 
 prime-rl is a framework for large-scale reinforcement learning. It is designed to be easy to use and hackable, yet capable of scaling to 1000+ GPUs. Here is what we think sets it apart:
 
-1. Fully asynchronous RL for high-throughput agentic training at scale.
-2. Performant: built to train 1T+ MoE models on 1000+ GPUs with [FSDP2](https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html) for training and [vLLM](https://github.com/vllm-project/vllm) for inference, with FP8 inference, PD disaggregation, EP and CP parallelism, and more.
-3. Native integration with [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) environments through the [Environments Hub](https://app.primeintellect.ai/dashboard/environments?ex_sort=most_stars), including built-in support for SWE and agentic environments.
-4. End-to-end post-training: SFT, RL training, and evals.
-5. Multi-node deployment with Slurm support.
-6. Multimodal support for Qwen3.5 and Qwen3.8 VLMs, with [image RL and SFT examples](examples/extra/vlm/README.md).
-7. Hackable, modular, and extensible by design.
-8. One-line SLURM deployment for frontier models — e.g. [`GLM-5` FP8 with P/D disaggregation, the `llm-d` router, and Mooncake KV offload](examples/advanced/glm-5.3/).
+- **Fully async RL.** Fully asynchronous RL for high-throughput agentic training at scale.
+- **Scale.** FSDP2 and vLLM train 1T+ MoE models on 1000+ GPUs, with EP, CP and custom kernels. See [Scaling](docs/scaling.md).
+- **Low precision.** FP8, MXFP8 and NVFP4 in training and inference. See [Advanced](docs/advanced.md#low-precision-training).
+- **Agentic inference.** P/D disaggregation, wide-EP, spec dec and KV cache offload. See [Inference](docs/inference.md).
+- **Algorithms.** Built-in losses, advantages and curricula, plus plugins for your own. See [Algorithms](docs/algorithms.md).
+- **Environments.** Built-in open-source and in-house environments via [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) and [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs).
+- **End-to-end.** Pretraining, SFT, RL, LoRA and evals, with live run control and a local dashboard. See [Training](docs/training.md).
+- **Models and recipes.** Custom model implementations, including multimodal ones, with launch-ready [recipes](recipes/README.md).
 
 
-## Models support
+## Models & Recipes
 
+The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a launch-ready [recipe](recipes/README.md) for multi-node RL, SFT and inference.
 
-The trainer runs the PrimeRL model implementations under `src/prime_rl/trainer/models/`: dense Llama, Qwen3 and Qwen3.5, plus the families in the table below, with expert parallelism (EP) for MoE layers, context parallelism (CP) for long sequences, and additional kernels like [quack-kernels](https://github.com/quack-kernels/quack-kernels). Other architectures fail at trainer setup.
-
-| Family | Example IDs | MoE | EP | CP |
-|--------|-------------|-----|----|-----|
-| GLM-5 (`glm_moe_dsa`) | `zai-org/GLM-5`, `zai-org/GLM-5-FP8` | yes | ✅ | ✅ |
-| GLM-5.3 Flash, text only (`glm5_next`) | `zai-org/GLM-5.3-Flash-BF16` | yes | ✅ | ✅ |
-| Qwen3 MoE (`qwen3_moe`) | `Qwen/Qwen3-30B-A3B`, … | yes | ✅ | ✅ |
-| Qwen3.5 MoE (`qwen3_5_moe`) | `Qwen/Qwen3.5-35B-A3B`, … | yes | ✅ | ✅ |
-| Qwen3.5 VLMs | see [advanced.md](docs/advanced.md#multimodal-training) (`qwen3_5`, `qwen3_5_moe`) | MoE only on MoE VLMs | MoE only | ✅ |
-| Qwen3.8 Flash Next VLM (`qwen4_exp`) | `Qwen/Qwen3.8-Flash-Next` | yes | ✅ | ✅ |
-| Poolside Laguna (`laguna`) | `poolside/Laguna-XS.2` | yes | ✅ | ✅ |
-| MiniMax M2 (`minimax_m2`) | `MiniMax/MiniMax-M2` | yes | ✅ | ✅ |
-| Muse Glimmer, text only (`muse_glimmer`) | `meta-models/Muse-Glimmer-30B` | no | — | ✅ |
-| Nemotron H (`nemotron_h`) | `nvidia/Nemotron-3-Nano-30B-A3B`, `nvidia/Nemotron-3-Super-120B-A12B`, … | yes | ✅ | ✅ |
-| Nemotron H Omni (`nemotron_h_omni`, text only) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` | yes | ✅ | ✅ |
-| Trinity (`afmoe`) | `arcee-ai/Trinity-Mini`, … | yes | ✅ | ✅ |
-| GLM-4 · GLM-4.5 MoE · INTELLECT-3 (`glm4_moe`) | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5-Air`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | yes | ✅ | ✅ |
-| GPT-OSS (`gpt_oss`) | `unsloth/gpt-oss-20b-BF16`, … | yes | ✅ | ✅ |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Provider&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Models | EP | CP |
+|---|---|:-:|:-:|
+| <img src="docs/assets/logos/zai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Z.ai | [`GLM-5.3-Flash`](recipes/glm-5.3-flash/), [`GLM-5.3`](recipes/glm-5.3/), `GLM-5`, [`GLM-4.5-Air`](recipes/glm-4.5-air/) | ✅ | ✅ |
+| <img src="docs/assets/logos/tml.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;TML | `Inkling-2-Mini`, [`Inkling-2-Small`](recipes/inkling-2-small/) | ✅ | ✅ |
+| <img src="docs/assets/logos/deepseek.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;DeepSeek | [`DeepSeek-V4-Flash`](recipes/deepseek-v4-flash-0731/), `DeepSeek-V4-Pro` | ✅ | ✅ |
+| <img src="docs/assets/logos/qwen.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Qwen | `Qwen3.6-27B`, [`Qwen3.6-35B-A3B`](recipes/qwen3.6-35b-a3b/), [`Qwen3.8-27B`](recipes/qwen3.8-27b/), [`Qwen3.8-Flash-Next`](recipes/qwen3.8-flash-next/), `Qwen3.8-2.4T-A95B`, [`Qwen3-235B-A22B`](recipes/qwen3-235b-a22b/) | ✅ | ✅ |
+| <img src="docs/assets/logos/minimax.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;MiniMax | [`MiniMax-M2.5`](recipes/minimax-m2.5/), `MiniMax-M2.7` | ✅ | ✅ |
+| <img src="docs/assets/logos/nvidia.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;NVIDIA | `Nemotron-3.5-Lightning-30B-A3B`, `Nemotron-3-Super-120B-A12B`, [`Nemotron-3.5-Super-VL-120B-A12B`](recipes/nemotron-3.5-super/) | ✅ | ✅ |
+| <img src="docs/assets/logos/meta.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Meta | [`Muse-Glimmer-30B`](recipes/muse-glimmer-30b/) | — | ✅ |
+| <img src="docs/assets/logos/poolside.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Poolside | `Laguna-XS.2`, `Laguna-XS-2.1`, `Laguna-S-2.1`, `Laguna-M.1` | ✅ | ✅ |
+| <img src="docs/assets/logos/arcee.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Arcee | `Trinity-Nano`, `Trinity-Mini`, `Trinity-Large` | ✅ | ✅ |
+| <img src="docs/assets/logos/openai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✅ | ✅ |
+| <img src="docs/assets/logos/prime-intellect.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✅ | ✅ |
 
 ## Setup
 
-> *We develop and test on NVIDIA RTX 3090/4090/5090, A100, H100, H200, and B200. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
-
-### Prerequisites
-
-Currently, you **need at least one NVIDIA GPU to use prime-rl**. If you don't already have access to one, we recommend our [compute platform](https://app.primeintellect.ai) for everything from renting on-demand single GPUs for developing, debugging and small ablations, to [reserving 1000+ GPU clusters](https://app.primeintellect.ai/dashboard/quotes) for production-scale training.
+> *We develop and test on NVIDIA GPUs. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
 
 ### Quick Setup
 
@@ -110,6 +102,8 @@ uv sync --all-extras
 
 > *NOTE*: Environments are opt-in uv workspace members — `uv sync --all-extras` does not install them. To train on them, install all with `uv sync --all-extras --all-packages`, or a subset with `uv sync --package prime-rl --package <env>`.
 
+> *NOTE*: The `gpu` extra is the union of `train` (the trainer stack) and `inference` (vLLM and the transports that broadcast weights to it). SFT and pretraining without online evals only need `uv sync --extra train`; RL and online evals need both. FP8 training, MegaMoE and the `cudnn_flashmla` sparse-attention backend use kernels bundled in the vLLM wheel, so they need `inference` as well.
+
 </details>
 
 <details>
@@ -133,7 +127,7 @@ uv run python -c "import flash_attn"
 3. Check that you can run SFT trainer  (*this requires 1 GPU*)
 
 ```bash
-uv run sft @ configs/debug/fake/sft.toml
+uv run sft @ dev/setup/sft.toml
 ```
 
 4. Check that you can run the inference server (*this requires 1 GPU*)
@@ -145,48 +139,10 @@ uv run inference --vllm.model Qwen/Qwen3-0.6B
 5. Check that the full RL stack (inference + orchestrator + trainer) runs end-to-end (*this requires 2 GPUs*)
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml
+uv run rl @ dev/examples/reverse-text/rl.toml
 ```
 
 </details>
-
-### Additional Setup
-
-1. If you want to log your runs to [W&B](https://wandb.ai), log in
-
-```bash
-uv run wandb login
-# Or set `export WANDB_API_KEY=...`
-```
-
-2. If you require gated/ private models or datasets from [HuggingFace](https://huggingface.co), log in
-
-```bash
-uv run hf auth login
-# Or set `export HF_TOKEN=...`
-```
-
-## Training Examples
-We provide end-to-end training examples in the [`examples`](examples) directory to highlight features of the framework and guide you through the process of training your own models.
-
-### Basic Training: 1 to 8 GPUs
-
-Follow this guide to learn the basics of prime-rl. You can train your own models on 1 to 8 GPUs. Ideal for getting started and exploring the capabilities of the framework. These guides cover most use cases -- single-turn, multi-turn, tool calling, etc. -- on toy environments and small models.
-
-1. [**Reverse Text**](examples/basic/reverse-text/README.md): Train `Qwen3-0.6B` to reverse a small chunk of text. Demonstrates tiny-scale single-turn SFT and RL training. Can be trained on a single consumer GPU in a few minutes, and is ideal for getting started.
-2. [**Wordle**](examples/basic/wordle/README.md): Train `Qwen3-1.7B` to play Wordle. A fun example of multi-turn SFT and RL training. Can be trained on a 2-4 H100 GPUs in a few hours. Ideal for exploring the multi-turn training capabilities of the framework.
-3. [**Alphabet Sort**](examples/basic/alphabet-sort/README.md): Train `Qwen3-4B-Instruct-2507` to sort names alphabetically. Demonstrates multi-turn RL training via LoRA without SFT warmup. Can be trained on a single H100 GPU in just over an hour. Ideal for exploring LoRA-based training.
-4. [**Wiki Search**](examples/basic/wiki-search/README.md): Train `Qwen3-4B-Instruct-2507` to answer trivia questions by searching through a Wikipedia. Demonstrates multi-turn with web search tool use.
-5. [**Hendrycks Sanity**](examples/basic/hendrycks-sanity/README.md): Run a sanity check experiment on `Qwen3-1.7B` using a subset of MATH filtered to problems that `DeepSeek-R1-Distill-Qwen-1.5B` partially solves (20-80%). Useful for algorithm ablations.
-
-### Advanced Training: 32 - 2048 GPUs:
-
-Follow this guide to train large models on hard reasoning and agentic tasks.
-These guides are designed to be run from a Slurm cluster.
-
-1. [**Qwen3-30B-A3B**](examples/advanced/qwen3-30b-a3b/): Train `Qwen3-30B-A3B` on math, SWE, and agentic tool use.
-2. [**GLM-4.5-Air**](examples/advanced/glm-4.5-air/): Train `GLM-4.5-Air` on search, SWE, and terminal tasks.
-3. [**GLM-5**](examples/advanced/glm-5.3/): Large-scale `GLM-5`/`GLM-5.3` training with P/D disaggregation, the `llm-d` router, and FP8.
 
 ## Docs
 
@@ -194,11 +150,12 @@ Check out the [docs](docs) directory for in-depth guides on how to use prime-rl.
 
 - [**Overview**](docs/overview.md) - Architecture, install, and a copy-pasteable end-to-end RL run
 - [**Configuration**](docs/configuration.md) - TOML composition, CLI overrides, env vars, validation
-- [**Training**](docs/training.md) - RL, SFT, checkpointing, observability, rules of thumb
+- [**Training**](docs/training.md) - RL, SFT, pretraining, checkpointing, live run control, observability and the dashboard
 - [**Eval**](docs/eval.md) - Standalone evals against any inference server, online evals, resume, platform upload
+- [**Inference**](docs/inference.md) - Single-node to multi-node serving, P/D disaggregation, router, KV cache offload, speculative decoding
 - [**Scaling**](docs/scaling.md) - Single-GPU through multi-node, FSDP/EP/CP, SLURM, benchmarking
-- [**Algorithms**](docs/algorithms.md) - Async training and staleness, the AIPO loss, advantage and filter plugins, trajectory merging
-- [**Advanced**](docs/advanced.md) - Custom modeling, multimodal training, LoRA
+- [**Algorithms**](docs/algorithms.md) - Async training and staleness, losses, advantages, curricula, trajectory merging
+- [**Advanced**](docs/advanced.md) - Custom modeling, low-precision training, multimodal training, LoRA
 - [**Development**](docs/development.md) - Test suite, pre-commit hooks, adding a new model
 
 ## Contributing

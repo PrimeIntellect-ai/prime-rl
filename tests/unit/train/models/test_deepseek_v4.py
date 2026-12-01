@@ -17,6 +17,7 @@ from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.cp import CPContext
 from prime_rl.utils.utils import default_dtype
 from tests.unit.train.models.deepseek_v4_markers import requires_datacenter_gpu
+from tests.utils import assert_relative
 
 # Every layer is built through `DeepseekV4Attention.__init__`, which refuses to construct without
 # the kernel it dispatches to, so the whole file needs tilelang.
@@ -138,7 +139,7 @@ def _randomize(module: nn.Module) -> None:
 def get_prime_model(dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     """A prime-rl model with non-degenerate weights and the LM head training code wraps it in."""
     with torch.device("cuda"), default_dtype(dtype):
-        model = DeepseekV4ForCausalLM._from_config(MODEL_CONFIG)
+        model = DeepseekV4ForCausalLM.from_config(MODEL_CONFIG)
     _randomize(model)
     inject_prime_lm_head(model, chunk_size=None)
     return model
@@ -161,14 +162,6 @@ def _single_doc(input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     batch, seq_len = input_ids.shape
     position_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch, -1)
     return position_ids, torch.tensor([seq_len], device=input_ids.device)
-
-
-def _assert_relative(prime: torch.Tensor, reference: torch.Tensor, rtol: float, label: str) -> None:
-    """Bound the largest absolute deviation by `rtol` times the reference's own scale."""
-    prime, reference = prime.float(), reference.float()
-    deviation = (prime - reference).abs().max()
-    scale = reference.abs().max()
-    assert deviation <= rtol * scale, f"{label}: max deviation {deviation} exceeds {rtol} * scale {scale}"
 
 
 def _packed_context(doc_lens: tuple[int, ...], dtype: torch.dtype) -> PackedContext:
@@ -393,7 +386,7 @@ def test_deepseek_v4_on_disk_keys_map_to_the_names_vllm_expects():
     from vllm.models.deepseek_v4.nvidia.model import _make_deepseek_v4_weights_mapper
 
     with torch.device("meta"):
-        model = DeepseekV4ForCausalLM._from_config(MODEL_CONFIG)
+        model = DeepseekV4ForCausalLM.from_config(MODEL_CONFIG)
     on_disk_state_dict = model.convert_to_hf(dict(model.state_dict()))
     assert on_disk_state_dict, "vacuous probe: the model produced no weights to map"
 
@@ -486,7 +479,7 @@ def _compare_accumulated_grads(
             assert param.grad is None, f"{name} received a gradient per document but not packed"
             continue
         assert param.grad is not None, f"{name} received no gradient per document"
-        _assert_relative(param.grad, expected[name], rtol, name)
+        assert_relative(param.grad, expected[name], rtol, name)
 
 
 def _assert_layout_is_consistent(packed: PackedContext, doc_lens: tuple[int, ...], compress_rate: int) -> None:
@@ -516,6 +509,16 @@ def _assert_layout_is_consistent(packed: PackedContext, doc_lens: tuple[int, ...
         "an entry pools source tokens outside its own document's window"
     )
     assert torch.equal(packed.tok_doc_idx, _doc_ids(doc_lens)), "tok_doc_idx must follow the document lengths"
+    if compress_rate == COMPRESS_RATE:
+        _assert_index_row_lengths_match_device(packed, cp_rank=0)
+
+
+def _assert_index_row_lengths_match_device(packed: PackedContext, cp_rank: int) -> None:
+    """The indexer sizes its logits from the host row lengths, while DeepGEMM writes up to the device range
+    `[ks, ke)` the indexer computes; a longer device range would overwrite the next row's logits unchecked."""
+    start = packed.compression_layouts[COMPRESS_RATE].first_entry_of_doc[packed.tok_doc_idx]
+    stop = start + (packed.position_ids[0] + 1) // COMPRESS_RATE
+    assert torch.equal(packed.index_row_lengths[cp_rank], (stop - start).int().cpu())
 
 
 @pytest.mark.parametrize(
@@ -641,6 +644,8 @@ def test_halo_shards_give_every_entry_and_window_slot_exactly_once(doc_lens, cp_
     assert rows == 2 * HCA_COMPRESS_RATE - 1
 
     for rank, local in enumerate(halo):
+        assert torch.equal(local.index_row_lengths, whole.index_row_lengths.view(cp_world_size, n_queries))
+        _assert_index_row_lengths_match_device(local, rank)
         key_start = rank * n_queries - rows
         expected = whole.window_indices[rank * n_queries : (rank + 1) * n_queries]
         valid = local.window_indices >= 0
@@ -790,5 +795,5 @@ def test_halo_attention_matches_one_gpu(cp_process_group, layer_idx, compressor_
             dist.all_reduce(param.grad, group=cp_process_group)
 
     torch.testing.assert_close(actual, expected[:, shard], rtol=0, atol=0)
-    _assert_relative(shard_input.grad, whole_input.grad[:, shard], HALO_LAYER_GRAD_RTOL, "input gradient")
+    assert_relative(shard_input.grad, whole_input.grad[:, shard], HALO_LAYER_GRAD_RTOL, "input gradient")
     _compare_accumulated_grads(attention, expected_grads, rtol=HALO_LAYER_GRAD_RTOL)
