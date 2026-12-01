@@ -19,10 +19,10 @@ from prime_rl.trainer.models.glm5_next.converting_glm5_next import (
     is_hf_state_dict,
     is_prime_state_dict,
 )
-from prime_rl.trainer.models.glm5_next.linear_attention import KimiDeltaAttention, KimiDeltaAttentionDecay
 from prime_rl.trainer.models.glm5_next.sparse_attention import KPoolIndexer, PoolLayout, SparseMlaAttention
 from prime_rl.trainer.models.layers.activations import ClampedSilu
 from prime_rl.trainer.models.layers.fla_ops import FlaVarlen, prepare_fla_varlen
+from prime_rl.trainer.models.layers.kimi_delta_attention import KimiDeltaAttention, KimiDeltaAttentionDecay
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, TokenSupport, VanillaOutputLinear
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE, TokenChoiceTopKRouter

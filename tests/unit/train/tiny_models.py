@@ -19,6 +19,7 @@ from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
 from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaConfig
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
 from prime_rl.trainer.models.inkling2 import Inkling2LoopTextConfig, Inkling2TextConfig
+from prime_rl.trainer.models.kimi_linear import KimiLinearConfig
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
@@ -234,6 +235,32 @@ TINY_PRIME_RL_MODELS: dict[str, PretrainedConfig] = {
         topk_method="noaux_tc",
         moe_router_dtype="float32",
         indexer_rope_interleave=True,
+    ),
+    "kimi_linear": KimiLinearConfig(
+        vocab_size=151936,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        linear_attn_config={
+            "kda_layers": [1],
+            "full_attn_layers": [2],
+            "num_heads": 2,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+        },
+        num_attention_heads=4,
+        kv_lora_rank=128,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        num_experts=8,
+        num_experts_per_token=2,
+        num_shared_experts=1,
+        first_k_dense_replace=1,
+        pad_token_id=None,
+        bos_token_id=None,
+        eos_token_id=None,
     ),
     "nemotron_h": NemotronHConfig(
         vocab_size=151936,
