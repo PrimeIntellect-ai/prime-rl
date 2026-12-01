@@ -5,7 +5,7 @@ frontier-model configs, see [`recipes/`](../recipes). CI configs live in
 [`tests/integration/configs/`](../tests/integration/configs).
 
 - **[`algo/`](algo)** — per-algorithm smokes.
-- **`fake/`** — fake-data trainer and SFT smokes.
+- **`setup/`** — fake-data trainer and SFT smokes for checking a setup.
 - **`eval/`** — `uv run eval` smokes against Prime Inference, one per shape: `single-turn`
   (gsm8k), `multi-turn` (terminal-bench-2 fix-git in sandboxes against a local vLLM deployment with
   the adaptive band), `resume`, `multi-env`.
@@ -20,7 +20,7 @@ frontier-model configs, see [`recipes/`](../recipes). CI configs live in
 
 ```bash
 uv run rl   @ dev/algo/<algo>.toml
-uv run sft  @ dev/fake/sft.toml
+uv run sft  @ dev/setup/sft.toml
 uv run eval @ dev/eval/<shape>.toml
 uv run rl   @ dev/rl/reverse-text/rl.toml
 ```
