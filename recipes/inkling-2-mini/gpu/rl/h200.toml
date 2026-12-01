@@ -1,10 +1,10 @@
 # H200 overlay for rl.toml: 1 trainer node and 1 one-node inference replica, bf16 experts on both
 # sides. ScaleSWE RL (batch 128): steady steps of 4.5-6 min, the trainer waits ~70% of each step,
-# mismatch KL 0.0005, 66.8 GiB peak allocated. Trainer fit on fake 256k samples (real weights,
-# 1 node, cp 8, ep 8): 7.0k tok/s (873 per GPU), 59.8 GiB peak allocated; with --seq-len 131072,
-# 10.3k tok/s (1,282 per GPU) and 57.2 GiB.
+# mismatch KL 0.0005 with router replay, 66.8 GiB peak allocated. Trainer fit on fake 256k samples
+# (real weights, 1 node, cp 8, ep 8): 7.0k tok/s (873 per GPU), 59.8 GiB peak allocated; with
+# --seq-len 131072, 10.3k tok/s (1,282 per GPU) and 57.2 GiB.
 #
-#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/h200.toml @ recipes/fake.toml --trainer.model.init.type pretrained --trainer.model.debug.force-balanced-routing
+#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.init.type pretrained --trainer.model.debug.force-balanced-routing
 
 [deployment]
 type = "multi_node"

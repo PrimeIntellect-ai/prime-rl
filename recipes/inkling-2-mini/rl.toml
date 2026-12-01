@@ -1,13 +1,16 @@
 # Inkling 2 Mini (26.4B-A3.4B MoE, 128 experts; sliding-window and global relative attention, short
 # convolutions; layers 6-17 run three times with shared weights, so a token takes 48 layer visits)
-# RL at 256k context. Model settings only: compose it with a compute overlay from `gpu/` and a data
-# config from `recipes/data/`:
+# RL at 256k context. Model settings only: compose it with a compute overlay from `gpu/rl/` and a data
+# config from `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/h200.toml @ recipes/data/rl/swe.toml
-#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 #
-# The optimizer, router replay and engine settings come from
-# examples/advanced/inkling2/mini-math-rl.toml, which ran 100 math steps at 8k (#4669).
+# The optimizer and engine settings come from the Inkling 2 Mini math example of #4669, which ran 100
+# math steps at 8k. That example also replayed the experts vLLM routed every token to, one choice per
+# layer visit: mismatch KL on math 0.00009 with replay, 0.0013 without. The ScaleSWE RL run in
+# recipes/README.md used replay too (0.0005). The recipe leaves router replay at the trainer default
+# (off); pass --trainer.enable-router-replay to turn it on.
 
 seq_len = 262144
 
@@ -18,14 +21,6 @@ seq_len = 262144
 # this repo, convert the release locally (about 53 GB) and pass the folder as --model.name:
 #   uv run python tools/convert_inkling2_to_bf16.py <Inkling-2-Mini dir> <out dir>
 name = "PrimeIntellect/Inkling-2-Mini-bf16"
-
-[weight_broadcast]
-type = "nccl"
-
-# The trainer reuses the experts vLLM routed every token to, one choice per layer visit. Mismatch KL
-# on math: 0.00009 with replay, 0.0013 without (#4669).
-[trainer]
-enable_router_replay = true
 
 [trainer.model]
 # Compiled flex attention hits the saved-tensor tracker assertion under activation offloading.

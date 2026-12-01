@@ -75,6 +75,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-mini` |  | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -135,7 +136,7 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 | GLM-5.3 Flash | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
-| Inkling 2 Mini | 1 (cp 8, no AC offload) + 1 (DP8) | 4.5-6 min | 64-80% | 3.5k tok/s | 67 GiB | 0.0005 |
+| Inkling 2 Mini | 1 (cp 8, no AC offload) + 1 (DP8) | 4.5-6 min | 64-80% | 3.5k tok/s | 67 GiB | 0.0005 (run with router replay) |
 
 The hybrid linear-attention and Mamba models decode several times slower per inference node than
 Muse, so their trainers wait for rollouts most of each step; they need more inference nodes per
@@ -178,6 +179,7 @@ returned as for router replay, one node, synthetic agentic load):
 At 512 sessions the DP8 and TP2 caches fill: prefix-cache hits fall and the engines re-prefill whole
 contexts. TP2 holds about as much KV per node as DP8, since its short-convolution pages outgrow the
 attention pages. Loading Mini at TP above 1 needs the fused `qkvr` alignment-shard fix (#4819, merged).
+
 ## SFT
 
 SFT recipes have the same three layers: `<model>/sft.toml` (model, renderer, optimizer, sequence

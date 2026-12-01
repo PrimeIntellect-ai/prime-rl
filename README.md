@@ -45,7 +45,7 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Provider&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Models | EP | CP |
 |---|---|:-:|:-:|
 | <img src="docs/assets/logos/zai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Z.ai | [`GLM-5.3-Flash`](recipes/glm-5.3-flash/), [`GLM-5.3`](recipes/glm-5.3/), `GLM-5`, [`GLM-4.5-Air`](recipes/glm-4.5-air/) | ✅ | ✅ |
-| <img src="docs/assets/logos/tml.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;TML | `Inkling-2-Mini`, [`Inkling-2-Small`](recipes/inkling-2-small/) | ✅ | ✅ |
+| <img src="docs/assets/logos/tml.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;TML | [`Inkling-2-Mini`](recipes/inkling-2-mini/), [`Inkling-2-Small`](recipes/inkling-2-small/) | ✅ | ✅ |
 | <img src="docs/assets/logos/deepseek.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;DeepSeek | [`DeepSeek-V4-Flash`](recipes/deepseek-v4-flash-0731/), `DeepSeek-V4-Pro` | ✅ | ✅ |
 | <img src="docs/assets/logos/qwen.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Qwen | `Qwen3.6-27B`, [`Qwen3.6-35B-A3B`](recipes/qwen3.6-35b-a3b/), [`Qwen3.8-27B`](recipes/qwen3.8-27b/), [`Qwen3.8-Flash-Next`](recipes/qwen3.8-flash-next/), `Qwen3.8-2.4T-A95B`, [`Qwen3-235B-A22B`](recipes/qwen3-235b-a22b/) | ✅ | ✅ |
 | <img src="docs/assets/logos/minimax.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;MiniMax | [`MiniMax-M2.5`](recipes/minimax-m2.5/), `MiniMax-M2.7` | ✅ | ✅ |
