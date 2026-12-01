@@ -45,7 +45,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 ## Models
 
-The trainer runs custom PrimeRL model implementations with expert parallelism (EP) and context parallelism (CP). Other architectures fail at trainer setup. To add one, see [Adding a New Model](docs/development.md#adding-a-new-model).
+The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Other architectures fail at trainer setup. To add one, see [Adding a New Model](docs/development.md#adding-a-new-model).
 
 The latest supported models per provider:
 
