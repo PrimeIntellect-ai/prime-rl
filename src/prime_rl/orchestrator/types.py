@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     import verifiers.v1 as vf
 
     from prime_rl.env.types import RestoreRef
-    from prime_rl.orchestrator.metrics import EvalEpisodes, TrainEpisodes
+    from prime_rl.orchestrator.metrics import EvalAccumulator, TrainEpisodes
 
 
 @dataclass
@@ -162,17 +162,11 @@ class TrainBatch:
 
 @dataclass
 class EvalBatch:
-    """One env's eval epoch.
-
-    ``episodes`` is the full returned cohort (errored included), while
-    ``failures`` accounts for requests that returned no verifier artifact.
-    """
+    """One env's completed eval epoch as numeric aggregates, without retained episode heads."""
 
     env_name: str
     step: int
-    episodes: EvalEpisodes
-    failures: list[DispatchFailure]
-    cancelled: int = 0
+    accumulator: EvalAccumulator
 
 
 class VersionObserver(Protocol):
