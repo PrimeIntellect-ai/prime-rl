@@ -400,9 +400,9 @@ class OffloadedMuon:
     hidden update with the clipped one.
     """
 
-    LAUNCH_LAG = 48
+    LAUNCH_LAG = 96
     # Launched batches whose updates wait on the GPU to be applied, at most
-    MAX_IN_FLIGHT = 2
+    MAX_IN_FLIGHT = 3
 
     def __init__(self, optimizer: Muon, model_params: dict[int, DTensor], num_threads: int, timeout: float):
         self.optimizer = optimizer
