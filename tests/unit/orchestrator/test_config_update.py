@@ -16,7 +16,7 @@ from prime_rl.utils.config import cli, dump_resolved_config
 
 @pytest.fixture
 def example():
-    return cli(RLConfig, args=["@", "examples/basic/reverse-text/rl.toml"]).orchestrator
+    return cli(RLConfig, args=["@", "dev/reverse-text/rl.toml"]).orchestrator
 
 
 @pytest.mark.parametrize(
