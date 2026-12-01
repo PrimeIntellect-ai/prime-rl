@@ -53,10 +53,9 @@ CONFIG_CLASSES = [
 
 
 def get_config_files() -> list[Path]:
-    """Any TOML file inside `dev/`, `examples/`, `recipes/`, `tests/integration/configs/` or `tests/regression/configs/`."""
+    """Any TOML file inside `dev/`, `recipes/`, `tests/integration/configs/` or `tests/regression/configs/`."""
     roots = [
         Path("dev"),
-        Path("examples"),
         Path("recipes"),
         Path("tests/integration/configs"),
         Path("tests/regression/configs"),
@@ -185,7 +184,7 @@ def test_rl_launcher_config_roundtrip(tmp_path):
         RLConfig,
         args=[
             "@",
-            "examples/basic/reverse-text/rl.toml",
+            "dev/examples/reverse-text/rl.toml",
             "--output-dir",
             str(tmp_path / "outputs"),
             "--run.name",

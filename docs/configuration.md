@@ -34,7 +34,7 @@ Field values come from three sources — Pydantic defaults, TOML files (passed w
 The `@` token introduces a TOML file. Multiple `@` arguments compose left-to-right, deep-merged — unset fields in an overlay keep the base value:
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml                      # one file
+uv run rl @ dev/examples/reverse-text/rl.toml                      # one file
 uv run rl @ base.toml @ overlay.toml                           # left to right
 uv run rl --trainer @ trainer.toml --orchestrator @ orch.toml  # per-section
 uv run rl @ base.toml --trainer @ trainer.toml                 # mixed
@@ -248,21 +248,12 @@ For standalone `sft` and `inference` configs, `[env_vars]` applies to that entry
 
 ## Examples
 
-The repo ships TOMLs in three places:
+The repo ships TOMLs in two places:
 
-- [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) — end-to-end walkthroughs on 1–8 GPUs, each with a README that covers the full launch story.
 - [`recipes/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes) — frontier-model configs, one folder per model.
-- [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — smoke configs for developing the framework. They may drift.
+- [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — configs for developing the framework: smokes and small environment runs such as [`reverse-text/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev/examples/reverse-text). They may drift.
 
-**Basic** (1–8 GPUs):
-
-- [**Reverse Text**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/reverse-text) — `Qwen3-0.6B` reversing a chunk of text. Tiny single-turn SFT + RL; runs on a single consumer GPU in minutes.
-- [**Wordle**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/wordle) — `Qwen3-1.7B` playing Wordle. Multi-turn SFT + RL; 2–4 H100s.
-- [**Alphabet Sort**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/alphabet-sort) — `Qwen3-4B-Instruct-2507` sorting names alphabetically. Multi-turn LoRA RL without SFT warmup; one H100.
-- [**Wiki Search**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/wiki-search) — `Qwen3-4B-Instruct-2507` answering trivia by searching a Wikipedia corpus. Multi-turn with tool use.
-- [**Hendrycks Sanity**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples/basic/hendrycks-sanity) — `Qwen3-1.7B` on a filtered MATH subset. Useful for algorithm ablations.
-
-**Advanced** (32–2048 GPUs, SLURM):
+Recipes:
 
 - [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k.
 - [**Nemotron-3.5-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — `Nemotron-3.5-Super-120B` hybrid-Mamba MoE RL at 256k context.
@@ -275,7 +266,7 @@ The repo ships TOMLs in three places:
 Start from a shipped base config, override two fields on the CLI, and dry-run:
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml \
+uv run rl @ dev/examples/reverse-text/rl.toml \
   --monitors.wandb.name my-experiment \
   --trainer.optim.lr 5e-6 \
   --output-dir /tmp/reverse-dry \
