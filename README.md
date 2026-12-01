@@ -163,23 +163,14 @@ The [`examples`](examples) directory holds end-to-end walkthroughs on 1 to 8 GPU
 
 The [`recipes`](recipes) directory holds the configs for frontier RL, one folder per model. They run multi-node on a Slurm cluster. Each recipe composes a model config and a data overlay, plus a GPU overlay for RL; see the [recipes README](recipes/README.md) for the layout, trainer fits and RL results.
 
-| Model | Recipe |
-|---|---|
-| `DeepSeek-V4-Flash` | [`deepseek-v4-flash-0731`](recipes/deepseek-v4-flash-0731/) |
-| `GLM-4.5-Air` | [`glm-4.5-air`](recipes/glm-4.5-air/) |
-| `GLM-5.3` | [`glm-5.3`](recipes/glm-5.3/) |
-| `GLM-5.3-Flash` | [`glm-5.3-flash`](recipes/glm-5.3-flash/) |
-| `INTELLECT-3.1` | [`intellect-3.1`](recipes/intellect-3.1/) |
-| `Inkling-2-Small` | [`inkling-2-small`](recipes/inkling-2-small/) |
-| `MiniMax-M2.5` | [`minimax-m2.5`](recipes/minimax-m2.5/) |
-| `Muse-Glimmer-30B` | [`muse-glimmer-30b`](recipes/muse-glimmer-30b/) |
-| `Nemotron-3-Super-120B-A12B` | [`nemotron-3-super`](recipes/nemotron-3-super/) |
-| `Nemotron-3.5-Super-VL-120B-A12B` | [`nemotron-3.5-super`](recipes/nemotron-3.5-super/) |
-| `Qwen3-30B-A3B` | [`qwen3-30b-a3b`](recipes/qwen3-30b-a3b/) |
-| `Qwen3-235B-A22B` | [`qwen3-235b-a22b`](recipes/qwen3-235b-a22b/) |
-| `Qwen3.6-35B-A3B` | [`qwen3.6-35b-a3b`](recipes/qwen3.6-35b-a3b/) |
-| `Qwen3.8-27B` | [`qwen3.8-27b`](recipes/qwen3.8-27b/) |
-| `Qwen3.8-Flash-Next` | [`qwen3.8-flash-next`](recipes/qwen3.8-flash-next/) |
+- **DeepSeek**: [`DeepSeek-V4-Flash`](recipes/deepseek-v4-flash-0731/)
+- **Z.ai**: [`GLM-4.5-Air`](recipes/glm-4.5-air/), [`GLM-5.3-Flash`](recipes/glm-5.3-flash/), [`GLM-5.3`](recipes/glm-5.3/)
+- **Qwen**: [`Qwen3-30B-A3B`](recipes/qwen3-30b-a3b/), [`Qwen3-235B-A22B`](recipes/qwen3-235b-a22b/), [`Qwen3.6-35B-A3B`](recipes/qwen3.6-35b-a3b/), [`Qwen3.8-27B`](recipes/qwen3.8-27b/), [`Qwen3.8-Flash-Next`](recipes/qwen3.8-flash-next/)
+- **MiniMax**: [`MiniMax-M2.5`](recipes/minimax-m2.5/)
+- **NVIDIA**: [`Nemotron-3-Super-120B-A12B`](recipes/nemotron-3-super/), [`Nemotron-3.5-Super-VL-120B-A12B`](recipes/nemotron-3.5-super/)
+- **Thinking Machines**: [`Inkling-2-Small`](recipes/inkling-2-small/)
+- **Meta**: [`Muse-Glimmer-30B`](recipes/muse-glimmer-30b/)
+- **Prime Intellect**: [`INTELLECT-3.1`](recipes/intellect-3.1/)
 
 ## Docs
 
