@@ -573,6 +573,10 @@ struct MuonAccumulateSpan {
   float mu;
   // With a pointer, the squared norm of the new sum is added to it.
   double* squared_norm;
+  // With a pointer (the gradient's own buffer), the Newton-Schulz input of the new momentum and sum is written to it:
+  // mu * momentum + gradient_scale * sum with Nesterov, momentum without, as muon_update_input_ computes it.
+  at::BFloat16* update;
+  bool nesterov;
   int64_t begin;
   int64_t end;
 };
@@ -591,10 +595,12 @@ double muon_accumulate_span(
   const float* float_grad = span.grad_bfloat16 ? nullptr : static_cast<const float*>(span.grad) + begin;
   const at::BFloat16* bfloat16_grad =
       span.grad_bfloat16 ? static_cast<const at::BFloat16*>(span.grad) + begin : nullptr;
+  at::BFloat16* update = span.update == nullptr ? nullptr : span.update + begin;
   const int64_t size = end - begin;
   // The step's first gradient also applies the momentum decay.
   const Vec decay_vec(span.first ? span.mu : 1.0f);
   const Vec gradient_scale_vec(gradient_scale);
+  const Vec mu_vec(span.mu);
   // Squares sum in FP32 over runs of up to 4K elements and the runs in FP64, as in squared_norm.
   Vec norm0(0.0f);
   Vec norm1(0.0f);
@@ -611,10 +617,13 @@ double muon_accumulate_span(
       grad0 = Vec::loadu(float_grad + i, count0);
       grad1 = Vec::loadu(float_grad + i + Vec::size(), count1);
     }
+    Vec momentum0;
+    Vec momentum1;
     if (update_momentum) {
-      (Vec::loadu(momentum + i, count0) * decay_vec + grad0 * gradient_scale_vec).store(momentum + i, count0);
-      (Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + grad1 * gradient_scale_vec)
-          .store(momentum + i + Vec::size(), count1);
+      momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + grad0 * gradient_scale_vec;
+      momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + grad1 * gradient_scale_vec;
+      momentum0.store(momentum + i, count0);
+      momentum1.store(momentum + i + Vec::size(), count1);
     }
     if (!span.first) {
       auto [sum0, sum1] = at::vec::convert_to_float<at::BFloat16>(BVec::loadu(gradient_sum + i, count));
@@ -623,10 +632,19 @@ double muon_accumulate_span(
     }
     const BVec sum = at::vec::convert_from_float<at::BFloat16>(grad0, grad1);
     sum.store(gradient_sum + i, count);
-    if (span.squared_norm != nullptr) {
+    if (span.squared_norm != nullptr || span.update != nullptr) {
       auto [rounded0, rounded1] = at::vec::convert_to_float<at::BFloat16>(sum);
-      norm0 = norm0 + rounded0 * rounded0;
-      norm1 = norm1 + rounded1 * rounded1;
+      if (span.squared_norm != nullptr) {
+        norm0 = norm0 + rounded0 * rounded0;
+        norm1 = norm1 + rounded1 * rounded1;
+      }
+      if (span.update != nullptr) {
+        if (span.nesterov) {
+          momentum0 = momentum0 * mu_vec + rounded0 * gradient_scale_vec;
+          momentum1 = momentum1 * mu_vec + rounded1 * gradient_scale_vec;
+        }
+        at::vec::convert_from_float<at::BFloat16>(momentum0, momentum1).store(update + i, count);
+      }
     }
   };
   auto flush = [&]() {
@@ -661,12 +679,17 @@ void muon_accumulate_multi_(
     const std::vector<double>& mus,
     double gradient_scale,
     bool update_momentum,
-    const c10::optional<torch::Tensor>& squared_norms) {
+    const c10::optional<torch::Tensor>& squared_norms,
+    const std::vector<bool>& write_updates,
+    const std::vector<bool>& nesterov) {
   const auto count = momentums.size();
   TORCH_CHECK(gradient_sums.size() == count, "gradient_sums and momentums must have the same length");
   TORCH_CHECK(grads.size() == count, "grads and momentums must have the same length");
   TORCH_CHECK(first.size() == count, "first and momentums must have the same length");
   TORCH_CHECK(mus.size() == count, "mus and momentums must have the same length");
+  TORCH_CHECK(write_updates.empty() || write_updates.size() == count, "write_updates needs one flag per tensor");
+  TORCH_CHECK(nesterov.size() == write_updates.size(), "nesterov needs one flag per tensor");
+  TORCH_CHECK(write_updates.empty() || update_momentum, "writing updates needs the momentum update");
   double* norm_data = nullptr;
   if (squared_norms.has_value()) {
     TORCH_CHECK(squared_norms->device().is_cpu(), "squared_norms must be on CPU");
@@ -686,6 +709,9 @@ void muon_accumulate_multi_(
     TORCH_CHECK(gradient_sums[i].scalar_type() == torch::kBFloat16, "gradient_sum must be bfloat16");
     TORCH_CHECK(gradient_sums[i].is_contiguous(), "gradient_sum must be contiguous");
     TORCH_CHECK(momentums[i].numel() == grads[i].numel(), "grad shape must match momentum shape");
+    TORCH_CHECK(
+        write_updates.empty() || !write_updates[i] || grads[i].scalar_type() == torch::kBFloat16,
+        "updates are written over BF16 gradients");
     TORCH_CHECK(momentums[i].numel() == gradient_sums[i].numel(), "gradient_sum shape must match momentum shape");
     const int64_t numel = momentums[i].numel();
     spans.push_back(MuonAccumulateSpan{
@@ -696,6 +722,8 @@ void muon_accumulate_multi_(
         first[i],
         static_cast<float>(mus[i]),
         norm_data == nullptr ? nullptr : norm_data + i,
+        write_updates.empty() || !write_updates[i] ? nullptr : grads[i].data_ptr<at::BFloat16>(),
+        !nesterov.empty() && nesterov[i],
         total_numel,
         total_numel + numel,
     });

@@ -111,6 +111,7 @@ class GradientOffloadManager:
         momentum_targets: dict[int, tuple[torch.Tensor, float]] | None = None,
         param_ready_callback: Callable[[int], None] | None = None,
         progress_callback: Callable[[int | None], None] | None = None,
+        input_stager=None,
         num_threads: int | None = None,
     ):
         momentum_targets = momentum_targets or {}
@@ -122,6 +123,9 @@ class GradientOffloadManager:
         # Called on the backward thread with each parameter's id as the final backward offloads its gradient, in the
         # backward's order, and with None at the end of the final backward.
         self._progress_callback = progress_callback
+        # While active, the final-backward accumulation of a momentum target also forms its Newton-Schulz input in
+        # the gradient's pinned slot, and the stager copies it to the GPU (see OffloadedMuon.stage).
+        self._input_stager = input_stager
         self._dp_replicate = dp_replicate
         self._chunk_ready_callback = chunk_ready_callback
         self._timeout_seconds = timeout_seconds
@@ -210,7 +214,9 @@ class GradientOffloadManager:
             queue.SimpleQueue()
         )
         self._tasks: queue.SimpleQueue[_GradientCopyTask | _BackwardBoundaryTask | None] = queue.SimpleQueue()
-        self._release_tasks: queue.SimpleQueue[_PinnedTransferSlot | None] = queue.SimpleQueue()
+        self._release_tasks: queue.SimpleQueue[
+            _PinnedTransferSlot | tuple[_PinnedTransferSlot, torch.cuda.Event] | None
+        ] = queue.SimpleQueue()
         self._condition = threading.Condition()
         self._gradient_scale = 1.0
         self._accumulation_scale = 1.0
@@ -443,10 +449,20 @@ class GradientOffloadManager:
                 for item in batch
             ]
             momentum_indices = [index for index, buffer in enumerate(buffers) if buffer.momentum is not None]
+            staged_slots: dict[int, torch.cuda.Event] = {}
             if momentum_indices:
                 # A final-backward gradient completes its sum: the clipping norm takes the sum's squares from here.
                 final = any(batch[index].request.final_backward for index in momentum_indices)
                 squared_norms = torch.zeros(len(momentum_indices), dtype=torch.float64) if final else None
+                write_updates = nesterov = None
+                if final and self._input_stager is not None and self._input_stager.active():
+                    write_updates = [
+                        batch[index].request.final_backward and sources[index].dtype == torch.bfloat16
+                        for index in momentum_indices
+                    ]
+                    nesterov = [
+                        self._input_stager.nesterov(batch[index].request.param_id) for index in momentum_indices
+                    ]
                 native_muon_accumulate_multi_(
                     [buffers[index].momentum for index in momentum_indices],
                     [buffers[index].accumulator for index in momentum_indices],
@@ -456,7 +472,14 @@ class GradientOffloadManager:
                     gradient_scale=self._accumulation_scale,
                     update_momentum=self._momentum_in_backward,
                     squared_norms=squared_norms,
+                    write_updates=write_updates,
+                    nesterov=nesterov,
                 )
+                for position, index in enumerate(momentum_indices):
+                    if write_updates is not None and write_updates[position]:
+                        # The slot holds the input now: it returns to the free slots once copied to the GPU.
+                        staged = self._input_stager.stage(batch[index].request.param_id, sources[index])
+                        staged_slots[index] = staged
                 if final:
                     for position, index in enumerate(momentum_indices):
                         if batch[index].request.final_backward:
@@ -481,7 +504,10 @@ class GradientOffloadManager:
             self._timings["materialize"] = (
                 self._timings.get("materialize", 0.0) + time.perf_counter() - materialize_start
             )
-            for item in batch:
+            for index, item in enumerate(batch):
+                if index in staged_slots:
+                    self._release_tasks.put((item.slot, staged_slots[index]))
+                    continue
                 dtype = item.slot.tensor.dtype
                 slot_class = "normal" if item.slot.tensor.numel() == self._input_normal_capacity[dtype] else "oversized"
                 self._free_input_slots[dtype][slot_class].put(item.slot)
@@ -510,9 +536,18 @@ class GradientOffloadManager:
 
     def _release_loop(self) -> None:
         while True:
-            slot = self._release_tasks.get()
-            if slot is None:
+            task = self._release_tasks.get()
+            if task is None:
                 return
+            if isinstance(task, tuple):
+                # A D2H slot whose contents the input stager copies to the GPU
+                slot, copied = task
+                copied.synchronize()
+                dtype = slot.tensor.dtype
+                slot_class = "normal" if slot.tensor.numel() == self._input_normal_capacity[dtype] else "oversized"
+                self._free_input_slots[dtype][slot_class].put(slot)
+                continue
+            slot = task
             slot.event.synchronize()
             dtype = slot.tensor.dtype
             slot_class = "normal" if slot.tensor.numel() == self._output_normal_capacity[dtype] else "oversized"
@@ -871,6 +906,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             momentum_targets=self._muon_momentum_targets() if self._muon else None,
             param_ready_callback=self._muon_param_ready if self._muon else None,
             progress_callback=self._muon_progress if self._muon else None,
+            input_stager=self._offloaded_muon,
             num_threads=num_threads,
         )
 

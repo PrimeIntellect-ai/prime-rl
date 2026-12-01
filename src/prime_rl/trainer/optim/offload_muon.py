@@ -211,9 +211,10 @@ def _prepare(
     staging: PinnedStagingRing,
     scales: tuple[float, float, float],
     streams: Streams,
+    staged: dict[int, Tensor] | None = None,
 ) -> tuple[list[Tensor], torch.cuda.Event]:
-    """Form the batch's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU. Returns the inputs and an
-    event after their copies.
+    """Form the batch's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, except those already there
+    in ``staged`` (by model parameter id). Returns the inputs and an event after their copies.
 
     ``gradients`` maps each master's id to its unscaled gradient sum. ``scales`` are ``(decay, correction, scale)``:
     ``momentum = decay * momentum + correction * sum``, then the input is ``mu * momentum + scale * sum`` with
@@ -222,7 +223,10 @@ def _prepare(
     group = batch.group
     momentum_decay, momentum_correction, gradient_scale = scales
     inputs = []
-    for master in batch.masters:
+    for master, param in zip(batch.masters, batch.model_params):
+        if staged is not None and id(param) in staged:
+            inputs.append(staged.pop(id(param)))
+            continue
         momentum = optimizer.state[master]["momentum"].view(-1)
         gradient_sum = gradients[id(master)].view(-1)
         with torch.cuda.stream(streams.h2d):
@@ -277,10 +281,11 @@ def _apply(
     streams: Streams,
     decay: float | None = None,
     upload: bool = True,
-) -> None:
+):
     """Copy the updates to the CPU, apply them to the masters with dion's arithmetic
     (``master = decay * master + update``, by default with dion's weight decay ``1 - lr * weight_decay``) and upload
-    the BF16 model parameters from the staged chunk each update arrived in."""
+    the BF16 model parameters from the staged chunk each update arrived in. Yields after each applied chunk, so
+    that the caller can do more urgent work in between."""
     group = batch.group
     if decay is None:
         # dion computes the decay factor in FP32.
@@ -294,6 +299,7 @@ def _apply(
             end = min(start + staging.numel, master.numel())
             if len(pending) == len(staging):
                 _apply_chunk(*pending.popleft(), decay, streams.h2d)
+                yield
             buffer, event = staging.acquire()
             staged = buffer[: end - start]
             with torch.cuda.stream(streams.d2h):
@@ -304,6 +310,7 @@ def _apply(
             )
     while pending:
         _apply_chunk(*pending.popleft(), decay, streams.h2d)
+        yield
 
 
 def _apply_chunk(
@@ -371,7 +378,7 @@ class _HiddenStep:
     next_launch: int = 0
     applied: int = 0
     launched: deque = field(default_factory=deque)
-    done: bool = False
+    workers_done: int = 0
     error: BaseException | None = None
 
     def __post_init__(self):
@@ -385,8 +392,8 @@ class OffloadedMuon:
     inputs (``_prepare``), the GPU orthogonalizes them with dion's collectives and arithmetic (``_launch``), and the
     CPU applies the updates to the masters and uploads the BF16 model parameters (``_apply``).
 
-    During the final backward (``progress`` and ``param_ready`` drive it), a worker thread prepares each batch once
-    its gradients are complete and applies it once its updates are; the backward thread launches the batches in the
+    During the final backward (``progress`` and ``param_ready`` drive it), one worker thread prepares each batch once
+    its gradients are complete and another applies it once its updates are; the backward thread launches the batches in the
     plan's order at fixed points of the backward, ``LAUNCH_LAG`` offloaded gradients after the batch's last one, so
     that their collectives keep the same order relative to FSDP's on every rank. The step assumes that clipping
     leaves the gradients unscaled; ``finish_hidden`` completes it and, when clipping does scale them, replaces every
@@ -404,7 +411,9 @@ class OffloadedMuon:
         self._groups: dict = {}
         self.plan = build_muon_plan(optimizer, model_params, self._groups)
         self._batch_index = {id(param): index for index, batch in enumerate(self.plan) for param in batch.model_params}
-        self._staging = PinnedStagingRing()
+        # Preparing a batch can interrupt applying another, so each has its own staging buffers.
+        self._prepare_staging = PinnedStagingRing()
+        self._apply_staging = PinnedStagingRing()
         self._streams = Streams(h2d=torch.cuda.Stream(), d2h=torch.cuda.Stream())
         self._stream = torch.cuda.Stream()
         self._device = torch.cuda.current_device()
@@ -412,6 +421,9 @@ class OffloadedMuon:
         self._condition = threading.Condition()
         self._hidden: _HiddenStep | None = None
         self._warmed_up = False
+        # Newton-Schulz inputs the gradient pipeline formed and copied to the GPU this step, by model parameter id
+        self._staged: dict[int, Tensor] = {}
+        self._nesterov = {id(param): batch.group["nesterov"] for batch in self.plan for param in batch.model_params}
         _warm_up(self._groups.values())
 
     def _gradients(self, batch: MuonBatch, gradients: dict[int, Tensor]) -> dict[int, Tensor] | None:
@@ -438,13 +450,13 @@ class OffloadedMuon:
                 skipped.append(batch)
                 continue
             inputs, copied = _prepare(
-                batch, self.optimizer, gradients, self._staging, scales_of(batch.group), self._streams
+                batch, self.optimizer, gradients, self._prepare_staging, scales_of(batch.group), self._streams
             )
             launched.append((batch, *_launch(batch, self.optimizer, inputs, copied, negate)))
             if len(launched) > 1:
-                _apply(*launched.popleft(), self._staging, self._streams, decay, upload)
+                deque(_apply(*launched.popleft(), self._apply_staging, self._streams, decay, upload), maxlen=0)
         while launched:
-            _apply(*launched.popleft(), self._staging, self._streams, decay, upload)
+            deque(_apply(*launched.popleft(), self._apply_staging, self._streams, decay, upload), maxlen=0)
         return skipped
 
     def _run_leftovers(self, skipped: list[MuonBatch], gradients: dict[int, Tensor], scales_of) -> None:
@@ -483,6 +495,25 @@ class OffloadedMuon:
         # flight can wait for them, NCCL's included, which never finish if another rank waits for this one.
         self._warmed_up = True
 
+    def active(self) -> bool:
+        """Whether the gradient pipeline forms the Newton-Schulz inputs this step (``GradientOffloadManager``)."""
+        return self._warmed_up
+
+    def nesterov(self, param_id: int) -> bool:
+        return self._nesterov.get(param_id, False)
+
+    def stage(self, param_id: int, update: Tensor) -> torch.cuda.Event:
+        """Copy the Newton-Schulz input the gradient pipeline formed in pinned memory to the GPU, for the batch's
+        preparation. Returns an event after the copy."""
+        with torch.cuda.stream(self._streams.h2d):
+            staged = torch.empty(update.shape, dtype=torch.bfloat16, device="cuda")
+            staged.copy_(update, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+        with self._condition:
+            self._staged[param_id] = staged
+        return copied
+
     @property
     def hidden(self) -> bool:
         """Whether this step's updates run during backward."""
@@ -491,9 +522,10 @@ class OffloadedMuon:
     def _hidden_step(self, manager) -> "_HiddenStep":
         if self._hidden is None:
             self._hidden = _HiddenStep(self.plan, manager.accumulation_scale)
-            threading.Thread(
-                target=self._worker_loop, args=(self._hidden, manager), name="muon-step", daemon=True
-            ).start()
+            for target, name in ((self._prepare_loop, "muon-prepare"), (self._apply_loop, "muon-apply")):
+                threading.Thread(
+                    target=self._worker, args=(target, self._hidden, manager), name=name, daemon=True
+                ).start()
         return self._hidden
 
     def param_ready(self, param_id: int, manager) -> None:
@@ -529,13 +561,15 @@ class OffloadedMuon:
             wait_start = time.perf_counter()
             if not state.prepared.wait(timeout=self._timeout):
                 raise TimeoutError(f"A Muon batch was not prepared within {self._timeout:.0f} s")
+            prepared = time.perf_counter()
+            timings["muon_launch_wait_prepare"] += prepared - wait_start
             with self._condition:
                 if not self._condition.wait_for(
                     lambda: hidden.next_launch - hidden.applied < self.MAX_IN_FLIGHT or hidden.error is not None,
                     timeout=self._timeout,
                 ):
                     raise TimeoutError(f"No Muon batch was applied within {self._timeout:.0f} s")
-            timings["muon_launch_wait"] += time.perf_counter() - wait_start
+            timings["muon_launch_wait_apply"] += time.perf_counter() - prepared
             if hidden.error is not None:
                 raise RuntimeError("The Muon step during backward failed") from hidden.error
             if not state.skipped:
@@ -547,70 +581,79 @@ class OffloadedMuon:
                 hidden.launched.append(state)
                 self._condition.notify_all()
 
-    def _worker_loop(self, hidden: "_HiddenStep", manager) -> None:
-        """Prepare the batches in the plan's order as their gradients complete, ahead of their launch, and apply
-        the launched ones as their updates complete."""
+    def _worker(self, loop, hidden: "_HiddenStep", manager) -> None:
         try:
-            started = time.perf_counter()
             torch.cuda.set_device(self._device)
-            set_cpu_kernel_threads(self._num_threads)
-            scales = (1.0, 0.0, hidden.scale)
-            next_prepare = 0
+            # The gradient pipeline forms most inputs, so preparing has little to compute.
+            threads = self._num_threads if loop == self._apply_loop else max(1, self._num_threads // 2)
+            set_cpu_kernel_threads(threads)
             with torch.no_grad():
-                while hidden.applied < len(hidden.states):
-                    with self._condition:
-                        prepare = (
-                            hidden.states[next_prepare]
-                            if next_prepare < len(hidden.states)
-                            and hidden.states[next_prepare].batch.param_ids <= hidden.ready
-                            else None
-                        )
-                        apply = hidden.launched[0] if hidden.launched else None
-                        if apply is not None and not (apply.skipped or apply.updated.query()):
-                            apply = None
-                        if apply is not None and prepare is None:
-                            hidden.launched.popleft()
-                        if prepare is None and apply is None:
-                            self._condition.wait(timeout=0.002)
-                            continue
-                    if prepare is not None:
-                        gradients = {}
-                        for master, param in zip(prepare.batch.masters, prepare.batch.model_params):
-                            gradient = manager.gradient(id(param))
-                            if gradient is not None:
-                                gradients[id(master)] = gradient
-                        if self._gradients(prepare.batch, gradients) is None:
-                            prepare.skipped = True
-                        else:
-                            prepare.inputs, prepare.copied = _prepare(
-                                prepare.batch, self.optimizer, gradients, self._staging, scales, self._streams
-                            )
-                        prepare.prepared.set()
-                        next_prepare += 1
-                        continue
-                    if not apply.skipped:
-                        _apply(apply.batch, apply.updates, apply.updated, self._staging, self._streams)
-                        apply.updates = None
-                    with self._condition:
-                        hidden.applied += 1
-                        self._condition.notify_all()
-            timings["muon_hidden"] += time.perf_counter() - started
+                loop(hidden, manager)
         except BaseException as error:
             hidden.error = error
             for state in hidden.states:
                 state.prepared.set()
         with self._condition:
-            hidden.done = True
+            hidden.workers_done += 1
             self._condition.notify_all()
+
+    def _prepare_loop(self, hidden: "_HiddenStep", manager) -> None:
+        """Prepare the batches in the plan's order as their gradients complete, ahead of their launch."""
+        scales = (1.0, 0.0, hidden.scale)
+        for state in hidden.states:
+            with self._condition:
+                while not state.batch.param_ids <= hidden.ready:
+                    if hidden.error is not None:
+                        return
+                    self._condition.wait(timeout=1.0)
+            gradients = {}
+            for master, param in zip(state.batch.masters, state.batch.model_params):
+                gradient = manager.gradient(id(param))
+                if gradient is not None:
+                    gradients[id(master)] = gradient
+            if self._gradients(state.batch, gradients) is None:
+                state.skipped = True
+            else:
+                with self._condition:
+                    staged = {
+                        id(param): self._staged.pop(id(param))
+                        for param in state.batch.model_params
+                        if id(param) in self._staged
+                    }
+                state.inputs, state.copied = _prepare(
+                    state.batch, self.optimizer, gradients, self._prepare_staging, scales, self._streams, staged
+                )
+            state.prepared.set()
+
+    def _apply_loop(self, hidden: "_HiddenStep", manager) -> None:
+        """Apply the launched batches in order as their updates complete on the GPU."""
+        started = time.perf_counter()
+        while hidden.applied < len(hidden.states):
+            with self._condition:
+                if hidden.error is not None:
+                    return
+                state = hidden.launched[0] if hidden.launched else None
+                if state is None or not (state.skipped or state.updated.query()):
+                    self._condition.wait(timeout=0.002)
+                    continue
+                hidden.launched.popleft()
+            if not state.skipped:
+                deque(_apply(state.batch, state.updates, state.updated, self._apply_staging, self._streams), maxlen=0)
+                state.updates = None
+            with self._condition:
+                hidden.applied += 1
+                self._condition.notify_all()
+        timings["muon_hidden"] += time.perf_counter() - started
 
     def finish_hidden(self, gradients: dict[int, Tensor], *, gradient_scale: float, accumulation_scale: float) -> None:
         """Complete a step whose updates ran during backward. ``gradients`` maps each master's id to its gradient sum."""
         hidden = self._hidden
         wait_start = time.perf_counter()
         with self._condition:
-            if not self._condition.wait_for(lambda: hidden.done, timeout=self._timeout):
+            if not self._condition.wait_for(lambda: hidden.workers_done == 2, timeout=self._timeout):
                 raise TimeoutError(f"The Muon step during backward did not finish in {self._timeout:.0f} s")
             self._hidden = None
+            self._staged.clear()
         timings["muon_wait"] += time.perf_counter() - wait_start
         torch.cuda.current_stream().wait_stream(self._stream)
         torch.cuda.current_stream().wait_stream(self._streams.h2d)
