@@ -39,8 +39,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 4. End-to-end training: pretraining, SFT, RL and evals.
 5. Multi-node deployment with Slurm support.
 6. Broad [model support](#models), including multimodal models.
-7. Hackable, modular, and extensible by design.
-8. Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
+7. Launch-ready [recipes](recipes/README.md) for frontier models across every entrypoint: RL, SFT and inference.
 
 
 ## Models
