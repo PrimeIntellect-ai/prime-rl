@@ -319,6 +319,46 @@ def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
         assert sum(weights) == pytest.approx(1.0)
 
 
+def _truncated(episode: vf.Episode) -> vf.Episode:
+    episode.traces[0].stop("max_turn_tokens")
+    return episode
+
+
+def _grpo_masked(group: list[vf.Episode], **config) -> list[float]:
+    algo = GRPOAlgorithm(GRPOAlgoConfig(mask_truncated=True, **config), clients=None)
+    return [_scalar(head) for head in _score(algo, group)]
+
+
+def test_grpo_mask_truncated_zeroes_truncated_and_rebases_the_baseline():
+    def group():
+        return [_make_episode(1.0), _truncated(_make_episode(0.0)), _make_episode(0.0), _make_episode(0.5)]
+
+    # kept rewards [1, 0, 0.5]: baseline 0.5, and the truncated rollout gets zero advantage
+    assert _grpo_masked(group()) == pytest.approx([0.5, 0.0, -0.5, 0.0])
+    # off by default: the truncated rollout stays in the baseline (mean 0.375)
+    assert _grpo(group()) == pytest.approx([0.625, -0.375, -0.375, 0.125])
+    # a group whose every rollout is truncated trains nothing
+    assert _grpo_masked([_truncated(_make_episode(1.0)), _truncated(_make_episode(0.0))]) == pytest.approx([0.0, 0.0])
+
+
+def test_grpo_mask_truncated_length_weighted_baseline_uses_kept_rollouts():
+    # kept L = [10, 20], rewards [1, 0]: b = (10 * 1 + 20 * 0) / 30 = 1/3
+    group = [_make_episode(1.0, 10), _make_episode(0.0, 20), _truncated(_make_episode(1.0, 30))]
+    assert _grpo_masked(group, length_weighted_baseline=True) == pytest.approx([2 / 3, -1 / 3, 0.0])
+
+
+def test_grpo_mask_truncated_prompt_aggregation_counts_kept_tokens():
+    algo = GRPOAlgorithm(GRPOAlgoConfig(mask_truncated=True, loss_aggregation="prompt"), clients=None)
+    episodes = [_make_episode(1.0, 10), _make_episode(0.0, 30), _truncated(_make_episode(1.0, 50))]
+    group = [received(episode) for episode in episodes]
+    asyncio.run(algo.score_group(group))
+    # T_q = 40 kept tokens, so the kept rollouts' weights sum to 1
+    kept = [w for episode in group[:2] for sample in train_trace(episode.traces[0]) for w in sample.rl_weights]
+    assert sorted(set(kept)) == pytest.approx([0.0, 1 / 40])
+    assert sum(kept) == pytest.approx(1.0)
+    assert trace_advantage(group[2].traces[0]) == pytest.approx(0.0)
+
+
 # --------------------------------------------------------------------------
 # GRPO linear length penalty: pass_rate-scaled penalty before the baseline.
 # --------------------------------------------------------------------------
