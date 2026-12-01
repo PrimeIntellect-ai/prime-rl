@@ -35,7 +35,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 - **Algorithms.** Built-in losses, advantages and curricula, plus plugins for your own. See [Algorithms](docs/algorithms.md).
 - **Environments.** Built-in open-source and in-house environments via [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) and [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs).
 - **End-to-end.** Pretraining, SFT, RL, LoRA and evals, with live run control and a local dashboard. See [Training](docs/training.md).
-- **Models and recipes.** Custom implementations for frontier models, including multimodal ones, with launch-ready [recipes](recipes/README.md).
+- **Models and recipes.** Custom model implementations, including multimodal ones, with launch-ready [recipes](recipes/README.md).
 
 
 ## Models & Recipes
