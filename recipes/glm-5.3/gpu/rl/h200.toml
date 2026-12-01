@@ -1,6 +1,7 @@
 # H200 overlay for rl.toml: 16 trainer nodes with an FP8 trainer, and P/D-disaggregated inference
 # behind the default vllm-router (4 two-node prefill replicas, 1 eight-node decode replica). vLLM
-# serves the bf16 checkpoint the trainer broadcasts and quantizes it to per-block FP8 online.
+# serves the bf16 checkpoint the trainer broadcasts and quantizes it to per-block FP8 online. Fitted at
+# 128k; not tested at 256k.
 #
 #   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 

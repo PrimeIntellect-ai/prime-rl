@@ -19,8 +19,9 @@ recipes/
 
 The RL recipes have three layers:
 
-1. `<model>/rl.toml`: the model definition: the model, its optimizer, and its inference engine
-   settings that do not depend on hardware (context length, parsers, prefix caching, router replay).
+1. `<model>/rl.toml`: the model definition: the model and its inference engine settings that do
+   not depend on hardware (context length, parsers, prefix caching). Every model uses the trainer
+   defaults for the optimizer, learning rate and router replay.
 2. `<model>/gpu/rl/h200.toml`: the compute overlay (`b300.toml` for B300, `h100.toml` for H100 80GB;
    its header gives the node counts): trainer nodes and parallelism, and the inference layout.
 3. `data/rl/<domain>.toml`: one representative data overlay per domain, updated as models get
@@ -35,12 +36,13 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
     --slurm.partition <partition> --output-dir <shared-dir>
 ```
 
-Most models run at 256k context. GLM-4.5-Air, GLM-5.3, MiniMax-M2.5 and INTELLECT-3.1
-run at 128k and are not in the trainer fit table below.
+Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
+GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
-checkpointing and activation offloading.
+checkpointing and activation offloading. The recipes now use the default optimizer (AdamW), which
+keeps one more state per parameter than Muon, so peak memory can be higher than measured.
 
 | Model | Trainer nodes | Throughput | Throughput per GPU | Peak memory | Notes |
 |---|---|---|---|---|---|
@@ -62,6 +64,26 @@ headers.
 H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. They keep the H200
 node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
 Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
+
+## Coverage
+
+Each mark links the compute overlay for that model, entrypoint and GPU:
+
+| Model | SFT H100 | SFT H200 | SFT B200 | SFT B300 | RL H100 | RL H200 | RL B200 | RL B300 | Inference H100 | Inference H200 | Inference B200 | Inference B300 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
+| `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `muse-glimmer-30b` |  | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
 ## One model per family and size
 

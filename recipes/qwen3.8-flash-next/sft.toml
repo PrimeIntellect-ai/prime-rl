@@ -6,9 +6,6 @@
 [model]
 name = "Qwen/Qwen3.8-Flash-Next"
 
-[optim]
-type = "muon"
-
 [data]
 seq_len = 262144
 

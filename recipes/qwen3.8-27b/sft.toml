@@ -6,9 +6,6 @@
 [model]
 name = "Qwen/Qwen3.8-27B"
 
-[optim]
-type = "muon"
-
 [data]
 seq_len = 262144
 

@@ -18,9 +18,6 @@ seq_len = 262144
 # inference overlays quantize them online, so both sides start from the same checkpoint.
 name = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
 
-[weight_broadcast]
-type = "nccl"
-
 # Full fp32 matmuls on both sides, so the fp32 hyper-connections compute the same values in the
 # trainer and in vLLM.
 [trainer]
@@ -28,10 +25,6 @@ matmul_precision = "highest"
 
 [inference.env_vars]
 VLLM_FLOAT32_MATMUL_PRECISION = "highest"
-
-[trainer.optim]
-type = "muon"
-lr = 1e-6
 
 [orchestrator.renderer]
 # The bf16 re-export is not in the renderer map, so name the renderer explicitly.

@@ -1,19 +1,17 @@
-# MiniMax-M2.5 (MoE) RL at 128k context. Model settings only: compose it with a compute overlay
-# from `gpu/rl/` and a data config from `recipes/data/rl/`:
+# MiniMax-M2.5 (MoE) RL at 192k context, its native maximum. Model settings only: compose it with a
+# compute overlay from `gpu/rl/` and a data config from `recipes/data/rl/`:
 #
 #   uv run rl @ recipes/minimax-m2.5/rl.toml @ recipes/minimax-m2.5/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
-seq_len = 131072
+seq_len = 196608
 
 [slurm]
 
 [model]
 name = "PrimeIntellect/MiniMax-M2.5-bf16"
 
-[trainer.optim]
-type = "adamw"
-lr = 1e-6
-weight_decay = 0.01
-
 [orchestrator.renderer]
 name = "minimax-m2"
+
+[inference.vllm]
+max_model_len = 196608

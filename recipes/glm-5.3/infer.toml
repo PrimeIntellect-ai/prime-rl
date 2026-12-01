@@ -1,4 +1,4 @@
-# GLM-5.3 inference at 128k context, from the FP8 checkpoint. Model settings only: compose it with a
+# GLM-5.3 inference at 256k context, from the FP8 checkpoint. Model settings only: compose it with a
 # compute overlay from `gpu/infer/`:
 #
 #   uv run inference @ recipes/glm-5.3/infer.toml @ recipes/glm-5.3/gpu/infer/h200.toml
@@ -7,6 +7,6 @@
 
 [vllm]
 model = "zai-org/GLM-5.3"
-max_model_len = 131072
+max_model_len = 262144
 tool_call_parser = "auto"
 reasoning_parser = "glm45"

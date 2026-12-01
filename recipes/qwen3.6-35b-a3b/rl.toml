@@ -12,13 +12,6 @@ seq_len = 262144
 [model]
 name = "Qwen/Qwen3.6-35B-A3B"
 
-[weight_broadcast]
-type = "nccl"
-
-[trainer.optim]
-type = "muon"
-lr = 1e-6
-
 [inference.vllm]
 max_model_len = 262144
 enable_prefix_caching = true

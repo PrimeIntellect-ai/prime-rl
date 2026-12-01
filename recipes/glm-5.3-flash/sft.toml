@@ -6,9 +6,6 @@
 [model]
 name = "zai-org/GLM-5.3-Flash-BF16"
 
-[optim]
-type = "muon"
-
 [data]
 seq_len = 262144
 

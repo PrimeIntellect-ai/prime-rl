@@ -6,10 +6,7 @@
 [model]
 name = "meta-models/Muse-Glimmer-30B"
 
-[optim]
-type = "muon"
-
 [data]
-seq_len = 262144
+seq_len = 131072
 
 [slurm]

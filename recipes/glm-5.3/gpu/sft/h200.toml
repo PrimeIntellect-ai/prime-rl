@@ -1,5 +1,5 @@
-# H200 overlay for sft.toml: 8 trainer nodes at 128k, cp 8, ep 8, optimizer offload, full activation
-# checkpointing with activation offloading. Tested.
+# H200 overlay for sft.toml: 8 trainer nodes, cp 8, ep 8, optimizer offload, full activation
+# checkpointing with activation offloading. Tested at 128k; not tested at 256k.
 #
 #   uv run sft @ recipes/glm-5.3/sft.toml @ recipes/glm-5.3/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 

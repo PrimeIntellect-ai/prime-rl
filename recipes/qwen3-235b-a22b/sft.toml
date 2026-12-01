@@ -13,12 +13,8 @@ name = "qwen3"
 
 [model]
 name = "Qwen/Qwen3-235B-A22B-Thinking-2507"
-seq_len = 16384
-
-[optim]
-type = "adamw"
 
 [data]
-seq_len = 16384
+seq_len = 262144
 
 [slurm]
