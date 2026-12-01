@@ -4,8 +4,14 @@ from transformers import PretrainedConfig
 
 from prime_rl.trainer.sft.system_one.clef_flash import ClefFlashStrategy
 from prime_rl.trainer.sft.system_one.data import SystemOneStrategy
+from prime_rl.trainer.sft.system_one.next_token import NextTokenStrategy
+from prime_rl.trainer.sft.system_one.slot_lm import SlotLMStrategy
 
-SYSTEM_ONE_STRATEGIES: dict[str, type[SystemOneStrategy]] = {"ClefFlashForJointSchema": ClefFlashStrategy}
+SYSTEM_ONE_STRATEGIES: dict[str, type[SystemOneStrategy]] = {
+    "ClefFlashForJointSchema": ClefFlashStrategy,
+    "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
+    "Qwen3_5ForSlotDecision": SlotLMStrategy,
+}
 """Architecture name -> strategy."""
 
 

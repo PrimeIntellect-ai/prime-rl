@@ -26,6 +26,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.ckpt import load_generation_config
 from prime_rl.trainer.model import get_model, setup_tokenizer, stock_config
+from prime_rl.trainer.models import get_selected_by_extra_config
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
 from prime_rl.trainer.vlm import setup_processor
@@ -298,6 +299,8 @@ def save_model_assets(
     extra_config_file = getattr(model, "extra_config_file", None)
     if extra_config_file is not None:
         extra_config = getattr(config, model.extra_config_attr)
+    # A class selected by an extra config file or key is saved with the stock config.json it extends
+    if type(model) in get_selected_by_extra_config():
         config = stock_config(config, type(model))
     _export_config(config)
     config.save_pretrained(output_dir)
