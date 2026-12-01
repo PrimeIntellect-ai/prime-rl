@@ -54,7 +54,7 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 | <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/699484cbe85a4b61cbc5ee0f/GpYWuz-CovEFgbPOW21dZ.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Poolside | `Laguna-XS.2`, `Laguna-XS-2.1`, `Laguna-S-2.1`, `Laguna-M.1` | ✅ | ✅ |
 | <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6435718aaaef013d1aec3b8b/GZPnGkfMn8Ino6JbkL4fJ.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Arcee | `Trinity-Nano`, `Trinity-Mini`, `Trinity-Large` | ✅ | ✅ |
 | <img src="docs/assets/logos/openai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✅ | ✅ |
-| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/61e020e4a343274bb132e138/H2mcdPRWtl4iKLd-OYYBc.jpeg" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✅ | ✅ |
+| <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/61e020e4a343274bb132e138/H2mcdPRWtl4iKLd-OYYBc.jpeg" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✅ | ✅ |
 
 ## Setup
 
