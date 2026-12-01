@@ -31,7 +31,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 - **Fully async RL.** Inference and training overlap with bounded staleness, and new weights reach inference over NCCL or RDMA ([ModelExpress](docs/model-express.md)).
 - **Scale.** FSDP2 and vLLM train 1T+ MoE models on 1000+ GPUs, with EP, CP and custom kernels. See [Scaling](docs/scaling.md).
 - **Low precision.** FP8, MXFP8 and NVFP4 in training and inference. See [Advanced](docs/advanced.md#low-precision-training).
-- **Agentic inference.** One router over all engines, with P/D disaggregation, wide-EP, speculative decoding and KV cache offload. See [Inference](docs/inference.md).
+- **Agentic inference.** One router over all engines, with P/D disaggregation, wide-EP, spec dec and KV cache offload. See [Inference](docs/inference.md).
 - **Algorithms.** Built-in losses, advantages and curricula, plus plugins for your own. See [Algorithms](docs/algorithms.md).
 - **Environments.** [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) integration, plus built-in open-source and in-house environments from [`prime-envs`](https://github.com/PrimeIntellect-ai/prime-envs).
 - **End-to-end.** Pretraining, SFT, RL, LoRA and evals, with live run control and a local dashboard. See [Training](docs/training.md).
