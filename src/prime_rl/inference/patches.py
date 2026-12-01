@@ -937,8 +937,8 @@ def _warn_pd_decode_load_refused(request, load_end: int) -> None:
         f"Refused {_PD_DECODE_LOADS_REFUSED['count']} P/D decode KV load(s) since the last warning (e.g. "
         f"routed_experts_prompt_start {request.sampling_params.routed_experts_prompt_start} before the loaded prompt "
         f"end {load_end}), so this decode instance recomputes the prompt for its routing rows. The router is not "
-        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to a version "
-        "after 0.2.8."
+        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to "
+        "0.2.9 or later."
     )
     _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
 
