@@ -212,7 +212,6 @@ COPY src /app/src
 COPY packages /app/packages
 COPY deps /app/deps
 COPY dev /app/dev
-COPY examples /app/examples
 COPY recipes /app/recipes
 COPY scripts/docker-editable-pretend-versions.sh /app/scripts/docker-editable-pretend-versions.sh
 COPY scripts/docker_application.py /build/docker_application.py

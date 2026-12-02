@@ -191,6 +191,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 {%- for key, value in inference_env_vars.items() %}
     export {{ key }}="{{ value }}"
 {%- endfor %}
+    # FlashInfer autotune results on shared storage, so a restart reuses them on any host. One directory per node
+    # gives each file a single writer: a rank of this node's engine.
+    export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
 
 {% include '_launch_rank.sh.j2' %}
 {% include '_launch_router.sh.j2' %}

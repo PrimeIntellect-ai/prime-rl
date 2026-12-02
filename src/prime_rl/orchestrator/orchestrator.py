@@ -49,7 +49,7 @@ from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
+from prime_rl.orchestrator.annotations import log_arrival, stamp_batch, stamp_effective_traces
 from prime_rl.orchestrator.ckpt import (
     ROLLOUTS_DIR,
     batch_refs,
@@ -73,7 +73,7 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
-from prime_rl.orchestrator.metrics import TrainEpisodes, dispatch_failure_metrics
+from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -89,7 +89,6 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.orchestrator.utils import (
-    eval_work,
     intercept_vf_logging,
     max_rollout_staleness,
     min_fresh_version,
@@ -428,6 +427,11 @@ class Orchestrator:
             unconsumed_train_rollouts=lambda: self.train_sink.batchable_rollouts() + self.step_loop.unshipped_rollouts,
             batch_size=lambda: self.train_sink.batch_size,
             trainer_rate=lambda: self.trainer_rate,
+            min_version=lambda: (
+                min_fresh_version(self.progress.step, self.config.max_staleness)
+                if self.config.strict_staleness
+                else None
+            ),
         )
         self.concurrency.bind(
             set_limit=self.dispatcher.set_limit,
@@ -1079,40 +1083,21 @@ class Orchestrator:
         get_logger().success("\n\t\t ".join(lines))
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
-        """Persist + log one completed eval epoch through the monitors. Aggregating an epoch
-        walks every trace's node graph, which takes seconds for a large epoch, so it runs in
+        """Persist + log one completed eval epoch through the monitors. Aggregation runs in
         worker threads."""
-        if not batch.episodes and not batch.failures:
+        acc = batch.accumulator
+        if acc.num_episodes == 0 and acc.num_failures == 0:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
             return
 
-        # The non-errored subset is logged on epoch completion (multiple eval envs share the
-        # step's trace file — each epoch appends its cohort once, and every record carries
-        # ``env_name``); the full returned cohort already streamed into ``all`` on arrival.
-        episodes = batch.episodes
-        effective = episodes.effective
-        effective_episodes = await asyncio.to_thread(lambda: effective.trimmed_episodes)
-        if effective_episodes:
-            await monitors.log_annotations(stamp_batch(effective_episodes, batch.step))
-        policy_spans = [eval_work(episode).policy for episode in episodes]
-        if any(span is None for span in policy_spans):
+        if acc.effective_trace_ids:
+            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
+        if acc.missing_policy:
             raise ValueError(f"Eval {batch.env_name} step {batch.step} is missing policy provenance")
-        policy_versions = {span.start for span in policy_spans if span is not None}
-        policy_versions.update(failure.policy_version for failure in batch.failures)
-        policy_version = min(policy_versions)
+        policy_version = min(acc.policy_versions)
 
         def epoch_metrics() -> dict[str, float]:
-            # Episode metrics over {all,effective} (eval batches are per-env, so no `agg` axis).
-            # ``effective`` = non-errored; pass@k / pass^k only over the effective set.
-            metrics: dict[str, float] = {}
-            for subset, pool in (("all", episodes), ("effective", effective)):
-                metrics |= pool.metrics.to_wandb(prefix=f"eval/{batch.env_name}", subset=subset)
-            total_attempts = len(episodes) + len(batch.failures)
-            metrics |= dispatch_failure_metrics(
-                batch.failures,
-                prefix=f"eval/{batch.env_name}/all",
-                total_attempts=total_attempts,
-            )
+            metrics = acc.to_wandb()
             metrics[f"eval/{batch.env_name}/policy_version"] = float(policy_version)
             metrics["step"] = float(batch.step)
             return metrics
@@ -1122,17 +1107,18 @@ class Orchestrator:
         triggered_at = self.eval_triggered_at.pop((batch.env_name, batch.step), None)
         elapsed = (time.perf_counter() - triggered_at) if triggered_at is not None else 0.0
         await asyncio.to_thread(self.log_eval_batch, batch, policy_version=policy_version, elapsed=elapsed)
+        await asyncio.to_thread(trim_process_memory)
 
     def log_eval_batch(self, batch: EvalBatch, *, policy_version: int, elapsed: float) -> None:
         """Success line — quality metrics over the effective set, error rate over the full returned
-        cohort. ``Stat.mean()`` is 0.0 for an empty set."""
-        eff, full = batch.episodes.effective.metrics, batch.episodes.metrics
+        cohort."""
+        s = batch.accumulator.summary_means()
         get_logger().success(
             f"Evaluated {batch.env_name} | "
-            f"Policy v{policy_version} | {format_time(elapsed):>7} | Reward {eff.reward.mean():.4f} | "
-            f"Turns {eff.num_turns.mean():.1f} | Branches {eff.num_branches.mean():.1f} | "
-            f"Error {full.has_error.mean():.1%} | Truncation {eff.is_truncated.mean():.1%} | "
-            f"Timeout {full.is_timeout.mean():.1%}"
+            f"Policy v{policy_version} | {format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
+            f"Turns {s['turns']:.1f} | Branches {s['branches']:.1f} | "
+            f"Error {s['error']:.1%} | Truncation {s['truncation']:.1%} | "
+            f"Timeout {s['timeout']:.1%}"
         )
 
     async def maybe_save_ckpt(self, step: int) -> float:

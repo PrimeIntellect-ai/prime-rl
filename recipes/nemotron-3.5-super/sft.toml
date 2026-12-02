@@ -1,0 +1,19 @@
+# SFT for nemotron-3.5-super. Model settings only: compose it with a compute overlay from `gpu/sft/`
+# and a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/nemotron-3.5-super/sft.toml @ recipes/nemotron-3.5-super/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+name = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"
+
+[optim]
+type = "adamw"
+
+[data]
+seq_len = 262144
+
+# The checkpoint is not in the renderer map; same renderer as rl.toml.
+[renderer]
+name = "nemotron-3.5"
+
+[slurm]

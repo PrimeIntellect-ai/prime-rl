@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     import verifiers.v1 as vf
 
     from prime_rl.env.types import RestoreRef
-    from prime_rl.orchestrator.metrics import EvalEpisodes, TrainEpisodes
+    from prime_rl.orchestrator.metrics import EvalAccumulator, TrainEpisodes
 
 
 @dataclass
@@ -37,7 +37,7 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale"]
 
 
 @dataclass
@@ -45,7 +45,7 @@ class GroupCancellation:
     """Terminal marker for a dropped group: one message covering every episode
     the group still owed the sink (in-flight and never-dispatched), so
     count-to-``group_size`` finalization still fires. ``reason`` distinguishes
-    pipeline decisions (overload cut, superseded eval, shutdown) from episode errors."""
+    pipeline decisions (overload cut, superseded eval, shutdown, stale) from episode errors."""
 
     kind: WorkKind
     env_name: str
@@ -162,17 +162,11 @@ class TrainBatch:
 
 @dataclass
 class EvalBatch:
-    """One env's eval epoch.
-
-    ``episodes`` is the full returned cohort (errored included), while
-    ``failures`` accounts for requests that returned no verifier artifact.
-    """
+    """One env's completed eval epoch as numeric aggregates, without retained episode heads."""
 
     env_name: str
     step: int
-    episodes: EvalEpisodes
-    failures: list[DispatchFailure]
-    cancelled: int = 0
+    accumulator: EvalAccumulator
 
 
 class VersionObserver(Protocol):

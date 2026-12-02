@@ -79,6 +79,8 @@ def routed_experts_row_size(routed_experts: RoutedExperts) -> int:
 
 
 def slice_routed_experts(routed_experts: RoutedExperts, num_tokens: int) -> RoutedExperts:
+    if routed_experts.shape[0] == num_tokens:
+        return routed_experts
     row_size = routed_experts_row_size(routed_experts)
     return RoutedExperts(
         data=routed_experts.data[: num_tokens * row_size],
@@ -88,6 +90,8 @@ def slice_routed_experts(routed_experts: RoutedExperts, num_tokens: int) -> Rout
 
 
 def slice_sampler_support(support: SamplerSupport, num_tokens: int) -> SamplerSupport:
+    if len(support.replayed) == num_tokens:
+        return support
     counts = np.frombuffer(support.counts, dtype=np.int32)[:num_tokens]
     size = int(counts.sum()) * 4
     return SamplerSupport(

@@ -53,10 +53,9 @@ CONFIG_CLASSES = [
 
 
 def get_config_files() -> list[Path]:
-    """Any TOML file inside `dev/`, `examples/`, `recipes/`, `tests/integration/configs/` or `tests/regression/configs/`."""
+    """Any TOML file inside `dev/`, `recipes/`, `tests/integration/configs/` or `tests/regression/configs/`."""
     roots = [
         Path("dev"),
-        Path("examples"),
         Path("recipes"),
         Path("tests/integration/configs"),
         Path("tests/regression/configs"),
@@ -107,8 +106,8 @@ def can_parse(config_cls: type, args: list[str]) -> bool:
 def test_load_configs(config_file: Path):
     """Tests that every config file parses on its own into at least one config class, or is an overlay.
 
-    An overlay only carries the deltas over a base (e.g. the glm-4.5-air budget variants over
-    `swe-budget.toml`). It must be part of a launch command documented in a config's comments,
+    An overlay only carries the deltas over a base (e.g. a recipe's `gpu/rl/h200.toml` over its
+    `rl.toml`). It must be part of a launch command documented in a config's comments,
     which `test_launch_commands` parses.
     """
     if any(config_file in stack for _, _, stack in LAUNCH_COMMANDS):
@@ -185,7 +184,7 @@ def test_rl_launcher_config_roundtrip(tmp_path):
         RLConfig,
         args=[
             "@",
-            "examples/basic/reverse-text/rl.toml",
+            "dev/examples/reverse-text/rl.toml",
             "--output-dir",
             str(tmp_path / "outputs"),
             "--run.name",
