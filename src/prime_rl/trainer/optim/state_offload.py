@@ -8,6 +8,28 @@ from prime_rl.trainer.optim.base import OffloadOptimizer
 from prime_rl.trainer.utils import empty_pinned
 
 
+def _adamw_chunks(groups: list[dict], chunk_bytes: int):
+    """Yield per-chunk views of each param group, leaving ``groups`` intact for the scheduler and DCP.
+
+    Uses each parameter's local shard byte size; AdamW is purely elementwise with no collectives,
+    so ranks do not need identical chunk boundaries. Whole tensors stay intact, so a parameter
+    whose local shard alone exceeds ``chunk_bytes`` runs in its own chunk.
+    """
+    for group in groups:
+        params = []
+        size = 0
+        for param in group["params"]:
+            local = param._local_tensor if isinstance(param, DTensor) else param
+            nbytes = local.numel() * local.element_size()
+            if params and size + nbytes > chunk_bytes:
+                yield {**group, "params": params}
+                params, size = [], 0
+            params.append(param)
+            size += nbytes
+        if params:
+            yield {**group, "params": params}
+
+
 class CPUOffloadOptimizer(OffloadOptimizer):
     """Wraps an optimizer to keep states on CPU, moving to GPU only for step().
 
@@ -16,9 +38,12 @@ class CPUOffloadOptimizer(OffloadOptimizer):
     at the same time: peak memory becomes max(activations, opt_states) instead of sum.
     """
 
-    def __init__(self, optimizer: Optimizer, pin_memory: bool = True):
+    def __init__(self, optimizer: Optimizer, pin_memory: bool = True, chunk_bytes: int | None = None):
+        if chunk_bytes is not None and chunk_bytes <= 0:
+            raise ValueError(f"chunk_bytes must be positive or None, got {chunk_bytes}")
         self.optimizer = optimizer
         self.pin_memory = pin_memory
+        self.chunk_bytes = chunk_bytes
         self._initialized = False
         self._cpu_buffers: dict[tuple[torch.Tensor, str], torch.Tensor] = {}
 
@@ -33,7 +58,7 @@ class CPUOffloadOptimizer(OffloadOptimizer):
             buffer.copy_(src, non_blocking=True)
         return buffer
 
-    def _move_states(self, device: str, params=None):
+    def _move_states(self, device: str, params=None, *, sync: bool = True):
         """Move optimizer states (of ``params``, default all) to CPU or back to GPU.
 
         `step` stays on the CPU, where non-fused AdamW reads it on the host per parameter.
@@ -59,27 +84,38 @@ class CPUOffloadOptimizer(OffloadOptimizer):
                         state[key] = self._offload_to_cpu(param, key, value)
                     else:
                         state[key] = value.to(device, non_blocking=True)
-        if device == "cpu" and torch.cuda.is_initialized():
+        if sync and device == "cpu" and torch.cuda.is_initialized():
             torch.cuda.synchronize()
 
     def step(self, closure=None):
-        """Step one param group at a time, freeing its gradients once applied.
+        """Step one chunk (for AdamW with ``chunk_bytes``) or one param group at a time.
 
-        The peak is one group's states plus the pending gradients, not all states plus all
-        gradients. Gradients are consumed: callers must not read them after ``step``.
+        Only the active chunk/group's states are staged on GPU, and its gradients are freed once
+        applied (callers must not read them after ``step``). D2H copies stay stream-ordered with
+        a single device sync after the last chunk rather than one per chunk.
         """
         param_groups = self.optimizer.param_groups
         result = None
+        if closure is not None:
+            with torch.enable_grad():
+                result = closure()
+        groups = (
+            _adamw_chunks(param_groups, self.chunk_bytes)
+            if type(self.optimizer) is torch.optim.AdamW and self.chunk_bytes is not None
+            else param_groups
+        )
         try:
-            for group in param_groups:
+            for group in groups:
                 self._move_states("cuda", group["params"])
                 self.optimizer.param_groups = [group]
-                result = self.optimizer.step(closure)
-                self._move_states("cpu", group["params"])
+                self.optimizer.step()
+                self._move_states("cpu", group["params"], sync=False)
                 for param in group["params"]:
                     param.grad = None
         finally:
             self.optimizer.param_groups = param_groups
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
         self._initialized = True
         return result
 

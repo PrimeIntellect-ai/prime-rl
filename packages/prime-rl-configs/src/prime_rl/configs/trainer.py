@@ -419,6 +419,9 @@ class ModelConfig(BaseModelConfig):
     offload: OffloadMode = "optimizer"
     """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
 
+    offload_chunk_bytes: int | None = Field(256 << 20, gt=0)
+    """Target parameter byte budget per chunk when staging offloaded AdamW states on GPU (``offload = "optimizer"``). Standard AdamW stages roughly 2x this in FP32 moments per chunk; a parameter whose local shard alone exceeds the budget runs in its own chunk. ``None`` stages each param group whole."""
+
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""
 

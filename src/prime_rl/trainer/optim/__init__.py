@@ -26,6 +26,7 @@ def setup_optimizer(
     offload: OffloadMode = "none",
     model: nn.Module | None = None,
     full_offload_dtype_policy: dict[int, tuple[torch.dtype, torch.dtype]] | None = None,
+    offload_chunk_bytes: int | None = None,
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
@@ -64,7 +65,8 @@ def setup_optimizer(
 
     if cpu_offload:
         get_logger().info("Wrapping optimizer with CPUOffloadOptimizer for optimizer state CPU offloading")
-        return CPUOffloadOptimizer(optimizer), None
+        chunk_bytes = offload_chunk_bytes if config.type == "adamw" else None
+        return CPUOffloadOptimizer(optimizer, chunk_bytes=chunk_bytes), None
 
     return optimizer, None
 

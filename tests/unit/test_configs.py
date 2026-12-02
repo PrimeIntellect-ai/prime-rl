@@ -622,6 +622,15 @@ def test_optimizer_state_offload_keeps_legacy_default(config_cls):
     config = config_cls.model_validate({})
 
     assert config.model.offload == "optimizer"
+    assert config.model.offload_chunk_bytes == 256 << 20
+
+
+@pytest.mark.parametrize("config_cls", [TrainerConfig, SFTConfig])
+def test_offload_chunk_bytes_allows_none_and_rejects_non_positive(config_cls):
+    assert config_cls.model_validate({"model": {"offload_chunk_bytes": None}}).model.offload_chunk_bytes is None
+    assert config_cls.model_validate({"model": {"offload_chunk_bytes": 1024}}).model.offload_chunk_bytes == 1024
+    with pytest.raises(ValidationError):
+        config_cls.model_validate({"model": {"offload_chunk_bytes": 0}})
 
 
 def test_freeze_moe_router_auto_resolves_per_trainer():

@@ -273,6 +273,7 @@ def train(config: TrainerConfig):
         offload=config.model.offload,
         model=model,
         full_offload_dtype_policy=(get_full_offload_dtype_policy(model) if config.model.offload == "full" else None),
+        offload_chunk_bytes=config.model.offload_chunk_bytes,
     )
     logger.debug(f"Initialized optimizer in {format_time(time.perf_counter() - t0)}")
 

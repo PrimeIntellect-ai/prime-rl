@@ -13,7 +13,7 @@ from torch.optim import Optimizer
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress
 from prime_rl.trainer.optim.muon import Muon
-from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
+from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer, _adamw_chunks
 from prime_rl.trainer.utils import get_dcp_group
 
 pytestmark = [pytest.mark.gpu]
@@ -182,3 +182,91 @@ def test_offloaded_async_save_writes_after_it_returned(tmp_path) -> None:
     finally:
         dist.destroy_process_group()
         get_dcp_group.cache_clear()
+
+
+@pytest.mark.parametrize(("chunk_bytes", "expected_chunks"), [(256, 4), (640, 3), (None, 2)])
+def test_chunked_adamw_preserves_groups_updates_and_closure(
+    monkeypatch, chunk_bytes: int | None, expected_chunks: int
+) -> None:
+    expected = make_model(42)
+    actual = make_model(42)
+
+    def make_optimizer(model):
+        params = list(model.parameters())
+        # Group 0 orders two small biases (512 B, 128 B) before a large weight (32,768 B) so 640 B packs
+        # the biases together while keeping the weight whole, and 256 B splits every tensor.
+        return torch.optim.AdamW(
+            [{"params": [params[1], params[3], params[0]], "lr": 1e-3}, {"params": [params[2]], "lr": 2e-3}]
+        )
+
+    reference = make_optimizer(expected)
+    wrapped = CPUOffloadOptimizer(make_optimizer(actual), chunk_bytes=chunk_bytes)
+    original_groups = wrapped.param_groups
+
+    inner_step = wrapped.optimizer.step
+    inner_step_calls = 0
+
+    def counted_step(*args, **kwargs):
+        nonlocal inner_step_calls
+        inner_step_calls += 1
+        return inner_step(*args, **kwargs)
+
+    real_sync = torch.cuda.synchronize
+    sync_calls = 0
+
+    def counted_sync(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return real_sync(*args, **kwargs)
+
+    monkeypatch.setattr(wrapped.optimizer, "step", counted_step)
+    monkeypatch.setattr(torch.cuda, "synchronize", counted_sync)
+
+    closure_grad_enabled = []
+
+    def closure():
+        closure_grad_enabled.append(torch.is_grad_enabled())
+        return 3.0
+
+    for _ in range(2):
+        for a, b in zip(expected.parameters(), actual.parameters(), strict=True):
+            a.grad = torch.ones_like(a)
+            b.grad = torch.ones_like(b)
+        reference.step()
+        reference.zero_grad()
+
+        inner_step_calls = 0
+        sync_calls = 0
+        with torch.no_grad():
+            assert wrapped.step(closure) == 3.0
+        assert inner_step_calls == expected_chunks
+        assert sync_calls == 1
+        assert wrapped.param_groups is original_groups
+        assert all(p.grad is None for p in actual.parameters())
+        assert_params_equal(expected, actual)
+        assert_states_offloaded(wrapped)
+
+    assert closure_grad_enabled == [True, True]
+    for a, b in zip(expected.parameters(), actual.parameters(), strict=True):
+        for key, value in reference.state[a].items():
+            torch.testing.assert_close(wrapped.state[b][key], value.cpu(), rtol=0, atol=0)
+
+
+def test_adamw_chunks_uses_local_dtensor_shard_size() -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.testing._internal.distributed.fake_pg import FakeStore
+
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        # Each DTensor is 1024 B globally (4x64 fp32) but 512 B per rank locally (2x64 fp32).
+        params = [
+            DTensor.from_local(torch.zeros(2, 64), mesh, [Shard(0)], shape=torch.Size([4, 64]), stride=(64, 1))
+            for _ in range(2)
+        ]
+        groups = [{"params": params, "lr": 1e-3}]
+        assert [len(chunk["params"]) for chunk in _adamw_chunks(groups, chunk_bytes=1024)] == [2]
+        assert [len(chunk["params"]) for chunk in _adamw_chunks(groups, chunk_bytes=512)] == [1, 1]
+    finally:
+        dist.destroy_process_group()
