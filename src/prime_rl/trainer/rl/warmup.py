@@ -4,7 +4,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor, nn
 
-from prime_rl.configs.trainer import TrainerConfig, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer import TrainerConfig, rl_micro_batch_multiple
 from prime_rl.trainer.model import iter_moe_blocks
 from prime_rl.trainer.optim import OptimizerLike
 from prime_rl.trainer.rl.data import TensorMicroBatch

@@ -42,8 +42,8 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.configs.diff import ConfigChange, diff_config, merge_resumed_config
-from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable

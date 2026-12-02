@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.monitors.prime import launch_run
 
 

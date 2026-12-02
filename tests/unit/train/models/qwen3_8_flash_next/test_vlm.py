@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer import ModelConfig
 from prime_rl.trainer.model import resolve_auto_attn
 from prime_rl.trainer.models import custom_causal_lm_from_config
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head

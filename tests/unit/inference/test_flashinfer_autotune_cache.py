@@ -4,7 +4,7 @@ from flashinfer.autotuner import autotuner
 from flashinfer.autotuner.autotuner import AutoTuner
 from vllm.model_executor.warmup import flashinfer_autotune_cache
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.inference.patches import monkey_patch_flashinfer_autotune_cache_per_environment
 

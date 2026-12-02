@@ -27,7 +27,7 @@ import numpy as np
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.env_worker_pool import ScoringConfig
+from prime_rl.configs.components.env_worker_pool import ScoringConfig
 from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.types import BaseResponse, SampleToScore, ScoreRequest
 from prime_rl.transports.batch.types import SampleBody

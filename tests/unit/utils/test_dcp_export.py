@@ -15,7 +15,7 @@ from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex, TensorStorageMetadata
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.model import get_model
 from prime_rl.trainer.models.layers.ngram import LAYOUT_BUFFERS
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextForCausalLM, Qwen3_8FlashNextTextConfig

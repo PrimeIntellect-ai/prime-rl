@@ -11,7 +11,7 @@ from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import AssistantMessage, Tool, ToolMessage, Usage, UserMessage, WeightVersionSpan
 
 from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm

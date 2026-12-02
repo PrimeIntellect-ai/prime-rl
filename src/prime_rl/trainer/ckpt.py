@@ -34,8 +34,8 @@ from torch.optim.optimizer import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 
+from prime_rl.configs.components.trainer import CheckpointConfig, ModelConfig
 from prime_rl.configs.shared import ResumeConfig, ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
 from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
 from prime_rl.trainer.data import with_workers
 from prime_rl.trainer.lora import has_lora_layers

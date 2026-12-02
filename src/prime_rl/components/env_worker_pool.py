@@ -15,7 +15,7 @@ from pathlib import Path
 from verifiers.v1.configs.agent import agent_config_fields
 from verifiers.v1.runtimes import set_base_sandbox_labels
 
-from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.env import run_env_worker_pool, set_episode_hook
 from prime_rl.env.sample_server import run_sample_server
 from prime_rl.env.sandbox_owners import register_sandbox_pool

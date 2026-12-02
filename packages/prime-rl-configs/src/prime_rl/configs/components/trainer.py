@@ -5,6 +5,7 @@ from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
@@ -870,7 +871,7 @@ class BaseTrainerConfig(BaseConfig):
         return self
 
 
-class TrainerConfig(BaseTrainerConfig):
+class TrainerConfig(BaseTrainerConfig, ComponentConfig):
     # RL keeps the pretrained router.
     auto_freeze_moe_router = True
     # RL optimizes the reward objective, not a fixed dataset; L2 decay toward zero fights it.

@@ -3,14 +3,7 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.supervised import (
-    BaseDataConfig,
-    BaseSourceConfig,
-    SupervisedTrainerConfig,
-    ValConfig,
-    check_sources,
-)
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     AdamWConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
@@ -20,6 +13,14 @@ from prime_rl.configs.trainer import (
     MuonConfig,
     ScratchInit,
     SignSGDConfig,
+)
+from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.entrypoints.supervised import (
+    BaseDataConfig,
+    BaseSourceConfig,
+    SupervisedTrainerConfig,
+    ValConfig,
+    check_sources,
 )
 
 
@@ -90,7 +91,7 @@ class PretrainModelConfig(ModelConfig):
     init: InitConfig = ScratchInit()
 
 
-class PretrainConfig(SupervisedTrainerConfig):
+class PretrainConfig(SupervisedTrainerConfig, EntrypointConfig):
     """Pretraining: next-token loss on tokenized shards, with the weights initialized from scratch by default."""
 
     model: PretrainModelConfig = PretrainModelConfig()

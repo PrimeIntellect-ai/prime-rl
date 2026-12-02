@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.trainer import CheckpointConfig, LinearSchedulerConfig, SchedulerConfig
+from prime_rl.configs.components.trainer import CheckpointConfig, LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group

@@ -5,7 +5,7 @@ from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     BF16MoEComputeConfig,
     DeepEPMoEDispatchConfig,
     DeepGemmFP8MoEComputeConfig,

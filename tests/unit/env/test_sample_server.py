@@ -11,8 +11,8 @@ import numpy as np
 import psutil
 import pytest
 
-from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
-from prime_rl.entrypoints.env_worker_pool import bind_address, start_sample_server, stop_sample_server
+from prime_rl.components.env_worker_pool import bind_address, start_sample_server, stop_sample_server
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
 from prime_rl.env.sample_server import SampleServer
 from prime_rl.env.types import SampleToScore
 from prime_rl.transports.batch.types import SampleBody
@@ -86,7 +86,7 @@ def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
         "--output-dir",
         str(tmp_path),
     ]
-    pool = subprocess.Popen([sys.executable, "-m", "prime_rl.entrypoints.env_worker_pool", *args])
+    pool = subprocess.Popen([sys.executable, "-m", "prime_rl.components.env_worker_pool", *args])
     try:
         deadline = time.monotonic() + 120
         while not address_file.exists():
