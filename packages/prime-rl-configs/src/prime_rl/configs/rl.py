@@ -825,13 +825,16 @@ class RLConfig(BaseConfig):
 
         total_infer_gpus = self.deployment.total_infer_nodes * self.deployment.gpus_per_node
         if "inference_metrics_roles" not in self.orchestrator.model_fields_set:
-            # External-LB: one admin client per DP rank, so roles expand per rank
-            # (stride = dp_local = gpus_per_node / tp). ADMIN_URLS lists all prefill
-            # ranks, then all decode ranks, per replica — match that order.
-            stride = self.deployment.gpus_per_node // self.inference.vllm.tensor_parallel_size
-            role_order = ["prefill"] * (infer_deploy.num_prefill_nodes * stride) + ["decode"] * (
-                infer_deploy.num_decode_nodes * stride
-            )
+            # Match the order of per-rank admin URLs in the Slurm launcher.
+            tp = self.inference.vllm.tensor_parallel_size
+            stride = self.deployment.gpus_per_node // tp
+            if infer_deploy.prefill_gpus_per_node is None:
+                role_order = ["prefill"] * (infer_deploy.num_prefill_nodes * stride) + ["decode"] * (
+                    infer_deploy.num_decode_nodes * stride
+                )
+            else:
+                prefill = infer_deploy.prefill_gpus_per_node // tp
+                role_order = (["prefill"] * prefill + ["decode"] * (stride - prefill)) * infer_deploy.num_nodes
             self.orchestrator = self.orchestrator.model_copy(
                 update={"inference_metrics_roles": role_order * self.deployment.num_infer_replicas}
             )

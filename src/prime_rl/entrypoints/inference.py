@@ -122,6 +122,7 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
 
     if is_disaggregated:
         template_vars.update(
+            prefill_gpus_per_node=config.deployment.prefill_gpus_per_node,
             num_prefill_nodes=config.deployment.num_prefill_nodes,
             num_decode_nodes=config.deployment.num_decode_nodes,
             prefill_nodes_per_replica=config.deployment.prefill_nodes_per_replica,

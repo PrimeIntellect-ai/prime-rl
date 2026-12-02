@@ -87,9 +87,10 @@ export UV_NO_SYNC=1
 export HOSTNAMES=( $( scontrol show hostnames $SLURM_JOB_NODELIST ) )
 export HOSTNAMES_STR="${HOSTNAMES[*]}"
 {% if is_disaggregated -%}
-# Single global router on node 0 fronts every per-rank endpoint.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
 ROUTER_ARGS=""
+{% if not prefill_gpus_per_node %}
+# Single global router on node 0 fronts every per-rank endpoint.
 # External-LB: one --prefill/--decode endpoint per DP rank (PORT + k) on each node.
 for ((p=0; p<NUM_PREFILL_NODES; p++)); do
     host="${HOSTNAMES[$p]}"
@@ -103,6 +104,7 @@ for ((d=0; d<NUM_DECODE_NODES; d++)); do
         ROUTER_ARGS="$ROUTER_ARGS --decode http://${host}:$((DECODE_PORT + k))"
     done
 done
+{% endif %}
 export INFER_URLS
 export ROUTER_ARGS
 {%- elif num_nodes > 1 %}
@@ -248,6 +250,10 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     DP_PER_NODE={{ dp_per_node }}
     TP=$((GPUS_PER_NODE / DP_PER_NODE))
 
+{% if prefill_gpus_per_node %}
+{% set colocated_tp = gpus_per_node // dp_per_node %}
+{% include "_colocated_pd.sh.j2" %}
+{% else %}
     # Determine outer replica (P/D pair) and role
     REPLICA_IDX=$((INFER_NODE_RANK / NODES_PER_REPLICA))
     RANK_IN_REPLICA=$((INFER_NODE_RANK % NODES_PER_REPLICA))
@@ -335,6 +341,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         fi
         launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
+{% endif %}
 {%- elif num_nodes > 1 %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log

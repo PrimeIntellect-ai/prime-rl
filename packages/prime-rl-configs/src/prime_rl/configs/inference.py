@@ -480,6 +480,9 @@ class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
 class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     type: Literal["disaggregated"] = "disaggregated"
 
+    prefill_gpus_per_node: int | None = Field(None, ge=1)
+    """Place both roles on each node. Prefill takes the first GPUs and decode takes the rest."""
+
     prefill_nodes_per_replica: int = Field(1, ge=1)
     """Nodes in each prefill vLLM instance."""
 
@@ -536,6 +539,8 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
 
     @property
     def num_nodes(self) -> int:
+        if self.prefill_gpus_per_node is not None:
+            return self.num_prefill_replicas
         return self.num_prefill_nodes + self.num_decode_nodes
 
 
@@ -549,7 +554,7 @@ class InferenceConfig(BaseConfig):
     server: ServerConfig = ServerConfig()
 
     router: RouterConfig | None = Field(default_factory=VllmRouterConfig)
-    """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
+    """Router fronting the engine(s). Clients reach the deployment on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
 
     backend_port: int = 8100
     """Port for the vLLM engine(s) behind the router. Defaults to ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
@@ -659,6 +664,43 @@ class InferenceConfig(BaseConfig):
                     "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
                     "decode: it provides the store that expiring turns are written to."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def validate_colocated_pd(self):
+        deployment = self.deployment
+        if deployment.type != "disaggregated" or deployment.prefill_gpus_per_node is None:
+            return self
+        if deployment.prefill_nodes_per_replica != 1 or deployment.decode_nodes_per_replica != 1:
+            raise ValueError("Colocated P/D uses one node per role replica.")
+        if deployment.num_prefill_replicas != deployment.num_decode_replicas:
+            raise ValueError("Colocated P/D requires one prefill group and one decode group per node.")
+        if not isinstance(self.router, VllmRouterConfig):
+            raise ValueError("Colocated P/D requires a node-local vllm-router.")
+        if any(offload and offload.type == "mooncake" for offload in self.kv_cache_offload_by_role.values()):
+            raise ValueError("Colocated P/D does not implement a shared node's Mooncake store allocation.")
+        tp = self.vllm.tensor_parallel_size
+        prefill = deployment.prefill_gpus_per_node
+        decode = deployment.gpus_per_node - prefill
+        if decode <= 0 or prefill % tp or decode % tp:
+            raise ValueError("Prefill and decode each need a positive multiple of tensor_parallel_size GPUs.")
+        # Node-local role groups share a network namespace. Reserve the ingress,
+        # local router (also used with outer RL replicas) and both roles' ports.
+        port = self.server.port
+        rpc = self.vllm.data_parallel_rpc_port
+        ports = [
+            port,
+            port + 1,
+            port + 21000,
+            port + 21001,
+            rpc,
+            rpc + 1,
+            *range(deployment.prefill_port, deployment.prefill_port + prefill // tp),
+            *range(deployment.decode_port, deployment.decode_port + decode // tp),
+            *range(5600, 5600 + deployment.gpus_per_node // tp),
+        ]
+        if min(ports) < 1 or max(ports) > 65535 or len(ports) != len(set(ports)):
+            raise ValueError("Colocated P/D requires distinct valid router, engine, DP RPC and NIXL ports.")
         return self
 
     @model_validator(mode="after")
