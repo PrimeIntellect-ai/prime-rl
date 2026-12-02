@@ -24,7 +24,7 @@ config = cli(RLConfig, args=["@", "path/to/rl.toml"])
 Configs are split by who writes them:
 
 - `prime_rl.configs.entrypoints.*` (`rl`, `sft`, `pretrain`, `eval`, `inference`): the public entrypoint configs that users write.
-- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads. An entrypoint resolves them, or an external launcher (e.g. a Kubernetes operator) writes them.
-- `prime_rl.configs.*` (`shared`, `monitors`, `algorithm`, `inference`, ...): the blocks that both use.
+- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `engine`, `router`, `env_worker_pool`, `online_eval`, `algorithm`): the configs that each component process reads, and the blocks that only one component uses. An entrypoint resolves them, or an external launcher (e.g. a Kubernetes operator) writes them.
+- `prime_rl.configs.*` (`shared`, `monitors`, ...): the blocks that several components use.
 
 `import prime_rl` on its own succeeds but is empty — it's a [PEP 420](https://peps.python.org/pep-0420/) namespace package with no top-level attributes. Always import a submodule.

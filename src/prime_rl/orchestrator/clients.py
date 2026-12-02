@@ -33,7 +33,7 @@ from verifiers.v1.configs.client import (
     resolve_headers,
 )
 
-from prime_rl.configs.algorithm import FrozenModelConfig
+from prime_rl.configs.components.algorithm import FrozenModelConfig
 from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig
 from prime_rl.orchestrator.inference_metrics import resolve_client_roles
 from prime_rl.utils.logger import get_logger

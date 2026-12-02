@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
+from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
 from prime_rl.configs.components.trainer import (
     InitConfig,
@@ -15,7 +16,6 @@ from prime_rl.configs.components.trainer import (
 )
 from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, setup_dummy_load
-from prime_rl.configs.inference import WeightBroadcastConfig as InferenceWeightBroadcastConfig
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,

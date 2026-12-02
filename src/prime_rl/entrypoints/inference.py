@@ -8,8 +8,8 @@ from threading import Event, Thread
 from typing import Any
 
 from prime_rl.components.router import build_vllm_router_cmd
+from prime_rl.configs.components.engine import MooncakeKVCacheOffloadConfig, prefill_uses_deepep_high_throughput
 from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.configs.inference import MooncakeKVCacheOffloadConfig, prefill_uses_deepep_high_throughput
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli, dump_pd_components, dump_resolved_config

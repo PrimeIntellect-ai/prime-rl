@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from prime_rl.configs.diff import ConfigChange
+from prime_rl.utils.diff import ConfigChange
 
 if TYPE_CHECKING:
     from prime_rl.configs.components.orchestrator import OrchestratorConfig
