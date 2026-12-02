@@ -51,8 +51,9 @@ class ServedEvalConfig(EvalSourcesConfig):
 
     @model_validator(mode="after")
     def validate_inference_metrics_roles(self):
-        if self.inference_metrics_roles is not None:
-            admin_urls = self.client.admin_base_url or []
+        # Without admin_base_url here, a launcher fills it in at runtime (multi-node SLURM).
+        if self.inference_metrics_roles is not None and self.client.admin_base_url is not None:
+            admin_urls = self.client.admin_base_url
             try:
                 resolve_client_roles(len(admin_urls), self.inference_metrics_roles)
             except ValueError as err:
@@ -72,6 +73,11 @@ class ServedEvalConfig(EvalSourcesConfig):
         return {("eval", source.resolved_name): source.serve.address for source in self.source}
 
 
+class OnlineEvalControlConfig(ControlConfig):
+    port: int = Field(8042, ge=1, le=65535)
+    """Port of the control API. It differs from the trainer's (8040), which runs on the same node."""
+
+
 class SFTOnlineEvalConfig(ScheduledEvalConfig, ServedEvalConfig, ComponentConfig):
     """The ``[eval]`` block of the ``sft`` entrypoint, and the config of the online-eval
     process the launcher spawns from it: interval-driven eval sources against the inference
@@ -80,6 +86,9 @@ class SFTOnlineEvalConfig(ScheduledEvalConfig, ServedEvalConfig, ComponentConfig
     due sources against the updated weights. The launcher fills the run-level fields
     (``model``, ``weight_broadcast``, ``broadcasts_dir``, ``max_steps``, ``resume_step``,
     ``output_dir``, ``log``, ``monitors``) from the resolved SFT config."""
+
+    control: OnlineEvalControlConfig | None = None
+    """Serve the online eval's control API (see ``ServedEvalConfig.control``) on its own port."""
 
     cancel_on_new_checkpoint: bool = True
     """Cancel unfinished episodes when a newer trainer checkpoint is ready. Disable to

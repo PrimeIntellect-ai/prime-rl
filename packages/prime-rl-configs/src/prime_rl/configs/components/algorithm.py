@@ -58,6 +58,10 @@ class FrozenModelConfig(VLLMClientConfig):
 
     base_url: str
 
+    admin_token_var: str | None = None
+    """Name of the environment variable holding the endpoint's admin token. Unset by default, so the run's own admin
+    token never reaches an external endpoint."""
+
 
 ModelReference: TypeAlias = Literal["policy"] | FrozenModelConfig
 """``"policy"`` (the live policy — weight-updated: prefix caches salted per

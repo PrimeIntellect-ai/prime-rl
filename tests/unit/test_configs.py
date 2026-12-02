@@ -2351,3 +2351,106 @@ def test_dynamo_rejects_score_centering_at_launch():
                 "orchestrator": _dynamo_orchestrator({}),
             }
         )
+
+
+RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+
+
+def rl_config(**data) -> RLConfig:
+    merged = {**RL_MINIMAL, **data}
+    merged["orchestrator"] = {**RL_MINIMAL["orchestrator"], **data.get("orchestrator", {})}
+    return RLConfig.model_validate(merged)
+
+
+def test_frozen_models_get_no_admin_token():
+    """A frozen model is an external endpoint, so the run's admin token must not reach it."""
+    from prime_rl.configs.components.algorithm import FrozenModelConfig
+
+    assert FrozenModelConfig(name="teacher", base_url="http://teacher/v1").admin_token_var is None
+
+
+def test_rl_rejects_env_worker_pool_replicas_the_launcher_does_not_start():
+    with pytest.raises(ValidationError, match="env_worker_pool_replicas needs a multi-node deployment"):
+        rl_config(orchestrator={"env_worker_pool_replicas": 2})
+
+
+def test_rl_rejects_an_inference_weight_broadcast_that_differs_from_the_shared_one():
+    """With inference, rl defaults to NCCL weight transfer."""
+    with pytest.raises(ValidationError, match="inference.weight_broadcast conflicts"):
+        rl_config(inference={"weight_broadcast": {"type": "filesystem"}})
+    assert rl_config(inference={"weight_broadcast": {"type": "nccl"}}).inference.weight_broadcast.type == "nccl"
+
+
+def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
+    lora = {"model": {"lora": {"rank": 16}}}
+    assert rl_config(trainer=lora, inference={}).inference.vllm.max_lora_rank == 16
+    assert rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 64}}).inference.vllm.max_lora_rank == 64
+    with pytest.raises(ValidationError, match="below the trainer's LoRA rank"):
+        rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 8}})
+
+
+def test_rl_fills_inference_gpus_with_data_parallelism_unless_the_size_is_explicit():
+    deployment = {"num_train_gpus": 1, "num_infer_gpus": 2}
+    assert rl_config(deployment=deployment, inference={}).inference.vllm.data_parallel_size == 2
+    with pytest.raises(ValidationError, match="does not match the 2 inference GPUs"):
+        rl_config(deployment=deployment, inference={"vllm": {"data_parallel_size": 1}})
+
+
+def test_rl_resumes_when_only_the_components_set_resume():
+    """The launcher reads the shared resume to keep the run's rollouts, so it must reflect the components'."""
+    resume = {"resume": {"step": 3}}
+    config = rl_config(trainer=resume, orchestrator=resume)
+    assert config.resume is not None and config.resume.step == 3
+
+
+def test_full_offload_warns_only_about_an_explicit_max_norm(recwarn):
+    TrainerConfig.model_validate({"model": {"offload": "full"}})
+    assert not [w for w in recwarn if "max_norm" in str(w.message)]
+    with pytest.warns(UserWarning, match="max_norm"):
+        TrainerConfig.model_validate({"model": {"offload": "full"}, "optim": {"max_norm": 1.0}})
+
+
+def test_eval_sources_reject_sampler_logprobs():
+    source = {"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}
+    with pytest.raises(ValidationError, match="sets sampling.logprobs"):
+        OrchestratorConfig.model_validate(
+            {"renderer": {"name": "default"}, "eval": {"source": [{**source, "sampling": {"logprobs": 5}}]}}
+        )
+
+
+def test_online_eval_roles_wait_for_launcher_admin_urls():
+    """Multi-node SLURM fills client.admin_base_url at runtime, so the roles cannot be checked against it earlier."""
+    config = SFTOnlineEvalConfig.model_validate({**SFT_ONLINE_EVAL, "inference_metrics_roles": ["prefill", "decode"]})
+    assert config.inference_metrics_roles == ["prefill", "decode"]
+
+
+def test_online_eval_control_does_not_share_the_trainer_control_port():
+    config = SFTConfig.model_validate(
+        {
+            "control": {},
+            "eval": {**SFT_ONLINE_EVAL, "control": {}},
+            "inference": {},
+            "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+        }
+    )
+    assert config.control.port != config.eval.control.port
+
+
+@pytest.mark.parametrize("inference", [{"dry_run": True}, {"slurm": {}}])
+def test_sft_rejects_inference_fields_its_launcher_ignores(inference):
+    with pytest.raises(ValidationError, match="do not apply to online evals"):
+        SFTConfig.model_validate(
+            {"eval": SFT_ONLINE_EVAL, "inference": inference, "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1}}
+        )
+
+
+def test_sft_rejects_an_inference_weight_broadcast_that_differs():
+    """With inference, sft defaults to NCCL weight transfer."""
+    with pytest.raises(ValidationError, match="inference.weight_broadcast conflicts"):
+        SFTConfig.model_validate(
+            {
+                "eval": SFT_ONLINE_EVAL,
+                "inference": {"weight_broadcast": {"type": "filesystem"}},
+                "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+            }
+        )

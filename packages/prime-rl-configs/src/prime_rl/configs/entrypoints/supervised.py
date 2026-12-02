@@ -7,7 +7,11 @@ from urllib.parse import urlparse
 from pydantic import Field, model_validator
 
 from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
-from prime_rl.configs.components.engine import setup_dummy_load
+from prime_rl.configs.components.engine import (
+    reject_explicit_data_parallel_size,
+    set_max_lora_rank,
+    setup_dummy_load,
+)
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
 from prime_rl.configs.entrypoints.inference import InferenceConfig
@@ -259,6 +263,18 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
             raise ValueError("Must use SLURM for multi-node deployment.")
         return self
 
+    def set_inference_weight_broadcast(self) -> None:
+        """Copy the weight transport to the inference server, which must load what the trainer sends."""
+        if (
+            "weight_broadcast" in self.inference.model_fields_set
+            and self.inference.weight_broadcast.type != self.weight_broadcast.type
+        ):
+            raise ValueError(
+                "inference.weight_broadcast conflicts with weight_broadcast. Under the sft entrypoint it is copied "
+                "from [weight_broadcast]; set that instead."
+            )
+        self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
+
     @model_validator(mode="after")
     def auto_setup_online_eval(self):
         """Wire online evals and the trainer-to-inference weight transport."""
@@ -266,12 +282,21 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
             if self.inference is not None:
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
+        if self.inference is not None and (
+            self.inference.deployment.type != "single_node"
+            or self.inference.slurm is not None
+            or self.inference.dry_run
+        ):
+            raise ValueError(
+                "inference.deployment, inference.slurm and inference.dry_run do not apply to online evals: the sft "
+                "launcher places inference from [deployment] and [slurm]."
+            )
 
         # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
         if self.model.lora is not None:
             if self.inference is not None:
                 self.inference.vllm.enable_lora = True
-                self.inference.vllm.max_lora_rank = self.model.lora.rank
+                set_max_lora_rank(self.inference.vllm, self.model.lora.rank)
             else:
                 warnings.warn(
                     "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
@@ -324,7 +349,7 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
                 self.weight_broadcast.inference_world_size = (
                     self.deployment.num_infer_nodes * self.deployment.gpus_per_node
                 )
-            self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
+            self.set_inference_weight_broadcast()
             if self.max_steps is None:
                 warnings.warn(
                     "Online evals without max_steps: the evals process never sees a final checkpoint, "
@@ -365,6 +390,7 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
         num_infer_gpus = self.deployment.num_infer_gpus
         vllm = self.inference.vllm
         if num_infer_gpus != vllm.data_parallel_size * vllm.tensor_parallel_size:
+            reject_explicit_data_parallel_size(vllm, num_infer_gpus)
             if num_infer_gpus % vllm.tensor_parallel_size != 0:
                 raise ValueError(
                     f"deployment.num_infer_gpus ({num_infer_gpus}) must be divisible by "
@@ -375,7 +401,7 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
             vllm.api_server_count = vllm.data_parallel_size
         if self.weight_broadcast.type != "filesystem":
             self.weight_broadcast.inference_world_size = vllm.data_parallel_size * vllm.tensor_parallel_size
-        self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
+        self.set_inference_weight_broadcast()
 
         host = self.inference.server.host or "localhost"
         client = self.eval.client

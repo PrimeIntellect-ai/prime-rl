@@ -6,7 +6,11 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import Field, model_validator
 
 from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
-from prime_rl.configs.components.engine import setup_dummy_load
+from prime_rl.configs.components.engine import (
+    reject_explicit_data_parallel_size,
+    set_max_lora_rank,
+    setup_dummy_load,
+)
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
 from prime_rl.configs.components.trainer import (
     InitConfig,
@@ -445,6 +449,9 @@ class RLConfig(EntrypointConfig):
                     "orchestrator.monitors.wandb.project": orchestrator_wandb.project,
                 },
             )
+        # The launcher reads the shared resume, which is unset when only the components set it.
+        if self.resume is None:
+            self.resume = self.trainer.resume
         return self
 
     @model_validator(mode="after")
@@ -497,6 +504,14 @@ class RLConfig(EntrypointConfig):
             update={"weight_broadcast": self.weight_broadcast.model_copy()}
         )
         if self.inference is not None:
+            if (
+                "weight_broadcast" in self.inference.model_fields_set
+                and self.inference.weight_broadcast.type != self.weight_broadcast.type
+            ):
+                raise ValueError(
+                    "inference.weight_broadcast conflicts with the shared weight_broadcast. Under the rl "
+                    "entrypoint it is copied from [weight_broadcast]; set that instead."
+                )
             self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
         return self
 
@@ -541,7 +556,7 @@ class RLConfig(EntrypointConfig):
         if self.trainer.model.lora is not None:
             if self.inference is not None:
                 self.inference.vllm.enable_lora = True
-                self.inference.vllm.max_lora_rank = self.trainer.model.lora.rank
+                set_max_lora_rank(self.inference.vllm, self.trainer.model.lora.rank)
             else:
                 warnings.warn(
                     "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
@@ -714,10 +729,16 @@ class RLConfig(EntrypointConfig):
     def auto_setup_deployment(self):
         env_worker_pool_replicas = self.orchestrator.env_worker_pool_replicas
         if self.deployment.type == "single_node":  # single-node
+            if env_worker_pool_replicas is not None:
+                raise ValueError(
+                    "orchestrator.env_worker_pool_replicas needs a multi-node deployment: the local launcher starts "
+                    "one env worker pool per source."
+                )
             # fill up inference capacity with dp ranks
             if self.inference is not None:
                 num_infer_gpus = self.deployment.num_infer_gpus
                 if num_infer_gpus != self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size:
+                    reject_explicit_data_parallel_size(self.inference.vllm, num_infer_gpus)
                     assert num_infer_gpus % self.inference.vllm.tensor_parallel_size == 0, (
                         "Number of inference GPUs must be divisible by the tensor parallel size"
                     )
@@ -736,6 +757,12 @@ class RLConfig(EntrypointConfig):
 
         elif self.deployment.type == "multi_node":  # multi-node
             if self.deployment.total_infer_nodes > 0:
+                if env_worker_pool_replicas not in (None, self.deployment.total_infer_nodes):
+                    raise ValueError(
+                        f"orchestrator.env_worker_pool_replicas ({env_worker_pool_replicas}) must equal the number "
+                        f"of inference nodes ({self.deployment.total_infer_nodes}): the launcher starts one replica "
+                        "per inference node. Remove it to inherit it."
+                    )
                 env_worker_pool_replicas = self.deployment.total_infer_nodes
 
             if (

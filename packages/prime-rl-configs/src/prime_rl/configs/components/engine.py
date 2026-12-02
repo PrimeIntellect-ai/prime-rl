@@ -691,6 +691,29 @@ def keep_engine_fields(inference: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in inference.items() if key in EngineConfig.model_fields}
 
 
+def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
+    """Serve adapters of the trainer's LoRA ``rank``. An explicit larger ``max_lora_rank`` stays."""
+    if "max_lora_rank" in vllm.model_fields_set and vllm.max_lora_rank is not None:
+        if vllm.max_lora_rank < rank:
+            raise ValueError(
+                f"inference.vllm.max_lora_rank ({vllm.max_lora_rank}) is below the trainer's LoRA rank ({rank}). "
+                "Remove it to inherit the LoRA rank."
+            )
+        return
+    vllm.max_lora_rank = rank
+
+
+def reject_explicit_data_parallel_size(vllm: VllmConfig, num_infer_gpus: int) -> None:
+    """The launchers size data parallelism to fill the inference GPUs; an explicit size that does not fill them
+    is an error, not a value to replace."""
+    if "data_parallel_size" in vllm.model_fields_set:
+        raise ValueError(
+            f"inference.vllm.data_parallel_size ({vllm.data_parallel_size}) × tensor_parallel_size "
+            f"({vllm.tensor_parallel_size}) does not match the {num_infer_gpus} inference GPUs of the deployment. "
+            "Remove data_parallel_size to fill the GPUs."
+        )
+
+
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")
 
 
