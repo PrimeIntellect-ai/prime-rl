@@ -1,9 +1,41 @@
 from __future__ import annotations
 
-from typing import Any
+import inspect
+import types
+from typing import Annotated, Any, Union, get_args, get_origin
+
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
+
+from prime_rl.configs.monitors import FileMonitorConfig
+
+NO_DEFAULT = object()
 
 
-def propagate_shared_fields(data: Any) -> Any:
+def only_model(annotation: Any) -> type[BaseModel] | None:
+    """The one model class an annotation such as ``FileMonitorConfig | None`` holds, or None."""
+    if get_origin(annotation) is Annotated:
+        return only_model(get_args(annotation)[0])
+    if get_origin(annotation) in (Union, types.UnionType):
+        models = [model for arg in get_args(annotation) if (model := only_model(arg)) is not None]
+        return models[0] if len(models) == 1 else None
+    return annotation if inspect.isclass(annotation) and issubclass(annotation, BaseModel) else None
+
+
+def field_default(model: type[BaseModel], path: str) -> Any:
+    """The JSON form of the class default of the field at dotted ``path``, or ``NO_DEFAULT``."""
+    *parents, leaf = path.split(".")
+    for name in parents:
+        model = only_model(model.model_fields[name].annotation)
+        if model is None:
+            return NO_DEFAULT
+    field = model.model_fields[leaf]
+    if field.is_required():
+        return NO_DEFAULT
+    return to_jsonable_python(field.get_default(call_default_factory=True))
+
+
+def propagate_shared_fields(data: Any, shared: type[BaseModel]) -> Any:
     """Propagate ``RLConfig``'s shared top-level fields into the matching sub-config
     dicts before sub-configs are constructed, so each sub-config's ``mode="after"``
     validators see the resolved values at construction time.
@@ -18,6 +50,11 @@ def propagate_shared_fields(data: Any) -> Any:
         The original footgun the mutex was designed to catch — a sub-config
         value silently winning over a later CLI shared override — is still
         caught because that scenario produces *different* values.
+      - **Defaults never conflict**: a shared value equal to its default in
+        ``shared`` (the config class holding the shared fields) does not raise.
+        A resolved config dumps every shared leaf, defaults included, so
+        without this a re-loaded ``rl.json`` would see ``[ckpt] rollouts =
+        false`` as conflicting with ``[orchestrator.ckpt] rollouts = true``.
     """
     if not isinstance(data, dict):
         return data
@@ -53,10 +90,11 @@ def propagate_shared_fields(data: Any) -> Any:
         value = get(shared_path)
         if value is None:
             return
-        for target in targets:
-            sub_value = get(target)
-            if sub_value is not None and sub_value != value:
-                conflicts.append((shared_path, target))
+        if value != field_default(shared, shared_path):
+            for target in targets:
+                sub_value = get(target)
+                if sub_value is not None and sub_value != value:
+                    conflicts.append((shared_path, target))
         for target in targets:
             fill(target, value)
 
@@ -97,8 +135,9 @@ def propagate_shared_fields(data: Any) -> Any:
             f"orchestrator.monitors.wandb.{leaf}",
         )
 
-    # [monitors.file] leaf. (Bare empty ``[monitors.file]`` block enablement is at the end.)
-    propagate("monitors.file.path", "trainer.monitors.file.path", "orchestrator.monitors.file.path")
+    # [monitors.file] leaves. (Bare empty ``[monitors.file]`` block enablement is at the end.)
+    for leaf in FileMonitorConfig.model_fields:
+        propagate(f"monitors.file.{leaf}", f"trainer.monitors.file.{leaf}", f"orchestrator.monitors.file.{leaf}")
 
     # [monitors.prime] leaf.
     propagate("monitors.prime.name", "trainer.monitors.prime.name", "orchestrator.monitors.prime.name")
