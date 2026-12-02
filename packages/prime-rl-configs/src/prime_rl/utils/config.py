@@ -79,6 +79,37 @@ def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> li
     raise ValueError(f"Got {len(roles)} inference metric role(s) for {num_clients} admin client(s)")
 
 
+def env_worker_pool_key(split: str, name: str) -> str:
+    """How a run names one of its env worker pools: ``<split>/<source name>``."""
+    return f"{split}/{name}"
+
+
+def dump_env_worker_pool_components(config: "RLConfig") -> dict[str, dict]:
+    """The ``EnvWorkerPoolConfig`` of every pool the run starts, keyed by
+    ``env_worker_pool_key``, without writing files.
+
+    An external orchestrator runs ``env-worker-pool @ <config>`` for each, bound with
+    ``PRL_ENV_BIND_ADDRESS``, and tells the orchestrator where each listens with
+    ``PRL_ENV_ADDRESSES``. Unlike the local launcher's configs these carry no
+    ``address_file``, and paths are kept as configured rather than made absolute here.
+    """
+    from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
+    from prime_rl.configs.shared import ckpt_output_dir
+
+    orchestrator = config.orchestrator
+    retain = config.rollout_transport is not None and config.rollout_transport.retain
+    save_dir = ckpt_output_dir(orchestrator.output_dir, orchestrator.ckpt)
+    return {
+        env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
+            source,
+            orchestrator.log,
+            save_dir,
+            store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
+        )
+        for split, source in orchestrator.managed_env_sources
+    }
+
+
 def find_package_resource(subdir: str) -> Path | None:
     """Find a directory contributed to the `prime_rl` namespace package by any installed wheel.
 

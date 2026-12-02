@@ -82,6 +82,15 @@ Orchestrator
         └── PRL::EnvWorker
 ```
 
+An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
+launcher. `dump_env_worker_pool_components(config)` (in `prime-rl-configs`) gives the
+`EnvWorkerPoolConfig` of each pool the run would start, keyed `<split>/<source name>`, without
+writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
+where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
+`PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
+source's own `serve.address` still wins, and a source with neither waits on its address file
+as under the launcher. One address per source: replicas are the launcher's.
+
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
 The orchestrator loads the dataset and sends task data with each request. Even a one-worker

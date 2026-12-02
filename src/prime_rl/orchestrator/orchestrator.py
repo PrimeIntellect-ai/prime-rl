@@ -68,7 +68,7 @@ from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_adm
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
-from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
+from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
@@ -303,7 +303,7 @@ class Orchestrator:
             self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
         self.train_envs = TrainEnvs(
             config.train.source,
-            config.env_addresses,
+            with_peer_addresses(config.env_addresses),
             config_dir,
             clients=self.clients,
             renderer_config=config.renderer,
@@ -311,7 +311,10 @@ class Orchestrator:
         )
         if config.eval is not None:
             self.eval_envs = EvalEnvs(
-                config.eval.source, config.env_addresses, config_dir, replicas=config.env_worker_pool_replicas
+                config.eval.source,
+                with_peer_addresses(config.env_addresses),
+                config_dir,
+                replicas=config.env_worker_pool_replicas,
             )
 
         # Resume below may bump ``policy.version`` and the LoRA model name
