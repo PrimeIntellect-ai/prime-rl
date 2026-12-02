@@ -80,7 +80,7 @@ class SharedMonitorsConfig(BaseConfig):
     """Shared W&B config. Propagated to trainer and orchestrator."""
 
     file: FileMonitorConfig | None = None
-    """Shared local JSONL metric sink. If set, enables ``<output_dir>/monitors/file/metrics.jsonl`` on both trainer and orchestrator."""
+    """Shared local JSONL metric sink. If set, enables ``<output_dir>/monitors/file/metrics.jsonl`` on both trainer and orchestrator, with these settings."""
 
     prime: PrimeMonitorConfig | None = None
     """Shared Prime platform monitor. Propagated to trainer and orchestrator, which log to one Prime run."""
@@ -316,7 +316,7 @@ class RLConfig(EntrypointConfig):
         are constructed. See ``validation.propagate_shared_fields`` for the full
         propagation table, transforms, and the mutex rule.
         """
-        return propagate_shared_fields(data)
+        return propagate_shared_fields(data, cls)
 
     @model_validator(mode="after")
     def auto_setup_run_dir(self):
