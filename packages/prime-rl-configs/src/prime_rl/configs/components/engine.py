@@ -344,7 +344,8 @@ class BidirectionalKVTransferConfig(BaseConfig):
 
     router_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode handle. Must be shorter than ``decode_blocks_ttl_s`` so the router
-    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s."""
+    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s, or to
+    ``spill_to_store.fetchable_for_s`` with a spill."""
 
     spill_to_store: SpillToStoreConfig | None = None
     """Spill expiring turns to the Mooncake store. The router then keeps handles for
@@ -423,10 +424,10 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """Extra environment variables exported only on decode nodes."""
 
     prefill_vllm_overrides: dict[str, Any] = {}
-    """Extra vLLM config options merged into --vllm-extra only for prefill ranks (SLURM only)."""
+    """Extra vLLM config options for prefill engines only."""
 
     decode_vllm_overrides: dict[str, Any] = {}
-    """Extra vLLM config options merged into --vllm-extra only for decode ranks (SLURM only)."""
+    """Extra vLLM config options for decode engines only."""
 
     prefill_kv_cache_offload: KVCacheOffloadConfig | Literal["inherit"] | None = "inherit"
     """KV cache offload on prefill instances. ``inherit`` uses ``inference.kv_cache_offload``; None disables it."""
@@ -442,7 +443,7 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail
     (``UCX_NET_DEVICES``, ``UCX_MAX_RMA_RAILS=1``). Spreading GPUDirect RDMA over every NIC sends traffic across
     CPU sockets, which can stall the GPU under sustained P/D transfer load. Engines spanning several GPUs keep all
-    ports."""
+    ports. Applied by the SLURM launchers only."""
 
     @property
     def num_prefill_nodes(self) -> int:

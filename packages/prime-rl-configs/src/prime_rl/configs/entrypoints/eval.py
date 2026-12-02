@@ -9,7 +9,7 @@ from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.monitors import MonitorsConfig
-from prime_rl.configs.shared import ClientConfig, LogConfig, RunConfig
+from prime_rl.configs.shared import ClientConfig, PeriodicLogConfig, RunConfig
 from prime_rl.utils.config import BaseConfig, default_output_dir
 
 
@@ -67,7 +67,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     """Continue the interrupted run named by ``run.name`` from its trace stream: the
     landed episodes rejoin the epoch and only the rollouts still owed run."""
 
-    log: LogConfig = LogConfig()
+    log: PeriodicLogConfig = PeriodicLogConfig()
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""

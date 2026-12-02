@@ -11,7 +11,7 @@ from prime_rl.configs.components.engine import (
     set_max_lora_rank,
     setup_dummy_load,
 )
-from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
 from prime_rl.configs.entrypoints.inference import InferenceConfig, ServingSection
 from prime_rl.configs.monitors import MonitorsConfig
@@ -23,6 +23,7 @@ from prime_rl.configs.shared import (
     ResumeConfig,
     RunConfig,
     SlurmConfig,
+    SupervisedLogConfig,
     WeightBroadcastConfig,
 )
 from prime_rl.utils.config import BaseConfig, build_component_config, default_output_dir, find_package_resource
@@ -165,10 +166,12 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
     auto_weight_decay = 0.01
     data: BaseDataConfig
 
+    log: SupervisedLogConfig = SupervisedLogConfig()
+
     val: BaseValConfig | ValConfig | None = None
     """Validation configuration. If None, no validation runs."""
 
-    eval: SFTOnlineEvalConfig | None = None
+    eval: SFTOnlineEvalSection | None = None
     """Online evaluation configuration: rollout-based evals against a live inference
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 

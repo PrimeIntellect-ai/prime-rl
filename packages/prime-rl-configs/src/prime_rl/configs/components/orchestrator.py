@@ -25,7 +25,7 @@ from prime_rl.configs.shared import (
     FileSystemWeightBroadcastConfig,
     GCConfig,
     HeartbeatConfig,
-    LogConfig,
+    PeriodicLogConfig,
     PolicyClientConfig,
     ResumeConfig,
     WeightBroadcastConfig,
@@ -520,7 +520,7 @@ class OrchestratorSection(BaseConfig):
     eval: RLOnlineEvalConfig | None = None
     """Evaluation configuration."""
 
-    log: LogConfig = LogConfig()
+    log: PeriodicLogConfig = PeriodicLogConfig()
 
     env_vars: EnvVars = {}
     """Extra environment variables for the orchestrator process(es). Merged on top of the launcher defaults."""

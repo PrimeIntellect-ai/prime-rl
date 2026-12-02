@@ -128,7 +128,7 @@ def propagate_shared_fields(data: Any, shared: type[BaseModel]) -> Any:
     # [monitors.wandb] leaves. (Bare empty ``[monitors.wandb]`` block enablement is at the end.)
     # ``monitors.wandb.name`` flows verbatim to both sub-configs: the rl entrypoint
     # always runs W&B in shared mode, so both log to one run.
-    for leaf in ("project", "entity", "name", "group", "tags", "offline"):
+    for leaf in ("project", "entity", "name", "group", "tags"):
         propagate(
             f"monitors.wandb.{leaf}",
             f"trainer.monitors.wandb.{leaf}",

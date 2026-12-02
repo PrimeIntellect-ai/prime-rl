@@ -24,8 +24,8 @@ class ServingSection(EngineSection):
     router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
     """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
 
-    backend_port: int = 8100
-    """Port for the vLLM engine(s) behind the router. Defaults to ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
+    backend_port: int | None = None
+    """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
 
     @model_validator(mode="after")
     def validate_llmd_no_routed_experts(self):
@@ -40,7 +40,7 @@ class ServingSection(EngineSection):
 
     @model_validator(mode="after")
     def auto_setup_backend_port(self):
-        if self.router is not None and "backend_port" not in self.model_fields_set:
+        if self.backend_port is None:
             self.backend_port = self.server.port + 100
         return self
 

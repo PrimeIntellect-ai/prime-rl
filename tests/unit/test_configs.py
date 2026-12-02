@@ -1392,8 +1392,8 @@ def test_trainer_chat_template_cascades_to_inference():
 
 
 def test_shared_wandb_fields_propagate_to_subconfigs():
-    """Every ``SharedWandbConfig`` leaf (project, entity, name, group, tags,
-    offline) propagates to both trainer.monitors.wandb and
+    """Every ``SharedWandbConfig`` leaf (project, entity, name, group, tags)
+    propagates to both trainer.monitors.wandb and
     orchestrator.monitors.wandb. Regression for a miss in the inline propagator."""
     config = RLConfig.model_validate(
         {
@@ -1405,7 +1405,6 @@ def test_shared_wandb_fields_propagate_to_subconfigs():
                     "name": "shared-name",
                     "group": "shared-group",
                     "tags": ["a", "b"],
-                    "offline": False,
                 }
             },
             "trainer": {},
@@ -1419,7 +1418,6 @@ def test_shared_wandb_fields_propagate_to_subconfigs():
         assert component.name == "shared-name"
         assert component.group == "shared-group"
         assert component.tags == ["a", "b"]
-        assert component.offline is False
 
 
 def test_shared_monitor_disable_and_prime_propagate():
@@ -2509,3 +2507,43 @@ def test_built_inference_keeps_which_fields_the_user_set():
     built = config.inference_config()
     assert "kv_load_failure_policy" in built.model_fields_set
     assert "hisparse" not in built.model_fields_set
+
+
+def test_backend_port_follows_the_server_port_unless_set():
+    assert InferenceConfig(server={"port": 9000}).backend_port == 9100
+    assert InferenceConfig(server={"port": 9000}, router=None).backend_port == 9100
+    assert InferenceConfig(server={"port": 9000}, backend_port=9500).backend_port == 9500
+
+
+@pytest.mark.parametrize("field", ["model", "max_steps", "output_dir", "broadcasts_dir", "log", "monitors"])
+def test_sft_eval_block_has_no_fields_the_launcher_fills(field):
+    with pytest.raises(ValidationError, match=field):
+        SFTConfig.model_validate(
+            {
+                "eval": {**SFT_ONLINE_EVAL, field: SFTOnlineEvalConfig.model_fields[field].default},
+                "inference": {},
+                "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "config_cls, field, accepted",
+    [
+        (OrchestratorConfig, "interval", True),
+        (EvalConfig, "interval", True),
+        (SFTConfig, "log_data", True),
+        (TrainerConfig, "interval", False),
+        (TrainerConfig, "log_data", False),
+        (SFTConfig, "interval", False),
+        (EngineConfig, "interval", False),
+        (EnvWorkerPoolConfig, "log_data", False),
+    ],
+)
+def test_log_blocks_hold_only_the_fields_their_process_reads(config_cls, field, accepted):
+    assert (field in config_cls.model_fields["log"].annotation.model_fields) is accepted
+
+
+def test_rl_has_no_shared_wandb_offline():
+    with pytest.raises(ValidationError, match="offline"):
+        rl_config(monitors={"wandb": {"offline": False}})

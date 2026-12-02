@@ -73,20 +73,6 @@ class SharedWandbConfig(BaseConfig):
     tags: list[str] | None = None
     """W&B tags attached to the run."""
 
-    offline: bool | None = False
-    """Run W&B in offline mode. Incompatible with shared mode, which is always on for the ``rl`` entrypoint."""
-
-    @model_validator(mode="after")
-    def validate_not_offline(self):
-        if self.offline:
-            raise ValueError(
-                "W&B shared mode is always on for the rl entrypoint and requires server "
-                "connectivity; monitors.wandb.offline = true is not supported. Use offline mode "
-                "via the sub-config wandb blocks (trainer.monitors.wandb.offline, "
-                "orchestrator.monitors.wandb.offline) if you really need it per-process."
-            )
-        return self
-
 
 class SharedMonitorsConfig(BaseConfig):
     """The ``rl`` entrypoint's shared monitor configs, propagated to trainer and orchestrator."""
@@ -258,7 +244,7 @@ class RLConfig(EntrypointConfig):
     ### Shared configurations
 
     log: SharedLogConfig = SharedLogConfig()
-    """Shared log config. Propagated to trainer and orchestrator."""
+    """Shared log config. Propagated to trainer, orchestrator, and inference."""
 
     ckpt: SharedCheckpointConfig | None = None
     """Shared checkpoint config. If None, falls back to the sub-config checkpoint settings."""
@@ -279,13 +265,17 @@ class RLConfig(EntrypointConfig):
     """Shared maximum training steps. If None, falls back to the sub-config ``max_steps``."""
 
     seq_len: int | None = None
-    """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len`` only when those values were not explicitly set; explicit per-component values always win."""
+    """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
     weight_broadcast: WeightBroadcastConfig | None = None
+    """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
+    uses NCCL with launcher-managed inference, else the filesystem."""
 
     rollout_transport: ZMQTransportConfig | None = None
+    """How the orchestrator sends rollouts to the trainer. Propagated to both."""
 
     deployment: DeploymentConfig = SingleNodeDeploymentConfig()
+    """GPU and node placement of the trainer and inference."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. If None, runs locally."""
@@ -409,8 +399,6 @@ class RLConfig(EntrypointConfig):
                 found = ", ".join(f"{path}={value!r}" for path, value in values.items())
                 raise ValueError(f"{name} must match across components ({found}). Set the shared [{name}] instead.")
 
-        # The orchestrator queries the inference server it is paired with; without one, it
-        # must match the trainer whose weights the external server receives.
         # The components log to one run per monitor, so a monitor is on in all or none.
         for name in ("wandb", "file", "prime"):
             require_equal(
@@ -429,6 +417,8 @@ class RLConfig(EntrypointConfig):
                     "inference.deployment.gpus_per_node": inference.deployment.gpus_per_node,
                 },
             )
+            # The orchestrator queries the inference server it is paired with; without one, it
+            # must match the trainer whose weights the external server receives.
             require_equal(
                 "model.name",
                 {"inference.vllm.model": inference.vllm.model, "orchestrator.model.name": orchestrator.model.name},
@@ -470,11 +460,6 @@ class RLConfig(EntrypointConfig):
                     },
                 )
         trainer_wandb, orchestrator_wandb = trainer.monitors.wandb, orchestrator.monitors.wandb
-        if (trainer_wandb is None) != (orchestrator_wandb is None):
-            raise ValueError(
-                "W&B must be configured on both trainer and orchestrator, otherwise only one side's "
-                "metrics are logged. Use the shared [monitors.wandb]."
-            )
         if trainer_wandb and orchestrator_wandb:
             require_equal(
                 "monitors.wandb.project",
