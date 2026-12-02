@@ -22,6 +22,7 @@ from prime_rl.configs.components.trainer import (
     RemoteCheckpointConfig,
     TokenizerConfig,
     TrainerConfig,
+    TrainerSection,
 )
 from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
@@ -165,7 +166,7 @@ class RLConfig(EntrypointConfig):
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run rl`` accepts only
     "rl" (or no mode)."""
 
-    trainer: TrainerConfig
+    trainer: TrainerSection
 
     orchestrator: OrchestratorSection
 
@@ -214,10 +215,24 @@ class RLConfig(EntrypointConfig):
             return self.deployment.total_infer_nodes
         return None
 
+    def trainer_config(self) -> TrainerConfig:
+        """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
+        weight_broadcast = dump_resolved_config(self.weight_broadcast)
+        if self.deployment.type == "multi_node" and self.weight_broadcast.type == "nccl":
+            # Inference servers on other nodes connect to the trainer's rendezvous.
+            weight_broadcast["host"] = "0.0.0.0"
+        return build_component_config(
+            TrainerConfig, self.trainer, output_dir=self.run_dir, weight_broadcast=weight_broadcast
+        )
+
     def orchestrator_config(self) -> OrchestratorConfig:
         """The orchestrator process's config: ``[orchestrator]`` plus the fields the launcher fills."""
         return build_component_config(
-            OrchestratorConfig, self.orchestrator, env_worker_pool_replicas=self.env_worker_pool_replicas
+            OrchestratorConfig,
+            self.orchestrator,
+            output_dir=self.run_dir,
+            weight_broadcast=dump_resolved_config(self.weight_broadcast),
+            env_worker_pool_replicas=self.env_worker_pool_replicas,
         )
 
     def inference_config(self) -> InferenceConfig | None:
@@ -348,23 +363,8 @@ class RLConfig(EntrypointConfig):
         return propagate_shared_fields(data)
 
     @model_validator(mode="after")
-    def auto_setup_run_dir(self):
-        """Point trainer and orchestrator at the run directory (``output_dir / run.name``).
-
-        The sub-configs' ``output_dir`` is fully derived here: sub-processes spawned by
-        the launcher receive the resolved run directory and never re-derive it.
-        """
+    def auto_setup_run_name(self):
         self._resolve_run_name()
-        run_dir = self.run_dir
-        for sub in (self.trainer, self.orchestrator):
-            if "output_dir" in sub.model_fields_set and sub.output_dir != run_dir:
-                raise ValueError(
-                    f"{type(sub).__name__}.output_dir ({sub.output_dir}) conflicts with the run directory "
-                    f"({run_dir}). Under the rl entrypoint, sub-config output directories are derived from "
-                    "output_dir / run.name — set those instead."
-                )
-        self.trainer.output_dir = run_dir
-        self.orchestrator = self.orchestrator.model_copy(update={"output_dir": run_dir})
         return self
 
     @model_validator(mode="after")
@@ -505,20 +505,6 @@ class RLConfig(EntrypointConfig):
                 f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
                 "Use weight_broadcast.type = 'filesystem'."
             )
-        # host and inference_world_size are filled in per deployment after this copy.
-        launcher_set = {"host", "inference_world_size"}
-        for name, sub in (("trainer", self.trainer), ("orchestrator", self.orchestrator)):
-            if "weight_broadcast" in sub.model_fields_set and sub.weight_broadcast.model_dump(
-                exclude=launcher_set
-            ) != self.weight_broadcast.model_dump(exclude=launcher_set):
-                raise ValueError(
-                    f"{name}.weight_broadcast conflicts with the shared weight_broadcast. Under the rl "
-                    "entrypoint it is copied from [weight_broadcast]; set that instead."
-                )
-        self.trainer.weight_broadcast = self.weight_broadcast.model_copy()
-        self.orchestrator = self.orchestrator.model_copy(
-            update={"weight_broadcast": self.weight_broadcast.model_copy()}
-        )
         return self
 
     @model_validator(mode="after")
@@ -752,8 +738,7 @@ class RLConfig(EntrypointConfig):
                 if self.weight_broadcast.type != "filesystem":
                     # Every inference GPU joins the in-memory transfer group, so size it after the DP fill.
                     world_size = dp * self.inference.vllm.tensor_parallel_size
-                    self.trainer.weight_broadcast.inference_world_size = world_size
-                    self.orchestrator.weight_broadcast.inference_world_size = world_size
+                    self.weight_broadcast.inference_world_size = world_size
 
         elif self.deployment.type == "multi_node":  # multi-node
             if (
@@ -817,12 +802,7 @@ class RLConfig(EntrypointConfig):
                 # factor count twice and wait for ranks that never connect. Matches
                 # the disaggregated path below.
                 total_infer_workers = self.deployment.total_infer_nodes * self.deployment.gpus_per_node
-                assert self.trainer.weight_broadcast.type in ("nccl", "modelexpress")
-                if self.trainer.weight_broadcast.type == "nccl":
-                    self.trainer.weight_broadcast.host = "0.0.0.0"
-                self.trainer.weight_broadcast.inference_world_size = total_infer_workers
-                assert self.orchestrator.weight_broadcast.type in ("nccl", "modelexpress")
-                self.orchestrator.weight_broadcast.inference_world_size = total_infer_workers
+                self.weight_broadcast.inference_world_size = total_infer_workers
 
         return self
 
@@ -855,10 +835,7 @@ class RLConfig(EntrypointConfig):
                 update={"inference_metrics_roles": role_order * self.deployment.num_infer_replicas}
             )
         if self.weight_broadcast is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
-            assert self.trainer.weight_broadcast.type in ("nccl", "modelexpress")
-            self.trainer.weight_broadcast.inference_world_size = total_infer_gpus
-            assert self.orchestrator.weight_broadcast.type in ("nccl", "modelexpress")
-            self.orchestrator.weight_broadcast.inference_world_size = total_infer_gpus
+            self.weight_broadcast.inference_world_size = total_infer_gpus
 
         return self
 
@@ -901,6 +878,14 @@ class RLConfig(EntrypointConfig):
                     self.slurm.template_path = templates_dir / "single_node_rl.sbatch.j2"
                 else:
                     self.slurm.template_path = templates_dir / "multi_node_rl.sbatch.j2"
+        return self
+
+    @model_validator(mode="after")
+    def validate_components(self):
+        """Build every component config, so a config that resolves can always launch."""
+        self.trainer_config()
+        self.orchestrator_config()
+        self.inference_config()
         return self
 
     ### Warnings

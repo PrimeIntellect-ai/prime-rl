@@ -21,12 +21,23 @@ from prime_rl.configs.entrypoints.rl import RLConfig
 config = cli(RLConfig, args=["@", "path/to/rl.toml"])
 ```
 
+## Config rules
+
 Configs are split by who writes them:
 
 - `prime_rl.configs.entrypoints.*` (`rl`, `sft`, `pretrain`, `eval`, `inference`): the public entrypoint configs that users write.
-- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `engine`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads, and the blocks that only one component uses. An entrypoint resolves them, or an external launcher (e.g. a Kubernetes operator) writes them.
+- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `engine`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads, and the blocks that only one component uses. An entrypoint builds them, or an external launcher (e.g. a Kubernetes operator) writes them.
 - `prime_rl.configs.*` (`shared`, `monitors`, `algorithm`, ...): the blocks that several components use.
 
-An entrypoint nests only the public part of a component config, its section (`OrchestratorSection`, `InferenceSection`, `ServingSection`). The component config extends the section with the fields a launcher fills (`OrchestratorConfig(OrchestratorSection)`), so the two cannot drift. `RLConfig.orchestrator_config()`, `RLConfig.inference_config()` and `SFTConfig.inference_config()` build the component configs; `dump_rl_components` dumps them.
+Follow these rules when you add or move a field:
+
+1. An entrypoint config subclasses `EntrypointConfig`. A component config subclasses `ComponentConfig`. `test_config_layout` checks that each lives in its package.
+2. Define each field once. Put a block that one component uses with that component. Put a block that several components use in `prime_rl.configs.*`.
+3. An entrypoint nests sections, never component configs. A section (`TrainerSection`, `OrchestratorSection`, `InferenceSection`, `ServingSection`, `EngineSection`) holds the fields that a user can set. The component config adds the fields that a launcher fills: `TrainerConfig(TrainerSection, ComponentConfig)`. The component config inherits the section, so the two cannot drift.
+4. A field that a launcher always fills is not public. Do not keep it on the section and reject user values: put it on the component config.
+5. A builder makes each component config from its section and the filled fields: `RLConfig.trainer_config()`, `RLConfig.orchestrator_config()`, `RLConfig.inference_config()`, `SFTConfig.inference_config()`. `RLConfig` runs its builders when it validates, so a config that resolves can always launch. `dump_rl_components` dumps the built configs for external launchers.
+6. A shared top-level field (e.g. `[model]`, `max_steps`, `[ckpt]`) fills the component fields that the user leaves unset. A different explicit value on a component is an error.
+7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. `RouterConfig`, `ResumeCleanupConfig` and `ModelExpressServerConfig` ignore unknown keys, because they read the JSON of another component.
+8. A renamed or removed field fails as an unknown key. Do not add aliases or import shims.
 
 `import prime_rl` on its own succeeds but is empty — it's a [PEP 420](https://peps.python.org/pep-0420/) namespace package with no top-level attributes. Always import a submodule.

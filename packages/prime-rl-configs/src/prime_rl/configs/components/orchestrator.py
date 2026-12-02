@@ -540,14 +540,8 @@ class OrchestratorSection(BaseConfig):
     resume: ResumeConfig | None = None
     """Resume the orchestrator from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to receive updated weights from the trainer."""
-
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """Transport used to ship rollouts from orchestrator to trainer."""
-
-    output_dir: Path = Field(default_factory=default_output_dir)
-    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Shared with the trainer; should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
@@ -808,6 +802,12 @@ class OrchestratorSection(BaseConfig):
 
 class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``."""
+
+    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
+    """Transport used to receive updated weights from the trainer."""
+
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """The run directory, shared with the trainer: checkpoints, rollouts, and logs are written as subdirectories. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     env_worker_pool_replicas: int | None = Field(None, ge=1)
     """Replicas of each launcher-managed env worker pool, each publishing its address to
