@@ -158,6 +158,22 @@ def test_pause_engines_pauses_prefill_before_decode():
     assert events == ["prefill start", "prefill done", "decode start", "decode done"]
 
 
+def test_resolve_client_roles_collapses_uniform_per_rank_roles_for_internal_dp():
+    from prime_rl.orchestrator.inference_metrics import resolve_client_roles
+
+    assert resolve_client_roles(3, ["prefill"] * 16 + ["decode"] * 8) == ["prefill", "prefill", "decode"]
+    assert resolve_client_roles(4, ["prefill"] * 4 + ["decode"] * 4 + ["prefill"] * 4 + ["decode"] * 4) == [
+        "prefill",
+        "decode",
+        "prefill",
+        "decode",
+    ]
+    with pytest.raises(ValueError, match="inference metric role"):
+        resolve_client_roles(2, ["prefill", "decode", "prefill", "decode"])
+    with pytest.raises(ValueError, match="inference metric role"):
+        resolve_client_roles(2, ["prefill", "prefill", "decode"])
+
+
 def test_setup_client_creates_renderer_client():
     from renderers import Qwen3VLRendererConfig
 

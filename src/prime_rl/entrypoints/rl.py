@@ -113,6 +113,10 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
     for name, component in dump_rl_components(config).items():
+        if name == "inference" and config.deployment.type == "multi_node":
+            # SLURM runs per-rank bare engines from inference.json and launches the router itself.
+            component = {k: v for k, v in component.items() if k != "deployment"}
+            component["router"] = None
         with open(output_dir / filenames[name], "w") as f:
             json.dump(component, f, indent=2)
     if config.inference is not None:
