@@ -289,7 +289,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
     fi
 
-    CONFIG_PATH="$CONFIG_DIR/inference-$ROLE.json"
+    CONFIG_PATH="$CONFIG_DIR/engine-$ROLE.json"
     echo "NODE_RANK=$INFER_NODE_RANK ROLE=$ROLE REPLICA=$REPLICA_IDX SUB_REPLICA=$SUB_REPLICA ROLE_RANK=$ROLE_RANK DP=$DP PORT=$PORT LOCAL_IP=$LOCAL_IP" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
@@ -368,8 +368,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 {%- else %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
+    # One node runs the router and its engine like a local launch.
     uv run inference \
-        @ $CONFIG_PATH \
+        @ $CONFIG_DIR/inference.json --slurm None --no-dry-run \
         2>&1 | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log &
 {%- endif %}
 

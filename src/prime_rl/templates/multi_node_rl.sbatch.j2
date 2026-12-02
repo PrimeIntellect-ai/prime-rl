@@ -322,7 +322,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     echo "INFER_NODE_RANK=$INFER_NODE_RANK REPLICA=$REPLICA_IDX RANK_IN_REPLICA=$RANK_IN_REPLICA LOCAL_IP=$LOCAL_IP" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
-    CONFIG_PATH="$CONFIG_DIR/inference.json"
+    CONFIG_PATH="$CONFIG_DIR/engine.json"
 {%- if admin_token.guards and admin_token.by_process.inference.checks %}
     ADMIN_TOKEN_ENV="{{ admin_token.by_process.inference.checks }}_SHA256=$ADMIN_TOKEN_DIGEST"
 {%- endif %}
@@ -398,7 +398,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
     fi
 
-    CONFIG_PATH="$CONFIG_DIR/inference-$ROLE.json"
+    CONFIG_PATH="$CONFIG_DIR/engine-$ROLE.json"
     echo "ROLE=$ROLE REPLICA=$REPLICA_IDX SUB_REPLICA=$SUB_REPLICA ROLE_RANK=$ROLE_RANK DP=$DP PORT=$PORT" \
         | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 

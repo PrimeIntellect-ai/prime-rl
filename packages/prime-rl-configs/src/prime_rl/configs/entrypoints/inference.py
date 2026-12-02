@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
@@ -10,12 +10,15 @@ from prime_rl.configs.components.engine import (
     InferenceDeploymentConfig,
     KVCacheOffloadConfig,
     SingleNodeInferenceDeploymentConfig,
+    WeightBroadcastConfig,
     prefill_uses_deepep_high_throughput,
 )
-from prime_rl.configs.components.router import RouterBackendConfig, VllmRouterConfig
-from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
+from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
 from prime_rl.configs.shared import SlurmConfig
-from prime_rl.utils.config import default_output_dir, find_package_resource
+from prime_rl.utils.config import build_component_config, default_output_dir, find_package_resource
+
+PDRole: TypeAlias = Literal["prefill", "decode"]
 
 
 class ServingSection(EngineSection):
@@ -43,6 +46,31 @@ class ServingSection(EngineSection):
         if self.backend_port is None:
             self.backend_port = self.server.port + 100
         return self
+
+    def engine_config(self, weight_broadcast: str = "filesystem") -> EngineConfig:
+        """The engine process's config. Behind a router, the engine listens on ``backend_port``."""
+        config = build_component_config(EngineConfig, self, weight_broadcast={"type": weight_broadcast})
+        if self.router is not None:
+            config.server.port = self.backend_port
+        return config
+
+    def router_config(self, local: bool = True) -> RouterConfig | None:
+        """The router process's config, or None without a vllm-router. A ``local`` router fronts the one engine
+        on its host; for engines on other nodes, the launcher fills the URLs."""
+        if not isinstance(self.router, VllmRouterConfig):
+            return None
+        host = self.server.host or "0.0.0.0"
+        worker_host = "localhost" if host == "0.0.0.0" else host
+        return RouterConfig(
+            router=self.router,
+            host=host,
+            port=self.server.port,
+            worker_urls=[f"http://{worker_host}:{self.backend_port}"] if local else [],
+            intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
+            if local
+            else 1,
+            prometheus_port=self.server.port + 21000,
+        )
 
 
 class InferenceSection(ServingSection):
@@ -115,9 +143,91 @@ class InferenceSection(ServingSection):
             overrides += [self.deployment.prefill_vllm_overrides, self.deployment.decode_vllm_overrides]
         return overrides
 
+    def engine_config(self, weight_broadcast: str = "filesystem", role: PDRole | None = None) -> EngineConfig:
+        """The engine process's config. A disaggregated deployment runs one engine config per ``role``."""
+        if not isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
+            if role is not None:
+                raise ValueError(f"Only a disaggregated deployment has a {role} engine.")
+            return super().engine_config(weight_broadcast)
+        if role is None:
+            raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
+        deployment = self.deployment
+        config = super().engine_config(weight_broadcast)
+        config.use_pd_kv_transfer = True
+        if deployment.bidirectional_kv_transfer is not None:
+            config.pd_decode_blocks_ttl_s = deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
+            config.pd_spill_to_store = deployment.bidirectional_kv_transfer.spill_to_store
+        config.kv_cache_offload = self.kv_cache_offload_by_role[role]
+        role_nodes = deployment.prefill_nodes_per_replica if role == "prefill" else deployment.decode_nodes_per_replica
+        dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
+        config.vllm.data_parallel_size = role_nodes * dp_local
+        config.vllm.data_parallel_size_local = dp_local
+        if not config.vllm.enable_lora:
+            config.vllm.api_server_count = dp_local
+        if role == "prefill":
+            config.server.port = deployment.prefill_port
+            config.hisparse = None
+            if config.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
+                config.kv_load_failure_policy = "recompute"
+            role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
+            role_vllm.update(deployment.prefill_vllm_overrides)
+            role_env: dict[str, str] = {}
+            if prefill_uses_deepep_high_throughput(deployment.prefill_vllm_overrides):
+                role_env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+            role_env.update(deployment.prefill_env_vars)
+        else:
+            config.server.port = deployment.decode_port
+            role_vllm = {
+                "all2all_backend": "deepep_low_latency",
+                "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
+            }
+            role_vllm.update(deployment.decode_vllm_overrides)
+            role_env = dict(deployment.decode_env_vars)
+        for key, value in role_vllm.items():
+            setattr(config.vllm, key.replace("-", "_"), value)
+        config.env_vars = {**config.env_vars, **role_env}
+        return config
 
-class InferenceConfig(InferenceSection, EngineConfig, EntrypointConfig):
+    def engine_configs(self, weight_broadcast: str = "filesystem") -> dict[str, EngineConfig]:
+        """The engine component configs: ``engine``, or ``engine-prefill`` and ``engine-decode``."""
+        if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
+            return {f"engine-{role}": self.engine_config(weight_broadcast, role) for role in ("prefill", "decode")}
+        return {"engine": self.engine_config(weight_broadcast)}
+
+    def engine_placement(self, replicas: int, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
+        """Where the engines of ``engine_configs`` run: ``replicas`` copies of a deployment on ``nodes`` nodes.
+        Disaggregated roles take their node counts from ``deployment``."""
+        deployment = self.deployment
+        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
+            return {
+                "engine-prefill": Placement(
+                    replicas=replicas * deployment.num_prefill_replicas,
+                    nodes=deployment.prefill_nodes_per_replica,
+                    gpus_per_node=gpus_per_node,
+                ),
+                "engine-decode": Placement(
+                    replicas=replicas * deployment.num_decode_replicas,
+                    nodes=deployment.decode_nodes_per_replica,
+                    gpus_per_node=gpus_per_node,
+                ),
+            }
+        return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
+
+    def router_config(self, local: bool | None = None) -> RouterConfig | None:
+        """The router process's config. The router is ``local`` to a single-node deployment."""
+        config = super().router_config(self.deployment.type == "single_node" if local is None else local)
+        deployment = self.deployment
+        if config is not None and isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
+            if deployment.bidirectional_kv_transfer is not None:
+                config.pd_bidirectional_ttl_s = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+        return config
+
+
+class InferenceConfig(InferenceSection, EntrypointConfig):
     """Serve a model: a router fronting one engine locally, or a multi-node or P/D deployment on SLURM."""
+
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    """Weight transport the engines accept updates over."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
@@ -135,15 +245,6 @@ class InferenceConfig(InferenceSection, EngineConfig, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_pd_kv_transfer(self):
-        if self.deployment.type == "disaggregated":
-            self.use_pd_kv_transfer = True
-            if self.deployment.bidirectional_kv_transfer is not None:
-                self.pd_decode_blocks_ttl_s = self.deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
-                self.pd_spill_to_store = self.deployment.bidirectional_kv_transfer.spill_to_store
-        return self
-
-    @model_validator(mode="after")
     def auto_setup_slurm_template(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = "inference"
@@ -153,40 +254,27 @@ class InferenceConfig(InferenceSection, EngineConfig, EntrypointConfig):
                 self.slurm.template_path = templates_dir / "inference.sbatch.j2"
         return self
 
-    def for_pd_role(self, role: Literal["prefill", "decode"]) -> "InferenceConfig":
-        """Self-contained engine config for one disaggregated role."""
-        assert isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig)
-        config = self.model_copy(deep=True)
-        config.kv_cache_offload = self.kv_cache_offload_by_role[role]
-        role_nodes = (
-            self.deployment.prefill_nodes_per_replica if role == "prefill" else self.deployment.decode_nodes_per_replica
-        )
-        dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
-        config.vllm.data_parallel_size = role_nodes * dp_local
-        config.vllm.data_parallel_size_local = dp_local
-        if not config.vllm.enable_lora:
-            config.vllm.api_server_count = dp_local
-        if role == "prefill":
-            config.server.port = self.deployment.prefill_port
-            config.hisparse = None
-            if self.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
-                config.kv_load_failure_policy = "recompute"
-            role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
-            role_vllm.update(self.deployment.prefill_vllm_overrides)
-            role_env: dict[str, str] = {}
-            if prefill_uses_deepep_high_throughput(self.deployment.prefill_vllm_overrides):
-                role_env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
-            role_env.update(self.deployment.prefill_env_vars)
-        else:
-            config.server.port = self.deployment.decode_port
-            role_vllm = {
-                "all2all_backend": "deepep_low_latency",
-                "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
-            }
-            role_vllm.update(self.deployment.decode_vllm_overrides)
-            role_env = dict(self.deployment.decode_env_vars)
+    @model_validator(mode="after")
+    def validate_components(self):
+        """Build every component config, so a config that resolves can always launch."""
+        self.components()
+        return self
 
-        for key, value in role_vllm.items():
-            setattr(config.vllm, key.replace("-", "_"), value)
-        config.env_vars = {**config.env_vars, **role_env}
-        return config
+    def components(self) -> dict[str, Any]:
+        components: dict[str, Any] = dict(self.engine_configs(self.weight_broadcast.type))
+        router = self.router_config()
+        if router is not None:
+            components["router"] = router
+        return components
+
+    def placement(self) -> dict[str, Placement]:
+        deployment = self.deployment
+        if deployment.type == "single_node":
+            vllm = self.vllm
+            gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * getattr(vllm, "pipeline_parallel_size", 1)
+            placement = self.engine_placement(1, 1, gpus)
+        else:
+            placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
+        if self.router_config() is not None:
+            placement["router"] = Placement()
+        return placement

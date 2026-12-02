@@ -10,8 +10,7 @@ from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
 
 if TYPE_CHECKING:
-    from prime_rl.configs.entrypoints.inference import InferenceConfig
-    from prime_rl.configs.entrypoints.rl import RLConfig
+    from prime_rl.configs.entrypoints.base import EntrypointConfig
 
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -22,56 +21,37 @@ def default_output_dir() -> Path:
     return Path(os.environ.get("PRL_OUTPUT_DIR", "outputs"))
 
 
-def dump_resolved_config(config: BaseModel, exclude: set[str] | dict[str, Any] | None = None) -> dict:
+def dump_resolved_config(config: BaseModel) -> dict:
     """Dump a resolved config for a machine-written JSON artifact.
 
     Resolved configs are written as JSON, not TOML: JSON keeps nulls, so explicit None
     overrides (e.g. ``--trainer.optim.max-norm None``) round-trip exactly on re-parse.
     Hand-written configs stay TOML (sparse, commented); the format split is the marker.
     """
-    return config.model_dump(exclude=exclude, mode="json")
+    return config.model_dump(mode="json")
 
 
 def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) -> ModelT:
     """Build a component config from the public section it extends plus the fields a launcher fills.
 
-    Validates the section's resolved values like a reload of its JSON, so the component's own
-    validators run. The result keeps the section's record of which fields the user set.
+    Takes the section fields that ``cls`` declares: a section can also hold settings of the launch (e.g. an
+    inference ``deployment``) that the process does not read. Validates the result like a reload of its JSON,
+    so the component's own validators run. The result keeps the section's record of which fields the user set.
     """
-    config = cls.model_validate({**dump_resolved_config(section), **wired})
-    return cls.model_construct(_fields_set=section.model_fields_set | wired.keys(), **dict(config))
+    fields = cls.model_fields.keys()
+    values = {key: value for key, value in dump_resolved_config(section).items() if key in fields}
+    config = cls.model_validate({**values, **wired})
+    fields_set = (section.model_fields_set & fields) | wired.keys()
+    return cls.model_construct(_fields_set=fields_set, **dict(config))
 
 
-def dump_pd_components(inference: "InferenceConfig") -> dict[str, dict]:
-    if inference.deployment.type != "disaggregated":
-        return {}
-    out: dict[str, dict] = {}
-    for role in ("prefill", "decode"):
-        role_config = dump_resolved_config(
-            inference.for_pd_role(role), exclude={"deployment", "slurm", "output_dir", "dry_run"}
-        )
-        role_config["router"] = None
-        out[role] = role_config
-    return out
+def dump_components(config: "EntrypointConfig") -> dict[str, dict]:
+    """The JSON of every component config that an entrypoint launches, keyed like ``config.components()``.
 
-
-def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
-    """Serialize a validated RL config without importing launchers or writing files.
-
-    Keep arbitrary schema fields and explicit nulls. Hosted compilers can use
-    this from the CPU-only configs distribution, alongside the local launcher.
+    Keeps arbitrary schema fields and explicit nulls. External launchers use it from the CPU-only configs
+    distribution, like the local launchers.
     """
-    components = {
-        "trainer": dump_resolved_config(config.trainer_config()),
-        "orchestrator": dump_resolved_config(config.orchestrator_config()),
-    }
-    inference = config.inference_config()
-    if inference is not None:
-        exclude = {"slurm", "output_dir", "dry_run"}
-        if inference.deployment.type != "disaggregated":
-            exclude.add("deployment")
-        components["inference"] = dump_resolved_config(inference, exclude=exclude)
-    return components
+    return {name: dump_resolved_config(component) for name, component in config.components().items()}
 
 
 def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
@@ -94,34 +74,8 @@ def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> li
 
 
 def env_worker_pool_key(split: str, name: str) -> str:
-    """How a run names one of its env worker pools: ``<split>/<source name>``."""
-    return f"{split}/{name}"
-
-
-def dump_env_worker_pool_components(config: "RLConfig") -> dict[str, dict]:
-    """The ``EnvWorkerPoolConfig`` of every pool the run starts, keyed by
-    ``env_worker_pool_key``, without writing files.
-
-    An external orchestrator runs ``env-worker-pool @ <config>`` for each, bound with
-    ``PRL_ENV_BIND_ADDRESS``, and tells the orchestrator where each listens with
-    ``PRL_ENV_ADDRESSES``. Unlike the local launcher's configs these carry no
-    ``address_file``, and paths are kept as configured rather than made absolute here.
-    """
-    from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
-    from prime_rl.configs.shared import ckpt_output_dir
-
-    orchestrator = config.orchestrator
-    retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(config.run_dir, orchestrator.ckpt)
-    return {
-        env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
-            source,
-            orchestrator.log,
-            save_dir,
-            store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
-        )
-        for split, source in orchestrator.managed_env_sources
-    }
+    """How a run names one of its env worker pools, in ``components()`` and ``PRL_ENV_ADDRESSES``."""
+    return f"envs/{split}/{name}"
 
 
 def find_package_resource(subdir: str) -> Path | None:

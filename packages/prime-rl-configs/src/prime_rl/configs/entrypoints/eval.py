@@ -5,12 +5,14 @@ from typing import Literal
 import verifiers.v1 as vf
 from pydantic import AliasChoices, Field, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_config
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
-from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import ClientConfig, PeriodicLogConfig, RunConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.utils.config import BaseConfig, default_output_dir, env_worker_pool_key
 
 
 class EvalResumeConfig(BaseConfig):
@@ -92,3 +94,15 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
         if self.monitors.prime is not None and self.monitors.prime.name is None:
             self.monitors.prime.name = self.run.name
         return self
+
+    def components(self) -> dict[str, ComponentConfig]:
+        """The env worker pool of every source without ``serve.address``, keyed ``envs/eval/<source name>``. The
+        eval itself runs in the entrypoint process."""
+        return {
+            env_worker_pool_key("eval", source.resolved_name): env_worker_pool_config(source, self.log, self.run_dir)
+            for source in self.source
+            if source.serve.address is None
+        }
+
+    def placement(self) -> dict[str, Placement]:
+        return {name: Placement() for name in self.components()}

@@ -15,10 +15,10 @@ from prime_runs.config import Config
 
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.supervised_trainer import SupervisedTrainerSection
 from prime_rl.configs.components.trainer import TrainerConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
-from prime_rl.configs.entrypoints.supervised import SupervisedTrainerConfig
 from prime_rl.configs.monitors import PrimeMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.utils.config import BaseConfig
@@ -52,7 +52,7 @@ def _base_url() -> str | None:
 
 
 def register(
-    config: RLConfig | OrchestratorConfig | SupervisedTrainerConfig | None,
+    config: RLConfig | OrchestratorConfig | SupervisedTrainerSection | None,
     name: str | None,
     mode: str,
     id: str | None = None,
@@ -66,7 +66,7 @@ def register(
         # The RFT API requires a base model.
         init_kwargs = {"name": name, "model": "unknown"}
     else:
-        if isinstance(config, SupervisedTrainerConfig):
+        if isinstance(config, SupervisedTrainerSection):
             model = config.model.name
             # SFT and pretraining train on a dataset, not on environments, and have no rollouts.
             environments = []
@@ -112,7 +112,7 @@ def register(
 
 
 @contextmanager
-def launch_run(config: RLConfig | SupervisedTrainerConfig, prime: PrimeMonitorConfig | None) -> Iterator[None]:
+def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Iterator[None]:
     """Register the launch's Prime run around starting its components, which attach to
     it: its id becomes ``$PRL_RUN_ID`` and ``$RUN_ID``. A launch that fails marks the
     run failed, and one that ends cleanly finishes it once every component exited - the
