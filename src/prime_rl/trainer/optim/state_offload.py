@@ -7,6 +7,25 @@ from torch.optim import Optimizer
 from prime_rl.trainer.optim.base import OffloadOptimizer
 from prime_rl.trainer.utils import empty_pinned
 
+_ADAMW_CHUNK_BYTES = 256 << 20
+
+
+def _adamw_chunks(groups):
+    """Keep groups intact for the scheduler and DCP. Each yielded view is used for one AdamW call."""
+    for group in groups:
+        params = []
+        size = 0
+        for param in group["params"]:
+            # Global tensor sizes give every rank identical boundaries, including uneven DTensor shards.
+            nbytes = param.numel() * param.element_size()
+            if params and size + nbytes > _ADAMW_CHUNK_BYTES:
+                yield {**group, "params": params}
+                params, size = [], 0
+            params.append(param)
+            size += nbytes
+        if params:
+            yield {**group, "params": params}
+
 
 class CPUOffloadOptimizer(OffloadOptimizer):
     """Wraps an optimizer to keep states on CPU, moving to GPU only for step().
@@ -63,18 +82,26 @@ class CPUOffloadOptimizer(OffloadOptimizer):
             torch.cuda.synchronize()
 
     def step(self, closure=None):
-        """Step one param group at a time, freeing its gradients once applied.
+        """Stage AdamW state one chunk at a time, freeing its gradients once applied.
 
-        The peak is one group's states plus the pending gradients, not all states plus all
-        gradients. Gradients are consumed: callers must not read them after ``step``.
+        Other optimizers retain their group-level updates. Each tensor stays intact,
+        including tensors larger than the chunk budget.
         """
         param_groups = self.optimizer.param_groups
+        adamw = isinstance(self.optimizer, torch.optim.AdamW)
+        groups = _adamw_chunks(param_groups) if adamw else param_groups
         result = None
+        if adamw and closure is not None:
+            with torch.enable_grad():
+                result = closure()
+            closure = None
         try:
-            for group in param_groups:
+            for group in groups:
                 self._move_states("cuda", group["params"])
                 self.optimizer.param_groups = [group]
-                result = self.optimizer.step(closure)
+                step_result = self.optimizer.step(closure)
+                if not adamw:
+                    result = step_result
                 self._move_states("cpu", group["params"])
                 for param in group["params"]:
                     param.grad = None

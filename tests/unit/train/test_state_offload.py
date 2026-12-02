@@ -19,6 +19,37 @@ from prime_rl.trainer.utils import get_dcp_group
 pytestmark = [pytest.mark.gpu]
 
 
+def test_chunked_adamw_preserves_groups_updates_and_closure(monkeypatch) -> None:
+    from prime_rl.trainer.optim import state_offload
+
+    monkeypatch.setattr(state_offload, "_ADAMW_CHUNK_BYTES", 256)
+    expected = make_model(42)
+    actual = make_model(42)
+
+    def make_optimizer(model):
+        params = list(model.parameters())
+        return torch.optim.AdamW([{"params": params[:2], "lr": 1e-3}, {"params": params[2:], "lr": 2e-3}])
+
+    reference = make_optimizer(expected)
+    wrapped = CPUOffloadOptimizer(make_optimizer(actual))
+    original_groups = wrapped.param_groups
+    calls = []
+    for _ in range(2):
+        for a, b in zip(expected.parameters(), actual.parameters(), strict=True):
+            a.grad = torch.ones_like(a)
+            b.grad = torch.ones_like(b)
+        reference.step()
+        reference.zero_grad()
+        assert wrapped.step(lambda: calls.append(True) or 3.0) == 3.0
+        assert wrapped.param_groups is original_groups
+        assert_params_equal(expected, actual)
+        assert_states_offloaded(wrapped)
+    assert len(calls) == 2
+    for a, b in zip(expected.parameters(), actual.parameters(), strict=True):
+        for key, value in reference.state[a].items():
+            torch.testing.assert_close(wrapped.state[b][key], value.cpu(), rtol=0, atol=0)
+
+
 class TrainedPair(NamedTuple):
     reference_model: torch.nn.Module
     reference_optimizer: Optimizer
