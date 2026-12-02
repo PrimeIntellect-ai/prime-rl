@@ -245,6 +245,9 @@ class TrainerModelConfig(BaseModelConfig):
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
+    gemm_sm_carveout: int | None = Field(None, ge=1)
+    """SMs that cuBLAS and CUTLASS GEMMs (``torch._grouped_mm`` included) leave free, via ``torch._C._set_sm_carveout_experimental``. An NCCL kernel that waits for its peers holds its SMs, so a GEMM launched over every SM runs a second wave next to it: with one waiting single-CTA NCCL kernel, ``torch._grouped_mm`` ran 1.9x and dense GEMMs 1.1x slower, and 1.00-1.12x with a carve-out of 4. Set it to at least the CTAs of the NCCL kernels that overlap the GEMMs (see ``NCCL_MAX_CTAS``). The carve-out costs about 1% when no kernel waits and may change cuBLAS's kernel choice. ``None`` leaves every SM to the GEMMs."""
+
     quantization: QuantizationConfig | None = None
     """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 

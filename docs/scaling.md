@@ -89,6 +89,7 @@ FSDP2 is the default model sharding strategy. By default the trainer fully shard
 | `trainer.model.dp_replicate` | Number of dimensions to **replicate** instead of shard. Set to 2 to run 2-way DP replication × FSDP sharding within each replica — useful for very large clusters where pure FSDP communication dominates. |
 | `trainer.model.reshard_after_forward` | If `true` (default), parameters are resharded after the forward pass to free memory; the backward pass re-gathers. Set `false` to keep params resident — faster but more memory. |
 | `trainer.model.offload` | CPU offloading: `optimizer` (default) offloads optimizer state between steps; `full` offloads gradients, FP32 masters, and optimizer state and runs the optimizer (AdamW or SignSGD) on CPU during backward; `none` disables offloading. |
+| `trainer.model.gemm_sm_carveout` | SMs that cuBLAS and CUTLASS GEMMs (`torch._grouped_mm` included) leave free (unset by default). An NCCL kernel that waits for its peers holds its SMs, and a GEMM launched over every SM then runs a second wave: next to one waiting single-CTA NCCL kernel, grouped GEMMs ran 1.9x and dense GEMMs 1.1x slower, and 1.00-1.12x with a carve-out of 4. Set it to at least the CTAs of the overlapping NCCL kernels (`NCCL_MAX_CTAS`). |
 
 ### Expert Parallelism
 
