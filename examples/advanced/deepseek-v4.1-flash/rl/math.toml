@@ -30,6 +30,8 @@ partition = "all"  # FILL IN
 
 [trainer]
 dist_timeout_seconds = 3600
+# Replays vLLM's expert routing in the trainer (also turns on routed-expert returns in vLLM).
+enable_router_replay = true
 
 [trainer.model]
 # A PrimeRL-format copy written by tools/convert_deepseek_v41_to_prime.py.
@@ -65,6 +67,8 @@ name = "hendrycks-math"
 env.taskset.id = "math-env"
 env.taskset.dataset_name = "mikasenghaas/Sanity-Test-R1D-1.5B"
 env.taskset.dataset_subset = "default"
+# math-verify only: the LLM-judge fallback needs an API key.
+env.taskset.task.judge = "None"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 
