@@ -1,17 +1,19 @@
 import json
 from pathlib import Path
 
-from prime_rl.configs.resume_cleanup import ResumeCleanupConfig
-from prime_rl.scripts.resume_cleanup import run_resume_cleanup
-from prime_rl.utils.config import cli
+from prime_rl.scripts.resume_cleanup import main, run_resume_cleanup
 from prime_rl.utils.pathing import get_batch_dir, get_broadcast_dir, get_ckpt_dir
 
 
-def _touch_ckpt(root: Path, step: int, *, complete: bool) -> Path:
+def _touch_ckpt(root: Path, step: int, *, complete: bool, orchestrator: bool = False) -> Path:
     step_dir = get_ckpt_dir(root) / f"step_{step}"
     (step_dir / "trainer").mkdir(parents=True, exist_ok=True)
     if complete:
         (step_dir / "trainer" / ".metadata").write_text("ok")
+    if orchestrator:
+        orch_dir = step_dir / "orchestrator"
+        orch_dir.mkdir(parents=True, exist_ok=True)
+        (orch_dir / "progress.pt").write_text("ok")
     return step_dir
 
 
@@ -22,7 +24,7 @@ def test_resume_cleanup_fresh_run_wipes_stale_steps_and_incomplete_ckpts(tmp_pat
     (get_broadcast_dir(output) / "step_5").mkdir(parents=True)
     eval_resume = tmp_path / "data" / "eval-resume.json"
 
-    step = run_resume_cleanup(ResumeCleanupConfig(output_dir=output, eval_resume_file=eval_resume))
+    step = run_resume_cleanup(output, eval_resume_file=eval_resume)
 
     assert step is None
     assert not incomplete.exists()
@@ -32,34 +34,27 @@ def test_resume_cleanup_fresh_run_wipes_stale_steps_and_incomplete_ckpts(tmp_pat
 
 
 def test_resume_cleanup_resolves_latest_complete_checkpoint_via_cli(tmp_path: Path):
-    output = tmp_path / "outputs"
-    run_dir = output / "exp1"
+    run_dir = tmp_path / "outputs" / "exp1"
     ckpt_root = tmp_path / "ckpts"
     _touch_ckpt(ckpt_root, 10, complete=True)
     incomplete = _touch_ckpt(ckpt_root, 20, complete=False)
     for step in (5, 10, 15):
         (get_batch_dir(run_dir) / f"step_{step}").mkdir(parents=True)
         (get_broadcast_dir(run_dir) / f"step_{step}").mkdir(parents=True)
-
-    trainer_json = tmp_path / "trainer.json"
-    trainer_json.write_text(
-        json.dumps(
-            {
-                "output_dir": output.as_posix(),
-                "run": {"dir": "exp1"},
-                "ckpt": {"output_dir": ckpt_root.as_posix()},
-                "resume": {},
-                "model": {"name": "Qwen/Qwen3-0.6B"},
-            }
-        )
-    )
     eval_resume = tmp_path / "eval-resume.json"
 
-    config = cli(
-        ResumeCleanupConfig,
-        args=["@", trainer_json.as_posix(), "--eval-resume-file", eval_resume.as_posix()],
+    step = main(
+        [
+            "--run-dir",
+            run_dir.as_posix(),
+            "--ckpt-dir",
+            get_ckpt_dir(ckpt_root).as_posix(),
+            "--resume-step",
+            "latest",
+            "--eval-resume-file",
+            eval_resume.as_posix(),
+        ]
     )
-    step = run_resume_cleanup(config)
 
     assert step == 10
     assert not incomplete.exists()
@@ -70,10 +65,16 @@ def test_resume_cleanup_resolves_latest_complete_checkpoint_via_cli(tmp_path: Pa
     assert json.loads(eval_resume.read_text()) == {"resume_step": 10}
 
 
-def test_resume_cleanup_honors_explicit_step_and_external_dir(tmp_path: Path):
-    output = tmp_path / "run"
-    assert run_resume_cleanup(ResumeCleanupConfig(output_dir=output, resume={"step": 42})) == 42
+def test_resume_cleanup_rl_flag_skips_step_missing_orchestrator_half(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    _touch_ckpt(run_dir, 10, complete=True, orchestrator=True)
+    _touch_ckpt(run_dir, 20, complete=True, orchestrator=False)
 
-    external = tmp_path / "other" / "checkpoints" / "step_75"
-    external.mkdir(parents=True)
-    assert run_resume_cleanup(ResumeCleanupConfig(output_dir=output, resume={"dir": external})) == 75
+    step = main(["--run-dir", run_dir.as_posix(), "--resume-step", "latest", "--rl"])
+
+    assert step == 10
+
+
+def test_resume_cleanup_honors_explicit_step_via_cli(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    assert main(["--run-dir", run_dir.as_posix(), "--resume-step", "42"]) == 42
