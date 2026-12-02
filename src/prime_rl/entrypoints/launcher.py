@@ -474,7 +474,8 @@ def clean_stale_eval_artifacts(config: SupervisedTrainerConfig) -> None:
     if os.environ.get("NEVER_CLEAN"):
         logger.warning("NEVER_CLEAN is set - keeping stale weight broadcasts; the online-eval process may replay them")
         return
-    clean_resume_state(config.run_dir, get_ckpt_base(config), config.resume)
+    step = resolve_resume_step(config.resume, get_ckpt_dir(get_ckpt_base(config)))
+    clean_resume_state(config.run_dir, step)
 
 
 def launch(config: SupervisedTrainerConfig, entrypoint: str):
