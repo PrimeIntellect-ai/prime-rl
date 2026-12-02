@@ -167,6 +167,8 @@ class CatDataset(StatefulIterableDataset):
             for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
                 packed_samples[key].append(sample[key])
             packed_samples["seq_lens"].extend(sample["seq_lens"])
+            if "clef" in sample:
+                packed_samples["clef"].append(sample["clef"])
 
             sample_mm_kwargs = sample.get("mm_kwargs")
             sample_mm_type_ids = sample.get("mm_token_type_ids")
@@ -237,6 +239,9 @@ class CatDataset(StatefulIterableDataset):
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
         else:
             result["mm_token_type_ids"] = None
+        if packed.get("clef"):
+            assert sum(record["len"] for record in packed["clef"]) <= seq_len, "A pack cut a Clef record"
+            result["clef"] = packed["clef"]
         return result
 
 
@@ -255,6 +260,7 @@ def cat_collate(samples: list[Sample]) -> Batch:
         "mm_token_type_ids": torch.from_numpy(mm_token_type_ids).unsqueeze(0)
         if mm_token_type_ids is not None
         else None,
+        **({"clef": sample["clef"]} if "clef" in sample else {}),
     }
 
 

@@ -1,0 +1,384 @@
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn.functional as F
+from huggingface_hub import constants, errors, hf_hub_download, try_to_load_from_cache
+from safetensors.torch import load_file, save_file
+from torch.distributed.tensor import DTensor, Shard
+
+import prime_rl.trainer.parallel_dims as parallel_dims_module
+from prime_rl.configs.trainer import ModelConfig
+from prime_rl.trainer.model import configure_trainable_parameters, freeze_vision_encoder, setup_fsdp
+from prime_rl.trainer.models.fusions import apply_model_fusions
+from prime_rl.trainer.models.layers import fla_ops
+from prime_rl.trainer.models.qwen3_5 import modeling_clef_flash
+from prime_rl.trainer.models.qwen3_5.attention import Qwen3_5Attention
+from prime_rl.trainer.models.qwen3_5.clef_joint_schema import JointSchemaHead, joint_schema_indices, parse_joint_schema
+from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import HEAD, SCALARS, ClefFlashForJointSchema
+from prime_rl.trainer.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+from prime_rl.trainer.models.qwen3_5.vision import Qwen3_5VisionAttention
+from prime_rl.trainer.parallel_dims import get_parallel_dims
+from tests.unit.train.models.qwen3_5 import clef_flash_release as tiny
+
+# Records of a packed row: (length, each question's option count). One option alone, as a choice may have.
+RECORDS = [(23, [2]), (41, [3, 1, 5]), (30, [4, 2])]
+PADDING = 6
+
+
+def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, **kwargs):
+    k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+    v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+    bounds, outputs = cu_seqlens_q.tolist(), []
+    for start, end in zip(bounds, bounds[1:]):
+        query, key, value = (t[start:end].transpose(0, 1) for t in (q, k, v))
+        outputs.append(F.scaled_dot_product_attention(query, key, value, is_causal=causal).transpose(0, 1))
+    return torch.cat(outputs)
+
+
+def sequences(fla_varlen: fla_ops.FlaVarlen) -> list[tuple[int, int]]:
+    bounds = fla_varlen.local_cu_seqlens.tolist()
+    return list(zip(bounds, bounds[1:]))
+
+
+def causal_conv1d(x, weight, activation, fla_varlen, cp_context):
+    kernel = weight.shape[1]
+    convolved = [
+        F.conv1d(x[:, start:end].transpose(1, 2), weight[:, None], padding=kernel - 1, groups=weight.shape[0])
+        for start, end in sequences(fla_varlen)
+    ]
+    return F.silu(torch.cat([y[..., : y.shape[-1] - kernel + 1].transpose(1, 2) for y in convolved], dim=1))
+
+
+def gated_delta_rule(q, k, v, g, beta, fla_varlen, cp_context):
+    outputs = []
+    for start, end in sequences(fla_varlen):
+        decay = g[0, start:end].float().cumsum(0)
+        causal = torch.ones(end - start, end - start, dtype=torch.bool).tril()[..., None]
+        weights = (decay[:, None] - decay[None]).masked_fill(~causal, float("-inf")).exp() * beta[0, None, start:end]
+        query, key = F.normalize(q[0, start:end].float(), dim=-1), F.normalize(k[0, start:end].float(), dim=-1)
+        scores = torch.einsum("thd,shd->tsh", query, key) * weights
+        outputs.append(torch.einsum("tsh,shd->thd", scores, v[0, start:end].float()))
+    return torch.cat(outputs)[None].to(v.dtype)
+
+
+def rms_norm_gated(x, gate, weight, eps, activation):
+    normed = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+    return (normed * weight.float() * F.silu(gate.float())).to(x.dtype)
+
+
+def use_cpu_kernels(model: torch.nn.Module, patch=setattr) -> None:
+    patch(fla_ops, "causal_conv1d", causal_conv1d)
+    patch(fla_ops, "chunk_gated_delta_rule", gated_delta_rule)
+    patch(fla_ops, "rms_norm_gated", rms_norm_gated)
+    for module in model.modules():
+        if isinstance(module, Qwen3_5Attention):
+            patch(module, "func", varlen_attention)
+        elif isinstance(module, Qwen3_5VisionAttention):
+            patch(module, "flash_attention", varlen_attention)
+
+
+def release_head(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    state = model.convert_to_hf({name: tensor.detach() for name, tensor in model.state_dict().items()})
+    return {name.removeprefix(HEAD): tensor for name, tensor in state.items() if name.startswith(HEAD)}
+
+
+def clef_records() -> list[dict]:
+    generator, records = np.random.default_rng(0), []
+    for index, (length, counts) in enumerate(RECORDS):
+        questions, options, cursor = [], [], 1
+        for count in counts:
+            for spans in [questions] + [options] * count:
+                width = int(generator.integers(1, 3))
+                spans.append([cursor - length, cursor + width - length])
+                cursor += width + 1
+        types = [int(t) for t in generator.integers(0, 3, len(counts))]
+        schema = dict(question_types=types, question_spans=questions, option_spans=options, option_counts=counts)
+        records.append({"id": f"r{index}", "len": length, "joint_schema": schema})
+    return records
+
+
+def packed_row(records: list[dict]) -> dict:
+    lengths = [record["len"] for record in records]
+    input_ids = torch.randint(0, tiny.VOCAB, (1, sum(lengths) + PADDING), generator=torch.Generator().manual_seed(0))
+    position_ids = torch.cat([torch.arange(length) for length in [*lengths, PADDING]])[None]
+    seq_lens = torch.tensor([*lengths[:-1], lengths[-1] + PADDING])
+    return {"input_ids": input_ids, "position_ids": position_ids, "seq_lens": seq_lens, "clef": records}
+
+
+def cross_entropy(logits: torch.Tensor, records: list[dict]) -> torch.Tensor:
+    losses, offset = [], 0
+    for record in records:
+        for count in record["joint_schema"]["option_counts"]:
+            losses.append(-logits[offset : offset + count].log_softmax(0)[0])
+            offset += count
+    return torch.stack(losses).sum()
+
+
+@pytest.fixture
+def release(tmp_path) -> Path:
+    tiny.write_release(tmp_path / "release")
+    return tmp_path / "release"
+
+
+@pytest.fixture
+def model(release, monkeypatch) -> ClefFlashForJointSchema:
+    model = tiny.meta_model(release, torch.float32)
+    tiny.load_on_cpu(model, release, monkeypatch)
+    use_cpu_kernels(model, monkeypatch.setattr)
+    return model
+
+
+@pytest.fixture
+def vllm(monkeypatch):
+    module = pytest.importorskip("vllm.model_executor.models.clef_joint_schema")
+    # A CUDA build of vLLM stages host-to-device copies in pinned memory, which needs a GPU
+    monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
+    return module
+
+
+def schemas() -> list[tuple[dict | None, int]]:
+    valid = clef_records()[1]["joint_schema"]
+    return [
+        *((record["joint_schema"], record["len"]) for record in clef_records()),
+        (None, 10),
+        ([], 10),
+        ({**valid, "question_types": []}, 41),
+        ({**valid, "question_types": [0, 1, 3]}, 41),
+        ({**valid, "question_types": ["x", 0, 1]}, 41),
+        ({**valid, "option_counts": [3, 0, 6]}, 41),
+        ({**valid, "option_counts": [3, 1]}, 41),
+        ({**valid, "question_spans": valid["question_spans"][:2]}, 41),
+        ({**valid, "option_spans": valid["option_spans"][:-1]}, 41),
+        ({**valid, "option_spans": [[-50, -48], *valid["option_spans"][1:]]}, 41),
+        ({**valid, "option_spans": [[-3, -3], *valid["option_spans"][1:]]}, 41),
+        ({**valid, "option_spans": [[-2, 1], *valid["option_spans"][1:]]}, 41),
+        ({key: value for key, value in valid.items() if key != "option_counts"}, 41),
+        ({**valid, "question_spans": [[0, 1, 2], *valid["question_spans"][1:]]}, 41),
+        ({**valid, "question_spans": None}, 41),
+    ]
+
+
+def test_the_schema_parser_and_its_indices_equal_vllms(vllm):
+    for schema, prompt_len in schemas():
+        parsed = parse_joint_schema({"joint_schema": schema}, prompt_len)
+        assert parsed == vllm.parse_joint_schema({"joint_schema": schema}, prompt_len), schema
+        if parsed is None:
+            continue
+        ours = joint_schema_indices(*parsed, torch.device("cpu"))
+        theirs = vllm.JointSchemaPooler._indices(*parsed, torch.device("cpu"))
+        for field in vllm.SchemaIndices.__dataclass_fields__:
+            assert torch.equal(getattr(ours[0], field), getattr(theirs[0], field)), field
+        assert torch.equal(ours[1], theirs[1]) and torch.equal(ours[2], theirs[2])
+    assert parse_joint_schema(None, 10) is None and parse_joint_schema({}, 10) is None
+
+
+def test_the_forward_equals_vllms_pooler_on_each_record_in_float32(model, vllm):
+    from vllm.utils.torch_utils import async_tensor_h2d
+
+    reference = vllm.JointSchemaHead(**tiny.JOINT_HEAD_CONFIG)
+    reference.load_state_dict(release_head(model))
+    records, captured = clef_records(), {}
+    row = packed_row(records)
+
+    def keep_hidden_states(module, args, output):
+        output.last_hidden_state.retain_grad()
+        captured["hidden"] = output.last_hidden_state
+
+    model.model.register_forward_hook(keep_hidden_states)
+    logits = model(**row)
+    cross_entropy(logits, records).backward()
+
+    hidden_states = captured["hidden"][0].detach().clone().requires_grad_()
+    lengths, expected = [*(record["len"] for record in records), PADDING], []
+    for hidden, token_ids, record in zip(hidden_states.split(lengths), row["input_ids"][0].split(lengths), records):
+        parsed = vllm.parse_joint_schema({"joint_schema": record["joint_schema"]}, hidden.shape[0])
+        schema, lexical_ids, lexical_span_ids = vllm.JointSchemaPooler._indices(*parsed, hidden.device)
+        embeddings = F.embedding(async_tensor_h2d(token_ids[lexical_ids], hidden.device), model.lm_head.weight.detach())
+        lexical = vllm.segment_mean(embeddings, lexical_span_ids, schema.span_lengths[len(parsed[0]) :])
+        expected.append(reference(hidden, lexical, schema).float())
+    expected = torch.cat(expected)
+    cross_entropy(expected, records).backward()
+
+    assert logits.dtype == torch.float32 and logits.shape == (sum(sum(counts) for _, counts in RECORDS),)
+    torch.testing.assert_close(logits, expected, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(captured["hidden"].grad[0], hidden_states.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_a_packed_row_equals_each_record_alone_and_one_backward_reaches_every_trainable_parameter(model, release):
+    freeze_vision_encoder(configure_trainable_parameters(model, ModelConfig(name=str(release))))
+    records, embeddings = clef_records(), {}
+    row = packed_row(records)
+
+    def keep_embeddings(module, args, output):
+        output.retain_grad()
+        embeddings["row"] = output
+
+    hook = model.model.language_model.embed_tokens.register_forward_hook(keep_embeddings)
+    logits = model(**row)
+    hook.remove()
+    cross_entropy(logits, records).backward()
+
+    parameters = dict(model.named_parameters())
+    frozen = {name for name, parameter in parameters.items() if not parameter.requires_grad}
+    assert frozen == {"lm_head.weight"} | {name for name in parameters if name.startswith("model.visual.")}
+    assert [name for name, p in parameters.items() if p.requires_grad and (p.grad is None or not p.grad.any())] == []
+    # A bias added to every option leaves each question's softmax unchanged, so its gradient is zero up to rounding
+    assert parameters[f"{HEAD}residual_scorer.3.bias"].grad.abs().max() < 1e-6
+    # Every record token reaches the logits; the padding does not
+    grad = embeddings["row"].grad[0]
+    assert grad[:-PADDING].abs().sum(-1).gt(0).all() and grad[-PADDING:].eq(0).all()
+
+    alone = []
+    for ids, record in zip(row["input_ids"].split([*(record["len"] for record in records), PADDING], dim=1), records):
+        alone.append(model(ids, torch.arange(ids.shape[1])[None], seq_lens=torch.tensor([ids.shape[1]]), clef=[record]))
+    torch.testing.assert_close(logits, torch.cat(alone), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("head_config", [True, False])
+@pytest.mark.parametrize("architectures", [tiny.STOCK, ["ColQwen3_5"], [*tiny.STOCK, "Qwen3_5ForCausalLM"], None])
+def test_only_a_stock_qwen3_5_beside_joint_head_config_selects_clef_flash(release, architectures, head_config):
+    directory, clef = release, architectures == tiny.STOCK and head_config
+    config = json.loads((directory / "config.json").read_text())
+    (directory / "config.json").write_text(json.dumps({**config, "architectures": architectures}))
+    if not head_config:
+        (directory / "joint_head_config.json").unlink()
+    model = tiny.meta_model(directory)
+    assert type(model) is (ClefFlashForJointSchema if clef else Qwen3_5ForCausalLM)
+    if clef:  # Rewritten in memory only, as vLLM does; config.json stays stock
+        assert model.config.architectures == ["ClefFlashForJointSchema"]
+        assert model.config.joint_head_config == tiny.JOINT_HEAD_CONFIG
+    assert json.loads((directory / "config.json").read_text())["architectures"] == architectures
+
+
+# The HTTP library the Hub client is built on, which differs by platform
+http = sys.modules[errors.HTTPError.__module__]
+REQUEST = http.Request("HEAD", "https://huggingface.co/prime-rl-tests/unreachable")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(None, id="offline"),
+        http.ConnectError("connection refused", request=REQUEST),
+        http.ReadTimeout("timed out", request=REQUEST),
+        errors.HfHubHTTPError("503 Service Unavailable", response=http.Response(503, request=REQUEST)),
+    ],
+)
+def test_offline_or_a_hub_that_cannot_answer_is_not_clef_flash_and_is_asked_once(monkeypatch, error):
+    modeling_clef_flash.joint_head_config_on_the_hub.cache_clear()
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", error is None)
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise error
+
+    monkeypatch.setattr(modeling_clef_flash, "file_exists", fail)
+    for _ in range(2):
+        assert modeling_clef_flash.read_joint_head_config("prime-rl-tests/unreachable", tiny.tiny_config()) is None
+    assert len(calls) == (error is not None)
+
+
+def test_the_class_refuses_what_it_cannot_train():
+    config, valid = tiny.tiny_config(), tiny.JOINT_HEAD_CONFIG
+    config._attn_implementation = "flash_attention_2"
+    cases = [
+        (True, valid, ValueError, "freezes its LM head, so it must be untied"),
+        (False, {**valid, "hidden_size": 32}, ValueError, "has hidden_size 32, but the backbone's is 64"),
+        (False, {**valid, "dropout": 0.1}, TypeError, "dropout"),
+        (False, {key: value for key, value in valid.items() if key != "width"}, TypeError, "width"),
+    ]
+    for tied, head, error, match in cases:
+        config.tie_word_embeddings, config.joint_head_config = tied, head
+        with torch.device("meta"), pytest.raises(error, match=match):
+            ClefFlashForJointSchema(config)
+
+
+def test_the_published_release_builds_on_meta_from_its_cached_configs(monkeypatch):
+    repo = "Cloudflare/clef-flash"
+    files = ("config.json", "joint_head_config.json", "model.safetensors.index.json")
+    if not all(isinstance(try_to_load_from_cache(repo, file), str) for file in files):
+        pytest.skip(f"{repo}'s config files are not in the Hugging Face cache")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    model = tiny.meta_model(repo)
+    assert type(model) is ClefFlashForJointSchema and model.config.text_config.hidden_size == 4096
+    assert model.config.joint_head_config["hidden_size"] == 4096 and model.model.visual is not None
+
+    index = json.loads(Path(hf_hub_download(repo, "model.safetensors.index.json")).read_text())["weight_map"]
+    state = model.state_dict()
+    assert {n for n in state if not n.startswith(HEAD)} == {n for n in index if not n.startswith("mtp.")}
+    head = JointSchemaHead(**model.config.joint_head_config).state_dict()
+    assert {name for name in state if name.startswith(HEAD)} == {tiny.class_name(name) for name in head}
+    assert all(state[tiny.class_name(scalar)].shape == (1,) for scalar in SCALARS)
+
+
+def test_a_head_file_without_every_head_tensor_is_refused(release):
+    directory = release
+    head = load_file(directory / "joint_head.safetensors")
+    del head["residual_gate"]
+    save_file(head | {"extra.weight": torch.zeros(1)}, directory / "joint_head.safetensors", metadata={"format": "pt"})
+    model = tiny.meta_model(directory)
+    model.to_empty(device="cpu")
+    with pytest.raises(ValueError, match="missing .*residual_gate.*unexpected .*extra.weight"):
+        modeling_clef_flash.load_joint_head(model, directory)
+
+
+def fsdp_worker(rank: int, world: int, release: str, init_file: str, out_dir: str) -> None:
+    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world))
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
+    parallel_dims_module.device_type = "cpu"  # the mesh is built on CUDA by default
+    config = ModelConfig(name=release, attn="flash_attention_2", ep=1, compile=None)
+    # As setup_model builds and loads it, with the default fusions and the weights on the CPU
+    model = tiny.meta_model(release, torch.float32)
+    assert "qkv" in apply_model_fusions(model, config.fusions.enabled)
+    freeze_vision_encoder(configure_trainable_parameters(model, config))
+    setup_fsdp(model, config, get_parallel_dims(config))
+    tiny.load_on_cpu(model, release)
+    use_cpu_kernels(model)
+    head = model.pooler.head
+
+    # The unsharded model, in the bfloat16 FSDP computes in
+    reference = tiny.meta_model(release, torch.float32)
+    tiny.load_on_cpu(reference, release)
+    for parameter in reference.parameters():
+        parameter.data = parameter.data.bfloat16()
+    use_cpu_kernels(reference)
+
+    seen = {}
+
+    def read_lm_head(module, args):
+        seen.update(sharded=isinstance(model.lm_head.weight, DTensor), shape=tuple(model.lm_head.weight.shape))
+
+    head.register_forward_pre_hook(read_lm_head)
+    records = clef_records()
+    logits, expected = [network(**packed_row(records)) for network in (model, reference)]
+    (cross_entropy(logits, records) + cross_entropy(expected, records)).backward()
+
+    gradients = {
+        name: (parameter.grad.full_tensor(), reference.pooler.head.get_parameter(name).grad.float())
+        for name, parameter in head.named_parameters()
+    }
+    placement = head.residual_scorer[3].weight.placements
+    result = dict(placement=placement, seen=seen, logits=(logits.detach(), expected.detach()))
+    torch.save(result | {"gradients": gradients}, os.path.join(out_dir, f"{rank}.pt"))
+    dist.destroy_process_group()
+
+
+def test_under_fsdp_the_head_loads_reads_the_gathered_lm_head_and_trains(release, tmp_path):
+    world = 2
+    mp.spawn(fsdp_worker, args=(world, str(release), str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=world)
+    for rank in range(world):
+        result = torch.load(tmp_path / f"{rank}.pt", weights_only=False)
+        assert result["placement"] == (Shard(1),)
+        assert result["seen"] == {"sharded": False, "shape": (tiny.VOCAB, tiny.JOINT_HEAD_CONFIG["hidden_size"])}
+        torch.testing.assert_close(*result["logits"])
+        assert {name.split(".")[-2] for name in result["gradients"] if "parametrizations" in name} == set(SCALARS)
+        for name, (gradient, expected) in result["gradients"].items():
+            torch.testing.assert_close(gradient, expected, rtol=2e-2, atol=1e-4, msg=name)

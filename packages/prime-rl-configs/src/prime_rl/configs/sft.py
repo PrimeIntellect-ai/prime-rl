@@ -126,6 +126,11 @@ class SFTValConfig(BaseValConfig):
         return self
 
 
+class ClefConfig(BaseConfig):
+    brier_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Loss per labelled question: cross-entropy + ``brier_weight`` * Brier score."""
+
+
 class SFTConfig(SupervisedTrainerConfig):
     mode: Literal["sft"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run sft`` accepts only
@@ -139,10 +144,13 @@ class SFTConfig(SupervisedTrainerConfig):
     val: SFTValConfig | None = None
     """Validation configuration. If None, no validation runs."""
 
+    clef: ClefConfig | None = None
+    """Train Clef-Flash on the Clef records of the sources. If None, train on chat samples."""
+
     @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
-        if self.data.fake is not None and self.val is None:
+        if self.clef is not None or (self.data.fake is not None and self.val is None):
             return self
 
         model_id = self.tokenizer.name or self.model.name
@@ -169,4 +177,29 @@ class SFTConfig(SupervisedTrainerConfig):
             raise ValueError("VLM SFT requires data.micro_batch_size = 1.")
         if self.val is not None and self.val.data.micro_batch_size != 1:
             raise ValueError("VLM SFT requires val.data.micro_batch_size = 1.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_clef(self):
+        if self.clef is None:
+            return self
+        refused = {
+            "data.fake": self.data.fake is not None,
+            "[renderer]": self.renderer != AutoRendererConfig(),
+            "tokenizer.name": self.tokenizer.name not in (None, self.model.name),
+            "[model.vlm]": self.model.vlm is not None,
+            "[model.lora]": self.model.lora is not None,
+            "[model.quantization]": self.model.quantization is not None,
+            "model.cp > 1": self.model.cp > 1,
+            "model.init.type = 'scratch'": self.model.init.type == "scratch",
+            "[eval]": self.eval is not None,
+        }
+        for prefix, data in {"data": self.data, **({"val.data": self.val.data} if self.val else {})}.items():
+            refused[f"{prefix}.columns"] = data.columns != SFTColumnsConfig()
+            refused[f"{prefix}.loss_mask"] = data.loss_mask != LossMaskConfig()
+            for source in data.source:
+                refused[f"columns of {prefix}.source {source.name!r}"] = source.columns != SFTColumnsConfig()
+                refused[f"renderer of {prefix}.source {source.name!r}"] = bool(source.renderer)
+        if names := [name for name, value in refused.items() if value]:
+            raise ValueError(f"[clef] does not support {', '.join(names)}")
         return self

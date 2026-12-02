@@ -27,6 +27,7 @@ from prime_rl.trainer.ckpt import load_generation_config
 from prime_rl.trainer.model import get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
+from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import HEAD, JOINT_HEAD_CONFIG, ClefFlashForJointSchema
 from prime_rl.trainer.vlm import setup_processor
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_config_dir, has_step_dir_name
@@ -133,6 +134,9 @@ def open_checkpoint(ckpt_dir: Path) -> Checkpoint:
         model_config.attn = "flash_attention_2"
     logger.info(f"Building {model_config.name} on the meta device for its conversion rules")
     model = get_model(model_config, dtype=torch.bfloat16)
+    head = any(key.startswith(f"app.model.{HEAD}") for key in metadata.state_dict_metadata)
+    if head and not isinstance(model, ClefFlashForJointSchema):
+        raise ValueError(f"{dcp_dir} holds a Clef-Flash joint schema head but builds {type(model).__name__}")
     return Checkpoint(dcp_dir, metadata, model, model_config, tokenizer_config)
 
 
@@ -141,6 +145,8 @@ def get_layers(model: nn.Module) -> list[list[str]]:
     state = model.state_dict()
     chunked = get_chunked_conversion_ops(model, state)
     keys = [key for key in state if key not in chunked]
+    if isinstance(model, ClefFlashForJointSchema):
+        keys = [key for key in keys if not key.startswith(HEAD)]
     # The trainer ties the head on the top-level config flag, so the export must drop it on the same one.
     if getattr(model.config, "tie_word_embeddings", False):
         keys = [key for key in keys if key != "lm_head.weight"]
@@ -267,6 +273,10 @@ def save_model_assets(
     model: nn.Module, model_config: ModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
 ) -> None:
     """Save model config, generation config, processor and tokenizer next to the weights."""
+    if isinstance(model, ClefFlashForJointSchema):  # Its release has a stock config.json and the head's config apart
+        head_config = vars(model.config).pop("joint_head_config")
+        (output_dir / JOINT_HEAD_CONFIG).write_text(json.dumps(head_config, indent=2) + "\n")
+        model.config.architectures = ["Qwen3_5ForConditionalGeneration"]
     _export_config(model.config)
     model.config.save_pretrained(output_dir)
     generation_config = load_generation_config(model_config.name)
@@ -347,6 +357,10 @@ def convert(ckpt_dir: Path, output_dir: Path | None = None, *, workers: int = 1,
         save_model_assets(checkpoint.model, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
         logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
         write_weights(checkpoint, staging_dir, workers)
+        if isinstance(checkpoint.model, ClefFlashForJointSchema):  # Its head goes to its own file, unprefixed
+            keys = [key for key in checkpoint.model.state_dict() if key.startswith(HEAD)]
+            head = {key.removeprefix(HEAD): tensor.contiguous() for key, tensor in load_layer(checkpoint, keys).items()}
+            save_file(head, staging_dir / "joint_head.safetensors", metadata={"format": "pt"})
         publish_export(staging_dir, output_dir)
     logger.info(f"Done: {output_dir}")
     return output_dir

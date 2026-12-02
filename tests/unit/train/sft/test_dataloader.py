@@ -132,6 +132,31 @@ def test_fake_dataset_single_rank_state_with_packing():
         torch.testing.assert_close(resumed_batch[key], expected_batch[key])
 
 
+class ClefRecords(FakeSource):
+    def sample(self, k: int) -> dict:
+        sample = super().sample(k)
+        return sample | {"clef": {"id": k, "len": len(sample["input_ids"])}}
+
+
+def test_clef_records_survive_packing_resume_and_collate():
+    config = fake_config("variable", batch_size=1, seq_len=16)
+
+    def records(dataiter) -> list[dict]:
+        batches = [next(dataiter) for _ in range(3)]
+        for batch in batches:
+            assert batch["input_ids"][0].tolist() == sum(([r["id"]] * r["len"] for r in batch["clef"]), [])
+        return [record for batch in batches for record in batch["clef"]]
+
+    dataloader = setup_dataloader(SFTDataset([ClefRecords(32, 16, length="variable")]), config, cp=1)
+    dataiter = iter(dataloader)
+    records(dataiter)
+    state = dataloader.state_dict()
+    expected = records(dataiter)
+    resumed = setup_dataloader(SFTDataset([ClefRecords(32, 16, length="variable")]), config, cp=1)
+    resumed.load_state_dict(state)
+    assert records(iter(resumed)) == expected
+
+
 @pytest.mark.parametrize("num_workers", [1, 2])
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_dataloader_shards_across_ranks_and_workers(num_workers: int, dp_size: int, dummy_renderer):

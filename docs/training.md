@@ -302,6 +302,16 @@ The same config selects the renderer for RL under `[orchestrator.renderer]`. The
 
 See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectories) for the full picture.
 
+### Clef-Flash
+
+`[clef]` trains Clef-Flash, the Qwen3.5 model with a joint schema decision head that vLLM serves as `ClefFlashForJointSchema` (e.g. `Cloudflare/clef-flash`). The model is recognized as vLLM recognizes it, by a `joint_head_config.json` next to a Qwen3.5 `config.json` whose `architectures` is `["Qwen3_5ForConditionalGeneration"]`; `[clef]` requires such a model, and such a model requires `[clef]`. The loss of a labelled question is its cross-entropy against the per-question softmax that vLLM serves, plus `clef.brier_weight` (default 0) times its Brier score; unlabelled questions stay in the prompt but not in the loss. The run logs `loss/ce`, `loss/brier` and `loss/accuracy` instead of `loss/perplexity`, and `val/ce`, `val/brier` and `val/accuracy` instead of `val/perplexity`.
+
+Each row of a source is one decision request. Every column but `id` holds JSON text: `state` (required; a string is rendered as is, any other value as compact JSON with sorted keys), `questions` (required; `{question_id: {"type": "noul" | "choice" | "score", "instructions": ..., "criteria": ...}}`), `label` (`{question_id: label}`: `true`/`false` for noul, an option name for choice, a level index for score) and `soft_label` (`{question_id: {option: probability}}`, keyed `"true"`/`"false"`, by option name or by `"0"`..`"n-1"`; the probabilities must sum to 1 within `max(0.05, 0.005 * n)`, are renormalised and win over `label`). A null or absent label means none. The optional `id` names the record in messages. As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse, a record without a labelled question and a record whose prompt is longer than `data.seq_len` are skipped with a warning; a malformed row stops the run at startup. The prompt is Clef-Flash's own and text only, so `[renderer]`, a `tokenizer.name` other than `model.name`, `data.columns`, `data.loss_mask`, a source's `columns` or `renderer`, an `instructions`, `images`, `videos` or `audio` column, `[model.vlm]`, `[model.lora]`, `[model.quantization]`, `model.cp > 1`, scratch init, `[eval]`, `data.fake` and RL are refused.
+
+Step directories keep the stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads, with the head in `joint_head.safetensors`, unprefixed and outside the weight index. The FP8 tools refuse Clef-Flash checkpoints.
+
+`uv run inference --vllm.model <release or export> --router None` serves the model on vLLM's `/v1/systemone` endpoint; it refuses a step directory. Until vllm-router keeps JSON key order, the router reorders the request's questions and options, so run without it.
+
 ### Launch
 
 The minimal SFT run trains `Qwen3-0.6B` on the `reverse-text` SFT dataset:

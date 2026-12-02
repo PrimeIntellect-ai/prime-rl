@@ -1538,6 +1538,37 @@ def test_sft_val_rejects_fake_data():
         SFTConfig.model_validate({"val": {"data": {"fake": {}}}})
 
 
+CLEF_SOURCE = {"name": "decisions", "dataset": "org/clef-records"}
+CLEF_SFT = {"model": {"name": "Cloudflare/clef-flash"}, "clef": {}, "data": {"source": [CLEF_SOURCE]}}
+
+
+def test_sft_clef_needs_no_typed_renderer():
+    assert SFTConfig.model_validate(CLEF_SFT).clef.brier_weight == 0.0
+    val = {"data": {"source": [{**CLEF_SOURCE, "split": "validation"}]}}
+    config = {**CLEF_SFT, "clef": {"brier_weight": 0.5}, "tokenizer": {"name": "Cloudflare/clef-flash"}, "val": val}
+    assert SFTConfig.model_validate(config).clef.brier_weight == 0.5
+    with pytest.raises(ValidationError, match="requires a typed renderer"):
+        SFTConfig.model_validate({**CLEF_SFT, "clef": None})
+
+
+def test_sft_clef_refusals():
+    source = {**CLEF_SOURCE, "columns": {"prompt": "p"}}
+    data = {"source": [source | {"renderer": {"effort": "high"}}], "fake": {}, "loss_mask": {"user": True}}
+    model = {"name": "Cloudflare/clef-flash", "vlm": {}, "lora": {}, "quantization": {"type": "fp8"}, "cp": 2}
+    harbor = {"source": [{"name": "harbor", "env": {"taskset": {"id": "harbor"}}}]}
+    refused = {"data": data | {"columns": {"messages": "chat"}}, "model": model, "eval": harbor}
+    refused |= {"val": {"data": {"source": [source], "columns": {"tools": "t"}}}, "renderer": {"name": "qwen3"}}
+    names = "data.fake, [renderer], tokenizer.name, [model.vlm], [model.lora], [model.quantization], model.cp > 1, "
+    names += "[eval], data.columns, data.loss_mask, columns of data.source 'decisions', renderer of data.source "
+    names += "'decisions', val.data.columns, columns of val.data.source 'decisions'"
+    cases = [({"clef": {"brier_weight": weight}}, "brier_weight") for weight in (-1.0, float("inf"), float("nan"))]
+    cases += [({"model": {"init": {"type": "scratch"}}}, "support model.init.type = 'scratch'")]
+    cases += [(refused | {"tokenizer": {"name": "Qwen/Qwen3-0.6B"}}, re.escape(f"[clef] does not support {names}"))]
+    for sections, message in cases:
+        with pytest.raises(ValidationError, match=message):
+            SFTConfig.model_validate(CLEF_SFT | {key: CLEF_SFT.get(key, {}) | value for key, value in sections.items()})
+
+
 def test_orchestrator_explicit_renderer_skips_unmapped_check():
     """Explicit renderer.name bypasses the auto-resolution check — user opted in."""
     config = OrchestratorConfig.model_validate(
