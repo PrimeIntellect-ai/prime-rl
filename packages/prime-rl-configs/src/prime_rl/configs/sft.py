@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 from renderers import AutoRendererConfig, DefaultRendererConfig, RendererConfig
@@ -67,8 +67,6 @@ class HFSourceConfig(BaseSourceConfig):
 
 
 class HFDatasetSourceConfig(HFSourceConfig):
-    """One ``(dataset, subset, split)`` of chat rows."""
-
     columns: SFTColumnsConfig | None = None
     """Columns of this source. Unset fields keep ``data.columns``."""
 
@@ -88,15 +86,11 @@ class FakeDataConfig(BaseConfig):
 
 
 class HFDataConfig(BaseDataConfig):
-    """Samples drawn from one or more HF sources into packed rows of ``seq_len`` tokens. The base of the data types,
-    never instantiated itself: a subclass declares the ``source`` list and the ``columns`` of every source, which
-    ``validate_sources`` reads."""
-
     shuffle: bool = True
     """Shuffle every source at the start of each of its passes."""
 
     seed: int = 0
-    """Seed for the order of every source, re-shuffled per pass by adding the pass count."""
+    """Seed for the order of every source, re-shuffled per pass by adding the pass count, and for fake tokens."""
 
     @model_validator(mode="after")
     def validate_sources(self):
@@ -108,7 +102,7 @@ class HFDataConfig(BaseDataConfig):
 
 
 class SFTDataConfig(HFDataConfig):
-    """Chat samples: messages, or a prompt and a completion, per row."""
+    """Samples drawn from one or more sources into packed rows of ``seq_len`` tokens."""
 
     type: Literal["sft"] = "sft"
 
@@ -119,16 +113,13 @@ class SFTDataConfig(HFDataConfig):
     """The sources to draw samples from (``[[data.source]]``)."""
 
     fake: FakeDataConfig | None = None
-    """Train on synthetic token sequences instead of the sources, generated from ``seed``. Needs no renderer."""
+    """Train on synthetic token sequences instead of the sources. Needs no renderer."""
 
     @field_validator("fake", mode="before")
     @classmethod
     def expand_bare_flag(cls, value: Any) -> Any:
-        """``--data.fake`` and ``--no-data.fake`` arrive as booleans: the CLI expands a bare flag into a table only
-        outside a union, and ``[data]`` is one."""
-        if isinstance(value, bool):
-            return {} if value else None
-        return value
+        # Inside the [data] union, the CLI passes a bare --data.fake / --no-data.fake on as a boolean
+        return ({} if value else None) if isinstance(value, bool) else value
 
     columns: SFTColumnsConfig = SFTColumnsConfig()
     """Columns of every source. A source's ``columns`` override single fields."""
@@ -141,8 +132,7 @@ class SystemOneColumnsConfig(BaseConfig):
     """Dataset columns of a System One record. Set a field to read a column under another name."""
 
     id: str = "id"
-    """Column with the record id for warnings and errors. Absent or null, the id is the source's name, its split and
-    the row's index."""
+    """Column with the record id for warnings and errors. Absent or null: ``<source name>/<split>/<row index>``."""
 
     state: str = "state"
     """Column with the state to decide on, as JSON text (a text state as a JSON string)."""
@@ -158,8 +148,6 @@ class SystemOneColumnsConfig(BaseConfig):
 
 
 class SystemOneSourceConfig(HFSourceConfig):
-    """One ``(dataset, subset, split)`` of System One records."""
-
     columns: SystemOneColumnsConfig | None = None
     """Columns of this source. Unset fields keep ``data.columns``."""
 
@@ -191,10 +179,8 @@ class SFTDecisionLossConfig(BaseConfig):
     """Weight of the Brier score (the squared error between a question's distribution and its target)."""
 
 
-SFTLossConfig: TypeAlias = Annotated[SFTCrossEntropyLossConfig | SFTDecisionLossConfig, Field(discriminator="type")]
-
-
-DataConfig: TypeAlias = Annotated[SFTDataConfig | SystemOneDataConfig, Field(discriminator="type")]
+SFTLossConfig = Annotated[SFTCrossEntropyLossConfig | SFTDecisionLossConfig, Field(discriminator="type")]
+DataConfig = Annotated[SFTDataConfig | SystemOneDataConfig, Field(discriminator="type")]
 
 
 class SFTValConfig(BaseValConfig):
@@ -226,89 +212,47 @@ class SFTConfig(SupervisedTrainerConfig):
     @model_validator(mode="before")
     @classmethod
     def fill_defaults_from_data(cls, data):
-        """Fill a missing ``val.data.type`` and ``loss.type`` from ``data.type``, and with System One data a missing
-        ``val.data.seq_len`` from ``data.seq_len``."""
         if not isinstance(data, dict):
             return data
         # A dict, or a config whose fields iterate as pairs
         train_data = dict(data.get("data") or {})
         system_one = train_data.get("type") == "system_one"
         val = data.get("val")
-        val_data = val.get("data") if isinstance(val, dict) else None
-        if isinstance(val_data, dict):
-            val_data.setdefault("type", "system_one" if system_one else "sft")
+        if isinstance(val, dict) and isinstance(val_data := val.get("data"), dict):
+            val_data.setdefault("type", train_data.get("type", "sft"))
             if system_one and "seq_len" in train_data:
                 val_data.setdefault("seq_len", train_data["seq_len"])
-        if system_one:
-            loss = data.setdefault("loss", {})
-            if isinstance(loss, dict):
-                loss.setdefault("type", "decision")
-        elif isinstance(data.get("loss"), dict):
-            data["loss"].setdefault("type", "ce")
+        if system_one and isinstance(loss := data.setdefault("loss", {}), dict):
+            loss.setdefault("type", "decision")
         return data
 
     @model_validator(mode="after")
     def validate_system_one_data(self):
-        """System One data and the decision loss go together, for training and validation alike."""
-        data_configs = {"data": self.data}
-        if self.val is not None:
-            data_configs["val.data"] = self.val.data
-        if all(data.type != "system_one" for data in data_configs.values()):
+        if self.val is not None and self.val.data.type != self.data.type:
+            raise ValueError(f'val.data.type ("{self.val.data.type}") must equal data.type ("{self.data.type}")')
+        if self.data.type != "system_one":
             if self.loss.type == "decision":
                 raise ValueError(f'loss.type = "decision" needs data.type = "system_one", got "{self.data.type}"')
             return self
-        if any(data.type != "system_one" for data in data_configs.values()):
-            types = ", ".join(f'{key}.type = "{data.type}"' for key, data in data_configs.items())
-            raise ValueError(f'data.type and val.data.type must both be "system_one" or neither, but {types}.')
-
-        if self.loss.type == "ce":
-            raise ValueError(
-                'data.type = "system_one" cannot train with loss.type = "ce": a record\'s targets are per question, '
-                'not per token. Remove [loss], or set [loss] type = "decision".'
-            )
-        if self.model.lora is not None:
-            raise ValueError(
-                'data.type = "system_one" is not supported with [model.lora]: how a decision model\'s own readout '
-                "trains next to adapters is undefined, and its LoRA checkpoint can be neither exported nor served. "
-                "For now this holds for all System One data. Remove [model.lora]."
-            )
-        if self.eval is not None:
-            raise ValueError(
-                'data.type = "system_one" is not supported with [eval]: online evals score generated text, and vLLM '
-                "serves a decision model with its own readout as a pooling model, which generates none. For now this "
-                "holds for all System One data. Remove [eval], and score checkpoints with [val] or outside the "
-                "trainer instead."
-            )
-        if self.model.cp > 1:
-            raise ValueError(
-                'data.type = "system_one" does not support context parallelism (model.cp > 1) yet: it is a planned '
-                "follow-up. Set model.cp = 1."
-            )
-        if self.model.vlm is not None:
-            raise ValueError(
-                'data.type = "system_one" does not support [model.vlm] yet: it is a planned follow-up. Remove '
-                "[model.vlm]."
-            )
-        # Compare with the default: a resolved config writes it out
-        if self.renderer != AutoRendererConfig():
-            raise ValueError(
-                '[renderer] is not used with data.type = "system_one": the model\'s strategy owns any chat template. '
-                "Remove [renderer]."
-            )
+        refusals = {
+            'loss.type = "ce": its targets are per question. Remove [loss]': self.loss.type == "ce",
+            "[model.lora]: a readout next to adapters is undefined and unservable": self.model.lora is not None,
+            "[eval]: vLLM serves a decision model as a pooling model, which generates no text": self.eval is not None,
+            "model.cp > 1 yet": self.model.cp > 1,
+            "[model.vlm] yet": self.model.vlm is not None,
+            "[renderer]: the model's strategy owns any chat template": self.renderer != AutoRendererConfig(),
+        }
+        for refused, condition in refusals.items():
+            if condition:
+                raise ValueError(f'data.type = "system_one" does not support {refused}.')
         if self.val is not None and self.val.data.seq_len != self.data.seq_len:
-            raise ValueError(
-                f"val.data.seq_len ({self.val.data.seq_len}) must equal data.seq_len ({self.data.seq_len}): it is "
-                "the token budget of a record. Leave it unset to take data.seq_len."
-            )
+            raise ValueError(f"val.data.seq_len must equal data.seq_len ({self.data.seq_len}), or be left unset")
         return self
 
     @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
-        # The strategy renders System One data
-        if self.data.type == "system_one":
-            return self
-        if self.data.fake is not None and self.val is None:
+        if self.data.type == "system_one" or (self.data.fake is not None and self.val is None):
             return self
 
         model_id = self.tokenizer.name or self.model.name

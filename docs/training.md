@@ -351,43 +351,35 @@ The shared script passes the trainer rank-0 hostname directly to the online-eval
 
 | Knob | What it controls |
 |---|---|
-| `data.type` | What a row is: `"sft"` (chat rows, the default) or `"system_one"` (records for decision models; see [System One Data](#system-one-data)) |
+| `data.type` | `"sft"` (chat rows, the default) or `"system_one"` (decision-model records; see [System One Data](#system-one-data)) |
 | `data.source` | The sources to draw samples from; see [Sources](#sources) |
 | `data.batch_size` | Tokens per trainer step (packed) |
-| `data.seq_len` | Per-sample sequence length; with System One data, also the most tokens a record may have |
-| `data.columns.*` | Dataset column names, when they differ from the defaults: chat columns for `"sft"`, record columns for `"system_one"` |
+| `data.seq_len` | Per-sample sequence length |
 | `loss_mask.*` | Which roles contribute to loss (system / user / assistant / tool). |
-| `loss.type` | The loss: `"ce"` (token cross-entropy, the default) or `"decision"` (the decision loss, the default with System One data, which refuses `"ce"`) |
-| `loss.brier_weight` | With `loss.type = "decision"`: the weight of the Brier score added to the soft cross-entropy (default 0) |
+| `loss.type` | `"ce"` (token cross-entropy) or `"decision"`; defaults to `"decision"` with System One data, else `"ce"` |
 | `val.interval` | Run validation every N steps; `val.data` mirrors `data` |
 | `eval.interval` | Run online evals every N steps; see [Online Evals](#online-evals) |
 
 ### System One Data
 
-`[data] type = "system_one"` trains a decision model: a model that answers typed questions about a state with a distribution over each question's options, read from hidden states at chosen tokens rather than generated as text. The model's strategy renders each record into tokens and reads each question's logits, and the decision loss trains those logits on the record's labels. The records come from `[[data.source]]` tables, as chat rows do (see [Sources](#sources)): weights, order, a source's `columns`, packing, resume and validation work as for chat data. System One data has no `[data.fake]`, and its sources take no `renderer` table.
+`[data] type = "system_one"` trains a decision model, which answers typed questions about a state with a distribution over each question's options, read from its final hidden states instead of generated as text. Its strategy turns each record into tokens and reads each question's option logits, and the decision loss trains those on the record's labels. Sources, packing, resume and validation work as for chat data (see [Sources](#sources)), without `[data.fake]` or a source's `renderer`. `[val.data]` takes a missing `type` and `seq_len` from `[data]`, and its `seq_len` must equal `data.seq_len`.
 
 ```toml
-[model]
-name = "my-org/my-decision-model"  # an architecture with a strategy in SYSTEM_ONE_STRATEGIES
-
 [data]
 type = "system_one"
-seq_len = 4096
+seq_len = 4096  # a record whose rendering is longer is skipped, never truncated
 
 [[data.source]]
 name = "tickets"
 dataset = "my-org/tickets-system-one"
 
-[loss]              # optional: the decision loss is the default with System One data
-brier_weight = 0.1  # default 0
+[loss]              # optional: "decision" is the default with System One data
+brier_weight = 0.1  # weight of the Brier score added to the soft cross-entropy (default 0)
 ```
 
-`[val.data]` lists its own sources and takes a missing `type` and `seq_len` from `[data]`; a `seq_len` it sets must equal `data.seq_len`. As with chat data, it does not take `[data.columns]`: rename a column in `[val.data.columns]` too.
-
-**Records.** A row is one record. `state`, `questions`, `label` and `soft_label` are string columns of JSON text (write them with `json.dumps`, so a text state is a JSON string), and `id` (optional) names the record in errors, defaulting to the source's name, its split and the row's index (`records/train/7`). The trainer parses every record once at startup, so a malformed record stops the run before any weights load, naming the record.
+**Records.** A row is one record. `state`, `questions`, `label` and `soft_label` are string columns of JSON text (written with `json.dumps`, so a text state is a JSON string), and an optional `id` names the record in errors (default `<source>/<split>/<row index>`). Every record is parsed at startup, before any weights load, so a malformed one stops the run.
 
 ```text
-id          r
 state       "Checkout fails."
 questions   {"outage":  {"type": "noul",   "instructions": "Is a service down?", "criteria": {"true": "A service is down."}},
              "team":    {"type": "choice", "instructions": "Who handles it?",    "criteria": {"technical": "Bugs", "billing": null}},
@@ -398,24 +390,21 @@ soft_label  {"team": {"technical": 0.75, "billing": 0.25}}
 
 | `type` | `criteria` | Options, in order | Hard label |
 |---|---|---|---|
-| `noul` (yes or no) | optional descriptions of `true` and/or `false` | `false`, `true` | `true` or `false` |
+| `noul` | optional descriptions of `true` and/or `false` | `false`, `true` | `true` or `false` |
 | `choice` | option id → description or null, 1 to 255 options | the option ids as given | an option id |
 | `score` | 2 to 10 distinct level descriptions, lowest first | `0` … `n-1` | a level |
 
-`instructions` is optional. A soft label gives every option a probability; one that sums to 1 within 0.005 per option (at least 0.05) is rescaled. A question's target is its soft label, else its hard label one-hot; a question with neither is not trained. A record without a labelled question, or whose rendering is longer than `data.seq_len`, is skipped: the trainer never truncates a rendering.
+`instructions` is optional. A soft label gives every option a probability and is rescaled if it sums to 1 within 0.005 per option (at least 0.05). A question's target is its soft label, else its hard label one-hot; a question with neither is not trained, and a record with none is skipped.
 
-**Loss and metrics.** The decision loss is soft cross-entropy plus `brier_weight` x Brier score per labelled question, in float32. It runs inside the forward, on the final hidden states, in place of the LM head, and is divided by the step's labelled questions, so `loss/mean` and `val/loss` are means per labelled question. `loss/{ce,brier,accuracy}/{mean,std,min,max}` and `val/{ce,brier,accuracy}/...` hold the per-question metrics; `accuracy` is whether the top logit is at a top option of the target. No perplexity is logged, and MFU leaves out the skipped LM head.
+**Loss and metrics.** Soft cross-entropy plus `brier_weight` x Brier score per labelled question, in float32, computed inside the forward from the final hidden states in place of the LM head. `loss/mean` and `val/loss` are means per labelled question; `loss/{ce,brier,accuracy}/*` and `val/{ce,brier,accuracy}/*` are per-question stats, where `accuracy` is whether the top logit is a top option of the target. No perplexity is logged, and MFU leaves out the LM head.
 
-**Not supported.** System One data refuses `loss.type = "ce"`, a non-default `[renderer]` (the strategy owns any template), `model.cp > 1` and `[model.vlm]`. It also refuses `[model.lora]` and `[eval]`, for reasons that hold for a decision model with its own readout: how that readout trains next to adapters is undefined, its LoRA checkpoint can be neither exported nor served, and vLLM serves it as a pooling model, which generates no text for an online eval to score. For now both are refused for all System One data, whatever the readout. Score checkpoints with `[val]` or as below.
+**Not supported:** `loss.type = "ce"`, a non-default `[renderer]` (the strategy owns any template), `model.cp > 1`, `[model.vlm]`, `[model.lora]` (a readout next to adapters is undefined and cannot be served) and `[eval]` (vLLM serves a decision model as a pooling model, which generates no text).
 
-With several data ranks, validation stops when one rank runs out of packed rows, so some validation records can go unscored.
+**Writing a strategy.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` (`src/prime_rl/trainer/sft/system_one/strategies.py`) under the first architecture in the checkpoint's `config.json`. The trainer builds it once, as `MyStrategy(tokenizer, model.config)`.
 
-**Writing a strategy.** A decision model is a prime-rl model class, registered like any other, and a `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`), registered in `SYSTEM_ONE_STRATEGIES` (`src/prime_rl/trainer/sft/system_one/strategies.py`) under the first architecture name in the checkpoint's `config.json`. The readout is a head of the class's own, whose weights the class holds, or a head it already has, such as the LM head read at the option tokens. The trainer builds the strategy once, as `MyStrategy(tokenizer, model.config)`.
-
-- `render_request(request, max_tokens)` returns the request's tokens, attention segments (`seq_lens`), the token spans each question is read from (`read_spans`) and optionally each question's option order, or `None` to skip the record. It never sees labels and must be deterministic. It may shorten its own content to fit `max_tokens`; a longer rendering is skipped.
-- `option_logits(model, hidden_states, input_ids, questions)` runs once per micro-batch inside the forward, on the packed row's final hidden states. Each `ReadQuestion` gives its option order, its reads and its record's span in row positions. It returns one 1-D tensor: each question's option logits in turn.
-- Under FSDP the readout calls the model's modules, never their weights directly, on the whole micro-batch at once, and the same modules on every micro-batch. The model class freezes parameters the readout never uses, such as an untied LM head: the trainer raises after the first step if a trainable parameter got no gradient (except with `model.offload = "full"`, which gives every parameter optimizer state up front).
-- The fused LM head takes labels and returns their log-probabilities, which differ from logits by a constant per row: `model.lm_head(rows[None], labels=ids[None], temperature=torch.ones_like(ids, dtype=torch.float32)[None])["logprobs"][0]`.
+- `render_request(request, max_tokens)` returns a `RenderedRequest` (the tokens, attention segments `seq_lens`, each question's `read_spans` and optionally its option order), or `None` to skip the record. It never sees labels and must be deterministic.
+- `option_logits(model, hidden_states, input_ids, questions)` runs once per micro-batch inside the forward and returns every question's option logits, concatenated, 1-D. Under FSDP it calls the model's modules, not their weights, and the same ones on every micro-batch.
+- The model class freezes parameters the readout never uses: unless `model.offload = "full"`, the first step raises if a trainable parameter got no gradient.
 
 An example for a model class with a `decision_head` of 255 outputs, which freezes its untied LM head:
 

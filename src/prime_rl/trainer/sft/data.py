@@ -1,9 +1,8 @@
 import itertools
 import json
 import uuid
-from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+from typing import Any, Callable, Literal, cast
 
 import numpy as np
 import torch
@@ -14,7 +13,7 @@ from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.sft import DataConfig, HFDataConfig, LossMaskConfig, SFTColumnsConfig
+from prime_rl.configs.sft import DataConfig, LossMaskConfig, SFTColumnsConfig
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,
@@ -25,9 +24,6 @@ from prime_rl.trainer.data import (
 )
 from prime_rl.utils.chat_template import deserialize_tool_calls, normalize_messages
 from prime_rl.utils.logger import get_logger
-
-if TYPE_CHECKING:
-    from prime_rl.trainer.sft.system_one.data import SystemOneStrategy
 
 
 class FakeSource:
@@ -182,18 +178,10 @@ class RendererResolver:
         return renderer
 
 
-class HFRowSource(ABC):
-    """Rows of a HF dataset, processed into samples one at a time. The ``k``-th sample is row ``k % size`` of pass
-    ``k // size``, each pass in its own seeded order."""
+class HFRowSource:
+    """Rows of a HF dataset, each made a sample by the subclass's ``_process``, or skipped if it returns None."""
 
-    def __init__(
-        self,
-        dataset: Dataset,
-        name: str = "train",
-        shuffle: bool = True,
-        seed: int = 0,
-        max_examples: int | None = None,
-    ):
+    def __init__(self, dataset: Dataset, name: str = "train", shuffle: bool = True, seed: int = 0, max_examples=None):
         self.logger = get_logger()
         self.name = name
         self.dataset = dataset
@@ -205,12 +193,8 @@ class HFRowSource(ABC):
             self.dataset = self.dataset.take(max_examples)
         self.order, self.order_pass = self.dataset, None
 
-    @abstractmethod
-    def _process(self, example: dict) -> Sample | None:
-        """The sample of a row, or None to skip the row."""
-
     def sample(self, k: int) -> Sample | None:
-        """The ``k``-th sample, or None if its row is skipped (e.g. no trainable tokens within ``seq_len``)."""
+        """The ``k``-th sample, row ``k % size`` of pass ``k // size`` in its seeded order, or None if it is skipped."""
         pass_, index = divmod(k, self.size)
         if pass_ != self.order_pass:
             self.order = self.dataset.shuffle(seed=self.seed + pass_) if self.shuffle else self.dataset
@@ -226,7 +210,8 @@ class HFRowSource(ABC):
 
 
 class HFSource(HFRowSource):
-    """Rows of a HF dataset with prompt/completion or messages columns, rendered into samples."""
+    """Rows of a HF dataset with prompt/completion or messages columns, rendered into samples. The ``k``-th sample is
+    row ``k % size`` of pass ``k // size``, each pass in its own seeded order."""
 
     def __init__(
         self,
@@ -548,10 +533,7 @@ class SFTDataset(StatefulIterableDataset):
                 num_skipped += 1
                 # Across a reshuffle, two usable rows can be almost two passes apart
                 if num_skipped > 2 * self.num_rows:
-                    raise RuntimeError(
-                        f"Data rank {self.data_rank} skipped {num_skipped} rows in a row, more than twice the "
-                        f"sources' {self.num_rows}, without yielding a sample: every row it reads is skipped."
-                    )
+                    raise RuntimeError(f"Data rank {self.data_rank} skipped {num_skipped} rows in a row")
                 continue
             num_skipped = 0
             self.num_samples[source.name] += 1
@@ -559,7 +541,7 @@ class SFTDataset(StatefulIterableDataset):
             yield sample
 
 
-def load_sft_dataset(config: HFDataConfig) -> dict[str, Dataset]:
+def load_sft_dataset(config: DataConfig) -> dict[str, Dataset]:
     """Load the rows of every HF source, by source name. This is the expensive I/O step."""
     datasets = {}
     for source in config.source:
@@ -584,38 +566,9 @@ def setup_sft_dataset(
     renderer_config: RendererConfig | None = None,
     processor: Any | None = None,
     multimodal: bool = False,
-    strategy: "SystemOneStrategy | None" = None,
+    strategy: Any | None = None,
 ) -> SFTDataset:
-    if config.type == "system_one":
-        # Lazy: system_one.data imports this module
-        from prime_rl.trainer.sft.system_one.data import SystemOneSource
-
-        if strategy is None:
-            raise ValueError("System One data requires the model's strategy.")
-        if raw_datasets is None:
-            raw_datasets = load_sft_dataset(config)
-        sources = [
-            SystemOneSource(
-                raw_datasets[source.name],
-                strategy,
-                name=source.name,
-                split=source.split,
-                columns=source.columns,
-                shuffle=config.shuffle,
-                seed=config.seed,
-                seq_len=config.seq_len,
-            )
-            for source in config.source
-        ]
-        weights = [source.weight for source in config.source]
-        return SFTDataset(
-            sources,
-            weights=None if None in weights else weights,
-            max_epochs=max_epochs,
-            dp_rank=dp_rank,
-            dp_size=dp_size,
-        )
-    if config.fake is not None:
+    if config.type == "sft" and config.fake is not None:
         fake = FakeSource(
             tokenizer.vocab_size,
             config.seq_len,
@@ -624,12 +577,20 @@ def setup_sft_dataset(
             seed=config.seed,
         )
         return SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
-    if renderer_config is None:
+    if renderer_config is None and config.type == "sft":
         raise ValueError("SFT data requires a renderer config.")
     if raw_datasets is None:
         raw_datasets = load_sft_dataset(config)
     sources = []
     for source in config.source:
+        if config.type == "system_one":
+            from prime_rl.trainer.sft.system_one.data import SystemOneSource  # it imports this module
+
+            assert strategy is not None, "System One data requires the model's strategy"
+            kwargs = dict(name=source.name, split=source.split, columns=source.columns, seq_len=config.seq_len)
+            kwargs.update(shuffle=config.shuffle, seed=config.seed)
+            sources.append(SystemOneSource(raw_datasets[source.name], strategy, **kwargs))
+            continue
         source_renderer_config = renderer_config
         if source.renderer:
             if isinstance(renderer_config, AutoRendererConfig):

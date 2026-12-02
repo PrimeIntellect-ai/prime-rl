@@ -1163,8 +1163,6 @@ def forward(
     seq_lens_are_pre_shard: bool = False,
     hidden_states_fn: Callable[[Tensor], dict[str, Tensor]] | None = None,
 ) -> PrimeLmOutput | dict[str, Tensor]:
-    """With ``hidden_states_fn``, the LM head is skipped and the function's dict of tensors, computed on the final
-    hidden states inside the forward, is returned."""
     kwargs = {
         "input_ids": input_ids,
         "position_ids": position_ids,
@@ -1187,10 +1185,7 @@ def forward(
     if hidden_states_fn is not None:
         assert labels is None and temperature is None and support is None, "hidden_states_fn replaces the LM head"
         # A model's own forward may take **kwargs and drop hidden_states_fn
-        assert "hidden_states_fn" in inspect.signature(model.forward).parameters, (
-            "hidden_states_fn needs the forward patched in by inject_prime_lm_head"
-        )
-        kwargs["hidden_states_fn"] = hidden_states_fn
-        return model(**kwargs)
+        assert "hidden_states_fn" in inspect.signature(model.forward).parameters, "needs inject_prime_lm_head"
+        return model(**kwargs, hidden_states_fn=hidden_states_fn)
 
     return cast_float_and_contiguous(model(**kwargs))

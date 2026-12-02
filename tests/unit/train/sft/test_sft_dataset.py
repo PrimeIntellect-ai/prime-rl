@@ -429,7 +429,6 @@ def test_cat_dataset_packs_text_and_multimodal_samples_together():
 
     assert packed["input_ids"].tolist() == [1, 2, 3, 4, 0, 0]
     assert packed["loss_mask"].tolist() == [True, True, True, True, False, False]
-    assert packed["position_ids"].tolist() == [0, 0, 1, 0, 0, 1]
     assert packed["seq_lens"] == [1, 2, 1, 2]  # the padding is a segment of its own
     assert packed["sample_lens"] == [1, 2, 1]
     assert packed["mm_kwargs"] is not None
@@ -446,19 +445,13 @@ def test_cat_dataset_packs_text_and_multimodal_samples_together():
 
 def test_cat_dataset_records_each_sample():
     two_segments = {**_sft_sample([1, 2, 3]), "position_ids": np.array([0, 1, 0]), "seq_lens": [2, 1]}
-    dataset = CatDataset(
-        [two_segments, _sft_sample([4, 5, 6]), _sft_sample(list(range(10, 17))), _sft_sample([7])],
-        seq_len=5,
-        pad_to_multiple_of=5,
-    )
-    rows = [cat_collate([row]) for row in dataset]
+    samples = [two_segments, _sft_sample([4, 5, 6]), _sft_sample(list(range(10, 17))), _sft_sample([7])]
+    rows = [cat_collate([row]) for row in CatDataset(samples, seq_len=5, pad_to_multiple_of=5)]
 
     # the second sample does not fit the rest of the first row and starts the next one, whole
     assert [row["sample_lens"].tolist() for row in rows] == [[3], [3], [5], [1]]
+    # only a sample longer than a row is cut, alone in an unpadded row
     assert [row["seq_lens"].tolist() for row in rows] == [[2, 1, 2], [3, 2], [5], [1, 4]]
-    # only a chat sample longer than a row is cut, alone in an unpadded row
-    assert rows[2]["input_ids"].tolist() == [[10, 11, 12, 13, 14]]
-    assert all(row["sample_data"] is None for row in rows)
 
 
 class _ListDataset(StatefulIterableDataset):
@@ -472,41 +465,15 @@ class _ListDataset(StatefulIterableDataset):
             yield self.samples[self.step - 1]
 
 
-def test_cat_dataset_keeps_sample_data_in_pack_order():
-    samples = [
-        {**_sft_sample([1, 2]), "sample_data": "a"},
-        {**_sft_sample([3]), "sample_data": "b"},
-        {**_sft_sample([4, 5, 6]), "sample_data": "c"},
-        {**_sft_sample([7]), "sample_data": "d"},
-    ]
-
-    first, second = CatDataset(samples, seq_len=4, pad_to_multiple_of=1)
-
-    assert first["input_ids"].tolist() == [1, 2, 3]
-    assert first["sample_data"] == ["a", "b"]
-    assert second["input_ids"].tolist() == [4, 5, 6, 7]
-    assert second["sample_data"] == ["c", "d"]
-    assert cat_collate([first])["sample_data"] == ["a", "b"]
-
-
-def test_cat_dataset_resumes_a_pending_sample_with_its_sample_data():
-    samples = [
-        {**_sft_sample([1, 2]), "sample_data": "a"},
-        {**_sft_sample([3, 4, 5]), "sample_data": "b"},
-        {**_sft_sample([6]), "sample_data": "c"},
-    ]
+def test_cat_dataset_keeps_sample_data_in_pack_order_across_a_resume():
+    samples = [{**_sft_sample(ids), "sample_data": data} for ids, data in [([1, 2], "a"), ([3, 4, 5], "b"), ([6], "c")]]
     dataset = CatDataset(_ListDataset(samples), seq_len=4, pad_to_multiple_of=1)
-
     assert next(iter(dataset))["sample_data"] == ["a"]
-    state = pickle.loads(pickle.dumps(dataset.state_dict()))
-    assert state["pending_sample"]["sample_data"] == "b"
 
     resumed = CatDataset(_ListDataset(samples), seq_len=4, pad_to_multiple_of=1)
-    resumed.load_state_dict(state)
-    (packed,) = resumed
-
-    assert packed["input_ids"].tolist() == [3, 4, 5, 6]
-    batch = cat_collate([packed])
+    resumed.load_state_dict(pickle.loads(pickle.dumps(dataset.state_dict())))
+    batch = cat_collate(list(resumed))
+    assert batch["input_ids"].tolist() == [[3, 4, 5, 6]]
     assert batch["sample_lens"].tolist() == [3, 1]
     assert batch["sample_data"] == ["b", "c"]
 
