@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import warnings
 from argparse import Namespace
@@ -887,6 +888,10 @@ class InferenceConfig(BaseConfig):
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:
             namespace.kv_transfer_config = kv_transfer_config
+
+        default_moe_backend = os.environ.get("PRL_DEFAULT_MOE_BACKEND")
+        if default_moe_backend and getattr(namespace, "moe_backend", None) is None:
+            namespace.moe_backend = default_moe_backend
 
         return namespace
 
