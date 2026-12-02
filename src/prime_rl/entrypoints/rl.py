@@ -20,12 +20,12 @@ from prime_rl.entrypoints.inference import (
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.scripts.resume_cleanup import clean_resume_state
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
     ckpt_output_dir,
-    clean_future_steps,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -34,7 +34,6 @@ from prime_rl.utils.pathing import (
     launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
-    resolve_latest_ckpt_step,
     write_env_worker_pool_config,
     write_launch_artifacts,
 )
@@ -520,23 +519,23 @@ def rl(config: RLConfig):
     # stale — without this, a fresh run in a dirty run dir would pick up rollouts
     # from a previous run and the orchestrator would see a negative async level.
     get_logger().info("Starting RL run")
-    resume_step: int | None = None
-    if config.resume is not None:
-        if config.resume.dir is not None:
-            resume_step = config.resume.dir_step
-        else:
-            resume_step = config.resume.step
-            if resume_step is None:
-                ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
-                resume_step = resolve_latest_ckpt_step(get_ckpt_dir(ckpt_base), get_ckpt_dir(ckpt_base))
-                validate_remote_resume(config.trainer.ckpt, resume_step)
+    ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
 
-    if resume_step is not None:
-        get_logger().info(f"Resuming from step {resume_step}, cleaning future rollouts and broadcasts")
-        clean_future_steps(config.run_dir, resume_step)
-    else:
-        get_logger().info("Training from scratch, cleaning any stale rollouts and broadcasts")
-        clean_future_steps(config.run_dir, -1)
+    def _validate_and_log(step: int | None) -> None:
+        if config.resume is not None and config.resume.dir is None and config.resume.step is None:
+            validate_remote_resume(config.trainer.ckpt, step)
+        if step is not None:
+            get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
+        else:
+            get_logger().info("Training from scratch, cleaning any stale rollouts and broadcasts")
+
+    clean_resume_state(
+        config.run_dir,
+        ckpt_base,
+        config.resume,
+        orchestrator_ckpt_dir=get_ckpt_dir(ckpt_base),
+        on_resolved=_validate_and_log,
+    )
 
     if not config.dry_run:
         from prime_rl.utils.hf import pre_download_model
