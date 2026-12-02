@@ -285,6 +285,30 @@ def _pad_group_for_distribution(group: list[MicroBatchPlan], num_data_ranks: int
     return group
 
 
+def _replay_documents(sample: SampleRef) -> list[SampleRef]:
+    """Give each scored interval its call's routes, keeping earlier tokens as context."""
+    if not sample.replay_spans:
+        return [sample]
+    selected = [
+        (index, min(end, sample.num_tokens))
+        for index, (end, first_loss) in enumerate(sample.replay_spans)
+        if first_loss is not None and first_loss < sample.num_tokens
+    ]
+    # A fully truncated or masked sample still yields one zero-loss document.
+    if not selected:
+        selected.append((0, min(sample.num_tokens, sample.replay_spans[0][0])))
+    return [
+        msgspec.structs.replace(
+            sample,
+            num_tokens=end,
+            replay_index=index,
+            replay_spans=None,
+            images=[[offset, length] for offset, length in sample.images or [] if offset + length <= end] or None,
+        )
+        for index, end in selected
+    ]
+
+
 def prepare_batch(
     samples: list[SampleRef],
     seq_len: int,
@@ -304,7 +328,8 @@ def prepare_batch(
     and distribute them so that at each step index, all ranks see the same modality.
     """
     plans = []
-    for bin_content in pack_samples(samples, seq_len, num_data_ranks, bin_cost):
+    documents = [doc for sample in samples for doc in _replay_documents(sample)]
+    for bin_content in pack_samples(documents, seq_len, num_data_ranks, bin_cost):
         padding = (pad_to_multiple_of - bin_content.length % pad_to_multiple_of) % pad_to_multiple_of
         plans.append(
             MicroBatchPlan(

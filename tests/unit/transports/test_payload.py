@@ -115,6 +115,77 @@ def _rows(counts: bytes, *columns: bytes | None) -> list[tuple]:
     return out
 
 
+@pytest.mark.parametrize("seq_len", [5, 8, 32])
+def test_conflicting_routes_score_each_response_once(seq_len):
+    episode = _episode(np.random.default_rng(2), 3, 2, masked=True)
+    trace = episode.traces[0]
+    parent = trace.branches[0]
+    first = parent.routed_experts.copy()
+    expected = {tuple(parent.token_ids): (first, parent.sampled_mask)}
+    for token in [11, 12]:
+        rows = np.full((8, 3, 2), 260 + token, dtype=np.uint16)
+        prompt = [*parent.messages, vf.UserMessage(content=str(token))]
+        graph.prepare_turn(trace, prompt).commit(
+            vf.Response(
+                id=str(token),
+                created=0,
+                model="t",
+                message=vf.AssistantMessage(content=str(token)),
+                finish_reason="stop",
+                tokens=TurnTokens(
+                    prompt_ids=[*parent.token_ids, token, token],
+                    completion_ids=[20, 21],
+                    completion_logprobs=[-1.0, -1.0],
+                    message_spans=[(0, 3), None, (5, 7)],
+                    routed_experts={
+                        "data": base64.b64encode(rows).decode(),
+                        "shape": list(rows.shape),
+                        "dtype": "uint16",
+                        "start": 0,
+                    },
+                ),
+            )
+        )
+        expected[(*parent.token_ids, token, token, 20, 21)] = (
+            np.concatenate([rows, rows[-1:]]),
+            np.array([False] * 7 + [True, True]),
+        )
+    # Each fork's tool/user tokens also carry an independent auxiliary loss.
+    for node in trace.nodes:
+        if node.message.content in ("11", "12") and not node.sampled:
+            node.loss_weights = {"ce": np.ones(len(node.token_ids), dtype=np.float32)}
+    hook = PayloadHook()
+    hook.keep(episode, "rl")
+    samples = _refs([episode], seq_len)
+    [plans] = _plans(samples, seq_len=seq_len, num_data_ranks=1, bin_cost=sum)
+    seen = []
+    with ThreadPoolExecutor(2) as pool:
+        built = materialize_micro_batches(plans, pool)
+        assert not built.failed
+        for mb in built.micro_batches:
+            routed = mb.routed_experts
+            routes = np.frombuffer(routed.data, routed.dtype).reshape(routed.shape)
+            pos = 0
+            for n in mb.sequence_lengths:
+                end = pos + n
+                ids = tuple(mb.input_ids[pos:end])
+                original = next(k for k in expected if k[:n] == ids)
+                rows, mask = expected[original]
+                np.testing.assert_array_equal(routes[pos:end], rows[:n])
+                ce = np.zeros(len(original))
+                if len(original) == 9:
+                    ce[5:7] = 1
+                np.testing.assert_array_equal(
+                    mb.ce_weights[pos:end] if mb.ce_weights is not None else np.zeros(n), ce[:n]
+                )
+                # A fully truncated sibling can still ship an empty-loss document.
+                if mb.loss_mask[pos:end].any() or ce[:n].any():
+                    np.testing.assert_array_equal(mb.loss_mask[pos:end], mask[:n])
+                    seen.append(original)
+                pos = end
+    assert sorted(seen) == sorted(k for k in expected if len(k) == 5 or seq_len > 5)
+
+
 def test_fetched_micro_batches_hold_each_branchs_arrays():
     rng = np.random.default_rng(0)
     episodes = [

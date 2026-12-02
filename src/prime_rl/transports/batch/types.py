@@ -72,6 +72,9 @@ class SampleBody(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     sampler_support: SamplerSupport | None = None
     advantages: bytes | None = None  # float32
 
+    # (document end, offset within its prefix, replacement rows in routed_experts.dtype)
+    routing_histories: list[tuple[int, int, bytes]] | None = None
+
 
 class SampleRef(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """A training sample by reference: the env worker that keeps its body (``url``/``id``),
@@ -98,6 +101,11 @@ class SampleRef(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     routed_dtype: str | None = None
     images: list[list[int]] | None = None
     """``[offset, length]`` of each image placeholder run within ``num_tokens``."""
+
+    replay_spans: list[tuple[int, int | None]] | None = None
+    """Each incompatible route history's end and first loss-bearing position (if any)."""
+    replay_index: int = -1
+    """Which route history the trainer selected for this document."""
 
 
 class StepBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):

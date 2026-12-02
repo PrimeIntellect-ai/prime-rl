@@ -65,6 +65,7 @@ from prime_rl.transports.batch.materialize import (
     mm_cut,
     pad_micro_batch,
     prepare_sample,
+    routed_experts_row_size,
     slice_routed_experts,
     slice_sampler_support,
     truncate_mm_refs,
@@ -436,6 +437,35 @@ def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int
     return {str(int(value)): int(count) for value, count in zip(values, counts)}
 
 
+def _encode_routing(
+    sample: BranchSample,
+) -> tuple[RoutedExperts | None, list[tuple[int, int, bytes]] | None, list[tuple[int, int | None]] | None]:
+    """Keep one base route array and the differing prefix rows for each replay document."""
+    branch = sample.branch
+    routes = branch.node_routed_experts
+    histories = spans = None
+    if routes is not None and any(node.routing_override is not None for node in branch.nodes):
+        segments = list(branch.routing_segments(routes))
+        dtype = np.result_type(routes.dtype, *(patch.dtype for _, _, patch in segments if patch is not None))
+        routes = routes.astype(dtype, copy=False)
+        histories = [
+            (end, pos, patch.astype(dtype, copy=False).tobytes() if patch is not None else b"")
+            for end, pos, patch in segments
+        ]
+        if len(histories) > 1:
+            active = sample.mask.copy()
+            for weights in (sample.rl_weights, sample.ce_weights, sample.ref_kl_weights):
+                if weights is not None:
+                    active |= weights != 0
+            spans = []
+            start = 0
+            for end, _, _ in histories:
+                positions = np.flatnonzero(active[start:end])
+                spans.append((end, start + int(positions[0]) if len(positions) else None))
+                start = end
+    return _encode_routed_experts(routes, len(sample.token_ids)), histories, spans
+
+
 def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     """A branch sample as the body an env worker keeps, and the summary the orchestrator
     decides with: its token count, which arrays it holds, and per loss component how many of
@@ -448,6 +478,7 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         # Keep the sample and its routing rows: a train run that needs the sampler
         # evidence stops at the train sink.
         get_logger().warning(f"Not keeping the sampling mask and top-k head of branch {branch.index}: {error}")
+    routes, histories, spans = _encode_routing(sample)
     body = SampleBody(
         token_ids=_arrays(sample.token_ids, np.int32),
         mask=_arrays(sample.mask, np.bool_),
@@ -460,7 +491,8 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         ref_logprobs=_arrays(sample.ref_logprobs, np.float32),
         mm_token_type_ids=_arrays(sample.mm_token_type_ids, np.int32),
         mm_refs=sample.mm_refs,
-        routed_experts=_encode_routed_experts(branch.routed_experts, num_tokens),
+        routed_experts=routes,
+        routing_histories=histories,
         sampler_support=support,
     )
     rl = sample.mask if sample.rl_weights is None else sample.mask & (sample.rl_weights != 0)
@@ -474,6 +506,8 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         "trainable": _version_counts(sample.versions, sample.mask),
         "loss": loss,
     }
+    if spans is not None:
+        summary["replay_spans"] = spans
     if body.routed_experts is not None:
         summary |= {"routed_shape": body.routed_experts.shape[1:], "routed_dtype": body.routed_experts.dtype}
     if sample.mm_refs is not None:
@@ -529,7 +563,7 @@ class PayloadHook:
                 trace.info[PAYLOAD_INFO_KEY] = {"url": self.server.url, "branches": references}
             for trace in episode.traces:
                 for node in trace.nodes:
-                    node.routed_experts = node.sampler_support = None
+                    node.routed_experts = node.routing_override = node.sampler_support = None
                     node.reference_logprobs = node.loss_weights = None
         except BaseException:
             # `discard` finds only references already in `trace.info`; free the rest here.
@@ -724,6 +758,23 @@ def wait_for_deletes() -> None:
     _releaser.queue.join()
 
 
+def _replay_routes(body: SampleBody, ref: SampleRef) -> RoutedExperts | None:
+    n = ref.num_tokens
+    routed = None if body.routed_experts is None else slice_routed_experts(body.routed_experts, n)
+    if body.routing_histories:
+        end, offset, patch = body.routing_histories[ref.replay_index]
+        if routed is None or n > end:
+            raise ValueError("Router replay history does not cover the requested document")
+        if patch:
+            start = offset * routed_experts_row_size(routed)
+            stop = min(start + len(patch), len(routed.data))
+            if start < stop:
+                # Full-length slices can share the fetched body with another document.
+                data = b"".join((routed.data[:start], patch[: stop - start], routed.data[stop:]))
+                routed = msgspec.structs.replace(routed, data=data)
+    return routed
+
+
 def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> TrainingSample:
     """The first ``ref.num_tokens`` of a kept sample, with the orchestrator's decisions applied:
     the trace's advantage spread over the sampled tokens (or the sample's own per-token
@@ -743,6 +794,12 @@ def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> Trai
         stream(body.ce_weights),
         stream(body.ref_kl_weights),
     )
+    if ref.replay_index > 0:
+        prior_end = body.routing_histories[ref.replay_index - 1][0]
+        mask[:prior_end] = False
+        for weights in (rl_weights, ce_weights, ref_kl_weights):
+            if weights is not None:
+                weights[:prior_end] = 0
     if ref.rl_weight is not None:
         rl_weights = np.where(mask, np.float32(ref.rl_weight), np.float32(0.0))
     advantages = None
@@ -786,7 +843,7 @@ def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> Trai
         trace_id=ref.trace_id,
         branch_index=ref.branch_index,
         staleness=staleness,
-        routed_experts=None if body.routed_experts is None else slice_routed_experts(body.routed_experts, n),
+        routed_experts=_replay_routes(body, ref),
         sampler_support=None if body.sampler_support is None else slice_sampler_support(body.sampler_support, n),
     )
 
