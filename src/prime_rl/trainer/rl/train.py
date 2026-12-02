@@ -56,6 +56,7 @@ from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_
 from prime_rl.trainer.rl.annotations import AnnotationWriter
 from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
+    apply_router_replay_filter,
     forward,
     get_full_offload_dtype_policy,
     get_expert_load_stats,
@@ -234,6 +235,8 @@ def train(config: TrainerConfig):
     from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
+    if config.router_replay_min_score_ratio is not None:
+        apply_router_replay_filter(model, config.router_replay_min_score_ratio)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
     materialize_images = None
