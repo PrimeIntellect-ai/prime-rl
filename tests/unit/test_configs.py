@@ -21,6 +21,7 @@ from prime_rl.configs.algorithm import (
     LinearSubagentLengthPenaltyConfig,
 )
 from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import (
@@ -79,6 +80,7 @@ SCRIPT_CONFIGS = {
     "env-worker-pool": EnvWorkerPoolConfig,
     "eval": EvalConfig,
     "router": RouterConfig,
+    "engine": EngineConfig,
 }
 
 # A launch command in a config's comments, e.g. `#   uv run rl @ base.toml @ overlay.toml --max-steps 5`.

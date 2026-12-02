@@ -7,9 +7,10 @@ from urllib.parse import urlparse
 from pydantic import Field, model_validator
 
 from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
+from prime_rl.configs.components.engine import setup_dummy_load
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
-from prime_rl.configs.entrypoints.inference import InferenceConfig, setup_dummy_load
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
