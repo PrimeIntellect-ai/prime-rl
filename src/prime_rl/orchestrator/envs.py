@@ -230,7 +230,7 @@ class Env:
             self.late_restores.extend(save.result().restores.values())
 
     async def discard(self, snapshots: list[dict]) -> list[str]:
-        """Delete box snapshots this run owns; returns the ids of the deleted."""
+        """Delete snapshots this run owns; returns the ids of the deleted."""
         return await self.env_clients[0].discard(snapshots)
 
 

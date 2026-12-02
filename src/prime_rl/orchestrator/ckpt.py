@@ -6,7 +6,7 @@ and the train rollouts in flight. Layout under ``<output_dir>/checkpoints``::
     step_N/orchestrator/rollouts/open_work.pkl      the unshipped episodes and the open groups
     step_N/orchestrator/rollouts/<trace id>.restore an in-flight rollout's restore point (env workers write it)
     step_N/orchestrator/rollouts/arrays/<blob id>   the training arrays of the unshipped episodes
-    rollout_snapshots.json                          the box snapshots each step's restore points hold
+    rollout_snapshots.json                          the snapshots each step's restore points hold
     resumed/<blob id>                               the arrays of the checkpoint this run resumed from
     resumed/<trace id>.restore                      its restore points
 """
@@ -265,7 +265,7 @@ def count_open_work(work: dict) -> dict[str, int]:
 
 
 def owned_snapshots(work: dict) -> list[dict]:
-    """The box snapshots the checkpoint of ``work`` restores from and this run deletes."""
+    """The snapshots (box and tool server VMs) the checkpoint of ``work`` restores from and this run deletes."""
     return [s for e in work["episodes"] if e.restore is not None and e.owned for s in e.restore.snapshots]
 
 
@@ -436,7 +436,7 @@ def directory_size(directory: Path) -> int:
 
 
 class SnapshotLedger:
-    """The box snapshots this run owns: those its rollout checkpoints restore from, by
+    """The snapshots this run owns (box and tool server VMs): those its rollout checkpoints restore from, by
     checkpoint step, and ``orphans`` that nothing restores from. It lives in a file
     under ``checkpoints/``, so a resumed run goes on deleting them. A run only ever
     records snapshots its own env workers took, so it never deletes those of a run it

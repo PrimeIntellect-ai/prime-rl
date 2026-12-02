@@ -1382,7 +1382,7 @@ class Orchestrator:
         await self.sweep_snapshots()
 
     async def sweep_snapshots(self, final: bool = False) -> None:
-        """Delete the box snapshots this run owns that nothing restores from anymore
+        """Delete the snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
         in the ledger for the next sweep. ``final`` is the sweep of a run that ends: no
         later sweep sees the step directories the trainer removes after its last

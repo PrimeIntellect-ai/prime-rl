@@ -155,7 +155,7 @@ class ReleaseRequest(BaseRequest):
 
 
 class DiscardRequest(BaseRequest):
-    """Delete box snapshots (dumped `Snapshot`s) that nothing will restore."""
+    """Delete snapshots (dumped `Snapshot`s) that nothing will restore."""
 
     method: ClassVar[str] = "discard"
     snapshots: list[dict]
