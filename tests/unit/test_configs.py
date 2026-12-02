@@ -2415,6 +2415,18 @@ def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
 
 
+def test_sft_inference_takes_its_deployment_from_the_run():
+    """The sft launcher starts inference on the run's inference nodes, so llm-d works only on multi-node runs."""
+    inference = {"router": {"type": "llm-d"}}
+    multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
+    config = SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
+    )
+    assert config.inference_config().deployment.num_nodes == 2
+    with pytest.raises(ValidationError, match="llm-d router backend requires"):
+        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+
+
 def test_rl_validates_the_component_configs_it_builds():
     with pytest.raises(ValidationError, match="retain needs ckpt.interval"):
         rl_config(rollout_transport={"retain": True})
