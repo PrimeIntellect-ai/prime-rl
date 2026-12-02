@@ -113,7 +113,7 @@ class SystemOne:
         prefix = "loss" if torch.is_grad_enabled() else "val"
         keep = ~torch.isnan(out["loss"].detach())
         for name in ("ce", "brier", "accuracy"):
-            self.stats.add(f"{prefix}/{name}", out[name], mask=keep.expand(out[name].numel()))
+            self.stats.add(f"{prefix}/{name}", out[name], mask=keep.expand_as(out[name]))
         return out["loss"], micro_batch["loss_mask"].to("cuda", non_blocking=True).sum(dtype=torch.int64)
 
 

@@ -43,6 +43,8 @@ def test_parse_record():
     unnamed = {**row(questions={"q": {"type": "rank"}}), "id": None, "__index": 7}
     with pytest.raises(ValueError, match="record 'records/train/7': question 'q'"):
         parse_record(unnamed, COLUMNS, "records", "train")
+    with pytest.raises(ValueError, match=r"question 'q': unknown field\(s\) \['instruction'\]"):
+        parse_record(row(questions={"q": {"type": "noul", "instruction": "?"}}), COLUMNS)
 
 
 class ToyStrategy(SystemOneStrategy):
@@ -75,12 +77,11 @@ def test_source_sample():
     assert sample["position_ids"].tolist() == [0, 1, 2, 0, 1, 2, 3, 4, 5]
     assert (sample["seq_lens"], sample["target_ids"].tolist()) == ([3, 6], [0] * 9)
     assert sample["sample_data"] == {
-        "id": "r",
         "len": 9,
         "questions": [
-            {"type": "noul", "options": ["false", "true"], "reads": [[3, 5]], "target": [0.0, 1.0]},
-            {"type": "choice", "options": ["technical", "billing"], "reads": [[5, 7]], "target": None},
-            {"type": "score", "options": ["0", "1", "2"], "reads": [[7, 9]], "target": [0.0, 0.0, 1.0]},
+            {"type": "noul", "options": ["false", "true"], "reads": [(3, 5)], "target": [0.0, 1.0]},
+            {"type": "choice", "options": ["technical", "billing"], "reads": [(5, 7)], "target": None},
+            {"type": "score", "options": ["0", "1", "2"], "reads": [(7, 9)], "target": [0.0, 0.0, 1.0]},
         ],
     }
     skipped = source([row(), row("long", LABEL), row("skip", LABEL), row(label=LABEL)])
@@ -150,7 +151,9 @@ def test_config():
     with pytest.raises(ValidationError, match="brier_weight"):
         SFTConfig.model_validate({"data": {"system_one": {"brier_weight": -1}}})
     val = {"data": {"system_one": {"columns": {"state": "s"}}}}
-    assert SFTConfig.model_validate({**system_one, "val": val}).val.data.system_one.columns.state == "s"
-    for refused in ({"val": val}, {**system_one, "val": {"data": {"system_one": {"brier_weight": 0.0}}}}):
+    config = SFTConfig.model_validate({**system_one, "val": val})
+    # The launcher hands the trainer a resolved config, so every field arrives set
+    assert SFTConfig.model_validate(config.model_dump(mode="json")).val.data.system_one.columns.state == "s"
+    for refused in ({"val": val}, {**system_one, "val": {"data": {"system_one": {"brier_weight": 0.5}}}}):
         with pytest.raises(ValidationError, match="val.data.system_one needs data.system_one"):
             SFTConfig.model_validate(refused)

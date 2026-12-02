@@ -144,6 +144,13 @@ class SFTConfig(SupervisedTrainerConfig):
     """Validation configuration. If None, no validation runs."""
 
     @model_validator(mode="after")
+    def validate_val_system_one(self):
+        val = self.val.data.system_one if self.val is not None else None
+        if val is not None and (self.data.system_one is None or val.brier_weight != 0):
+            raise ValueError("val.data.system_one needs data.system_one and sets only its columns")
+        return self
+
+    @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
         if self.data.system_one is not None or (self.data.fake is not None and self.val is None):
@@ -164,13 +171,6 @@ class SFTConfig(SupervisedTrainerConfig):
             "Implement and register the renderer in the renderers package, or explicitly select an existing "
             "typed renderer only when its template is verified to match."
         )
-
-    @model_validator(mode="after")
-    def validate_val_system_one(self):
-        val = self.val.data.system_one if self.val is not None else None
-        if val is not None and (self.data.system_one is None or "brier_weight" in val.model_fields_set):
-            raise ValueError("val.data.system_one needs data.system_one and sets only its columns")
-        return self
 
     @model_validator(mode="after")
     def validate_vlm_constraints(self):

@@ -56,6 +56,8 @@ def _parse_question(question_id: str, definition: Any) -> Question:
     where = f"question {question_id!r}"
     if not isinstance(definition, Mapping):
         raise ValueError(f"{where}: the definition must be an object")
+    if unknown := definition.keys() - {"type", "instructions", "criteria"}:
+        raise ValueError(f"{where}: unknown field(s) {sorted(unknown)}")
     kind, criteria, instructions = definition.get("type"), definition.get("criteria"), definition.get("instructions")
     if kind == "noul":
         if criteria is not None and (not isinstance(criteria, Mapping) or not criteria.keys() <= {"true", "false"}):
@@ -220,13 +222,12 @@ class SystemOneSource(HFSource):
         for question, spans, target in zip(request.questions, rendered["read_spans"], targets):
             if target is not None:
                 loss_mask[spans[-1][1] - 1] = True
-            reads = [list(span) for span in spans]
-            questions.append({"type": question.type, "options": question.options, "reads": reads, "target": target})
+            questions.append({"type": question.type, "options": question.options, "reads": spans, "target": target})
         return {
             "input_ids": np.array(rendered["input_ids"], dtype=np.int64),
             "position_ids": np.concatenate([np.arange(n) for n in rendered["seq_lens"]]),
-            "seq_lens": list(rendered["seq_lens"]),
+            "seq_lens": rendered["seq_lens"],
             "loss_mask": loss_mask,
             "target_ids": np.zeros(num_tokens, dtype=np.int64),
-            "sample_data": {"id": request.id, "len": num_tokens, "questions": questions},
+            "sample_data": {"len": num_tokens, "questions": questions},
         }
