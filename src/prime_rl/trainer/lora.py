@@ -197,12 +197,13 @@ def has_lora_layers(model: nn.Module) -> bool:
 def save_lora_adapter(model: nn.Module, save_path: Path, config: LoRAConfig) -> None:
     """Gather and save a PEFT adapter; all ranks must call this function."""
     world = get_world()
-    state_dict = get_lora_state().adapter_state_dict()
-    for key, value in state_dict.items():
+    state_dict = {}
+    for key, value in get_lora_state().adapter_state_dict().items():
         if isinstance(value, DTensor):
             value = value.full_tensor()
         if world.is_master:
-            state_dict[key] = value.to("cpu", non_blocking=False)
+            # PEFT drops VLM adapter keys that lack this prefix; vLLM accepts both forms.
+            state_dict[f"base_model.model.{key}"] = value.to("cpu", non_blocking=False)
     if world.is_master:
         get_logger().debug(f"Saving adapter to {save_path}")
         save_state_dict(state_dict, save_path, save_sharded=False, adapter=True)

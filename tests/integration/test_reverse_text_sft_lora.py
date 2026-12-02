@@ -101,6 +101,7 @@ def _check_adapter(run_dir: Path) -> None:
     with safe_open(adapter_dir / "adapter_model.safetensors", framework="pt", device="cpu") as weights:
         keys = list(weights.keys())
         assert keys
+        assert all(key.startswith("base_model.model.") for key in keys)
         assert all("lora_A" in key or "lora_B" in key for key in keys)
         for key in keys:
             shape = weights.get_slice(key).get_shape()
