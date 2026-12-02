@@ -52,6 +52,13 @@ def setup_sample_server(log_level: str, json_logging: bool, output_dir: Path) ->
     set_save_root(output_dir)
 
 
+def bind_address(config: EnvWorkerPoolConfig) -> str | None:
+    """Where the pool listens: ``serve.address``, else ``PRL_ENV_BIND_ADDRESS``, which a pod
+    an external orchestrator runs sets so its peers can reach it; None binds loopback. The
+    broker and the sample server both bind here, so trainer ranks reach the samples too."""
+    return config.serve.address or os.environ.get("PRL_ENV_BIND_ADDRESS")
+
+
 def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> tuple[mp.Process, Connection, str, str]:
     """Spawn the replica's sample server, which holds its sample store (on disk under
     ``store_dir``, else in memory) and scores the samples its env workers keep. Returns the
@@ -63,7 +70,7 @@ def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> 
         target=run_sample_server,
         kwargs=dict(
             store_dir=store_dir,
-            hosts=payload_host(config.serve.address),
+            hosts=payload_host(bind_address(config)),
             scoring=config.serve.scoring.model_dump(),
             setup=partial(setup_sample_server, config.log.level, config.log.json_logging, config.output_dir),
             ready=ready_write,
@@ -166,8 +173,7 @@ def run_pool(config: EnvWorkerPoolConfig):
         # the broker and every env worker.
         run_env_worker_pool(
             pool=config.serve.pool,
-            # A pod that runs it for an external orchestrator binds where peers can reach it.
-            address=config.serve.address or os.environ.get("PRL_ENV_BIND_ADDRESS") or "tcp://127.0.0.1:0",
+            address=bind_address(config) or "tcp://127.0.0.1:0",
             address_queue=addresses,
             worker_setup=partial(
                 setup_worker,
