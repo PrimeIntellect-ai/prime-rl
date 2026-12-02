@@ -47,7 +47,7 @@ from prime_rl.trainer.models.fusions import (
     split_packed_optimizer_state_for_checkpoint,
     write_back_loaded_packed_optimizer_state,
 )
-from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike, initialize_optimizer_state
+from prime_rl.trainer.optim import CPUOffloadOptimizer, OffloadOptimizer, OptimizerLike, initialize_optimizer_state
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import format_time, get_logger
@@ -466,15 +466,21 @@ class AppState(Stateful):
         return self._build_state_dict(cpu_optimizer_state=True)
 
     def state_dict(self) -> dict[str, Any]:
-        for optimizer in self.optimizers:
-            if isinstance(optimizer, OffloadOptimizer):
-                optimizer.prepare_checkpoint_save()
+        # A restore writes into the live CPU moments. Moving them through CUDA here would
+        # hand DCP a stale copy and allocate every moment on the GPU at once.
+        cpu_load = self.saved_keys is not None and any(isinstance(o, CPUOffloadOptimizer) for o in self.optimizers)
+        staged = [
+            o
+            for o in self.optimizers
+            if isinstance(o, OffloadOptimizer) and not (cpu_load and isinstance(o, CPUOffloadOptimizer))
+        ]
+        for optimizer in staged:
+            optimizer.prepare_checkpoint_save()
 
-        state_dict = self._build_state_dict()
+        state_dict = self._build_state_dict(cpu_optimizer_state=cpu_load)
 
-        for optimizer in self.optimizers:
-            if isinstance(optimizer, OffloadOptimizer):
-                optimizer.finish_checkpoint_save()
+        for optimizer in staged:
+            optimizer.finish_checkpoint_save()
 
         if self._has_cpu_offload():
             torch.cuda.synchronize()
