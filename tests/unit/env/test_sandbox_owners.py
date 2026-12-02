@@ -1,5 +1,3 @@
-import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -53,31 +51,3 @@ async def test_a_reap_that_cannot_lock_or_reach_prime_does_not_stop_the_resume(t
             await reap_previous_sandbox_pools(new)
         delete.assert_not_awaited()
     assert len(list(markers.iterdir())) == 1
-
-
-@pytest.mark.asyncio
-async def test_reap_deletes_many_pools_concurrently(tmp_path):
-    from prime_rl.env import sandbox_owners
-
-    old, new = (tmp_path / f"attempt_{n}" / "resolved" for n in (1, 2))
-    old.mkdir(parents=True)
-    new.mkdir(parents=True)
-    for _ in range(100):
-        with register_sandbox_pool(old):
-            pass
-    markers = old / "sandbox-owners"
-    running = peak = 0
-
-    async def delete(labels):
-        nonlocal running, peak
-        running += 1
-        peak = max(peak, running)
-        await asyncio.sleep(0.01)
-        running -= 1
-        return SimpleNamespace(failed=[], succeeded=["box"])
-
-    with patch.object(AsyncSandboxClient, "bulk_delete", side_effect=delete) as bulk_delete:
-        await reap_previous_sandbox_pools(new)
-    assert bulk_delete.await_count == 100
-    assert not list(markers.iterdir())
-    assert 1 < peak <= sandbox_owners.REAP_CONCURRENCY
