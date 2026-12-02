@@ -1435,6 +1435,38 @@ def test_shared_monitor_disable_and_prime_propagate():
     assert config.trainer.monitors.prime.name == config.orchestrator.monitors.prime.name == "shared-prime"
 
 
+def test_shared_file_monitor_settings_reach_both_components():
+    config = RLConfig.model_validate(
+        {
+            "monitors": {"file": {"trace_sample": 0.1, "live": False, "chunk_bytes": 1024}},
+            "trainer": {},
+            "orchestrator": {"renderer": {"name": "default"}},
+        }
+    )
+    for file in (config.trainer.monitors.file, config.orchestrator.monitors.file):
+        assert (file.trace_sample, file.live, file.chunk_bytes) == (0.1, False, 1024)
+
+
+@pytest.mark.parametrize(
+    "shared, orchestrator",
+    [
+        ({"ckpt": {}}, {"ckpt": {"rollouts": True}}),
+        ({"monitors": {"file": {}}}, {"monitors": {"file": {"trace_sample": 0.5}}}),
+    ],
+)
+def test_resolved_json_with_shared_defaults_roundtrips(tmp_path, shared, orchestrator):
+    """The resolved rl.json holds every shared leaf at its default; those defaults must not conflict with a value
+    set on one component."""
+    import json
+
+    config = RLConfig.model_validate(
+        {**shared, "trainer": {}, "orchestrator": {"renderer": {"name": "default"}, **orchestrator}}
+    )
+    path = tmp_path / "rl.json"
+    path.write_text(json.dumps(dump_resolved_config(config)))
+    assert cli(RLConfig, args=["@", str(path)]) == config
+
+
 @pytest.mark.parametrize(
     "monitor,trainer,orchestrator",
     [("wandb", {"wandb": {"project": "p"}}, {}), ("prime", {"prime": {}}, {})],
