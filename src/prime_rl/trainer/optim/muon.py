@@ -31,6 +31,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
+from prime_rl.trainer.distributed.engram_kernels import fused_engram_adamw_dense_triton
 from prime_rl.utils.logger import get_logger
 
 # Whole matrices each rank receives per bucket. Bounds the step's transient memory to a few buckets.
@@ -452,6 +453,10 @@ class Muon(Optimizer):
     parameter to the row counts of the matrices packed along its dim -2, each orthogonalized and scaled as its
     own matrix.
 
+    ``fused_adamw_params`` (AdamW parameters, e.g. the n-gram tables) update with one Triton kernel each
+    (`fused_engram_adamw_dense_triton`) when their shard, gradient and state are contiguous fp32 CUDA tensors (the
+    gradient may be bf16), and with the compiled foreach AdamW otherwise.
+
     ``step()`` runs ``begin_subset_step()`` and updates all of its units, so an offloaded step that updates
     one chunk of units at a time (``SupportsSubsetStep``) is bitwise the same step. Units are identical on
     every rank, and the step never synchronizes with the host.
@@ -471,6 +476,7 @@ class Muon(Optimizer):
         newton_schulz: str = "default",
         matrix_partitions: Mapping[Tensor, Sequence[int]] | None = None,
         bucket_bytes: int = BUCKET_BYTES,
+        fused_adamw_params: Iterable[Tensor] = (),
     ):
         defaults = dict(
             algorithm="muon",
@@ -491,6 +497,7 @@ class Muon(Optimizer):
         self.schedule = NEWTON_SCHULZ[newton_schulz]
         self.bucket_bytes = bucket_bytes
         self._plans: dict[tuple[int, ...], _Plan] = {}
+        self._fused_adamw_params = set(fused_adamw_params)
 
         partitions = {param: tuple(sizes) for param, sizes in (matrix_partitions or {}).items()}
         self._matrices: dict[Tensor, _Matrix] = {}
@@ -502,6 +509,9 @@ class Muon(Optimizer):
                     self._matrices[param] = self._matrix(param, partitions.pop(param, (param.size(-2),)))
         if partitions:
             raise ValueError("matrix_partitions has parameters that are not Muon parameters of this optimizer")
+        adamw_params = {p for group in self.param_groups if group["algorithm"] == "adamw" for p in group["params"]}
+        if not self._fused_adamw_params <= adamw_params:
+            raise ValueError("fused_adamw_params has parameters that are not AdamW parameters of this optimizer")
 
     def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> _Matrix:
         if param.ndim < 2:
@@ -714,7 +724,39 @@ class Muon(Optimizer):
         return [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
 
     def _adamw(self, params: list[Tensor], h: dict, grads: dict[Tensor, Tensor]) -> None:
-        """One AdamW over the whole group: the compiled update rounds differently for other lists."""
+        """One AdamW over the whole group: the compiled update rounds differently for other lists. The fused
+        parameters that the kernel takes leave the group first."""
+        fused = [param for param in params if param in self._fused_adamw_params and self._fusable(param, grads)]
+        if fused:
+            scalars = {key: h[key].item() for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon")}
+            step = int(h["step"].item())
+            for param in fused:
+                M, V = self._state(param, "momentum", "variance")
+                fused_engram_adamw_dense_triton(
+                    _local(param),
+                    grads[param],
+                    M,
+                    V,
+                    lr=scalars["lr"],
+                    beta1=scalars["beta1"],
+                    beta2=scalars["beta2"],
+                    weight_decay=scalars["weight_decay"],
+                    step=step,
+                    eps=scalars["epsilon"],
+                )
+            fused_set = set(fused)
+            params = [param for param in params if param not in fused_set]
+            if not params:
+                return
         M, V = zip(*(self._state(param, "momentum", "variance") for param in params))
         X, G = [_local(param) for param in params], [grads[param] for param in params]
         _adamw_(X, G, list(M), list(V), h["lr"], h["beta1"], h["beta2"], h["weight_decay"], h["step"], h["epsilon"])
+
+    def _fusable(self, param: Tensor, grads: dict[Tensor, Tensor]) -> bool:
+        """Whether the fused AdamW kernel takes ``param``: it reads its shard, gradient and state as flat arrays."""
+        tensors = [_local(param), grads[param], *self._state(param, "momentum", "variance")]
+        return (
+            all(t.is_cuda and t.is_contiguous() and t.numel() == tensors[0].numel() for t in tensors)
+            and all(t.dtype == torch.float32 for t in tensors[:1] + tensors[2:])
+            and grads[param].dtype in (torch.float32, torch.bfloat16)
+        )

@@ -178,4 +178,6 @@ def _create_muon_optimizer(
         update_rms=config.update_rms,
         newton_schulz=config.newton_schulz_schedule,
         matrix_partitions=matrix_partitions,
+        # Frozen tables are in no param group
+        fused_adamw_params={p for p in ngram_table_params if p.requires_grad} if config.fused_engram_adamw else (),
     )

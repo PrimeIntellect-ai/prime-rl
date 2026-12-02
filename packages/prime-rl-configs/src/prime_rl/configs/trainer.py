@@ -463,6 +463,11 @@ class ModelConfig(BaseModelConfig):
     debug: DebugModelConfig = DebugModelConfig()
     """Debugging knobs for the model and distributed training."""
 
+    engram_fast_lookup: bool = False
+    """Look the row-sharded n-gram tables up through `FastDeduplicatingRowShardedLookup`: int32 ids (half the ids
+    all-to-all), each distinct id sent once, Triton compaction and row gather, and a deterministic, atomic-free
+    segmented sum of the repeated ids' gradients. Only acts when the tables are row-sharded (head mesh > 1 rank)."""
+
     fused_lm_head_token_chunk_size: int | Literal["disabled"] = 8192
     """Flattened token chunk size for the fused LM head. ``int >= 1`` sets the tokens per LM-head chunk explicitly; ``disabled`` uses the vanilla LM head. In SFT the fused head computes the summed cross-entropy and its gradients chunk by chunk, holding one chunk's full-vocab logits at a time."""
 
@@ -642,6 +647,11 @@ class MuonConfig(BaseOptimizerConfig):
 
     newton_schulz_schedule: Literal["default", "deepseek_v4", "polar_express", "step3p5"] = "default"
     """Coefficient schedule of the Newton-Schulz iteration that orthogonalizes the updates. ``default``: 5 quintic steps with per-step coefficients. ``deepseek_v4``: 8 steps of (3.4445, -4.7750, 2.0315), then 2 steps of (2, -1.5, 0.5) that pin the singular values at 1. ``polar_express``: 5 steps of Polar Express (arXiv 2505.16932) in bf16, with its 1.01 safety factor. ``step3p5``: 6 Polar Express steps in fp16, as in Step 3.5 Flash."""
+
+    fused_engram_adamw: bool = False
+    """Update the n-gram tables (`NGramTable`) with a single-pass Triton AdamW kernel per table instead of the
+    compiled foreach AdamW: the same math and state keys (checkpoints are interchangeable), within 1 ULP fp32 of it
+    from FMA contraction. Tables whose shards are not contiguous fp32 CUDA tensors keep the foreach AdamW."""
 
 
 class SignSGDConfig(BaseOptimizerConfig):
