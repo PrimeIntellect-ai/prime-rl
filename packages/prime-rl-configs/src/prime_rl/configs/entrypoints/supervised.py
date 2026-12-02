@@ -1,7 +1,7 @@
 import uuid
 import warnings
 from pathlib import Path
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
@@ -26,7 +26,13 @@ from prime_rl.configs.shared import (
     SupervisedLogConfig,
     WeightBroadcastConfig,
 )
-from prime_rl.utils.config import BaseConfig, build_component_config, default_output_dir, find_package_resource
+from prime_rl.utils.config import (
+    BaseConfig,
+    build_component_config,
+    default_output_dir,
+    dump_resolved_config,
+    find_package_resource,
+)
 
 
 class BaseDataConfig(BaseConfig):
@@ -266,12 +272,19 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
         return self
 
     def inference_config(self) -> InferenceConfig | None:
-        """The online-eval inference config: ``[inference]`` plus the weight transport the trainer sends with."""
+        """The online-eval inference config: ``[inference]`` plus the weight transport the trainer sends with
+        and the inference part of ``[deployment]``."""
         if self.inference is None:
             return None
-        return build_component_config(
-            InferenceConfig, self.inference, weight_broadcast={"type": self.weight_broadcast.type}
-        )
+        wired: dict[str, Any] = {"weight_broadcast": {"type": self.weight_broadcast.type}}
+        if self.deployment.type == "multi_node":
+            wired["deployment"] = {
+                "type": "multi_node",
+                "gpus_per_node": self.deployment.gpus_per_node,
+                "num_nodes": self.deployment.num_infer_nodes,
+            }
+            wired["slurm"] = dump_resolved_config(self.slurm) if self.slurm is not None else None
+        return build_component_config(InferenceConfig, self.inference, **wired)
 
     @model_validator(mode="after")
     def auto_setup_online_eval(self):
@@ -469,4 +482,10 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
                     self.slurm.template_path = templates_dir / "single_node_sft.sbatch.j2"
                 else:
                     self.slurm.template_path = templates_dir / "multi_node_sft.sbatch.j2"
+        return self
+
+    @model_validator(mode="after")
+    def validate_components(self):
+        """Build the inference config, so a config that resolves can always launch."""
+        self.inference_config()
         return self
