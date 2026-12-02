@@ -7,6 +7,7 @@ import pickle
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -135,6 +136,19 @@ def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, 
             episode.ok = False
 
 
+def _discard_handle(hook: EpisodeHook, episode: Episode) -> Callable[[], None]:
+    """Build a lightweight discard closure without pinning the Episode or its DeltaStreamer."""
+    discard_keys = getattr(hook, "discard_keys", None)
+    if callable(discard_keys):
+        keys = [
+            reference["id"]
+            for trace in episode.traces
+            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values()
+        ]
+        return lambda: discard_keys(keys)
+    return lambda: hook.discard(episode)
+
+
 class _Keeping:
     """One episode's `keep`, run off the event loop. A failed or abandoned `keep` hands
     the episode to `discard` exactly once, and only after `keep` has returned: in the
@@ -239,13 +253,13 @@ class EnvWorker:
         # The slot of each run in flight by wire request_id, so a `save` can tell which
         # run a restore point continues.
         self._slots: dict[str, RunSlot] = {}
-        # Episodes the hook kept, by run request, until their reply is sent.
-        self._kept: dict[bytes, tuple[EpisodeHook, Episode]] = {}
+        # Discard callbacks for episodes the hook kept, by run request, until their reply is sent.
+        self._kept: dict[bytes, Callable[[], None]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
         self._algorithms: dict[str, Algorithm] = {}
         self._scorer = ScoreClient(_sample_server) if _sample_server is not None else None
-        self._delivered: dict[str, tuple[float, EpisodeHook, Episode]] = {}
-        """Recently delivered kept episodes, oldest first, for a cancel that arrives late."""
+        self._delivered: dict[str, tuple[float, Callable[[], None]]] = {}
+        """Recently delivered kept episodes' discard callbacks, oldest first, for a cancel that arrives late."""
         self.ctx = zmq.asyncio.Context()
         self.frontend = self.ctx.socket(zmq.ROUTER)
         self.frontend.setsockopt(zmq.ROUTER_MANDATORY, 1)
@@ -333,7 +347,7 @@ class EnvWorker:
                         keeping.abandon()
                         raise
                     # From here, a failed or cancelled run discards what the hook kept.
-                    self._kept[request_id] = (hook, episode)
+                    self._kept[request_id] = _discard_handle(hook, episode)
                     if algorithm.scores_samples:
                         await self._score(req, algorithm, episode)
         finally:
@@ -435,12 +449,11 @@ class EnvWorker:
                     get_logger().info(f"Cancelled run on client request request_id={target}")
                 # The client dropped the reply, or will: nothing will take the arrays.
                 self._expire_delivered()
-                kept = self._kept.pop(target.encode(), None)
-                if kept is None and (late := self._delivered.pop(target, None)):
-                    kept = late[1:]
-                if kept is not None:
-                    hook, episode = kept
-                    hook.discard(episode)
+                discard = self._kept.pop(target.encode(), None)
+                if discard is None and (late := self._delivered.pop(target, None)):
+                    discard = late[1]
+                if discard is not None:
+                    discard()
                 response = CancelResponse(cancelled=running is not None)
             elif route == "save":
                 response = await self._save(SaveRequest.model_validate(raw))
@@ -477,21 +490,20 @@ class EnvWorker:
             get_logger().warning(f"Failed to send response - {type(e).__name__}: {e}")
         finally:
             # Also on a cancel (shutdown) while the reply is sending.
-            kept = self._kept.pop(request_id, None)
-            if kept is not None:
-                hook, episode = kept
+            discard = self._kept.pop(request_id, None)
+            if discard is not None:
                 if delivered:
-                    self._remember_delivered(request_id.decode(), hook, episode)
+                    self._remember_delivered(request_id.decode(), discard)
                 else:
-                    hook.discard(episode)
+                    discard()
 
-    def _remember_delivered(self, request_id: str, hook: EpisodeHook, episode: Episode) -> None:
-        self._delivered[request_id] = (time.monotonic(), hook, episode)
+    def _remember_delivered(self, request_id: str, discard: Callable[[], None]) -> None:
+        self._delivered[request_id] = (time.monotonic(), discard)
         asyncio.get_running_loop().call_later(LATE_CANCEL_SECONDS, self._expire_delivered)
 
     def _expire_delivered(self) -> None:
         now = time.monotonic()
-        for request_id, (delivered_at, _, _) in list(self._delivered.items()):
+        for request_id, (delivered_at, _) in list(self._delivered.items()):
             if now - delivered_at < LATE_CANCEL_SECONDS:
                 break
             del self._delivered[request_id]

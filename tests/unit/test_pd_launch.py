@@ -1,7 +1,13 @@
+import json
 from pathlib import Path
 
+import pytest
+
 from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.router import RouterEntrypointConfig
 from prime_rl.entrypoints.inference import write_slurm_script
+from prime_rl.entrypoints.router import router_command
+from prime_rl.utils.config import cli
 
 BREAKABLE_OFF = "export VLLM_USE_BREAKABLE_CUDAGRAPH=0"
 
@@ -20,3 +26,92 @@ def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughpu
     assert BREAKABLE_OFF in _script(tmp_path, {})
     assert BREAKABLE_OFF in _script(tmp_path, {"all2all_backend": "deepep_high_throughput"})
     assert BREAKABLE_OFF not in _script(tmp_path, {"all2all_backend": "flashinfer_nvlink_one_sided"})
+
+
+def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
+    pd_config = tmp_path / "inference-pd.json"
+    pd_config.write_text(
+        json.dumps(
+            {
+                "vllm": {"tensor_parallel_size": 1, "data_parallel_size": 8, "data_parallel_size_local": 8},
+                "router": {
+                    "type": "vllm-router",
+                    "policy": "consistent_hash",
+                    "request_timeout_secs": 900,
+                    "pd_turn_retries": 3,
+                },
+                "deployment": {
+                    "type": "disaggregated",
+                    "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480},
+                },
+                "use_pd_kv_transfer": True,
+            }
+        )
+    )
+    parsed = cli(
+        RouterEntrypointConfig,
+        args=[
+            "@",
+            pd_config.as_posix(),
+            "--server.host",
+            "0.0.0.0",
+            "--server.port",
+            "8000",
+            "--prefill-urls",
+            "http://p0:8100",
+            "http://p1:8100",
+            "--decode-urls",
+            "http://d0:8200",
+        ],
+    )
+    assert router_command(parsed) == [
+        "vllm-router",
+        "--policy",
+        "consistent_hash",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--request-id-headers",
+        "x-session-id",
+        "--request-timeout-secs",
+        "900",
+        "--worker-startup-timeout-secs",
+        "4200",
+        "--worker-startup-check-interval",
+        "1",
+        "--vllm-pd-disaggregation",
+        "--prefill",
+        "http://p0:8100",
+        "--prefill",
+        "http://p1:8100",
+        "--decode",
+        "http://d0:8200",
+        "--intra-node-data-parallel-size",
+        "8",
+        "--pd-turn-retries",
+        "3",
+        "--pd-bidirectional-kv",
+        "--pd-bidirectional-ttl-secs",
+        "450",
+    ]
+
+    dp1 = RouterEntrypointConfig(
+        router=None,
+        vllm={"tensor_parallel_size": 8, "data_parallel_size": 1, "data_parallel_size_local": 1},
+        prefill_urls=["http://p0:8100"],
+        decode_urls=["http://d0:8200"],
+    )
+    cmd = router_command(dp1)
+    assert "--intra-node-data-parallel-size" not in cmd
+    assert cmd[cmd.index("--policy") + 1] == "sticky_least_loaded"
+    assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
+
+    with pytest.raises(ValueError, match="llm-d"):
+        router_command(
+            RouterEntrypointConfig(
+                router={"type": "llm-d"},
+                prefill_urls=["http://p0:8100"],
+                decode_urls=["http://d0:8200"],
+            )
+        )

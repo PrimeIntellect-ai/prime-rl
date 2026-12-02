@@ -538,11 +538,19 @@ class PayloadHook:
             raise
 
     def discard(self, episode: vf.Episode) -> None:
+        self.discard_keys(
+            [
+                reference["id"]
+                for trace in episode.traces
+                for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values()
+            ]
+        )
+
+    def discard_keys(self, keys: Iterable[str]) -> None:
         if self._server is None:
             return
-        for trace in episode.traces:
-            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values():
-                self.server.delete(reference["id"])
+        for key in keys:
+            self.server.delete(key)
 
 
 def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
@@ -858,16 +866,29 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
     that could not be fetched: every data rank must reach the step's next collective."""
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
     bodies = dict(zip(urls, pool.map(_fetch, urls)))
-    built = [
+    built: list[list[TrainingSample | None]] = [
         [
             build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
             for ref in plan.samples
         ]
         for plan in plans
     ]
-    donors = [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
+    # Release raw SampleBody dicts now that each sample holds only its sliced views/refs.
+    bodies.clear()
+    has_missing_mm = any(
+        ref.images and sample is None
+        for plan, samples in zip(plans, built, strict=True)
+        for ref, sample in zip(plan.samples, samples, strict=True)
+    )
+    donors = (
+        [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
+        if has_missing_mm
+        else []
+    )
     result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
-    for index, (plan, samples) in enumerate(zip(plans, built, strict=True)):
+    for index, plan in enumerate(plans):
+        samples = built[index]
+        built[index] = []
         if any(sample is None for sample in samples):
             result.failed.append(index)
             token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])

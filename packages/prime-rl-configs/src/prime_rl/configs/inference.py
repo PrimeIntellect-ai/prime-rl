@@ -734,14 +734,33 @@ class InferenceConfig(BaseConfig):
         return {role: self.kv_cache_offload if offload == "inherit" else offload for role, offload in overrides.items()}
 
     def for_pd_role(self, role: Literal["prefill", "decode"]) -> "InferenceConfig":
-        """Engine config for one role of a disaggregated deployment: the role's KV cache offload, and HiSparse on decode only."""
-        assert self.deployment.type == "disaggregated"
+        """Self-contained engine config for one disaggregated role."""
+        assert isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig)
         config = self.model_copy(deep=True)
         config.kv_cache_offload = self.kv_cache_offload_by_role[role]
         if role == "prefill":
+            config.server.port = self.deployment.prefill_port
             config.hisparse = None
             if self.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
                 config.kv_load_failure_policy = "recompute"
+            role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
+            role_vllm.update(self.deployment.prefill_vllm_overrides)
+            role_env: dict[str, str] = {}
+            if prefill_uses_deepep_high_throughput(self.deployment.prefill_vllm_overrides):
+                role_env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
+            role_env.update(self.deployment.prefill_env_vars)
+        else:
+            config.server.port = self.deployment.decode_port
+            role_vllm = {
+                "all2all_backend": "deepep_low_latency",
+                "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
+            }
+            role_vllm.update(self.deployment.decode_vllm_overrides)
+            role_env = dict(self.deployment.decode_env_vars)
+
+        for key, value in role_vllm.items():
+            setattr(config.vllm, key.replace("-", "_"), value)
+        config.env_vars = {**config.env_vars, **role_env}
         return config
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
@@ -870,6 +889,11 @@ class InferenceConfig(BaseConfig):
             namespace.kv_transfer_config = kv_transfer_config
 
         return namespace
+
+
+def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
+    """vLLM cannot capture DeepEP high-throughput dispatch in a breakable CUDA graph."""
+    return overrides.get("all2all_backend", "deepep_high_throughput") == "deepep_high_throughput"
 
 
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import dataclasses
 import gc
 import json
@@ -217,7 +216,13 @@ def build_state(progress: Progress, train_source: TrainSource, config_state: dic
     """A snapshot of the orchestrator's checkpointed state, independent of later changes.
     ``config_state`` holds the launch config (``base``), the config that applies from the
     resume step on (``applied``) and its ``revision``, all dumped to JSON-ready dicts."""
-    return copy.deepcopy({"progress": progress, "train_source": train_source.state_dict(), "config": config_state})
+    # `train_source.state_dict()` and `config_state` already return fresh containers; avoid
+    # deep-copying O(taskset) sampler count dicts on the event loop.
+    return {
+        "progress": dataclasses.replace(progress),
+        "train_source": train_source.state_dict(),
+        "config": dict(config_state),
+    }
 
 
 async def wait_for_writer(pid: int, timeout: float = WRITER_TIMEOUT_SECONDS) -> float:

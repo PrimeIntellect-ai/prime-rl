@@ -42,9 +42,8 @@ Namespaces are one honking great idea -- let's do more of those!
 
 Each config folder has one audience. Put a new TOML in the folder that matches its audience:
 
-- `examples/`: onboarding. End-to-end walkthroughs on 1-8 GPUs, each with a README (`basic/` for the eval → SFT → RL loop, `extra/` for the rest).
-- `recipes/`: configs for frontier models, one folder per model (`recipes/<model>/`). An RL recipe composes `<model>/rl.toml` (model settings), `<model>/gpu/rl/<hw>.toml` (compute) and `recipes/data/rl/<domain>.toml` (data). An SFT recipe composes `<model>/sft.toml` (model settings), `<model>/gpu/sft/<hw>.toml` (compute) and `recipes/data/sft/<domain>.toml` (data). An inference recipe composes `<model>/infer.toml` (model settings) and `<model>/gpu/infer/<hw>.toml` (compute). Do not add self-contained configs. When you add a model or an overlay, also update the recipes table in `README.md` and the coverage grid in `recipes/README.md`. Follow the design rules in `recipes/README.md`: minimal, balanced compute overlays (fewest nodes that fit, about 1:1 trainer and inference step time, scale up with replicas), one model per family and size, tested optimizers (Muon for models pretrained with Muon), and 256k context.
-- `dev/`: internal smoke configs for developing the framework (`algo/`, `fake/`, `eval/`). They may drift.
+- `recipes/`: configs for frontier models, one folder per model (`recipes/<model>/`). An RL recipe composes `<model>/rl.toml` (model settings), `<model>/gpu/rl/<hw>.toml` (compute) and `recipes/data/rl/<domain>.toml` (data). An SFT recipe composes `<model>/sft.toml` (model settings), `<model>/gpu/sft/<hw>.toml` (compute) and `recipes/data/sft/<domain>.toml` (data). An inference recipe composes `<model>/infer.toml` (model settings) and `<model>/gpu/infer/<hw>.toml` (compute). Do not add self-contained configs. When you add a model or an overlay, also update the Models & Recipes table in `README.md` and the coverage grid in `recipes/README.md`. Follow the design rules in `recipes/README.md`: minimal, balanced compute overlays (fewest nodes that fit, about 1:1 trainer and inference step time, scale up with replicas), one model per family and size, tested optimizers (Muon for models pretrained with Muon), and 256k context.
+- `dev/`: internal configs for developing the framework: smokes (`algo/`, `setup/`, `eval/`) and small environment runs on 1-8 GPUs under `examples/`, one folder per environment (e.g. `examples/reverse-text/`). They may drift.
 - `tests/integration/configs/` and `tests/regression/configs/`: configs that CI runs. Put a config here only if a test uses it.
 
 ## Docs
@@ -63,6 +62,14 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 
 - **Conservative test additions**: don't add new tests unless the user explicitly asks for them or it's clearly necessary. Editing existing tests is fine, but adding new test files or test functions should be the exception, not the default.
 - **Test what matters**: only test code with clear, isolated logic — pure functions, abstract base classes, data transformations, well-defined algorithms. Don't test runtime-level code, framework glue, or anything that requires extensive mocking/patching just to get a test to pass. If you need to patch everything out to make it testable, it's probably not worth testing.
+
+## Kubernetes and external orchestrators
+
+`prime-rl` owns run config resolution and process launch; external orchestrators (such as `prime-factory-operator`) only materialize infrastructure.
+
+- Put role-specific vLLM flags, parallelism, kernel workarounds, role env vars, and router/transport settings in `prime-rl-configs` (`for_pd_role`, `dump_rl_components`, `dump_pd_components`), never only in SLURM templates.
+- Ship `[project.scripts]` entrypoints (like `router`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
+- Keep orchestrator helpers (like `resolve_client_roles`) compatible with both SLURM per-rank external LB and Kubernetes per-pod internal DP.
 
 ## Git
 

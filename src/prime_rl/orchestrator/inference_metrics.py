@@ -130,18 +130,34 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
     return engines
 
 
+def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
+    """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
+    if roles is None:
+        return [None] * num_clients
+    if len(roles) == num_clients:
+        return list(roles)
+    if num_clients > 0 and len(roles) % num_clients == 0:
+        stride = len(roles) // num_clients
+        collapsed: list[str | None] = []
+        for start in range(0, len(roles), stride):
+            chunk = roles[start : start + stride]
+            if not all(role == chunk[0] for role in chunk):
+                break
+            collapsed.append(chunk[0])
+        else:
+            return collapsed
+    raise ValueError(f"Got {len(roles)} inference metric role(s) for {num_clients} admin client(s)")
+
+
 def build_metrics_endpoints(
     admin_clients: list[AsyncClient], roles: list[str | None] | None = None
 ) -> list[MetricsEndpoint]:
     """Attach optional P/D roles and stable display names to admin clients."""
-    if roles is None:
-        roles = [None] * len(admin_clients)
-    if len(roles) != len(admin_clients):
-        raise ValueError(f"Got {len(roles)} inference metric role(s) for {len(admin_clients)} admin client(s)")
+    resolved_roles = resolve_client_roles(len(admin_clients), roles)
 
     endpoints: list[MetricsEndpoint] = []
     counts: dict[str, int] = {}
-    for client, role in zip(admin_clients, roles):
+    for client, role in zip(admin_clients, resolved_roles):
         if role is not None and role not in PD_ROLES:
             raise ValueError(f"Unsupported inference metrics role: {role}")
         prefix = role or "server"

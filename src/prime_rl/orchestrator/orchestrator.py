@@ -207,6 +207,7 @@ class Orchestrator:
         # complete (None until its writer is forked).
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
+        self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
@@ -297,7 +298,9 @@ class Orchestrator:
 
         config_dir = get_config_dir(config.output_dir)
         if config.resume is not None and config.resume.dir is None:
-            await reap_previous_sandbox_pools(config_dir)
+            # In the background: the reap only touches earlier attempts' pools, nothing below
+            # waits on it, and after a crash with many rollouts in flight it can take minutes.
+            self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
         self.train_envs = TrainEnvs(
             config.train.source,
             config.env_addresses,
@@ -1574,6 +1577,10 @@ class Orchestrator:
             if self.lag_task is not None:
                 await safe_cancel(self.lag_task)
                 self.lag_task = None
+            if self.reap_task is not None:
+                # Unreaped markers stay, so the next resume reaps them.
+                await safe_cancel(self.reap_task)
+                self.reap_task = None
             for task in self.component_tasks:
                 await safe_cancel(task)
             self.component_tasks.clear()
