@@ -253,13 +253,7 @@ The repo ships TOMLs in two places:
 - [`recipes/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes) — frontier-model configs, one folder per model.
 - [`dev/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev) — configs for developing the framework: smokes and small environment runs such as [`reverse-text/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/dev/examples/reverse-text). They may drift.
 
-Recipes:
-
-- [**GLM-4.5-Air**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) — `GLM-4.5-Air` RL at 128k.
-- [**Nemotron-3.5-Super**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — `Nemotron-3.5-Super-120B` hybrid-Mamba MoE RL at 256k context.
-- [**MiniMax-M2.5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/minimax-m2.5) — `MiniMax-M2.5` RL at 128k.
-- [**INTELLECT-3.1**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/intellect-3.1) — the INTELLECT-3.1 model and the compute layout of its training run.
-- [**High-throughput GLM-5**](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale `GLM-5`/`GLM-5.3` inference with P/D disaggregation and FP8.
+The [Models & Recipes](https://github.com/PrimeIntellect-ai/prime-rl#models--recipes) table lists every recipe, and the [recipes README](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes) explains how to compose and launch one.
 
 ### Worked Example: Compose, Override, Dry-Run
 
