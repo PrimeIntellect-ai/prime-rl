@@ -127,10 +127,11 @@ def write_eval_subconfigs(config: SupervisedTrainerConfig, config_dir: Path, str
     """Write the inference, online-eval, and env-worker-pool configs for online evals."""
     config_dir.mkdir(parents=True, exist_ok=True)
 
-    if config.inference is not None:
+    inference = config.inference_config()
+    if inference is not None:
         # Exclude launcher-only fields that are not needed by the vLLM server
         exclude_inference = {"deployment", "slurm", "output_dir", "dry_run"}
-        inference_dict = dump_resolved_config(config.inference, exclude=exclude_inference)
+        inference_dict = dump_resolved_config(inference, exclude=exclude_inference)
         if strip_router:
             # Per-rank processes run `engine`; the sbatch starts the single global router.
             inference_dict = keep_engine_fields(inference_dict)

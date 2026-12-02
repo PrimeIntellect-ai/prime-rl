@@ -468,8 +468,8 @@ def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
     return overrides.get("all2all_backend", "deepep_high_throughput") == "deepep_high_throughput"
 
 
-class EngineConfig(ComponentConfig):
-    """Config of one inference engine process: a vLLM server without a router."""
+class EngineSection(BaseConfig):
+    """The settings of one inference engine that a user writes: a vLLM server without a router."""
 
     server: ServerConfig = ServerConfig()
 
@@ -485,22 +485,11 @@ class EngineConfig(ComponentConfig):
     use_deep_gemm: bool = False
     """Enable vLLM DeepGEMM FP8 kernels ``VLLM_USE_DEEP_GEMM=1``. Only works with block-wise FP8 quantization (e.g. GLM-5-FP8)."""
 
-    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
-
     kv_cache_offload: KVCacheOffloadConfig | None = None
     """KV cache offload for inference workers, as composable CPU/disk tiers. Discriminated on ``type``: ``native`` (vLLM ``OffloadingConnector``/``TieringOffloadingSpec``, self-contained) or ``mooncake`` (per-node Mooncake distributed store). Disaggregated P/D combines the chosen connector with NIXL through ``MultiConnector``."""
 
     hisparse: HiSparseConfig | None = None
     """Enable vLLM HiSparse (experimental). Under disaggregated P/D it applies to decode instances only, and decode must not offload KV (``deployment.decode_kv_cache_offload = None``). vLLM checks its requirements at startup (a DSA model, no pipeline or decode context parallelism)."""
-
-    use_pd_kv_transfer: bool = False
-    """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
-
-    pd_decode_blocks_ttl_s: int | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
-    pd_spill_to_store: SpillToStoreConfig | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
-    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
 
     kv_load_failure_policy: Literal["recompute", "fail"] | None = None
     """What vLLM does when a KV load from another instance fails or is declined (``kv_transfer_config.kv_load_failure_policy``): ``recompute`` computes the missing tokens locally, ``fail`` ends the request with an error. None keeps vLLM's default (``fail``). Under bidirectional P/D, prefill defaults to ``recompute``: it declines reading decode blocks that are about to expire, and that turn should then prefill locally instead of failing."""
@@ -553,6 +542,21 @@ class EngineConfig(ComponentConfig):
     def vllm_overrides(self) -> list[dict[str, Any]]:
         """The untyped vLLM arguments of each engine this config starts."""
         return [self.vllm.model_extra or {}]
+
+
+class EngineConfig(EngineSection, ComponentConfig):
+    """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
+
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+
+    use_pd_kv_transfer: bool = False
+    """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
+
+    pd_decode_blocks_ttl_s: int | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
+    pd_spill_to_store: SpillToStoreConfig | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
+    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
@@ -717,7 +721,7 @@ def reject_explicit_data_parallel_size(vllm: VllmConfig, num_infer_gpus: int) ->
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")
 
 
-def setup_dummy_load(engine: EngineConfig, dummy: bool) -> None:
+def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
     """With ``dummy``, the server starts with placeholder weights (``load_format = "dummy"``), which the trainer's
     startup broadcast replaces, unless ``load_format`` is set explicitly. That is the case when the trainer's weights
     are not HF weights stored at ``model.name``: a ``scratch`` init, known from the config, or a checkpoint step

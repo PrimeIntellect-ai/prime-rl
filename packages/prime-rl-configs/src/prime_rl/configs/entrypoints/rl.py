@@ -5,13 +5,17 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
 from prime_rl.configs.components.engine import (
     reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
-from prime_rl.configs.components.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
+from prime_rl.configs.components.orchestrator import (
+    OrchestratorConfig,
+    OrchestratorSection,
+    SpeculativeDecodingConfig,
+    TrainSamplingConfig,
+)
 from prime_rl.configs.components.trainer import (
     InitConfig,
     NVFP4MoEComputeConfig,
@@ -20,7 +24,7 @@ from prime_rl.configs.components.trainer import (
     TrainerConfig,
 )
 from prime_rl.configs.entrypoints.base import EntrypointConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
@@ -35,7 +39,13 @@ from prime_rl.configs.shared import (
     WeightBroadcastConfig,
     ZMQTransportConfig,
 )
-from prime_rl.utils.config import BaseConfig, default_output_dir, find_package_resource
+from prime_rl.utils.config import (
+    BaseConfig,
+    build_component_config,
+    default_output_dir,
+    dump_resolved_config,
+    find_package_resource,
+)
 from prime_rl.utils.validation import propagate_shared_fields
 
 
@@ -171,9 +181,9 @@ class RLConfig(EntrypointConfig):
 
     trainer: TrainerConfig
 
-    orchestrator: OrchestratorConfig
+    orchestrator: OrchestratorSection
 
-    inference: InferenceConfig | None = None
+    inference: InferenceSection | None = None
     """Inference server configuration. If None, the rl entrypoint will not start an inference server (useful for manually started servers)."""
 
     @model_validator(mode="after")
@@ -210,6 +220,30 @@ class RLConfig(EntrypointConfig):
     def run_dir(self) -> Path:
         assert self.run.dir is not None  # resolved at construction
         return self.output_dir / self.run.dir
+
+    @property
+    def env_worker_pool_replicas(self) -> int | None:
+        """Multi-node runs start one replica of each env worker pool per inference node."""
+        if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
+            return self.deployment.total_infer_nodes
+        return None
+
+    def orchestrator_config(self) -> OrchestratorConfig:
+        """The orchestrator process's config: ``[orchestrator]`` plus the fields the launcher fills."""
+        return build_component_config(
+            OrchestratorConfig, self.orchestrator, env_worker_pool_replicas=self.env_worker_pool_replicas
+        )
+
+    def inference_config(self) -> InferenceConfig | None:
+        """The inference config: ``[inference]`` plus the fields the launcher fills."""
+        if self.inference is None:
+            return None
+        return build_component_config(
+            InferenceConfig,
+            self.inference,
+            weight_broadcast={"type": self.weight_broadcast.type},
+            slurm=dump_resolved_config(self.slurm) if self.slurm is not None else None,
+        )
 
     def _resolve_run_name(self) -> None:
         """Fill the auto-generated run name and directory (idempotent — called by every
@@ -503,16 +537,6 @@ class RLConfig(EntrypointConfig):
         self.orchestrator = self.orchestrator.model_copy(
             update={"weight_broadcast": self.weight_broadcast.model_copy()}
         )
-        if self.inference is not None:
-            if (
-                "weight_broadcast" in self.inference.model_fields_set
-                and self.inference.weight_broadcast.type != self.weight_broadcast.type
-            ):
-                raise ValueError(
-                    "inference.weight_broadcast conflicts with the shared weight_broadcast. Under the rl "
-                    "entrypoint it is copied from [weight_broadcast]; set that instead."
-                )
-            self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
         return self
 
     @model_validator(mode="after")
@@ -727,13 +751,7 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_deployment(self):
-        env_worker_pool_replicas = self.orchestrator.env_worker_pool_replicas
         if self.deployment.type == "single_node":  # single-node
-            if env_worker_pool_replicas is not None:
-                raise ValueError(
-                    "orchestrator.env_worker_pool_replicas needs a multi-node deployment: the local launcher starts "
-                    "one env worker pool per source."
-                )
             # fill up inference capacity with dp ranks
             if self.inference is not None:
                 num_infer_gpus = self.deployment.num_infer_gpus
@@ -756,15 +774,6 @@ class RLConfig(EntrypointConfig):
                     self.orchestrator.weight_broadcast.inference_world_size = world_size
 
         elif self.deployment.type == "multi_node":  # multi-node
-            if self.deployment.total_infer_nodes > 0:
-                if env_worker_pool_replicas not in (None, self.deployment.total_infer_nodes):
-                    raise ValueError(
-                        f"orchestrator.env_worker_pool_replicas ({env_worker_pool_replicas}) must equal the number "
-                        f"of inference nodes ({self.deployment.total_infer_nodes}): the launcher starts one replica "
-                        "per inference node. Remove it to inherit it."
-                    )
-                env_worker_pool_replicas = self.deployment.total_infer_nodes
-
             if (
                 self.inference is not None
                 and self.inference.vllm.enable_expert_parallel
@@ -833,7 +842,6 @@ class RLConfig(EntrypointConfig):
                 assert self.orchestrator.weight_broadcast.type in ("nccl", "modelexpress")
                 self.orchestrator.weight_broadcast.inference_world_size = total_infer_workers
 
-        self.orchestrator = self.orchestrator.model_copy(update={"env_worker_pool_replicas": env_worker_pool_replicas})
         return self
 
     @model_validator(mode="after")
