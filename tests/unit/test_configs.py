@@ -1788,6 +1788,15 @@ def test_dump_rl_components_preserves_router_and_disaggregated_deployment():
     assert components["inference"]["deployment"]["type"] == "disaggregated"
 
 
+def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
+    monkeypatch.delenv("PRL_DEFAULT_MOE_BACKEND", raising=False)
+    assert not hasattr(InferenceConfig().to_namespace(), "moe_backend")
+
+    monkeypatch.setenv("PRL_DEFAULT_MOE_BACKEND", "triton")
+    assert InferenceConfig().to_namespace().moe_backend == "triton"
+    assert InferenceConfig(vllm={"moe_backend": "flashinfer_trtllm"}).to_namespace().moe_backend == "flashinfer_trtllm"
+
+
 CUSTOM_RENDERER_SOURCE = """
 from typing import Literal
 
