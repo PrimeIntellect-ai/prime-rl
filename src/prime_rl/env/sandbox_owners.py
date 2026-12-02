@@ -66,7 +66,16 @@ async def _reap(config_dir: Path) -> None:
     t0 = time.perf_counter()
     gate = asyncio.Semaphore(REAP_CONCURRENCY)
     async with AsyncSandboxClient() as client:
-        counts = await asyncio.gather(*(_reap_marker(client, marker, gate) for marker in markers))
+        # One marker's error must not close the client under the other reaps still in flight.
+        results = await asyncio.gather(
+            *(_reap_marker(client, marker, gate) for marker in markers), return_exceptions=True
+        )
+    counts = []
+    for marker, result in zip(markers, results):
+        if isinstance(result, BaseException):
+            get_logger().warning(f"Failed to reap the sandboxes of {marker} - {result!r}")
+            result = None
+        counts.append(result)
     get_logger().info(
         f"Reaped {sum(1 for n in counts if n is not None)}/{len(markers)} sandbox pools of earlier attempts "
         f"({sum(n or 0 for n in counts)} sandboxes) in {time.perf_counter() - t0:.0f}s"
