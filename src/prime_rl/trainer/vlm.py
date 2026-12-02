@@ -7,7 +7,7 @@ from io import BytesIO
 import torch.nn as nn
 from PIL import Image
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer import ModelConfig
 from prime_rl.utils.logger import get_logger
 
 

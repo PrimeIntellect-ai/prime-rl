@@ -45,7 +45,7 @@ from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     ActivationOffloadingConfig,
     AdamWConfig,
     CheckpointConfig,

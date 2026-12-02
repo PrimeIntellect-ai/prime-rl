@@ -1,7 +1,9 @@
+import ast
 import importlib
 import json
 import re
 import sys
+import tomllib
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -18,10 +20,10 @@ from prime_rl.configs.algorithm import (
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
 )
-from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
-from prime_rl.configs.inference import InferenceConfig
-from prime_rl.configs.orchestrator import (
+from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import (
     EvalSourcesConfig,
     OrchestratorConfig,
     RLOnlineEvalConfig,
@@ -29,14 +31,18 @@ from prime_rl.configs.orchestrator import (
     TrainConfig,
     TrainSourceConfig,
 )
-from prime_rl.configs.orchestrator import (
+from prime_rl.configs.components.orchestrator import (
     ModelConfig as OrchestratorModelConfig,
 )
-from prime_rl.configs.pretrain import PretrainConfig, PretrainDataConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig, SFTDataConfig
-from prime_rl.configs.trainer import ModelConfig as TrainerModelConfig
-from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.configs.components.router import RouterConfig
+from prime_rl.configs.components.trainer import ModelConfig as TrainerModelConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig, PretrainDataConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig, SFTDataConfig
 from prime_rl.utils.config import MODES, BaseConfig, check_mode, cli, dump_resolved_config
 
 # All config config classes
@@ -63,7 +69,7 @@ def get_config_files() -> list[Path]:
     return [path for root in roots for path in root.rglob("*.toml")]
 
 
-ENTRYPOINT_CONFIGS = {
+SCRIPT_CONFIGS = {
     "rl": RLConfig,
     "trainer": TrainerConfig,
     "sft": SFTConfig,
@@ -72,6 +78,7 @@ ENTRYPOINT_CONFIGS = {
     "inference": InferenceConfig,
     "env-worker-pool": EnvWorkerPoolConfig,
     "eval": EvalConfig,
+    "router": RouterConfig,
 }
 
 # A launch command in a config's comments, e.g. `#   uv run rl @ base.toml @ overlay.toml --max-steps 5`.
@@ -125,11 +132,35 @@ def test_load_configs(config_file: Path):
 )
 def test_launch_commands(entrypoint: str, stack: list[Path]):
     """Tests that each launch command documented in a config file parses with its entrypoint's config class."""
-    assert entrypoint in ENTRYPOINT_CONFIGS, f"Unknown entrypoint `{entrypoint}`"
+    assert entrypoint in SCRIPT_CONFIGS, f"Unknown entrypoint `{entrypoint}`"
     missing = [path for path in stack if not path.is_file()]
     assert not missing, f"Launch command references missing files: {missing}"
     args = [arg for path in stack for arg in ("@", path.as_posix())]
-    cli(ENTRYPOINT_CONFIGS[entrypoint], args=args)
+    cli(SCRIPT_CONFIGS[entrypoint], args=args)
+
+
+def test_config_layout():
+    """Each public script parses an entrypoint config and each component script a component config, each kept in
+    its own package; components and blocks never import entrypoint configs."""
+    scripts = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]
+    assert scripts.keys() - SCRIPT_CONFIGS.keys() == {"launch", "dashboard"}
+    for script, config_cls in SCRIPT_CONFIGS.items():
+        module = scripts[script].split(":")[0]
+        kind = "entrypoints" if issubclass(config_cls, EntrypointConfig) else "components"
+        assert issubclass(config_cls, (EntrypointConfig, ComponentConfig)), f"{config_cls.__name__} has no marker"
+        assert module.startswith(f"prime_rl.{kind}."), f"`{script}` runs {module}, not from prime_rl.{kind}"
+        assert config_cls.__module__.startswith(f"prime_rl.configs.{kind}."), config_cls.__module__
+        source = Path("src", *module.split(".")).with_suffix(".py").read_text()
+        assert f"cli({config_cls.__name__})" in source, f"`{script}` does not parse {config_cls.__name__}"
+
+    configs_dir = Path("packages/prime-rl-configs/src/prime_rl/configs")
+    for path in configs_dir.rglob("*.py"):
+        forbidden = {"entrypoints": (), "components": ("prime_rl.configs.entrypoints",)}.get(
+            path.parent.name, ("prime_rl.configs.entrypoints", "prime_rl.configs.components")
+        )
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(forbidden):
+                raise AssertionError(f"{path} imports {node.module}")
 
 
 class NestedConfig(BaseConfig):

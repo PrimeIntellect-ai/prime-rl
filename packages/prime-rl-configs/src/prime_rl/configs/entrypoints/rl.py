@@ -5,10 +5,18 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
+from prime_rl.configs.components.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
+from prime_rl.configs.components.trainer import (
+    InitConfig,
+    NVFP4MoEComputeConfig,
+    RemoteCheckpointConfig,
+    TokenizerConfig,
+    TrainerConfig,
+)
+from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig, setup_dummy_load
 from prime_rl.configs.inference import WeightBroadcastConfig as InferenceWeightBroadcastConfig
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
     BaseSingleNodeDeploymentConfig,
@@ -21,13 +29,6 @@ from prime_rl.configs.shared import (
     VLMConfig,
     WeightBroadcastConfig,
     ZMQTransportConfig,
-)
-from prime_rl.configs.trainer import (
-    InitConfig,
-    NVFP4MoEComputeConfig,
-    RemoteCheckpointConfig,
-    TokenizerConfig,
-    TrainerConfig,
 )
 from prime_rl.utils.config import BaseConfig, default_output_dir, find_package_resource
 from prime_rl.utils.validation import propagate_shared_fields
@@ -158,7 +159,7 @@ DeploymentConfig: TypeAlias = Annotated[
 ]
 
 
-class RLConfig(BaseConfig):
+class RLConfig(EntrypointConfig):
     mode: Literal["rl"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run rl`` accepts only
     "rl" (or no mode)."""

@@ -10,7 +10,7 @@ from prime_rl.orchestrator.credit import advantage_values
 from prime_rl.orchestrator.curriculum.gates.base import AdmissionGate
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import AdvRangeGateConfig
+    from prime_rl.configs.components.orchestrator import AdvRangeGateConfig
     from prime_rl.env.heads import EpisodeHead
 
 

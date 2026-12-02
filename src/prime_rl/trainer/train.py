@@ -21,9 +21,9 @@ from prime_rl.utils.pathing import (
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
 )
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.sft import SFTConfig
-from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
+from prime_rl.configs.components.trainer import CheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state

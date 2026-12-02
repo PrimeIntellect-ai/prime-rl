@@ -17,7 +17,7 @@ import json
 import os
 
 from prime_rl import monitors
-from prime_rl.configs.eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.shared import FileSystemWeightBroadcastConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from prime_rl.configs.diff import ConfigChange
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import OrchestratorConfig
+    from prime_rl.configs.components.orchestrator import OrchestratorConfig
 
 ActionState = Literal["pending", "accepted", "committed", "applied"]
 """A pause or checkpoint goes pending -> accepted -> committed, a config update pending -> applied."""

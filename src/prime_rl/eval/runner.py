@@ -23,7 +23,8 @@ from pathlib import Path
 import verifiers.v1 as vf
 
 from prime_rl import monitors
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
 from prime_rl.eval.control import create_app

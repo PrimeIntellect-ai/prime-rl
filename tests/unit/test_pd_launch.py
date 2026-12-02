@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from prime_rl.configs.inference import InferenceConfig
-from prime_rl.configs.router import RouterEntrypointConfig
+from prime_rl.components.router import router_command
+from prime_rl.configs.components.router import RouterConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
-from prime_rl.entrypoints.router import router_command
 from prime_rl.utils.config import cli
 
 BREAKABLE_OFF = "export VLLM_USE_BREAKABLE_CUDAGRAPH=0"
@@ -49,7 +49,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         )
     )
     parsed = cli(
-        RouterEntrypointConfig,
+        RouterConfig,
         args=[
             "@",
             pd_config.as_posix(),
@@ -96,7 +96,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         "450",
     ]
 
-    dp1 = RouterEntrypointConfig(
+    dp1 = RouterConfig(
         router=None,
         vllm={"tensor_parallel_size": 8, "data_parallel_size": 1, "data_parallel_size_local": 1},
         prefill_urls=["http://p0:8100"],
@@ -109,7 +109,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
 
     with pytest.raises(ValueError, match="llm-d"):
         router_command(
-            RouterEntrypointConfig(
+            RouterConfig(
                 router={"type": "llm-d"},
                 prefill_urls=["http://p0:8100"],
                 decode_urls=["http://d0:8200"],

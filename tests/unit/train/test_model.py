@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.trainer import AttnImplementation, DebugModelConfig, ModelConfig
+from prime_rl.configs.components.trainer import AttnImplementation, DebugModelConfig, ModelConfig
 from prime_rl.trainer.model import get_model, load_dcp_from_hf
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.utils import get_free_port

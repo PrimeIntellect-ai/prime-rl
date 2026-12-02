@@ -10,7 +10,7 @@ from torch.distributed.checkpoint import load as dcp_load
 from torch.distributed.checkpoint import save as dcp_save
 from torch.optim import Optimizer
 
-from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer import CheckpointConfig
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress
 from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer

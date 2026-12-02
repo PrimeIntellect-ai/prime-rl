@@ -56,7 +56,7 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
 
     import zmq
 
-    from prime_rl.configs.env_worker_pool import StaticPoolConfig
+    from prime_rl.configs.components.env_worker_pool import StaticPoolConfig
     from prime_rl.env.pool import EnvWorkerPool
 
     pool = EnvWorkerPool(StaticPoolConfig(num_workers=2), "tcp://127.0.0.1:0", {}, None, None)

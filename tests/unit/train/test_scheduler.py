@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
     LinearSchedulerConfig,

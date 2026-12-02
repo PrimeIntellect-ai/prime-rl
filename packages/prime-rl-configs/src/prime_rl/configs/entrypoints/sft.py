@@ -4,7 +4,8 @@ from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, DefaultRendererConfig, RendererConfig
 from renderers.base import MODEL_RENDERER_MAP
 
-from prime_rl.configs.supervised import (
+from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.entrypoints.supervised import (
     BaseDataConfig,
     BaseSourceConfig,
     BaseValConfig,
@@ -126,7 +127,7 @@ class SFTValConfig(BaseValConfig):
         return self
 
 
-class SFTConfig(SupervisedTrainerConfig):
+class SFTConfig(SupervisedTrainerConfig, EntrypointConfig):
     mode: Literal["sft"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run sft`` accepts only
     "sft" (or no mode)."""

@@ -13,8 +13,10 @@ from prime_rl.configs.algorithm import (
     AlgoConfig,
     GRPOAlgoConfig,
 )
+from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.components.env_worker_pool import ServeConfig
+from prime_rl.configs.components.trainer import TokenizerConfig
 from prime_rl.configs.diff import Frozen, Live
-from prime_rl.configs.env_worker_pool import ServeConfig
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
@@ -30,7 +32,6 @@ from prime_rl.configs.shared import (
     WeightBroadcastConfig,
     ZMQTransportConfig,
 )
-from prime_rl.configs.trainer import TokenizerConfig
 from prime_rl.utils.config import BaseConfig, default_output_dir
 
 
@@ -497,7 +498,7 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
-class OrchestratorConfig(BaseConfig):
+class OrchestratorConfig(ComponentConfig):
     model: ModelConfig = ModelConfig()
     """The model being trained: its model fields plus the client of the live
     vLLM deployment (``[orchestrator.model] name = ...`` with

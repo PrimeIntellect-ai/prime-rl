@@ -10,8 +10,8 @@ from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
 
 if TYPE_CHECKING:
-    from prime_rl.configs.inference import InferenceConfig
-    from prime_rl.configs.rl import RLConfig
+    from prime_rl.configs.entrypoints.inference import InferenceConfig
+    from prime_rl.configs.entrypoints.rl import RLConfig
 
 
 def default_output_dir() -> Path:

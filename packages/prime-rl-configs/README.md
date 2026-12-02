@@ -16,11 +16,15 @@ The pip *distribution name* (`prime-rl-configs`) and the *import path* (`prime_r
 
 ```python
 from pydantic_config import cli
-from prime_rl.configs.rl import RLConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 
 config = cli(RLConfig, args=["@", "path/to/rl.toml"])
 ```
 
-Other config classes live alongside `RLConfig` under `prime_rl.configs.*` (`sft`, `inference`, `orchestrator`, `trainer`, `env_worker_pool`).
+Configs are split by who writes them:
+
+- `prime_rl.configs.entrypoints.*` (`rl`, `sft`, `pretrain`, `eval`, `inference`): the public entrypoint configs that users write.
+- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads. An entrypoint resolves them, or an external launcher (e.g. a Kubernetes operator) writes them.
+- `prime_rl.configs.*` (`shared`, `monitors`, `algorithm`, `inference`, ...): the blocks that both use.
 
 `import prime_rl` on its own succeeds but is empty — it's a [PEP 420](https://peps.python.org/pep-0420/) namespace package with no top-level attributes. Always import a submodule.

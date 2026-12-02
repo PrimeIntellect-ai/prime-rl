@@ -36,7 +36,7 @@ import torch.distributed as dist
 from tiny_models import TOKENIZER, Case, compute_loss, load_rows, model_config, save_tiny_model
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.model import get_model, load_dcp_from_hf, setup_model, setup_tokenizer
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head

@@ -13,7 +13,7 @@ from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.sft import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
+from prime_rl.configs.entrypoints.sft import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,

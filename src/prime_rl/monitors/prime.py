@@ -13,12 +13,13 @@ import orjson
 import prime_runs as pr
 from prime_runs.config import Config
 
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.supervised import SupervisedTrainerConfig
 from prime_rl.configs.monitors import PrimeMonitorConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.supervised import SupervisedTrainerConfig
-from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.utils.config import BaseConfig
 from prime_rl.utils.links import publish_link, register_links

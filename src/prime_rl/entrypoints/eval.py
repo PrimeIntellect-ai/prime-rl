@@ -16,7 +16,7 @@ from pathlib import Path
 from subprocess import Popen
 from typing import Any
 
-from prime_rl.configs.eval import EvalConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.shared import ControlConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, config_files, dump_resolved_config

@@ -8,7 +8,7 @@ from torch.autograd.graph import saved_tensors_hooks
 from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from prime_rl.configs.trainer import ActivationOffloadingConfig
+from prime_rl.configs.components.trainer import ActivationOffloadingConfig
 
 from .logger import get_logger
 

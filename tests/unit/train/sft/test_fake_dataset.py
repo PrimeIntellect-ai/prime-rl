@@ -65,7 +65,7 @@ def test_fake_dataset_random_resume(length: str, data_world_size: int):
 def test_data_fake_replaces_the_sources_and_needs_no_renderer():
     from types import SimpleNamespace
 
-    from prime_rl.configs.sft import SFTDataConfig
+    from prime_rl.configs.entrypoints.sft import SFTDataConfig
     from prime_rl.trainer.sft.data import setup_sft_dataset
 
     config = SFTDataConfig(fake={"input_ids": "increasing"}, seq_len=16)
