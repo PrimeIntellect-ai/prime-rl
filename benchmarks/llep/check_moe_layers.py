@@ -15,7 +15,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.trainer import LLEPConfig
+from prime_rl.configs.components.trainer import LLEPConfig
 from prime_rl.trainer.distributed.token_dispatcher import FusedTokenDispatcher
 from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE

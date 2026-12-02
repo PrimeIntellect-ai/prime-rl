@@ -1,21 +1,21 @@
 from pydantic import ConfigDict, Field
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.inference import (
     InferenceDeploymentConfig,
-    RouterConfig,
+    RouterBackendConfig,
     ServerConfig,
     SingleNodeInferenceDeploymentConfig,
     VllmConfig,
     VllmRouterConfig,
 )
-from prime_rl.utils.config import BaseConfig
 
 
-class RouterEntrypointConfig(BaseConfig):
+class RouterConfig(ComponentConfig):
     model_config = ConfigDict(extra="ignore")
 
     server: ServerConfig = ServerConfig()
-    router: RouterConfig | None = Field(default_factory=VllmRouterConfig)
+    router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
     vllm: VllmConfig = Field(default_factory=VllmConfig)
     deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
     worker_urls: list[str] = Field(default_factory=list)

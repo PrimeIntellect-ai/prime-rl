@@ -6,12 +6,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR
+from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR
+from prime_rl.configs.components.orchestrator import EnvConfig
+from prime_rl.configs.components.trainer import CheckpointConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.inference import VllmRouterConfig
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.rl import RLConfig
 from prime_rl.configs.shared import ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,

@@ -11,8 +11,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.env_worker_pool import env_worker_pool_config
-from prime_rl.configs.orchestrator import EnvConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_config
+from prime_rl.configs.components.orchestrator import EnvConfig
 from prime_rl.configs.shared import LogConfig
 from prime_rl.utils.config import BaseConfig, dump_resolved_config
 from prime_rl.utils.logger import get_logger

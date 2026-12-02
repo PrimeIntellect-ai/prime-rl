@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import require_admin_token

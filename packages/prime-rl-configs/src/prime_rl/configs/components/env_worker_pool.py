@@ -5,11 +5,12 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.shared import LogConfig
 from prime_rl.utils.config import BaseConfig, default_output_dir, dump_resolved_config
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import EnvConfig
+    from prime_rl.configs.components.orchestrator import EnvConfig
 
 
 class StaticPoolConfig(BaseConfig):
@@ -62,7 +63,7 @@ class ServeConfig(BaseConfig):
     """How the replica's sample server scores kept samples."""
 
 
-class EnvWorkerPoolConfig(BaseConfig):
+class EnvWorkerPoolConfig(ComponentConfig):
     """``uv run env-worker-pool``: one source's env and its broker/worker pool replica.
     Launchers write one config per managed train/eval source. Each replica's broker
     publishes its bound address to ``address_file``; its workers execute episodes."""

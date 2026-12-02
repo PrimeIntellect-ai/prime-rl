@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from torch.optim import AdamW, Optimizer
 
-from prime_rl.configs.trainer import OffloadMode, OptimizerConfig
+from prime_rl.configs.components.trainer import OffloadMode, OptimizerConfig
 from prime_rl.trainer.models.fusions import get_model_packed_parameters
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.optim.base import OffloadOptimizer as OffloadOptimizer

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from prime_rl import monitors
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.monitors.prime import PrimeMonitor
 
 

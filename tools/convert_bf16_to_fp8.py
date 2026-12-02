@@ -26,7 +26,7 @@ from torch.nn import functional as F
 # Module-name substrings that stay unquantized: norms, embeddings, output head,
 # MoE router gates, GatedDeltaNet low-rank projections, MTP/indexer projections,
 # vision tower. Mirrors the trainer's _DEFAULT_FP8_IGNORE_PATTERNS
-# (configs/trainer.py), adapted to HF checkpoint names.
+# (configs/components/trainer.py), adapted to HF checkpoint names.
 SKIP_SUBSTRINGS = (
     "norm",
     "embed",

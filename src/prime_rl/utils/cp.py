@@ -11,7 +11,7 @@ from prime_rl.trainer.distributed.collectives import all_gather
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.trainer import ModelConfig
+    from prime_rl.configs.components.trainer import ModelConfig
     from prime_rl.trainer.parallel_dims import ParallelDims
 
 

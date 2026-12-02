@@ -9,8 +9,8 @@ import torch.distributed as dist
 from obstore.store import LocalStore
 from torch import nn
 
+from prime_rl.configs.components.trainer import CheckpointConfig, RemoteCheckpointConfig
 from prime_rl.configs.shared import ResumeConfig
-from prime_rl.configs.trainer import CheckpointConfig, RemoteCheckpointConfig
 from prime_rl.entrypoints.rl import validate_remote_resume
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.ckpt_sync import get_remote_steps
