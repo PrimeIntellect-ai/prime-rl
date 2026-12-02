@@ -58,7 +58,8 @@ checkpointing and activation offloading.
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
 live tensors (`perf/peak_allocated_memory`). Both include memory outside the allocator (NCCL, CUDA
-context). The inference configs are not fitted yet, and no recipe has run on real weights and data yet.
+context). The inference configs are not fitted yet. [ScaleSWE RL](#scaleswe-rl) lists the recipes that
+ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
 
@@ -102,7 +103,7 @@ Every recipe follows these rules:
    inference replicas. An SFT overlay uses the fewest nodes that fit.
 2. **One model per family and size.** When a newer model of a family arrives at the same size (for
    example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
-   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+   same PR. Also remove the older model from the Models & Recipes table in the top-level `README.md`.
 3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
    tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
    known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
