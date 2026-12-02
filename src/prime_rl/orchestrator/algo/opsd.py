@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import OPSDAlgoConfig
+from prime_rl.configs.components.algorithm import OPSDAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm
 from prime_rl.orchestrator.clients import ModelScorer
 from prime_rl.orchestrator.utils import episode_env_name

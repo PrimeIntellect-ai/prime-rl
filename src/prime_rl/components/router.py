@@ -1,12 +1,7 @@
 import os
 
-from prime_rl.configs.components.router import RouterConfig
-from prime_rl.configs.inference import (
-    DisaggregatedInferenceDeploymentConfig,
-    InferenceDeploymentConfig,
-    RouterBackendConfig,
-    VllmRouterConfig,
-)
+from prime_rl.configs.components.engine import DisaggregatedInferenceDeploymentConfig, InferenceDeploymentConfig
+from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 
 

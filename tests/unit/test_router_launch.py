@@ -2,7 +2,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from prime_rl.configs.inference import VllmRouterConfig
+from prime_rl.configs.components.router import VllmRouterConfig
 
 TEMPLATES = Path(__file__).parents[2] / "src" / "prime_rl" / "templates"
 

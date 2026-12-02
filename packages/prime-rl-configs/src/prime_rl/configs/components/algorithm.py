@@ -39,9 +39,9 @@ from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 import verifiers.v1 as vf
 from pydantic import Field, field_validator, model_validator
 
-from prime_rl.configs.diff import Live
 from prime_rl.configs.shared import VLLMClientConfig
 from prime_rl.utils.config import BaseConfig
+from prime_rl.utils.diff import Live
 
 
 class FrozenModelConfig(VLLMClientConfig):
