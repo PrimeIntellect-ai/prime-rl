@@ -21,7 +21,7 @@ from prime_rl.entrypoints.inference import (
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
-from prime_rl.scripts.resume_cleanup import clean_resume_state
+from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -520,21 +520,15 @@ def rl(config: RLConfig):
     get_logger().info("Starting RL run")
     ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
 
-    def _validate_and_log(step: int | None) -> None:
-        if config.resume is not None and config.resume.dir is None and config.resume.step is None:
-            validate_remote_resume(config.trainer.ckpt, step)
-        if step is not None:
-            get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
-        else:
-            get_logger().info("Training from scratch, cleaning any stale rollouts and broadcasts")
-
-    clean_resume_state(
-        config.run_dir,
-        ckpt_base,
-        config.resume,
-        orchestrator_ckpt_dir=get_ckpt_dir(ckpt_base),
-        on_resolved=_validate_and_log,
-    )
+    ckpt_dir = get_ckpt_dir(ckpt_base)
+    step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
+    if config.resume is not None and config.resume.dir is None and config.resume.step is None:
+        validate_remote_resume(config.trainer.ckpt, step)
+    if step is not None:
+        get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
+    else:
+        get_logger().info("Training from scratch, cleaning any stale rollouts and broadcasts")
+    clean_resume_state(config.run_dir, step)
 
     if not config.dry_run:
         from prime_rl.utils.hf import pre_download_model
