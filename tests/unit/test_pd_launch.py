@@ -5,7 +5,7 @@ import pytest
 
 from prime_rl.configs.inference import InferenceConfig
 from prime_rl.configs.router import RouterEntrypointConfig
-from prime_rl.entrypoints.inference import write_slurm_script
+from prime_rl.entrypoints.inference import apply_multi_node_dp_env, write_slurm_script
 from prime_rl.entrypoints.router import router_command
 from prime_rl.utils.config import cli
 
@@ -115,3 +115,24 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
                 decode_urls=["http://d0:8200"],
             )
         )
+
+
+def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
+    monkeypatch.setenv("PRL_DP_BIND_HOST", "10.0.0.7")
+    monkeypatch.setenv("PRL_DP_HEAD_HOST", "run-decode-0-0.run.ns.svc.cluster.local")
+
+    monkeypatch.setenv("PRL_DP_NODE_RANK", "0")
+    head_cfg = InferenceConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
+    apply_multi_node_dp_env(head_cfg)
+    assert head_cfg.to_namespace().data_parallel_start_rank == 0
+    assert head_cfg.to_namespace().data_parallel_address == "10.0.0.7"
+
+    monkeypatch.setenv("PRL_DP_NODE_RANK", "3")
+    peer_cfg = InferenceConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
+    apply_multi_node_dp_env(peer_cfg)
+    assert peer_cfg.to_namespace().data_parallel_start_rank == 24
+    assert peer_cfg.to_namespace().data_parallel_address == "run-decode-0-0.run.ns.svc.cluster.local"
+
+    single_node = InferenceConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
+    apply_multi_node_dp_env(single_node)
+    assert not hasattr(single_node.to_namespace(), "data_parallel_start_rank")

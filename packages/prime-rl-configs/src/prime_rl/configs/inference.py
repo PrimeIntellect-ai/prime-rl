@@ -739,6 +739,14 @@ class InferenceConfig(BaseConfig):
         assert isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig)
         config = self.model_copy(deep=True)
         config.kv_cache_offload = self.kv_cache_offload_by_role[role]
+        role_nodes = (
+            self.deployment.prefill_nodes_per_replica if role == "prefill" else self.deployment.decode_nodes_per_replica
+        )
+        dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
+        config.vllm.data_parallel_size = role_nodes * dp_local
+        config.vllm.data_parallel_size_local = dp_local
+        if not config.vllm.enable_lora:
+            config.vllm.api_server_count = dp_local
         if role == "prefill":
             config.server.port = self.deployment.prefill_port
             config.hisparse = None
