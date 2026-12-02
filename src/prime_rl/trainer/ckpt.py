@@ -1,14 +1,18 @@
 import bisect
 import copy
 import gc
+import io
 import json
 import math
+import os
 import queue
 import subprocess
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +21,7 @@ import torch
 from obstore.store import from_url
 from torch import nn
 from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
-from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
+from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX, FileSystem
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
@@ -90,11 +94,68 @@ class ModelFiles:
         self.tokenizer.save_pretrained(directory)
 
 
+class PacedFile(io.BufferedWriter):
+    """A file opened for writing that is flushed and fsynced after every ``sync_bytes`` written (with None, only when
+    closed), so at most that much of it waits in the page cache for writeback at any time. Each synced range is then
+    dropped from the page cache (only clean pages drop, hence the fsync first): otherwise every save leaves the node's
+    share of the checkpoint cached, charged to the trainer's memory cgroup, and an NFS client keeps the pages of files
+    another node deleted (``keep_last``)."""
+
+    def __init__(self, raw: io.RawIOBase, sync_bytes: int | None):
+        super().__init__(raw)
+        self.sync_bytes = sync_bytes
+        self.unsynced = 0
+        self.synced = 0
+
+    def write(self, data) -> int:
+        if self.sync_bytes is None:
+            return super().write(data)
+        view = memoryview(data).cast("B")
+        written = 0
+        while written < len(view):
+            chunk = view[written : written + self.sync_bytes - self.unsynced]
+            super().write(chunk)
+            written += len(chunk)
+            self.unsynced += len(chunk)
+            if self.unsynced == self.sync_bytes:
+                self._sync()
+                self.unsynced = 0
+        return written
+
+    def close(self) -> None:
+        try:
+            if not self.closed:
+                self._sync()
+        finally:
+            super().close()
+
+    def _sync(self) -> None:
+        self.flush()
+        os.fsync(self.fileno())
+        end = self.tell()
+        os.posix_fadvise(self.fileno(), self.synced, end - self.synced, os.POSIX_FADV_DONTNEED)
+        self.synced = end
+
+
+class PacedFileSystem(FileSystem):
+    """DCP's local file system, with files written as ``PacedFile``."""
+
+    def __init__(self, sync_bytes: int | None):
+        self.sync_bytes = sync_bytes
+
+    @contextmanager
+    def create_stream(self, path: str | os.PathLike, mode: str) -> Iterator[io.IOBase]:
+        assert mode == "wb"
+        with PacedFile(io.FileIO(path, "wb"), self.sync_bytes) as stream:
+            yield stream
+
+
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
 
 
 class CheckpointWriter(FileSystemWriter):
-    """DCP's file writer, with each rank's shard split into files of at most ``max_file_bytes``.
+    """DCP's file writer, with each rank's shard split into files of at most ``max_file_bytes``, written as
+    ``PacedFile``s that are fsynced every ``sync_bytes``.
 
     The stock writer puts a rank's whole shard in one file and keeps every tensor it wrote to a file until the file
     is done. A CPU tensor that is a view into a larger storage is copied before it is written: full offload's masters
@@ -102,8 +163,15 @@ class CheckpointWriter(FileSystemWriter):
     rank therefore holds a second copy of the rank's shard in host memory until the save ends, about 400 GiB more on a
     node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread."""
 
-    def __init__(self, path: Path, max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES, **kwargs: Any):
+    def __init__(
+        self,
+        path: Path,
+        sync_bytes: int | None = None,
+        max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES,
+        **kwargs: Any,
+    ):
         super().__init__(path, **kwargs)
+        self.fs = PacedFileSystem(sync_bytes)
         self.max_file_bytes = max_file_bytes
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future:
@@ -680,7 +748,7 @@ class CheckpointManager:
         # Before the sharded state, so the mapping is in place once .metadata appears
         self._save_mapping(path, model)
         if not self.config.async_save:
-            dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            dcp_save({"app": app_state}, storage_writer=self._storage_writer(path), process_group=get_dcp_group())
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, start_time)
@@ -692,15 +760,7 @@ class CheckpointManager:
         The copy of GPU-resident state overlaps the next step, until ``wait_for_staging`` before its optimizer step.
         Offloaded optimizer state is updated outside the optimizer step (``full`` offload updates it during backward),
         so with an offload optimizer the copy finishes before this returns."""
-        if self.stager is None:
-            self.stager = PinnedStager()
-            # A thread rather than DCP's writer process: sending DTensors to that process crashes on torch 2.13/2.14,
-            # and it needs shared memory the size of the shard. A new thread's current device is 0, so without the
-            # initializer its first CUDA call would create a context on GPU 0 for every rank.
-            self.writer = ThreadPoolExecutor(
-                max_workers=1, initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),)
-            )
-            self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
+        self._setup_async_save()
         staging = self.stager.stage({"app": app_state.async_state_dict()})
         write = self.writer.submit(self._write, staging, path)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
@@ -712,11 +772,39 @@ class CheckpointManager:
         )
         return staging, write
 
+    def _setup_async_save(self) -> None:
+        if self.stager is not None:
+            return
+        self.stager = PinnedStager()
+        # A thread rather than DCP's writer process: sending DTensors to that process crashes on torch 2.13/2.14,
+        # and it needs shared memory the size of the shard. A new thread's current device is 0, so without the
+        # initializer its first CUDA call would create a context on GPU 0 for every rank.
+        self.writer = ThreadPoolExecutor(
+            max_workers=1, initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),)
+        )
+        self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
+
+    def prepare_async_save(self, model: nn.Module, optimizers: list[OptimizerLike], progress: Progress) -> None:
+        """With ``async_save``, allocate the pinned staging buffers on the first call by staging the state once, so
+        no save allocates them. Call it after every optimizer step, once the optimizer state exists. Allocated later,
+        at a first save that comes when the container is near its memory limit, buffers the size of the rank's
+        checkpoint shard wait for page cache reclaim and stall that rank."""
+        if not self.config.async_save or self.stager is not None:
+            return
+        start_time = time.perf_counter()
+        self._setup_async_save()
+        self.stager.stage({"app": AppState(model, optimizers, progress).async_state_dict()}).wait()
+        self.logger.info(f"Allocated checkpoint staging buffers in {format_time(time.perf_counter() - start_time)}")
+
     def _write(self, staging: Staging, path: Path) -> None:
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
-        writer = CheckpointWriter(path, per_thread_copy_ahead=0)
+        writer = self._storage_writer(path, per_thread_copy_ahead=0)
         dcp_save(staging.wait(), storage_writer=writer, process_group=self.write_group)
+
+    def _storage_writer(self, path: Path, **kwargs: Any) -> CheckpointWriter:
+        sync_mib = self.config.write_sync_mib
+        return CheckpointWriter(path, sync_bytes=None if sync_mib is None else sync_mib * 1024**2, **kwargs)
 
     def _save_mapping(self, path: Path, model: nn.Module) -> None:
         """Write the prime -> HF conversion of the saved model weights as views, so a reader can
