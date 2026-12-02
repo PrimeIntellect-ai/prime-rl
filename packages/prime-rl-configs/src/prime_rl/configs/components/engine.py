@@ -471,9 +471,6 @@ def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
 class EngineConfig(ComponentConfig):
     """Config of one inference engine process: a vLLM server without a router."""
 
-    # Reads a whole inference config, e.g. a per-rank ``inference.json``, and ignores its router and deployment.
-    model_config = ConfigDict(extra="ignore")
-
     server: ServerConfig = ServerConfig()
 
     vllm: VllmConfig = Field(default_factory=VllmConfig)
@@ -687,6 +684,11 @@ class EngineConfig(ComponentConfig):
             namespace.moe_backend = default_moe_backend
 
         return namespace
+
+
+def keep_engine_fields(inference: dict[str, Any]) -> dict[str, Any]:
+    """The part of a dumped inference config that one engine reads, for a launcher that runs ``engine``."""
+    return {key: value for key, value in inference.items() if key in EngineConfig.model_fields}
 
 
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")
