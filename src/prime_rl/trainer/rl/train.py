@@ -427,6 +427,7 @@ def train(config: TrainerConfig):
         cp_size = parallel_dims.cp
 
         routing_stats = []
+        micro_batches_without_routing = 0
         step_local_num_tokens = 0
         step_local_flops = 0
         score_centering = config.loss.type == "icepop" and config.loss.score_centering
@@ -457,9 +458,9 @@ def train(config: TrainerConfig):
             routed_experts = micro_batch["routed_experts"]
 
             if routed_experts is None and config.enable_router_replay:
-                raise ValueError(
-                    "You must set `enable_return_routed_experts=True` in the inference config or pass `--enable-return-routed-experts` to vLLM server to use router replay."
-                )
+                # Samples without routing (rollouts generated before replay was on, e.g. restored from a
+                # checkpoint of a run without it) route with the trainer's own gate, as without replay.
+                micro_batches_without_routing += 1
 
             if routed_experts is not None and not config.enable_router_replay:
                 # we could've gotten routed experts from the inference server, but we didn't enable router replay
@@ -678,6 +679,12 @@ def train(config: TrainerConfig):
             annotation_writer.flush()
         # Invalid sampler evidence fails the step before the optimizer applies its gradients
         raise_score_centering_data_errors(score_centering_errors)
+        if micro_batches_without_routing:
+            logger.warning(
+                f"Router replay: {micro_batches_without_routing}/{len(micro_batches)} micro batches on this rank had no "
+                "routed experts and used the trainer's own routing. Expected for rollouts generated before replay was "
+                "on; otherwise check `inference.vllm.enable_return_routed_experts`."
+            )
 
         return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
 
