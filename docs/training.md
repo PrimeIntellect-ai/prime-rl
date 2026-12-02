@@ -310,6 +310,8 @@ Each row of a source is one decision request. Every column but `id` holds JSON t
 
 Step directories keep the stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads, with the head in `joint_head.safetensors`, unprefixed and outside the weight index. The FP8 tools refuse Clef-Flash checkpoints.
 
+`uv run inference --vllm.model <release or export> --router None` serves the model on vLLM's `/v1/systemone` endpoint; it refuses a step directory. Until vllm-router keeps JSON key order, the router reorders the request's questions and options, so run without it.
+
 ### Launch
 
 The minimal SFT run trains `Qwen3-0.6B` on the `reverse-text` SFT dataset:

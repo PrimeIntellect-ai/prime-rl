@@ -37,3 +37,9 @@ def test_a_checkpoint_step_dir_starts_inference_from_placeholder_weights(step_di
 def test_a_checkpoint_step_dir_rejects_what_needs_hf_weights(step_dir, vllm: dict, match: str):
     with pytest.raises(ValueError, match=match):
         setup_model_source(InferenceConfig(vllm={"model": str(step_dir), **vllm}))
+
+
+def test_a_clef_flash_checkpoint_step_dir_is_refused(step_dir):
+    (step_dir / "joint_head_config.json").write_text("{}")
+    with pytest.raises(ValueError, match="Clef-Flash step directory"):
+        setup_model_source(InferenceConfig(vllm={"model": str(step_dir)}))
