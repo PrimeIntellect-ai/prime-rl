@@ -2286,3 +2286,50 @@ def test_dynamo_rejects_score_centering_at_launch():
                 "orchestrator": _dynamo_orchestrator({}),
             }
         )
+
+
+def test_frozen_models_get_no_admin_token():
+    """A frozen model is an external endpoint, so the run's admin token must not reach it."""
+    from prime_rl.configs.algorithm import FrozenModelConfig
+
+    assert FrozenModelConfig(name="teacher", base_url="http://teacher/v1").admin_token_var is None
+
+
+def test_rl_resumes_when_only_the_components_set_resume():
+    """The launcher reads the shared resume to keep the run's rollouts, so it must reflect the components'."""
+    resume = {"resume": {"step": 3}}
+    config = RLConfig.model_validate({"trainer": resume, "orchestrator": {"renderer": {"name": "default"}, **resume}})
+    assert config.resume is not None and config.resume.step == 3
+
+
+def test_full_offload_warns_only_about_an_explicit_max_norm(recwarn):
+    TrainerConfig.model_validate({"model": {"offload": "full"}})
+    assert not [w for w in recwarn if "max_norm" in str(w.message)]
+    with pytest.warns(UserWarning, match="max_norm"):
+        TrainerConfig.model_validate({"model": {"offload": "full"}, "optim": {"max_norm": 1.0}})
+
+
+def test_eval_sources_reject_sampler_logprobs():
+    source = {"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}
+    with pytest.raises(ValidationError, match="sets sampling.logprobs"):
+        OrchestratorConfig.model_validate(
+            {"renderer": {"name": "default"}, "eval": {"source": [{**source, "sampling": {"logprobs": 5}}]}}
+        )
+
+
+def test_online_eval_roles_wait_for_launcher_admin_urls():
+    """Multi-node SLURM fills client.admin_base_url at runtime, so the roles cannot be checked against it earlier."""
+    config = SFTOnlineEvalConfig.model_validate({**SFT_ONLINE_EVAL, "inference_metrics_roles": ["prefill", "decode"]})
+    assert config.inference_metrics_roles == ["prefill", "decode"]
+
+
+def test_online_eval_control_does_not_share_the_trainer_control_port():
+    config = SFTConfig.model_validate(
+        {
+            "control": {},
+            "eval": {**SFT_ONLINE_EVAL, "control": {}},
+            "inference": {},
+            "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+        }
+    )
+    assert config.control.port != config.eval.control.port

@@ -782,6 +782,11 @@ class OrchestratorConfig(BaseConfig):
             for env in self.eval.source:
                 if getattr(env.sampling, "top_k", None) is None:
                     env.sampling.top_k = -1
+                if getattr(env.sampling, "logprobs", None) is not None:
+                    raise ValueError(
+                        f"orchestrator.eval source {env.resolved_name} sets sampling.logprobs: evals record no "
+                        "sampler logprobs. Remove it."
+                    )
                 env.sampling.logprobs = None
         return self
 
