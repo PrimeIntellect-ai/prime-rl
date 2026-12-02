@@ -543,6 +543,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             perf_counter,
             gradient_manager,
             sums={"loss_tokens": loss_tokens},
+            defer_grad_sync=config.model.defer_grad_sync,
         )
         if gradient_manager is None:
             # The gradients of the summed loss are divided by the step's loss tokens once, after the last backward.

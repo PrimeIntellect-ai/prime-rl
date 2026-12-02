@@ -245,6 +245,9 @@ class TrainerModelConfig(BaseModelConfig):
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
+    defer_grad_sync: bool = False
+    """Reduce-scatter the gradients once per optimizer step, after the last micro-batch's backward, instead of after every micro-batch. Saves communication with gradient accumulation, but keeps the unsharded parameters and the unsharded gradients (in ``reduce_dtype``) of the whole model in GPU memory across the micro-batches. Not supported with ``offload = "full"``."""
+
     quantization: QuantizationConfig | None = None
     """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 
@@ -292,6 +295,12 @@ class TrainerModelConfig(BaseModelConfig):
             and any(MODULE_TARGET_SEPARATOR in target for target in self.ac.targets or [])
         ):
             raise ValueError("Module-qualified model.ac.targets require model.compile.")
+        return self
+
+    @model_validator(mode="after")
+    def defer_grad_sync_incompatible_with_full_offload(self):
+        if self.defer_grad_sync and self.offload == "full":
+            raise ValueError("model.defer_grad_sync is not supported with model.offload = 'full'")
         return self
 
     @model_validator(mode="after")
