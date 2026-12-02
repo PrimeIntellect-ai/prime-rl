@@ -1,15 +1,16 @@
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.algorithm import FrozenModelConfig
+from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR
 from prime_rl.configs.inference import VllmRouterConfig
 from prime_rl.configs.orchestrator import EnvConfig
 from prime_rl.configs.rl import RLConfig
+from prime_rl.configs.shared import ckpt_output_dir
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
@@ -25,7 +26,6 @@ from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
-    ckpt_output_dir,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -55,7 +55,6 @@ ORCHESTRATOR_CONFIG = "orchestrator.json"
 INFERENCE_CONFIG = "inference.json"
 
 ENVS_DIR = "envs"
-ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
 
 
 def env_worker_pools(config: RLConfig) -> list[tuple[str, EnvConfig]]:
@@ -64,7 +63,7 @@ def env_worker_pools(config: RLConfig) -> list[tuple[str, EnvConfig]]:
     its address file, where the orchestrator picks it up. A source with ``serve.address``
     set is externally managed — its pool runs elsewhere and only the orchestrator
     connects to it — so the launcher neither writes its TOML nor starts a pool for it."""
-    return [(split, source) for split, source in config.orchestrator.env_sources if source.serve.address is None]
+    return config.orchestrator.managed_env_sources
 
 
 def env_worker_pool_names(config: RLConfig, split: str) -> list[str]:

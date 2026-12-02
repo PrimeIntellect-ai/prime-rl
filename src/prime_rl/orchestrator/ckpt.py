@@ -36,6 +36,7 @@ import msgspec
 import torch
 
 from prime_rl.configs.orchestrator import CheckpointConfig
+from prime_rl.configs.shared import ckpt_output_dir
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
@@ -44,7 +45,7 @@ from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, GroupCa
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
 from prime_rl.transports.payload import link_or_copy, persist_payloads
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import ckpt_output_dir, get_ckpt_dir, get_step_path
+from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
 
 ROLLOUTS_DIR = "rollouts"
 ARRAYS_DIR = "arrays"

@@ -166,7 +166,8 @@ def run_pool(config: EnvWorkerPoolConfig):
         # the broker and every env worker.
         run_env_worker_pool(
             pool=config.serve.pool,
-            address=config.serve.address or "tcp://127.0.0.1:0",
+            # A pod that runs it for an external orchestrator binds where peers can reach it.
+            address=config.serve.address or os.environ.get("PRL_ENV_BIND_ADDRESS") or "tcp://127.0.0.1:0",
             address_queue=addresses,
             worker_setup=partial(
                 setup_worker,

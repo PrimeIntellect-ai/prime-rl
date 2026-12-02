@@ -2194,6 +2194,64 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
     assert Path(data["output_dir"]) == ckpt_dir.resolve()
 
 
+def _rl_config_with_env_sources(tmp_path) -> RLConfig:
+    """A run with a launcher-managed train source, an eval source, and an externally served one."""
+    return RLConfig.model_validate(
+        {
+            "output_dir": str(tmp_path / "run"),
+            "trainer": {},
+            "orchestrator": {
+                "renderer": {"name": "default"},
+                "train": {
+                    "source": [
+                        {"env": {"taskset": {"id": "harbor"}}},
+                        {
+                            "name": "remote",
+                            "env": {"taskset": {"id": "harbor"}},
+                            "serve": {"address": "tcp://pool:5000"},
+                        },
+                    ]
+                },
+                "eval": {"source": [{"env": {"taskset": {"id": "harbor"}}}]},
+            },
+        }
+    )
+
+
+def test_env_worker_pool_components_are_the_launchers_pools_without_address_files(tmp_path):
+    from prime_rl.entrypoints.rl import write_subconfigs
+    from prime_rl.utils.config import dump_env_worker_pool_components
+
+    config = _rl_config_with_env_sources(tmp_path)
+    cfg_dir = tmp_path / "configs"
+    write_subconfigs(config, cfg_dir)
+
+    components = dump_env_worker_pool_components(config)
+
+    # The externally served source gets no pool.
+    assert sorted(components) == ["eval/harbor", "train/harbor"]
+    for key, component in components.items():
+        split, name = key.split("/")
+        written = json.loads((cfg_dir / "envs" / split / f"{name}.json").read_text())
+        assert written.pop("address_file").endswith(f"envs/{split}/{name}.address")
+        assert written == component
+        EnvWorkerPoolConfig.model_validate(component)
+
+
+def test_env_worker_pool_config_keeps_paths_as_given_and_adds_only_what_is_set(tmp_path):
+    from prime_rl.configs.env_worker_pool import env_worker_pool_config
+
+    config = _rl_config_with_env_sources(tmp_path)
+    source = config.orchestrator.train.source[0]
+
+    bare = env_worker_pool_config(source, config.orchestrator.log, Path("outputs/run"))
+    stored = env_worker_pool_config(source, config.orchestrator.log, Path("outputs/run"), store_dir=Path("/tmp/store"))
+
+    assert bare["output_dir"] == "outputs/run"
+    assert "address_file" not in bare and "store_dir" not in bare
+    assert stored["store_dir"] == "/tmp/store"
+
+
 def _dynamo_orchestrator(sampling: dict, dynamo: bool = True) -> dict:
     return {
         "model": {"client": {"dynamo": {"enabled": dynamo, "discovery_url": "http://frontend:8001"}}},
