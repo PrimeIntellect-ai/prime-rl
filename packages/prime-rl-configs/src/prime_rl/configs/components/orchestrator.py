@@ -9,14 +9,13 @@ from pydantic.fields import FieldInfo
 from renderers import AutoRendererConfig, RendererConfig
 from verifiers.v1.configs.agent import agent_config_fields
 
-from prime_rl.configs.algorithm import (
+from prime_rl.configs.components.algorithm import (
     AlgoConfig,
     GRPOAlgoConfig,
 )
 from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.components.env_worker_pool import ServeConfig
 from prime_rl.configs.components.trainer import TokenizerConfig
-from prime_rl.configs.diff import Frozen, Live
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
@@ -33,6 +32,7 @@ from prime_rl.configs.shared import (
     ZMQTransportConfig,
 )
 from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.utils.diff import Frozen, Live
 
 
 class ModelConfig(BaseModelConfig):

@@ -4,22 +4,21 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.entrypoints.base import EntrypointConfig
-from prime_rl.configs.inference import (
+from prime_rl.configs.components.engine import (
     DisaggregatedInferenceDeploymentConfig,
     HiSparseConfig,
     InferenceDeploymentConfig,
     KVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
-    RouterBackendConfig,
     ServerConfig,
     SingleNodeInferenceDeploymentConfig,
     SpillToStoreConfig,
     VllmConfig,
-    VllmRouterConfig,
     WeightBroadcastConfig,
     prefill_uses_deepep_high_throughput,
 )
+from prime_rl.configs.components.router import RouterBackendConfig, VllmRouterConfig
+from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.shared import EnvVars, LogConfig, SlurmConfig
 from prime_rl.utils.config import default_output_dir, find_package_resource
 

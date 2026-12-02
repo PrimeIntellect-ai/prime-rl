@@ -6,7 +6,6 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from prime_rl.configs.diff import ConfigChange, diff_config, frozen_raw_changes
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -18,6 +17,7 @@ from prime_rl.control.types import (
     UpdateConfigRequest,
 )
 from prime_rl.utils.config import dump_resolved_config
+from prime_rl.utils.diff import ConfigChange, diff_config, frozen_raw_changes
 from prime_rl.utils.logger import get_logger
 
 CheckConfig = Callable[[dict[str, Any]], tuple[BaseModel, list[ConfigChange]]]
