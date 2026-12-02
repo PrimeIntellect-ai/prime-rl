@@ -10,6 +10,7 @@ from torch.distributed import ProcessGroup
 from prime_rl.trainer.distributed.token_dispatcher import (
     PermutationState,
     TokenDispatcherBase,
+    aligned_rows_per_expert,
     permute_for_grouped_gemm,
     unpermute_from_grouped_gemm,
 )
@@ -40,12 +41,13 @@ def _get_handle(handle_id: torch.Tensor) -> tuple:
 
 @torch.library.custom_op("deepep::dispatch", mutates_args=())
 def _dispatch(
-    x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, num_experts: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, num_experts: int, alignment: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Send each token to the ranks of its experts.
 
     Returns the received tokens and their routing weights, the order that groups the received
-    (token, local expert) pairs by expert, the pair count per local expert, and the handle ID.
+    (token, local expert) pairs by expert, the pair count per local expert, the rows per local expert
+    ``permute_for_grouped_gemm`` lays out at ``alignment`` as a CPU tensor, and the handle ID.
     """
     num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, _ = (
         _buffer.get_dispatch_layout(topk_idx, num_experts)
@@ -63,14 +65,19 @@ def _dispatch(
     num_local_experts = len(recv_num_tokens_per_expert)
     expert_keys = recv_topk_idx.flatten().masked_fill(recv_topk_idx.flatten() < 0, num_local_experts)
     expert_order = torch.argsort(expert_keys, stable=True)[: sum(recv_num_tokens_per_expert)]
-    recv_num_tokens_per_expert = torch.tensor(recv_num_tokens_per_expert, pin_memory=True).to(
-        x.device, non_blocking=True
+    host_num_tokens_per_expert = torch.tensor(recv_num_tokens_per_expert, pin_memory=True)
+    return (
+        recv_x,
+        recv_topk_weights,
+        expert_order,
+        host_num_tokens_per_expert.to(x.device, non_blocking=True),
+        aligned_rows_per_expert(host_num_tokens_per_expert, alignment),
+        _store_handle(handle),
     )
-    return recv_x, recv_topk_weights, expert_order, recv_num_tokens_per_expert, _store_handle(handle)
 
 
 @_dispatch.register_fake
-def _(x, topk_idx, topk_weights, num_experts):
+def _(x, topk_idx, topk_weights, num_experts, alignment):
     ctx = torch.library.get_ctx()
     num_recv_tokens = ctx.new_dynamic_size()
     return (
@@ -78,6 +85,7 @@ def _(x, topk_idx, topk_weights, num_experts):
         topk_weights.new_empty((num_recv_tokens, topk_weights.shape[1])),
         topk_idx.new_empty((ctx.new_dynamic_size(),)),
         topk_idx.new_empty((num_experts // _buffer.group_size,)),
+        torch.empty(num_experts // _buffer.group_size, dtype=torch.int64),
         torch.empty(1, dtype=torch.int64),
     )
 
@@ -131,7 +139,7 @@ def _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights, *_):
     grad_x, grad_topk_weights = _dispatch_backward_op(
         grad_recv_x, grad_recv_topk_weights.contiguous(), handle_id, ctx.num_tokens
     )
-    return grad_x, None, grad_topk_weights, None
+    return grad_x, None, grad_topk_weights, None, None
 
 
 def _combine_setup_context(ctx, inputs, output) -> None:
@@ -197,6 +205,7 @@ class DeepEPDispatchState:
     permutation: PermutationState
     num_input_tokens: int
     handle_id: torch.Tensor
+    host_num_tokens_per_expert: torch.Tensor
 
 
 class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
@@ -227,8 +236,10 @@ class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
         assert x.dtype == torch.bfloat16, f"DeepEP dispatch takes bf16 hidden states, got {x.dtype}"
         top_scores = top_scores.float().contiguous()
         selected_experts_indices = selected_experts_indices.masked_fill(top_scores == 0, -1).contiguous()
-        recv_x, recv_scores, expert_order, num_tokens_per_expert, handle_id = torch.ops.deepep.dispatch(
-            x, selected_experts_indices, top_scores, self.num_experts
+        recv_x, recv_scores, expert_order, num_tokens_per_expert, host_num_tokens_per_expert, handle_id = (
+            torch.ops.deepep.dispatch(
+                x, selected_experts_indices, top_scores, self.num_experts, self.token_group_alignment
+            )
         )
         top_k = selected_experts_indices.shape[1]
         token_indices = expert_order // top_k
@@ -258,8 +269,12 @@ class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
             permutation=permutation,
             num_input_tokens=x.shape[0],
             handle_id=handle_id,
+            host_num_tokens_per_expert=host_num_tokens_per_expert,
         )
         return routed_input, num_tokens_per_expert, state
+
+    def host_num_tokens_per_expert(self, state: DeepEPDispatchState) -> torch.Tensor:
+        return state.host_num_tokens_per_expert
 
     def combine(self, routed_output: torch.Tensor, state: DeepEPDispatchState) -> torch.Tensor:
         output_dtype = routed_output.dtype
