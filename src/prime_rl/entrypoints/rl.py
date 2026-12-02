@@ -126,7 +126,7 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
     # orchestrator picks it up.
     # Train pools of a retaining run keep their arrays on node-local disk, not in memory.
     retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(config.orchestrator.output_dir, config.orchestrator.ckpt)
+    save_dir = ckpt_output_dir(config.run_dir, config.orchestrator.ckpt)
     for split, source in env_worker_pools(config):
         store_dir = ROLLOUT_STORE_DIR if retain and split == "train" else None
         write_env_worker_pool_config(output_dir, split, source, config.orchestrator.log, save_dir, store_dir)

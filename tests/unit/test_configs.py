@@ -1,4 +1,5 @@
 import ast
+import copy
 import importlib
 import json
 import re
@@ -38,7 +39,7 @@ from prime_rl.configs.components.orchestrator import (
 )
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import ModelConfig as TrainerModelConfig
-from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection, ServingSection
@@ -234,7 +235,7 @@ def test_rl_launcher_config_roundtrip(tmp_path):
     write_config(config, tmp_path, exclude={"slurm", "dry_run", "clean"})
     reloaded = cli(RLConfig, args=["@", str(tmp_path / "rl.json")])
     assert reloaded.run_dir == config.run_dir
-    assert reloaded.trainer.weight_broadcast == config.trainer.weight_broadcast
+    assert reloaded.trainer_config().weight_broadcast == config.trainer_config().weight_broadcast
     assert reloaded.orchestrator.train.source[0].sampling.logprobs == 4
     assert reloaded.inference.enable_return_sampling_mask
     assert reloaded.orchestrator.train.source[0].sampling.top_k is None
@@ -990,8 +991,8 @@ def test_single_node_auto_inference_ports_follow_server_port():
 
     assert config.inference is not None
     assert config.inference.vllm.data_parallel_size == 2
-    assert config.trainer.weight_broadcast.inference_world_size == 2
-    assert config.orchestrator.weight_broadcast.inference_world_size == 2
+    assert config.trainer_config().weight_broadcast.inference_world_size == 2
+    assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
     assert config.orchestrator.model.client.admin_base_url == ["http://localhost:8101/v1"]
 
@@ -1120,28 +1121,8 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     path = tmp_path / "rl.json"
     path.write_text(json.dumps(dump_resolved_config(config, exclude={"slurm", "dry_run", "clean"})))
     reloaded = cli(RLConfig, args=["@", str(path)])
-    assert reloaded.trainer.weight_broadcast.inference_world_size == 2
+    assert reloaded.trainer_config().weight_broadcast.inference_world_size == 2
     assert reloaded == config
-
-
-@pytest.mark.parametrize(
-    "overrides, match",
-    [
-        ({"orchestrator": {"weight_broadcast": {"type": "filesystem"}}}, "orchestrator.weight_broadcast"),
-        ({"trainer": {"weight_broadcast": {"type": "nccl", "timeout": 60}}}, "trainer.weight_broadcast"),
-    ],
-)
-def test_rl_rejects_conflicting_launcher_owned_fields(overrides, match):
-    data = {
-        "trainer": {},
-        "orchestrator": {},
-        "inference": {"vllm": {"tensor_parallel_size": 1}},
-        "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
-    }
-    for key, value in overrides.items():
-        data[key] = value
-    with pytest.raises(ValidationError, match=match):
-        RLConfig.model_validate(data)
 
 
 def test_rl_nccl_broadcast_needs_two_gpus():
@@ -1207,8 +1188,8 @@ def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
         }
     )
 
-    assert config.trainer.weight_broadcast.inference_world_size == 16
-    assert config.orchestrator.weight_broadcast.inference_world_size == 16
+    assert config.trainer_config().weight_broadcast.inference_world_size == 16
+    assert config.orchestrator_config().weight_broadcast.inference_world_size == 16
     assert config.orchestrator.inference_metrics_roles == ["prefill"] * 8 + ["decode"] * 8
 
 
@@ -1499,8 +1480,8 @@ def test_run_dir_propagates_through_cli(tmp_path):
     shared_out = tmp_path / "shared"
     config = cli(RLConfig, args=["@", str(toml_path), "--output-dir", str(shared_out), "--run.name", "my-exp"])
     assert config.run_dir == shared_out / "my-exp"
-    assert config.trainer.output_dir == shared_out / "my-exp"
-    assert config.orchestrator.output_dir == shared_out / "my-exp"
+    assert config.trainer_config().output_dir == shared_out / "my-exp"
+    assert config.orchestrator_config().output_dir == shared_out / "my-exp"
     # Unset monitor names inherit run.name
     assert config.monitors.wandb is not None and config.monitors.wandb.name == "my-exp"
     assert config.trainer.monitors.wandb is not None and config.trainer.monitors.wandb.name == "my-exp"
@@ -2325,8 +2306,8 @@ RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
 
 
 def rl_config(**data) -> RLConfig:
-    merged = {**RL_MINIMAL, **data}
-    merged["orchestrator"] = {**RL_MINIMAL["orchestrator"], **data.get("orchestrator", {})}
+    merged = copy.deepcopy({**RL_MINIMAL, **data})
+    merged["orchestrator"] = {**copy.deepcopy(RL_MINIMAL["orchestrator"]), **merged.get("orchestrator", {})}
     return RLConfig.model_validate(merged)
 
 
@@ -2352,6 +2333,10 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
     ("entrypoint", "data"),
     [
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"output_dir": "x"}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "output_dir": "x"}}),
+        (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "weight_broadcast": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
@@ -2389,13 +2374,50 @@ def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, da
             },
         ),
         (InferenceSection, ServingSection, {"deployment"}),
-        (OrchestratorConfig, OrchestratorSection, {"env_worker_pool_replicas"}),
+        (OrchestratorConfig, OrchestratorSection, {"env_worker_pool_replicas", "output_dir", "weight_broadcast"}),
+        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast"}),
     ],
 )
 def test_component_configs_extend_their_public_sections(config_cls, section_cls, added):
     """A component config inherits every field of its section, so the two cannot drift apart."""
     assert issubclass(config_cls, section_cls)
     assert config_cls.model_fields.keys() - section_cls.model_fields.keys() == added
+
+
+def _nested_models(annotation) -> set[type]:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return {annotation}
+    return {model for arg in get_args(annotation) for model in _nested_models(arg)}
+
+
+@pytest.mark.parametrize("entrypoint", [RLConfig, SFTConfig, PretrainConfig, EvalConfig, InferenceConfig])
+def test_entrypoints_nest_no_component_configs(entrypoint):
+    """An entrypoint nests sections; a launcher builds the component configs from them."""
+    seen, todo = set(), [entrypoint]
+    while todo:
+        model = todo.pop()
+        for name, field in model.model_fields.items():
+            for nested in _nested_models(field.annotation) - seen:
+                assert not issubclass(nested, ComponentConfig), f"{model.__name__}.{name} is a {nested.__name__}"
+                seen.add(nested)
+                todo.append(nested)
+
+
+def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
+    config = rl_config(
+        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
+        inference={},
+        slurm={},
+        weight_broadcast={"type": "nccl"},
+    )
+    assert config.trainer_config().weight_broadcast.host == "0.0.0.0"
+    assert config.orchestrator_config().weight_broadcast.host == "localhost"
+    assert config.trainer_config().weight_broadcast.inference_world_size == 16
+
+
+def test_rl_validates_the_component_configs_it_builds():
+    with pytest.raises(ValidationError, match="retain needs ckpt.interval"):
+        rl_config(rollout_transport={"retain": True})
 
 
 def test_rl_fills_env_worker_pool_replicas_per_inference_node():

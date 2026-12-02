@@ -62,7 +62,7 @@ def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
     this from the CPU-only configs distribution, alongside the local launcher.
     """
     components = {
-        "trainer": dump_resolved_config(config.trainer),
+        "trainer": dump_resolved_config(config.trainer_config()),
         "orchestrator": dump_resolved_config(config.orchestrator_config()),
     }
     inference = config.inference_config()
@@ -112,7 +112,7 @@ def dump_env_worker_pool_components(config: "RLConfig") -> dict[str, dict]:
 
     orchestrator = config.orchestrator
     retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(orchestrator.output_dir, orchestrator.ckpt)
+    save_dir = ckpt_output_dir(config.run_dir, orchestrator.ckpt)
     return {
         env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
             source,
