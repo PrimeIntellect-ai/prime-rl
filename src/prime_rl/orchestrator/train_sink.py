@@ -130,6 +130,7 @@ def queued_samples(
             fields=summary["fields"],
             routed_shape=summary.get("routed_shape"),
             routed_dtype=summary.get("routed_dtype"),
+            replay_spans=summary.get("replay_spans"),
             images=images or None,
         )
         zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
