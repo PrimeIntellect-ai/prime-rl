@@ -1,5 +1,6 @@
 # H200 overlay for rl.toml: 4 trainer nodes and 4 one-node DEP8 inference replicas, blockwise FP8 on
-# both sides. Not tested in this layout: the settings come from this example's earlier
+# both sides. Trainer fit on fake 256k samples (data/rl/fake.toml): 56.7k tok/s, 109.1 GiB peak
+# allocated. RL not tested in this layout: the settings come from this example's earlier
 # `gpu/rl/h200.toml` (#4525), which ran 5 RL steps at 131k with cp 4 (32k tokens per rank, 118-122 GiB
 # peak) and 2 inference replicas.
 #

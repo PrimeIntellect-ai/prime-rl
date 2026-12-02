@@ -1,5 +1,6 @@
-# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. Not tested in
-# this layout: the settings and numbers come from this example's earlier `gpu/rl/h200.toml` (#4559),
+# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. Trainer fit with
+# Muon on fake 256k samples (data/rl/fake.toml): 25.9k tok/s, 65.4 GiB peak allocated. RL not tested
+# in this layout: the inference settings come from this example's earlier `gpu/rl/h200.toml` (#4559),
 # measured with AdamW, the trainer default, on fake 256k samples and a 5-step ScaleSWE run.
 #
 #   uv run rl @ recipes/qwen3.6-35b-a3b/rl.toml @ recipes/qwen3.6-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 2
@@ -13,7 +14,8 @@ num_infer_nodes = 1
 num_infer_replicas = 1
 
 [trainer.model]
-# One 262144-token sample per micro batch fits with cp 4 at 87 GiB peak.
+# One 262144-token sample per micro batch fits with cp 4: 65.4 GiB peak allocated with Muon (87 GiB
+# with AdamW).
 ep = 8
 cp = 4
 # Offloading would save 8 GiB of the 87 GiB peak but cost 6% throughput.
