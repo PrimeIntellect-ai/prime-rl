@@ -34,7 +34,7 @@ We support 3 distinct deployment shapes:
 
 Most of the features are supported for all deployment shapes, with few exceptions. These exceptions are rejected on validation.
 
-Every deployment shape has the same client-facing layout: a single global router listens on `inference.server.port` and fronts all vLLM engines, which listen on `inference.backend_port` (+ rank offset). Clients always talk to one URL, regardless of how many engines run behind it.
+Clients use one URL on `inference.server.port` regardless of how many engines run behind it.
 
 You can select the deployment shape with `InferenceDeploymentConfig` in your config file. This is a config-field that allows you to set the deployment shape and topology knobs such as `num_nodes`, `num_prefill_replicas` and `num_decode_replicas`.
 
@@ -165,9 +165,31 @@ num_infer_replicas = 3
 This will run 3 inference islands, each running on 6 nodes. The total inference deployment will span 18 nodes, fronted by the single global router.
 
 
+### Colocate prefill and decode on each Slurm node
+
+Set `prefill_gpus_per_node` to partition each inference host. On eight GPUs with TP2, the example runs two prefill ranks on GPUs 0–3 and two decode ranks on GPUs 4–7. Each host's router selects both ranks locally, so the KV handoff stays on that host. The connector and GPU topology determine the physical transport.
+
+```toml
+[inference.vllm]
+tensor_parallel_size = 2
+
+[inference.deployment]
+type = "disaggregated"
+gpus_per_node = 8
+prefill_gpus_per_node = 4
+num_prefill_replicas = 4
+num_decode_replicas = 4
+```
+
+This uses four physical inference nodes. For RL, set `deployment.num_infer_nodes = 4`. For standalone inference, use `[vllm]` and `[deployment]` and enable `[slurm]`. Each role must fit its tensor-parallel groups on a single node. Colocation supports the vLLM router and NIXL transfer. Mooncake store allocation is currently supported only on dedicated role nodes.
+
+For two or more inference hosts, install `haproxy` on the job PATH. It listens on the public port and hashes `X-Session-ID` to a host. Send a stable ID on every turn for prefix reuse. The local routers use the next port. Session releases use the same hash. A single host serves the public port directly.
+
+For the underlying vLLM layout, see the [NIXL same-host accuracy test](https://github.com/vllm-project/vllm/blob/main/tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh).
+
 ## Router
 
-Every deployment fronts its vLLM engines with a single global router — it listens on `inference.server.port` and is the one URL clients connect to. The backend is configured via a discriminated `[inference.router]` block (`type = "vllm-router" | "llm-d"`):
+By default a single router listens on `inference.server.port` and fronts all engines. Colocated P/D uses one router per inference host. The backend is configured via a discriminated `[inference.router]` block (`type = "vllm-router" | "llm-d"`):
 
 ```toml
 [inference.router]              # or [router] for the standalone inference entrypoint

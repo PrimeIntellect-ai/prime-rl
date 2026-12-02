@@ -365,6 +365,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             num_infer_nodes=infer_deploy.num_nodes * config.deployment.num_infer_replicas,
             nodes_per_infer_replica=infer_deploy.num_nodes,
             num_infer_replicas=config.deployment.num_infer_replicas,
+            prefill_gpus_per_node=infer_deploy.prefill_gpus_per_node,
             num_prefill_nodes=infer_deploy.num_prefill_nodes,
             num_decode_nodes=infer_deploy.num_decode_nodes,
             prefill_nodes_per_replica=infer_deploy.prefill_nodes_per_replica,

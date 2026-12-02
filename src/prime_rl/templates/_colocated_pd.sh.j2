@@ -1,0 +1,64 @@
+{# Each host has independent prefill and decode DP groups, with disjoint GPU slices. #}
+{% set prefill_dp = prefill_gpus_per_node // colocated_tp %}
+{% set decode_dp = (gpus_per_node - prefill_gpus_per_node) // colocated_tp %}
+{% set host_count = num_infer_nodes if num_infer_nodes is defined else num_nodes %}
+{% set rpc = inference_data_parallel_rpc_port if inference_data_parallel_rpc_port is defined else data_parallel_rpc_port %}
+    local_router_port=$ROUTER_PORT
+{% if host_count > 1 %}
+    local_router_port=$((ROUTER_PORT + 1))
+    if [ "$INFER_NODE_RANK" -eq 0 ]; then
+        # Keep the public model URL stable; all turns and the finish call use the same host.
+        proxy_config="$LOG_DIR/inference/pd-ingress.cfg"
+        cat > "$proxy_config" <<HAPROXY
+global
+    maxconn 65536
+defaults
+    mode http
+    timeout connect 10s
+    timeout client {{ router.request_timeout_secs }}s
+    timeout server {{ router.request_timeout_secs }}s
+listen pd
+    bind 0.0.0.0:${ROUTER_PORT}
+    option httpchk GET /health
+    http-request set-header x-session-id %[url_param(session_id)] if { path /finish_session } { url_param(session_id) -m found }
+    balance hdr(x-session-id)
+    hash-type consistent
+HAPROXY
+        for ((n=0; n<{{ host_count }}; n++)); do
+            echo "    server pd-$n ${HOSTNAMES[$n]}:$local_router_port check" >> "$proxy_config"
+        done
+        haproxy -c -f "$proxy_config" || exit 1
+        haproxy -db -f "$proxy_config" > "$LOG_DIR/inference/pd-ingress.log" 2>&1 &
+    fi
+{% endif %}
+    local_workers=""
+{% for role, dp, offset, env in [('prefill', prefill_dp, 0, prefill_env_vars), ('decode', decode_dp, prefill_dp, decode_env_vars)] %}
+    launch_{{ role }}_group() {
+        local CONFIG_PATH="$CONFIG_DIR/inference-{{ role }}.json"
+        local k slot gpus port extra
+{% for key, value in env.items() %}
+        local -x {{ key }}="{{ value }}"
+{% endfor %}
+{% if role == 'prefill' and prefill_deepep_high_throughput %}
+        local -x VLLM_USE_BREAKABLE_CUDAGRAPH=0
+{% endif %}
+        for ((k=0; k<{{ dp }}; k++)); do
+            slot=$(({{ offset }} + k))
+            gpus=$(seq $((slot * {{ colocated_tp }})) $(((slot + 1) * {{ colocated_tp }} - 1)) | paste -sd, -)
+            port=$(({{ role | upper }}_PORT + k))
+{% if role == 'prefill' %}
+            extra="\"all2all_backend\": \"deepep_high_throughput\"{{ prefill_vllm_extra_json }}"
+{% else %}
+            extra="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
+{% endif %}
+{% if dp > 1 %}
+            extra="$extra, \"data_parallel_address\": \"$LOCAL_IP\", \"data_parallel_rank\": $k"
+{% endif %}
+            # NIXL adds the DP rank to its base port. Each role gets its own range.
+            launch_inference_rank "$port" "$gpus" "{{ dp }}" "{{ rpc + loop.index0 }}" "{$extra}" "{{ 5600 + offset }}" "$(rank_log "$INFER_NODE_RANK" "$slot")"
+            local_workers="$local_workers --{{ role }} http://$LOCAL_IP:$port"
+        done
+    }
+    launch_{{ role }}_group
+{% endfor %}
+    launch_router pd "$local_workers" "$local_router_port" "{{ router.policy }}" "$LOG_DIR/inference/router_${INFER_NODE_RANK}.log"

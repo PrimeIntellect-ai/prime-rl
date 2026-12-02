@@ -97,6 +97,15 @@ ADMIN_URLS=""
 ROUTER_ARGS=""
 {% if is_disaggregated -%}
 # External-LB: one prefill/decode endpoint per DP rank (PORT + k) on each node.
+{% if prefill_gpus_per_node %}
+for host in "${INFER_HOSTS[@]}"; do
+{% for role, ranks in [('PREFILL', prefill_gpus_per_node // inference_tp), ('DECODE', (gpus_per_node - prefill_gpus_per_node) // inference_tp)] %}
+    for ((k=0; k<{{ ranks }}; k++)); do
+        ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$(({{ role }}_PORT + k))/v1"
+    done
+{% endfor %}
+done
+{% else %}
 for ((r=0; r<NUM_INFER_REPLICAS; r++)); do
     replica_base=$((r * NODES_PER_INFER_REPLICA))
     for ((p=0; p<NUM_PREFILL_NODES; p++)); do
@@ -114,6 +123,7 @@ for ((r=0; r<NUM_INFER_REPLICAS; r++)); do
         done
     done
 done
+{% endif %}
 {%- else -%}
 # External-LB: one endpoint per DP rank (BACKEND_PORT + dp_local) on each node.
 for ((n=0; n<NUM_INFER_NODES; n++)); do
@@ -362,6 +372,10 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 
     DECODE_COMPILE_CFG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 
+{% if prefill_gpus_per_node %}
+{% set colocated_tp = inference_tp %}
+{% include "_colocated_pd.sh.j2" %}
+{% else %}
     REPLICA_BASE=$((REPLICA_IDX * NODES_PER_INFER_REPLICA))
 
     if [ "$RANK_IN_REPLICA" -lt "$NUM_PREFILL_NODES" ]; then
@@ -444,6 +458,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         fi
         launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$INFERENCE_DATA_PARALLEL_RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
+{% endif %}
 {%- else -%}
     # Start the single global router on inference node 0 (external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
