@@ -6,12 +6,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.checkpoint import load as dcp_load
 from torch.distributed.checkpoint import save as dcp_save
 from torch.optim import Optimizer
 
 from prime_rl.configs.trainer import CheckpointConfig
-from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress
+from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress, _load_app_state
 from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.utils import get_dcp_group
@@ -134,7 +133,7 @@ def test_offload_reuses_pinned_buffers_across_steps() -> None:
         assert pointers_after[key] == pointer, f"state buffer reallocated for {key}"
 
 
-def test_checkpoint_resume_restores_param_groups(tmp_path) -> None:
+def test_checkpoint_resume_restores_param_groups(tmp_path, monkeypatch) -> None:
     """Muon keeps its step count in the param groups, which an in-place offloaded load does not reach."""
 
     def setup():
@@ -152,7 +151,11 @@ def test_checkpoint_resume_restores_param_groups(tmp_path) -> None:
     run_steps(model, optimizer, num_steps=2, seed=2)
 
     resumed_model, resumed_optimizer = setup()
-    dcp_load({"app": AppState(resumed_model, [resumed_optimizer], progress=None)}, checkpoint_id=tmp_path)
+    monkeypatch.setattr("prime_rl.trainer.ckpt.get_dcp_group", lambda: None)
+    with monkeypatch.context() as restore:
+        restore.setattr(resumed_optimizer.base_optimizer, "step", lambda *a, **kw: pytest.fail("step during restore"))
+        _load_app_state(tmp_path, resumed_model, [resumed_optimizer], progress=None, model_only=False)
+    assert_states_offloaded(resumed_optimizer)
     assert [group["step"] for group in resumed_optimizer.param_groups] == [3, 3]
     run_steps(resumed_model, resumed_optimizer, num_steps=2, seed=2)
     assert_params_equal(model, resumed_model)
