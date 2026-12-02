@@ -1,6 +1,6 @@
-from typing import ClassVar
+from typing import Any, ClassVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from verifiers.v1.configs.client import ClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.trace import RunInfo
@@ -111,12 +111,31 @@ class SaveRequest(BaseRequest):
 
 
 class RestoreRef(BaseModel):
-    """A restore file, and the box snapshot it continues from. Whoever holds the
-    reference owns the snapshot and deletes it (`discard`) once nothing restores it."""
+    """A restore file, and the snapshots it continues from: the box's and those of the
+    VMs stopped with it. Whoever holds the reference owns the snapshots and deletes them
+    (`discard`) once nothing restores them."""
 
     trace_id: str
     path: str
-    snapshot: dict
+    snapshots: list[dict]
+
+    # TODO: remove the two legacy readers once checkpoints from before `snapshots`
+    # (2026-12) are gone.
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_snapshot(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
+            data = {**data, "snapshots": [data["snapshot"]]}
+            del data["snapshot"]
+        return data
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A pickled reference (`OpenEpisode`) loads without validation.
+        fields = state.get("__dict__", {})
+        if "snapshot" in fields and "snapshots" not in fields:
+            fields["snapshots"] = [fields.pop("snapshot")]
+            state["__pydantic_fields_set__"] = set(fields)
+        super().__setstate__(state)
 
 
 class SaveResponse(BaseResponse):
@@ -136,7 +155,7 @@ class ReleaseRequest(BaseRequest):
 
 
 class DiscardRequest(BaseRequest):
-    """Delete box snapshots (dumped `Snapshot`s) that nothing will restore."""
+    """Delete snapshots (dumped `Snapshot`s) that nothing will restore."""
 
     method: ClassVar[str] = "discard"
     snapshots: list[dict]

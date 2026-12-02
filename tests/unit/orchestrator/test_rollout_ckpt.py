@@ -111,7 +111,7 @@ def kept(hook: PayloadHook) -> vf.Trace:
 
 
 def restore_ref(trace_id: str, directory="/ckpt") -> RestoreRef:
-    return RestoreRef(trace_id=trace_id, path=f"{directory}/{trace_id}.restore", snapshot={"id": f"s-{trace_id}"})
+    return RestoreRef(trace_id=trace_id, path=f"{directory}/{trace_id}.restore", snapshots=[{"id": f"s-{trace_id}"}])
 
 
 def test_the_sink_state_round_trips_through_the_checkpoint_file(tmp_path):
@@ -475,7 +475,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     o.control_steps = set()
     o.progress = o.train_source = None
     o.config_state = lambda: {}
-    restore = RestoreRef(trace_id="t1", path=str(tmp_path / "t1.restore"), snapshot={"id": "s1"})
+    restore = RestoreRef(trace_id="t1", path=str(tmp_path / "t1.restore"), snapshots=[{"id": "s1"}])
 
     class Env:
         orphan_snapshots: list = []

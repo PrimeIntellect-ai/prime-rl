@@ -600,6 +600,7 @@ A resume restores:
 - The finished episodes that did not ship: the episodes in the result queue, the groups that still collect episodes, the traces queued for a batch, and a batch that the trainer did not take yet. Their training arrays are in `step_{n}/orchestrator/rollouts/arrays/`.
 - The open train groups, with the number of episodes that each group still owes. A resume does not re-run them whole.
 - The running rollouts. Each env worker takes a memory checkpoint of the sandbox of each running rollout and writes a restore file to `step_{n}/orchestrator/rollouts/`. The resumed run continues each rollout in a new sandbox, before it starts new work. An env worker pool reads and writes these files only in its `--output-dir`. The launchers set it to the run directory. If you start a pool yourself, set it to the run directory too.
+- The tool servers of the running rollouts that run on Prime VMs of their own (a toolset `runtime` of type `prime`). Each such VM takes a memory checkpoint in the same stop as its sandbox. The resumed run continues the VM beside the new sandbox, so the server keeps its memory and files. The checkpoint first waits until no tool call between the sandbox and its tool server VMs is open, for at most 60 seconds.
 - The in-flight limit of the concurrency controller.
 
 These start over:
@@ -608,8 +609,9 @@ These start over:
   - A rollout on a runtime without memory snapshots, for example the subprocess runtime.
   - A rollout of a harness that cannot continue from a memory snapshot. The null, bash and ACP harnesses (for example rlm) can.
   - A rollout of an episode with more than one agent run.
-  - A rollout whose task has tool servers, shared tools or services of its own.
+  - A rollout whose task has services, shared tools, or tool servers that do not run on Prime VMs of their own. A tool server on the env worker host (the default) cannot take a memory checkpoint.
   - A rollout that has not booted its sandbox yet, or that is in setup or scoring.
+  - A rollout with tool server VMs that had a tool call open for the whole of the 60 seconds that its checkpoint waits.
 - A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
