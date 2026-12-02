@@ -29,6 +29,50 @@ Configs are split by who writes them:
 - `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `engine`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads, and the blocks that only one component uses. An entrypoint builds them, or an external launcher (e.g. a Kubernetes operator) writes them.
 - `prime_rl.configs.*` (`shared`, `monitors`, `algorithm`, ...): the blocks that several components use.
 
+Each entrypoint (outer box) launches component processes (inner nodes). A node shows the public section the entrypoint nests, and the component config the process reads. Arrows show the main data flow.
+
+```mermaid
+flowchart LR
+  subgraph rl["uv run rl · RLConfig"]
+    subgraph rl_inference["inference · InferenceSection → InferenceConfig"]
+      rl_router["router · RouterConfig"] --> rl_engine["engine ×N · EngineConfig"]
+    end
+    rl_orchestrator["orchestrator · OrchestratorSection → OrchestratorConfig"]
+    rl_trainer["trainer · TrainerSection → TrainerConfig"]
+    rl_env["env-worker-pool ×source · EnvWorkerPoolConfig"]
+    rl_orchestrator -- requests --> rl_router
+    rl_orchestrator -- episodes --> rl_env
+    rl_orchestrator -- rollouts --> rl_trainer
+    rl_trainer -- weights --> rl_engine
+  end
+
+  subgraph sft["uv run sft · SFTConfig"]
+    sft_trainer["trainer · fields at the top level"]
+    subgraph sft_inference["inference · ServingSection → InferenceConfig"]
+      sft_router["router · RouterConfig"] --> sft_engine["engine ×N · EngineConfig"]
+    end
+    sft_eval["online eval · SFTOnlineEvalSection → SFTOnlineEvalConfig"]
+    sft_env["env-worker-pool ×eval source · EnvWorkerPoolConfig"]
+    sft_trainer -- weights --> sft_engine
+    sft_eval -- requests --> sft_router
+    sft_eval -- episodes --> sft_env
+  end
+
+  subgraph inference["uv run inference · InferenceConfig"]
+    inf_router["router · RouterConfig"] --> inf_engine["engine ×N · EngineConfig"]
+  end
+
+  subgraph eval["uv run eval · EvalConfig"]
+    eval_loop["eval loop"] -- episodes --> eval_env["env-worker-pool ×source · EnvWorkerPoolConfig"]
+  end
+
+  subgraph pretrain["uv run pretrain · PretrainConfig"]
+    pretrain_trainer["trainer · fields at the top level"]
+  end
+```
+
+The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worker-pool`) run one process from its component config. External launchers use them.
+
 Follow these rules when you add or move a field:
 
 1. An entrypoint config subclasses `EntrypointConfig`. A component config subclasses `ComponentConfig`. `test_config_layout` checks that each lives in its package.
