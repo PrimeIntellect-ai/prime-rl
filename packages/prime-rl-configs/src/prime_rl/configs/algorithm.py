@@ -96,6 +96,41 @@ class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
     """Multiplier on subagent input and output tokens before group normalization. Uses harness-declared ``subagent_call`` edges and their continuations, compaction attempts, and compacted contexts; unlabelled calls count at full weight. Nested subagents use the same multiplier. 0 excludes subagent tokens, 1 counts them fully. Does not change the turns term or training-token weights."""
 
 
+class BudgetLengthPenaltyConfig(BaseConfig):
+    """Penalty against a token budget, subtracted from each rollout's reward before the GRPO baseline:
+    ``r - clip(weight * (num_total_tokens / budget) ** alpha + penalty_weight * min(max_penalty, sum of the
+    penalty_metrics), 0, 1)``. A group where no rollout has a positive reward is not charged."""
+
+    type: Literal["budget"] = "budget"
+
+    budget: int = Field(gt=0)
+    """Token budget the rollout's total tokens are measured against."""
+
+    alpha: float = Field(1.5, gt=0, allow_inf_nan=False)
+    """Exponent on the budget fraction."""
+
+    weight: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Scale on the budget term."""
+
+    penalty_metrics: list[str] = Field(default_factory=list)
+    """Trace metrics summed into an extra penalty term."""
+
+    penalty_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Scale on the summed ``penalty_metrics``. 0 disables the term."""
+
+    max_penalty: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Cap on the summed ``penalty_metrics`` before ``penalty_weight``. None leaves it uncapped."""
+
+    apply_to: Literal["all", "solved"] = "all"
+    """``"solved"`` charges only rollouts with reward >= 1, so a failed rollout keeps its reward whatever its length."""
+
+    @model_validator(mode="after")
+    def penalty_weight_needs_metrics(self):
+        if self.penalty_weight > 0 and not self.penalty_metrics:
+            raise ValueError("length_penalty.penalty_weight is set but penalty_metrics is empty")
+        return self
+
+
 class CostLengthPenaltyConfig(BaseConfig):
     """Linear cost penalty subtracted from every rollout's reward before the GRPO baseline:
     ``r - clip(weight * cost, 0, 1)``, with
@@ -129,7 +164,7 @@ class CostLengthPenaltyConfig(BaseConfig):
 
 
 LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
+    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | BudgetLengthPenaltyConfig | CostLengthPenaltyConfig,
     Field(discriminator="type"),
 ]
 
@@ -226,6 +261,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
         if isinstance(value, dict):
             return {"type": "linear", **value}
         return value
+
+    violation_reward: float | None = Field(None, allow_inf_nan=False)
+    """Reward for a rollout whose task scoring the env skipped (``trace.info["scoring_skipped"]``): a limit under ``scoring.skip``, or a stop declared with ``skip_scoring``. It replaces the shaped reward before the baseline, so the length penalty does not apply to it. None keeps the rollout's own reward."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""

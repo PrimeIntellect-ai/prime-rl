@@ -6,6 +6,7 @@ import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.algorithm import (
+    BudgetLengthPenaltyConfig,
     CostLengthPenaltyConfig,
     GRPOAlgoConfig,
     LinearSubagentLengthPenaltyConfig,
@@ -65,6 +66,7 @@ class GRPOAlgorithm(Algorithm):
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
+        self.violation_reward = config.violation_reward
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
@@ -80,6 +82,23 @@ class GRPOAlgorithm(Algorithm):
         if length_penalty is None or not (rewards > 0).any():
             # A group where every rollout failed has no success to keep, so it is not charged for length.
             shaped_rewards = rewards
+        elif isinstance(length_penalty, BudgetLengthPenaltyConfig):
+            tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
+            cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
+            if length_penalty.penalty_weight > 0:
+                breaks = torch.tensor(
+                    [
+                        sum(trace.metrics.get(name) or 0.0 for name in length_penalty.penalty_metrics)
+                        for trace in traces
+                    ],
+                    dtype=torch.float64,
+                )
+                if length_penalty.max_penalty is not None:
+                    breaks = breaks.clamp(max=length_penalty.max_penalty)
+                cost = cost + length_penalty.penalty_weight * breaks
+            if length_penalty.apply_to == "solved":
+                cost = cost * (rewards >= 1.0)
+            shaped_rewards = rewards - cost.clamp(0, 1).to(rewards.dtype)
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
             # Subagent tokens count like the main agent's.
@@ -119,6 +138,9 @@ class GRPOAlgorithm(Algorithm):
             )
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty
+        if self.violation_reward is not None:
+            violations = torch.tensor(["scoring_skipped" in trace.info for trace in traces], dtype=torch.bool)
+            shaped_rewards = shaped_rewards.masked_fill(violations, self.violation_reward)
         baseline = shaped_rewards.mean()
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
