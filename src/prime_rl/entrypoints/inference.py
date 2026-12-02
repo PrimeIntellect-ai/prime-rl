@@ -8,7 +8,11 @@ from typing import Any
 
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.components.router import build_vllm_router_cmd
-from prime_rl.configs.components.engine import MooncakeKVCacheOffloadConfig, prefill_uses_deepep_high_throughput
+from prime_rl.configs.components.engine import (
+    MooncakeKVCacheOffloadConfig,
+    keep_engine_fields,
+    prefill_uses_deepep_high_throughput,
+)
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
@@ -48,14 +52,14 @@ def write_config(
 ) -> Path:
     """Write resolved config to disk.
 
-    With ``engine_only``, the router is nulled so per-rank processes run bare
-    engines — the sbatch script starts the single global router.
+    With ``engine_only``, only the engine fields are kept: per-rank processes run
+    ``engine``, and the sbatch script starts the single global router.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     config_path = output_dir / INFERENCE_CONFIG
     config_dict = dump_resolved_config(config, exclude=exclude)
     if engine_only:
-        config_dict["router"] = None
+        config_dict = keep_engine_fields(config_dict)
     with open(config_path, "w") as f:
         json.dump(config_dict, f, indent=2)
     return config_path
@@ -64,7 +68,7 @@ def write_config(
 def write_pd_configs(config: InferenceConfig, output_dir: Path) -> None:
     """Write one engine config per P/D role (``inference-{role}.json``); the sbatch picks it by ``$ROLE``."""
     for role, role_config in dump_pd_components(config).items():
-        (output_dir / f"inference-{role}.json").write_text(json.dumps(role_config, indent=2))
+        (output_dir / f"inference-{role}.json").write_text(json.dumps(keep_engine_fields(role_config), indent=2))
 
 
 def mooncake_offloads(config: InferenceConfig | None) -> dict[str, MooncakeKVCacheOffloadConfig]:

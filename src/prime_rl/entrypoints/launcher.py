@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.configs.components.engine import keep_engine_fields
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OnlineEvalSourceConfig
 from prime_rl.configs.entrypoints.supervised import BaseValConfig, SupervisedTrainerConfig
@@ -131,8 +132,8 @@ def write_eval_subconfigs(config: SupervisedTrainerConfig, config_dir: Path, str
         exclude_inference = {"deployment", "slurm", "output_dir", "dry_run"}
         inference_dict = dump_resolved_config(config.inference, exclude=exclude_inference)
         if strip_router:
-            # Per-rank processes run bare engines; the sbatch starts the single global router.
-            inference_dict["router"] = None
+            # Per-rank processes run `engine`; the sbatch starts the single global router.
+            inference_dict = keep_engine_fields(inference_dict)
         with open(config_dir / INFERENCE_CONFIG, "w") as f:
             json.dump(inference_dict, f, indent=2)
 
