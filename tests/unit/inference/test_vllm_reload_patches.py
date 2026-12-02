@@ -2,7 +2,7 @@ import inspect
 from types import SimpleNamespace
 
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.minimax_rms_norm import rms_norm_tp
 from vllm.model_executor.model_loader.reload.layerwise import _get_original_loader
@@ -63,7 +63,8 @@ def test_minimax_norm_loader_is_named_for_layerwise_reload(monkeypatch):
     monkey_patch_minimax_m2_named_norm_loaders()
     assert rms_norm_tp.MiniMaxText01RMSNormTP.__init__ is patched
 
-    with set_current_vllm_config(VllmConfig()):
+    # CPU runners have no platform to infer the device from
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
         norm = rms_norm_tp.MiniMaxText01RMSNormTP(4)
     loader = norm.weight.weight_loader
     assert loader.__name__ == "weight_loader"
