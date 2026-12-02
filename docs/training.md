@@ -320,12 +320,22 @@ A question without a label is not trained. A record with no labelled question or
 
 **Loss and metrics.** Soft cross-entropy plus `brier_weight` (default 0) × Brier score per labelled question, in float32. `loss_mask` is True at exactly one token per labelled question (the last token it is read at, which is what `log.log_data` shows), so `loss/mean`, `val/loss` and the gradient scaling count labelled questions. `loss/perplexity` and `val/perplexity` are exp of that loss. `loss/{ce,brier,accuracy}/*` and `val/{ce,brier,accuracy}/*` are per-question stats; `accuracy` is whether the top logit is a top option of the target.
 
-**Strategies.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` under the first entry of `architectures` in the checkpoint's `config.json`; the trainer builds it as `Strategy(tokenizer, model_config)`. The registry ships empty.
+**Strategies.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` under the first entry of `architectures` in the checkpoint's `config.json`; the trainer builds it as `Strategy(tokenizer, model_config)`. The registry holds [Clef-Flash](#clef-flash)'s strategy.
 
 - `render_request(request, max_tokens)` returns a `RenderedRequest` (`input_ids`, attention segments `seq_lens`, and per question its `read_spans`: increasing `[start, end)` spans, each inside one segment), or `None` to skip. It must be deterministic.
-- `option_logits(model, hidden_states, input_ids, questions)` returns every question's option logits concatenated, 1-D, in `Question.options` order. It attends causally within a segment (padding joins the last one), calls the model's modules rather than their raw weights, and the model must freeze any trainable parameter it never uses.
+- `option_logits(model, hidden_states, input_ids, questions)` returns every question's option logits concatenated, 1-D, in `Question.options` order. It attends causally within a segment (padding joins the last one), calls the model's modules rather than their raw weights (an untied LM head's weight may be read raw: it stays gathered with the final norm through the forward), and the model must freeze any trainable parameter it never uses.
 
 **Not supported:** `model.cp > 1`, `[model.vlm]`, `[model.lora]`, `[data.fake]` and `[eval]`.
+
+### Clef-Flash
+
+Clef-Flash is the Qwen3.5 model with a joint schema decision head that vLLM serves as `ClefFlashForJointSchema` (e.g. `Cloudflare/clef-flash`). It is detected as vLLM detects it: a `joint_head_config.json` next to a Qwen3.5 `config.json` whose `architectures` is `["Qwen3_5ForConditionalGeneration"]`. The trainer then rewrites the config in memory as vLLM does, to `architectures = ["ClefFlashForJointSchema"]` with the head's config as `joint_head_config`, which selects its System One strategy. It trains with SFT and `[data.system_one]` only; `[model.quantization]`, scratch init, a `tokenizer.name` other than `model.name` and RL are refused.
+
+The strategy renders vLLM's Clef-Flash prompt, text only: the state (a string as is, any other value as compact JSON with sorted keys), then every question with its options, in one attention segment. A question is read at its instructions, then at its options in the head's order (noul `true` then `false`, choices sorted by id, score levels by index). As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse is skipped with a warning.
+
+Step directories keep a stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads, with the head in `joint_head.safetensors`, unprefixed and outside the weight index. The FP8 tools refuse Clef-Flash checkpoints.
+
+`uv run inference --vllm.model <release or export> --router None` serves the model on vLLM's `/v1/systemone` endpoint; it refuses a step directory. Until vllm-router keeps JSON key order, the router reorders the request's questions and options, so run without it.
 
 ### Launch
 

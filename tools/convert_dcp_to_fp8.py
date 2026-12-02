@@ -31,6 +31,8 @@ def convert(
     if block_size <= 0:
         raise ValueError("block_size must be positive")
     checkpoint = open_checkpoint(ckpt_dir)
+    if hasattr(checkpoint.model.config, "joint_head_config"):
+        raise ValueError("Clef-Flash exports to BF16 only: FP8 export would drop its joint schema head")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
     modules_to_not_convert: list[str] = []
 

@@ -66,6 +66,7 @@ from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
+from prime_rl.trainer.models.qwen3_5 import modeling_clef_flash
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
@@ -409,6 +410,8 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
             target_config.layer_types = target_config.layer_types[:num_hidden_layers]
 
     custom_vlm_cls = get_custom_vlm_cls(model_config)
+    if modeling_clef_flash.detect_clef_flash(config.name, model_config):  # Rewrites model_config in place, as vLLM does
+        custom_vlm_cls = modeling_clef_flash.ClefFlashForJointSchema
     if custom_vlm_cls is None and not supports_custom_impl(model_config):
         raise ValueError(
             f"{model_config.model_type!r} has no PrimeRL model implementation. "
@@ -801,6 +804,9 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig):
     load_dcp_start_time = time.perf_counter()
     state_dict = model.state_dict()
     state_dict = strip_lora_from_state_dict(state_dict)
+    if isinstance(model, modeling_clef_flash.ClefFlashForJointSchema):  # Its head loads from its own file
+        state_dict = {name: tensor for name, tensor in state_dict.items() if not name.startswith("pooler.head.")}
+        modeling_clef_flash.load_joint_head(model, source_path)
     if model.config.tie_word_embeddings:
         # Tied checkpoints ship no lm_head weight: the head loads through the input embedding it shares.
         assert model.lm_head.weight is model.get_input_embeddings().weight, (

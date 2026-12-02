@@ -129,6 +129,8 @@ def list_shards(model_dir: Path) -> list[str]:
 
 def convert(input_dir: Path, output_dir: Path | None = None, block_size: int = 128) -> Path:
     input_dir = input_dir.resolve()
+    if (input_dir / "joint_head_config.json").exists():
+        raise ValueError(f"{input_dir} holds Clef-Flash, which FP8 conversion does not support")
     output_dir = output_dir or input_dir.with_name(input_dir.name + "-FP8")
     output_dir.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
