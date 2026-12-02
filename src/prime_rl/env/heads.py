@@ -54,8 +54,8 @@ class TraceHead(BaseModel):
     rewards: dict[str, vf.Reward | None] = Field(default_factory=dict)
     metrics: dict[str, float | None] = Field(default_factory=dict)
     info: dict[str, Any] = Field(default_factory=dict)
-    """prime-rl's entries of the trace's info: the references to its training samples, and the
-    credit the orchestrator assigns."""
+    """prime-rl's entries of the trace's info: the references to its training samples, why the env
+    skipped its scoring, and the credit the orchestrator assigns."""
     ok: bool = False
     is_completed: bool = False
     is_timeout: bool = False
@@ -191,7 +191,7 @@ def trace_head(trace: vf.Trace) -> TraceHead:
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
-    info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    info = {key: trace.info[key] for key in (PAYLOAD_INFO_KEY, "scoring_skipped") if key in trace.info}
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),

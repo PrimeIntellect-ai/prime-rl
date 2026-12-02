@@ -86,6 +86,9 @@ class LinearLengthPenaltyConfig(BaseConfig):
     num_turns_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
     """Scale on the turns term (``pass_rate * (rollout num_turns / group's max num_turns)``). 0 disables the term."""
 
+    apply_to: Literal["all", "solved"] = "all"
+    """Which rollouts the penalty reaches. ``"all"`` penalizes every rollout in the group. ``"solved"`` penalizes only rollouts with reward >= 1 and normalizes each term by its max over those rollouts, so a failed rollout keeps its reward whatever its length and length never ranks failures against each other."""
+
 
 class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
     """Linear penalty using per-call output and new input tokens, weighted by semantic subagent membership before group normalization. Assumes branches do not share physical prefixes."""
@@ -94,6 +97,50 @@ class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
 
     subagent_token_weight: float = Field(0.0, ge=0, le=1, allow_inf_nan=False)
     """Multiplier on subagent input and output tokens before group normalization. Uses harness-declared ``subagent_call`` edges and their continuations, compaction attempts, and compacted contexts; unlabelled calls count at full weight. Nested subagents use the same multiplier. 0 excludes subagent tokens, 1 counts them fully. Does not change the turns term or training-token weights."""
+
+
+class BudgetLengthPenaltyConfig(BaseConfig):
+    """Penalty against a token budget, subtracted from every rollout's reward before the GRPO baseline:
+    ``r - clip(weight * (num_total_tokens / budget) ** alpha + penalty_weight * min(max_penalty, sum of
+    the penalty_metrics), 0, 1)``. It neither scales with the group's pass rate nor depends on the rest of
+    the group. With ``apply_to = "all"`` it reaches failed rollouts too, so a long failure scores below a short one."""
+
+    type: Literal["budget"] = "budget"
+
+    budget: int = Field(gt=0)
+    """Token budget the cost is measured against, normally the env's ``agent.max_total_tokens``: the
+    rollout's ``num_total_tokens`` (new input counted once, plus all output) is the count that limit applies to."""
+
+    alpha: float = Field(1.5, gt=0, allow_inf_nan=False)
+    """Exponent on the budget fraction. Above 1 the penalty stays small for short rollouts and rises
+    steeply toward the budget."""
+
+    weight: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """The penalty at the budget (lambda), before the clip to 1. 0 disables the penalty. Each source
+    sets its own, so sources sampled at different reasoning efforts can weigh length differently."""
+
+    penalty_metrics: list[str] = Field(default_factory=list)
+    """Trace metrics that count a rollout's rule breaks, such as a task metric counting its malformed
+    tool calls. Their sum, capped at ``max_penalty`` and scaled by ``penalty_weight``, adds to the length
+    cost inside the same clip: the rollout keeps running and scoring, and pays per break. A metric the
+    trace lacks counts 0."""
+
+    penalty_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Penalty per unit of the summed ``penalty_metrics`` (gamma). 0 disables the term."""
+
+    apply_to: Literal["all", "solved"] = "all"
+    """Which rollouts the penalty reaches. ``"all"`` charges every rollout. ``"solved"`` charges only rollouts
+    with reward >= 1, so a failed rollout keeps its reward whatever its length."""
+
+    max_penalty: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Cap on the summed ``penalty_metrics`` before ``penalty_weight`` scales it. None leaves it uncapped
+    (the clip to 1 still bounds the whole penalty)."""
+
+    @model_validator(mode="after")
+    def penalty_weight_needs_metrics(self):
+        if self.penalty_weight > 0 and not self.penalty_metrics:
+            raise ValueError("length_penalty.penalty_weight is set but penalty_metrics is empty")
+        return self
 
 
 class CostLengthPenaltyConfig(BaseConfig):
@@ -129,7 +176,10 @@ class CostLengthPenaltyConfig(BaseConfig):
 
 
 LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
+    LinearLengthPenaltyConfig
+    | LinearSubagentLengthPenaltyConfig
+    | BudgetLengthPenaltyConfig
+    | CostLengthPenaltyConfig,
     Field(discriminator="type"),
 ]
 
@@ -218,7 +268,7 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. A group where no rollout has a positive reward is never charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
+    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``budget`` charges total tokens against a token budget; ``cost`` charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. A group where no rollout has a positive reward is never charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
 
     @field_validator("length_penalty", mode="before")
     @classmethod
@@ -226,6 +276,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
         if isinstance(value, dict):
             return {"type": "linear", **value}
         return value
+
+    violation_reward: float | None = Field(None, allow_inf_nan=False)
+    """Reward for a rollout whose task scoring the env skipped (``trace.info["scoring_skipped"]``): a truncation or timeout listed in the env's ``scoring.skip`` (a turn, token, or budget limit), or a stop declared with ``@vf.stop(skip_scoring=...)`` such as a format check. It replaces the rollout's shaped reward before the baseline, so the length penalty does not apply to it; the penalty's ``pass_rate`` still counts the rollout as 0. Set it below the task's failing reward (e.g. ``-0.1`` for rewards in [0, 1]) to rank violations under well-formed failures. None keeps the rollout's own reward: it has none, so 0."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
