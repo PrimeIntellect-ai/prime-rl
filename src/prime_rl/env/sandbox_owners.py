@@ -1,12 +1,20 @@
 """Ownership of Prime sandboxes provisioned by launcher-managed env pools."""
 
+import asyncio
 import fcntl
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from prime_rl.utils.logger import get_logger
+
+REAP_CONCURRENCY = 32
+"""Pools whose sandboxes are deleted at once. Each attempt of a large run leaves one marker per
+env-pool replica (~1,700 on INTELLECT-4), and one bulk delete is a round trip to the sandbox
+API, so a sequential reap of two attempts took ~33 min. The cap keeps the API under its rate
+limits."""
 
 
 def _label(marker: Path) -> str:
@@ -55,36 +63,49 @@ async def _reap(config_dir: Path) -> None:
 
     from prime_sandboxes import AsyncSandboxClient
 
+    t0 = time.perf_counter()
+    gate = asyncio.Semaphore(REAP_CONCURRENCY)
     async with AsyncSandboxClient() as client:
-        for marker in markers:
-            # Even an older attempt can still be serving. Only a dead pool releases its lock.
-            # A lock held on another node may not be visible here; after a requeue the
-            # earlier attempt's processes are gone anyway.
-            # Opened writable: on NFS an exclusive flock is a POSIX write lock.
+        counts = await asyncio.gather(*(_reap_marker(client, marker, gate) for marker in markers))
+    get_logger().info(
+        f"Reaped {sum(1 for n in counts if n is not None)}/{len(markers)} sandbox pools of earlier attempts "
+        f"({sum(n or 0 for n in counts)} sandboxes) in {time.perf_counter() - t0:.0f}s"
+    )
+
+
+async def _reap_marker(client, marker: Path, gate: asyncio.Semaphore) -> int | None:
+    """Delete one dead pool's sandboxes and its marker. Returns the number of sandboxes it
+    terminated, or None when the marker stays (pool still serving, or the delete failed)."""
+    async with gate:
+        # Even an older attempt can still be serving. Only a dead pool releases its lock.
+        # A lock held on another node may not be visible here; after a requeue the
+        # earlier attempt's processes are gone anyway.
+        # Opened writable: on NFS an exclusive flock is a POSIX write lock.
+        try:
+            owner = marker.open("r+")
+        except OSError as e:
+            get_logger().warning(f"Not reaping the sandboxes of {marker}: cannot open it - {e!r}")
+            return None
+        with owner:
             try:
-                owner = marker.open("r+")
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                get_logger().warning(f"Not reaping the sandboxes of {marker}: its pool is still serving")
+                return None
             except OSError as e:
-                get_logger().warning(f"Not reaping the sandboxes of {marker}: cannot open it - {e!r}")
-                continue
-            with owner:
-                try:
-                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    get_logger().warning(f"Not reaping the sandboxes of {marker}: its pool is still serving")
-                    continue
-                except OSError as e:
-                    get_logger().warning(f"Not reaping the sandboxes of {marker}: cannot lock it - {e!r}")
-                    continue
-                try:
-                    result = await client.bulk_delete(labels=[_label(marker)])
-                except Exception as e:  # noqa: BLE001 - cleanup is best-effort, see above
-                    get_logger().warning(f"Failed to terminate the sandboxes of {marker} - {e!r}")
-                    continue
-                if result.failed:
-                    get_logger().warning(f"Failed to terminate sandboxes of {marker}: {result.failed}")
-                    continue
-                if result.succeeded:
-                    get_logger().info(
-                        f"Requested termination of {len(result.succeeded)} sandboxes from {marker.parent.parent.parent.name}"
-                    )
-                marker.unlink(missing_ok=True)
+                get_logger().warning(f"Not reaping the sandboxes of {marker}: cannot lock it - {e!r}")
+                return None
+            try:
+                result = await client.bulk_delete(labels=[_label(marker)])
+            except Exception as e:  # noqa: BLE001 - cleanup is best-effort, see above
+                get_logger().warning(f"Failed to terminate the sandboxes of {marker} - {e!r}")
+                return None
+            if result.failed:
+                get_logger().warning(f"Failed to terminate sandboxes of {marker}: {result.failed}")
+                return None
+            if result.succeeded:
+                get_logger().info(
+                    f"Requested termination of {len(result.succeeded)} sandboxes from {marker.parent.parent.parent.name}"
+                )
+            marker.unlink(missing_ok=True)
+            return len(result.succeeded or [])
