@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.algorithm import GRPOAlgoConfig
 from prime_rl.configs.components.orchestrator import CheckpointConfig, CurriculumConfig, OrchestratorConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.types import RestoreRef
