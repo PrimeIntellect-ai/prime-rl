@@ -69,6 +69,30 @@ def setup_optimizer(
     return optimizer, None
 
 
+@torch.no_grad()
+def initialize_optimizer_state(optimizer: OptimizerLike) -> None:
+    """Create the state the first step would, so that a checkpoint load fills it in place. Without it, DCP creates
+    the state with a zero-gradient step, which allocates a gradient for every parameter and compiles Muon's updates.
+    Full offload creates its CPU state itself; SignSGD has none."""
+    if isinstance(optimizer, CPUOffloadOptimizer):
+        optimizer = optimizer.base_optimizer
+    if isinstance(optimizer, Muon):
+        optimizer.initialize_state()
+    elif isinstance(optimizer, AdamW):
+        for group in optimizer.param_groups:
+            # AdamW keeps `step` on the parameter's device only when fused or capturable
+            on_param_device = group["fused"] or group["capturable"]
+            for param in group["params"]:
+                state = optimizer.state[param]
+                if state:
+                    continue
+                state["step"] = torch.zeros((), dtype=torch.float32, device=param.device if on_param_device else "cpu")
+                state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                if group["amsgrad"]:
+                    state["max_exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+
+
 def _create_optimizer(
     config: OptimizerConfig,
     named_params: list[tuple[str, nn.Parameter]],
