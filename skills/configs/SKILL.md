@@ -92,6 +92,6 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Key files
 
-- `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
+- `packages/prime-rl-configs/src/prime_rl/configs/` — `entrypoints/` holds the public configs users write (`RLConfig`, `SFTConfig`, ...); `components/` holds the configs each process reads (`TrainerConfig`, `OrchestratorConfig`, `RouterConfig`, ...); top-level modules hold the blocks both use. `utils/config.py` re-exports `BaseConfig` and `cli`
 - `dev/` — debug configs and small environment runs (e.g. `examples/reverse-text/`)
 - `recipes/` — frontier-model configs, one folder per model

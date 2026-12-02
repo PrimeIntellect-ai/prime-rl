@@ -2,8 +2,8 @@ from pathlib import Path
 
 import torch
 
+from prime_rl.configs.components.trainer import LoRAConfig
 from prime_rl.configs.shared import WeightBroadcastConfig
-from prime_rl.configs.trainer import LoRAConfig
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.transports.weights.base import (
     WeightReceiver,

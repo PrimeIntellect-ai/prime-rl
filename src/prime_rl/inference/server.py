@@ -1,7 +1,7 @@
 import logging.config
 import os
 
-from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
+from prime_rl.configs.entrypoints.inference import InferenceConfig, setup_dummy_load
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 
 

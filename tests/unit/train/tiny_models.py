@@ -8,8 +8,8 @@ import torch
 from renderers import AutoRendererConfig
 from transformers import AutoModelForCausalLM, Glm4MoeConfig, LlamaConfig, PretrainedConfig, Qwen3Config, Qwen3MoeConfig
 
-from prime_rl.configs.sft import SFTDataConfig
-from prime_rl.configs.trainer import CompileConfig, ModelConfig
+from prime_rl.configs.components.trainer import CompileConfig, ModelConfig
+from prime_rl.configs.entrypoints.sft import SFTDataConfig
 from prime_rl.trainer.data import setup_dataloader
 from prime_rl.trainer.model import forward, resolve_auto_attn
 from prime_rl.trainer.models import get_custom_causal_lm_cls

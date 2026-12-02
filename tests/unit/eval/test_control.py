@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from prime_rl.configs.orchestrator import ConcurrencyConfig
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator.concurrency import LOAD_WINDOW_POLLS, ConcurrencyController, EngineLoadSample
 

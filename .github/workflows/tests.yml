@@ -77,12 +77,13 @@ jobs:
           /tmp/slim/bin/python - <<'PY'
           import sys
 
-          from prime_rl.configs.rl import RLConfig
-          from prime_rl.configs.sft import SFTConfig
-          from prime_rl.configs.inference import InferenceConfig
-          from prime_rl.configs.orchestrator import OrchestratorConfig
-          from prime_rl.configs.trainer import TrainerConfig
-          from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig
+          from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
+          from prime_rl.configs.components.orchestrator import OrchestratorConfig
+          from prime_rl.configs.components.router import RouterConfig
+          from prime_rl.configs.components.trainer import TrainerConfig
+          from prime_rl.configs.entrypoints.inference import InferenceConfig
+          from prime_rl.configs.entrypoints.rl import RLConfig
+          from prime_rl.configs.entrypoints.sft import SFTConfig
           from prime_rl.utils.config import BaseConfig, find_package_resource, rgetattr, rsetattr
           from prime_rl.utils.validation import propagate_shared_fields
 
@@ -103,7 +104,7 @@ jobs:
         run: |
           /tmp/slim/bin/python - <<'PY'
           from pydantic_config import cli
-          from prime_rl.configs.sft import SFTConfig
+          from prime_rl.configs.entrypoints.sft import SFTConfig
           # The slim wheel intentionally excludes taskset packages, so validate a real
           # SFT config here. RL recipes are covered by the full config suite.
           for cfg_cls, args in [

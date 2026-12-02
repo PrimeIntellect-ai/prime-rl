@@ -35,7 +35,7 @@ from typing import Any
 import msgspec
 import torch
 
-from prime_rl.configs.orchestrator import CheckpointConfig
+from prime_rl.configs.components.orchestrator import CheckpointConfig
 from prime_rl.configs.shared import ckpt_output_dir
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.orchestrator.metrics import TrainEpisodes

@@ -10,8 +10,8 @@ from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
 
 if TYPE_CHECKING:
-    from prime_rl.configs.inference import InferenceConfig
-    from prime_rl.configs.rl import RLConfig
+    from prime_rl.configs.entrypoints.inference import InferenceConfig
+    from prime_rl.configs.entrypoints.rl import RLConfig
 
 
 def default_output_dir() -> Path:
@@ -93,7 +93,7 @@ def dump_env_worker_pool_components(config: "RLConfig") -> dict[str, dict]:
     ``PRL_ENV_ADDRESSES``. Unlike the local launcher's configs these carry no
     ``address_file``, and paths are kept as configured rather than made absolute here.
     """
-    from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
+    from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
     from prime_rl.configs.shared import ckpt_output_dir
 
     orchestrator = config.orchestrator

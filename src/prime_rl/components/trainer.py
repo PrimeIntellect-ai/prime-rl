@@ -8,7 +8,7 @@ which is also runnable as ``python -m prime_rl.trainer.rl.train`` (used by
 the ``rl`` launcher under torchrun).
 """
 
-from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.configs.components.trainer import TrainerConfig
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.process import set_proc_title
 
