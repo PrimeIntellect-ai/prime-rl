@@ -36,7 +36,7 @@ The trainer only runs `prime-rl`'s own model implementations, selected from the 
 | GLM-4 / GLM-4.5 / INTELLECT-3 | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | ✅ | ✅ |
 | GPT-OSS | `unsloth/gpt-oss-20b-BF16`, … | ✅ | ✅ |
 | DeepSeek V4 | `deepseek-ai/DeepSeek-V4-Flash-0731` | ✅ | ✅ |
-| Inkling 2 (text only) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini` | ✅ | ❌ |
+| Inkling 2 (text only) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini` | ✅ | ✅ |
 
 GPT-OSS uses FlashAttention 4 with learned attention sinks. Training requires SM90 or SM100/SM110 GPUs
 and a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16`; the original MXFP4 checkpoints are not supported.
@@ -55,8 +55,7 @@ trainer.
 Inkling 2 Mini (`inkling2_loop`) runs layers 6 to 17 three times with shared weights, so a token goes through
 48 layer visits and is routed 48 times: router replay carries one slot per layer visit. `debug.num_layers` must
 keep the whole loop (18 layers or more), and so must a truncated vLLM model
-(`inference.vllm.hf_overrides = { text_config = { num_hidden_layers = 18 } }`). See
-`examples/advanced/inkling2/` for RL configs.
+(`inference.vllm.hf_overrides = { text_config = { num_hidden_layers = 18 } }`).
 
 ### Low-precision training
 
@@ -242,7 +241,7 @@ For large MoE serving, splitting prefill and decode onto separate vLLM groups ca
 | Agentic (SWE, Lean) | 3:1 | Long growing contexts → prefill-heavy |
 | Non-agentic (math, chat) | 1:2 | Short prompts, long generations → decode-heavy |
 
-Example config: [`recipes/glm-5.3/swe.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/swe.toml) — full RL run on `GLM-5` with P/D disaggregation behind a `vllm-router`, FP8 inference, and NCCL weight broadcast, paired with an inference config from [`recipes/glm-5.3/infer/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3/infer).
+Example config: [`recipes/glm-5.3/gpu/rl/h200.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/gpu/rl/h200.toml) — the compute overlay of a full RL run on `GLM-5` with P/D disaggregation behind a `vllm-router`, FP8 inference, and NCCL weight broadcast, paired with the inference config [`recipes/glm-5.3/infer.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-5.3/infer.toml).
 
 Monitor live queue depths to detect imbalance:
 

@@ -28,7 +28,7 @@ from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator import live
-from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
+from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
@@ -36,13 +36,13 @@ from prime_rl.orchestrator.envs import EvalEnvs
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
-from prime_rl.orchestrator.metrics import dispatch_failure_metrics
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.types import DispatchFailure, EvalBatch, GroupCancellation, Policy
 from prime_rl.orchestrator.utils import (
     eval_work,
     intercept_vf_logging,
     set_default_executor,
+    trim_process_memory,
 )
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.heartbeat import Heartbeat
@@ -215,8 +215,15 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        for episode in restored:
-            await self.land(restored_head(episode), pending)
+        if isinstance(restored, list):
+            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
+            restored.reverse()
+            while restored:
+                await self.land(restored_head(restored.pop()), pending)
+        else:
+            for episode in restored:
+                await self.land(restored_head(episode), pending)
+        del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
 
@@ -274,33 +281,19 @@ class EvalRunner:
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
         """Persist + log one completed eval epoch through the monitors, mirroring the
-        orchestrator: effective episodes plus the ``eval/{env}/...`` metric dict. Aggregation
-        runs in worker threads, as it takes seconds for a large epoch."""
-        if not batch.episodes and not batch.failures and not batch.cancelled:
+        orchestrator: effective trace annotations plus the ``eval/{env}/...`` metric dict.
+        Aggregation runs in worker threads."""
+        acc = batch.accumulator
+        if acc.total_attempts == 0:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
             return
 
-        episodes = batch.episodes
-        effective = episodes.effective
-        effective_episodes = await asyncio.to_thread(lambda: effective.trimmed_episodes)
-        if effective_episodes:
-            await monitors.log_annotations(stamp_batch(effective_episodes, batch.step))
-        await monitors.log_eval_epoch(batch.env_name, batch.step, episodes.trimmed_episodes)
-
-        total_attempts = len(episodes) + len(batch.failures) + batch.cancelled
+        if acc.effective_trace_ids:
+            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
+        await monitors.log_eval_epoch(batch.env_name, batch.step, acc.prime_summary())
 
         def epoch_metrics() -> dict[str, float]:
-            metrics: dict[str, float] = {}
-            for subset, pool in (("all", episodes), ("effective", effective)):
-                metrics |= pool.metrics.to_wandb(prefix=f"eval/{batch.env_name}", subset=subset)
-            metrics |= dispatch_failure_metrics(
-                batch.failures,
-                prefix=f"eval/{batch.env_name}/all",
-                total_attempts=total_attempts,
-            )
-            if batch.cancelled:
-                metrics[f"eval/{batch.env_name}/all/cancelled/count"] = float(batch.cancelled)
-                metrics[f"eval/{batch.env_name}/all/cancelled/mean"] = batch.cancelled / total_attempts
+            metrics = acc.to_wandb()
             metrics[f"eval/{batch.env_name}/policy_version"] = float(batch.step)
             metrics["step"] = float(batch.step)
             return metrics
@@ -309,25 +302,26 @@ class EvalRunner:
 
         triggered_at = self.eval_triggered_at.pop((batch.env_name, batch.step), None)
         elapsed = (time.perf_counter() - triggered_at) if triggered_at is not None else 0.0
-        await asyncio.to_thread(self.log_eval_batch, batch, total_attempts=total_attempts, elapsed=elapsed)
+        await asyncio.to_thread(self.log_eval_batch, batch, elapsed=elapsed)
+        await asyncio.to_thread(trim_process_memory)
 
-    def log_eval_batch(self, batch: EvalBatch, *, total_attempts: int, elapsed: float) -> None:
-        episodes = batch.episodes
-        eff, full = episodes.effective.metrics, episodes.metrics
-        if batch.cancelled:
+    def log_eval_batch(self, batch: EvalBatch, *, elapsed: float) -> None:
+        acc = batch.accumulator
+        s = acc.summary_means()
+        if acc.cancelled:
             get_logger().warning(
                 f"Partially evaluated {batch.env_name} (Step {batch.step}) | "
-                f"{format_time(elapsed):>7} | Reward {eff.reward.mean():.4f} | "
-                f"Error {full.has_error.mean():.1%} | "
-                f"Completed {len(episodes)}/{total_attempts} | Cancelled {batch.cancelled}/{total_attempts}"
+                f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
+                f"Error {s['error']:.1%} | "
+                f"Completed {acc.num_episodes}/{acc.total_attempts} | Cancelled {acc.cancelled}/{acc.total_attempts}"
             )
             return
         get_logger().success(
             f"Evaluated {batch.env_name} (Step {batch.step}) | "
-            f"{format_time(elapsed):>7} | Reward {eff.reward.mean():.4f} | "
-            f"Turns {eff.num_turns.mean():.1f} | Branches {eff.num_branches.mean():.1f} | "
-            f"Error {full.has_error.mean():.1%} | Truncation {eff.is_truncated.mean():.1%} | "
-            f"Timeout {full.is_timeout.mean():.1%}"
+            f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
+            f"Turns {s['turns']:.1f} | Branches {s['branches']:.1f} | "
+            f"Error {s['error']:.1%} | Truncation {s['truncation']:.1%} | "
+            f"Timeout {s['timeout']:.1%}"
         )
 
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:

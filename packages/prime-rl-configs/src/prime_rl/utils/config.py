@@ -10,6 +10,7 @@ from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
 
 if TYPE_CHECKING:
+    from prime_rl.configs.inference import InferenceConfig
     from prime_rl.configs.rl import RLConfig
 
 
@@ -28,6 +29,19 @@ def dump_resolved_config(config: BaseModel, exclude: set[str] | dict[str, Any] |
     return config.model_dump(exclude=exclude, mode="json")
 
 
+def dump_pd_components(inference: "InferenceConfig") -> dict[str, dict]:
+    if inference.deployment.type != "disaggregated":
+        return {}
+    out: dict[str, dict] = {}
+    for role in ("prefill", "decode"):
+        role_config = dump_resolved_config(
+            inference.for_pd_role(role), exclude={"deployment", "slurm", "output_dir", "dry_run"}
+        )
+        role_config["router"] = None
+        out[role] = role_config
+    return out
+
+
 def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
     """Serialize a validated RL config without importing launchers or writing files.
 
@@ -39,10 +53,10 @@ def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
         "orchestrator": dump_resolved_config(config.orchestrator),
     }
     if config.inference is not None:
-        inference = dump_resolved_config(config.inference, exclude={"deployment", "slurm", "output_dir", "dry_run"})
-        if config.deployment.type == "multi_node":
-            inference["router"] = None
-        components["inference"] = inference
+        exclude = {"slurm", "output_dir", "dry_run"}
+        if config.inference.deployment.type != "disaggregated":
+            exclude.add("deployment")
+        components["inference"] = dump_resolved_config(config.inference, exclude=exclude)
     return components
 
 

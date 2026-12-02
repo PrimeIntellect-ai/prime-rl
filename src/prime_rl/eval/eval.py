@@ -44,6 +44,7 @@ class Eval:
         resume.stamp_config(config.run_dir, dump_resolved_config(config))
         await self.runner.setup()
         fired, restored = self.runner.eval_source.trigger(0, completed=landed)
+        del landed
         if config.resume:
             get_logger().info(
                 f"Resuming from the trace stream: {len(restored)} episodes restored, "

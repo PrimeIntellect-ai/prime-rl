@@ -56,9 +56,9 @@ class Monitor(ABC):
         """Log how many episodes the eval epoch of ``env_name`` at ``step`` will produce,
         known once its tasks are counted. Monitors that only carry results ignore it."""
 
-    async def log_eval_epoch(self, env_name: str, step: int, episodes: list[EpisodeHead]) -> None:
-        """Log one finished eval epoch: every episode ``env_name`` produced for ``step``,
-        errored ones included. Fires once per epoch, after the episodes streamed through
+    async def log_eval_epoch(self, env_name: str, step: int, summary: dict[str, Any]) -> None:
+        """Log one finished eval epoch's numeric summary (``avg_reward``, ``avg_metrics``,
+        ``avg_error``). Fires once per epoch, after episodes streamed through
         ``log_records``. Monitors that carry episodes as they arrive ignore it."""
 
     async def finalize(self, paused: bool = False) -> None:

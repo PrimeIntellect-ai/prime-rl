@@ -7,10 +7,15 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
-from prime_rl.configs.inference import InferenceConfig, MooncakeKVCacheOffloadConfig
+from prime_rl.configs.inference import (
+    InferenceConfig,
+    MooncakeKVCacheOffloadConfig,
+    prefill_uses_deepep_high_throughput,
+)
+from prime_rl.entrypoints.router import build_vllm_router_cmd
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
-from prime_rl.utils.config import cli, dump_resolved_config
+from prime_rl.utils.config import cli, dump_pd_components, dump_resolved_config
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
     format_log_message,
@@ -41,16 +46,6 @@ def vllm_overrides_fragment(overrides: dict[str, Any]) -> str:
     return ", " + json.dumps(overrides)[1:-1].replace('"', '\\"')
 
 
-def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
-    """Whether prefill runs the P/D templates' default all2all backend, DeepEP high-throughput.
-
-    vLLM cannot capture that backend's internode dispatch in a breakable CUDA graph, so the templates turn breakable
-    graphs off for it. With any other backend prefill keeps them: without them vLLM falls back to decode-only graphs
-    and every step that carries a prompt runs the model eagerly.
-    """
-    return overrides.get("all2all_backend", "deepep_high_throughput") == "deepep_high_throughput"
-
-
 def write_config(
     config: InferenceConfig, output_dir: Path, exclude: set[str] | None = None, engine_only: bool = False
 ) -> Path:
@@ -71,13 +66,7 @@ def write_config(
 
 def write_pd_configs(config: InferenceConfig, output_dir: Path) -> None:
     """Write one engine config per P/D role (``inference-{role}.json``); the sbatch picks it by ``$ROLE``."""
-    if config.deployment.type != "disaggregated":
-        return
-    for role in ("prefill", "decode"):
-        role_config = dump_resolved_config(
-            config.for_pd_role(role), exclude={"deployment", "slurm", "output_dir", "dry_run"}
-        )
-        role_config["router"] = None
+    for role, role_config in dump_pd_components(config).items():
         (output_dir / f"inference-{role}.json").write_text(json.dumps(role_config, indent=2))
 
 
@@ -187,33 +176,16 @@ def inference_slurm(config: InferenceConfig):
 
 def start_router(config: InferenceConfig) -> subprocess.Popen:
     """Start the vllm-router on ``server.port``, fronting the local engine at ``backend_port``."""
-    assert config.router is not None and config.router.type == "vllm-router"
     host = config.server.host
     worker_host = "localhost" if host in (None, "0.0.0.0") else host
-    cmd = [
-        "vllm-router",
-        "--policy",
-        config.router.policy,
-        "--host",
-        host or "0.0.0.0",
-        "--port",
-        str(config.server.port),
-        "--worker-urls",
-        f"http://{worker_host}:{config.backend_port}",
-        "--intra-node-data-parallel-size",
-        str(config.vllm.data_parallel_size_local or config.vllm.data_parallel_size),
-        "--request-id-headers",
-        "x-session-id",
-        "--request-timeout-secs",
-        str(config.router.request_timeout_secs),
-        "--worker-startup-timeout-secs",
-        "4200",
-        # The default of 30 s leaves a started engine idle for up to 30 s before the router admits it
-        "--worker-startup-check-interval",
-        "1",
-        "--prometheus-port",
-        str(config.server.port + 21000),
-    ]
+    cmd = build_vllm_router_cmd(
+        router=config.router,
+        host=host or "0.0.0.0",
+        port=config.server.port,
+        intra_node_dp=config.vllm.data_parallel_size_local or config.vllm.data_parallel_size,
+        worker_urls=[f"http://{worker_host}:{config.backend_port}"],
+        prometheus_port=config.server.port + 21000,
+    )
     # The router never calls the engine's admin routes.
     token_vars = (config.server.admin_token_var, digest_var(config.server.admin_token_var))
     env = {key: value for key, value in os.environ.items() if key not in token_vars}

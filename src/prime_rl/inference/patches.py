@@ -20,6 +20,8 @@ def apply_shared_vllm_patches():
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
+    # Before the routed-experts patches below, which wrap the connector methods it replaces.
+    monkey_patch_aux_output_pd_backport()
     monkey_patch_routed_experts_with_pd_connectors()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     monkey_patch_routed_experts_cut_loaded_prefix_hits()
@@ -29,6 +31,8 @@ def apply_shared_vllm_patches():
     monkey_patch_skip_prompt_routing_for_chat()
     monkey_patch_dp_coordinator_startup_timeout()
     monkey_patch_minimax_m2_for_lora()
+    monkey_patch_minimax_m2_named_norm_loaders()
+    monkey_patch_moe_runner_loads_score_correction_bias()
     monkey_patch_packed_sampling_masks()
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
@@ -39,6 +43,7 @@ def apply_shared_vllm_patches():
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
+    monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
@@ -545,6 +550,36 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
     FlashInferBackend.get_dtype_for_flashinfer = staticmethod(get_dtype_for_flashinfer)
 
 
+def monkey_patch_flashinfer_autotune_cache_per_environment():
+    """Give each environment its own FlashInfer autotune files.
+
+    vLLM keeps one autotune file per rank at ``<root>/<config hash>/autotune_configs_dp<d>_rank<r>.json``. FlashInfer
+    stamps each file with its environment (library versions, GPU, and a fingerprint of the CuTe DSL stack that changes
+    with the venv's location), ignores a file from another environment, and refuses to overwrite it. So the first
+    environment to write a path owns it, and every other environment re-tunes on every boot. Appending a hash of the
+    environment to the root gives each environment its own directory.
+    """
+    import hashlib
+    import json
+    from functools import wraps
+
+    from vllm.model_executor.warmup import flashinfer_autotune_cache
+
+    original = flashinfer_autotune_cache.flashinfer_autotune_root
+    if getattr(original, "_prime_rl_keyed_by_environment", False):
+        return
+
+    @wraps(original)
+    def flashinfer_autotune_root():
+        from flashinfer.autotuner.autotuner import _collect_metadata
+
+        environment = json.dumps(_collect_metadata(), sort_keys=True).encode()
+        return original() / f"env-{hashlib.sha256(environment).hexdigest()[:16]}"
+
+    flashinfer_autotune_root._prime_rl_keyed_by_environment = True
+    flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
+
+
 def monkey_patch_dspark_dp_compile_cache():
     """Keep independent DP replicas in distinct draft compilation caches."""
     from functools import wraps
@@ -785,19 +820,60 @@ def monkey_patch_minimax_m2_think_end_passthrough():
     minimax_m2.minimax_m2_config = _patched_config
 
 
+def monkey_patch_aux_output_pd_backport():
+    """Backport of vllm-project/vllm#62056 (routed experts with P/D disaggregation) onto vLLM 0.34.
+
+    A hit needs routing rows only from the emit start on: external hits that end at or before it are admitted
+    whatever their alignment, and the KV blocks this instance holds no rows for (loaded ones, including the
+    block a load ends inside, and a prompt-end block computed from mid-block) are tracked by hash and never
+    count as rows-backed for later hits or retention. The worker does not buffer a mid-block first capture.
+    The code is upstream's (`prime_rl.inference.vllm.aux_output_pd`), plus one fix for a deferred emission after
+    such a capture (see that module); delete both once vLLM includes #62056 and that fix.
+    """
+    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
+    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector, _WorkerRequestState
+
+    from prime_rl.inference.vllm import aux_output_pd
+
+    if getattr(AuxOutputSchedulerConnector, "_prime_rl_pd_backport", False):
+        return
+
+    original_init = AuxOutputSchedulerConnector.__init__
+
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        aux_output_pd.init_rowless_state(self)
+
+    AuxOutputSchedulerConnector.__init__ = __init__
+    AuxOutputSchedulerConnector._emit_start = staticmethod(aux_output_pd._emit_start)
+    for name in (
+        "build_connector_meta",
+        "max_cache_hit",
+        "cap_external_hit",
+        "request_loading",
+        "_release_unheld",
+        "take_output",
+        "request_finished",
+        "reset",
+    ):
+        setattr(AuxOutputSchedulerConnector, name, getattr(aux_output_pd, name))
+    _WorkerRequestState.buffer_start = 0
+    _WorkerRequestState.head_start = 0
+    _WorkerRequestState.head_rows = None
+    AuxOutputWorkerConnector._commit_output = aux_output_pd._commit_output
+    AuxOutputSchedulerConnector._prime_rl_pd_backport = True
+
+
 def monkey_patch_routed_experts_with_pd_connectors():
     """Let vLLM's routed-experts capture (AuxOutput connector) run on NIXL P/D instances.
 
-    vLLM (0.34 included) rejects routed-experts capture with P/D connectors, because a decode instance never
-    computes a remotely prefilled prompt, so it has no rows for it. This carries our upstream fix
-    (AuxOutput patch 02): a request on a decode instance emits rows only from its first forward on
-    this instance, and the worker does not buffer the
-    partially known first block. The router takes the prompt rows from the prefill instance.
-
-    Since vllm-project/vllm#62591 the scheduler also caps local and external prefix hits at the blocks whose
-    rows this instance retains (``max_cache_hit`` / ``cap_external_hit``). A decode instance never has rows for
-    a remotely prefilled prompt, so the cap would zero the NIXL load and recompute the whole prompt here; decode
-    requests skip both caps. Delete once vLLM supports routed experts with P/D connectors.
+    vLLM 0.34 rejects routed-experts capture with P/D connectors; vllm-project/vllm#62056 removed that check
+    together with the scheduler and worker changes backported in `monkey_patch_aux_output_pd_backport`. Under
+    its protocol the prefill instance returns rows ``[start, R)``, where ``R`` stops short of the prompt by the
+    connector's prefill backoff, and the decode request asks for rows from ``R`` on
+    (``routed_experts_prompt_start``, set by the P/D router), so the decode instance's KV load ends at its emit
+    start and is admitted without rows. A decode load refused because the request asks for rows from earlier on
+    (an older router) is logged. Delete once vLLM includes #62056.
     """
     from vllm.config.vllm import VllmConfig
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -818,44 +894,6 @@ def monkey_patch_routed_experts_with_pd_connectors():
         finally:
             config.kv_transfer_config = kv_transfer_config
 
-    original_build_connector_meta = AuxOutputSchedulerConnector.build_connector_meta
-
-    def build_connector_meta(self, scheduler_output, requests):
-        metadata = original_build_connector_meta(self, scheduler_output, requests)
-        floors = _emit_floors(self)
-        for request_id, emit_start in metadata.requests.items():
-            request = requests[request_id]
-            if not _is_pd_decode_request(request):
-                continue
-            # Fixed at the first forward (built before the step advances num_computed_tokens).
-            # Normally prompt_len - 1; lower after a failed KV load, where this instance
-            # recomputes those rows itself.
-            floor = floors.setdefault(request_id, request.num_computed_tokens)
-            metadata.requests[request_id] = max(emit_start, floor)
-        return metadata
-
-    original_request_finished = AuxOutputSchedulerConnector.request_finished
-
-    def request_finished(self, request):
-        # Preemption keeps the floor: a resumed request may hit prompt blocks loaded from the prefill
-        # instance, which have no rows here.
-        if request.is_finished():
-            _emit_floors(self).pop(request.request_id, None)
-        return original_request_finished(self, request)
-
-    original_max_cache_hit = AuxOutputSchedulerConnector.max_cache_hit
-
-    def max_cache_hit(self, request):
-        # None is the scheduler's "no cap", as without an AuxOutput connector.
-        return None if _is_pd_decode_request(request) else original_max_cache_hit(self, request)
-
-    original_cap_external_hit = AuxOutputSchedulerConnector.cap_external_hit
-
-    def cap_external_hit(self, request, num_local, num_external):
-        if _is_pd_decode_request(request):
-            return num_external
-        return original_cap_external_hit(self, request, num_local, num_external)
-
     original_initialize_output_storage = AuxOutputWorkerConnector.initialize_output_storage
 
     def initialize_output_storage(self, kv_cache_config):
@@ -864,13 +902,47 @@ def monkey_patch_routed_experts_with_pd_connectors():
         if self._buffer is not None:
             skip_remote_prefill_partial_block(self)
 
+    original_cap_external_hit = AuxOutputSchedulerConnector.cap_external_hit
+
+    def cap_external_hit(self, request, num_local, num_external):
+        num_admitted = original_cap_external_hit(self, request, num_local, num_external)
+        if num_external and not num_admitted and _is_pd_decode_request(request):
+            _warn_pd_decode_load_refused(request, num_local + num_external)
+        return num_admitted
+
     _verify_aux_output_compatibility._prime_rl_allows_pd = True
     VllmConfig._verify_aux_output_compatibility = _verify_aux_output_compatibility
-    AuxOutputSchedulerConnector.build_connector_meta = build_connector_meta
-    AuxOutputSchedulerConnector.request_finished = request_finished
-    AuxOutputSchedulerConnector.max_cache_hit = max_cache_hit
     AuxOutputSchedulerConnector.cap_external_hit = cap_external_hit
     AuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
+
+
+_PD_DECODE_LOADS_REFUSED = {"count": 0, "last_warning": -math.inf}
+
+
+def _warn_pd_decode_load_refused(request, load_end: int) -> None:
+    """Warn, at most once a minute, that P/D decode requests recompute their prompt to produce routing rows.
+
+    A decode request's KV load ends where the prefill rows end, and the P/D router starts the decode request's
+    routed experts there. A request that asks for rows from an earlier position needs rows this instance does
+    not have, so its load is refused and the prompt is recomputed here: the rows stay correct, but the transfer
+    is wasted. The likely cause is a router that does not set the decode request's start.
+    """
+    import time
+
+    from vllm.logger import init_logger
+
+    _PD_DECODE_LOADS_REFUSED["count"] += 1
+    now = time.monotonic()
+    if now - _PD_DECODE_LOADS_REFUSED["last_warning"] < 60:
+        return
+    init_logger("vllm.prime_rl.routed_experts").warning(
+        f"Refused {_PD_DECODE_LOADS_REFUSED['count']} P/D decode KV load(s) since the last warning (e.g. "
+        f"routed_experts_prompt_start {request.sampling_params.routed_experts_prompt_start} before the loaded prompt "
+        f"end {load_end}), so this decode instance recomputes the prompt for its routing rows. The router is not "
+        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to "
+        "0.2.9 or later."
+    )
+    _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
 
 
 def skip_remote_prefill_partial_block(worker) -> None:
@@ -893,11 +965,6 @@ def skip_remote_prefill_partial_block(worker) -> None:
     buffer.capture = _capture
 
 
-def _emit_floors(connector) -> dict[str, int]:
-    """First output token of each remotely prefilled request on this instance."""
-    return connector.__dict__.setdefault("_prime_rl_emit_floors", {})
-
-
 def _is_pd_decode_request(request) -> bool:
     """A request on a P/D decode instance (NIXL clears ``do_remote_prefill`` once scheduled, not ``remote_engine_id``)."""
     params = request.kv_transfer_params or {}
@@ -908,13 +975,12 @@ def _routed_experts_load_limit(request, num_computed_tokens: int, block_size: in
     """How many tokens past ``num_computed_tokens`` an external KV load may cover under routed-expert capture.
 
     vLLM keeps routing rows in a local store keyed by block hash, and no connector moves them with
-    the KV. A loaded block whose rows are not in that store fails the engine step
-    (``BlockObjectStoreError``) once a request needs its rows. vLLM returns rows only from
-    ``routed_experts_prompt_start`` on (the client already holds the rows before it), so loads
-    that stop at that block boundary are always safe. Requests resumed after preemption and
-    decode-side P/D requests are not bounded: they emit rows only from their first forward.
+    the KV. vLLM returns rows only from ``routed_experts_prompt_start`` on (the client already holds the
+    rows before it, and a P/D decode request starts where the prefill rows end), so a load that stops
+    at that block boundary needs none of its rows. Requests resumed after preemption are not bounded:
+    they emit rows only from their last token.
     """
-    if request.num_output_tokens or _is_pd_decode_request(request):
+    if request.num_output_tokens:
         return None
     prompt_start = request.sampling_params.routed_experts_prompt_start
     return max(0, prompt_start // block_size * block_size - num_computed_tokens)
@@ -926,14 +992,12 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
     Multi-turn reloads stay below the next turn's ``routed_experts_prompt_start`` and keep their
     hits; offloaded prefixes past it (first turns, shared prompts) are recomputed.
 
-    vLLM 0.33 (vllm-project/vllm#62591) also admits an external hit only when this instance still retains the
-    routing rows of every block in it, and it retains rows for at most twice the GPU KV cache's blocks. A CPU
-    offload tier holds far more than that, so every multi-turn reload of an evicted prefix was refused and
-    recomputed. A load within the clamp needs none of its rows, so ``cap_external_hit`` admits it whole; the
-    rest still goes through upstream's check. Blocks loaded this way carry no rows, which the local prefix-hit
-    cut (`monkey_patch_routed_experts_cut_loaded_prefix_hits`) keeps later requests from reading.
+    The scheduler admits an external hit past the emit start only when this instance retains the routing rows
+    of every block in it, and it retains rows for at most twice the GPU KV cache's blocks. A CPU offload tier
+    holds far more than that, so without the clamp nearly every multi-turn reload of an evicted prefix would be
+    refused and recomputed. A clamped load ends at or before the emit start, so the scheduler admits it whole
+    and marks its blocks as having no rows (`monkey_patch_aux_output_pd_backport`).
     """
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 
@@ -970,18 +1034,9 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
         load_spec.tail_key_boundaries = ()
         return limit, load_async
 
-    original_cap_external_hit = AuxOutputSchedulerConnector.cap_external_hit
-
-    def cap_external_hit(self, request, num_local, num_external):
-        limit = _routed_experts_load_limit(request, num_local, self._block_size)
-        if limit is not None and num_external <= limit:
-            return num_external
-        return original_cap_external_hit(self, request, num_local, num_external)
-
     _max_loadable_tokens._prime_rl_routed_experts_clamp = True
     OffloadingConnector._max_loadable_tokens = _max_loadable_tokens
     MooncakeStoreConnector.get_num_new_matched_tokens = _get_num_new_matched_tokens
-    AuxOutputSchedulerConnector.cap_external_hit = cap_external_hit
 
 
 def _track_externally_loaded_blocks(kv_cache_manager, gid: int, block_size: int) -> set[int]:
@@ -1456,3 +1511,67 @@ def monkey_patch_dp_coordinator_startup_timeout():
             zmq_addr_pipe.close()
 
     DPCoordinator._wait_for_zmq_addrs = _patched_wait_for_zmq_addrs
+
+
+def monkey_patch_minimax_m2_named_norm_loaders():
+    """INTERIM workaround for a vLLM bug; remove once vLLM's layerwise reload tolerates unnamed weight loaders.
+
+    vLLM's layerwise reload (``reload/layerwise.py``: ``_wrap_parameters_weight_loader`` and
+    ``_get_original_loader``) reads ``weight_loader.__name__``, but ``MiniMaxText01RMSNormTP`` installs a
+    ``functools.partial``, which has none. Every in-place weight update of MiniMax-M2 (NCCL, filesystem and
+    ModelExpress alike) then fails with ``AttributeError`` before loading anything. Naming the partial after the
+    method it binds keeps its call signature unchanged.
+    """
+    from vllm.model_executor.layers.minimax_rms_norm.rms_norm_tp import MiniMaxText01RMSNormTP
+
+    if getattr(MiniMaxText01RMSNormTP.__init__, "_prime_named_loader", False):
+        return
+    original_init = MiniMaxText01RMSNormTP.__init__
+
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        loader = getattr(self.weight, "weight_loader", None)
+        if loader is not None and not hasattr(loader, "__name__"):
+            loader.__name__ = getattr(getattr(loader, "func", None), "__name__", "weight_loader")
+
+    __init__._prime_named_loader = True
+    MiniMaxText01RMSNormTP.__init__ = __init__
+
+
+def monkey_patch_moe_runner_loads_score_correction_bias():
+    """INTERIM workaround for a vLLM bug; remove once vLLM's MoE runner loads ``e_score_correction_bias`` itself.
+
+    ``MoERunner.load_weights`` hands every checkpoint name under the runner to ``RoutedExperts.load_weights``,
+    which maps expert projections only. A model whose router bias lives solely on the routed experts and whose
+    checkpoint stores it under the runner (Laguna: ``mlp.experts.e_score_correction_bias``) therefore never loads
+    it, neither at startup nor on a weight update: the engine routes with the bias it was constructed with.
+    """
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    if getattr(MoERunner.load_weights, "_prime_loads_bias", False):
+        return
+    original_load_weights = MoERunner.load_weights
+    name = "e_score_correction_bias"
+
+    def load_weights(self, weights):
+        bias = self.routed_experts._parameters.get(name)
+        if bias is None:
+            yield from original_load_weights(self, weights)
+            return
+        loaded = []
+
+        def experts(weights):
+            for weight_name, weight in weights:
+                if weight_name == name:
+                    getattr(bias, "weight_loader", default_weight_loader)(bias, weight)
+                    loaded.append(weight_name)
+                else:
+                    yield weight_name, weight
+
+        yield from original_load_weights(self, experts(weights))
+        if loaded:
+            yield f"routed_experts.{name}"
+
+    load_weights._prime_loads_bias = True
+    MoERunner.load_weights = load_weights

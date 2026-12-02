@@ -350,14 +350,14 @@ class PrimeMonitor(Monitor):
         if self.run is None:
             await self.run_for(env_name, step, expected)
 
-    async def log_eval_epoch(self, env_name: str, step: int, episodes: list[EpisodeHead]) -> None:
+    async def log_eval_epoch(self, env_name: str, step: int, summary: dict[str, Any]) -> None:
         if self.run is not None:
             return
         run = await self.run_for(env_name, step)
         if run is None:
             return
         try:
-            await asyncio.to_thread(run.finish, pr.metrics.from_episodes(episodes))
+            await asyncio.to_thread(run.finish, summary)
         except Exception as e:
             self.logger.warning(f"Failed to finish the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
             return
