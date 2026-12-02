@@ -88,6 +88,7 @@ FSDP2 is the default model sharding strategy. By default the trainer fully shard
 |---|---|
 | `trainer.model.dp_replicate` | Number of dimensions to **replicate** instead of shard. Set to 2 to run 2-way DP replication × FSDP sharding within each replica — useful for very large clusters where pure FSDP communication dominates. |
 | `trainer.model.reshard_after_forward` | If `true` (default), parameters are resharded after the forward pass to free memory; the backward pass re-gathers. Set `false` to keep params resident — faster but more memory. |
+| `trainer.model.fsdp_buffers_on_compute_stream` | If `true`, FSDP's all-gather and reduce-scatter buffers come from the compute stream's memory pool instead of the collectives' own stream pools, so the memory they free between steps is reusable for activations. Bit-exact; can lower peak reserved memory by several GiB per GPU on large models. Off by default. |
 | `trainer.model.offload` | CPU offloading: `optimizer` (default) offloads optimizer state between steps; `full` offloads gradients, FP32 masters, and optimizer state and runs the optimizer (AdamW or SignSGD) on CPU during backward; `none` disables offloading. |
 
 ### Expert Parallelism

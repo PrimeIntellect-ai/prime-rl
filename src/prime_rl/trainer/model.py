@@ -44,6 +44,7 @@ from prime_rl.trainer.activation_checkpointing import (
     get_activation_checkpoint_wrapper,
     unmatched_module_patterns,
 )
+from prime_rl.trainer.distributed.fsdp_buffers import fsdp_buffers_on_compute_stream
 from prime_rl.trainer.lora import apply_lora_to_model, freeze_all_except_lora, strip_lora_from_state_dict
 from prime_rl.trainer.models import (
     PreTrainedModelPrimeRL,
@@ -643,6 +644,8 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         shard_placement_fn=shard_placement_fn,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
+    if config.fsdp_buffers_on_compute_stream:
+        fsdp_buffers_on_compute_stream(model)
 
     if not parallel_dims.ep_enabled:
         return

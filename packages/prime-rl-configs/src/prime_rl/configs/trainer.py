@@ -443,6 +443,9 @@ class ModelConfig(BaseModelConfig):
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
+    fsdp_buffers_on_compute_stream: bool = False
+    """Allocate FSDP's all-gather and reduce-scatter buffers (including the sharded gradients kept until the optimizer step) from the compute stream's memory pool instead of the collectives' own stream pools, which the caching allocator otherwise keeps reserved through the forward and backward passes, out of the activations' reach. Lowers reserved memory; the values are unchanged."""
+
     quantization: QuantizationConfig | None = None
 
     dsa_backend: DSABackend = "cudnn_flashmla"
