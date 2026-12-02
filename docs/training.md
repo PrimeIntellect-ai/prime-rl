@@ -84,9 +84,8 @@ Orchestrator
 ```
 
 An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
-launcher. `dump_env_worker_pool_components(config)` (in `prime-rl-configs`) gives the
-`EnvWorkerPoolConfig` of each pool the run would start, keyed `<split>/<source name>`, without
-writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
+launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
+pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
 where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
 `PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
 source's own `serve.address` still wins, and a source with neither waits on its address file

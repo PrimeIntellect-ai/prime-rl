@@ -195,7 +195,7 @@ python -m prime_rl.entrypoints.run_owner {{ entrypoint }} {{ run_config_path }} 
 if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     INFER_NODE_RANK=$SLURM_PROCID
     LOCAL_IP=$(hostname -I | awk "{print \$1}")
-    CONFIG_PATH=$CONFIG_DIR/inference.json
+    CONFIG_PATH=$CONFIG_DIR/engine.json
 
     # Inference env vars: launcher defaults + [env_vars] + [inference.env_vars]
 {%- for key, value in inference_env_vars.items() %}
@@ -245,7 +245,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 {%- endfor %}
         (
             {% if admin_token.guards and admin_token.by_process['online-eval'].sends %}{{ admin_token.by_process['online-eval'].sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process['online-eval'].checks %}{{ admin_token.by_process['online-eval'].checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_LOG_DIR=$LOG_DIR WANDB_SHARED_LABEL=online-eval uv run python -m prime_rl.eval.online \
-                @ $CONFIG_DIR/eval.json \
+                @ $CONFIG_DIR/online-eval.json \
                 --client.base-url $INFER_URLS \
                 --client.admin-base-url $ADMIN_URLS \
 {%- if use_nccl_broadcast %}

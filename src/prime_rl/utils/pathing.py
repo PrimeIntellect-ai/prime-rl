@@ -11,9 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_config
-from prime_rl.configs.components.orchestrator import EnvConfig
-from prime_rl.configs.shared import LogConfig
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.utils.config import BaseConfig, dump_resolved_config
 from prime_rl.utils.logger import get_logger
 
@@ -240,27 +238,27 @@ def env_address_file(config_dir: Path, split: str, name: str, replica: int | Non
     return config_dir / "envs" / split / f"{stem}.address"
 
 
-def write_env_worker_pool_config(
-    config_dir: Path, split: str, source: EnvConfig, log: LogConfig, output_dir: Path, store_dir: Path | None = None
-) -> Path:
-    """Write the ``EnvWorkerPoolConfig`` of a launcher-managed source
-    (``envs/<split>/<name>.json``) and return its path. The source's env and serve
-    blocks carry over; its other knobs (sampling, algo, name, ...) stay client-side. The
-    broker publishes the OS-assigned port it binds to the address file next to it.
-    ``output_dir`` is the run directory: the pool keeps checkpoint files only there. With
-    ``store_dir``, the pool keeps its training arrays in a rollout store under it."""
-    env_dir = config_dir / "envs" / split
-    env_dir.mkdir(parents=True, exist_ok=True)
-    pool_config = env_worker_pool_config(
-        source,
-        log,
-        output_dir.absolute(),
-        address_file=env_address_file(config_dir, split, source.resolved_name),
-        store_dir=store_dir,
-    )
-    path = env_dir / f"{source.resolved_name}.json"
-    path.write_text(json.dumps(pool_config, indent=2))
+def write_config(path: Path, config: BaseModel) -> Path:
+    """Write a resolved config as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dump_resolved_config(config), indent=2))
     return path
+
+
+def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
+    """Write each component config to ``<name>.json``. The launcher starts the env worker pools
+    (``envs/<split>/<source>``), so it fills where each publishes the OS-assigned port it binds:
+    the address file next to its config."""
+    for name, component in components.items():
+        if isinstance(component, EnvWorkerPoolConfig):
+            _, split, source = name.split("/")
+            component = component.model_copy(
+                update={
+                    "address_file": env_address_file(config_dir, split, source),
+                    "output_dir": component.output_dir.absolute(),
+                }
+            )
+        write_config(config_dir / f"{name}.json", component)
 
 
 def get_launcher_dir(output_dir: Path) -> Path:

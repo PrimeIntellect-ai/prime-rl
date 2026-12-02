@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -8,8 +7,9 @@ from prime_rl.components.router import router_command
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.entrypoints.inference import write_config, write_pd_configs, write_slurm_script
+from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils.config import cli
+from prime_rl.utils.pathing import write_component_configs
 
 BREAKABLE_OFF = "export VLLM_USE_BREAKABLE_CUDAGRAPH=0"
 
@@ -18,7 +18,7 @@ def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     deployment = {"type": "disaggregated", "prefill_vllm_overrides": prefill_vllm_overrides}
     config = InferenceConfig(deployment=deployment, slurm={}, output_dir=tmp_path)
     script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
     return script_path.read_text()
 
 
@@ -37,24 +37,22 @@ def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughpu
         {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
     ],
 )
-def test_engine_serves_per_rank_configs_like_a_routerless_inference(tmp_path: Path, deployment: dict):
-    """SLURM ranks run ``engine @ <per-rank config>``. It must serve the same engine as ``inference`` with a null
-    router on the same config."""
+def test_slurm_ranks_serve_the_engine_configs_the_entrypoint_builds(tmp_path: Path, deployment: dict):
+    """SLURM ranks run ``engine @ engine[-<role>].json``. Each file must parse back to the engine that
+    ``InferenceConfig.engine_config`` builds."""
     config = InferenceConfig(
         deployment=deployment,
         slurm={},
         output_dir=tmp_path,
         kv_cache_offload={"type": "native", "cpu": {"num_bytes": 2**30}},
     )
-    write_config(config, tmp_path, exclude={"deployment", "slurm", "dry_run"}, engine_only=True)
-    write_pd_configs(config, tmp_path)
-    paths = sorted(tmp_path.glob("inference*.json"))
-    assert len(paths) == (3 if deployment["type"] == "disaggregated" else 1)
-    for path in paths:
-        args = ["@", path.as_posix(), "--server.port", "8100", "--vllm.data-parallel-size", "1"]
-        engine, inference = cli(EngineConfig, args=args), cli(InferenceConfig, args=[*args, "--router", "None"])
-        assert engine.model_dump() == inference.model_dump(include=set(EngineConfig.model_fields))
-        assert vars(engine.to_namespace()) == vars(inference.to_namespace())
+    write_component_configs(tmp_path, config.components())
+    engines = config.engine_configs()
+    assert sorted(path.stem for path in tmp_path.glob("engine*.json")) == sorted(engines)
+    for name, built in engines.items():
+        parsed = cli(EngineConfig, args=["@", (tmp_path / f"{name}.json").as_posix()])
+        assert parsed.model_dump() == built.model_dump()
+        assert vars(parsed.to_namespace()) == vars(built.to_namespace())
 
 
 @pytest.mark.parametrize("config_cls", [EngineConfig, InferenceConfig])
@@ -64,34 +62,19 @@ def test_unknown_keys_fail(config_cls: type):
 
 
 def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
-    pd_config = tmp_path / "inference-pd.json"
-    pd_config.write_text(
-        json.dumps(
-            {
-                "vllm": {"tensor_parallel_size": 1, "data_parallel_size": 8, "data_parallel_size_local": 8},
-                "router": {
-                    "type": "vllm-router",
-                    "policy": "consistent_hash",
-                    "request_timeout_secs": 900,
-                    "pd_turn_retries": 3,
-                },
-                "deployment": {
-                    "type": "disaggregated",
-                    "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480},
-                },
-                "use_pd_kv_transfer": True,
-            }
-        )
+    inference = InferenceConfig(
+        vllm={"tensor_parallel_size": 1},
+        router={"type": "vllm-router", "policy": "consistent_hash", "request_timeout_secs": 900, "pd_turn_retries": 3},
+        deployment={"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
+        slurm={},
     )
+    router_json = tmp_path / "router.json"
+    write_component_configs(tmp_path, {"router": inference.router_config()})
     parsed = cli(
         RouterConfig,
         args=[
             "@",
-            pd_config.as_posix(),
-            "--server.host",
-            "0.0.0.0",
-            "--server.port",
-            "8000",
+            router_json.as_posix(),
             "--prefill-urls",
             "http://p0:8100",
             "http://p1:8100",
@@ -115,6 +98,8 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         "4200",
         "--worker-startup-check-interval",
         "1",
+        "--prometheus-port",
+        "29000",
         "--vllm-pd-disaggregation",
         "--prefill",
         "http://p0:8100",
@@ -122,8 +107,6 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         "http://p1:8100",
         "--decode",
         "http://d0:8200",
-        "--intra-node-data-parallel-size",
-        "8",
         "--pd-turn-retries",
         "3",
         "--pd-bidirectional-kv",
@@ -131,25 +114,16 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         "450",
     ]
 
-    dp1 = RouterConfig(
-        router=None,
-        vllm={"tensor_parallel_size": 8, "data_parallel_size": 1, "data_parallel_size_local": 1},
-        prefill_urls=["http://p0:8100"],
-        decode_urls=["http://d0:8200"],
-    )
-    cmd = router_command(dp1)
-    assert "--intra-node-data-parallel-size" not in cmd
+    local = InferenceConfig(vllm={"data_parallel_size": 2}).router_config()
+    cmd = router_command(local)
+    assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
+    assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
     assert cmd[cmd.index("--policy") + 1] == "sticky_least_loaded"
     assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
 
-    with pytest.raises(ValueError, match="llm-d"):
-        router_command(
-            RouterConfig(
-                router={"type": "llm-d"},
-                prefill_urls=["http://p0:8100"],
-                decode_urls=["http://d0:8200"],
-            )
-        )
+    llmd = InferenceConfig(router={"type": "llm-d"}, deployment={"type": "multi_node"}, slurm={})
+    assert llmd.router_config() is None
+    assert "router" not in llmd.components()
 
 
 def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
@@ -157,17 +131,17 @@ def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
     monkeypatch.setenv("PRL_DP_HEAD_HOST", "run-decode-0-0.run.ns.svc.cluster.local")
 
     monkeypatch.setenv("PRL_DP_NODE_RANK", "0")
-    head_cfg = InferenceConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
+    head_cfg = EngineConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
     apply_multi_node_dp_env(head_cfg)
     assert head_cfg.to_namespace().data_parallel_start_rank == 0
     assert head_cfg.to_namespace().data_parallel_address == "10.0.0.7"
 
     monkeypatch.setenv("PRL_DP_NODE_RANK", "3")
-    peer_cfg = InferenceConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
+    peer_cfg = EngineConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
     apply_multi_node_dp_env(peer_cfg)
     assert peer_cfg.to_namespace().data_parallel_start_rank == 24
     assert peer_cfg.to_namespace().data_parallel_address == "run-decode-0-0.run.ns.svc.cluster.local"
 
-    single_node = InferenceConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
+    single_node = EngineConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
     apply_multi_node_dp_env(single_node)
     assert not hasattr(single_node.to_namespace(), "data_parallel_start_rank")

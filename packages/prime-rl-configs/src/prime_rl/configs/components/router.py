@@ -1,14 +1,8 @@
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
 from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.components.engine import (
-    InferenceDeploymentConfig,
-    ServerConfig,
-    SingleNodeInferenceDeploymentConfig,
-    VllmConfig,
-)
 from prime_rl.utils.config import BaseConfig
 
 # Known llm-d EPP scorer plugins (used to guard the ``scorers`` map against typos).
@@ -95,14 +89,31 @@ RouterBackendConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, 
 
 
 class RouterConfig(ComponentConfig):
-    model_config = ConfigDict(extra="ignore")
+    """Config of the router process: a vllm-router fronting the engines. The llm-d router has no router process;
+    the SLURM templates start it."""
 
-    server: ServerConfig = ServerConfig()
-    router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
-    vllm: VllmConfig = Field(default_factory=VllmConfig)
-    deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
-    worker_urls: list[str] = Field(default_factory=list)
-    prefill_urls: list[str] = Field(default_factory=list)
-    decode_urls: list[str] = Field(default_factory=list)
-    intra_node_data_parallel_size: int | None = Field(default=None, ge=1)
-    prometheus_port: int | None = Field(default=None, ge=1, le=65535)
+    router: VllmRouterConfig = VllmRouterConfig()
+
+    host: str = "0.0.0.0"
+    """Host the router binds."""
+
+    port: int = Field(8000, ge=1, le=65535)
+    """Client-facing port."""
+
+    worker_urls: list[str] = []
+    """Engine URLs of a colocated deployment. Launchers of multi-node deployments fill them once hosts are known."""
+
+    prefill_urls: list[str] = []
+    """Prefill engine URLs of a disaggregated deployment. Filled by the launcher."""
+
+    decode_urls: list[str] = []
+    """Decode engine URLs of a disaggregated deployment. Filled by the launcher."""
+
+    intra_node_data_parallel_size: int = Field(1, ge=1)
+    """Data-parallel ranks behind each URL."""
+
+    pd_bidirectional_ttl_s: int | None = Field(None, ge=1)
+    """How long the router keeps a session's decode KV blocks for its next prefill. None disables
+    bidirectional KV transfer."""
+
+    prometheus_port: int | None = Field(None, ge=1, le=65535)

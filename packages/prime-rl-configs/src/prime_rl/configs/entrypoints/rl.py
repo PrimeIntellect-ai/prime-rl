@@ -5,10 +5,17 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.components.engine import (
+    EngineConfig,
     reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
+)
+from prime_rl.configs.components.env_worker_pool import (
+    ROLLOUT_STORE_DIR,
+    EnvWorkerPoolConfig,
+    env_worker_pool_config,
 )
 from prime_rl.configs.components.orchestrator import (
     OrchestratorConfig,
@@ -16,6 +23,7 @@ from prime_rl.configs.components.orchestrator import (
     SpeculativeDecodingConfig,
     TrainSamplingConfig,
 )
+from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import (
     InitConfig,
     NVFP4MoEComputeConfig,
@@ -24,8 +32,8 @@ from prime_rl.configs.components.trainer import (
     TrainerConfig,
     TrainerSection,
 )
-from prime_rl.configs.entrypoints.base import EntrypointConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
+from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
+from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
@@ -39,12 +47,14 @@ from prime_rl.configs.shared import (
     VLMConfig,
     WeightBroadcastConfig,
     ZMQTransportConfig,
+    ckpt_output_dir,
 )
 from prime_rl.utils.config import (
     BaseConfig,
     build_component_config,
     default_output_dir,
     dump_resolved_config,
+    env_worker_pool_key,
     find_package_resource,
 )
 from prime_rl.utils.validation import propagate_shared_fields
@@ -235,16 +245,68 @@ class RLConfig(EntrypointConfig):
             env_worker_pool_replicas=self.env_worker_pool_replicas,
         )
 
-    def inference_config(self) -> InferenceConfig | None:
-        """The inference config: ``[inference]`` plus the fields the launcher fills."""
+    def engine_configs(self) -> dict[str, EngineConfig]:
+        """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
+        if self.inference is None:
+            return {}
+        return self.inference.engine_configs(self.weight_broadcast.type)
+
+    def router_config(self) -> RouterConfig | None:
+        """The router process's config. A multi-node launcher fills the engine URLs."""
         if self.inference is None:
             return None
-        return build_component_config(
-            InferenceConfig,
-            self.inference,
-            weight_broadcast={"type": self.weight_broadcast.type},
-            slurm=dump_resolved_config(self.slurm) if self.slurm is not None else None,
-        )
+        return self.inference.router_config(local=self.deployment.type == "single_node")
+
+    def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
+        """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``. A launcher
+        that starts a pool fills its ``address_file``."""
+        retain = self.rollout_transport is not None and self.rollout_transport.retain
+        save_dir = ckpt_output_dir(self.run_dir, self.orchestrator.ckpt)
+        return {
+            env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
+                source,
+                self.orchestrator.log,
+                save_dir,
+                store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
+            )
+            for split, source in self.orchestrator.managed_env_sources
+        }
+
+    def components(self) -> dict[str, ComponentConfig]:
+        components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        if self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0:
+            return components
+        components["orchestrator"] = self.orchestrator_config()
+        components.update(self.engine_configs())
+        router = self.router_config()
+        if router is not None:
+            components["router"] = router
+        components.update(self.env_worker_pool_configs())
+        return components
+
+    def placement(self) -> dict[str, Placement]:
+        deployment = self.deployment
+        if deployment.type == "single_node":
+            placement = {"trainer": Placement(gpus_per_node=deployment.num_train_gpus)}
+            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus) if self.inference else {}
+        else:
+            placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
+            if deployment.infer_nodes_per_replica == 0:
+                return placement
+            engines = (
+                self.inference.engine_placement(
+                    deployment.num_infer_replicas, deployment.infer_nodes_per_replica, deployment.gpus_per_node
+                )
+                if self.inference
+                else {}
+            )
+        placement["orchestrator"] = Placement()
+        placement.update(engines)
+        if self.router_config() is not None:
+            placement["router"] = Placement()
+        for name in self.env_worker_pool_configs():
+            placement[name] = Placement(replicas=self.env_worker_pool_replicas or 1)
+        return placement
 
     def _resolve_run_name(self) -> None:
         """Fill the auto-generated run name and directory (idempotent — called by every
@@ -625,7 +687,7 @@ class RLConfig(EntrypointConfig):
 
         Runs after ``auto_setup_router_replay`` so it also catches the
         ``trainer.enable_router_replay`` path, which sets the inference flag here
-        (after InferenceConfig's own validators, which therefore miss it).
+        (after InferenceSection's own validators, which therefore miss it).
         """
         if self.inference is not None and self.inference.vllm.enable_return_routed_experts:
             router = self.inference.router
@@ -883,9 +945,7 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def validate_components(self):
         """Build every component config, so a config that resolves can always launch."""
-        self.trainer_config()
-        self.orchestrator_config()
-        self.inference_config()
+        self.components()
         return self
 
     ### Warnings

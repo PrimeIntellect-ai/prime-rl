@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
-from prime_rl.configs.entrypoints.supervised import DocumentsValSetConfig
+from prime_rl.configs.components.supervised_trainer import DocumentsValSetConfig
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.trainer.val import documents_set, rank_rows, token_byte_lengths
 

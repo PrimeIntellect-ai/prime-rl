@@ -8,7 +8,7 @@ import pytest
 import torch
 
 import prime_rl.trainer.pretrain.data as pretrain_data
-from prime_rl.configs.entrypoints.pretrain import PretrainDataConfig
+from prime_rl.configs.components.pretrain_trainer import PretrainDataConfig
 from prime_rl.trainer.data import setup_dataloader, with_workers
 from prime_rl.trainer.pretrain.data import (
     TokenShards,
