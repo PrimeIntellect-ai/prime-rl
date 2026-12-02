@@ -112,7 +112,10 @@ def test_the_pool_binds_its_own_address_else_the_pods(monkeypatch):
 
     monkeypatch.setenv("PRL_ENV_BIND_ADDRESS", "tcp://0.0.0.0:5000")
     assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV)) == "tcp://0.0.0.0:5000"
-    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, serve={"address": "tcp://127.0.0.1:6000"})) == "tcp://127.0.0.1:6000"
+    assert (
+        bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, serve={"address": "tcp://127.0.0.1:6000"}))
+        == "tcp://127.0.0.1:6000"
+    )
 
 
 def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_them(monkeypatch):
@@ -125,4 +128,3 @@ def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_the
     finally:
         death_pipe.close()
         stop_sample_server(process)
-
