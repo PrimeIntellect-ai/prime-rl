@@ -11,7 +11,6 @@ from prime_rl.configs.supervised import (
     SupervisedTrainerConfig,
     check_sources,
 )
-from prime_rl.configs.trainer import ScratchInit
 from prime_rl.utils.config import BaseConfig
 
 
@@ -128,9 +127,6 @@ class SFTValConfig(BaseValConfig):
 
 
 class ClefConfig(BaseConfig):
-    """Train Clef-Flash: the rows of ``[[data.source]]`` and ``[[val.data.source]]`` are Clef records (``state``,
-    ``questions``, ``label``, ``soft_label``), each one structured decision request with its labels."""
-
     brier_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Loss per labelled question: cross-entropy + ``brier_weight`` * Brier score."""
 
@@ -149,16 +145,12 @@ class SFTConfig(SupervisedTrainerConfig):
     """Validation configuration. If None, no validation runs."""
 
     clef: ClefConfig | None = None
-    """Train Clef-Flash on Clef records. The model must be Clef-Flash, a Qwen3.5 checkpoint with
-    ``joint_head_config.json``. If None, the sources hold chat samples."""
+    """Train Clef-Flash on the Clef records of the sources. If None, train on chat samples."""
 
     @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
-        # Clef records are rendered with Clef-Flash's own prompt
-        if self.clef is not None:
-            return self
-        if self.data.fake is not None and self.val is None:
+        if self.clef is not None or (self.data.fake is not None and self.val is None):
             return self
 
         model_id = self.tokenizer.name or self.model.name
@@ -191,38 +183,23 @@ class SFTConfig(SupervisedTrainerConfig):
     def validate_clef(self):
         if self.clef is None:
             return self
-        if self.data.fake is not None:
-            raise ValueError("[clef] trains on the Clef records of the sources; remove data.fake")
-        for prefix, data in (("data", self.data), ("val.data", self.val.data if self.val is not None else None)):
-            if data is None:
-                continue
-            if data.columns != SFTColumnsConfig():
-                raise ValueError(f"[clef] reads fixed column names; remove {prefix}.columns")
-            if data.loss_mask != LossMaskConfig():
-                raise ValueError(f"[clef] has no chat messages to mask; remove {prefix}.loss_mask")
+        refused = {
+            "data.fake": self.data.fake is not None,
+            "[renderer]": self.renderer != AutoRendererConfig(),
+            "tokenizer.name": self.tokenizer.name not in (None, self.model.name),
+            "[model.vlm]": self.model.vlm is not None,
+            "[model.lora]": self.model.lora is not None,
+            "[model.quantization]": self.model.quantization is not None,
+            "model.cp > 1": self.model.cp > 1,
+            "model.init.type = 'scratch'": self.model.init.type == "scratch",
+            "[eval]": self.eval is not None,
+        }
+        for prefix, data in {"data": self.data, **({"val.data": self.val.data} if self.val else {})}.items():
+            refused[f"{prefix}.columns"] = data.columns != SFTColumnsConfig()
+            refused[f"{prefix}.loss_mask"] = data.loss_mask != LossMaskConfig()
             for source in data.source:
-                if source.columns != SFTColumnsConfig():
-                    raise ValueError(
-                        f"[clef] reads fixed column names; remove the columns of {prefix}.source {source.name!r}"
-                    )
-                if source.renderer:
-                    raise ValueError(
-                        f"[clef] renders Clef-Flash's own prompt; remove the renderer of {prefix}.source {source.name!r}"
-                    )
-        if self.renderer != AutoRendererConfig():
-            raise ValueError("[clef] renders Clef-Flash's own prompt; remove [renderer]")
-        if self.tokenizer.name not in (None, self.model.name):
-            raise ValueError("[clef] renders with the tokenizer Clef-Flash is served with; remove tokenizer.name")
-        if self.model.vlm is not None:
-            raise ValueError("[clef] trains on text records only; remove [model.vlm]")
-        if self.model.lora is not None:
-            raise ValueError("[clef] trains every weight; remove [model.lora]")
-        if self.model.quantization is not None:
-            raise ValueError("[clef] does not support [model.quantization]")
-        if self.model.cp > 1:
-            raise ValueError("[clef] does not support context parallelism; set model.cp = 1")
-        if isinstance(self.model.init, ScratchInit):
-            raise ValueError("[clef] fine-tunes a Clef-Flash checkpoint; remove model.init.type = 'scratch'")
-        if self.eval is not None:
-            raise ValueError("[clef] does not support online evals; remove [eval]")
+                refused[f"columns of {prefix}.source {source.name!r}"] = source.columns != SFTColumnsConfig()
+                refused[f"renderer of {prefix}.source {source.name!r}"] = bool(source.renderer)
+        if names := [name for name, value in refused.items() if value]:
+            raise ValueError(f"[clef] does not support {', '.join(names)}")
         return self

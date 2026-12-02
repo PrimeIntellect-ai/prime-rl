@@ -240,8 +240,7 @@ class CatDataset(StatefulIterableDataset):
         else:
             result["mm_token_type_ids"] = None
         if packed.get("clef"):
-            # Clef spans are relative to each record, so a pack never cuts one
-            assert sum(record["len"] for record in packed["clef"]) <= seq_len
+            assert sum(record["len"] for record in packed["clef"]) <= seq_len, "A pack cut a Clef record"
             result["clef"] = packed["clef"]
         return result
 

@@ -14,7 +14,6 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Important Metrics](#important-metrics)
 - [SFT Trainer](#sft-trainer)
   - [Dataset Format](#dataset-format)
-  - [Clef-Flash](#clef-flash)
   - [Launch](#launch-1)
   - [SFT-Specific Knobs](#sft-specific-knobs)
   - [Important Metrics](#important-metrics-1)
@@ -305,37 +304,11 @@ See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectorie
 
 ### Clef-Flash
 
-`[clef]` trains Clef-Flash, Qwen3.5 with the joint schema decision head that vLLM serves as `ClefFlashForJointSchema` (e.g. `Cloudflare/clef-flash`). The model is recognized as vLLM recognizes it: a Qwen3.5 `config.json` whose `architectures` is `["Qwen3_5ForConditionalGeneration"]`, next to `joint_head_config.json`. `[clef]` requires such a model, and such a model requires `[clef]`.
+`[clef]` trains Clef-Flash, the Qwen3.5 model with a joint schema decision head that vLLM serves as `ClefFlashForJointSchema` (e.g. `Cloudflare/clef-flash`). The model is recognized as vLLM recognizes it, by a `joint_head_config.json` next to a Qwen3.5 `config.json` whose `architectures` is `["Qwen3_5ForConditionalGeneration"]`; `[clef]` requires such a model, and such a model requires `[clef]`. The loss of a labelled question is its cross-entropy against the per-question softmax that vLLM serves, plus `clef.brier_weight` (default 0) times its Brier score; unlabelled questions stay in the prompt but not in the loss. The run logs `loss/ce`, `loss/brier` and `loss/accuracy` instead of `loss/perplexity`, and `val/ce`, `val/brier` and `val/accuracy` instead of `val/perplexity`.
 
-```toml
-[model]
-name = "Cloudflare/clef-flash"
+Each row of a source is one decision request. Every column but `id` holds JSON text: `state` (required; a string is rendered as is, any other value as compact JSON with sorted keys), `questions` (required; `{question_id: {"type": "noul" | "choice" | "score", "instructions": ..., "criteria": ...}}`), `label` (`{question_id: label}`: `true`/`false` for noul, an option name for choice, a level index for score) and `soft_label` (`{question_id: {option: probability}}`, keyed `"true"`/`"false"`, by option name or by `"0"`..`"n-1"`; the probabilities must sum to 1 within `max(0.05, 0.005 * n)`, are renormalised and win over `label`). A null or absent label means none. The optional `id` names the record in messages. As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse, a record without a labelled question and a record whose prompt is longer than `data.seq_len` are skipped with a warning; a malformed row stops the run at startup. The prompt is Clef-Flash's own and text only, so `[renderer]`, a `tokenizer.name` other than `model.name`, `data.columns`, `data.loss_mask`, a source's `columns` or `renderer`, an `instructions`, `images`, `videos` or `audio` column, `[model.vlm]`, `[model.lora]`, `[model.quantization]`, `model.cp > 1`, scratch init, `[eval]`, `data.fake` and RL are refused.
 
-[clef]
-brier_weight = 0.0         # loss per labelled question: cross-entropy + brier_weight * Brier score
-
-[data]
-seq_len = 16384            # records that render longer are skipped
-micro_batch_size = 1
-
-[[data.source]]
-name = "decisions"
-dataset = "org/clef-records"
-```
-
-Each row of a source (and of `[[val.data.source]]`) is one structured decision request with its labels. The column names are fixed. Every column but `id` holds JSON text, so a text state is stored as a JSON string; a null or absent `label` or `soft_label` means none. A dataset with an `instructions`, `images`, `videos` or `audio` column is refused:
-
-| Column | Content |
-|---|---|
-| `state` | Required. The request's state: a decoded string is read as is, any other value as compact JSON with sorted keys. |
-| `questions` | Required. `{question_id: {"type": "noul" \| "choice" \| "score", "instructions": ..., "criteria": ...}}`, asked in this order. |
-| `label` | `{question_id: label}`: `true`/`false` for noul, an option name for choice, a level index for score. |
-| `soft_label` | `{question_id: {option: probability}}`, with keys `"true"`/`"false"`, the option names, or `"0"`..`"n-1"`. The probabilities must sum to 1 within `max(0.05, 0.005 * n)`; they are renormalised and win over `label`. |
-| `id` | Optional, any value (converted with `str()`); names the record in log messages. Without it, a record is named by its source, split and row index. |
-
-The prompt is Clef-Flash's own, so `[renderer]`, a `tokenizer.name` other than `model.name`, `data.columns`, `data.loss_mask` and a source's `columns` or `renderer` are refused. The loss of a labelled question is its cross-entropy against the per-question softmax that vLLM serves; an unlabelled question is still in the prompt but not in the loss. As vLLM does, a state that would make the prompt longer than 16384 tokens loses its last tokens, with a warning. A request vLLM would refuse, a record without a labelled question, and a record whose prompt is then longer than `data.seq_len` are skipped with a warning. A malformed row (bad JSON, a label for an unknown question or option, a bad soft label) stops the run at startup. `[model.vlm]`, `[model.lora]`, `[model.quantization]`, `model.cp > 1`, scratch init, `[eval]`, `data.fake` and RL are refused. The run logs `loss/ce`, `loss/brier` and `loss/accuracy` instead of `loss/perplexity`, and `val/ce`, `val/brier` and `val/accuracy` instead of `val/perplexity`.
-
-Step directories hold the stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads: the stock `config.json`, `joint_head_config.json`, the backbone with its vision encoder in `model-*.safetensors` and their index, and the head in `joint_head.safetensors`, outside the index and without the `pooler.head.` prefix. The FP8 tools refuse Clef-Flash checkpoints.
+Step directories keep the stock `config.json` next to `joint_head_config.json`, so a step directory works as `model.name`. [`tools/convert_dcp_to_bf16.py`](#exporting-checkpoints) writes the layout vLLM loads, with the head in `joint_head.safetensors`, unprefixed and outside the weight index. The FP8 tools refuse Clef-Flash checkpoints.
 
 ### Launch
 

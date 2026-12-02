@@ -1540,61 +1540,34 @@ def test_sft_val_rejects_fake_data():
 
 
 CLEF_SOURCE = {"name": "decisions", "dataset": "org/clef-records"}
-
-
-def clef_sft(**sections: dict) -> dict:
-    """A Clef-Flash SFT config, with ``sections`` merged into its top-level tables."""
-    config = {"model": {"name": "Cloudflare/clef-flash"}, "clef": {}, "data": {"source": [CLEF_SOURCE]}}
-    for key, value in sections.items():
-        config[key] = {**config.get(key, {}), **value}
-    return config
+CLEF_SFT = {"model": {"name": "Cloudflare/clef-flash"}, "clef": {}, "data": {"source": [CLEF_SOURCE]}}
 
 
 def test_sft_clef_needs_no_typed_renderer():
-    config = SFTConfig.model_validate(clef_sft())
-    assert config.clef.brier_weight == 0.0
-    assert config.renderer.name == "auto"
-    config = SFTConfig.model_validate(
-        clef_sft(
-            clef={"brier_weight": 0.5},
-            tokenizer={"name": "Cloudflare/clef-flash"},
-            val={"data": {"source": [{**CLEF_SOURCE, "split": "validation"}]}},
-        )
-    )
-    assert config.clef.brier_weight == 0.5
+    assert SFTConfig.model_validate(CLEF_SFT).clef.brier_weight == 0.0
+    val = {"data": {"source": [{**CLEF_SOURCE, "split": "validation"}]}}
+    config = {**CLEF_SFT, "clef": {"brier_weight": 0.5}, "tokenizer": {"name": "Cloudflare/clef-flash"}, "val": val}
+    assert SFTConfig.model_validate(config).clef.brier_weight == 0.5
     with pytest.raises(ValidationError, match="requires a typed renderer"):
-        SFTConfig.model_validate({**clef_sft(), "clef": None})
+        SFTConfig.model_validate({**CLEF_SFT, "clef": None})
 
 
-@pytest.mark.parametrize("brier_weight", [-1.0, float("inf"), float("nan")])
-def test_sft_clef_rejects_invalid_brier_weights(brier_weight: float):
-    with pytest.raises(ValidationError, match="brier_weight"):
-        SFTConfig.model_validate(clef_sft(clef={"brier_weight": brier_weight}))
-
-
-@pytest.mark.parametrize(
-    ("sections", "message"),
-    [
-        ({"data": {"fake": {}}}, "remove data.fake"),
-        ({"data": {"columns": {"messages": "chat"}}}, "remove data.columns"),
-        ({"data": {"loss_mask": {"user": True}}}, "remove data.loss_mask"),
-        ({"data": {"source": [{**CLEF_SOURCE, "columns": {"prompt": "p"}}]}}, "columns of data.source 'decisions'"),
-        ({"data": {"source": [{**CLEF_SOURCE, "renderer": {"effort": "high"}}]}}, "renderer of data.source"),
-        ({"val": {"data": {"source": [{**CLEF_SOURCE, "columns": {"prompt": "p"}}]}}}, "columns of val.data.source"),
-        ({"val": {"data": {"source": [CLEF_SOURCE], "columns": {"tools": "t"}}}}, "remove val.data.columns"),
-        ({"renderer": {"name": "qwen3"}}, r"remove \[renderer\]"),
-        ({"tokenizer": {"name": "Qwen/Qwen3-0.6B"}}, "remove tokenizer.name"),
-        ({"model": {"vlm": {}}}, r"remove \[model.vlm\]"),
-        ({"model": {"lora": {}}}, r"remove \[model.lora\]"),
-        ({"model": {"quantization": {"type": "fp8"}}}, r"\[model.quantization\]"),
-        ({"model": {"cp": 2}}, "set model.cp = 1"),
-        ({"model": {"init": {"type": "scratch"}}}, "remove model.init.type = 'scratch'"),
-        ({"eval": {"source": [{"name": "harbor", "env": {"taskset": {"id": "harbor"}}}]}}, r"remove \[eval\]"),
-    ],
-)
-def test_sft_clef_refusals(sections: dict, message: str):
-    with pytest.raises(ValidationError, match=message):
-        SFTConfig.model_validate(clef_sft(**sections))
+def test_sft_clef_refusals():
+    source = {**CLEF_SOURCE, "columns": {"prompt": "p"}}
+    data = {"source": [source | {"renderer": {"effort": "high"}}], "fake": {}, "loss_mask": {"user": True}}
+    model = {"name": "Cloudflare/clef-flash", "vlm": {}, "lora": {}, "quantization": {"type": "fp8"}, "cp": 2}
+    harbor = {"source": [{"name": "harbor", "env": {"taskset": {"id": "harbor"}}}]}
+    refused = {"data": data | {"columns": {"messages": "chat"}}, "model": model, "eval": harbor}
+    refused |= {"val": {"data": {"source": [source], "columns": {"tools": "t"}}}, "renderer": {"name": "qwen3"}}
+    names = "data.fake, [renderer], tokenizer.name, [model.vlm], [model.lora], [model.quantization], model.cp > 1, "
+    names += "[eval], data.columns, data.loss_mask, columns of data.source 'decisions', renderer of data.source "
+    names += "'decisions', val.data.columns, columns of val.data.source 'decisions'"
+    cases = [({"clef": {"brier_weight": weight}}, "brier_weight") for weight in (-1.0, float("inf"), float("nan"))]
+    cases += [({"model": {"init": {"type": "scratch"}}}, "support model.init.type = 'scratch'")]
+    cases += [(refused | {"tokenizer": {"name": "Qwen/Qwen3-0.6B"}}, re.escape(f"[clef] does not support {names}"))]
+    for sections, message in cases:
+        with pytest.raises(ValidationError, match=message):
+            SFTConfig.model_validate(CLEF_SFT | {key: CLEF_SFT.get(key, {}) | value for key, value in sections.items()})
 
 
 def test_orchestrator_explicit_renderer_skips_unmapped_check():

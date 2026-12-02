@@ -73,7 +73,7 @@ class Progress:
 @dataclass
 class ModelFiles:
     """What a checkpoint step directory holds besides the weights, so that it loads as a model name: the model's
-    config.json, the tokenizer, a VLM's processor, the generation config and Clef-Flash's joint_head_config.json."""
+    config.json, the tokenizer, a VLM's processor and the generation config."""
 
     config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
@@ -146,7 +146,6 @@ def setup_model_files(
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    # The stock config stays as is, so a step directory is laid out as the release is
     joint_head_config = read_joint_head_config(config.name, model_config)
     return ModelFiles(model_config, tokenizer, processor, generation_config, joint_head_config)
 

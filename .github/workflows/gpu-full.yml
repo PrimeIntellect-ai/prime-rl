@@ -23,7 +23,6 @@ jobs:
           - {group: reverse_text, name: Integration / Reverse Text}
           - {group: reverse_text_sft, name: Integration / Reverse Text SFT}
           - {group: reverse_text_lora, name: Integration / Reverse Text LoRA}
-          - {group: clef_flash_sft, name: Integration / Clef-Flash SFT}
           - {group: offload, name: Unit (GPU) / Offload and checkpoint}
           - {group: reverse_text_rl_opd, name: Integration / Reverse Text RL OPD}
           - {group: reverse_text_rl_sft, name: Integration / Reverse Text RL SFT}
@@ -34,6 +33,7 @@ jobs:
           - {group: invariance, name: Unit (GPU) / Distributed invariance}
           - {group: reverse_text_sft_lora, name: Integration / Reverse Text SFT LoRA}
           - {group: pretrain, name: Integration / Pretrain}
+          - {group: clef_flash_sft, name: Integration / Clef-Flash SFT}
           - {group: vllm-parity, name: Unit (GPU) / vLLM parity}
           - {group: dsv4-kernels, name: Unit (GPU) / DeepSeek-V4 kernels}
           - {group: dsv4, name: Unit (GPU) / DeepSeek-V4}

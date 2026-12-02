@@ -11,8 +11,6 @@ class StructuredDecisionError(ValueError):
     """An invalid request, which vLLM answers with a 400. Training skips its record."""
 
 
-#: A choice's option labels, A to Z, kept as in vLLM. Clef-Flash's prompt does
-#: not show them; they bound a choice to 26 options.
 LABELS = tuple(string.ascii_uppercase)
 
 
@@ -115,7 +113,6 @@ class ScoreQuestion(QuestionType):
     level names, from the first to the last level of the scale."""
 
     name = "score"
-    # The levels' labels, 0 to 9, kept as in vLLM; they bound a score to 10 levels.
     label_set = tuple(string.digits)
 
     def parse_options(self, qid: str, criteria: Any) -> list[Option]:
@@ -131,8 +128,6 @@ QUESTION_TYPES: dict[str, QuestionType] = {cls.name: cls() for cls in (ChoiceQue
 class DecisionLimits:
     max_questions: int
     max_options: int
-    #: Kept as in vLLM; always True for Clef-Flash, so a question has at most
-    #: as many options as its type has labels.
     labeled: bool = True
 
 
@@ -140,14 +135,12 @@ QUESTION_FIELDS = {"type", "instructions", "criteria"}
 
 
 def parse_questions(questions: dict[str, Any], limits: DecisionLimits) -> list[Question]:
-    """The request's questions from its decoded ``questions`` object, in order."""
     if not questions:
         raise StructuredDecisionError("questions: needs at least one question")
     if len(questions) > limits.max_questions:
         raise StructuredDecisionError(f"questions: at most {limits.max_questions} for this model")
     parsed = []
     for qid, spec in questions.items():
-        # What the server's request schema refuses before parsing: a question that is not an object with a string type
         if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
             raise StructuredDecisionError(f"question {qid!r}: must be an object with a string type")
         if extra := [field for field in spec if field not in QUESTION_FIELDS]:
@@ -166,15 +159,10 @@ def parse_questions(questions: dict[str, Any], limits: DecisionLimits) -> list[Q
 
 
 class ClefFlashPrompt:
-    """The whole request as one prompt: the system prompt, the state, then every question with its options, as the
-    model was trained to read them. Each piece is tokenized on its own, so the spans of the questions and the options
-    are known; they count from the prompt's end."""
-
     SYSTEM_PROMPT = (
         "Read the complete state and schema. Decide every field jointly. Each "
         "answer must be exactly one of that field's allowed options."
     )
-    #: The bound on a prompt, in tokens, of a server that reads at least this many.
     MAX_LENGTH = 16384
     TYPE_IDS = {"noul": 0, "choice": 1, "score": 2}
     NOUL_CRITERIA = {

@@ -1,9 +1,6 @@
-"""Clef records: one structured decision request with its labels per row, rendered as vLLM renders the request."""
-
 import json
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections import namedtuple
 from typing import Any, cast
 
 import numpy as np
@@ -12,33 +9,13 @@ from datasets import Dataset
 from prime_rl.configs.sft import SFTDataConfig
 from prime_rl.trainer.data import Sample
 from prime_rl.trainer.sft.clef_flash.prompt import ClefFlashPrompt, Question, StructuredDecisionError, parse_questions
-from prime_rl.trainer.sft.data import SFTDataset
 from prime_rl.utils.logger import get_logger
 
-COLUMNS = ("id", "state", "questions", "label", "soft_label")
-# Request fields Clef-Flash refuses, or that training does not support
-REFUSED_COLUMNS = {
-    "instructions": "Clef-Flash reads a fixed prompt, so it takes no instructions",
-    "images": "training on images is not supported",
-    "videos": "training on videos is not supported",
-    "audio": "Clef-Flash takes no audio",
-}
+ClefRecord = namedtuple("ClefRecord", "id state questions label soft_label")
 
 
-@dataclass(frozen=True)
-class ClefRecord:
-    """A row's request, decoded but not yet checked as vLLM checks it, and its labels by question id."""
-
-    id: str
-    state: Any
-    questions: dict[str, Any]
-    label: dict[str, Any]
-    soft_label: dict[str, Any]
-
-
-def _decode(row: Mapping, column: str) -> Any:
-    text = row.get(column)
-    if not isinstance(text, str):
+def _decode(row: dict, column: str) -> Any:
+    if not isinstance(text := row.get(column), str):
         raise ValueError(f"column {column!r} must hold JSON text, got {type(text).__name__}")
     try:
         return json.loads(text)
@@ -46,10 +23,8 @@ def _decode(row: Mapping, column: str) -> Any:
         raise ValueError(f"column {column!r} is not JSON text (a text state is stored as a JSON string): {error}")
 
 
-def _decode_labels(row: Mapping, column: str, questions: dict) -> dict:
-    """A label column as question id -> label. An absent column and a null both mean no labels."""
-    labels = None if row.get(column) is None else _decode(row, column)
-    if labels is None:
+def _decode_labels(row: dict, column: str, questions: dict) -> dict:
+    if (labels := None if row.get(column) is None else _decode(row, column)) is None:
         return {}
     if not isinstance(labels, dict):
         raise ValueError(f"column {column!r} must hold an object (question id -> label)")
@@ -58,98 +33,59 @@ def _decode_labels(row: Mapping, column: str, questions: dict) -> dict:
     return labels
 
 
-def parse_record(row: Mapping, source: str | None = None, split: str | None = None) -> ClefRecord:
-    """A row's record. A malformed row raises, naming the record: its ``id``, else its source, split and row index."""
-    record_id = row.get("id")
-    if record_id is None:
-        record_id = "/".join(str(part) for part in (source, split, row.get("__index")) if part is not None)
-    record_id = str(record_id)
+def parse_record(row: dict, source: str | None = None, split: str | None = None) -> ClefRecord:
+    parts = (source, split, row.get("__index")) if row.get("id") is None else (row["id"],)
+    record_id = "/".join(str(part) for part in parts if part is not None)
     try:
-        state = _decode(row, "state")
-        questions = _decode(row, "questions")
+        state, questions = _decode(row, "state"), _decode(row, "questions")
         if not isinstance(questions, dict):
             raise ValueError("column 'questions' must hold an object (question id -> question)")
-        label = _decode_labels(row, "label", questions)
-        soft_label = _decode_labels(row, "soft_label", questions)
-    # Deeply nested JSON raises RecursionError, a number too large for a float OverflowError
+        label, soft_label = _decode_labels(row, "label", questions), _decode_labels(row, "soft_label", questions)
     except (ValueError, RecursionError, OverflowError) as error:
         raise ValueError(f"record {record_id!r}: {error}") from None
     return ClefRecord(record_id, state, questions, label, soft_label)
 
 
-def _option_keys(question: Question) -> list[str]:
-    """The keys of a soft label, in ``question.options`` order."""
-    if question.type.name == "noul":
-        return ["true", "false"]
-    if question.type.name == "score":
-        return [str(level) for level in range(len(question.options))]
-    return [option.name for option in question.options]
-
-
-def _hard_label(question: Question, label: Any) -> list[float]:
-    """True/false for noul, an option name for choice or a level index for score, one-hot over the options."""
-    if question.type.name == "noul" and isinstance(label, bool):
-        label = "true" if label else "false"
-    # pandas writes a whole level as a float in a column with nulls
-    if question.type.name == "score" and isinstance(label, float) and label.is_integer():
-        label = int(label)
-    if question.type.name == "score" and isinstance(label, int) and not isinstance(label, bool):
-        label = str(label)
-    keys = _option_keys(question)
-    if not isinstance(label, str) or label not in keys:
-        raise ValueError(f"question {question.id!r}: label {label!r} is not one of {keys}")
+def _target(q: Question, label: Any, soft_label: Any) -> list[float] | None:
+    keys = [str(i) for i in range(len(q.options))] if q.type.name == "score" else [o.name for o in q.options]
+    keys = ["true", "false"] if q.type.name == "noul" else keys
+    if soft_label is not None:
+        if not isinstance(soft_label, dict) or soft_label.keys() != set(keys):
+            raise ValueError(f"question {q.id!r}: soft label keys must be {keys}")
+        values = [soft_label[key] for key in keys]
+        if any(isinstance(p, bool) or not isinstance(p, (int, float)) for p in values):
+            raise ValueError(f"question {q.id!r}: soft label values must be numbers")
+        # Rounding to two decimals moves each probability by up to 0.005; the 1e-9 absorbs float error at the bound
+        total, tolerance = sum(values), max(0.05, 0.005 * len(values))
+        if any(not math.isfinite(p) or p < 0 for p in values) or total <= 0 or abs(total - 1) > tolerance + 1e-9:
+            raise ValueError(f"question {q.id!r}: soft label must be non-negative and sum to 1 within {tolerance:g}")
+        return [p / total for p in values]
+    if label is None:
+        return None
+    if isinstance(label, bool) and q.type.name == "noul":
+        label = str(label).lower()
+    elif q.type.name == "score" and (type(label) is int or type(label) is float and label.is_integer()):
+        label = str(int(label))
+    if label not in keys:
+        raise ValueError(f"question {q.id!r}: label {label!r} is not one of {keys}")
     return [float(key == label) for key in keys]
 
 
-def _soft_label(question: Question, soft_label: Any) -> list[float]:
-    where, keys = f"question {question.id!r}", _option_keys(question)
-    if not isinstance(soft_label, dict) or soft_label.keys() != set(keys):
-        raise ValueError(f"{where}: soft label keys must be {keys}")
-    values = [soft_label[key] for key in keys]
-    if any(isinstance(p, bool) or not isinstance(p, (int, float)) for p in values):
-        raise ValueError(f"{where}: soft label values must be numbers")
-    # Rounding to two decimals moves each probability by up to 0.005; the 1e-9 absorbs float error at the bound
-    total, tolerance = sum(values), max(0.05, 0.005 * len(values))
-    if any(not math.isfinite(p) or p < 0 for p in values) or total <= 0 or abs(total - 1) > tolerance + 1e-9:
-        raise ValueError(
-            f"{where}: the soft label must be a distribution (non-negative probabilities that sum to 1 within "
-            f"{tolerance:g})"
-        )
-    return [p / total for p in values]
-
-
-def request_targets(question: Question, label: Any, soft_label: Any) -> list[float] | None:
-    """The question's target in ``question.options`` order: the soft label if given, else the hard label one-hot, else
-    None (the question is not trained)."""
-    if soft_label is not None:
-        return _soft_label(question, soft_label)
-    if label is not None:
-        return _hard_label(question, label)
-    return None
-
-
 def record_targets(record: ClefRecord, questions: list[Question]) -> list[list[float] | None]:
-    """Every question's target, raising on a bad label, naming the record."""
     try:
-        return [request_targets(q, record.label.get(q.id), record.soft_label.get(q.id)) for q in questions]
+        return [_target(q, record.label.get(q.id), record.soft_label.get(q.id)) for q in questions]
     except ValueError as error:
         raise ValueError(f"record {record.id!r}: {error}") from None
 
 
-def check_columns(dataset: Dataset) -> None:
+def check_records(dataset, rank: int, world_size: int, *, source: str, split: str) -> None:
     names = dataset.column_names
-    for column, reason in REFUSED_COLUMNS.items():
-        if column in names:
-            raise ValueError(f"Clef records cannot have a {column!r} column: {reason}")
+    if bad := [column for column in ("instructions", "images", "videos", "audio") if column in names]:
+        raise ValueError(f"Clef records cannot have the columns {bad}: Clef-Flash training reads text alone")
     if missing := [column for column in ("state", "questions") if column not in names]:
         raise ValueError(f"Clef records need the columns {missing}, but the dataset has only {names}")
-
-
-def check_records(dataset, rank: int, world_size: int, *, source: str, split: str) -> None:
-    """Parse this rank's share of the rows and their labels, raising on the first malformed row."""
-    check_columns(dataset)
-    rows = dataset.shard(world_size, rank, contiguous=False)
-    rows = rows.select_columns([name for name in (*COLUMNS, "__index") if name in rows.column_names])
+    columns = [c for c in ("id", "state", "questions", "label", "soft_label", "__index") if c in names]
+    rows = dataset.shard(world_size, rank, contiguous=False).select_columns(columns)
     refused = 0
     for batch in rows.iter(batch_size=32):
         for values in zip(*batch.values()):
@@ -158,43 +94,20 @@ def check_records(dataset, rank: int, world_size: int, *, source: str, split: st
                 questions = parse_questions(record.questions, ClefFlashPrompt.limits())
             except StructuredDecisionError:
                 refused += 1
-                continue
-            record_targets(record, questions)
+            else:
+                record_targets(record, questions)
     if refused:
-        get_logger().warning(
-            f"Source {source!r}, split {split!r}: {refused} of this rank's {len(rows)} records are requests vLLM "
-            "refuses, and are skipped"
-        )
+        get_logger().warning(f"{source}/{split}: vLLM refuses {refused} of this rank's {len(rows)} records, skipped")
 
 
 class ClefFlashSource:
-    """Rows of a HF dataset of Clef records, one sample per record with a labelled question. The ``k``-th sample is
-    row ``k % size`` of pass ``k // size``, each pass in its own seeded order."""
-
     def __init__(
-        self,
-        dataset: Dataset,
-        prompt: ClefFlashPrompt,
-        *,
-        name: str = "train",
-        split: str | None = None,
-        shuffle: bool = True,
-        seed: int = 0,
-        seq_len: int = 128,
+        self, dataset: Dataset, prompt: ClefFlashPrompt, *, name="train", split=None, shuffle=True, seed=0, seq_len=128
     ):
-        check_columns(dataset)
-        self.logger = get_logger()
-        self.name = name
-        self.split = split
-        self.dataset = dataset
-        self.size = len(dataset)
-        self.prompt = prompt
-        self.shuffle = shuffle
-        self.seed = seed
-        self.seq_len = seq_len
-        self.order, self.order_pass = self.dataset, None
+        self.dataset, self.prompt, self.name, self.split, self.size = dataset, prompt, name, split, len(dataset)
+        self.shuffle, self.seed, self.seq_len, self.logger = shuffle, seed, seq_len, get_logger()
         # The draw before the current run of skipped records, None until this instance's first draw
-        self.last_usable: int | None = None
+        self.order, self.order_pass, self.last_usable = dataset, None, None
 
     def _process(self, row: dict, log: bool = True) -> Sample | None:
         record = parse_record(row, self.name, self.split)
@@ -203,51 +116,32 @@ class ClefFlashSource:
             if log:
                 self.logger.warning(f"Skipping record {record.id!r}: {reason}")
 
-        try:
-            questions = parse_questions(record.questions, self.prompt.limits())
-        except StructuredDecisionError as error:
-            return skip(f"vLLM refuses it: {error}")
-        targets = record_targets(record, questions)
-        if all(target is None for target in targets):
-            return skip("none of its questions has a label")
-
         state = self.prompt.render_state(record.state)
         try:
+            questions = parse_questions(record.questions, self.prompt.limits())
+            targets = record_targets(record, questions)
+            if all(target is None for target in targets):
+                return skip("none of its questions has a label")
             input_ids, joint_schema, orders = self.prompt.encode(questions, state)
         except StructuredDecisionError as error:
             return skip(f"vLLM refuses it: {error}")
-        num_tokens = len(input_ids)
-        if num_tokens > self.seq_len:
-            return skip(f"its prompt has {num_tokens} tokens, more than seq_len ({self.seq_len})")
-        if log and num_tokens == self.prompt.max_length:
-            # The state's tokens without the cut, as the prompt with an empty state has the rest
+        if (n := len(input_ids)) > self.seq_len:
+            return skip(f"its prompt has {n} tokens, more than seq_len ({self.seq_len})")
+        if log and n == self.prompt.max_length:
             uncut = len(self.prompt.encode(questions, "")[0]) + len(self.prompt._tokens(state))
-            if uncut > num_tokens:
-                self.logger.warning(
-                    f"Record {record.id!r}: the last {uncut - num_tokens} tokens of its state are cut to fit "
-                    f"{self.prompt.max_length}, as vLLM cuts them"
-                )
-
-        loss_mask = np.zeros(num_tokens, dtype=bool)
+            if uncut > n:
+                self.logger.warning(f"Record {record.id!r}: its state is cut by {uncut - n} tokens, as vLLM cuts it")
+        loss_mask = np.zeros(n, dtype=bool)
         for start, end in joint_schema["question_spans"] + joint_schema["option_spans"]:
-            loss_mask[num_tokens + start : num_tokens + end] = True
+            loss_mask[n + start : n + end] = True
+        targets = [None if t is None else [t[i] for i in order] for t, order in zip(targets, orders)]
         return {
             "input_ids": np.array(input_ids, dtype=np.int64),
-            "position_ids": np.arange(num_tokens),
-            "seq_lens": [num_tokens],
+            "position_ids": np.arange(n),
+            "seq_lens": [n],
             "loss_mask": loss_mask,
-            "target_ids": np.zeros(num_tokens, dtype=np.int64),
-            "mm_kwargs": None,
-            "mm_token_type_ids": None,
-            "clef": {
-                "id": record.id,
-                "len": num_tokens,
-                "joint_schema": joint_schema,
-                # Permuted from the request's option order into the head's
-                "targets": [
-                    None if target is None else [target[i] for i in order] for target, order in zip(targets, orders)
-                ],
-            },
+            "target_ids": np.zeros(n, dtype=np.int64),
+            "clef": {"id": record.id, "len": n, "joint_schema": joint_schema, "targets": targets},
         }
 
     def _sample(self, k: int, log: bool = True) -> Sample | None:
@@ -258,56 +152,20 @@ class ClefFlashSource:
         return self._process(cast(dict, self.order[index]), log)
 
     def sample(self, k: int) -> Sample | None:
-        """The ``k``-th sample, or None if its record is skipped. Raises if the draws up to ``k`` since the last usable
-        record (counted from this instance's first draw) are twice the rows."""
+        """The ``k``-th sample, or None if its record is skipped. Raises once two passes' draws in a row are skipped."""
         if self.last_usable is None:
             self.last_usable = k - 1
-        sample = self._sample(k)
-        if sample is not None:
+        if (sample := self._sample(k)) is not None:
             self.last_usable = k
-            return sample
-        # Across a reshuffle, two usable rows can be almost two passes apart
-        if k - self.last_usable >= 2 * self.size:
-            # Other data ranks read most of the draws between: look at them before raising
-            others = range(k - 1, self.last_usable, -1)
-            usable = next((j for j in others if self._sample(j, log=False) is not None), None)
-            if usable is None:
-                raise RuntimeError(
-                    f"Source {self.name!r} skipped {k - self.last_usable} records in a row, twice its {self.size} "
-                    "rows: every record it reads is skipped"
-                )
+        elif (run := k - self.last_usable) >= 2 * self.size:
+            # Other data ranks read most of the draws since the last usable one: look at them before raising
+            draws = range(k - 1, self.last_usable, -1)
+            if (usable := next((j for j in draws if self._sample(j, log=False) is not None), None)) is None:
+                raise RuntimeError(f"Source {self.name!r} skipped {run} records in a row, twice its {self.size} rows")
             self.last_usable = usable
-        return None
+        return sample
 
 
-def setup_clef_flash_dataset(
-    tokenizer,
-    config: SFTDataConfig,
-    *,
-    dp_rank,
-    dp_size,
-    max_epochs=None,
-    raw_datasets,
-) -> SFTDataset:
-    """The SFT dataset of Clef records."""
-    prompt = ClefFlashPrompt(tokenizer)
-    sources = [
-        ClefFlashSource(
-            raw_datasets[source.name],
-            prompt,
-            name=source.name,
-            split=source.split,
-            shuffle=config.shuffle,
-            seed=config.seed,
-            seq_len=config.seq_len,
-        )
-        for source in config.source
-    ]
-    weights = [source.weight for source in config.source]
-    return SFTDataset(
-        sources,
-        weights=None if None in weights else weights,
-        max_epochs=max_epochs,
-        dp_rank=dp_rank,
-        dp_size=dp_size,
-    )
+def clef_flash_sources(tokenizer, config: SFTDataConfig, raw_datasets: dict) -> list[ClefFlashSource]:
+    prompt, kwargs = ClefFlashPrompt(tokenizer), dict(shuffle=config.shuffle, seed=config.seed, seq_len=config.seq_len)
+    return [ClefFlashSource(raw_datasets[s.name], prompt, name=s.name, split=s.split, **kwargs) for s in config.source]

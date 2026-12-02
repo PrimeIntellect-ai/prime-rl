@@ -83,12 +83,6 @@ from prime_rl.utils.utils import clean_exit
 import torch.distributed as dist
 
 
-def clef_means(sums: dict[str, float], count: float, prefix: str) -> dict[str, float]:
-    """The Clef loss terms per labelled question, from their sums over ``count`` labelled questions."""
-    names = {"ce": "ce", "brier": "brier", "correct": "accuracy"}
-    return {f"{prefix}/{names[name]}": total / count if count > 0 else float("nan") for name, total in sums.items()}
-
-
 @clean_exit
 def train(config: SFTConfig | PretrainConfig):
     # Setup world and logger
@@ -171,19 +165,9 @@ def train(config: SFTConfig | PretrainConfig):
     # Set up checkpoint manager
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
-
-    # The joint head trains only on Clef records, and Clef records train only the joint head
     clef = isinstance(config, SFTConfig) and config.clef is not None
-    if clef and model_files.joint_head_config is None:
-        raise ValueError(
-            f"[clef] is set, but {config.model.name!r} is not Clef-Flash: it has no joint_head_config.json next to "
-            "a Qwen3.5 config.json"
-        )
-    if not clef and model_files.joint_head_config is not None:
-        raise ValueError(
-            f"{config.model.name!r} is Clef-Flash (it has joint_head_config.json); train it with SFT and [clef] on "
-            "Clef records"
-        )
+    if clef != (model_files.joint_head_config is not None):
+        raise ValueError("Set [clef] exactly when the model is Clef-Flash (Qwen3.5 with joint_head_config.json)")
     ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, model_files, resume=config.resume)
 
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
@@ -193,18 +177,11 @@ def train(config: SFTConfig | PretrainConfig):
         if checkpoint_step is not None:
             ckpt_manager.prefetch(checkpoint_step)
 
-    # Parse every Clef record before any weights load, each rank its share
-    raw_datasets = val_raw_datasets = None
-    if clef:
-        raw_datasets = load_sft_dataset(config.data)
-        record_sources = [(raw_datasets, source) for source in config.data.source]
-        if config.val is not None:
-            val_raw_datasets = load_sft_dataset(config.val.data)
-            record_sources += [(val_raw_datasets, source) for source in config.val.data.source]
-        check_start = time.perf_counter()
-        for datasets, source in record_sources:
-            check_records(datasets[source.name], world.rank, world.world_size, source=source.name, split=source.split)
-        logger.info(f"Checked the Clef records in {format_time(time.perf_counter() - check_start)}")
+    clef_data = [config.data] + ([config.val.data] if config.val else []) if clef else []
+    raw = [load_sft_dataset(data) for data in clef_data]  # Every Clef record is parsed before the weights load
+    for data, datasets in zip(clef_data, raw):
+        for source, dataset in zip(data.source, datasets.values()):
+            check_records(dataset, world.rank, world.world_size, source=source.name, split=source.split)
 
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
@@ -291,7 +268,7 @@ def train(config: SFTConfig | PretrainConfig):
             config.data,
             dp_rank=dp_rank,
             dp_size=dp_size,
-            raw_datasets=raw_datasets,
+            raw_datasets=raw[0] if clef else None,
             renderer_config=config.renderer,
             processor=processor,
             multimodal=multimodal,
@@ -299,9 +276,10 @@ def train(config: SFTConfig | PretrainConfig):
         )
     dataloader = setup_dataloader(dataset, config.data, config.model.cp)
 
-    if config.val is not None and isinstance(config, SFTConfig) and val_raw_datasets is None:
+    val_raw_datasets = None
+    if config.val is not None and isinstance(config, SFTConfig):
         logger.info(f"Loading validation dataset ({config.val.data})")
-        val_raw_datasets = load_sft_dataset(config.val.data)
+        val_raw_datasets = raw[1] if clef else load_sft_dataset(config.val.data)
     validation = None
     if config.val is not None and isinstance(config, PretrainConfig):
         validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
@@ -351,17 +329,10 @@ def train(config: SFTConfig | PretrainConfig):
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
-
-    # Sums of the Clef loss terms over a step's (or a validation's) micro-batches, on the device
-    clef_sums = (
-        {name: torch.zeros((), dtype=torch.float64, device="cuda") for name in ("ce", "brier", "correct")}
-        if clef
-        else {}
-    )
+    clef_sums = torch.zeros(3, dtype=torch.float64, device="cuda")  # Clef's summed ce, Brier score and accuracy
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass returning (loss_sum, token_count) over unmasked tokens, or over labelled questions with
-        [clef]."""
+        """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
         input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
         position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
         target_ids = micro_batch["target_ids"].to("cuda", non_blocking=True)
@@ -378,10 +349,7 @@ def train(config: SFTConfig | PretrainConfig):
             with maybe_activation_offloading(config.model.ac_offloading, model):
                 logits = model(input_ids, position_ids, seq_lens=seq_lens, clef=micro_batch["clef"])
             result = clef_flash_loss(logits, micro_batch["clef"], config.clef.brier_weight)
-            # A NaN micro-batch stays out of the metrics, as out of the logged loss
-            keep = ~torch.isnan(result.loss.detach())
-            for name, total in clef_sums.items():
-                total.add_(torch.where(keep, getattr(result, name).detach(), 0.0))
+            clef_sums.add_(torch.stack([result.ce, result.brier, result.correct]).where(~result.loss.isnan(), 0.0))
             return result.loss, result.count
 
         seq_lens_are_pre_shard = False
@@ -420,12 +388,11 @@ def train(config: SFTConfig | PretrainConfig):
         return loss_sum, token_count
 
     def run_eval_loop(data_iter):
-        """Validation forward loop. Returns token-weighted global mean loss, NaN count and Clef metrics."""
+        """Validation forward loop. Returns token-weighted global mean loss."""
         total_loss_sum = torch.tensor(0.0, device="cuda")
         total_token_count = torch.tensor(0, dtype=torch.int64, device="cuda")
         nan_count = torch.tensor(0, device="cuda")
-        for total in clef_sums.values():
-            total.zero_()
+        clef_sums.zero_()
 
         # Variable-length packing yields different per-rank batch counts. Under FSDP
         # every forward is a collective, so all ranks must agree on when to stop —
@@ -452,12 +419,10 @@ def train(config: SFTConfig | PretrainConfig):
         dist.all_reduce(nan_count, op=dist.ReduceOp.SUM)
 
         mean_loss = (total_loss_sum / total_token_count).item() if total_token_count.item() > 0 else float("nan")
-        clef_metrics = {}
         if clef:
-            totals = torch.stack(list(clef_sums.values()))
-            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=dp_cp_group)
-            clef_metrics = clef_means(dict(zip(clef_sums, totals.tolist())), total_token_count.item(), "val")
-        return mean_loss, nan_count.item(), clef_metrics
+            dist.all_reduce(clef_sums, op=dist.ReduceOp.SUM, group=dp_cp_group)
+            clef_sums.div_(total_token_count)
+        return mean_loss, nan_count.item()
 
     def run_sft_validation(step: int) -> dict[str, float]:
         val_dataset = setup_sft_dataset(
@@ -473,15 +438,15 @@ def train(config: SFTConfig | PretrainConfig):
             clef=clef,
         )
         val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
-        mean_loss, nan_count, clef_metrics = run_eval_loop(val_dataloader)
+        mean_loss, nan_count = run_eval_loop(val_dataloader)
         if nan_count > 0:
             logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
         if mean_loss != mean_loss:
-            logger.warning(f"Validation at step {step} had no {'labelled questions' if clef else 'valid tokens'}")
+            logger.warning(f"Validation at step {step} had no valid tokens")
         else:
             logger.success(f"Validation | Step {step} | Loss {mean_loss:.4f}")
         if clef:
-            return {"val/loss": mean_loss, **clef_metrics}
+            return {"val/loss": mean_loss} | dict(zip(["val/ce", "val/brier", "val/accuracy"], clef_sums.tolist()))
         return {"val/loss": mean_loss, "val/perplexity": math.exp(min(mean_loss, 20))}
 
     def run_validation(step: int) -> None:
@@ -561,10 +526,9 @@ def train(config: SFTConfig | PretrainConfig):
             micro_batches = (next(dataiter) for _ in range(grad_accum_steps))
         else:
             micro_batches = [next(dataiter) for _ in range(grad_accum_steps)]
+            local_token_count = sum(int(micro_batch["loss_mask"].sum()) for micro_batch in micro_batches)
             if clef:
                 local_token_count = sum(clef_flash_labelled(micro_batch["clef"]) for micro_batch in micro_batches)
-            else:
-                local_token_count = sum(int(micro_batch["loss_mask"].sum()) for micro_batch in micro_batches)
             global_step_token_count = torch.tensor(local_token_count, dtype=torch.int64, device="cuda")
             dist.all_reduce(global_step_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
             global_token_count_val = global_step_token_count.item() // cp_size
@@ -582,8 +546,7 @@ def train(config: SFTConfig | PretrainConfig):
             micro_batches = logged_micro_batches(micro_batches)
 
         loss_tokens = torch.zeros((), dtype=torch.float64, device="cuda")
-        for total in clef_sums.values():
-            total.zero_()
+        clef_sums.zero_()
 
         def summed_loss(micro_batch: dict) -> torch.Tensor:
             loss_sum, token_count = compute_loss(micro_batch)
@@ -602,7 +565,7 @@ def train(config: SFTConfig | PretrainConfig):
             parallel_dims,
             perf_counter,
             gradient_manager,
-            sums={"loss_tokens": loss_tokens, **{f"clef_{name}": total for name, total in clef_sums.items()}},
+            sums={"loss_tokens": loss_tokens} | ({"clef": clef_sums} if clef else {}),
         )
         if gradient_manager is None:
             # The gradients of the summed loss are divided by the step's loss tokens once, after the last backward.
@@ -759,13 +722,16 @@ def train(config: SFTConfig | PretrainConfig):
         )
         asyncio.run(monitors.log(optim_metrics, step=progress.step))
 
-        loss_log_metrics = {"loss/mean": loss}
+        loss_log_metrics = {
+            "loss/mean": loss,
+            "loss/perplexity": math.exp(min(loss, 20)),
+            "loss/nan_count": result.nan_count,
+            "step": progress.step,
+        }
         if clef:
-            step_clef_sums = {name: step_stats[f"clef_{name}"].item() for name in clef_sums}
-            loss_log_metrics |= clef_means(step_clef_sums, step_stats["loss_tokens"].item(), "loss")
-        else:
-            loss_log_metrics["loss/perplexity"] = math.exp(min(loss, 20))
-        loss_log_metrics |= {"loss/nan_count": result.nan_count, "step": progress.step}
+            loss_log_metrics.pop("loss/perplexity")
+            ce, brier, accuracy = (step_stats["clef"] / step_stats["loss_tokens"]).tolist()
+            loss_log_metrics |= {"loss/ce": ce, "loss/brier": brier, "loss/accuracy": accuracy}
         # Log tensor stats
         asyncio.run(monitors.log(loss_log_metrics, step=progress.step))
 

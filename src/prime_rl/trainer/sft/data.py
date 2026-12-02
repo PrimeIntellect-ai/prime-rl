@@ -22,6 +22,7 @@ from prime_rl.trainer.data import (
     mixture_changed,
     with_workers,
 )
+from prime_rl.trainer.sft.clef_flash.data import clef_flash_sources
 from prime_rl.utils.chat_template import deserialize_tool_calls, normalize_messages
 from prime_rl.utils.logger import get_logger
 
@@ -564,19 +565,12 @@ def setup_sft_dataset(
             seed=config.seed,
         )
         return SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
-    if clef:
-        # Clef's data module imports this one
-        from prime_rl.trainer.sft.clef_flash.data import setup_clef_flash_dataset
-
-        return setup_clef_flash_dataset(
-            tokenizer, config, dp_rank=dp_rank, dp_size=dp_size, max_epochs=max_epochs, raw_datasets=raw_datasets
-        )
     if renderer_config is None:
         raise ValueError("SFT data requires a renderer config.")
     if raw_datasets is None:
         raw_datasets = load_sft_dataset(config)
-    sources = []
-    for source in config.source:
+    sources = clef_flash_sources(tokenizer, config, raw_datasets) if clef else []
+    for source in [] if clef else config.source:
         source_renderer_config = renderer_config
         if source.renderer:
             if isinstance(renderer_config, AutoRendererConfig):

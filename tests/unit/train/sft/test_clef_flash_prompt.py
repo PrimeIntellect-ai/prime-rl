@@ -1,5 +1,3 @@
-"""Clef-Flash's prompt is vLLM v0.34.0's: the golden prompt of vLLM's own tests, and the installed vLLM's encode."""
-
 import copy
 from types import SimpleNamespace
 from typing import Any
@@ -92,10 +90,8 @@ def encode(prompt: ClefFlashPrompt, request: dict) -> tuple[list[int], dict, lis
 def test_renders_vllms_golden_prompt(prompt):
     ids, schema, orders = encode(prompt, JOINT_SCHEMA_REQUEST)
     decode = prompt.tokenizer.decode
-
     assert decode(ids) == JOINT_SCHEMA_PROMPT
-    assert schema["question_types"] == [1, 0, 2]
-    assert schema["option_counts"] == [3, 2, 3]
+    assert schema["question_types"] == [1, 0, 2] and schema["option_counts"] == [3, 2, 3]
     assert [decode(ids[s:e]) for s, e in schema["question_spans"]] == ["Which team?", "urgent", "How upset?"]
     assert [decode(ids[s:e]) for s, e in schema["option_spans"]][:3] == [
         '{"description":"payments","option_id":"billing"}',
@@ -105,11 +101,9 @@ def test_renders_vllms_golden_prompt(prompt):
     # Choices sorted by name, noul true then false, score levels in order, as indices into the request's options
     assert orders == [[1, 2, 0], [0, 1], [0, 1, 2]]
     assert all(s < e <= 0 for s, e in schema["question_spans"] + schema["option_spans"])
-
-
-def test_a_text_state_is_read_as_is(prompt):
+    # A text state is read as is
     ids, _, _ = encode(prompt, {**JOINT_SCHEMA_REQUEST, "state": "Charged twice"})
-    assert "STATE:\nCharged twice\n\nSCHEMA FIELDS:" in prompt.tokenizer.decode(ids)
+    assert "STATE:\nCharged twice\n\nSCHEMA FIELDS:" in decode(ids)
 
 
 def test_cuts_the_state_and_refuses_questions_that_do_not_fit(prompt):
@@ -118,12 +112,11 @@ def test_cuts_the_state_and_refuses_questions_that_do_not_fit(prompt):
     cut.max_length = len(full) - 50
     ids, cut_schema, _ = encode(cut, {**JOINT_SCHEMA_REQUEST, "state": "word " * 100})
     # The state loses its last 50 tokens and the questions stay at the end
-    assert len(ids) == cut.max_length
-    assert ids[-200:] == full[-200:]
-    assert cut_schema == schema
+    assert len(ids) == cut.max_length and ids[-200:] == full[-200:] and cut_schema == schema
     cut.max_length = 100
     with pytest.raises(StructuredDecisionError, match="questions take"):
         encode(cut, {**JOINT_SCHEMA_REQUEST, "state": "word"})
+    assert len(encode(prompt, ENCODED[-1].values[0])[0]) == ClefFlashPrompt.MAX_LENGTH
 
 
 def with_question(**question) -> dict:
@@ -147,21 +140,12 @@ REFUSED = [
 ]
 
 
-@pytest.mark.parametrize("request_", REFUSED)
-def test_refuses_what_vllm_refuses(request_):
-    with pytest.raises(StructuredDecisionError):
-        parse_questions(request_["questions"], ClefFlashPrompt.limits())
-
-
 @pytest.fixture(scope="module")
 def vllm_strategy(prompt):
     strategies = pytest.importorskip("vllm.entrypoints.openai.decisions.strategies")
-    renderer = SimpleNamespace(get_tokenizer=lambda: prompt.tokenizer)
-    context = SimpleNamespace(
-        online_renderer=SimpleNamespace(renderer=renderer),
-        engine_client=SimpleNamespace(model_config=SimpleNamespace(max_model_len=ClefFlashPrompt.MAX_LENGTH)),
-    )
-    return strategies.ClefFlashStrategy(context)
+    renderer = SimpleNamespace(renderer=SimpleNamespace(get_tokenizer=lambda: prompt.tokenizer))
+    engine = SimpleNamespace(model_config=SimpleNamespace(max_model_len=ClefFlashPrompt.MAX_LENGTH))
+    return strategies.ClefFlashStrategy(SimpleNamespace(online_renderer=renderer, engine_client=engine))
 
 
 def vllm_encode(strategy, request: dict) -> tuple[list[int], dict, list[list[int]]]:
@@ -211,17 +195,14 @@ ENCODED = [
 
 @pytest.mark.parametrize("request_", ENCODED)
 def test_encodes_what_vllm_encodes(prompt, vllm_strategy, request_):
-    expected = vllm_encode(vllm_strategy, request_)
-    assert encode(prompt, request_) == expected
-
-
-def test_the_long_state_is_cut_to_16384(prompt):
-    ids, _, _ = encode(prompt, ENCODED[-1].values[0])
-    assert len(ids) == ClefFlashPrompt.MAX_LENGTH
+    assert encode(prompt, request_) == vllm_encode(vllm_strategy, request_)
 
 
 @pytest.mark.parametrize("request_", REFUSED)
-def test_vllm_refuses_the_same_requests(vllm_strategy, request_):
+def test_refuses_what_vllm_refuses(request, request_):
+    with pytest.raises(StructuredDecisionError):
+        parse_questions(request_["questions"], ClefFlashPrompt.limits())
+    vllm_strategy = request.getfixturevalue("vllm_strategy")
     from pydantic import ValidationError
     from vllm.entrypoints.openai.decisions.question_types import StructuredDecisionError as VllmError
 
