@@ -117,8 +117,9 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
             component = keep_engine_fields(component)
         with open(output_dir / filenames[name], "w") as f:
             json.dump(component, f, indent=2)
-    if config.inference is not None:
-        write_pd_configs(config.inference, output_dir)
+    inference = config.inference_config()
+    if inference is not None:
+        write_pd_configs(inference, output_dir)
 
     # One EnvWorkerPoolConfig per launcher-managed source: `env-worker-pool @ <path>` binds an
     # OS-assigned port and publishes it to the source's address file, where the

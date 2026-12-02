@@ -5,9 +5,17 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.engine import WeightBroadcastConfig as InferenceWeightBroadcastConfig
-from prime_rl.configs.components.engine import setup_dummy_load
-from prime_rl.configs.components.orchestrator import OrchestratorConfig, SpeculativeDecodingConfig, TrainSamplingConfig
+from prime_rl.configs.components.engine import (
+    reject_explicit_data_parallel_size,
+    set_max_lora_rank,
+    setup_dummy_load,
+)
+from prime_rl.configs.components.orchestrator import (
+    OrchestratorConfig,
+    OrchestratorSection,
+    SpeculativeDecodingConfig,
+    TrainSamplingConfig,
+)
 from prime_rl.configs.components.trainer import (
     InitConfig,
     NVFP4MoEComputeConfig,
@@ -16,7 +24,7 @@ from prime_rl.configs.components.trainer import (
     TrainerConfig,
 )
 from prime_rl.configs.entrypoints.base import EntrypointConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
@@ -31,7 +39,13 @@ from prime_rl.configs.shared import (
     WeightBroadcastConfig,
     ZMQTransportConfig,
 )
-from prime_rl.utils.config import BaseConfig, default_output_dir, find_package_resource
+from prime_rl.utils.config import (
+    BaseConfig,
+    build_component_config,
+    default_output_dir,
+    dump_resolved_config,
+    find_package_resource,
+)
 from prime_rl.utils.validation import propagate_shared_fields
 
 
@@ -58,20 +72,6 @@ class SharedWandbConfig(BaseConfig):
 
     tags: list[str] | None = None
     """W&B tags attached to the run."""
-
-    offline: bool | None = False
-    """Run W&B in offline mode. Incompatible with shared mode, which is always on for the ``rl`` entrypoint."""
-
-    @model_validator(mode="after")
-    def validate_not_offline(self):
-        if self.offline:
-            raise ValueError(
-                "W&B shared mode is always on for the rl entrypoint and requires server "
-                "connectivity; monitors.wandb.offline = true is not supported. Use offline mode "
-                "via the sub-config wandb blocks (trainer.monitors.wandb.offline, "
-                "orchestrator.monitors.wandb.offline) if you really need it per-process."
-            )
-        return self
 
 
 class SharedMonitorsConfig(BaseConfig):
@@ -167,9 +167,9 @@ class RLConfig(EntrypointConfig):
 
     trainer: TrainerConfig
 
-    orchestrator: OrchestratorConfig
+    orchestrator: OrchestratorSection
 
-    inference: InferenceConfig | None = None
+    inference: InferenceSection | None = None
     """Inference server configuration. If None, the rl entrypoint will not start an inference server (useful for manually started servers)."""
 
     @model_validator(mode="after")
@@ -207,6 +207,30 @@ class RLConfig(EntrypointConfig):
         assert self.run.dir is not None  # resolved at construction
         return self.output_dir / self.run.dir
 
+    @property
+    def env_worker_pool_replicas(self) -> int | None:
+        """Multi-node runs start one replica of each env worker pool per inference node."""
+        if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
+            return self.deployment.total_infer_nodes
+        return None
+
+    def orchestrator_config(self) -> OrchestratorConfig:
+        """The orchestrator process's config: ``[orchestrator]`` plus the fields the launcher fills."""
+        return build_component_config(
+            OrchestratorConfig, self.orchestrator, env_worker_pool_replicas=self.env_worker_pool_replicas
+        )
+
+    def inference_config(self) -> InferenceConfig | None:
+        """The inference config: ``[inference]`` plus the fields the launcher fills."""
+        if self.inference is None:
+            return None
+        return build_component_config(
+            InferenceConfig,
+            self.inference,
+            weight_broadcast={"type": self.weight_broadcast.type},
+            slurm=dump_resolved_config(self.slurm) if self.slurm is not None else None,
+        )
+
     def _resolve_run_name(self) -> None:
         """Fill the auto-generated run name and directory (idempotent — called by every
         validator that reads them, so it does not depend on validator ordering)."""
@@ -220,7 +244,7 @@ class RLConfig(EntrypointConfig):
     ### Shared configurations
 
     log: SharedLogConfig = SharedLogConfig()
-    """Shared log config. Propagated to trainer and orchestrator."""
+    """Shared log config. Propagated to trainer, orchestrator, and inference."""
 
     ckpt: SharedCheckpointConfig | None = None
     """Shared checkpoint config. If None, falls back to the sub-config checkpoint settings."""
@@ -241,13 +265,17 @@ class RLConfig(EntrypointConfig):
     """Shared maximum training steps. If None, falls back to the sub-config ``max_steps``."""
 
     seq_len: int | None = None
-    """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len`` only when those values were not explicitly set; explicit per-component values always win."""
+    """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
     weight_broadcast: WeightBroadcastConfig | None = None
+    """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
+    uses NCCL with launcher-managed inference, else the filesystem."""
 
     rollout_transport: ZMQTransportConfig | None = None
+    """How the orchestrator sends rollouts to the trainer. Propagated to both."""
 
     deployment: DeploymentConfig = SingleNodeDeploymentConfig()
+    """GPU and node placement of the trainer and inference."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. If None, runs locally."""
@@ -371,8 +399,6 @@ class RLConfig(EntrypointConfig):
                 found = ", ".join(f"{path}={value!r}" for path, value in values.items())
                 raise ValueError(f"{name} must match across components ({found}). Set the shared [{name}] instead.")
 
-        # The orchestrator queries the inference server it is paired with; without one, it
-        # must match the trainer whose weights the external server receives.
         # The components log to one run per monitor, so a monitor is on in all or none.
         for name in ("wandb", "file", "prime"):
             require_equal(
@@ -391,6 +417,8 @@ class RLConfig(EntrypointConfig):
                     "inference.deployment.gpus_per_node": inference.deployment.gpus_per_node,
                 },
             )
+            # The orchestrator queries the inference server it is paired with; without one, it
+            # must match the trainer whose weights the external server receives.
             require_equal(
                 "model.name",
                 {"inference.vllm.model": inference.vllm.model, "orchestrator.model.name": orchestrator.model.name},
@@ -432,11 +460,6 @@ class RLConfig(EntrypointConfig):
                     },
                 )
         trainer_wandb, orchestrator_wandb = trainer.monitors.wandb, orchestrator.monitors.wandb
-        if (trainer_wandb is None) != (orchestrator_wandb is None):
-            raise ValueError(
-                "W&B must be configured on both trainer and orchestrator, otherwise only one side's "
-                "metrics are logged. Use the shared [monitors.wandb]."
-            )
         if trainer_wandb and orchestrator_wandb:
             require_equal(
                 "monitors.wandb.project",
@@ -496,8 +519,6 @@ class RLConfig(EntrypointConfig):
         self.orchestrator = self.orchestrator.model_copy(
             update={"weight_broadcast": self.weight_broadcast.model_copy()}
         )
-        if self.inference is not None:
-            self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
         return self
 
     @model_validator(mode="after")
@@ -541,7 +562,7 @@ class RLConfig(EntrypointConfig):
         if self.trainer.model.lora is not None:
             if self.inference is not None:
                 self.inference.vllm.enable_lora = True
-                self.inference.vllm.max_lora_rank = self.trainer.model.lora.rank
+                set_max_lora_rank(self.inference.vllm, self.trainer.model.lora.rank)
             else:
                 warnings.warn(
                     "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
@@ -712,12 +733,12 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_deployment(self):
-        env_worker_pool_replicas = self.orchestrator.env_worker_pool_replicas
         if self.deployment.type == "single_node":  # single-node
             # fill up inference capacity with dp ranks
             if self.inference is not None:
                 num_infer_gpus = self.deployment.num_infer_gpus
                 if num_infer_gpus != self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size:
+                    reject_explicit_data_parallel_size(self.inference.vllm, num_infer_gpus)
                     assert num_infer_gpus % self.inference.vllm.tensor_parallel_size == 0, (
                         "Number of inference GPUs must be divisible by the tensor parallel size"
                     )
@@ -735,9 +756,6 @@ class RLConfig(EntrypointConfig):
                     self.orchestrator.weight_broadcast.inference_world_size = world_size
 
         elif self.deployment.type == "multi_node":  # multi-node
-            if self.deployment.total_infer_nodes > 0:
-                env_worker_pool_replicas = self.deployment.total_infer_nodes
-
             if (
                 self.inference is not None
                 and self.inference.vllm.enable_expert_parallel
@@ -806,7 +824,6 @@ class RLConfig(EntrypointConfig):
                 assert self.orchestrator.weight_broadcast.type in ("nccl", "modelexpress")
                 self.orchestrator.weight_broadcast.inference_world_size = total_infer_workers
 
-        self.orchestrator = self.orchestrator.model_copy(update={"env_worker_pool_replicas": env_worker_pool_replicas})
         return self
 
     @model_validator(mode="after")

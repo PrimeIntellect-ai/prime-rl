@@ -25,7 +25,7 @@ from prime_rl.configs.shared import (
     FileSystemWeightBroadcastConfig,
     GCConfig,
     HeartbeatConfig,
-    LogConfig,
+    PeriodicLogConfig,
     PolicyClientConfig,
     ResumeConfig,
     WeightBroadcastConfig,
@@ -498,7 +498,9 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
-class OrchestratorConfig(ComponentConfig):
+class OrchestratorSection(BaseConfig):
+    """The orchestrator settings that a user writes: the ``[orchestrator]`` block of ``rl``."""
+
     model: ModelConfig = ModelConfig()
     """The model being trained: its model fields plus the client of the live
     vLLM deployment (``[orchestrator.model] name = ...`` with
@@ -518,7 +520,7 @@ class OrchestratorConfig(ComponentConfig):
     eval: RLOnlineEvalConfig | None = None
     """Evaluation configuration."""
 
-    log: LogConfig = LogConfig()
+    log: PeriodicLogConfig = PeriodicLogConfig()
 
     env_vars: EnvVars = {}
     """Extra environment variables for the orchestrator process(es). Merged on top of the launcher defaults."""
@@ -543,13 +545,6 @@ class OrchestratorConfig(ComponentConfig):
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """Transport used to ship rollouts from orchestrator to trainer."""
-
-    env_worker_pool_replicas: int | None = Field(None, ge=1)
-    """Replicas of each launcher-managed env worker pool, each publishing its address to
-    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
-    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
-    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
-    memory spreads over all of them."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Shared with the trainer; should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
@@ -809,3 +804,14 @@ class OrchestratorConfig(ComponentConfig):
         the launcher starts the pool, whose broker binds an OS-assigned port and publishes it
         to the source's address file for the orchestrator to pick up."""
         return {(split, source.resolved_name): source.serve.address for split, source in self.env_sources}
+
+
+class OrchestratorConfig(OrchestratorSection, ComponentConfig):
+    """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``."""
+
+    env_worker_pool_replicas: int | None = Field(None, ge=1)
+    """Replicas of each launcher-managed env worker pool, each publishing its address to
+    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
+    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
+    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
+    memory spreads over all of them."""

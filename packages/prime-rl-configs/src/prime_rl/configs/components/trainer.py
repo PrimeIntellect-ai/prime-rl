@@ -895,7 +895,7 @@ class TrainerConfig(BaseTrainerConfig, ComponentConfig):
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
-    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
+    """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,

@@ -21,12 +21,13 @@ from prime_rl.configs.algorithm import (
     LinearSubagentLengthPenaltyConfig,
 )
 from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import (
     EvalSourcesConfig,
     OrchestratorConfig,
+    OrchestratorSection,
     RLOnlineEvalConfig,
     ScheduledEvalConfig,
     TrainConfig,
@@ -40,7 +41,7 @@ from prime_rl.configs.components.trainer import ModelConfig as TrainerModelConfi
 from prime_rl.configs.components.trainer import TrainerConfig
 from prime_rl.configs.entrypoints.base import EntrypointConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection, ServingSection
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig, PretrainDataConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig, SFTDataConfig
@@ -53,6 +54,7 @@ CONFIG_CLASSES = [
     SFTConfig,
     PretrainConfig,
     OrchestratorConfig,
+    OrchestratorSection,
     InferenceConfig,
     EnvWorkerPoolConfig,
     EvalConfig,
@@ -1059,7 +1061,7 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     )
 
     assert config.weight_broadcast.inference_world_size == 2
-    assert config.inference.weight_broadcast.type == transport
+    assert config.inference_config().weight_broadcast.type == transport
     assert build_online_eval_config(config).weight_broadcast == config.weight_broadcast
 
     config = SFTConfig.model_validate(
@@ -1390,8 +1392,8 @@ def test_trainer_chat_template_cascades_to_inference():
 
 
 def test_shared_wandb_fields_propagate_to_subconfigs():
-    """Every ``SharedWandbConfig`` leaf (project, entity, name, group, tags,
-    offline) propagates to both trainer.monitors.wandb and
+    """Every ``SharedWandbConfig`` leaf (project, entity, name, group, tags)
+    propagates to both trainer.monitors.wandb and
     orchestrator.monitors.wandb. Regression for a miss in the inline propagator."""
     config = RLConfig.model_validate(
         {
@@ -1403,7 +1405,6 @@ def test_shared_wandb_fields_propagate_to_subconfigs():
                     "name": "shared-name",
                     "group": "shared-group",
                     "tags": ["a", "b"],
-                    "offline": False,
                 }
             },
             "trainer": {},
@@ -1417,7 +1418,6 @@ def test_shared_wandb_fields_propagate_to_subconfigs():
         assert component.name == "shared-name"
         assert component.group == "shared-group"
         assert component.tags == ["a", "b"]
-        assert component.offline is False
 
 
 def test_shared_monitor_disable_and_prime_propagate():
@@ -2062,7 +2062,7 @@ def test_inference_loads_dummy_weights_for_a_scratch_init(
             "inference": {"vllm": vllm},
         }
     )
-    namespace = config.inference.to_namespace()
+    namespace = config.inference_config().to_namespace()
     assert getattr(namespace, "load_format", None) == load_format
     draft_load_config = {"load_format": "auto"} if load_format == "dummy" else None
     assert namespace.speculative_config.get("draft_load_config") == draft_load_config
@@ -2319,3 +2319,152 @@ def test_dynamo_rejects_score_centering_at_launch():
                 "orchestrator": _dynamo_orchestrator({}),
             }
         )
+
+
+RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+
+
+def rl_config(**data) -> RLConfig:
+    merged = {**RL_MINIMAL, **data}
+    merged["orchestrator"] = {**RL_MINIMAL["orchestrator"], **data.get("orchestrator", {})}
+    return RLConfig.model_validate(merged)
+
+
+def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
+    lora = {"model": {"lora": {"rank": 16}}}
+    assert rl_config(trainer=lora, inference={}).inference.vllm.max_lora_rank == 16
+    assert rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 64}}).inference.vllm.max_lora_rank == 64
+    with pytest.raises(ValidationError, match="below the trainer's LoRA rank"):
+        rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 8}})
+
+
+def test_rl_fills_inference_gpus_with_data_parallelism_unless_the_size_is_explicit():
+    deployment = {"num_train_gpus": 1, "num_infer_gpus": 2}
+    assert rl_config(deployment=deployment, inference={}).inference.vllm.data_parallel_size == 2
+    with pytest.raises(ValidationError, match="does not match the 2 inference GPUs"):
+        rl_config(deployment=deployment, inference={"vllm": {"data_parallel_size": 1}})
+
+
+SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1}}
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "data"),
+    [
+        (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"use_pd_kv_transfer": True}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"deployment": {"type": "single_node"}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
+    ],
+)
+def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, data):
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        entrypoint.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "section_cls", "added"),
+    [
+        (
+            EngineConfig,
+            EngineSection,
+            {"weight_broadcast", "use_pd_kv_transfer", "pd_decode_blocks_ttl_s", "pd_spill_to_store"},
+        ),
+        (
+            InferenceConfig,
+            InferenceSection,
+            {
+                "weight_broadcast",
+                "use_pd_kv_transfer",
+                "pd_decode_blocks_ttl_s",
+                "pd_spill_to_store",
+                "slurm",
+                "output_dir",
+                "dry_run",
+            },
+        ),
+        (InferenceSection, ServingSection, {"deployment"}),
+        (OrchestratorConfig, OrchestratorSection, {"env_worker_pool_replicas"}),
+    ],
+)
+def test_component_configs_extend_their_public_sections(config_cls, section_cls, added):
+    """A component config inherits every field of its section, so the two cannot drift apart."""
+    assert issubclass(config_cls, section_cls)
+    assert config_cls.model_fields.keys() - section_cls.model_fields.keys() == added
+
+
+def test_rl_fills_env_worker_pool_replicas_per_inference_node():
+    assert rl_config().orchestrator_config().env_worker_pool_replicas is None
+    config = rl_config(
+        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
+        inference={},
+        slurm={},
+    )
+    assert config.orchestrator_config().env_worker_pool_replicas == 2
+
+    from prime_rl.utils.config import dump_rl_components
+
+    components = dump_rl_components(config)
+    assert components["orchestrator"]["env_worker_pool_replicas"] == 2
+    assert components["inference"]["weight_broadcast"]["type"] == config.weight_broadcast.type
+
+
+@pytest.mark.parametrize("transport", ["filesystem", "nccl"])
+def test_launchers_give_inference_the_shared_weight_transport(transport):
+    rl = rl_config(weight_broadcast={"type": transport}, inference={})
+    assert rl.inference_config().weight_broadcast.type == transport
+    sft = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "weight_broadcast": {"type": transport}, "inference": {}})
+    assert sft.inference_config().weight_broadcast.type == transport
+
+
+def test_built_inference_keeps_which_fields_the_user_set():
+    """for_pd_role defaults prefill's kv_load_failure_policy only when the user left it unset."""
+    config = rl_config(inference={"kv_load_failure_policy": "fail"})
+    built = config.inference_config()
+    assert "kv_load_failure_policy" in built.model_fields_set
+    assert "hisparse" not in built.model_fields_set
+
+
+def test_backend_port_follows_the_server_port_unless_set():
+    assert InferenceConfig(server={"port": 9000}).backend_port == 9100
+    assert InferenceConfig(server={"port": 9000}, router=None).backend_port == 9100
+    assert InferenceConfig(server={"port": 9000}, backend_port=9500).backend_port == 9500
+
+
+@pytest.mark.parametrize("field", ["model", "max_steps", "output_dir", "broadcasts_dir", "log", "monitors"])
+def test_sft_eval_block_has_no_fields_the_launcher_fills(field):
+    with pytest.raises(ValidationError, match=field):
+        SFTConfig.model_validate(
+            {
+                "eval": {**SFT_ONLINE_EVAL, field: SFTOnlineEvalConfig.model_fields[field].default},
+                "inference": {},
+                "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "config_cls, field, accepted",
+    [
+        (OrchestratorConfig, "interval", True),
+        (EvalConfig, "interval", True),
+        (SFTConfig, "log_data", True),
+        (TrainerConfig, "interval", False),
+        (TrainerConfig, "log_data", False),
+        (SFTConfig, "interval", False),
+        (EngineConfig, "interval", False),
+        (EnvWorkerPoolConfig, "log_data", False),
+    ],
+)
+def test_log_blocks_hold_only_the_fields_their_process_reads(config_cls, field, accepted):
+    assert (field in config_cls.model_fields["log"].annotation.model_fields) is accepted
+
+
+def test_rl_has_no_shared_wandb_offline():
+    with pytest.raises(ValidationError, match="offline"):
+        rl_config(monitors={"wandb": {"offline": False}})

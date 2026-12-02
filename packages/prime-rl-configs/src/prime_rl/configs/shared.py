@@ -306,16 +306,20 @@ class LogConfig(BaseConfig):
     json_logging: bool = False
     """Emit newline-delimited JSON logs for aggregation (Loki, Grafana, etc.)."""
 
-    log_data: bool = False
-    """Log the first data sample at startup."""
 
+class PeriodicLogConfig(LogConfig):
     interval: float = Field(10.0, gt=0)
-    """Interval (seconds) for periodic logs across components."""
+    """Interval (seconds) for the periodic pipeline log."""
 
 
 class TrainerLogConfig(LogConfig):
     ranks_filter: list[int] = [0]
     """Trainer ranks to show in console output. Passed to ``torchrun --local-ranks-filter``."""
+
+
+class SupervisedLogConfig(TrainerLogConfig):
+    log_data: bool = False
+    """Log the first data sample at startup."""
 
 
 class GCConfig(BaseConfig):
