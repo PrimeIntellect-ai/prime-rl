@@ -34,6 +34,7 @@ count; per-token component weights ship on the wire and the trainer just
 executes them.
 """
 
+import math
 from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 import verifiers.v1 as vf
@@ -72,10 +73,54 @@ ActionLossType: TypeAlias = Literal["rl", "ce", "ref_kl"]
 # ---------------------------------------------------------------------------
 
 
+class CosineLengthPenaltyScheduleConfig(BaseConfig):
+    """Cyclic schedule on the length penalty's strength: alternating compression (strong penalty) and expansion
+    (weak or no penalty) phases, as in interleaved-compression RL. The whole penalty is multiplied by
+    ``scale(step) = min_scale + (max_scale - min_scale) * (1 - cos(2*pi*((step - warmup_steps) / period + phase))) / 2``,
+    and by 0 before ``warmup_steps``. With the defaults each period starts at no penalty, peaks at the full
+    configured weights halfway through, and returns to none. ``step`` is the step that dispatched the group's
+    rollouts, so a group is scored at the strength of the policy that generated it."""
+
+    type: Literal["cosine"] = "cosine"
+
+    period: int = Field(..., ge=2)
+    """Steps per full compression-expansion cycle."""
+
+    warmup_steps: int = Field(0, ge=0)
+    """Steps before the first cycle, with no penalty."""
+
+    min_scale: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Scale at the bottom of a cycle (expansion). 0 turns the penalty fully off there."""
+
+    max_scale: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Scale at the top of a cycle (compression), applied to the configured term weights."""
+
+    phase: float = Field(0.0, ge=0, lt=1, allow_inf_nan=False)
+    """Where in the cycle step ``warmup_steps`` falls, as a fraction of a period: 0 starts at ``min_scale``,
+    0.5 at ``max_scale``."""
+
+    @model_validator(mode="after")
+    def check_scales(self):
+        if self.min_scale > self.max_scale:
+            raise ValueError("length_penalty.schedule: min_scale must not exceed max_scale")
+        return self
+
+    def scale(self, step: int) -> float:
+        """The multiplier on the penalty for rollouts dispatched at ``step``."""
+        if step < self.warmup_steps:
+            return 0.0
+        cycle = (step - self.warmup_steps) / self.period + self.phase
+        return self.min_scale + (self.max_scale - self.min_scale) * (1 - math.cos(2 * math.pi * cycle)) / 2
+
+
 class LinearLengthPenaltyConfig(BaseConfig):
     """Linear ``pass_rate``-scaled penalty subtracted from each reward before the GRPO baseline — the sum of three terms (completion tokens, input tokens, turns), each normalized by the group's own max for that quantity and disabled by setting its coefficient to 0."""
 
     type: Literal["linear"] = "linear"
+
+    schedule: CosineLengthPenaltyScheduleConfig | None = None
+    """Optional schedule on the penalty's strength over training, e.g. ``{type = "cosine", period = 20}`` for
+    alternating compression and expansion phases. None applies the configured weights at every step."""
 
     num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
     """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before the GRPO baseline subtraction. Finite and non-negative; 0 disables the term."""
@@ -100,6 +145,43 @@ LengthPenaltyConfig: TypeAlias = Annotated[
     LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig,
     Field(discriminator="type"),
 ]
+
+
+class FallbackRewardConfig(BaseConfig):
+    """Per-group fallback reward used when no rollout in the group reaches ``threshold`` on the primary reward.
+
+    Keeps all-fail groups from producing zero advantage without distorting groups that already have a solve.
+    """
+
+    metric: str
+    """Scalar key in ``trace.metrics`` to fall back to (e.g. ``"criteria_score"``). Missing or ``None`` values score ``0.0``."""
+
+    weight: float = Field(0.5, gt=0, allow_inf_nan=False)
+    """Base multiplier on the fallback score. Keeping this below 1 bounds all-fail updates relative to binary-pass groups."""
+
+    threshold: float = Field(1.0, allow_inf_nan=False)
+    """Primary reward threshold that counts as a solve: if any trainable trace in the group reaches it, the group uses primary reward only."""
+
+    floor: float = Field(0.0, ge=0.0, lt=1.0, allow_inf_nan=False)
+    """Zero out low-score boilerplate below this threshold before rescaling ``(c - floor) / (1 - floor)``."""
+
+    exponent: float = Field(1.0, ge=1.0, allow_inf_nan=False)
+    """Convexity exponent on the rescaled fallback score (e.g. ``2.0`` concentrates positive credit on near-misses)."""
+
+    min_max_score: float = Field(0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    """SNR gate: skip the fallback group (zero advantage) if no rollout reaches this raw metric value."""
+
+    min_spread: float = Field(0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    """SNR gate: skip the fallback group (zero advantage) if ``max(c) - min(c)`` is below this spread."""
+
+    disable_length_penalty: bool = False
+    """Skip relative length penalty on fallback groups so length shaping never fights or inverts partial credit."""
+
+    anneal_power: float = Field(0.0, ge=0.0, allow_inf_nan=False)
+    """Self-annealing exponent on ``(1 - p_bin_ema) ** anneal_power`` where ``p_bin_ema`` tracks the binary-active group fraction (``0.0`` disables annealing)."""
+
+    anneal_ema_decay: float = Field(0.95, ge=0.0, lt=1.0, allow_inf_nan=False)
+    """EMA decay for the binary-active group fraction used when ``anneal_power > 0``."""
 
 
 class EchoRoleConfig(BaseConfig):
@@ -194,6 +276,12 @@ class GRPOAlgoConfig(BaseAlgoConfig):
         if isinstance(value, dict):
             return {"type": "linear", **value}
         return value
+
+    fallback_reward: Annotated[FallbackRewardConfig | None, Live()] = None
+    """Optional per-group fallback reward from ``trace.metrics`` when no rollout in the group reaches ``fallback_reward.threshold`` on the primary reward. None disables fallback."""
+
+    zero_on_timeout: bool = False
+    """Keep timed-out train rollouts in the batch with reward ``0.0`` instead of dropping them as timeout errors."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
