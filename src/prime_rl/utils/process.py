@@ -227,8 +227,10 @@ def wait_for_port(
     processes: ProcessGroup | None = None,
     name: str | None = None,
     timeout: float = 120,
+    process: Popen | None = None,
+    poll_interval: float = 0.5,
 ) -> None:
-    """Block until ``host:port`` accepts TCP connections; fail early if ``name`` exits."""
+    """Block until ``host:port`` accepts TCP connections; fail early if ``name`` or ``process`` exits."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -238,7 +240,10 @@ def wait_for_port(
             pass
         if processes is not None and name is not None and processes.stop_events[name].is_set():
             raise RuntimeError(f"{name} exited before listening on {host}:{port}")
+        if process is not None and (returncode := process.poll()) is not None:
+            label = name or "process"
+            raise RuntimeError(f"{label} exited with code {returncode} before listening on {host}:{port}")
         if time.monotonic() >= deadline:
             target = f"{name} did not listen on {host}:{port}" if name else f"Timed out waiting for {host}:{port}"
             raise TimeoutError(f"{target} within {timeout}s")
-        time.sleep(0.5)
+        time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))

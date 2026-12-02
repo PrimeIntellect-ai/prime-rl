@@ -1788,6 +1788,21 @@ def test_dump_rl_components_preserves_router_and_disaggregated_deployment():
     assert components["inference"]["deployment"]["type"] == "disaggregated"
 
 
+def test_rl_config_allows_mooncake_without_slurm():
+    from prime_rl.utils.config import dump_rl_components
+
+    config = RLConfig(
+        trainer={},
+        orchestrator={},
+        inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1024}}},
+    )
+    assert config.slurm is None
+    assert config.inference is not None
+    assert config.inference.kv_cache_offload.type == "mooncake"
+    components = dump_rl_components(config)
+    assert components["inference"]["kv_cache_offload"]["type"] == "mooncake"
+
+
 def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
     monkeypatch.delenv("PRL_DEFAULT_MOE_BACKEND", raising=False)
     assert not hasattr(InferenceConfig().to_namespace(), "moe_backend")

@@ -1,13 +1,26 @@
 import json
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.inference import InferenceConfig, MooncakeKVCacheOffloadConfig
+from prime_rl.configs.mooncake import MooncakeMasterEntrypointConfig
+from prime_rl.configs.rl import RLConfig
 from prime_rl.configs.router import RouterEntrypointConfig
-from prime_rl.entrypoints.inference import apply_multi_node_dp_env, write_slurm_script
+from prime_rl.entrypoints.inference import apply_multi_node_dp_env, inference_local, write_slurm_script
+from prime_rl.entrypoints.mooncake import (
+    build_mooncake_client_cmd,
+    build_mooncake_master_cmd,
+    build_standalone_store_config,
+    resolve_device_name,
+)
+from prime_rl.entrypoints.rl import rl
 from prime_rl.entrypoints.router import router_command
 from prime_rl.utils.config import cli
+from prime_rl.utils.process import wait_for_port
 
 BREAKABLE_OFF = "export VLLM_USE_BREAKABLE_CUDAGRAPH=0"
 
@@ -136,3 +149,201 @@ def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
     single_node = InferenceConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
     apply_multi_node_dp_env(single_node)
     assert not hasattr(single_node.to_namespace(), "data_parallel_start_rank")
+
+
+def test_mooncake_entrypoint_commands_and_config(tmp_path: Path):
+    pd_config = tmp_path / "inference-pd.json"
+    pd_config.write_text(
+        json.dumps(
+            {
+                "kv_cache_offload": {
+                    "type": "mooncake",
+                    "cpu": {"num_bytes": 1000},
+                    "disk": {"path": "/mnt/kv"},
+                    "lease_ttl_s": 45.5,
+                    "device_name": "mlx5_0",
+                },
+                "deployment": {
+                    "type": "disaggregated",
+                    "decode_kv_cache_offload": {
+                        "type": "mooncake",
+                        "cpu": {"num_bytes": 0},
+                        "lease_ttl_s": 60.0,
+                    },
+                },
+            }
+        )
+    )
+    parsed = cli(MooncakeMasterEntrypointConfig, args=["@", pd_config.as_posix()])
+    assert build_mooncake_master_cmd(parsed) == [
+        "mooncake_master",
+        "-rpc_port=50051",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        "-http_metadata_server_port=8080",
+        "-default_kv_lease_ttl=60000",
+        "-enable_offload=true",
+        "-root_fs_dir=/mnt/kv",
+    ]
+
+    colocated = MooncakeMasterEntrypointConfig(
+        kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 2048}, "lease_ttl_s": 30.0}
+    )
+    assert build_mooncake_master_cmd(colocated) == [
+        "mooncake_master",
+        "-rpc_port=50051",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        "-http_metadata_server_port=8080",
+        "-default_kv_lease_ttl=30000",
+    ]
+
+    # Disaggregated PrimeRuns resolve offload into inference-prefill.json / inference-decode.json.
+    pd_base = tmp_path / "inference-pd-base.json"
+    pd_base.write_text(json.dumps({"deployment": {"type": "disaggregated"}}))
+    prefill_role = tmp_path / "inference-prefill.json"
+    prefill_role.write_text(
+        json.dumps({"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 75.0}})
+    )
+    decode_role = tmp_path / "inference-decode.json"
+    decode_role.write_text(json.dumps({"kv_cache_offload": None}))
+    parsed_roles = cli(
+        MooncakeMasterEntrypointConfig,
+        args=[
+            "@",
+            pd_base.as_posix(),
+            "--role-configs",
+            prefill_role.as_posix(),
+            decode_role.as_posix(),
+        ],
+    )
+    assert build_mooncake_master_cmd(parsed_roles) == [
+        "mooncake_master",
+        "-rpc_port=50051",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        "-http_metadata_server_port=8080",
+        "-default_kv_lease_ttl=75000",
+    ]
+
+    with pytest.raises(ValueError, match="No Mooncake"):
+        build_mooncake_master_cmd(MooncakeMasterEntrypointConfig())
+
+    with pytest.raises(ValueError, match="same path"):
+        build_mooncake_master_cmd(
+            MooncakeMasterEntrypointConfig(
+                deployment={
+                    "type": "disaggregated",
+                    "prefill_kv_cache_offload": {
+                        "type": "mooncake",
+                        "cpu": {"num_bytes": 1000},
+                        "disk": {"path": "/mnt/a"},
+                    },
+                    "decode_kv_cache_offload": {
+                        "type": "mooncake",
+                        "cpu": {"num_bytes": 1000},
+                        "disk": {"path": "/mnt/b"},
+                    },
+                }
+            )
+        )
+
+    offload = MooncakeKVCacheOffloadConfig(
+        cpu={"num_bytes": 4096},
+        disk={"path": "/mnt/kv"},
+        device_name="mlx5_0",
+    )
+    assert build_mooncake_client_cmd(offload, local_ip="10.0.0.2", master_host="mc-master") == [
+        "mooncake_client",
+        "-host=10.0.0.2",
+        "-port=50052",
+        "-master_server_address=mc-master:50051",
+        "-metadata_server=http://mc-master:8080/metadata",
+        "-protocol=rdma",
+        "-global_segment_size=4096",
+        "-device_names=mlx5_0",
+        "-enable_offload=true",
+    ]
+    assert build_mooncake_client_cmd(
+        MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 4096}),
+        local_ip="10.0.0.2",
+        master_host="mc-master",
+        device_name="mlx5_1,mlx5_2",
+    ) == [
+        "mooncake_client",
+        "-host=10.0.0.2",
+        "-port=50052",
+        "-master_server_address=mc-master:50051",
+        "-metadata_server=http://mc-master:8080/metadata",
+        "-protocol=rdma",
+        "-global_segment_size=4096",
+        "-device_names=mlx5_1,mlx5_2",
+    ]
+    assert build_standalone_store_config(offload, master_host="mc-master") == {
+        "mode": "standalone-store",
+        "global_segment_size": 0,
+        "local_buffer_size": 4294967296,
+        "protocol": "rdma",
+        "device_name": "mlx5_0",
+        "master_server_address": "mc-master:50051",
+        "metadata_server": "http://mc-master:8080/metadata",
+        "enable_offload": True,
+    }
+
+
+def test_wait_for_port_handles_ready_timeout_and_early_exit():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        wait_for_port("127.0.0.1", port, timeout=2.0, poll_interval=0.05)
+
+    # Bound and immediately closed ephemeral port is unreachable.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        unused_port = probe.getsockname()[1]
+
+    exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+    exited.wait(timeout=5)
+    with pytest.raises(RuntimeError, match="exited with code 7"):
+        wait_for_port("127.0.0.1", unused_port, timeout=5.0, poll_interval=0.05, process=exited, name="client")
+
+    with pytest.raises(TimeoutError, match="Timed out"):
+        wait_for_port("127.0.0.1", unused_port, timeout=0.1, poll_interval=0.02)
+
+
+def test_resolve_device_name_prefers_env_over_config(monkeypatch):
+    offload = MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 1000}, device_name="mlx5_0")
+    monkeypatch.setenv("MOONCAKE_DEVICE_NAME", "mlx5_2,mlx5_3")
+    assert resolve_device_name(offload) == "mlx5_2,mlx5_3"
+    assert resolve_device_name(MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 1000})) == "mlx5_2,mlx5_3"
+
+    monkeypatch.setenv("MOONCAKE_DEVICE_NAME", "")
+    assert resolve_device_name(offload) == "mlx5_0"
+
+    monkeypatch.delenv("MOONCAKE_DEVICE_NAME", raising=False)
+    assert resolve_device_name(offload) == "mlx5_0"
+    assert resolve_device_name(MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 1000})) == ""
+
+
+def test_inference_local_mooncake_requires_master_or_config_path(monkeypatch):
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    config = InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}})
+    with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        inference_local(config)
+
+
+def test_rl_local_mooncake_requires_slurm_or_store_env(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    run_dir = tmp_path / "run"
+    config = RLConfig(
+        output_dir=run_dir,
+        trainer={},
+        orchestrator={},
+        inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}}},
+    )
+    with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        rl(config)
+    assert not run_dir.exists()

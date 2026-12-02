@@ -20,6 +20,7 @@ from prime_rl.entrypoints.inference import (
     write_pd_configs,
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
+from prime_rl.entrypoints.mooncake import require_mooncake_store
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
@@ -510,6 +511,7 @@ def rl_slurm(config: RLConfig):
 
 
 def rl(config: RLConfig):
+    require_mooncake_store(config.inference, slurm=config.slurm)
     ckpt_output_dir = config.ckpt.output_dir if config.ckpt else None
     prepare_run(config, ckpt_output_dir)
 

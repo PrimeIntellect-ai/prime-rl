@@ -266,7 +266,7 @@ class NativeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
 
 class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
     type: Literal["mooncake"] = "mooncake"
-    """Mooncake distributed store offloading (SLURM only). One ``mooncake_master`` + metadata server runs on the head inference node; every node runs a ``mooncake_client`` contributing its segment to the single shared pool, so prefixes cached on any node are reusable by all. The cpu tier sizes each node's DRAM segment; the optional disk tier adds an SSD tier."""
+    """Mooncake distributed store offloading (SLURM and Kubernetes). One ``mooncake_master`` + metadata server serves the pool (on the head inference node under SLURM, or via ``python -m prime_rl.entrypoints.mooncake``); every node with positive ``cpu.num_bytes`` runs a ``mooncake_client`` contributing its segment to the single shared pool, so prefixes cached on any node are reusable by all. The cpu tier sizes each node's DRAM segment; the optional disk tier adds an SSD tier."""
 
     device_name: str = ""
     """RDMA device name(s) for the store (empty = auto-detect)."""
@@ -286,9 +286,10 @@ class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
     stalls them all."""
 
     def to_connector_dict(self) -> dict[str, Any]:
-        # Addresses/sizes/tiers are realized by the per-node store launch in the sbatch
-        # template (MOONCAKE_CONFIG_PATH JSON); blocks are keyed by model + parallel rank +
-        # content hash (no instance id), so the shared pool is reused across nodes/replicas.
+        # Addresses/sizes/tiers are realized by the per-node store launch (sbatch template or
+        # inference_local with MOONCAKE_MASTER_HOST, via MOONCAKE_CONFIG_PATH JSON); blocks are
+        # keyed by model + parallel rank + content hash (no instance id), so the shared pool is
+        # reused across nodes/replicas.
         return {
             "kv_connector": "MooncakeStoreConnector",
             "kv_role": "kv_both",
@@ -726,13 +727,7 @@ class InferenceConfig(BaseConfig):
     @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` for other deployments."""
-        if self.deployment.type != "disaggregated":
-            return {"all": self.kv_cache_offload}
-        overrides = {
-            "prefill": self.deployment.prefill_kv_cache_offload,
-            "decode": self.deployment.decode_kv_cache_offload,
-        }
-        return {role: self.kv_cache_offload if offload == "inherit" else offload for role, offload in overrides.items()}
+        return resolve_kv_cache_offload_by_role(self.kv_cache_offload, self.deployment)
 
     def for_pd_role(self, role: Literal["prefill", "decode"]) -> "InferenceConfig":
         """Self-contained engine config for one disaggregated role."""
@@ -902,6 +897,20 @@ class InferenceConfig(BaseConfig):
             namespace.moe_backend = default_moe_backend
 
         return namespace
+
+
+def resolve_kv_cache_offload_by_role(
+    kv_cache_offload: KVCacheOffloadConfig | None,
+    deployment: InferenceDeploymentConfig,
+) -> dict[str, KVCacheOffloadConfig | None]:
+    """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` for other deployments."""
+    if deployment.type != "disaggregated":
+        return {"all": kv_cache_offload}
+    overrides = {
+        "prefill": deployment.prefill_kv_cache_offload,
+        "decode": deployment.decode_kv_cache_offload,
+    }
+    return {role: kv_cache_offload if offload == "inherit" else offload for role, offload in overrides.items()}
 
 
 def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:

@@ -9,6 +9,7 @@ from prime_rl.configs.shared import LogConfig
 from prime_rl.configs.supervised import BaseValConfig, SupervisedTrainerConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
+from prime_rl.entrypoints.mooncake import require_mooncake_store
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
@@ -490,6 +491,7 @@ def launch(config: SupervisedTrainerConfig, entrypoint: str):
             f"{config.weight_broadcast.type} weight broadcast requires launcher-managed inference. "
             "Add an [inference] block or set weight_broadcast.type = 'filesystem'."
         )
+    require_mooncake_store(config.inference, slurm=config.slurm)
 
     prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
 

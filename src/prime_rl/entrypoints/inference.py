@@ -12,6 +12,7 @@ from prime_rl.configs.inference import (
     MooncakeKVCacheOffloadConfig,
     prefill_uses_deepep_high_throughput,
 )
+from prime_rl.entrypoints.mooncake import mooncake_offloads, setup_mooncake_client
 from prime_rl.entrypoints.router import build_vllm_router_cmd
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
@@ -68,17 +69,6 @@ def write_pd_configs(config: InferenceConfig, output_dir: Path) -> None:
     """Write one engine config per P/D role (``inference-{role}.json``); the sbatch picks it by ``$ROLE``."""
     for role, role_config in dump_pd_components(config).items():
         (output_dir / f"inference-{role}.json").write_text(json.dumps(role_config, indent=2))
-
-
-def mooncake_offloads(config: InferenceConfig | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
-    """Mooncake offload per role (``prefill``/``decode``, or ``all``), for the shared-store launch in the SLURM templates."""
-    if config is None:
-        return {}
-    return {
-        role: offload
-        for role, offload in config.kv_cache_offload_by_role.items()
-        if offload is not None and offload.type == "mooncake"
-    }
 
 
 def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path, script_path: Path) -> None:
@@ -233,38 +223,63 @@ def inference_local(config: InferenceConfig):
     # server subprocess. config.env_vars wins over the defaults; existing os.environ loses.
     os.environ.update({**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars})
 
-    setup_vllm_env(config)
-
-    # The router holds a socket per in-flight request on each side; a 1024 soft limit runs out at ~500.
-    _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
-
+    mooncake_client_proc: subprocess.Popen | None = None
+    mooncake_stopping = Event()
     router_process: subprocess.Popen | None = None
     router_stopping = Event()
-    if config.router is not None:
-        logger.info(f"Starting router on http://{host}:{port}/v1 (engine on port {config.backend_port})\n")
-        router_process = start_router(config)
-        # The router owns the client-facing port; the engine moves behind it.
-        config.server.port = config.backend_port
-
-        def watch_router():
-            router_process.wait()
-            if not router_stopping.is_set():
-                logger.error(f"Router exited with code {router_process.returncode} - shutting down")
-                os.kill(os.getpid(), signal.SIGTERM)
-
-        Thread(target=watch_router, daemon=True).start()
-    else:
-        logger.info(f"Starting inference on http://{host}:{port}/v1\n")
-
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
-
     try:
+        if config.kv_cache_offload is not None:
+            os.environ.setdefault("PYTHONHASHSEED", "0")
+        if isinstance(config.kv_cache_offload, MooncakeKVCacheOffloadConfig):
+            if master_host := os.environ.get("MOONCAKE_MASTER_HOST", "").strip():
+                mooncake_client_proc = setup_mooncake_client(config.kv_cache_offload, master_host=master_host)
+            elif not os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
+                raise RuntimeError(
+                    "Mooncake KV cache offload requires MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH "
+                    "(run via `rl` on SLURM/Kubernetes, or start `python -m prime_rl.entrypoints.mooncake` separately)"
+                )
+        if mooncake_client_proc is not None:
+
+            def watch_mooncake_client():
+                mooncake_client_proc.wait()
+                if not mooncake_stopping.is_set():
+                    logger.error(f"mooncake_client exited with code {mooncake_client_proc.returncode} - shutting down")
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            Thread(target=watch_mooncake_client, daemon=True).start()
+
+        setup_vllm_env(config)
+
+        # The router holds a socket per in-flight request on each side; a 1024 soft limit runs out at ~500.
+        _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+
+        if config.router is not None:
+            logger.info(f"Starting router on http://{host}:{port}/v1 (engine on port {config.backend_port})\n")
+            router_process = start_router(config)
+            # The router owns the client-facing port; the engine moves behind it.
+            config.server.port = config.backend_port
+
+            def watch_router():
+                router_process.wait()
+                if not router_stopping.is_set():
+                    logger.error(f"Router exited with code {router_process.returncode} - shutting down")
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            Thread(target=watch_router, daemon=True).start()
+        else:
+            logger.info(f"Starting inference on http://{host}:{port}/v1\n")
+
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
+
         server(config)
     finally:
         if router_process is not None:
             router_stopping.set()
             cleanup_processes([router_process])
+        if mooncake_client_proc is not None:
+            mooncake_stopping.set()
+            cleanup_processes([mooncake_client_proc])
 
 
 def inference(config: InferenceConfig):
