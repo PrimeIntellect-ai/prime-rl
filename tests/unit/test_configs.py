@@ -1797,6 +1797,55 @@ def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
     assert InferenceConfig(vllm={"moe_backend": "flashinfer_trtllm"}).to_namespace().moe_backend == "flashinfer_trtllm"
 
 
+def test_for_pd_role_sets_multi_node_dp_sizes():
+    from prime_rl.utils.config import dump_pd_components
+
+    config = InferenceConfig(
+        deployment={
+            "type": "disaggregated",
+            "prefill_nodes_per_replica": 2,
+            "decode_nodes_per_replica": 8,
+            "num_prefill_replicas": 4,
+            "num_decode_replicas": 1,
+        },
+        slurm={},
+        vllm={"tensor_parallel_size": 1},
+    )
+    components = dump_pd_components(config)
+    prefill = InferenceConfig(**components["prefill"])
+    decode = InferenceConfig(**components["decode"])
+
+    assert (prefill.vllm.data_parallel_size, prefill.vllm.data_parallel_size_local, prefill.vllm.api_server_count) == (
+        16,
+        8,
+        8,
+    )
+    assert (decode.vllm.data_parallel_size, decode.vllm.data_parallel_size_local, decode.vllm.api_server_count) == (
+        64,
+        8,
+        8,
+    )
+
+
+def test_served_eval_accepts_uniform_per_rank_roles_for_internal_dp():
+    from prime_rl.configs.eval import ServedEvalConfig
+
+    source = [{"env": {"taskset": {"id": "harbor"}}}]
+    cfg = ServedEvalConfig(
+        source=source,
+        client={"admin_base_url": ["http://p0:8100/v1", "http://p1:8100/v1", "http://d0:8200/v1"]},
+        inference_metrics_roles=["prefill"] * 16 + ["decode"] * 8,
+    )
+    assert len(cfg.inference_metrics_roles) == 24
+
+    with pytest.raises(ValidationError, match="inference_metrics_roles"):
+        ServedEvalConfig(
+            source=source,
+            client={"admin_base_url": ["http://p0:8100/v1", "http://d0:8200/v1"]},
+            inference_metrics_roles=["prefill", "decode", "prefill", "decode"],
+        )
+
+
 CUSTOM_RENDERER_SOURCE = """
 from typing import Literal
 

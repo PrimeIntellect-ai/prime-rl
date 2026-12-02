@@ -192,6 +192,27 @@ def start_router(config: InferenceConfig) -> subprocess.Popen:
     return subprocess.Popen(cmd, env=env)
 
 
+def apply_multi_node_dp_env(config: InferenceConfig) -> None:
+    """Resolve hybrid-LB DP start rank and head address from PRL_DP_* env vars when a DP group spans nodes."""
+    dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
+    if config.vllm.data_parallel_size <= dp_local:
+        return
+    raw_rank = os.environ.get("PRL_DP_NODE_RANK")
+    if raw_rank is None:
+        return
+    node_rank = int(raw_rank)
+    if node_rank < 0:
+        raise ValueError(f"PRL_DP_NODE_RANK must be non-negative, got {node_rank}")
+    if getattr(config.vllm, "data_parallel_start_rank", None) is None:
+        config.vllm.data_parallel_start_rank = node_rank * dp_local
+    if getattr(config.vllm, "data_parallel_address", None) is None:
+        var = "PRL_DP_BIND_HOST" if node_rank == 0 else "PRL_DP_HEAD_HOST"
+        head = os.environ.get(var)
+        if not head:
+            raise ValueError(f"Multi-node DP node rank {node_rank} requires {var} to be set")
+        config.vllm.data_parallel_address = head
+
+
 def inference_local(config: InferenceConfig):
     """Run inference locally: a router on ``server.port`` fronting the engine on ``backend_port``."""
     from prime_rl.inference.server import setup_vllm_env
@@ -201,6 +222,8 @@ def inference_local(config: InferenceConfig):
     if config.dry_run:
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
+
+    apply_multi_node_dp_env(config)
 
     host = config.server.host or "0.0.0.0"
     port = config.server.port

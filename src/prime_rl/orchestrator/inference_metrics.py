@@ -12,6 +12,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from prime_rl import monitors
 from prime_rl.orchestrator.concurrency import EngineLoadSample
+from prime_rl.utils.config import resolve_client_roles
 from prime_rl.utils.logger import get_logger
 
 POLL_INTERVAL = 5.0
@@ -128,25 +129,6 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
                     le = float(sample.labels["le"])
                     histogram.buckets[le] = histogram.buckets.get(le, 0.0) + sample.value
     return engines
-
-
-def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
-    """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
-    if roles is None:
-        return [None] * num_clients
-    if len(roles) == num_clients:
-        return list(roles)
-    if num_clients > 0 and len(roles) % num_clients == 0:
-        stride = len(roles) // num_clients
-        collapsed: list[str | None] = []
-        for start in range(0, len(roles), stride):
-            chunk = roles[start : start + stride]
-            if not all(role == chunk[0] for role in chunk):
-                break
-            collapsed.append(chunk[0])
-        else:
-            return collapsed
-    raise ValueError(f"Got {len(roles)} inference metric role(s) for {num_clients} admin client(s)")
 
 
 def build_metrics_endpoints(
