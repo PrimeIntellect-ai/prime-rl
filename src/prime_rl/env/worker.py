@@ -167,6 +167,16 @@ class _Keeping:
             self.hook.discard(self.episode)
 
 
+def checkpoint_snapshots(trace: dict) -> list[dict]:
+    """The snapshots the checkpoint a saved trace continues from holds: the box's and
+    those of the VMs stopped with it."""
+    entry = restore_entry(trace)
+    # TODO: remove the fallback once verifiers without `Checkpoint.snapshots` is gone.
+    if "snapshots" not in entry:
+        return [entry["snapshot"]]
+    return list(entry["snapshots"].values())
+
+
 def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path]:
     """Write each `(episode id, saved trace)` to `<directory>/<trace id>.restore`. A
     reader never sees a partial file."""
@@ -367,7 +377,7 @@ class EnvWorker:
             if trace["id"] in slots and is_file_name(trace["id"]):
                 saved.append(trace)
             else:
-                orphans.append(restore_entry(trace)["snapshot"])
+                orphans += checkpoint_snapshots(trace)
                 reason = "its episode has more than one trace, or it ended during the save"
                 reasons[reason] = reasons.get(reason, 0) + 1
         try:
@@ -377,7 +387,7 @@ class EnvWorker:
         except (OSError, ValueError) as e:
             # Without their files nothing restores these rollouts: they start over.
             get_logger().warning(f"Failed to write {len(saved)} restore files to {req.dir} - {e!r}")
-            orphans += [restore_entry(trace)["snapshot"] for trace in saved]
+            orphans += [snapshot for trace in saved for snapshot in checkpoint_snapshots(trace)]
             reasons["its restore file could not be written"] = len(saved)
             saved, paths = [], []
         if orphans:
@@ -399,7 +409,7 @@ class EnvWorker:
             skipped=[reason for reason, count in reasons.items() for _ in range(count)],
             restores={
                 slots[trace["id"]][0]: RestoreRef(
-                    trace_id=trace["id"], path=str(path), snapshot=restore_entry(trace)["snapshot"]
+                    trace_id=trace["id"], path=str(path), snapshots=checkpoint_snapshots(trace)
                 )
                 for trace, path in zip(saved, paths)
             },
