@@ -610,6 +610,13 @@ class Muon(Optimizer):
         for params in plan.adamw:
             self._adamw(params, hyperparameters[params[0]], grads)
 
+    def initialize_state(self) -> None:
+        """Create every parameter's state as its first step would."""
+        for group in self.param_groups:
+            keys = ("momentum",) if group["algorithm"] == "muon" else ("momentum", "variance")
+            for param in group["params"]:
+                self._state(param, *keys)
+
     def _state(self, param: Tensor, *keys: str) -> list[Tensor]:
         """State tensors, read at every use: an offloaded step swaps them for GPU copies between updates."""
         state = self.state[param]
