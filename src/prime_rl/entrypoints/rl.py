@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.components.algorithm import FrozenModelConfig
+from prime_rl.configs.components.engine import keep_engine_fields
 from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR
 from prime_rl.configs.components.orchestrator import EnvConfig
 from prime_rl.configs.components.router import VllmRouterConfig
@@ -112,9 +113,8 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
     filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
     for name, component in dump_rl_components(config).items():
         if name == "inference" and config.deployment.type == "multi_node":
-            # SLURM runs per-rank bare engines from inference.json and launches the router itself.
-            component = {k: v for k, v in component.items() if k != "deployment"}
-            component["router"] = None
+            # SLURM runs per-rank engines from inference.json and launches the router itself.
+            component = keep_engine_fields(component)
         with open(output_dir / filenames[name], "w") as f:
             json.dump(component, f, indent=2)
     if config.inference is not None:

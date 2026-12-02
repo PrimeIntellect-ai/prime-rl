@@ -37,9 +37,9 @@ def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughpu
         {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
     ],
 )
-def test_engine_parses_per_rank_configs_like_inference(tmp_path: Path, deployment: dict):
+def test_engine_serves_per_rank_configs_like_a_routerless_inference(tmp_path: Path, deployment: dict):
     """SLURM ranks run ``engine @ <per-rank config>``. It must serve the same engine as ``inference`` with a null
-    router."""
+    router on the same config."""
     config = InferenceConfig(
         deployment=deployment,
         slurm={},
@@ -52,18 +52,15 @@ def test_engine_parses_per_rank_configs_like_inference(tmp_path: Path, deploymen
     assert len(paths) == (3 if deployment["type"] == "disaggregated" else 1)
     for path in paths:
         args = ["@", path.as_posix(), "--server.port", "8100", "--vllm.data-parallel-size", "1"]
-        engine, inference = cli(EngineConfig, args=args), cli(InferenceConfig, args=args)
-        assert inference.router is None
+        engine, inference = cli(EngineConfig, args=args), cli(InferenceConfig, args=[*args, "--router", "None"])
         assert engine.model_dump() == inference.model_dump(include=set(EngineConfig.model_fields))
         assert vars(engine.to_namespace()) == vars(inference.to_namespace())
 
 
-def test_inference_rejects_unknown_keys():
-    """``EngineConfig`` ignores the keys of a whole inference config; the public ``InferenceConfig`` still rejects
-    typos."""
-    EngineConfig(backend_port=8100)
+@pytest.mark.parametrize("config_cls", [EngineConfig, InferenceConfig])
+def test_unknown_keys_fail(config_cls: type):
     with pytest.raises(ValueError, match="backend_prot"):
-        InferenceConfig(backend_prot=8100)
+        config_cls(backend_prot=8100)
 
 
 def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):

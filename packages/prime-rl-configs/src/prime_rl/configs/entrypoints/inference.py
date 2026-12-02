@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
 from prime_rl.configs.components.engine import (
     DisaggregatedInferenceDeploymentConfig,
@@ -19,8 +19,6 @@ from prime_rl.utils.config import default_output_dir, find_package_resource
 
 class InferenceConfig(EngineConfig, EntrypointConfig):
     """Serve a model: a router fronting one engine locally, or a multi-node or P/D deployment on SLURM."""
-
-    model_config = ConfigDict(extra="forbid")
 
     router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
     """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
