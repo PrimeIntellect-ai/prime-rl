@@ -173,6 +173,18 @@ class SharedAttnState:
         return (self.compressed_kv, self.index_k, self.top_k_indices, self.candidates)
 
 
+def entry_positions(layout: CompressionLayout, compress_ratio: int) -> Tensor:
+    """Each entry's first source position within its document.
+
+    At ratio 1 this returns the layout tensor itself: the trace folds `* 1` away, activation
+    checkpointing under torch.compile then tags the graph input as recomputable, and Inductor's
+    partitioner fails ("Node ... was invalid, but is output") because an input cannot be recomputed.
+    """
+    if compress_ratio == 1:
+        return layout.entry_local_idx
+    return layout.entry_local_idx * compress_ratio
+
+
 class DeepseekV41Compressor(nn.Module):
     """A KV source layer's compressor: entries over the whole row, before and after RoPE.
 
@@ -215,7 +227,7 @@ class DeepseekV41Compressor(nn.Module):
             kv, gate = kv[layout.entry_tok_idx], gate[layout.entry_tok_idx]  # (n_entries, ratio, head_dim)
             latent = self.kv_norm((kv * gate.softmax(dim=1)).sum(dim=1).to(hidden_states.dtype))
 
-        entry_pos = layout.entry_local_idx * self.compress_ratio
+        entry_pos = entry_positions(layout, self.compress_ratio)
         rotated = dsv4_rope(latent.unsqueeze(1), self.rotary_emb.cos_sin_cache("compress"), entry_pos).squeeze(1)
         return latent, rotated
 
@@ -268,7 +280,7 @@ class DeepseekV41Indexer(nn.Module):
         layout = packed.compression_layouts[self.compress_ratio]
         if self.owns_k:
             index_k = self.k_norm(self.k_proj(latent))
-            entry_pos = layout.entry_local_idx * self.compress_ratio
+            entry_pos = entry_positions(layout, self.compress_ratio)
             index_k = dsv4_rope(index_k.unsqueeze(1), cos_sin_cache, entry_pos).squeeze(1)
         else:
             index_k = state.index_k
