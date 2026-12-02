@@ -691,11 +691,6 @@ class EngineConfig(EngineSection, ComponentConfig):
         return namespace
 
 
-def keep_engine_fields(inference: dict[str, Any]) -> dict[str, Any]:
-    """The part of a dumped inference config that one engine reads, for a launcher that runs ``engine``."""
-    return {key: value for key, value in inference.items() if key in EngineConfig.model_fields}
-
-
 def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
     """Serve adapters of the trainer's LoRA ``rank``. An explicit larger ``max_lora_rank`` stays."""
     if "max_lora_rank" in vllm.model_fields_set and vllm.max_lora_rank is not None:
