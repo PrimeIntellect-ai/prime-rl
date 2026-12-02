@@ -443,6 +443,9 @@ class RLConfig(BaseConfig):
                     "orchestrator.monitors.wandb.project": orchestrator_wandb.project,
                 },
             )
+        # The launcher reads the shared resume, which is unset when only the components set it.
+        if self.resume is None:
+            self.resume = self.trainer.resume
         return self
 
     @model_validator(mode="after")
