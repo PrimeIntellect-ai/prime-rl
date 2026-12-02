@@ -77,6 +77,7 @@ from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.vlm import setup_processor
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.utils import (
+    BackgroundSystemMetrics,
     GarbageCollection,
     MemoryProfiler,
     STALENESS_BIN_EDGES,
@@ -87,7 +88,6 @@ from prime_rl.trainer.utils import (
     clip_grad_norm_,
     filter_rl_trainer_tensor_stats_for_wandb,
     finish_backward,
-    get_ckpt_disk_metrics,
     get_peak_memory_across_ranks,
     prepare_gradient_offload,
     scale_gradients_,
@@ -403,6 +403,10 @@ def train(config: TrainerConfig):
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
+    # Every node's first rank reads its memory cgroup, rank 0 logs its node's and the checkpoint disk metrics
+    system_metrics = (
+        BackgroundSystemMetrics(config.output_dir if world.is_master else None) if world.local_rank == 0 else None
+    )
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
@@ -837,6 +841,7 @@ def train(config: TrainerConfig):
         # Update the model parameters
         optimizer.step()
         optimizer.zero_grad()
+        ckpt_manager.prepare_async_save(model, [optimizer], progress)
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -987,10 +992,12 @@ def train(config: TrainerConfig):
         }
         asyncio.run(monitors.log(time_metrics, step=progress.step))
 
-        # Log disk metrics
-        disk_metrics = get_ckpt_disk_metrics(config.output_dir)
-        disk_metrics["step"] = progress.step
-        asyncio.run(monitors.log(disk_metrics, step=progress.step))
+        # Log disk and memory metrics
+        if system_metrics is not None:
+            polled = system_metrics.poll(progress.step)
+            if world.is_master:
+                polled["step"] = progress.step
+                asyncio.run(monitors.log(polled, step=progress.step))
 
         # Send heartbeat if configured
         if heart is not None:
