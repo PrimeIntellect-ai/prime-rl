@@ -9,7 +9,7 @@ from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     ControlConfig,
     HeartbeatConfig,
-    LogConfig,
+    PeriodicLogConfig,
     VLLMClientConfig,
     WeightBroadcastConfig,
 )
@@ -72,19 +72,21 @@ class ServedEvalConfig(EvalSourcesConfig):
         return {("eval", source.resolved_name): source.serve.address for source in self.source}
 
 
-class SFTOnlineEvalConfig(ScheduledEvalConfig, ServedEvalConfig, ComponentConfig):
-    """The ``[eval]`` block of the ``sft`` entrypoint, and the config of the online-eval
-    process the launcher spawns from it: interval-driven eval sources against the inference
-    server that receives the trainer's weight broadcasts. The process watches the
-    broadcasts directory, moves the inference server onto each broadcast, and runs the
-    due sources against the updated weights. The launcher fills the run-level fields
-    (``model``, ``weight_broadcast``, ``broadcasts_dir``, ``max_steps``, ``resume_step``,
-    ``output_dir``, ``log``, ``monitors``) from the resolved SFT config."""
+class SFTOnlineEvalSection(ScheduledEvalConfig, ServedEvalConfig):
+    """The ``[eval]`` block of the ``sft`` entrypoint: interval-driven eval sources against the
+    inference server that receives the trainer's weight broadcasts."""
 
     cancel_on_new_checkpoint: bool = True
     """Cancel unfinished episodes when a newer trainer checkpoint is ready. Disable to
     finish every triggered eval epoch before loading later weights. The trainer can idle
     while it waits for slow evals."""
+
+
+class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
+    """The config of the online-eval process the ``sft`` launcher spawns from ``[eval]``. The
+    process watches the broadcasts directory, moves the inference server onto each broadcast,
+    and runs the due sources against the updated weights. The launcher fills the fields below
+    from the resolved SFT config."""
 
     model: str | None = None
     """Name the inference server serves the model under. The name stays fixed across
@@ -109,7 +111,7 @@ class SFTOnlineEvalConfig(ScheduledEvalConfig, ServedEvalConfig, ComponentConfig
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory, shared with the trainer. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
-    log: LogConfig = LogConfig()
+    log: PeriodicLogConfig = PeriodicLogConfig()
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``): the
