@@ -47,11 +47,13 @@ def run_micro_batches(
     perf_counter: PerfCounter,
     gradient_manager: GradientOffloadManager | None = None,
     sums: dict[str, Tensor] | None = None,
+    defer_grad_sync: bool = False,
 ) -> dict[str, Tensor]:
     """Forward and backward passes over the ``num_micro_batches`` micro-batches of one step. ``compute_loss`` returns
     the scalar loss to backpropagate for a micro-batch. A NaN loss is counted and left out of the summed loss; it goes
     into the backward pass through `torch.nan_to_num`, which does not keep NaN out of the gradients. The caller
-    normalizes the accumulated gradients. Returns the step's statistics, with the caller's device ``sums``, reduced
+    normalizes the accumulated gradients. With ``defer_grad_sync``, FSDP reduce-scatters the gradients only after the
+    last micro-batch. Returns the step's statistics, with the caller's device ``sums``, reduced
     over the ranks and still on the device."""
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     ep_group = parallel_dims.get_mesh("ep").get_group() if parallel_dims.ep_enabled else None
@@ -73,7 +75,10 @@ def run_micro_batches(
         loss = torch.where(is_nan, torch.nan_to_num(loss, nan=0.0), loss)
 
         is_last_micro_step = micro_step == num_micro_batches - 1
-        if parallel_dims.dp_replicate_enabled and gradient_manager is None:
+        if defer_grad_sync:
+            model.set_requires_gradient_sync(is_last_micro_step)
+            model.set_reshard_after_backward(is_last_micro_step)
+        elif parallel_dims.dp_replicate_enabled and gradient_manager is None:
             # HSDP keeps the reduce-scattered gradients across micro batches and all-reduces them over the replicas
             # once, after the last backward
             model.set_requires_all_reduce(is_last_micro_step)

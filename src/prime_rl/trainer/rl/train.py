@@ -616,12 +616,16 @@ def train(config: TrainerConfig):
             )
 
             # Backward pass
-            if parallel_dims.dp_replicate_enabled and gradient_manager is None:
+            is_last_micro_step = micro_step == len(micro_batches) - 1
+            if config.model.defer_grad_sync:
+                model.set_requires_gradient_sync(is_last_micro_step)
+                model.set_reshard_after_backward(is_last_micro_step)
+            elif parallel_dims.dp_replicate_enabled and gradient_manager is None:
                 # HSDP keeps the reduce-scattered gradients across micro batches and all-reduces them over the
                 # replicas once, after the last backward
-                model.set_requires_all_reduce(micro_step == len(micro_batches) - 1)
+                model.set_requires_all_reduce(is_last_micro_step)
             with maybe_record_function("backward"):
-                begin_backward(gradient_manager, final_backward=micro_step == len(micro_batches) - 1)
+                begin_backward(gradient_manager, final_backward=is_last_micro_step)
                 loss.backward()
                 finish_backward(gradient_manager)
 
