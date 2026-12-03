@@ -118,6 +118,7 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     """The run directory, shared with the trainer. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     log: PeriodicLogConfig = PeriodicLogConfig()
+    """Logging of the online-eval process."""
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``): the

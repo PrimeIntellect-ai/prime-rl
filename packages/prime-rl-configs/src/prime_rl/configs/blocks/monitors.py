@@ -7,6 +7,8 @@ from prime_rl.configs.base import BaseConfig
 
 
 class WandbMonitorConfig(BaseConfig):
+    """Log metrics to Weights & Biases."""
+
     project: str = "prime-rl"
     """W&B project to log to."""
 
@@ -27,6 +29,8 @@ class WandbMonitorConfig(BaseConfig):
 
 
 class FileMonitorConfig(BaseConfig):
+    """Log metrics and episode traces to files in the run's output directory."""
+
     path: Path = Path("metrics.jsonl")
     """Path of the metrics JSONL file, relative to the file monitor's directory under the
     component's ``output_dir`` (``monitors/file/``; absolute paths win)."""
@@ -61,19 +65,23 @@ class FileMonitorConfig(BaseConfig):
 
 
 class PrimeMonitorConfig(BaseConfig):
+    """Log metrics and episodes to the Prime Intellect platform."""
+
     name: str | None = None
     """Run or evaluation name shown on Prime. Inherits ``run.name`` when unset."""
 
 
 class MonitorsConfig(BaseConfig):
+    """The metric monitors of a process. Each monitor that is not None is on."""
+
     wandb: WandbMonitorConfig | None = None
-    """Log metrics to Weights & Biases. Off by default; enable with ``--monitors.wandb``."""
+    """Log metrics to Weights & Biases. Enable with ``--monitors.wandb``."""
 
     file: FileMonitorConfig | None = FileMonitorConfig()
-    """Log metrics and episode traces to the run's output directory. On by default; disable with ``--no-monitors.file``."""
+    """Log metrics and episode traces to the run's output directory. Disable with ``--no-monitors.file``."""
 
     prime: PrimeMonitorConfig | None = None
     """Log metrics and episodes to the Prime Intellect platform: a training run's processes
     log to one platform run, and a standalone eval uploads each source's epoch as an
-    evaluation. Off by default; enable with ``--monitors.prime``. Needs a Prime API key, and a
+    evaluation. Enable with ``--monitors.prime``. Needs a Prime API key, and a
     training run also needs a team enabled for external training runs."""

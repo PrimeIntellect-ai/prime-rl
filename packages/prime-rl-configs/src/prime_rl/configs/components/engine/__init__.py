@@ -17,6 +17,8 @@ from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
 class EngineWeightBroadcastConfig(BaseConfig):
+    """Weight broadcast that an engine receives updated weights over."""
+
     type: Literal["nccl", "filesystem", "modelexpress"] = "filesystem"
     """Weight broadcast transport."""
 
@@ -25,6 +27,7 @@ class EngineSection(BaseConfig):
     """The settings of one inference engine that a user writes: a vLLM server without a router."""
 
     server: ServerConfig = ServerConfig()
+    """API server of the engine: bind address, liveness timeout and admin token."""
 
     vllm: VllmConfig = Field(default_factory=VllmConfig)
     """vLLM server arguments, under vLLM's own argument names. Unknown fields pass through verbatim."""
@@ -101,6 +104,7 @@ class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
+    """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
 
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and

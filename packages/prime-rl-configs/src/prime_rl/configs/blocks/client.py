@@ -5,17 +5,23 @@ from prime_rl.configs.base import BaseConfig
 
 
 class DynamoConfig(BaseConfig):
+    """Dynamo worker discovery for the inference admin plane."""
+
     enabled: bool = True
     """Enable Dynamo worker discovery for the inference admin plane."""
 
     discovery_url: str | None = Field(default=None, min_length=1, max_length=2048)
-    """Dynamo frontend URL used to discover inference workers for RL control."""
+    """Dynamo frontend URL used to discover inference workers for RL control (None = the client's
+    ``base_url`` with its port plus one)."""
 
 
 ADMIN_TOKEN_HEADER = "X-Prime-Admin-Token"
 
 
 class ClientConfig(BaseClientConfig):
+    """Client of an inference pool behind an OpenAI-compatible endpoint, with the startup check and the admin
+    plane."""
+
     wait_for_ready_timeout: int = 3600
     """Seconds to wait at startup for the inference pool to become ready."""
 
@@ -33,8 +39,13 @@ class VLLMClientConfig(ClientConfig):
     """Client defaults for the live inference deployment managed by training."""
 
     base_url: str = "http://localhost:8000/v1"
+    """Base URL of the inference pool's OpenAI-compatible API."""
+
     api_key_var: str = "VLLM_API_KEY"
+    """Name of the environment variable holding the API key."""
+
     admin_token_var: str | None = "PRIME_RL_ADMIN_TOKEN"
+    """Name of the environment variable holding the admin token of the inference servers. When it is set and non-empty, engine admin requests carry it in the ``X-Prime-Admin-Token`` header."""
 
 
 class PolicyClientConfig(VLLMClientConfig):

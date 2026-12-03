@@ -2,6 +2,8 @@ from prime_rl.configs.base import BaseConfig
 
 
 class ZMQTransportConfig(BaseConfig):
+    """Send rollouts from the orchestrator to the trainer over ZMQ."""
+
     host: str = "localhost"
     """Host address for ZMQ transport."""
 

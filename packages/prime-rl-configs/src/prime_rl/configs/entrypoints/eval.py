@@ -17,6 +17,8 @@ from prime_rl.utils.config import default_output_dir
 
 
 class EvalResumeConfig(BaseConfig):
+    """Resume an interrupted eval run."""
+
     skip_checks: bool = False
     """Reuse saved episodes even when resolved configs differ or snapshots are missing."""
 
@@ -71,6 +73,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     landed episodes rejoin the epoch and only the rollouts still owed run."""
 
     log: PeriodicLogConfig = PeriodicLogConfig()
+    """Logging of the eval process, including its periodic pipeline log."""
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""

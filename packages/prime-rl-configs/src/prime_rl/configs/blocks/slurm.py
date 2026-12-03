@@ -6,6 +6,8 @@ from prime_rl.configs.base import BaseConfig
 
 
 class SlurmConfig(BaseConfig):
+    """Submit the launch as a SLURM job."""
+
     job_name: str | None = None
     """SLURM job name. Defaults to ``run.name`` for ``rl`` and ``sft``, and to ``inference`` for ``inference``."""
 

@@ -7,13 +7,15 @@ from prime_rl.configs.base import BaseConfig
 
 
 class BaseCheckpointConfig(BaseConfig):
+    """Where and how often a process saves checkpoints, and which old ones it keeps."""
+
     output_dir: Path | None = None
     """Override directory for checkpoints. If set, checkpoints are written here instead of under the run's
     ``output_dir``, e.g. on a separate storage volume. In an RL run the trainer and the orchestrator each write
     their half of a step here."""
 
     interval: int | None = Field(None, ge=1)
-    """Step interval at which to save checkpoints."""
+    """Step interval at which to save checkpoints (None = only the final checkpoint)."""
 
     keep_last: int | None = Field(None, ge=1)
     """Keep at most this many recent step checkpoints on disk. If None, never clean old checkpoints based on recency."""

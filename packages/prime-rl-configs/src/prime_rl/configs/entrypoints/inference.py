@@ -77,6 +77,7 @@ class InferenceSection(ServingSection):
     """The ``[inference]`` block of ``rl``: a served model and its deployment."""
 
     deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
+    """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
 
     @model_validator(mode="after")
     def validate_bidirectional_kv_transfer(self):

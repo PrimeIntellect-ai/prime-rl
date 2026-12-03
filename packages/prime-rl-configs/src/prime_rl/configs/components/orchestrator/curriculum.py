@@ -6,10 +6,14 @@ from prime_rl.configs.base import BaseConfig
 
 
 class StandardSamplerConfig(BaseConfig):
+    """Task sampler that cycles through the taskset in source order. A finite taskset yields a least-sampled task next."""
+
     type: Literal["standard"] = "standard"
 
 
 class DifficultyPoolConfig(BaseConfig):
+    """One pool of the difficulty-pool sampler."""
+
     threshold: float
     """Inclusive maximum reward assigned to this pool."""
 
@@ -26,6 +30,10 @@ def default_difficulty_pools() -> dict[str, DifficultyPoolConfig]:
 
 
 class DifficultyPoolSamplerConfig(BaseConfig):
+    """Task sampler that puts each scored task in a pool by its latest group mean reward, and samples
+    tasks by the weight of their pool. The pool with the highest threshold also takes higher rewards.
+    Requires a finite taskset."""
+
     type: Literal["difficulty_pool"] = "difficulty_pool"
 
     pools: dict[str, DifficultyPoolConfig] = Field(default_factory=default_difficulty_pools)
@@ -35,6 +43,7 @@ class DifficultyPoolSamplerConfig(BaseConfig):
     """Relative per-task sampling weight of tasks without a score yet."""
 
     seed: int = 42
+    """Seed of the sampler's random number generator."""
 
     @model_validator(mode="after")
     def validate_pools(self):
@@ -55,10 +64,16 @@ TaskSamplerConfig: TypeAlias = Annotated[
 
 
 class AdvRangeGateConfig(BaseConfig):
+    """Admission gate that rejects a group when all its advantages fall inside
+    ``[reject_min, reject_max]``. The ``[0, 0]`` range rejects groups with no learning signal.
+    A group without advantages passes."""
+
     type: Literal["advantage_range"] = "advantage_range"
 
     reject_min: float = 0.0
+    """Inclusive lower bound of the rejected advantage range."""
     reject_max: float = 0.0
+    """Inclusive upper bound of the rejected advantage range."""
 
     @model_validator(mode="after")
     def validate_range(self):
@@ -71,6 +86,8 @@ AdmissionGateConfig: TypeAlias = AdvRangeGateConfig
 
 
 class CurriculumConfig(BaseConfig):
+    """Task sampler and admission gates of a training source."""
+
     sampler: TaskSamplerConfig = Field(default_factory=StandardSamplerConfig)
     """Task selection policy. The default cycles through the task iterator in source order."""
 

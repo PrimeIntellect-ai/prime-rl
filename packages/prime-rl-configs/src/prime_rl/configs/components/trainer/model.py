@@ -20,6 +20,8 @@ MODULE_TARGET_SEPARATOR = "@"
 
 
 class ActivationCheckpointConfig(BaseConfig):
+    """Activation checkpointing: recompute activations in the backward pass instead of keeping them in memory."""
+
     mode: Literal["full", "selective"] = "full"
     """Both modes checkpoint whole transformer blocks. ``selective`` additionally retains selected operations."""
 
@@ -56,6 +58,8 @@ OffloadMode: TypeAlias = Literal["none", "optimizer", "full"]
 
 
 class CompileConfig(BaseConfig):
+    """``torch.compile`` of the transformer blocks."""
+
     fullgraph: bool = False
     """Compile transformer blocks with ``fullgraph=True``."""
 
@@ -64,6 +68,8 @@ class CompileConfig(BaseConfig):
 
 
 class FusionsConfig(BaseConfig):
+    """Runtime parameter fusions."""
+
     enabled: list[Literal["gate_up", "qkv"]] = ["gate_up", "qkv"]
     """Runtime parameter fusions. ``gate_up`` runs each MoE expert's gate and up projections as one grouped GEMM; ``qkv`` runs attention's q, k and v projections as one GEMM. Only modules that support a fusion are packed, checkpoints keep the canonical parameter names and shapes, and fusions are skipped when LoRA is enabled. Set to ``[]`` to disable."""
 
@@ -72,6 +78,8 @@ class FusionsConfig(BaseConfig):
 
 
 class LoRAConfig(BaseConfig):
+    """LoRA adapters. The trainer freezes all non-adapter parameters."""
+
     rank: int = Field(16, ge=1)
     """Rank of the low-rank decomposition matrices."""
 
@@ -97,8 +105,10 @@ class LoRAConfig(BaseConfig):
 
 
 class DebugModelConfig(BaseConfig):
+    """Debugging knobs for the model and distributed training."""
+
     num_layers: int | None = None
-    """Override the number of transformer layers (truncates the model)."""
+    """Override the number of transformer layers (truncates the model). If None, loads all layers."""
 
     force_balanced_routing: bool = False
     """Replace MoE token-choice routing with a round-robin assignment so every expert sees an equal share. Intended for fake-data smoke tests where untrained routing would otherwise OOM under severe imbalance. Gating scores are still gathered from the override indices so the forward pass stays consistent."""
@@ -122,6 +132,8 @@ _DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
 
 
 class FP8Config(BaseConfig):
+    """Replace dense linear modules with DeepGEMM FP8 linears."""
+
     type: Literal["fp8"] = "fp8"
     ignore_patterns: list[str] = _DEFAULT_FP8_IGNORE_PATTERNS
     """Dense linear module names excluded from DeepGEMM FP8 replacement."""
@@ -131,6 +143,8 @@ class FP8Config(BaseConfig):
 
 
 class MXFP8Config(BaseConfig):
+    """Replace dense linear modules with torchao MXFP8 linears."""
+
     type: Literal["mxfp8"] = "mxfp8"
     recipe: MXFP8Recipe = "mxfp8_rceil"
     """MXFP8 recipe for dense linear modules."""
@@ -168,6 +182,8 @@ InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discrimina
 
 
 class TrainerModelConfig(BaseModelConfig):
+    """The model to train, its parallelism, precision and kernels."""
+
     vlm: VLMConfig | None = None
     """VLM configuration. Setting this enables vision-language model support."""
 
@@ -184,10 +200,10 @@ class TrainerModelConfig(BaseModelConfig):
     """Attention implementation. ``auto`` selects FA3 on Hopper (SM90) and FA4 on Blackwell (SM100+)."""
 
     compile: CompileConfig | None = CompileConfig()
-    """Compile the model with ``torch.compile``."""
+    """Compile the model with ``torch.compile``. If None, the model runs eagerly."""
 
     fusions: FusionsConfig = FusionsConfig()
-    """Runtime parameter fusions, on by default."""
+    """Runtime parameter fusions."""
 
     ac: ActivationCheckpointConfig | None = ActivationCheckpointConfig()
     """Activation checkpointing configuration. If None, activation checkpointing is disabled."""
@@ -223,18 +239,19 @@ class TrainerModelConfig(BaseModelConfig):
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
     quantization: QuantizationConfig | None = None
+    """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 
     dsa_backend: DSABackend = "cudnn_flashmla"
-    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5) and ``deepseek_v4``. ``cudnn_flashmla`` (default) runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
+    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5) and ``deepseek_v4``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
 
     dsv4_kv_precision: Literal["bf16", "fp8"] = "fp8"
     """Precision DeepSeek V4 attention reads keys and values at. ``fp8`` rounds them as vLLM's ``fp8_ds_mla`` KV cache stores them, with a straight-through gradient."""
 
     dsv4_compressor_backend: Literal["cudnn", "torch"] = "cudnn"
-    """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` (default) runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
+    """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
 
     freeze_moe_router: bool | Literal["auto"] = "auto"
-    """Freeze MoE router gate parameters. ``auto`` (default): ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
+    """Freeze MoE router gate parameters. ``auto``: ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
 
     lora: LoRAConfig | None = None
     """LoRA configuration. If None, LoRA is disabled."""

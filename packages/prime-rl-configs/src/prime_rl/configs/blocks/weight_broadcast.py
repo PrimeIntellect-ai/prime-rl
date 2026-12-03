@@ -7,6 +7,8 @@ from prime_rl.utils.config import dump_resolved_config
 
 
 class BaseWeightBroadcastConfig(BaseConfig):
+    """Weight transfer from the trainer to inference."""
+
     timeout: int = 3600
     """Timeout in seconds for the broadcast handshake and transfer, including the orchestrator's wait
     for the trainer's startup broadcast. The trainer fails the run when no consumer acknowledges an
@@ -14,10 +16,14 @@ class BaseWeightBroadcastConfig(BaseConfig):
 
 
 class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
+    """Send weights through a filesystem that the trainer and inference share."""
+
     type: Literal["filesystem"] = "filesystem"
 
 
 class NCCLWeightBroadcastSection(BaseWeightBroadcastConfig):
+    """Broadcast weights from the trainer to the inference workers over NCCL."""
+
     type: Literal["nccl"] = "nccl"
 
     port: int = 29501
@@ -25,6 +31,8 @@ class NCCLWeightBroadcastSection(BaseWeightBroadcastConfig):
 
 
 class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
+    """Transfer weights from the trainer to the inference workers through ModelExpress (NIXL)."""
+
     type: Literal["modelexpress"] = "modelexpress"
 
     host: str = "localhost"
@@ -54,6 +62,9 @@ WeightBroadcastSection: TypeAlias = Annotated[
 
 
 class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
+    """``[weight_broadcast]`` over NCCL as a process takes it: the section plus the rendezvous host and the
+    transfer group size."""
+
     host: str = "localhost"
     """Rendezvous host: the address the trainer binds, and the trainer's address for the other processes."""
 
@@ -62,6 +73,9 @@ class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
 
 
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
+    """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
+    size."""
+
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
 

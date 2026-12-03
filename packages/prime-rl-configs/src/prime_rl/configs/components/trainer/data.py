@@ -7,6 +7,8 @@ from prime_rl.configs.base import BaseConfig
 
 
 class FakeDataLoaderConfig(BaseConfig):
+    """Fake data loader that samples random micro batches, for debugging."""
+
     batch_size: int = Field(2, ge=1)
     """Batch size of the fake data loader."""
 
@@ -24,6 +26,8 @@ class FakeDataLoaderConfig(BaseConfig):
 
 
 class DataLoaderConfig(BaseConfig):
+    """How the RL trainer loads the micro batches of each step."""
+
     fake: FakeDataLoaderConfig | None = None
     """Use a fake data loader sampling random micro-batches (for debugging)."""
 
@@ -35,6 +39,8 @@ class DataLoaderConfig(BaseConfig):
 
 
 class BaseDataConfig(BaseConfig):
+    """Batching and loading of the supervised training data."""
+
     batch_size: int = Field(128, ge=1)
     """Global batch size."""
 
@@ -86,6 +92,8 @@ def check_sources(sources: list[BaseSourceConfig]) -> None:
 
 
 class BaseValConfig(BaseConfig):
+    """Validation on held-out data, run every ``interval`` training steps."""
+
     interval: int = Field(50, ge=1)
     """Run validation every N training steps."""
 
@@ -93,6 +101,7 @@ class BaseValConfig(BaseConfig):
     """Run validation before the first training step."""
 
     data: BaseDataConfig
+    """The held-out data to validate on."""
 
 
 class DocumentsValSetConfig(BaseConfig):
@@ -113,6 +122,8 @@ class DocumentsValSetConfig(BaseConfig):
 
 
 class ValConfig(BaseConfig):
+    """Validation on held-out document sets, run every ``interval`` training steps."""
+
     interval: int = Field(50, ge=1)
     """Run validation every N training steps."""
 
@@ -145,6 +156,8 @@ class ValConfig(BaseConfig):
 
 
 class LossMaskConfig(BaseConfig):
+    """Message types that contribute to the loss."""
+
     system: bool = False
     """System messages contribute to the loss."""
 
@@ -247,7 +260,10 @@ class SFTDataConfig(BaseDataConfig):
 
 
 class SFTValConfig(BaseValConfig):
+    """SFT validation: the loss on the rows of held-out sources."""
+
     data: SFTDataConfig
+    """The held-out sources to validate on. Fake data is not allowed."""
 
     @model_validator(mode="after")
     def validate_sources(self):

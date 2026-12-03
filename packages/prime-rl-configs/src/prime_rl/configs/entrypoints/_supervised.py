@@ -29,6 +29,8 @@ from prime_rl.utils.config import dump_resolved_config, find_package_resource
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+    """Run the trainer, and the inference server of online evals, on one node."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         if self.num_train_gpus > self.gpus_per_node:
@@ -37,6 +39,8 @@ class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
 
 
 class SupervisedMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+    """Run the trainer, and the inference of online evals, on several nodes as one SLURM job."""
+
     num_infer_nodes: int = Field(0, ge=0)
     """Inference nodes for online evals. These nodes share one SLURM allocation with the
     trainer nodes."""
@@ -58,6 +62,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     """Delete the run directory (``output_dir / run.name``) before starting training. Required to overwrite a run directory that contains artifacts from a previous run when not resuming."""
 
     deployment: SupervisedDeploymentConfig = SupervisedSingleNodeDeploymentConfig()
+    """GPU and node placement of the trainer and the online-eval inference."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""

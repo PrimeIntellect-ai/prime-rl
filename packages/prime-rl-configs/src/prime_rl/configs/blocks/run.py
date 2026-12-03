@@ -35,6 +35,8 @@ EnvVars: TypeAlias = Annotated[dict[str, str], AfterValidator(reject_protected_e
 
 
 class RunConfig(BaseConfig):
+    """Identity of a run: its name and its directory."""
+
     name: str | None = None
     """Run name. Auto-generated as ``<envs>--<model>--<short-id>`` when unset, so every launch gets a fresh, readable run directory; set an explicit name (e.g. an experiment name) to get a predictable run directory, which is also required to resume a previous run. Unless set explicitly, the W&B run name and the Prime platform run name inherit it."""
 
@@ -43,6 +45,8 @@ class RunConfig(BaseConfig):
 
 
 class ControlConfig(BaseConfig):
+    """The control API of a process: the HTTP server that accepts commands while the run goes on."""
+
     host: str = "0.0.0.0"
     """Address the control API binds to."""
 
@@ -54,11 +58,15 @@ class ControlConfig(BaseConfig):
 
 
 class GCConfig(BaseConfig):
+    """Scheduled Python garbage collection."""
+
     interval: int = Field(50, ge=1)
     """Run a scheduled garbage collection every N training steps, in place of Python's automatic collections that would run at unpredictable times."""
 
 
 class HeartbeatConfig(BaseConfig):
+    """Heartbeat pings to an uptime monitor (e.g. Better Stack) while the process makes progress."""
+
     url: str
     """URL to send the heartbeat to."""
 

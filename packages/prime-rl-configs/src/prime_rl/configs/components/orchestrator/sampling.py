@@ -7,6 +7,8 @@ from prime_rl.utils.diff import Live
 
 
 class TrainSamplingConfig(BaseConfig):
+    """Sampling parameters of train rollouts."""
+
     temperature: Annotated[float, Live()] = Field(1.0, ge=0, le=2.0)
     """Sampling temperature."""
 

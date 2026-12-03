@@ -5,6 +5,8 @@ from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig
 
 
 class RemoteCheckpointConfig(BaseConfig):
+    """Object store that the trainer mirrors its checkpoints to."""
+
     dir: str
     """Object store URL checkpoints are mirrored to, e.g. ``s3://bucket/run/checkpoints`` (credentials and endpoint from the ``AWS_*`` environment)."""
 
@@ -16,6 +18,8 @@ class RemoteCheckpointConfig(BaseConfig):
 
 
 class TrainerCheckpointConfig(BaseCheckpointConfig):
+    """Trainer checkpoints: the model, optimizer, scheduler and dataloader state of a step."""
+
     remote: RemoteCheckpointConfig | None = None
     """Mirror checkpoints to an object store. A sync process per node uploads each step once it is on disk, with ``.metadata`` last; ``keep_last``/``keep_interval`` apply to the disk and ``remote.keep_last``/``remote.keep_interval`` to the remote. Resume pulls a step that is not complete on disk while the trainer starts up."""
 

@@ -62,16 +62,22 @@ class PDKVTransferConfig(BaseConfig):
 
 
 class BaseInferenceDeploymentConfig(BaseConfig):
+    """Layout of the inference engines over nodes."""
+
     gpus_per_node: int = 8
     """GPUs per node."""
 
 
 class SingleNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
+    """Inference on one node."""
+
     type: Literal["single_node"] = "single_node"
 
 
 # Multi-node inference: each node runs an independent vLLM replica.
 class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
+    """Inference on several nodes. Each node runs an independent vLLM replica."""
+
     type: Literal["multi_node"] = "multi_node"
 
     num_nodes: int = Field(2, ge=1)
@@ -82,6 +88,9 @@ class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
 # prefill and decode node groups. Requires NIXL for KV transfer and a router for
 # request routing.
 class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
+    """Disaggregated prefill/decode (P/D) inference. Each replica splits into separate prefill and decode node
+    groups, with NIXL for KV transfer and a router in front."""
+
     type: Literal["disaggregated"] = "disaggregated"
 
     prefill_nodes_per_replica: int = Field(1, ge=1)
@@ -122,7 +131,7 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
 
     bidirectional_kv_transfer: BidirectionalKVTransferConfig | None = None
     """Bidirectional KV transfer: the next turn's prefill reads the previous turn's KV back from decode. Requires the
-    ``vllm-router`` router. None (default) keeps one-way prefill-to-decode transfer."""
+    ``vllm-router`` router. None keeps one-way prefill-to-decode transfer."""
 
     nixl_nic_affinity: bool = True
     """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail

@@ -12,9 +12,10 @@ class SFTTrainerSection(SupervisedTrainerSection):
     """The SFT trainer fields, at the top level of the ``sft`` entrypoint."""
 
     renderer: RendererConfig = AutoRendererConfig()
-    """Renderer config. Defaults to auto-selecting from the tokenizer model name."""
+    """Renderer config. The ``auto`` renderer selects one from the tokenizer model name."""
 
     data: SFTDataConfig = SFTDataConfig()
+    """Training data and its batching."""
 
     val: SFTValConfig | None = None
     """Validation configuration. If None, no validation runs."""

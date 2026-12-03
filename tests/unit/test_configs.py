@@ -16,9 +16,9 @@ from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
 from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig
-from prime_rl.configs.blocks.algorithm import (
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.blocks.length_penalty import (
     CostLengthPenaltyConfig,
-    GRPOAlgoConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
 )
@@ -180,6 +180,24 @@ def test_config_layout():
         assert f"cli({config_cls.__name__})" in source, f"`{script}` does not parse {config_cls.__name__}"
 
 
+def undocumented(cls: ast.ClassDef) -> list[str]:
+    """The class (as ``<class>``) and the fields of ``cls`` that have no docstring. A ``type: Literal[...]``
+    discriminator needs none: the class docstring describes the variant."""
+    missing = [] if ast.get_docstring(cls) else ["<class>"]
+    for statement, following in zip(cls.body, [*cls.body[1:], None]):
+        if not isinstance(statement, ast.AnnAssign) or not isinstance(statement.target, ast.Name):
+            continue
+        name, annotation = statement.target.id, ast.unparse(statement.annotation)
+        if name.startswith("_") or name == "model_config" or annotation.startswith("ClassVar"):
+            continue
+        if name == "type" and annotation.startswith("Literal"):
+            continue
+        documented = isinstance(following, ast.Expr) and isinstance(following.value, ast.Constant)
+        if not (documented and isinstance(following.value.value, str)):
+            missing.append(name)
+    return missing
+
+
 def test_config_package_follows_its_rules():
     """Enforce the rules in packages/prime-rl-configs/README.md#package-layout."""
     owners: dict[str, str] = {}
@@ -197,7 +215,8 @@ def test_config_package_follows_its_rules():
             f"{relative} has {lines} lines; split it along its TOML sub-tables"
         )
         allowed = tuple(f"prime_rl.configs.{target}" for target in LAYER_IMPORTS[layer])
-        for node in ast.walk(ast.parse(source)):
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("prime_rl.configs."):
                 assert node.module.startswith(allowed) or node.module == "prime_rl.configs.base", (
                     f"{relative} ({layer}) imports {node.module}"
@@ -205,6 +224,10 @@ def test_config_package_follows_its_rules():
 
         module = importlib.import_module(name)
         classes = {cls for cls in vars(module).values() if isinstance(cls, type) and cls.__module__ == name}
+        config_names = {cls.__name__ for cls in classes if issubclass(cls, BaseModel)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in config_names:
+                assert undocumented(node) == [], f"{relative}: {node.name} lacks docstrings for {undocumented(node)}"
         for cls in classes:
             assert cls.__name__ not in owners, f"{cls.__name__} is defined in {owners[cls.__name__]} and {name}"
             owners[cls.__name__] = name
