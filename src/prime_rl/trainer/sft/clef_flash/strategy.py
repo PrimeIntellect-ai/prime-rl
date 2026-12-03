@@ -1,3 +1,6 @@
+# Written for this PR, except two blocks ported from vLLM v0.34.0 (Apache-2.0, Copyright contributors to the vLLM
+# project), each between "# --- Begin port of vLLM v0.34.0" and "# --- End port ---". Each marker gives
+# the source lines and what differs.
 """Clef-Flash's System One strategy: vLLM v0.34.0's ClefFlashStrategy prompt, read by its joint schema pooler."""
 
 from itertools import groupby, islice
@@ -18,10 +21,16 @@ from prime_rl.trainer.sft.system_one.data import (
 from prime_rl.utils.logger import get_logger
 
 
+# --- Begin port of vLLM v0.34.0 vllm/entrypoints/openai/decisions/strategies.py:998-1017
+# (JointSchemaStrategy._options): only its option order, over a PackedQuestion's option ids, without the indices,
+# the descriptions or the refusal of other question types ---
 def head_order(q: PackedQuestion) -> list[str]:
     """The head's option order, as vLLM's prompt lists the options: noul true then false, choices sorted by name,
     score levels by index."""
     return ["true", "false"] if q.type == "noul" else sorted(q.options) if q.type == "choice" else q.options
+
+
+# --- End port ---
 
 
 class ClefFlashStrategy(SystemOneStrategy):
@@ -64,6 +73,13 @@ class ClefFlashStrategy(SystemOneStrategy):
         logits, order, offset = [], [], 0
         for (start, end), group in groupby(packed_questions, key=lambda q: q.record_span):
             group = list(group)
+            # --- Begin port of vLLM v0.34.0 vllm/model_executor/models/clef_joint_schema.py:283-297
+            # (JointSchemaPooler.forward, for one prompt) and vllm/model_executor/models/clef_flash.py:43-44
+            # (ClefFlashForJointSchema._embed_lexical): the schema comes from the record's read spans rather than
+            # parse_joint_schema over PoolingParams.extra_kwargs; the lexical embeddings are F.embedding on
+            # lm_head.weight (vLLM: VocabParallelEmbedding.forward on lm_head) of token ids indexed on the device
+            # (vLLM: async_tensor_h2d of the CPU prompt ids); the logits skip the per-question softmax of lines
+            # 298-303 ---
             # The schema as vLLM parses it for this record's prompt: the questions' spans, then the options'
             spans = [q.read_spans[0] for q in group] + [span for q in group for span in q.read_spans[1:]]
             schema, lexical_ids, lexical_span_ids = joint_schema_indices(
@@ -76,6 +92,7 @@ class ClefFlashStrategy(SystemOneStrategy):
             embeddings = F.embedding(input_ids[start:end][lexical_ids], model.lm_head.weight)
             lexical = segment_mean(embeddings, lexical_span_ids, schema.span_lengths[len(group) :])
             logits.append(model.pooler.head(hidden_states[start:end], lexical, schema).float())
+            # --- End port ---
             for q in group:
                 head = head_order(q)
                 order += [offset + head.index(option) for option in q.options]

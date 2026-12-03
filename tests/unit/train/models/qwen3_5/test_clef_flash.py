@@ -1,3 +1,6 @@
+# Written for this PR, except two blocks ported from vLLM v0.34.0 (Apache-2.0, Copyright contributors to the vLLM
+# project), each between "# --- Begin port of vLLM v0.34.0" and "# --- End port ---"; each marker gives the source
+# lines and what differs.
 import copy
 import json
 import os
@@ -258,11 +261,16 @@ def test_the_readout_equals_vllms_pooler_on_each_record_in_float32(model, vllm, 
         hidden, token_ids = hidden_states[start : start + len(ids)], row["input_ids"][0, start : start + len(ids)]
         assert token_ids.tolist() == ids
         start += len(ids)
+        # --- Begin port of vLLM v0.34.0 vllm/model_executor/models/clef_joint_schema.py:283-297
+        # (JointSchemaPooler.forward, for one prompt), with vLLM's own functions: the lexical embeddings are
+        # F.embedding on lm_head.weight (vLLM: ClefFlashForJointSchema._embed_lexical, clef_flash.py:43-44), the logits
+        # are split per question, and the per-question softmax of lines 298-303 is left out ---
         parsed = vllm.parse_joint_schema({"joint_schema": joint_schema}, hidden.shape[0])
         schema, lexical_ids, lexical_span_ids = vllm.JointSchemaPooler._indices(*parsed, hidden.device)
         embeddings = F.embedding(async_tensor_h2d(token_ids[lexical_ids], hidden.device), model.lm_head.weight.detach())
         lexical = vllm.segment_mean(embeddings, lexical_span_ids, schema.span_lengths[len(parsed[0]) :])
         logits = reference(hidden, lexical, schema).float().split(joint_schema["option_counts"])
+        # --- End port ---
         # vLLM's rows follow its prompt's option order; the trainer's follow Question.options, so map them by option id
         for question, question_logits, ours in zip(questions, logits, record["questions"]):
             head = [option_id for _, option_id, _ in vllm_strategy._options(question)]
@@ -305,6 +313,11 @@ def test_a_packed_row_equals_each_record_alone_and_one_backward_reaches_every_tr
     torch.testing.assert_close(out["logits"], torch.cat(alone), rtol=1e-5, atol=1e-5)
 
 
+# --- Begin port of vLLM v0.34.0 tests/config/test_model_arch_config.py:84-115
+# (test_qwen35_joint_head_selects_clef_flash): it builds the model with the trainer's get_model from a tiny release,
+# which it rewrites, rather than converting a Qwen3_5Config with ModelConfig.get_model_arch_config; it adds the
+# architectures [*STOCK, "Qwen3_5ForCausalLM"] and None, and checks the model's class and that config.json stays
+# stock ---
 @pytest.mark.parametrize("head_config", [True, False])
 @pytest.mark.parametrize("architectures", [tiny.STOCK, ["ColQwen3_5"], [*tiny.STOCK, "Qwen3_5ForCausalLM"], None])
 def test_only_a_stock_qwen3_5_beside_joint_head_config_selects_clef_flash(release, architectures, head_config):
@@ -319,6 +332,9 @@ def test_only_a_stock_qwen3_5_beside_joint_head_config_selects_clef_flash(releas
     assert model.config.architectures == (["ClefFlashForJointSchema"] if clef else architectures)
     assert getattr(model.config, "joint_head_config", None) == (tiny.JOINT_HEAD_CONFIG if clef else None)
     assert json.loads((directory / "config.json").read_text())["architectures"] == architectures
+
+
+# --- End port ---
 
 
 # The HTTP library the Hub client is built on, which differs by platform

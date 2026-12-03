@@ -1,3 +1,5 @@
+# Written for this PR, except that JOINT_HEAD_CONFIG has the head sizes of a vLLM v0.34.0 test (Apache-2.0, Copyright
+# contributors to the vLLM project), as its "# vLLM:" comment says.
 import json
 from pathlib import Path
 
@@ -18,6 +20,8 @@ from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import HEAD, SCALARS
 
 HIDDEN, VOCAB = 64, 288
 VISION_TOKENS = ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"]
+# vLLM: the same head sizes as vLLM v0.34.0's Clef pooler test, tests/models/multimodal/pooling/test_clef_omni.py:23
+# (HIDDEN = 64) and 84-91 (JointSchemaHead(hidden_size=HIDDEN, width=32, ...))
 JOINT_HEAD_CONFIG = dict(hidden_size=HIDDEN, width=32, routing_layers=2, layers=2, heads=4, feedforward=48)
 STOCK = ["Qwen3_5ForConditionalGeneration"]
 QUESTIONS = {

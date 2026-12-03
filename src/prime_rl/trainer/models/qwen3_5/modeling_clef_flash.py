@@ -1,3 +1,7 @@
+# Written for this PR, except two literals copied from vLLM v0.34.0 (Apache-2.0, Copyright contributors to the vLLM
+# project), between "# --- Begin vLLM v0.34.0 copy" and "# --- End vLLM copy ---", and four blocks ported from it,
+# each between "# --- Begin port of vLLM v0.34.0" and "# --- End port ---". Each marker gives the source lines and
+# what differs.
 import copy
 import functools
 import json
@@ -16,11 +20,21 @@ from prime_rl.trainer.models.qwen3_5.clef_joint_schema import JOINT_HEAD_WEIGHTS
 from prime_rl.trainer.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from prime_rl.utils.logger import get_logger
 
+# --- Begin vLLM v0.34.0 copy: the literals "joint_head_config.json" of
+# vllm/transformers_utils/model_arch_config_convertor.py:635 and "pooler.head." of
+# vllm/model_executor/models/clef_flash.py:38, unchanged ---
 JOINT_HEAD_CONFIG = "joint_head_config.json"
 HEAD = "pooler.head."
+# --- End vLLM copy ---
 SCALARS = ("prior_logit_scale", "joint_logit_scale", "residual_gate")
 
 
+# --- Begin port of vLLM v0.34.0 vllm/transformers_utils/repo_utils.py:262-283 (file_or_path_exists) and
+# :497-522 (get_hf_file_to_dict), behind the architecture check and file_or_path_exists call of
+# vllm/transformers_utils/model_arch_config_convertor.py:630-636 (Qwen3_5ModelArchConfigConvertor.__init__): it also
+# requires model_type "qwen3_5"; it takes the trainer's model name rather than hf_config.name_or_path, and no
+# revision; offline without a cached answer it is not Clef-Flash (vLLM asks the Hub, which fails offline); a Hub error
+# is a warning and not Clef-Flash (vLLM raises it); the Hub's answer is cached per name ---
 @functools.cache
 def joint_head_config_on_the_hub(name: str) -> bool:
     try:
@@ -45,6 +59,12 @@ def read_joint_head_config(name: str, config: PretrainedConfig) -> dict | None:
     return json.loads(path.read_text()) if path.is_file() else None
 
 
+# --- End port ---
+
+
+# --- Begin port of vLLM v0.34.0 vllm/transformers_utils/model_arch_config_convertor.py:637-640
+# (Qwen3_5ModelArchConfigConvertor.__init__): the same rewrite of the config in memory, from read_joint_head_config's
+# result, and it returns whether it rewrote ---
 def detect_clef_flash(name: str, config: PretrainedConfig) -> bool:
     """vLLM's detection: a stock Qwen3.5 beside joint_head_config.json is ClefFlashForJointSchema, rewritten so in
     memory with the file's contents."""
@@ -52,6 +72,9 @@ def detect_clef_flash(name: str, config: PretrainedConfig) -> bool:
         return False
     config.architectures, config.joint_head_config = ["ClefFlashForJointSchema"], joint_head_config
     return True
+
+
+# --- End port ---
 
 
 def release_config(config: PretrainedConfig, directory: Path) -> PretrainedConfig:
@@ -80,8 +103,12 @@ class ClefFlashForJointSchema(Qwen3_5ForCausalLM):
         if size not in (None, hidden):
             raise ValueError(f"{JOINT_HEAD_CONFIG} has hidden_size {size}, but the backbone's is {hidden}")
         super().__init__(config)
+        # --- Begin port of vLLM v0.34.0 vllm/model_executor/models/clef_flash.py:30-33
+        # (ClefFlashForJointSchema.__init__): the pooler is a bare module holding only the head, as
+        # ClefFlashStrategy.option_logits runs JointSchemaPooler's per-prompt forward ---
         self.pooler = nn.Module()
         self.pooler.head = JointSchemaHead(**config.joint_head_config)
+        # --- End port ---
         for scalar in SCALARS:
             parametrize.register_parametrization(self.pooler.head, scalar, OneElement())
         self.lm_head.weight.requires_grad_(False)
@@ -95,6 +122,10 @@ class ClefFlashForJointSchema(Qwen3_5ForCausalLM):
         return chain
 
 
+# --- Begin port of vLLM v0.34.0 vllm/model_executor/models/clef_flash.py:34-41 (ClefFlashForJointSchema.__init__,
+# secondary_weights): the same file under the same prefix, loaded by this function after the backbone rather than by
+# a DefaultModelLoader.Source; the names go through the model's conversion chain, the tensors load into the head
+# alone, and a missing or unexpected tensor is an error ---
 def load_joint_head(model: nn.Module, directory: Path) -> None:
     head = {f"{HEAD}{name}": tensor for name, tensor in load_file(Path(directory) / JOINT_HEAD_WEIGHTS).items()}
     model.convert_to_prime(head)
@@ -105,3 +136,6 @@ def load_joint_head(model: nn.Module, directory: Path) -> None:
         raise ValueError(f"{JOINT_HEAD_WEIGHTS} in {directory} is missing {missing} and has unexpected {unexpected}")
     # Into the head alone: the whole model's load would expect the fused projections' unfused entries
     set_model_state_dict(model.pooler.head, head, options=StateDictOptions(full_state_dict=True, strict=True))
+
+
+# --- End port ---

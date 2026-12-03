@@ -1,3 +1,12 @@
+# Copied from vLLM v0.34.0 (Apache-2.0, Copyright contributors to the vLLM project), unchanged except where marked:
+#   vllm/model_executor/models/clef_joint_schema.py: JOINT_HEAD_WEIGHTS, NUM_QUESTION_TYPES, MAX_LOGIT_SCALE,
+#     segment_mean, SchemaIndices, EvidenceRoutingLayer, JointSchemaHead, parse_joint_schema (lines 39-243)
+#   vllm/model_executor/models/clef_joint_schema.py: JointSchemaPooler._indices, here joint_schema_indices
+#     (lines 307-358)
+# https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/models/clef_joint_schema.py
+# Lines are rewrapped to this repo's 120 columns. A "# vLLM:" or "# Changed from vLLM:" comment on a line of its own
+# applies to the line below it.
+# Changed from vLLM: this module docstring is written for this PR; vLLM's (lines 3-20) also describes the pooler.
 """Clef's joint schema head, which decides every question of a prompt together from its final hidden states.
 
 A prompt's schema gives each question's type (0 noul, 1 choice, 2 score), the ``[start, end)`` span of its
@@ -5,6 +14,7 @@ instructions, its option count, and the span of each of its options. Spans count
 (``-len(prompt) <= start < end <= 0``). The head returns one logit per option, in option order.
 """
 
+# Changed from vLLM: the pooler's imports (lines 23 and 32-37) are left out.
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -61,6 +71,8 @@ class EvidenceRoutingLayer(nn.Module):
         )
 
     def forward(self, queries: torch.Tensor, memory: torch.Tensor) -> torch.Tensor:
+        # Changed from vLLM: the next comment is reworded; vLLM's (lines 88-89) reads "Separate key and value
+        # tensors, like the reference, keep attention's unpacked input projections."
         # Key and value are separate tensors, as in vLLM, so attention projects
         # them in separate matmuls.
         routed, _ = self.attention(
@@ -206,6 +218,9 @@ def parse_joint_schema(
     return types, spans, counts
 
 
+# Changed from vLLM: JointSchemaPooler (lines 246-305) is left out; ClefFlashStrategy.option_logits ports its
+# forward. Its _indices follows as a module function.
+# vLLM: @staticmethod, then def _indices(, in JointSchemaPooler (lines 307-308)
 def joint_schema_indices(
     types: list[int],
     spans: list[tuple[int, int]],
@@ -232,6 +247,7 @@ def joint_schema_indices(
         option_slots,
         span_ids[num_question_tokens:] - num_questions,
     ]
+    # vLLM: packed = async_tensor_h2d(np.concatenate(vectors), device, dtype=torch.long), vLLM's pinned-memory copy
     packed = torch.as_tensor(np.concatenate(vectors), dtype=torch.long).to(device, non_blocking=True)
     (
         positions_d,
@@ -249,6 +265,7 @@ def joint_schema_indices(
         question_types=types_d,
         option_question=option_question_d,
         option_slots=option_slots_d,
+        # vLLM: option_mask=async_tensor_h2d(np.arange(max_options) < counts_cpu[:, None], device),
         option_mask=torch.as_tensor(np.arange(max_options) < counts_cpu[:, None]).to(device, non_blocking=True),
     )
     lexical_ids = torch.from_numpy(positions[num_question_tokens:])

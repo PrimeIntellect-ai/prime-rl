@@ -1,3 +1,7 @@
+# Written for this PR, except the golden prompt and request copied from vLLM v0.34.0 (Apache-2.0, Copyright
+# contributors to the vLLM project), between "# --- Begin vLLM v0.34.0 copy" and "# --- End vLLM copy ---", and two
+# test bodies ported from it, each between "# --- Begin port of vLLM v0.34.0" and "# --- End port ---". Each marker
+# gives the source lines and what differs.
 import copy
 import json
 from types import SimpleNamespace
@@ -17,7 +21,9 @@ from prime_rl.trainer.sft.clef_flash.prompt import (
 from prime_rl.trainer.sft.clef_flash.strategy import ClefFlashStrategy, head_order
 from prime_rl.trainer.sft.system_one.data import PackedQuestion, check_rendered, parse_record
 
-# vLLM's golden joint schema prompt and its request, verbatim
+# vLLM's golden joint schema prompt and its request
+# --- Begin vLLM v0.34.0 copy: tests/entrypoints/generate/structured_decisions/test_strategies.py:523-589
+# (JOINT_SCHEMA_PROMPT, JOINT_SCHEMA_REQUEST), unchanged ---
 JOINT_SCHEMA_PROMPT = """<|im_start|>system
 Read the complete state and schema. Decide every field jointly. Each answer \
 must be exactly one of that field's allowed options.<|im_end|>
@@ -85,6 +91,7 @@ JOINT_SCHEMA_REQUEST: dict[str, Any] = dict(
         },
     },
 )
+# --- End vLLM copy ---
 
 
 @pytest.fixture(scope="module")
@@ -98,11 +105,15 @@ def encode(prompt: ClefFlashPrompt, request: dict) -> tuple[list[int], dict, lis
 
 
 def test_renders_vllms_golden_prompt(prompt):
+    # --- Begin port of vLLM v0.34.0 tests/entrypoints/generate/structured_decisions/test_strategies.py:624 and 628-634
+    # (test_joint_schema_reads_every_question_at_once): the prompt and schema come from ClefFlashPrompt.encode rather
+    # than from the mocked engine's encode call, and the asserts are joined ---
     ids, schema, orders = encode(prompt, JOINT_SCHEMA_REQUEST)
     decode = prompt.tokenizer.decode
     assert decode(ids) == JOINT_SCHEMA_PROMPT
     assert schema["question_types"] == [1, 0, 2] and schema["option_counts"] == [3, 2, 3]
     assert [decode(ids[s:e]) for s, e in schema["question_spans"]] == ["Which team?", "urgent", "How upset?"]
+    # --- End port ---
     assert [decode(ids[s:e]) for s, e in schema["option_spans"]][:3] == [
         '{"description":"payments","option_id":"billing"}',
         '{"option_id":"security"}',
@@ -117,6 +128,10 @@ def test_renders_vllms_golden_prompt(prompt):
 
 
 def test_cuts_the_state_and_refuses_questions_that_do_not_fit(prompt):
+    # --- Begin port of vLLM v0.34.0 tests/entrypoints/generate/structured_decisions/test_strategies.py:661-675
+    # (test_joint_schema_truncates_the_state): the state "word " * 100 goes in the request rather than straight to
+    # encode; the shorter max_length is set on a second ClefFlashPrompt rather than on the strategy under test; the
+    # three asserts are joined and their comment reworded ---
     full, schema, _ = encode(prompt, {**JOINT_SCHEMA_REQUEST, "state": "word " * 100})
     cut = ClefFlashPrompt(prompt.tokenizer)
     cut.max_length = len(full) - 50
@@ -126,6 +141,7 @@ def test_cuts_the_state_and_refuses_questions_that_do_not_fit(prompt):
     cut.max_length = 100
     with pytest.raises(StructuredDecisionError, match="questions take"):
         encode(cut, {**JOINT_SCHEMA_REQUEST, "state": "word"})
+    # --- End port ---
     assert len(encode(prompt, ENCODED[-1].values[0])[0]) == ClefFlashPrompt.MAX_LENGTH
 
 
