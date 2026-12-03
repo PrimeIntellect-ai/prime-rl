@@ -1065,9 +1065,9 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
         }
     )
 
-    assert config.weight_broadcast.inference_world_size == 2
+    assert config.trainer_config().weight_broadcast.inference_world_size == 2
     assert config.engine_configs()["engine"].weight_broadcast.type == transport
-    assert config.online_eval_config().weight_broadcast == config.weight_broadcast
+    assert config.online_eval_config().weight_broadcast == config.trainer_config().weight_broadcast
 
     config = SFTConfig.model_validate(
         {
@@ -1080,7 +1080,23 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
         }
     )
 
-    assert config.weight_broadcast.inference_world_size == 16
+    assert config.trainer_config().weight_broadcast.inference_world_size == 16
+    assert config.online_eval_config().weight_broadcast.inference_world_size == 16
+
+
+@pytest.mark.parametrize(
+    "weight_broadcast",
+    [
+        {"type": "nccl", "host": "trainer"},
+        {"type": "nccl", "inference_world_size": 2},
+        {"type": "modelexpress", "inference_world_size": 2},
+    ],
+)
+def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills(weight_broadcast):
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        rl_config(weight_broadcast=weight_broadcast)
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        SFTConfig.model_validate({"weight_broadcast": weight_broadcast, "eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
 @pytest.mark.parametrize("launch", [True, False])

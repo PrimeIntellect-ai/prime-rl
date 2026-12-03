@@ -3,7 +3,7 @@ from pathlib import Path
 from pydantic import Field
 
 from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig, WeightBroadcastConfig
+from prime_rl.configs.shared import ModelExpressWeightBroadcastSection, WeightBroadcastSection
 
 
 class ModelExpressServerConfig(ComponentConfig):
@@ -17,9 +17,9 @@ class ModelExpressServerConfig(ComponentConfig):
 
 
 def modelexpress_server_config(
-    weight_broadcast: WeightBroadcastConfig | None, log_dir: Path
+    weight_broadcast: WeightBroadcastSection | None, log_dir: Path
 ) -> ModelExpressServerConfig | None:
     """The config of a run's ModelExpress server, or None unless ``weight_broadcast`` uses ModelExpress."""
-    if not isinstance(weight_broadcast, ModelExpressWeightBroadcastConfig):
+    if not isinstance(weight_broadcast, ModelExpressWeightBroadcastSection):
         return None
     return ModelExpressServerConfig(port=weight_broadcast.port, log_dir=log_dir)

@@ -13,4 +13,6 @@ class PretrainConfig(PretrainTrainerSection, SupervisedConfig):
     "pretrain" (or no mode)."""
 
     def trainer_config(self) -> PretrainTrainerConfig:
-        return build_component_config(PretrainTrainerConfig, self)
+        # Inference servers on other nodes connect to the trainer's rendezvous.
+        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
+        return build_component_config(PretrainTrainerConfig, self, weight_broadcast=self.weight_broadcast_config(host))

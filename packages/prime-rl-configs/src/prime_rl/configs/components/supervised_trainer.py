@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
 from prime_rl.configs.monitors import MonitorsConfig
-from prime_rl.configs.shared import ResumeConfig, RunConfig, SupervisedLogConfig, WeightBroadcastConfig
+from prime_rl.configs.shared import ResumeConfig, RunConfig, SupervisedLogConfig, WeightBroadcastSection
 from prime_rl.utils.config import BaseConfig, default_output_dir
 
 
@@ -139,7 +139,7 @@ class SupervisedTrainerSection(BaseTrainerConfig):
     """Online evaluation configuration: rollout-based evals against a live inference
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
-    weight_broadcast: WeightBroadcastConfig | None = None
+    weight_broadcast: WeightBroadcastSection | None = None
     """Trainer-to-inference weight transport for online evals. Defaults to NCCL; set
     ``type = "modelexpress"`` to send weights through ModelExpress. LoRA and external
     inference use filesystem broadcast."""
