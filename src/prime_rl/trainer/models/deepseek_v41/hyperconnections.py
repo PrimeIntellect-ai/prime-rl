@@ -7,22 +7,26 @@ from prime_rl.trainer.models.kernels.deepseek_v4 import dsv4_mhc
 
 
 class _MixesMatmul(torch.autograd.Function):
-    """`x @ w.T` for bf16 `x` and `w`, accumulated and returned in fp32.
+    """`x @ w.T` for bf16 `x` and fp32 `w`, accumulated and returned in fp32.
 
-    Every operand value is bf16, so the fp32 result is the fp32 product of the upcast operands
-    without ever upcasting the (tokens, hc_mult * hidden) streams.
+    `w` splits into a bf16 head and the bf16 rounding of its remainder, which together carry 16 of
+    its 24 mantissa bits, finer than the TF32 GEMM vLLM projects with. Two bf16 GEMMs accumulating
+    into fp32 then give the product without ever upcasting the (tokens, hc_mult * hidden) streams.
+    The backward runs in bf16 with fp32 accumulation; `w`'s gradient is returned in fp32.
     """
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x, w)
-        return torch.mm(x, w.t(), out_dtype=torch.float32)
+        w_head = w.to(x.dtype)
+        w_tail = (w - w_head.float()).to(x.dtype)
+        return torch.mm(x, w_head.t(), out_dtype=torch.float32) + torch.mm(x, w_tail.t(), out_dtype=torch.float32)
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
         x, w = ctx.saved_tensors
         grad = grad.to(x.dtype)
-        return torch.mm(grad, w), torch.mm(grad.t(), x, out_dtype=torch.float32).to(w.dtype)
+        return torch.mm(grad, w.to(x.dtype)), torch.mm(grad.t(), x, out_dtype=torch.float32).to(w.dtype)
 
 
 class DeepseekV41HyperConnection(nn.Module):
@@ -49,11 +53,10 @@ class DeepseekV41HyperConnection(nn.Module):
     def forward(self, mhc_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hc = self.hc_mult
         flat = mhc_states.flatten(start_dim=2)
-        # RMSNorm then projection == projection scaled by the row's rstd. Both operands hold bf16
-        # values, so a bf16 GEMM accumulating into fp32 matches the fp32 product without
-        # materializing the streams in fp32.
+        # RMSNorm then projection == projection scaled by the row's rstd, so the normalized
+        # streams are never built. `fn`, `base` and `scale` stay fp32, as vLLM computes the gates.
         rstd = torch.rsqrt(flat.float().square().mean(-1, keepdim=True) + self.input_norm.eps)
-        mixes = _MixesMatmul.apply(flat.reshape(-1, flat.shape[-1]), self.fn.to(flat.dtype))
+        mixes = _MixesMatmul.apply(flat.reshape(-1, flat.shape[-1]), self.fn.float())
         mixes = mixes.view(*flat.shape[:-1], -1) * rstd
         pre_w, post_w, comb_w = mixes.split([hc, hc, hc * hc], dim=-1)
         pre_b, post_b, comb_b = self.base.float().split([hc, hc, hc * hc])
@@ -68,8 +71,12 @@ class DeepseekV41HyperConnection(nn.Module):
     def gates_and_collapse(
         self, mhc_states: torch.Tensor, pre_mix: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`forward`'s gates and the streams collapsed by `pre_mix` (the previous sublayer's `pre`)."""
-        pre, post, comb = self(mhc_states)
+        """`forward`'s gates and the streams collapsed by `pre_mix` (the previous sublayer's `pre`).
+
+        Calls `forward` rather than `self(...)`: the hyper-connections are fp32 modules (see
+        `DeepseekV41PreTrainedModel.fp32_modules`), whose FSDP hooks must stay out of the compiled layer.
+        """
+        pre, post, comb = self.forward(mhc_states)
         return pre, post, comb, collapse_streams(mhc_states, pre_mix)
 
     @staticmethod

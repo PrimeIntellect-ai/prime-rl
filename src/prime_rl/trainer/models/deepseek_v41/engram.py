@@ -29,7 +29,7 @@ def build_compressed_token_map(tokenizer_path: str) -> tuple[list[int], int]:
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     # A private-use char, so a token that is exactly one space survives Strip().
-    sentinel = ""
+    sentinel = "\ue000"
     normalizer = normalizers.Sequence(
         [
             normalizers.NFKC(),

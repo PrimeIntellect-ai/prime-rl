@@ -31,8 +31,17 @@ def receive_integer(communicator: PyNcclCommunicator) -> int:
     return cast(int, integer_tensor.item())
 
 
-def receive_state_dict(communicator: PyNcclCommunicator) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Stream tensors in a state dict broadcasted over NCCL."""
+def receive_state_dict(
+    communicator: PyNcclCommunicator, clone_bucket_views: bool = False
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Stream tensors in a state dict broadcasted over NCCL.
+
+    With `clone_bucket_views`, each tensor of a multi-tensor bucket is yielded as its own copy rather
+    than a view of the bucket. Under expert parallelism the layerwise reload holds what it loads until
+    the layer is complete, and a view would pin the whole bucket: a rank's experts would keep every
+    bucket of the layer alive, other ranks' experts included. Elsewhere the views are consumed as they
+    arrive, and copying would only add a bucket to the peak receive memory.
+    """
     size_tensor = torch.tensor([10], dtype=torch.long).to(communicator.device)
     communicator.broadcast(size_tensor, src=0)
     state_tensor = torch.empty(cast(int, size_tensor.item()), dtype=torch.uint8).to(communicator.device)
@@ -54,10 +63,7 @@ def receive_state_dict(communicator: PyNcclCommunicator) -> Generator[tuple[str,
             for key, shape, numel in bucket:
                 tensor = concatenated[offset : offset + numel].view(shape)
                 offset += numel
-                # The layerwise reload holds what it loads until the layer is complete, and a view
-                # would pin the whole bucket: under EP, a rank's experts would keep every bucket of
-                # the layer alive, other ranks' experts included.
-                if len(bucket) > 1:
+                if clone_bucket_views and len(bucket) > 1:
                     tensor = tensor.clone()
                 try:
                     yield key, tensor
@@ -76,11 +82,13 @@ class NCCLWeightBroadcastReceiver:
         world_size: int,
         device: int | str | torch.device,
         timeout: int,
+        clone_bucket_views: bool = False,
     ):
         logger.info(f"Initializing NCCL broadcast receiver ({host}:{port}, rank={rank}, world_size={world_size})")
         disable_nccl_p2p_if_unavailable()
 
         self.communicator = create_nccl_communicator(host, port, rank, world_size, device, timeout)
+        self.clone_bucket_views = clone_bucket_views
 
     @torch.no_grad()
     def receive_state_dict(self):
@@ -90,7 +98,7 @@ class NCCLWeightBroadcastReceiver:
         logger.info(f"Receiving {num_state_dict_to_receive} layer state dicts")
         for layer_id in range(num_state_dict_to_receive):
             logger.info(f"Receiving state dict {layer_id + 1}/{num_state_dict_to_receive}")
-            for key, value in receive_state_dict(self.communicator):
+            for key, value in receive_state_dict(self.communicator, self.clone_bucket_views):
                 yield key, value
 
 
@@ -132,6 +140,7 @@ class NCCLWeightUpdateWorker(WeightRPCMixin, Worker):
             world_size=inference_world_size + 1,  # +1 as the trainer broadcaster is on rank 0
             device=self.device,
             timeout=timeout,
+            clone_bucket_views=self.vllm_config.parallel_config.enable_expert_parallel,
         )
 
     def liveness_probe(self) -> None:

@@ -254,7 +254,7 @@ class TrainerModelConfig(BaseModelConfig):
     """Freeze MoE router gate parameters. ``auto``: ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
 
     freeze_engram_tables: bool = False
-    """Freeze the hashed n-gram tables (DeepSeek-V4.1's engram tables, ~98B parameters each), so they carry no gradient or optimizer state, stay out of FSDP and are stored in bf16. The layers reading them still train. A no-op on models without n-gram tables."""
+    """Freeze the hashed n-gram tables (DeepSeek-V4.1's engram tables, ~98B parameters each), so they carry no gradient or optimizer state, stay out of FSDP and are stored in bf16. The layers reading them still train. Required by DeepSeek-V4.1, which fails at setup without it; a no-op on models without n-gram tables."""
 
     lora: LoRAConfig | None = None
     """LoRA configuration. If None, LoRA is disabled."""

@@ -433,9 +433,14 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         )
 
     # Queried here so a misconfigured job dies at setup rather than at the first forward.
+    model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
+    if model_cls.requires_frozen_engram_tables and not config.freeze_engram_tables:
+        raise ValueError(
+            f"{model_config.model_type!r} trains only with frozen n-gram tables: set model.freeze_engram_tables = true. "
+            "Its weight transfer has no chunked conversion for a trainable table, and vLLM serves the tables in fp8."
+        )
     if config.cp > 1:
-        cp_model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
-        cp_blocker = cp_model_cls.cp_blocker(model_config, config.cp)
+        cp_blocker = model_cls.cp_blocker(model_config, config.cp)
         if cp_blocker is not None:
             raise ValueError(f"{model_config.model_type!r} cannot train with context parallelism: {cp_blocker}")
 
@@ -563,8 +568,9 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
 
     ignored_params = set()
     for table in [module for module in model.modules() if isinstance(module, NGramTable)]:
-        if not table.weight.requires_grad:
-            # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step.
+        if config.freeze_engram_tables:
+            # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step. Keyed on
+            # the flag, not `requires_grad`: LoRA also freezes the tables, which then keep FSDP's bf16 cast.
             ignored_params.add(table.weight)
             continue
         if isinstance(table.weight, DTensor):
@@ -906,6 +912,13 @@ DYNAMIC_TENSOR_ARG_DIMS = (
     ("position_embeddings", 1),
     # Qwen3.8: per-layer n-gram embedding, (batch, seq, ngram_dim).
     ("ngram_embedding", 1),
+    # DeepSeek V4.1: the collapse gate (batch, seq, hc_mult), the engram rows (batch, seq, engram_dim), and the shared
+    # attention state's compressed entries (1, 1, entries, head_dim) and index keys (entries, index_head_dim), whose
+    # entry count follows the row length.
+    ("pre_mix", 1),
+    ("engram_rows", 1),
+    ("compressed_kv", 2),
+    ("index_k", 0),
     # GLM5-next: PoolLayout tensors, one entry per pool slot or per local query, so they follow the row length too.
     ("pool_start_tokens", 0),
     ("query_tokens", 0),

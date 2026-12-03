@@ -121,6 +121,13 @@ class PackedContext:
         window_base = torch.maximum(tok_doc_start, tok_idx - config.sliding_window + 1)
         slots = window_base[:, None] + torch.arange(config.sliding_window, device=device)[None, :]
         window_indices = torch.where(slots <= tok_idx[:, None], slots, IGNORE_SLOT).to(torch.int32)
+        # `n_queries` follows this rank's row length and `cu_seqlens` the document count. Marked dynamic up front,
+        # the compiled layers trace them symbolically on their first compile. `position_ids` is a view, and dynamo
+        # guards its base too.
+        torch._dynamo.maybe_mark_dynamic(position_ids, 1)
+        torch._dynamo.maybe_mark_dynamic(position_ids._base, 0)
+        for tensor in (tok_doc_idx, cu_seqlens, window_indices):
+            torch._dynamo.maybe_mark_dynamic(tensor, 0)
 
         layouts = {
             rate: CompressionLayout.build(cu_seqlens=cu_seqlens, compress_rate=rate) for rate in config.compress_rates

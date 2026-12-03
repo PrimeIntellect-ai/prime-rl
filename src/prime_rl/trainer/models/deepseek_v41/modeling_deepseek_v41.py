@@ -14,11 +14,10 @@ that mixes the rows into the streams runs inside them.
 
 from __future__ import annotations
 
+import torch
 from torch import Tensor, nn
-from transformers.generation import GenerationMixin
-from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
+from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
 from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE
 from prime_rl.trainer.models.deepseek_v4.rotary import DeepseekV4RotaryEmbedding
@@ -39,7 +38,6 @@ from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.ngram import NGramEmbeddings, NGramTable
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
-from prime_rl.utils.cp import CPContext
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -95,19 +93,10 @@ KEEP_IN_FP32_MODULES = ("attn_hc", "ffn_hc", "sinks", "selection_bias")
 
 
 class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
-    config: DeepseekV41Config
-    config_class = DeepseekV41Config
-    base_model_prefix = "model"
-    supports_gradient_checkpointing = True
-    _no_split_modules = ["DeepseekV41DecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
-    # V4.1 attention runs its own fused kernel; no transformers backend can serve it.
-    _supports_flash_attn = False
-    _supports_sdpa = False
-    _supports_flex_attn = False
-    _can_compile_fullgraph = False
-    _supports_attention_backend = True
-    _keys_to_ignore_on_load_unexpected = [r"^(mtp|vision|aligner)\.", r"^image_(start|end|newline)$"]
+    config: DeepseekV41Config | DeepseekV41TextConfig
+    # Its conversion renames the engram tables without a chunked op, so a trainable table could not be broadcast,
+    # and vLLM serves them in fp8, which a trained bf16 table would not match.
+    requires_frozen_engram_tables = True
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
@@ -124,6 +113,11 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
             module.init_weights(init_std, module.tokens_per_expert.device)
         elif isinstance(module, DeepseekV4RotaryEmbedding):
             module.init_buffers_post_meta()
+
+    def fp32_modules(self) -> list[nn.Module]:
+        # vLLM computes the hyper-connections in FP32. V4.1 has no hyper-head: the last FFN's `pre`
+        # gate, an output of an FP32 module, collapses the streams.
+        return [module for module in self.modules() if isinstance(module, DeepseekV41HyperConnection)]
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
@@ -158,10 +152,9 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
         return super().convert_to_prime(state_dict)
 
 
-class DeepseekV41Model(nn.Module):
+class DeepseekV41Model(DeepseekV41PreTrainedModel):
     def __init__(self, config: DeepseekV41TextConfig, tokenizer_path: str | None = None):
-        super().__init__()
-        self.config = config
+        super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         # Shared by every attention layer instead of passing RoPE tensors through forward, which FSDP casts to bf16.
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
@@ -181,7 +174,7 @@ class DeepseekV41Model(nn.Module):
             deduplicate_lookups=True,
         )
         self.norm = RMSNorm(RMSNormConfig(hidden_size=config.hidden_size, eps=config.rms_norm_eps))
-        self.cp_context = CPContext()
+        self.post_init()
 
     def forward(
         self,
@@ -191,7 +184,7 @@ class DeepseekV41Model(nn.Module):
         *,
         seq_lens: Tensor,
         seq_lens_are_pre_shard: bool = False,
-    ) -> MoeModelOutputWithPast:
+    ) -> TextModelOutput:
         """
         input_ids (`torch.LongTensor` of shape `(1, sequence_length)`):
             One packed row of token ids, this rank's shard of it under context parallelism. Besides
@@ -237,20 +230,30 @@ class DeepseekV41Model(nn.Module):
             routed_experts_layer = (
                 routed_experts[:, :, layer_idx, :].contiguous() if routed_experts is not None else None
             )
+            compressed_kv, index_k, top_k_indices, candidates = shared
+            # Every input with this rank's row length must be dynamic, or the layer pins the length to a constant.
+            # Inputs that need no grad reach the compiled layer as they are, so marking them works; the rest are
+            # named in DYNAMIC_TENSOR_ARG_DIMS (trainer/model.py), which marks them by keyword.
+            for tensor, dim in ((routed_experts_layer, 1), (top_k_indices, 1), (candidates, 0)):
+                if tensor is not None:
+                    torch._dynamo.maybe_mark_dynamic(tensor, dim)
             mhc_states, pre_mix, *shared = decoder_layer(
-                mhc_states,
-                pre_mix,
-                *shared,
-                ngram_rows.embed(layer_idx),
-                routed_experts_layer,
+                mhc_states=mhc_states,
+                pre_mix=pre_mix,
+                compressed_kv=compressed_kv,
+                index_k=index_k,
+                top_k_indices=top_k_indices,
+                candidates=candidates,
+                engram_rows=ngram_rows.embed(layer_idx),
+                routed_experts=routed_experts_layer,
                 packed=packed,
             )
         hidden_states = self.norm(collapse_streams(mhc_states, pre_mix)).to(mhc_states.dtype)
-        return MoeModelOutputWithPast(last_hidden_state=hidden_states)
+        return TextModelOutput(last_hidden_state=hidden_states)
 
 
-class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
+    supports_tied_word_embeddings = True
 
     def __init__(self, config: DeepseekV41Config | DeepseekV41TextConfig):
         super().__init__(config)
