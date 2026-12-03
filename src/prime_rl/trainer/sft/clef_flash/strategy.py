@@ -10,7 +10,7 @@ from prime_rl.trainer.models.qwen3_5.clef_joint_schema import joint_schema_indic
 from prime_rl.trainer.sft.clef_flash.prompt import ClefFlashPrompt, StructuredDecisionError, parse_questions
 from prime_rl.trainer.sft.system_one.data import (
     SYSTEM_ONE_STRATEGIES,
-    ReadQuestion,
+    PackedQuestion,
     RenderedRequest,
     SystemOneRequest,
     SystemOneStrategy,
@@ -18,7 +18,7 @@ from prime_rl.trainer.sft.system_one.data import (
 from prime_rl.utils.logger import get_logger
 
 
-def head_order(q: ReadQuestion) -> list[str]:
+def head_order(q: PackedQuestion) -> list[str]:
     """The head's option order, as vLLM's prompt lists the options: noul true then false, choices sorted by name,
     score levels by index."""
     return ["true", "false"] if q.type == "noul" else sorted(q.options) if q.type == "choice" else q.options
@@ -57,19 +57,19 @@ class ClefFlashStrategy(SystemOneStrategy):
         return {"input_ids": input_ids, "seq_lens": [n], "read_spans": read_spans}
 
     def option_logits(
-        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, questions: list[ReadQuestion]
+        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, packed_questions: list[PackedQuestion]
     ) -> Tensor:
         """vLLM's joint schema pooler on each record, then each question's logits from the head's option order into
         ``Question.options`` order."""
         logits, order, offset = [], [], 0
-        for (start, end), group in groupby(questions, key=lambda q: q.record):
+        for (start, end), group in groupby(packed_questions, key=lambda q: q.record_span):
             group = list(group)
             # The schema as vLLM parses it for this record's prompt: the questions' spans, then the options'
-            spans = [q.reads[0] for q in group] + [span for q in group for span in q.reads[1:]]
+            spans = [q.read_spans[0] for q in group] + [span for q in group for span in q.read_spans[1:]]
             schema, lexical_ids, lexical_span_ids = joint_schema_indices(
                 [ClefFlashPrompt.TYPE_IDS[q.type] for q in group],
                 [(s - start, e - start) for s, e in spans],
-                [len(q.reads) - 1 for q in group],
+                [len(q.read_spans) - 1 for q in group],
                 hidden_states.device,
             )
             # The untied LM head's whole weight: it shares the final norm's FSDP unit, gathered through the forward

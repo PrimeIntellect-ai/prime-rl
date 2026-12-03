@@ -15,7 +15,7 @@ from prime_rl.trainer.sft.clef_flash.prompt import (
     parse_questions,
 )
 from prime_rl.trainer.sft.clef_flash.strategy import ClefFlashStrategy, head_order
-from prime_rl.trainer.sft.system_one.data import ReadQuestion, check_rendered, parse_record
+from prime_rl.trainer.sft.system_one.data import PackedQuestion, check_rendered, parse_record
 
 # vLLM's golden joint schema prompt and its request, verbatim
 JOINT_SCHEMA_PROMPT = """<|im_start|>system
@@ -256,11 +256,12 @@ def test_strategy_renders_the_prompt(prompt, warnings, request_):
 def test_strategy_skips_what_vllm_refuses(prompt, warnings):
     strategy = ClefFlashStrategy(prompt.tokenizer, None)
     for request_ in REFUSED:
-        if request_.id in ("65-questions", "27-choices"):  # #4881's records allow them
+        if request_.id in ("65-questions", "27-choices", "11-levels"):  # System One's records allow them
             assert strategy.render_request(parsed(request_.values[0]), max_tokens=65536) is None
     assert warnings == [
         "Skipping record 'r': vLLM refuses it: questions: at most 64 for this model",
         "Skipping record 'r': vLLM refuses it: question 'q': at most 26 options for this model",
+        "Skipping record 'r': vLLM refuses it: question 'q': at most 10 options for this model",
     ]
 
 
@@ -284,4 +285,4 @@ def test_head_order_is_vllms_option_order(prompt):
     for q in questions:
         vllm_question = build_question(q.id, q.type, q.instructions, q.criteria, ClefFlashPrompt.limits().max_options)
         expected = [option_id for _, option_id, _ in prompt._options(vllm_question)]
-        assert head_order(ReadQuestion(q.type, q.options, [], (0, 0))) == expected
+        assert head_order(PackedQuestion(q.type, q.options, [], (0, 0))) == expected

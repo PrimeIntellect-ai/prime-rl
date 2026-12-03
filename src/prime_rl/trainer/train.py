@@ -178,8 +178,10 @@ def train(config: SFTConfig | PretrainConfig):
         refused = {
             "a run without [data.system_one]": system_one is None,  # its head trains on decisions only
             "[model.quantization]": config.model.quantization is not None,  # would replace the head's Linears
+            "[model.lora]": config.model.lora is not None,  # would freeze the head, and the BF16 export refuses LoRA
             "model.init.type = 'scratch'": config.model.init.type == "scratch",  # the head loads from its own file
             "a tokenizer.name other than model.name": config.tokenizer.name not in (None, config.model.name),
+            "[eval]": config.eval is not None,  # vLLM serves it as a pooling model, which evals cannot sample
         }
         if names := [name for name, value in refused.items() if value]:
             raise ValueError(f"Clef-Flash ({config.model.name}) does not support {', '.join(names)}")

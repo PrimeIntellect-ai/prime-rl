@@ -91,11 +91,11 @@ def test_the_run_logs_decision_metrics_and_a_resume_from_step_2_repeats_it(first
     check_no_error(first, output_dir / RUN)
     logged = metrics(output_dir / RUN)
     for step in (1, 2, 3, 4):
-        names = ("mean", "perplexity", "ce/mean", "brier/mean", "accuracy/mean")
+        names = ("mean", "perplexity", "accuracy/mean")
         assert all(math.isfinite(logged[step][f"loss/{name}"]) for name in names)
         assert 0 <= logged[step]["loss/accuracy/mean"] <= 1
     for step in (2, 4):
-        names = ("loss", "perplexity", "ce/mean", "brier/mean", "accuracy/mean")
+        names = ("loss", "perplexity", "accuracy/mean")
         assert all(math.isfinite(logged[step][f"val/{name}"]) for name in names)
 
     resume = sft(f"{RUN}-resume", "--resume.dir", (output_dir / RUN / "checkpoints" / "step_2").as_posix())
@@ -143,17 +143,17 @@ def test_vllm_serves_the_export_as_the_strategy_reads_it(first, run_process, out
     load_joint_head(model, export)
 
     # The four records packed into one row, as the trainer packs them
-    reads = build_inputs([s["sample_data"] for s in samples]).questions
+    packed_questions = build_inputs([s["sample_data"] for s in samples]).packed_questions
     lengths = [len(s["input_ids"]) for s in samples]
     input_ids = torch.tensor([[token for s in samples for token in s["input_ids"]]], device="cuda")
     position_ids = torch.cat([torch.arange(length) for length in lengths])[None].cuda()
     seq_lens = torch.tensor(lengths, device="cuda")
 
-    def readout(hidden_states):
-        return strategy.option_logits(model, hidden_states[0], input_ids[0], reads)
+    def decision_head(hidden_states):
+        return strategy.option_logits(model, hidden_states[0], input_ids[0], packed_questions)
 
-    logits = model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens, hidden_states_fn=readout).detach()
-    trained = torch.cat([q.softmax(0) for q in logits.split([len(q.options) for q in reads])]).float().cpu()
+    logits = model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens, head_fn=decision_head).detach()
+    trained = torch.cat([q.softmax(0) for q in logits.split([len(q.options) for q in packed_questions])]).float().cpu()
 
     rows = json.loads((tmp_path / "served.json").read_text())
     assert [len(row) for row in rows] == [sum(schema["option_counts"]) for _, schema in requests]

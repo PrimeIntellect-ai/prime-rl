@@ -149,15 +149,15 @@ def forward(model: torch.nn.Module, strategy: SystemOneStrategy, row: dict, hidd
     """The trainer's System One forward: the strategy's readout and the decision loss, inside the patched forward."""
     inputs = build_inputs(row["sample_data"])
 
-    def readout(hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+    def decision_head(hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
         if hidden is not None:
             hidden_states.retain_grad()
             hidden["states"] = hidden_states
-        logits = strategy.option_logits(model, hidden_states[0], row["input_ids"][0], inputs.questions)
+        logits = strategy.option_logits(model, hidden_states[0], row["input_ids"][0], inputs.packed_questions)
         return {"logits": logits, **decision_loss(logits, inputs, BRIER_WEIGHT)}
 
     positions, seq_lens = row["position_ids"], row["seq_lens"]
-    return model(input_ids=row["input_ids"], position_ids=positions, seq_lens=seq_lens, hidden_states_fn=readout)
+    return model(input_ids=row["input_ids"], position_ids=positions, seq_lens=seq_lens, head_fn=decision_head)
 
 
 def clef_flash(model: torch.nn.Module) -> SystemOneStrategy:

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
 import numpy as np
-from datasets import Dataset
 from torch import Tensor, nn
 from transformers import PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
@@ -64,12 +63,12 @@ def _parse_question(question_id: str, definition: Any) -> Question:
             raise ValueError(f"{where}: noul criteria may only describe true and false")
         criteria = {option: text for option, text in (criteria or {}).items() if text is not None} or None
     elif kind == "choice":
-        if not isinstance(criteria, Mapping) or not 1 <= len(criteria) <= 255 or "" in criteria:
-            raise ValueError(f"{where}: choice criteria must map 1 to 255 non-empty option ids")
+        if not isinstance(criteria, Mapping) or not criteria or "" in criteria:
+            raise ValueError(f"{where}: choice criteria must map one or more non-empty option ids")
     elif kind == "score":
         levels = criteria if isinstance(criteria, list) else []
-        if not 2 <= len(set(map(str, levels))) == len(levels) <= 10 or "" in levels:
-            raise ValueError(f"{where}: score criteria must list 2 to 10 distinct levels")
+        if not 2 <= len(set(map(str, levels))) == len(levels) or "" in levels:
+            raise ValueError(f"{where}: score criteria must list 2 or more distinct levels")
     else:
         raise ValueError(f"{where}: type must be noul, choice or score, got {kind!r}")
     return Question(question_id, kind, "" if instructions is None else instructions, criteria)
@@ -128,11 +127,11 @@ class RenderedRequest(TypedDict):
 
 
 @dataclass(frozen=True)
-class ReadQuestion:
+class PackedQuestion:
     type: QuestionType
     options: list[str]
-    reads: list[tuple[int, int]]  # [start, end) row positions
-    record: tuple[int, int]  # [start, end) row positions of its record
+    read_spans: list[tuple[int, int]]  # [start, end) row positions
+    record_span: tuple[int, int]  # [start, end) row positions of its record
 
 
 class SystemOneStrategy(ABC):
@@ -150,7 +149,7 @@ class SystemOneStrategy(ABC):
 
     @abstractmethod
     def option_logits(
-        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, questions: list[ReadQuestion]
+        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, packed_questions: list[PackedQuestion]
     ) -> Tensor:
         """The row's [seq, hidden] states and [seq] ids -> every question's logits in ``Question.options`` order,
         concatenated into one 1-D tensor."""
@@ -170,22 +169,14 @@ def check_rendered(rendered: RenderedRequest, request: SystemOneRequest, vocab_s
     flat = [span for question_spans in spans for span in question_spans]
     ok = min(seq_lens, default=0) > 0 and sum(seq_lens) == len(ids) and 0 <= min(ids) and max(ids) < vocab_size
     if ok := ok and len(spans) == len(request.questions) and all(spans):
-        segment, ends = np.repeat(np.arange(len(seq_lens)), seq_lens), [0] + [end for _, end in flat]
-        ok = all(e0 <= s < e <= len(ids) and segment[s] == segment[e - 1] for e0, (s, e) in zip(ends, flat))
+        previous_span_ends = [0] + [end for _, end in flat]
+        ok = all(previous_end <= s < e <= len(ids) for previous_end, (s, e) in zip(previous_span_ends, flat))
     if not ok:
         raise ValueError(
             f"record {request.id!r}: the strategy's rendering breaks the RenderedRequest contract: positive seq_lens "
             f"summing to the {len(ids)} input_ids in [0, {vocab_size}), and per question non-empty read spans, "
-            f"increasing across questions, each inside one segment. Got seq_lens {seq_lens}, read_spans {spans}"
+            f"increasing across questions. Got seq_lens {seq_lens}, read_spans {spans}"
         )
-
-
-def check_records(dataset: Dataset, columns: SystemOneColumnsConfig, rank: int, world_size: int, source, split) -> None:
-    """Parse every ``world_size``-th row from ``rank`` once, so that a malformed record stops the run at startup."""
-    names = [n for n in dict.fromkeys([*columns.model_dump().values(), "__index"]) if n in dataset.column_names]
-    for batch in dataset.select_columns(names).shard(world_size, rank, contiguous=False).iter(batch_size=1024):
-        for values in zip(*batch.values()):
-            parse_record(dict(zip(batch, values)), columns, source, split)
 
 
 class SystemOneSource(HFSource):
@@ -194,10 +185,14 @@ class SystemOneSource(HFSource):
 
     def __init__(self, dataset, strategy, columns, *, name, split, shuffle, seed, seq_len):
         super().__init__(dataset, None, name=name, shuffle=shuffle, seed=seed, seq_len=seq_len)
-        self.strategy, self.system_one_columns, self.split = strategy, columns, split
+        self.strategy, self.columns, self.split = strategy, columns, split
+        # state and questions must exist, as must any column set under another name; the others may be absent
+        for field, column in columns.model_dump().items():
+            if (field in ("state", "questions") or column != field) and column not in dataset.column_names:
+                raise ValueError(f"columns.{field} is {column!r}, but source {name!r} has only {dataset.column_names}")
 
     def _process(self, example: dict) -> Sample | None:
-        request, targets = parse_record(example, self.system_one_columns, self.name, self.split)
+        request, targets = parse_record(example, self.columns, self.name, self.split)
         if all(target is None for target in targets):
             self.logger.warning(f"Skipping record {request.id!r}: none of its questions has a label")
             return None
@@ -208,10 +203,18 @@ class SystemOneSource(HFSource):
             self.logger.warning(f"Skipping record {request.id!r}: {num_tokens} tokens exceed seq_len {self.seq_len}")
             return None
         loss_mask, questions = np.zeros(num_tokens, dtype=bool), []
-        for question, spans, target in zip(request.questions, rendered["read_spans"], targets):
+        for question, question_read_spans, target in zip(request.questions, rendered["read_spans"], targets):
+            # Only for the trainer's count: one token per labelled question; the readout uses all read tokens
             if target is not None:
-                loss_mask[spans[-1][1] - 1] = True
-            questions.append({"type": question.type, "options": question.options, "reads": spans, "target": target})
+                loss_mask[question_read_spans[-1][1] - 1] = True
+            questions.append(
+                {
+                    "type": question.type,
+                    "options": question.options,
+                    "read_spans": question_read_spans,
+                    "target": target,
+                }
+            )
         return {
             "input_ids": np.array(rendered["input_ids"], dtype=np.int64),
             "position_ids": np.concatenate([np.arange(n) for n in rendered["seq_lens"]]),

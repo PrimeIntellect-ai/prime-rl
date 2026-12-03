@@ -60,7 +60,7 @@ class ToyStrategy(SystemOneStrategy):
             read_spans[1] = [(3, 4)]
         return {"input_ids": input_ids, "seq_lens": [3, len(input_ids) - 3], "read_spans": read_spans}
 
-    def option_logits(self, model, hidden_states, input_ids, questions): ...
+    def option_logits(self, model, hidden_states, input_ids, packed_questions): ...
 
 
 STRATEGY = ToyStrategy(None, PretrainedConfig(vocab_size=8))
@@ -71,6 +71,15 @@ def source(rows: list[dict]) -> SystemOneSource:
     return SystemOneSource(dataset, STRATEGY, COLUMNS, name="s", split="train", shuffle=False, seed=0, seq_len=16)
 
 
+def test_source_refuses_missing_columns():
+    dataset = Dataset.from_list([row(label=LABEL)])
+    kwargs = dict(name="s", split="train", shuffle=False, seed=0, seq_len=16)
+    for columns in (SystemOneColumnsConfig(state="ticket"), SystemOneColumnsConfig(label="labels")):
+        with pytest.raises(ValueError, match="but source 's' has only"):
+            SystemOneSource(dataset, STRATEGY, columns, **kwargs)
+    SystemOneSource(dataset.remove_columns(["soft_label", "id"]), STRATEGY, COLUMNS, **kwargs)
+
+
 def test_source_sample():
     sample = source([row(label=LABEL)]).sample(0)
     assert sample["loss_mask"].nonzero()[0].tolist() == [4, 8]
@@ -79,9 +88,9 @@ def test_source_sample():
     assert sample["sample_data"] == {
         "len": 9,
         "questions": [
-            {"type": "noul", "options": ["false", "true"], "reads": [(3, 5)], "target": [0.0, 1.0]},
-            {"type": "choice", "options": ["technical", "billing"], "reads": [(5, 7)], "target": None},
-            {"type": "score", "options": ["0", "1", "2"], "reads": [(7, 9)], "target": [0.0, 0.0, 1.0]},
+            {"type": "noul", "options": ["false", "true"], "read_spans": [(3, 5)], "target": [0.0, 1.0]},
+            {"type": "choice", "options": ["technical", "billing"], "read_spans": [(5, 7)], "target": None},
+            {"type": "score", "options": ["0", "1", "2"], "read_spans": [(7, 9)], "target": [0.0, 0.0, 1.0]},
         ],
     }
     skipped = source([row(), row("long", LABEL), row("skip", LABEL), row(label=LABEL)])
@@ -96,18 +105,18 @@ def test_packing_carries_sample_data():
     assert batch["seq_lens"].tolist() == [3, 6, 3, 8]
     assert [record["len"] for record in batch["sample_data"]] == [9, 9]
     assert batch["loss_mask"][0].nonzero().flatten().tolist() == [4, 8, 13, 17]
-    assert build_inputs(batch["sample_data"]).questions[5].reads == [(16, 18)]
+    assert build_inputs(batch["sample_data"]).packed_questions[5].read_spans == [(16, 18)]
     text = {"input_ids": np.arange(3), "position_ids": np.arange(3), "loss_mask": np.ones(3, dtype=bool)}
     text = {**text, "target_ids": np.arange(3), "seq_lens": [3]}
     assert cat_collate([next(iter(CatDataset([text], seq_len=4, pad_to_multiple_of=1)))])["sample_data"] is None
 
 
 def test_decision_loss():
-    noul = {"type": "noul", "options": ["false", "true"], "reads": [[1, 2]], "target": [0.25, 0.75]}
-    choice = {"type": "choice", "options": ["a", "b", "c"], "reads": [[0, 1], [2, 3]], "target": None}
-    score = {"type": "score", "options": ["0", "1", "2"], "reads": [[4, 5]], "target": [0.5, 0.5, 0.0]}
+    noul = {"type": "noul", "options": ["false", "true"], "read_spans": [[1, 2]], "target": [0.25, 0.75]}
+    choice = {"type": "choice", "options": ["a", "b", "c"], "read_spans": [[0, 1], [2, 3]], "target": None}
+    score = {"type": "score", "options": ["0", "1", "2"], "read_spans": [[4, 5]], "target": [0.5, 0.5, 0.0]}
     inputs = build_inputs([{"len": 4, "questions": [noul]}, {"len": 5, "questions": [choice, score]}])
-    assert [(q.reads, q.record) for q in inputs.questions] == [
+    assert [(q.read_spans, q.record_span) for q in inputs.packed_questions] == [
         ([(1, 2)], (0, 4)),
         ([(4, 5), (6, 7)], (4, 9)),
         ([(8, 9)], (4, 9)),
@@ -121,20 +130,19 @@ def test_decision_loss():
     targets = [torch.tensor([0.25, 0.75]), torch.tensor([0.5, 0.5, 0.0])]
     ce = [-(t * p.log()).sum().item() for p, t in zip(probs, targets)]
     brier = [(p - t).square().sum().item() for p, t in zip(probs, targets)]
-    assert out["ce"].tolist() == pytest.approx(ce) and out["brier"].tolist() == pytest.approx(brier)
     assert out["loss"].dtype == torch.float32 and out["loss"].item() == pytest.approx(sum(ce) + 0.5 * sum(brier))
     assert out["accuracy"].tolist() == [0.0, 1.0]  # a tie of top target options counts as correct
     out["loss"].backward()
     assert logits.grad[2:5].tolist() == [0.0, 0.0, 0.0]  # the unlabelled question
 
 
-def test_hidden_states_fn():
+def test_head_fn():
     model = nn.Module()
     model.model = lambda input_ids, position_ids, **kwargs: SimpleNamespace(last_hidden_state=2 * input_ids[..., None])
     model.lm_head = lambda hidden_states, labels, temperature, support: ("lm_head", hidden_states)
     _patch_model_forward(model)
     input_ids = torch.tensor([[1, 2, 3]])
-    assert model(input_ids=input_ids, hidden_states_fn=lambda hidden: {"loss": hidden.sum()})["loss"].item() == 12
+    assert model(input_ids=input_ids, head_fn=lambda hidden: {"loss": hidden.sum()})["loss"].item() == 12
     name, hidden_states = model(input_ids=input_ids)
     assert name == "lm_head" and hidden_states.flatten().tolist() == [2, 4, 6]
 

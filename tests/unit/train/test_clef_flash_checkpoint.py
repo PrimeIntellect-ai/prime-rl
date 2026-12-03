@@ -58,18 +58,19 @@ def test_a_step_directory_holds_the_stock_config_and_the_joint_head_config_and_s
     [
         ({"data": {"fake": {}}}, "a run without \\[data.system_one\\]"),
         ({"model": {"quantization": {"type": "fp8"}}}, "\\[model.quantization\\]"),
+        ({"model": {"lora": {}}}, "\\[model.lora\\]"),
         ({"model": {"init": {"type": "scratch"}}}, "model.init.type = 'scratch'"),
         ({"tokenizer": {"name": "other"}}, "a tokenizer.name other than model.name"),
+        ({"eval": {"source": [{"name": "rev", "env": {"taskset": {"id": "harbor"}}}]}, "inference": {}}, "\\[eval\\]"),
     ],
 )
 def test_sft_refuses_clef_flash_without_what_it_needs(tmp_path, monkeypatch, config, match):
     tiny.write_release(tmp_path / "release")
-    # The trainer's setup before the model, without a GPU, and with System One's records stood in for
+    # The trainer's setup before the model, without a GPU
     monkeypatch.setattr(sft_train, "setup_torch_distributed", lambda *args, **kwargs: None)
     monkeypatch.setattr(sft_train, "setup_cpu_offload", lambda config: None)
     monkeypatch.setattr(sft_train.monitors, "setup", AsyncMock())
     monkeypatch.setattr(sft_train, "setup_tokenizer", lambda *args: tiny.tokenizer())
-    monkeypatch.setattr(sft_train, "setup_system_one", lambda config, *args: config.data.system_one and object())
     model = {"name": str(tmp_path / "release")} | config.get("model", {})
     config = SFTConfig(**{"data": {"system_one": {}}, **config, "model": model}, output_dir=tmp_path / "run")
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
