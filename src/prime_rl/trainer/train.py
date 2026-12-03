@@ -135,6 +135,8 @@ def train(config: SFTConfig | PretrainConfig):
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
     torch.set_float32_matmul_precision(config.matmul_precision)
+    if config.model.gemm_sm_carveout is not None:
+        torch._C._set_sm_carveout_experimental(config.model.gemm_sm_carveout)
 
     # Resolve ep="auto" to a concrete integer before creating parallel dims
     resolve_ep(config.model)
