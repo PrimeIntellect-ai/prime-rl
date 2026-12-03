@@ -101,7 +101,7 @@ class RunRequest(BaseRequest):
 
 class SaveRequest(BaseRequest):
     """Take a memory checkpoint of every rollout running on the worker, and write each
-    one's restore point to `<dir>/<trace id>.restore`."""
+    running episode's restore point to `<dir>/<episode id>.restore`."""
 
     method: ClassVar[str] = "save"
     dir: str
@@ -111,11 +111,11 @@ class SaveRequest(BaseRequest):
 
 
 class RestoreRef(BaseModel):
-    """A restore file, and the snapshots it continues from: the box's and those of the
-    VMs stopped with it. Whoever holds the reference owns the snapshots and deletes them
-    (`discard`) once nothing restores them."""
+    """An episode's restore file, and the snapshots it continues from: those of its boxes
+    and of the VMs stopped with them. Whoever holds the reference owns the snapshots and
+    deletes them (`discard`) once nothing restores them."""
 
-    trace_id: str
+    episode_id: str
     path: str
     snapshots: list[dict]
 
@@ -124,28 +124,36 @@ class RestoreRef(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _legacy_snapshot(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "snapshot" in data and "snapshots" not in data:
-            data = {**data, "snapshots": [data["snapshot"]]}
-            del data["snapshot"]
+        if isinstance(data, dict):
+            data = _legacy_fields(dict(data))
         return data
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # A pickled reference (`OpenEpisode`) loads without validation.
         fields = state.get("__dict__", {})
-        if "snapshot" in fields and "snapshots" not in fields:
-            fields["snapshots"] = [fields.pop("snapshot")]
+        if "snapshot" in fields or "trace_id" in fields:
+            state["__dict__"] = fields = _legacy_fields(fields)
             state["__pydantic_fields_set__"] = set(fields)
         super().__setstate__(state)
+
+
+def _legacy_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """A reference to one rollout's trace, as a reference to its episode's restore file."""
+    if "snapshot" in fields and "snapshots" not in fields:
+        fields["snapshots"] = [fields.pop("snapshot")]
+    if "trace_id" in fields and "episode_id" not in fields:
+        fields["episode_id"] = fields.pop("trace_id")
+    return fields
 
 
 class SaveResponse(BaseResponse):
     restores: dict[str, RestoreRef] = Field(default_factory=dict)
     """The restore points taken, by the wire ``request_id`` of the run they continue.
-    A running rollout without an entry took none and starts over."""
+    A running episode without an entry took none and starts over."""
     orphans: list[dict] = Field(default_factory=list)
     """Unused snapshots the worker could not delete. The owner retries their cleanup."""
     skipped: list[str] = Field(default_factory=list)
-    """Why a running rollout took no restore point: one reason per such rollout."""
+    """Why a running episode took no restore point: one reason per such episode."""
 
 
 class ReleaseRequest(BaseRequest):

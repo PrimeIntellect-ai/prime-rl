@@ -134,6 +134,9 @@ class OpenEpisode:
     owned: bool = True
     """Whether this run deletes the restore point's snapshots. False for one taken over
     from another run's checkpoint (``resume.dir``), which that run still owns."""
+    foreign: frozenset[str] = frozenset()
+    """Ids of the restore point's snapshots that another run owns: a point taken in this
+    run can still continue a call from a snapshot of the checkpoint it resumed from."""
 
 
 @dataclass
