@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, dump_resolved_config
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import (
     CostLengthPenaltyConfig,
@@ -44,7 +44,7 @@ from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSec
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
-from prime_rl.utils.config import MODES, check_mode, cli, dump_resolved_config
+from prime_rl.utils.config import MODES, check_mode, cli
 
 # All config config classes
 CONFIG_CLASSES = [
@@ -240,6 +240,15 @@ def test_config_package_follows_its_rules():
     del components_per_entry["__init__"]
     empty = sorted(entry for entry, component_configs in components_per_entry.items() if not component_configs)
     assert not empty, f"components/ entries without a component config: {empty}"
+
+
+def test_config_utils_hold_no_config_logic():
+    """Enforce rule 6 in packages/prime-rl-configs/README.md#package-layout."""
+    for path in sorted((CONFIGS_DIR.parent / "utils").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            module = node.module if isinstance(node, ast.ImportFrom) else None
+            names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [module or ""]
+            assert not any(name.startswith("prime_rl.configs") for name in names), f"{path.name} imports {names}"
 
 
 class NestedConfig(BaseConfig):

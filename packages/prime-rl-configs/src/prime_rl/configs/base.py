@@ -1,11 +1,26 @@
+import os
+from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
 from pydantic_config import BaseConfig
 
-from prime_rl.utils.config import dump_resolved_config
-
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def default_output_dir() -> Path:
+    """Default output directory: ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
+    return Path(os.environ.get("PRL_OUTPUT_DIR", "outputs"))
+
+
+def dump_resolved_config(config: BaseModel) -> dict:
+    """Dump a resolved config for a machine-written JSON artifact.
+
+    Resolved configs are written as JSON, not TOML: JSON keeps nulls, so explicit None
+    overrides (e.g. ``--trainer.optim.max-norm None``) round-trip exactly on re-parse.
+    Hand-written configs stay TOML (sparse, commented); the format split is the marker.
+    """
+    return config.model_dump(mode="json")
 
 
 class ComponentConfig(BaseConfig):

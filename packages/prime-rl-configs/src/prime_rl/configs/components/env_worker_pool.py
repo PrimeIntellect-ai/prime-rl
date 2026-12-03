@@ -5,9 +5,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, default_output_dir, dump_resolved_config
 from prime_rl.configs.blocks.log import LogConfig
-from prime_rl.utils.config import default_output_dir, dump_resolved_config
 
 if TYPE_CHECKING:
     from prime_rl.configs.components.orchestrator.sources import EnvConfig

@@ -11,8 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.base import BaseConfig
-from prime_rl.utils.config import dump_resolved_config
+from prime_rl.configs.base import BaseConfig, dump_resolved_config
 from prime_rl.utils.logger import get_logger
 
 

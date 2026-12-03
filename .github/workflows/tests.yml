@@ -84,9 +84,9 @@ jobs:
           from prime_rl.configs.entrypoints.inference import InferenceConfig
           from prime_rl.configs.entrypoints.rl import RLConfig
           from prime_rl.configs.entrypoints.sft import SFTConfig
-          from prime_rl.configs.base import BaseConfig
-          from prime_rl.utils.config import find_package_resource, rgetattr, rsetattr
-          from prime_rl.utils.validation import propagate_shared_fields
+          from prime_rl.configs.base import BaseConfig, default_output_dir, dump_resolved_config
+          from prime_rl.configs.entrypoints.rl import propagate_shared_fields
+          from prime_rl.utils.config import find_package_resource
 
           # `verifiers` (+ its `datasets` dep) is a declared slim dep: the v1 config types
           # (EnvConfig, Task, ...) extend verifiers.v1, which is pure-pydantic and pulls no

@@ -3,12 +3,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import require_admin_token
 from prime_rl.utils.admin_token import admin_token_digest
-from prime_rl.utils.config import dump_resolved_config
 
 
 @pytest.fixture

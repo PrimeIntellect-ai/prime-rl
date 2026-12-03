@@ -53,3 +53,22 @@ class PolicyClientConfig(VLLMClientConfig):
 
     dynamo: DynamoConfig | None = None
     """Dynamo RL worker-discovery configuration."""
+
+
+def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
+    """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
+    if roles is None:
+        return [None] * num_clients
+    if len(roles) == num_clients:
+        return list(roles)
+    if num_clients > 0 and len(roles) % num_clients == 0:
+        stride = len(roles) // num_clients
+        collapsed: list[str | None] = []
+        for start in range(0, len(roles), stride):
+            chunk = roles[start : start + stride]
+            if not all(role == chunk[0] for role in chunk):
+                break
+            collapsed.append(chunk[0])
+        else:
+            return collapsed
+    raise ValueError(f"Got {len(roles)} inference metric role(s) for {num_clients} admin client(s)")

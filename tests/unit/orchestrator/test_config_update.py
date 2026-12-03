@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig, OrchestratorConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -11,7 +12,7 @@ from prime_rl.orchestrator.ckpt import CheckpointManager
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.types import Progress
-from prime_rl.utils.config import cli, dump_resolved_config
+from prime_rl.utils.config import cli
 from prime_rl.utils.diff import merge_resumed_config
 
 

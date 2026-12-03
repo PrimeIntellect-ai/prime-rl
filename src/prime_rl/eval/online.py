@@ -17,12 +17,13 @@ import json
 import os
 
 from prime_rl import monitors
+from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
-from prime_rl.utils.config import cli, dump_resolved_config
+from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
 from prime_rl.utils.process import set_proc_title

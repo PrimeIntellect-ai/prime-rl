@@ -5,7 +5,7 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.base import BaseConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
 from prime_rl.configs.blocks.model import TokenizerConfig
@@ -24,7 +24,6 @@ from prime_rl.configs.components.trainer.optim import (
     SchedulerConfig,
     validate_scheduler,
 )
-from prime_rl.utils.config import default_output_dir
 
 
 class BaseTrainerConfig(BaseConfig):
