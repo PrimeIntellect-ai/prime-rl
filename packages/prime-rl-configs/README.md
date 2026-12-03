@@ -93,7 +93,7 @@ Follow these rules when you add or move a field:
 4. A field that a launcher always fills is not public. Do not keep it on the section and reject user values: put it on the component config.
 5. One builder makes each component config from its section and the filled fields (e.g. `RLConfig.trainer_config()`, `InferenceSection.engine_config(role=...)`, `SupervisedConfig.online_eval_config()`). `components()` calls the builders. Each entrypoint calls `components()` when it validates, so a config that resolves can always launch. A launcher dumps each component whole, with no excludes.
 6. A shared top-level field (e.g. `[model]`, `max_steps`, `[ckpt]`) fills the component fields that the user leaves unset. A different explicit value on a component is an error.
-7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. `ResumeCleanupConfig` and `ModelExpressServerConfig` ignore unknown keys, because they read the JSON of another component.
+7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. `ModelExpressServerConfig` ignores unknown keys, because it reads the JSON of another component.
 8. A renamed or removed field fails as an unknown key. Do not add aliases or import shims.
 
 `import prime_rl` on its own succeeds but is empty — it's a [PEP 420](https://peps.python.org/pep-0420/) namespace package with no top-level attributes. Always import a submodule.
