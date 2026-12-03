@@ -324,6 +324,7 @@ class FakeEnv:
 
 def dispatcher(env: FakeEnv) -> Dispatcher:
     d = Dispatcher.__new__(Dispatcher)
+    d.foreign = set()
     d.train_envs = SimpleNamespace(get=lambda name: env)
     d.eval_envs = None
     d.train_scheduling_disabled = False
@@ -517,7 +518,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
             events.append("release")
 
     o.train_envs = [Env()]
-    o.dispatcher = SimpleNamespace(inflight_train_count=1)
+    o.dispatcher = SimpleNamespace(inflight_train_count=1, foreign=set())
     ledger = SimpleNamespace(record=lambda step, snapshots: events.append(("record", step)), orphan=lambda _: None)
     o.ckpt_manager = SimpleNamespace(
         get_ckpt_path=lambda step: tmp_path / f"step_{step}",
