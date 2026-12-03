@@ -4,6 +4,7 @@ from typing import Any, Literal, TypeAlias
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import (
+    ComponentConfig,
     EntrypointConfig,
     Placement,
     build_component_config,
@@ -290,8 +291,8 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         self.components()
         return self
 
-    def components(self) -> dict[str, Any]:
-        components: dict[str, Any] = dict(self.engine_configs(self.weight_broadcast.type))
+    def components(self) -> dict[str, ComponentConfig]:
+        components: dict[str, ComponentConfig] = dict(self.engine_configs(self.weight_broadcast.type))
         router = self.router_config()
         if router is not None:
             components["router"] = router
