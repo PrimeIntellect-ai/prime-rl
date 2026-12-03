@@ -45,6 +45,8 @@ from prime_rl.utils.validation import propagate_shared_fields
 
 
 class SharedLogConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared log config, propagated to trainer, orchestrator, and inference."""
+
     level: str | None = None
     """Log level for trainer, orchestrator, and inference. When unset, each sub-config's own log level applies (defaults to ``$PRIME_LOG_LEVEL`` if set, else ``info``)."""
 
@@ -53,6 +55,8 @@ class SharedLogConfig(BaseConfig):
 
 
 class SharedWandbConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared W&B config. Trainer and orchestrator log to one W&B run."""
+
     project: str | None = "prime-rl"
     """W&B project."""
 
@@ -83,6 +87,8 @@ class SharedMonitorsConfig(BaseConfig):
 
 
 class SharedCheckpointConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared checkpoint config, propagated to trainer and orchestrator."""
+
     output_dir: Path | None = None
     """Override directory for checkpoints and weights. When set, checkpoints and weight snapshots are written here instead of under the trainer ``output_dir``."""
 
@@ -109,6 +115,8 @@ class SharedCheckpointConfig(BaseConfig):
 
 
 class SharedModelConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared model config, propagated to trainer, orchestrator, and inference."""
+
     name: str = "Qwen/Qwen3-0.6B"
     """HF model name or local path."""
 
@@ -120,6 +128,8 @@ class SharedModelConfig(BaseConfig):
 
 
 class RLSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+    """Run the trainer, the orchestrator, and inference on one node."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         total = self.num_train_gpus + self.num_infer_gpus
@@ -132,6 +142,8 @@ class RLSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
 
 
 class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+    """Run the trainer and inference on separate nodes as one SLURM job."""
+
     num_infer_nodes: int | None = Field(None, ge=0)
     """Inference nodes per replica. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
@@ -156,13 +168,18 @@ RLDeploymentConfig: TypeAlias = Annotated[
 
 
 class RLConfig(EntrypointConfig):
+    """Reinforcement learning: the trainer, the orchestrator, and an optional launcher-managed inference
+    server."""
+
     mode: Literal["rl"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run rl`` accepts only
     "rl" (or no mode)."""
 
     trainer: TrainerSection
+    """The trainer: model, optimizer, and loss."""
 
     orchestrator: OrchestratorSection
+    """The orchestrator: envs, sampling, and the rollouts it sends to the trainer."""
 
     inference: InferenceSection | None = None
     """Inference server configuration. If None, the rl entrypoint will not start an inference server (useful for manually started servers)."""

@@ -24,6 +24,8 @@ from prime_rl.utils.diff import Live
 
 
 class OrchestratorModelConfig(BaseModelConfig):
+    """The model being trained, plus the client of its live inference deployment."""
+
     client: PolicyClientConfig = Field(default_factory=PolicyClientConfig)
     """Client of the live deployment (``[orchestrator.model.client]``)."""
 
@@ -40,7 +42,7 @@ class ConcurrencyConfig(BaseConfig):
     """Minimum number of in-flight episodes. Set ``min_inflight = max_inflight`` to recover fixed concurrency."""
 
     max_inflight: Annotated[int | None, Live()] = Field(None, ge=1)
-    """Maximum number of in-flight episodes. None (the default) leaves the cap to the controller. Set it to bound other external resources the episodes hold (e.g. sandboxes)."""
+    """Maximum number of in-flight episodes. None leaves the cap to the controller. Set it to bound other external resources the episodes hold (e.g. sandboxes)."""
 
     @model_validator(mode="after")
     def validate_bounds(self):
@@ -58,11 +60,15 @@ TRAIN_TOP_K_DEFAULT = 10000
 
 
 class OrchestratorControlConfig(ControlConfig):
+    """Control API of the orchestrator."""
+
     port: int = Field(8041, ge=1, le=65535)
     """Port the control API listens on, next to the trainer's 8040 on a single node."""
 
 
 class SpeculativeDecodingConfig(BaseConfig):
+    """Draft model for speculative decoding on the policy engines."""
+
     draft: Annotated[Path, Live()]
     """Draft checkpoint the inference engines serve; at launch, the one they started with. A live update
     loads the new draft on every engine at the next policy weight sync. It must keep the served draft's
@@ -79,12 +85,14 @@ class OrchestratorSection(BaseConfig):
     ``"policy"``."""
 
     train: TrainConfig = TrainConfig()
+    """Training sources and the defaults they inherit (``[orchestrator.train]``)."""
 
     tokenizer: TokenizerConfig = TokenizerConfig()
+    """Tokenizer. An unset ``name`` or ``trust_remote_code`` takes the value of ``model``."""
 
     renderer: RendererConfig = AutoRendererConfig()
     """Typed renderer config (``renderers.RendererConfig`` discriminated union), required —
-    training is renderer-only. Defaults to ``"auto"``, which resolves from
+    training is renderer-only. ``"auto"`` resolves from
     ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``. RL/OPD roll out through the renderer
     client; SFT uses it to backfill tokens for its chat-completions teacher."""
 
@@ -92,6 +100,7 @@ class OrchestratorSection(BaseConfig):
     """Evaluation configuration."""
 
     log: PeriodicLogConfig = PeriodicLogConfig()
+    """Logging of the orchestrator process."""
 
     env_vars: EnvVars = {}
     """Extra environment variables for the orchestrator process(es). Merged on top of the launcher defaults."""

@@ -18,13 +18,17 @@ from prime_rl.configs.components.trainer.optim import (
 
 
 class PretrainAdamWConfig(AdamWConfig):
+    """AdamW optimizer, with a peak learning rate for pretraining."""
+
     lr: float = Field(1e-3, ge=0)
-    """Peak learning rate. Defaults to PyTorch's AdamW default."""
+    """Peak learning rate."""
 
 
 class PretrainMuonConfig(MuonConfig):
+    """Muon optimizer, with a peak learning rate for pretraining."""
+
     lr: float = Field(1e-3, ge=0)
-    """Peak learning rate. Defaults to 1e-3, as for AdamW."""
+    """Peak learning rate."""
 
 
 PretrainOptimizerConfig: TypeAlias = Annotated[
@@ -33,9 +37,10 @@ PretrainOptimizerConfig: TypeAlias = Annotated[
 
 
 class PretrainLinearSchedulerConfig(LinearSchedulerConfig):
+    """Linear warmup to ``optim.lr``, a constant phase, then a linear decay to ``min_lr`` (WSD)."""
+
     decay_steps: int = Field(0, ge=0)
-    """Steps to decay the learning rate during the final portion of training. Defaults to 0: a decay needs
-    ``max_steps``."""
+    """Steps to decay the learning rate during the final portion of training. A decay needs ``max_steps``."""
 
 
 PretrainSchedulerConfig: TypeAlias = Annotated[
@@ -44,7 +49,10 @@ PretrainSchedulerConfig: TypeAlias = Annotated[
 
 
 class PretrainModelConfig(TrainerModelConfig):
+    """The model to pretrain, its parallelism, precision and kernels."""
+
     init: InitConfig = ScratchInit()
+    """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
 
 
 class PretrainTrainerSection(SupervisedTrainerSection):
@@ -52,17 +60,20 @@ class PretrainTrainerSection(SupervisedTrainerSection):
     shards, with the weights initialized from scratch by default."""
 
     model: PretrainModelConfig = PretrainModelConfig()
+    """The model to train, its parallelism, precision and kernels."""
 
     data: PretrainDataConfig
+    """Training shards and their batching."""
 
     val: ValConfig | None = None
     """Validation on held-out document sets. If None, no validation runs."""
 
     optim: PretrainOptimizerConfig = PretrainAdamWConfig()
+    """Optimizer."""
 
     scheduler: PretrainSchedulerConfig = PretrainLinearSchedulerConfig()
-    """Learning rate schedule. Defaults to a linear warmup over 10 steps, then constant: from a random init, Adam's
-    first updates at the full learning rate are unstable."""
+    """Learning rate schedule. From a random init, Adam's first updates at the full learning rate are unstable, so
+    warm up first."""
 
     @model_validator(mode="after")
     def validate_repetitions(self):

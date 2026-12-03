@@ -2,11 +2,15 @@ from prime_rl.configs.base import BaseConfig
 
 
 class VLMConfig(BaseConfig):
+    """Vision-language model support."""
+
     freeze_vision_encoder: bool = True
     """Freeze the vision encoder parameters during training."""
 
 
 class BaseModelConfig(BaseConfig):
+    """The model a process loads."""
+
     name: str = "Qwen/Qwen3-0.6B"
     """HF model name or local path."""
 
@@ -15,6 +19,8 @@ class BaseModelConfig(BaseConfig):
 
 
 class TokenizerConfig(BaseConfig):
+    """The tokenizer and chat template a process uses."""
+
     name: str | None = None
     """Tokenizer name or path. If None, the model's default tokenizer is used."""
 

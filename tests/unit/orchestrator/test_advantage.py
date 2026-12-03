@@ -5,14 +5,16 @@ import pytest
 import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import (
-    CostLengthPenaltyConfig,
     DebugAlgoConfig,
     GRPOAlgoConfig,
     HierarchicalGRPOAlgoConfig,
-    LinearLengthPenaltyConfig,
-    LinearSubagentLengthPenaltyConfig,
     MaxRLAlgoConfig,
     RAEAlgoConfig,
+)
+from prime_rl.configs.blocks.length_penalty import (
+    CostLengthPenaltyConfig,
+    LinearLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm

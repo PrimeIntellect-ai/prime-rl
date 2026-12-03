@@ -12,8 +12,10 @@ from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_p
 
 
 class ServerConfig(BaseConfig):
+    """API server of an inference engine."""
+
     host: str | None = None
-    """Host to bind to."""
+    """Host to bind to (None = vLLM's default)."""
 
     port: int = 8000
     """Port to bind to."""
@@ -61,10 +63,10 @@ class VllmConfig(BaseConfig):
     """Chat template — a Jinja2 template string or path to a template file. If None, uses the model's default."""
 
     tool_call_parser: str | None = "auto"
-    """Tool-call parser. Set to ``"auto"`` (default) to detect from the tokenizer name, then the model name, or ``None`` to disable."""
+    """Tool-call parser. Set to ``"auto"`` to detect from the tokenizer name, then the model name, or ``None`` to disable."""
 
     reasoning_parser: str | None = "auto"
-    """Parser for extracting reasoning content from model outputs. Set to ``"auto"`` (default) to detect from the tokenizer name, then the model name, or ``None`` to disable."""
+    """Parser for extracting reasoning content from model outputs. Set to ``"auto"`` to detect from the tokenizer name, then the model name, or ``None`` to disable."""
 
     rope_scaling: dict[str, Any] | str | None = None
     """RoPE scaling configuration as a dict (e.g. ``{rope_type="yarn", factor=4.0, original_max_position_embeddings=32768}``)."""
@@ -76,7 +78,7 @@ class VllmConfig(BaseConfig):
     """Data parallel size."""
 
     data_parallel_size_local: int | None = Field(None, ge=1)
-    """Data parallel replicas to run on this node."""
+    """Data parallel replicas to run on this node (None = all ``data_parallel_size`` replicas)."""
 
     data_parallel_rpc_port: int = Field(13345, ge=1, le=65535)
     """RPC port for data parallel communication."""
@@ -88,7 +90,7 @@ class VllmConfig(BaseConfig):
     """GPU memory utilization."""
 
     enable_prefix_caching: bool | None = None
-    """Enable prefix caching."""
+    """Enable prefix caching (None = vLLM's default). KV cache offload turns it on when unset."""
 
     quantization: QuantizationType | None = None
     """Online inference quantization method. If None, vLLM infers it from the checkpoint. ``"online"`` takes the
@@ -98,10 +100,11 @@ class VllmConfig(BaseConfig):
     """Enable LoRA."""
 
     max_lora_rank: int | None = None
-    """Maximum LoRA rank. Rounded up to the nearest value vLLM accepts."""
+    """Maximum LoRA rank. Rounded up to the nearest value vLLM accepts. If None, the ``rl`` and ``sft``
+    entrypoints set the trainer's LoRA rank."""
 
     lora_target_modules: list[str] | None = None
-    """LoRA target modules."""
+    """LoRA target modules (None = vLLM's default)."""
 
     enable_expert_parallel: bool = False
     """Enable expert parallelism for MoE models."""

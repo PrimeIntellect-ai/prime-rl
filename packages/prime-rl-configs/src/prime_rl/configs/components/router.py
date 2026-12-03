@@ -31,7 +31,7 @@ class VllmRouterConfig(BaseConfig):
     """Maximum lifetime of a routed request, including streamed completions."""
 
     policy: str = "sticky_least_loaded"
-    """Routing policy. Defaults to session-affine least-loaded routing; alternatives include ``consistent_hash`` and ``round_robin``."""
+    """Routing policy. ``sticky_least_loaded`` is session-affine least-loaded routing; alternatives include ``consistent_hash`` and ``round_robin``."""
 
     pd_turn_retries: int = Field(2, ge=0)
     """Disaggregated P/D only: how often the router reruns a turn whose prefill or decode request failed with a connection error (``--pd-turn-retries``). A retry runs a fresh prefill and then decode, without the previous turn's decode KV. 0 returns the first error to the client."""
@@ -46,7 +46,7 @@ class LlmdRouterConfig(BaseConfig):
         "prefix-cache-scorer": 3.0,
         "active-request-scorer": 2.0,
     }
-    """EPP scorer name → weight, applied to every routing profile (before the per-profile P/D overrides). Defaults to prefix-cache affinity plus in-flight (active-request) load balancing. Unknown scorer names are rejected."""
+    """EPP scorer name → weight, applied to every routing profile (before the per-profile P/D overrides). Unknown scorer names are rejected."""
 
     prefill_scorer_overrides: dict[str, float] = {
         "queue-scorer": 2.0,
@@ -55,7 +55,7 @@ class LlmdRouterConfig(BaseConfig):
     """P/D only: scorer → weight merged onto ``scorers`` for the prefill profile (a per-profile weight overrides the base)."""
 
     decode_scorer_overrides: dict[str, float] = {}
-    """P/D only: scorer → weight merged onto ``scorers`` for the decode profile (a per-profile weight overrides the base); empty by default."""
+    """P/D only: scorer → weight merged onto ``scorers`` for the decode profile (a per-profile weight overrides the base)."""
 
     non_cached_tokens: int = 16
     """P/D only: requests with fewer than this many non-cached prompt tokens skip remote prefill and run decode-only."""
@@ -92,6 +92,7 @@ class RouterConfig(ComponentConfig):
     the SLURM templates start it."""
 
     router: VllmRouterConfig = VllmRouterConfig()
+    """Settings of the vllm-router backend."""
 
     host: str = "0.0.0.0"
     """Host the router binds."""
@@ -116,3 +117,4 @@ class RouterConfig(ComponentConfig):
     bidirectional KV transfer."""
 
     prometheus_port: int | None = Field(None, ge=1, le=65535)
+    """Port of the router's Prometheus metrics endpoint (None = the vllm-router default)."""

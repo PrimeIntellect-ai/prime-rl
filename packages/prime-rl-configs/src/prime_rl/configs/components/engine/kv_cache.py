@@ -7,16 +7,22 @@ from prime_rl.configs.base import BaseConfig
 
 
 class CPUOffloadTier(BaseConfig):
+    """CPU/DRAM tier of KV cache offload."""
+
     num_bytes: int = Field(..., ge=0)
     """CPU/DRAM offload capacity. For the ``native`` backend this is vLLM's aggregate ``cpu_bytes_to_use`` (scaled across workers internally; must be positive). For the ``mooncake`` backend this is the per-node store client's DRAM segment (``-global_segment_size``); 0 connects the node to the shared pool without contributing storage."""
 
 
 class DiskOffloadTier(BaseConfig):
+    """Disk tier of KV cache offload, behind the CPU tier."""
+
     path: Path
     """Filesystem root for the disk tier. For ``native`` this is the ``fs`` secondary tier's ``root_dir``; for ``mooncake`` it is the store client's ``MOONCAKE_OFFLOAD_FILE_STORAGE_PATH``. Capacity is bounded by the filesystem at ``path`` (neither backend enforces a byte quota)."""
 
 
 class BaseKVCacheOffloadConfig(BaseConfig):
+    """KV cache offload tiers that every offload backend has."""
+
     cpu: CPUOffloadTier | None = None
     """CPU/DRAM offload tier. Always required — disk-only offload is not supported."""
 
@@ -34,8 +40,9 @@ class BaseKVCacheOffloadConfig(BaseConfig):
 
 
 class NativeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
-    type: Literal["native"] = "native"
     """vLLM-native offloading. cpu-only uses ``OffloadingConnector`` + ``CPUOffloadingSpec``; cpu+disk uses ``TieringOffloadingSpec`` (CPU primary tier + ``fs`` disk secondary). Fully self-contained — no external processes."""
+
+    type: Literal["native"] = "native"
 
     @model_validator(mode="after")
     def positive_cpu_capacity(self):
@@ -57,8 +64,9 @@ class NativeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
 
 
 class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
-    type: Literal["mooncake"] = "mooncake"
     """Mooncake distributed store offloading (SLURM only). One ``mooncake_master`` + metadata server runs on the head inference node; every node runs a ``mooncake_client`` contributing its segment to the single shared pool, so prefixes cached on any node are reusable by all. The cpu tier sizes each node's DRAM segment; the optional disk tier adds an SSD tier."""
+
+    type: Literal["mooncake"] = "mooncake"
 
     device_name: str = ""
     """RDMA device name(s) for the store (empty = auto-detect)."""

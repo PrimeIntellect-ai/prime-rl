@@ -6,6 +6,9 @@ from prime_rl.configs.base import BaseConfig
 
 
 class IPOLossConfig(BaseConfig):
+    """IPO loss: policy gradient with a capped importance ratio. A symmetric trust region masks tokens whose
+    probability moved more than ``eps``."""
+
     type: Literal["ipo"] = "ipo"
     eps: float = Field(0.3, ge=0)
     """Maximum absolute probability change before a token is masked."""
@@ -18,6 +21,9 @@ class IPOLossConfig(BaseConfig):
 
 
 class IcePopLossConfig(BaseConfig):
+    """IcePop loss: policy gradient that masks tokens whose trainer-to-inference probability ratio is outside
+    ``[ratio_low, ratio_high]``."""
+
     type: Literal["icepop"] = "icepop"
 
     ratio_low: float = Field(0.2, gt=0)
@@ -45,6 +51,8 @@ class IcePopLossConfig(BaseConfig):
 
 
 class CustomLossConfig(BaseConfig):
+    """Custom loss: the function at ``import_path``, called as ``fn(inputs, **kwargs)``."""
+
     type: Literal["custom"] = "custom"
 
     import_path: str

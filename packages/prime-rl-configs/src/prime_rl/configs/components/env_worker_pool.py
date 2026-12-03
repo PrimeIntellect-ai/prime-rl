@@ -51,7 +51,7 @@ class ServeConfig(BaseConfig):
     episode bound."""
 
     pool: PoolConfig = Field(default_factory=ElasticPoolConfig)
-    """Worker-pool sizing. `elastic` (default) starts at one worker and scales up on
+    """Worker-pool sizing. `elastic` starts at one worker and scales up on
     demand; `static` pre-spawns a fixed `num_workers`."""
     address: str | None = None
     """ZMQ address the pool's broker binds (and clients connect to). None binds an
@@ -87,6 +87,7 @@ class EnvWorkerPoolConfig(ComponentConfig):
     on the node. Set by the ``rl`` launcher for ``rollout_transport.retain``."""
 
     log: LogConfig = LogConfig()
+    """Logging of the env worker pool process."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The only directory under which the pool writes checkpoint files. The launchers set it to the run's checkpoint directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""

@@ -35,16 +35,22 @@ class BaseTrainerConfig(BaseConfig):
     auto_weight_decay: ClassVar[float]
 
     model: TrainerModelConfig = TrainerModelConfig()
+    """The model to train, its parallelism, precision and kernels."""
 
     tokenizer: TokenizerConfig = TokenizerConfig()
+    """Tokenizer. Unset ``name`` and ``trust_remote_code`` take their values from ``model``."""
 
     optim: OptimizerConfig = AdamWConfig()
+    """Optimizer."""
 
     scheduler: SchedulerConfig = ConstantSchedulerConfig()
+    """Learning rate schedule."""
 
     ckpt: TrainerCheckpointConfig | None = None
+    """Checkpointing. If None, the run saves no checkpoints."""
 
     log: TrainerLogConfig = TrainerLogConfig()
+    """Logging."""
 
     matmul_precision: Literal["highest", "high", "medium"] = "high"
     """Precision for float32 matrix multiplications. ``highest`` is full FP32 (required on ROCm/AMD GPUs to avoid catastrophic precision loss in softmax over large vocabularies). ``high`` enables TF32 on NVIDIA GPUs for a speedup with minor precision tradeoff. See ``torch.set_float32_matmul_precision``."""
@@ -53,19 +59,19 @@ class BaseTrainerConfig(BaseConfig):
     """Maximum number of training steps. If None, runs indefinitely."""
 
     memory_profiler_path: Path | None = None
-    """Path to write the memory profile to."""
+    """Path to write the memory profile to. If None, does not profile memory."""
 
     gc: GCConfig | None = GCConfig()
     """Garbage collection config. Disables automatic GC and runs deterministic collections every N steps to avoid stragglers. Set to null to use Python's default GC behavior."""
 
     trace_path: Path | None = None
-    """Path to write the PyTorch profiler trace to."""
+    """Path to write the PyTorch profiler trace to. If None, does not trace."""
 
     dist_timeout_seconds: int = 900
     """Timeout in seconds for torch distributed ops: a hung collective (e.g. a dead rank) fails the run after this long."""
 
     heartbeat: HeartbeatConfig | None = None
-    """BetterStack heartbeat configuration for monitoring training progress."""
+    """BetterStack heartbeat configuration for monitoring training progress. If None, sends no heartbeats."""
 
     control: ControlConfig | None = None
     """Serve the run control API on the master rank (pause or checkpoint the run
@@ -141,8 +147,10 @@ class SupervisedTrainerSection(BaseTrainerConfig):
     # Standard L2 regularization for supervised training.
     auto_weight_decay = 0.01
     data: BaseDataConfig
+    """Training data and its batching."""
 
     log: SupervisedLogConfig = SupervisedLogConfig()
+    """Logging."""
 
     val: BaseValConfig | ValConfig | None = None
     """Validation configuration. If None, no validation runs."""

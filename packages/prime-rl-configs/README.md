@@ -33,7 +33,7 @@ prime_rl/configs/
     engine/        __init__: EngineSection, EngineConfig · vllm · kv_cache · deployment
     router.py  env_worker_pool.py  online_eval.py  modelexpress_server.py
   blocks/          the blocks that several modules use: weight_broadcast, deployment, slurm, monitors, log, client,
-                   run, ckpt, model, algorithm, transport
+                   run, ckpt, model, algorithm, length_penalty, transport
 ```
 
 To find a field, follow its TOML path. `[trainer.optim]` is in `components/trainer/optim.py`. `[orchestrator.train.source]` is in `components/orchestrator/sources.py`. A top-level table that several entrypoints share, such as `[weight_broadcast]` or `[slurm]`, is in `blocks/`. A table that one entrypoint owns, such as the rl `[deployment]`, is in that entrypoint's module.
@@ -44,6 +44,15 @@ To find a field, follow its TOML path. `[trainer.optim]` is in `components/train
 2. Each class name is unique in the package. Prefix a name with its component when two components need the same concept (`TrainerModelConfig`, `OrchestratorModelConfig`).
 3. Imports go one way: `entrypoints` → `components` → `blocks` → `base`. A block never imports a component, and a component never imports an entrypoint.
 4. A module stays under about 400 lines. Split a larger module along its TOML sub-tables. `entrypoints/rl.py` is the one exception, because `RLConfig` wires every rl component.
+5. Each config class and each field has a docstring. A class docstring says what the block configures. A field docstring says what the field controls, and what `None` or a sentinel such as `"auto"` means. Do not repeat the type, the default or the bounds: `--help` shows them from the annotation. A `type` discriminator needs no docstring, because its class docstring describes the variant.
+
+   ```python
+   class TimeoutConfig(BaseConfig):
+       """Time limits for one rollout."""
+
+       setup: float | None = Field(None, gt=0)
+       """Seconds for task setup (None = no limit)."""
+   ```
 
 ## Config rules
 

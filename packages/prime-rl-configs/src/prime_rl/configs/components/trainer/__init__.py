@@ -24,6 +24,7 @@ class TrainerSection(BaseTrainerConfig):
     auto_weight_decay = 0.0
 
     data: DataLoaderConfig = DataLoaderConfig()
+    """How the trainer loads the micro batches of each step."""
 
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""

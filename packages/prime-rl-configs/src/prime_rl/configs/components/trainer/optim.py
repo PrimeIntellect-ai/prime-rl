@@ -6,6 +6,8 @@ from prime_rl.configs.base import BaseConfig
 
 
 class ConstantSchedulerConfig(BaseConfig):
+    """Constant learning rate at ``optim.lr``."""
+
     type: Literal["constant"] = "constant"
 
     start_step: int = Field(0, ge=0)
@@ -13,6 +15,8 @@ class ConstantSchedulerConfig(BaseConfig):
 
 
 class LinearSchedulerConfig(BaseConfig):
+    """Linear warmup to ``optim.lr``, a constant phase, then a linear decay to ``min_lr`` (WSD)."""
+
     type: Literal["linear"] = "linear"
 
     warmup_steps: int = Field(10, ge=0)
@@ -31,6 +35,8 @@ class LinearSchedulerConfig(BaseConfig):
 
 
 class CosineSchedulerConfig(BaseConfig):
+    """Linear warmup to ``optim.lr``, then a cosine decay to ``min_lr`` at ``max_steps``."""
+
     type: Literal["cosine"] = "cosine"
 
     warmup_steps: int = Field(10, ge=0)
@@ -82,17 +88,21 @@ def validate_scheduler(scheduler: SchedulerConfig, max_steps: int | None) -> Non
 
 
 class BaseOptimizerConfig(BaseConfig):
+    """Fields shared by all optimizers."""
+
     lr: float = Field(1e-6, ge=0)
     """Peak learning rate."""
 
     weight_decay: Annotated[float, Field(ge=0)] | Literal["auto"] = "auto"
-    """L2 weight-decay coefficient. ``"auto"`` (default) resolves to ``0.0`` for RL and ``0.01`` for SFT."""
+    """L2 weight-decay coefficient. ``"auto"`` resolves to ``0.0`` for RL and ``0.01`` for SFT and pretraining."""
 
     max_norm: float | None = Field(1.0, ge=0)
     """Maximum gradient norm to clip to. If None, gradient clipping is disabled."""
 
 
 class AdamWConfig(BaseOptimizerConfig):
+    """AdamW optimizer."""
+
     type: Literal["adamw"] = "adamw"
 
     betas1: float = Field(0.9, ge=0)
@@ -106,6 +116,8 @@ class AdamWConfig(BaseOptimizerConfig):
 
 
 class MuonConfig(BaseOptimizerConfig):
+    """Muon on the weight matrices and an AdamW sub-optimizer on the other params."""
+
     type: Literal["muon"] = "muon"
 
     mu: float = Field(0.95, ge=0)
@@ -131,6 +143,8 @@ class MuonConfig(BaseOptimizerConfig):
 
 
 class SignSGDConfig(BaseOptimizerConfig):
+    """SignSGD: steps each param by the sign of its gradient. Keeps no optimizer state."""
+
     type: Literal["sign_sgd"] = "sign_sgd"
 
 

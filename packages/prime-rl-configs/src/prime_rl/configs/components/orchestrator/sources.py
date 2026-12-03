@@ -86,11 +86,13 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
 
 
 class TrainSourceConfig(EnvConfig):
+    """One training source: an environment plus its sampling, group size, algorithm and curriculum."""
+
     sampling: TrainSamplingConfig = TrainSamplingConfig()
     """Per-env sampling overrides. Unset fields inherit from the group-level train sampling config."""
 
     ratio: Annotated[float, Live()] = Field(1.0, gt=0)
-    """Sampling weight for this environment in the buffer. Relative weights are normalized to probabilities across envs (e.g. [1, 1] and [0.5, 0.5] are equivalent). Defaults to 1, i.e. equal weight per env."""
+    """Sampling weight for this environment in the buffer. Relative weights are normalized to probabilities across envs (e.g. [1, 1] and [0.5, 0.5] are equivalent)."""
 
     group_size: Annotated[int, Live()] = Field(1, ge=1)
     """Rollouts generated per example for GRPO group-relative advantages. Overrides the
@@ -104,7 +106,7 @@ class TrainSourceConfig(EnvConfig):
     this env's own algorithm. Frozen except its live fields (the GRPO ``length_penalty``)."""
 
     curriculum: CurriculumConfig | None = None
-    """User-authored task sampler and admission gates. The default cycles
+    """User-authored task sampler and admission gates. None cycles
     through the taskset and admits every finalized group."""
 
     @model_validator(mode="after")
@@ -140,6 +142,8 @@ class TrainSourceConfig(EnvConfig):
 
 
 class EvalSourceConfig(EnvConfig):
+    """One evaluation source: an environment plus its sampling and group size."""
+
     sampling: vf.SamplingConfig = vf.SamplingConfig()
     """Per-env sampling overrides. Unset fields inherit from the group-level eval sampling config."""
 
@@ -198,6 +202,8 @@ class SourceGroupConfig(BaseConfig):
 
 
 class TrainConfig(SourceGroupConfig):
+    """Training sources and the defaults they inherit."""
+
     source: list[TrainSourceConfig] = Field(default_factory=list)
     """Training sources."""
 
@@ -212,7 +218,7 @@ class TrainConfig(SourceGroupConfig):
     sets its own. ``batch_size`` must be divisible by every source's group size."""
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
-    """Training algorithm that every training source inherits. Defaults to ``grpo``."""
+    """Training algorithm that every training source inherits."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
@@ -276,7 +282,7 @@ class ScheduledEvalConfig(EvalSourcesConfig):
 
     retrigger_on_resume: bool = False
     """If True, re-trigger evals at the checkpoint step on resume (e.g. after a
-    crash that left in-flight evals unfinished). By default, assumes a clean
+    crash that left in-flight evals unfinished). If False, assume a clean
     exit where all evals already completed."""
 
     @property

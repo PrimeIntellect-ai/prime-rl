@@ -9,6 +9,8 @@ MXFP8Recipe: TypeAlias = Literal["mxfp8_rceil", "mxfp8_rceil_wgrad_with_hp"]
 
 
 class MoEComputeConfigBase(BaseConfig):
+    """Fields shared by the routed-expert compute backends."""
+
     apply_to: str | list[Annotated[int, Field(ge=0, strict=True)]] = "all"
     """Model layers to use this backend for: ``"all"``, a percentage such as ``"85%"``,
     or zero-based layer indices such as ``[0, 1, 2]``. Percentages select the first fraction
@@ -131,6 +133,8 @@ class LLEPConfig(BaseConfig):
 
 
 class MegaMoeMoEDispatchConfig(BaseConfig):
+    """Dispatch routed tokens, run the experts and combine their outputs in DeepGEMM's fused Mega MoE kernels."""
+
     type: Literal["mega_moe"] = "mega_moe"
     precision: Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd", "nvfp4"] = "bf16"
     """Expert GEMM precision. ``mxfp8``: forward and backward in MXFP8 (SM100). ``mxfp8_qat``: MXFP8 forward, BF16
@@ -205,4 +209,7 @@ class MoERuntimeConfig(BaseConfig):
     """Independent routed-expert compute and token-dispatch choices."""
 
     compute: MoEComputeConfig = BF16MoEComputeConfig()
+    """Routed-expert compute backend."""
+
     dispatch: MoEDispatchConfig = TorchMoEDispatchConfig()
+    """How routed tokens move to and from the expert-parallel ranks."""

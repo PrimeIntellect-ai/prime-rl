@@ -4,6 +4,8 @@ from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig
 
 
 class OrchestratorCheckpointConfig(BaseCheckpointConfig):
+    """Checkpointing of the orchestrator."""
+
     rollouts: bool = False
     """Also checkpoint the pipeline: the finished but unshipped train episodes, and the
     running train rollouts, each as a memory checkpoint of its sandbox. A resumed run

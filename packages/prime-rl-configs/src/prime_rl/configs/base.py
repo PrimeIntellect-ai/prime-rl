@@ -18,8 +18,13 @@ class Placement(BaseConfig):
     per node."""
 
     replicas: int = Field(1, ge=1)
+    """Copies of the component."""
+
     nodes: int = Field(1, ge=1)
+    """Nodes per copy."""
+
     gpus_per_node: int = Field(0, ge=0)
+    """GPUs per node. 0 runs the component on CPU only."""
 
 
 class EntrypointConfig(BaseConfig):
