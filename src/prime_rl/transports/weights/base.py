@@ -27,6 +27,11 @@ STARTED_MARKER = ".started"
 FINISHED_MARKER = ".finished"
 
 
+def resolve_weight_broadcast_host(host: str) -> str:
+    """Allow an external orchestrator to wire the weight broadcast peer host via env."""
+    return os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or host
+
+
 def marker_exists(marker: Path) -> bool:
     """``marker.exists()`` that sees a marker the other host just created on a
     shared NFS mount. NFS clients cache "not found" answers for the attribute

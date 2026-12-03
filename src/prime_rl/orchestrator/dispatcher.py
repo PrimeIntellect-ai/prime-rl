@@ -234,6 +234,10 @@ class Dispatcher:
         self.live_task: asyncio.Task | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
         self.resumed: deque[OpenEpisode] = deque()
+        self.foreign: set[str] = set()
+        """Ids of the snapshots another run owns that dispatched restore points hold. A
+        later restore point of the episode can carry them over: this run never deletes
+        them."""
         """Episodes that were in flight in the checkpoint this run resumed from. They
         dispatch before any other train work (``resume_open_work``)."""
         self.emitting: list[DispatchResult] = []
@@ -656,7 +660,12 @@ class Dispatcher:
         await self.acquire()
         self.admissions_in_window += 1
         # Taken only now that the permit is held: until then a checkpoint still saves it.
-        restore = self.resumed.popleft().restore if resumed else None
+        resumed_episode = self.resumed.popleft() if resumed else None
+        restore = resumed_episode.restore if resumed_episode is not None else None
+        if resumed_episode is not None and restore is not None:
+            self.foreign.update(resumed_episode.foreign)
+            if not resumed_episode.owned:
+                self.foreign.update(s["id"] for s in restore.snapshots)
         meta = InflightEpisode(
             kind=group.kind,
             env_name=group.env_name,
@@ -762,7 +771,11 @@ class Dispatcher:
                 episodes.append(dataclasses.replace(episode, restore=restore))
         for meta in self.inflight.values():
             if meta.kind == "train" and meta.group_id in groups:
-                episodes.append(OpenEpisode(group_id=meta.group_id, restore=restores.pop(meta.dispatch_id, None)))
+                restore = restores.pop(meta.dispatch_id, None)
+                ids = {s["id"] for s in restore.snapshots} if restore is not None else set()
+                episodes.append(
+                    OpenEpisode(group_id=meta.group_id, restore=restore, foreign=frozenset(ids & self.foreign))
+                )
         return list(groups.values()), episodes
 
     def resume_open_work(self, groups: list[GroupState], episodes: list[OpenEpisode]) -> None:
