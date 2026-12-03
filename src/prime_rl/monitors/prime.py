@@ -81,13 +81,13 @@ def register(
             model = orchestrator.model.name
             environments = [env.env_id for env in orchestrator.train.source]
             training = pr.TrainingSpec(
-                max_steps=orchestrator.max_steps or 0,
+                max_steps=config.max_steps or 0,
                 batch_size=orchestrator.batch_size,
                 rollouts_per_example=max(
                     (source.group_size for source in orchestrator.train.source), default=orchestrator.train.group_size
                 ),
                 seq_len=orchestrator.seq_len,
-                wandb_project=orchestrator.monitors.wandb.project if orchestrator.monitors.wandb else None,
+                wandb_project=config.monitors.wandb.project if config.monitors.wandb else None,
             )
         init_kwargs = dict(
             name=name,

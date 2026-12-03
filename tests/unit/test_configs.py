@@ -1437,16 +1437,34 @@ def test_shared_and_sub_model_name_conflict_raises():
         )
 
 
-def test_shared_and_sub_max_steps_conflict_raises():
-    """Top-level scalar shared fields also participate in the mutex check."""
-    with pytest.raises(ValidationError, match=r"max_steps.*orchestrator.max_steps"):
-        RLConfig.model_validate(
-            {
-                "max_steps": 100,
-                "trainer": {},
-                "orchestrator": {"renderer": {"name": "default"}, "max_steps": 200},
-            }
-        )
+@pytest.mark.parametrize("component", ["trainer", "orchestrator"])
+@pytest.mark.parametrize(
+    "field", [{"max_steps": 10}, {"resume": {}}, {"ckpt": {}}, {"monitors": {}}, {"rollout_transport": {}}]
+)
+def test_run_level_fields_are_set_once_for_the_run(component, field):
+    """The trainer and the orchestrator always share these, so ``rl`` takes them only at the top level."""
+    sections = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+    sections[component] = {**sections[component], **field}
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        RLConfig.model_validate(sections)
+
+
+def test_run_level_fields_reach_trainer_and_orchestrator():
+    config = RLConfig.model_validate(
+        {
+            "max_steps": 7,
+            "resume": {"step": 3},
+            "rollout_transport": {"port": 6000},
+            "monitors": {"wandb": {"project": "p", "entity": "e", "group": "g", "tags": ["a"]}},
+            "trainer": {},
+            "orchestrator": {"renderer": {"name": "default"}},
+        }
+    )
+    for component in (config.trainer_config(), config.orchestrator_config()):
+        assert component.max_steps == 7
+        assert component.resume.step == 3
+        assert component.rollout_transport.port == 6000
+        assert component.monitors == config.monitors
 
 
 def test_trainer_chat_template_cascades_to_inference():
@@ -1469,80 +1487,29 @@ def test_trainer_chat_template_cascades_to_inference():
     assert config.inference.vllm.chat_template == "TPL"
 
 
-def test_shared_wandb_fields_propagate_to_subconfigs():
-    """Every ``SharedWandbConfig`` leaf (project, entity, name, group, tags)
-    propagates to both trainer.monitors.wandb and
-    orchestrator.monitors.wandb. Regression for a miss in the inline propagator."""
+def test_rl_monitors_disable_and_name_both_components():
+    """CLI ``--no-monitors.wandb`` lands as the string "None" and turns the monitor off for both components."""
     config = RLConfig.model_validate(
         {
-            "model": {"name": "Qwen/Qwen3-0.6B"},
-            "monitors": {
-                "wandb": {
-                    "project": "shared-proj",
-                    "entity": "shared-entity",
-                    "name": "shared-name",
-                    "group": "shared-group",
-                    "tags": ["a", "b"],
-                }
-            },
-            "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
-        }
-    )
-    for component in (config.trainer.monitors.wandb, config.orchestrator.monitors.wandb):
-        assert component is not None
-        assert component.project == "shared-proj"
-        assert component.entity == "shared-entity"
-        assert component.name == "shared-name"
-        assert component.group == "shared-group"
-        assert component.tags == ["a", "b"]
-
-
-def test_shared_monitor_disable_and_prime_propagate():
-    """CLI ``--no-monitors.wandb`` / ``--no-monitors.file`` (which land as the string
-    "None") propagate the disable to both sub-configs, whose monitors default to
-    enabled; a shared ``[monitors.prime]`` reaches both."""
-    config = RLConfig.model_validate(
-        {
-            "model": {"name": "Qwen/Qwen3-0.6B"},
             "monitors": {"wandb": "None", "file": "None", "prime": {"name": "shared-prime"}},
             "trainer": {},
             "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    assert config.trainer.monitors.wandb is None and config.trainer.monitors.file is None
-    assert config.orchestrator.monitors.wandb is None and config.orchestrator.monitors.file is None
-    assert config.trainer.monitors.prime.name == config.orchestrator.monitors.prime.name == "shared-prime"
+    for component in (config.trainer_config(), config.orchestrator_config()):
+        assert component.monitors.wandb is None and component.monitors.file is None
+        assert component.monitors.prime.name == "shared-prime"
 
 
-@pytest.mark.parametrize(
-    "monitor,trainer,orchestrator",
-    [("wandb", {"wandb": {"project": "p"}}, {}), ("prime", {"prime": {}}, {})],
-)
-def test_monitor_on_in_one_component_only_is_rejected(monitor, trainer, orchestrator):
-    """The components log to one run per monitor, so a monitor is on in all or none."""
-    with pytest.raises(ValueError, match=rf"monitors.{monitor} must match across components"):
-        RLConfig.model_validate(
-            {
-                "model": {"name": "Qwen/Qwen3-0.6B"},
-                "trainer": {"monitors": trainer},
-                "orchestrator": {"renderer": {"name": "default"}, "monitors": orchestrator},
-            }
-        )
-
-
-def test_empty_shared_ckpt_block_does_not_conflict_with_subconfig_ckpt():
-    """An empty shared [ckpt] block is a presence-only signal, not a field
-    setting — it should not conflict with a non-empty [trainer.ckpt]."""
+def test_an_explicit_wandb_name_also_names_the_prime_run():
     config = RLConfig.model_validate(
         {
-            "ckpt": {},  # empty block, no field set
-            "trainer": {"ckpt": {"interval": 50}},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"interval": 50}},
+            "monitors": {"wandb": {"name": "w"}, "prime": {}},
+            "trainer": {},
+            "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    assert config.trainer.ckpt is not None
-    assert config.trainer.ckpt.interval == 50
+    assert config.orchestrator_config().monitors.prime.name == "w"
 
 
 def test_shared_and_subconfig_disjoint_fields_coexist():
@@ -1581,8 +1548,7 @@ def test_run_dir_propagates_through_cli(tmp_path):
     assert config.orchestrator_config().output_dir == shared_out / "my-exp"
     # Unset monitor names inherit run.name
     assert config.monitors.wandb is not None and config.monitors.wandb.name == "my-exp"
-    assert config.trainer.monitors.wandb is not None and config.trainer.monitors.wandb.name == "my-exp"
-    assert config.orchestrator.monitors.wandb is not None and config.orchestrator.monitors.wandb.name == "my-exp"
+    assert config.trainer_config().monitors.wandb.name == config.orchestrator_config().monitors.wandb.name == "my-exp"
 
 
 def test_orchestrator_renderer_auto_rejects_unmapped_model():
@@ -2235,7 +2201,7 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
 
 
 @pytest.mark.parametrize("rollouts", [False, True])
-def test_shared_ckpt_rollouts_reaches_the_orchestrator(rollouts):
+def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
     config = RLConfig.model_validate(
         {
             "ckpt": {"interval": 5, "rollouts": rollouts},
@@ -2243,18 +2209,18 @@ def test_shared_ckpt_rollouts_reaches_the_orchestrator(rollouts):
             "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    assert config.orchestrator.ckpt.rollouts is rollouts
-    assert config.orchestrator.ckpt.interval == config.trainer.ckpt.interval == 5
+    assert config.orchestrator_config().ckpt.rollouts is rollouts
+    assert config.orchestrator_config().ckpt.interval == config.trainer_config().ckpt.interval == 5
     assert RLConfig.model_validate_json(config.model_dump_json()) == config
 
 
 def test_ckpt_rollouts_is_off_by_default():
     config = RLConfig.model_validate({"ckpt": {}, "trainer": {}, "orchestrator": {"renderer": {"name": "default"}}})
-    assert config.orchestrator.ckpt.rollouts is False
-    assert config.orchestrator.ckpt.rollouts_save_timeout == 120
+    assert config.orchestrator_config().ckpt.rollouts is False
+    assert config.orchestrator_config().ckpt.rollouts_save_timeout == 120
 
 
-def test_shared_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
+def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
     config = RLConfig.model_validate(
         {
             "ckpt": {"rollouts": True, "rollouts_save_timeout": 900},
@@ -2262,7 +2228,7 @@ def test_shared_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
             "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    assert config.orchestrator.ckpt.rollouts_save_timeout == 900
+    assert config.orchestrator_config().ckpt.rollouts_save_timeout == 900
     assert RLConfig.model_validate_json(config.model_dump_json()) == config
     with pytest.raises(ValueError):
         RLConfig.model_validate(
@@ -2270,25 +2236,19 @@ def test_shared_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
         )
 
 
-def test_shared_ckpt_reaches_trainer_and_orchestrator():
+def test_ckpt_splits_into_the_trainer_and_orchestrator_fields():
     config = RLConfig.model_validate(
         {
-            "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100},
+            "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100, "skip_optimizer": True},
             "trainer": {},
             "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    for ckpt in (config.trainer.ckpt, config.orchestrator.ckpt):
+    trainer, orchestrator = config.trainer_config().ckpt, config.orchestrator_config().ckpt
+    for ckpt in (trainer, orchestrator):
         assert (ckpt.output_dir, ckpt.keep_last, ckpt.keep_interval) == (Path("/ckpts"), 3, 100)
-
-
-@pytest.mark.parametrize("leaf", [("output_dir", "/ckpts"), ("keep_last", 3), ("keep_interval", 100)])
-def test_trainer_and_orchestrator_share_one_ckpt_dir_and_policy(leaf):
-    name, value = leaf
-    with pytest.raises(ValueError, match=f"ckpt.{name}"):
-        RLConfig.model_validate(
-            {"ckpt": {}, "trainer": {"ckpt": {name: value}}, "orchestrator": {"renderer": {"name": "default"}}}
-        )
+    assert trainer.skip_optimizer and not hasattr(orchestrator, "skip_optimizer")
+    assert not hasattr(trainer, "rollouts")
 
 
 def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
@@ -2476,6 +2436,9 @@ def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, da
         entrypoint.model_validate(data)
 
 
+RL_RUN_FIELDS = {"max_steps", "resume", "ckpt", "monitors", "rollout_transport"}
+
+
 @pytest.mark.parametrize(
     ("config_cls", "section_cls", "added"),
     [
@@ -2486,8 +2449,12 @@ def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, da
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
-        (OrchestratorConfig, OrchestratorSection, {"env_worker_pool_replicas", "output_dir", "weight_broadcast"}),
-        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast"}),
+        (
+            OrchestratorConfig,
+            OrchestratorSection,
+            {"env_worker_pool_replicas", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
+        ),
+        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),
         (PretrainTrainerConfig, PretrainTrainerSection, set()),
         (SFTConfig, SFTTrainerSection, {"inference", "deployment", "slurm", "dashboard", "dry_run", "clean", "mode"}),
@@ -2615,9 +2582,9 @@ def test_log_blocks_hold_only_the_fields_their_process_reads(config_cls, field, 
     assert (field in config_cls.model_fields["log"].annotation.model_fields) is accepted
 
 
-def test_rl_has_no_shared_wandb_offline():
+def test_rl_rejects_offline_wandb():
     with pytest.raises(ValidationError, match="offline"):
-        rl_config(monitors={"wandb": {"offline": False}})
+        rl_config(monitors={"wandb": {"offline": True}})
 
 
 MULTI_NODE_RL = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8}
