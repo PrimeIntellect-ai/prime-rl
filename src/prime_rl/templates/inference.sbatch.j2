@@ -203,6 +203,8 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     # The router holds a socket per in-flight request on each side; the default 1024 runs out at ~500.
     ulimit -n 65536
 {%- if mooncake_offloads %}
+    # The master and a colocated node read the job config.
+    MC_BASE_CONFIG="$CONFIG_PATH"
 {% include "_mooncake_store.sh.j2" %}
 {%- endif %}
 

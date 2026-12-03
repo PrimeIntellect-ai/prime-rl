@@ -347,3 +347,35 @@ def test_rl_local_mooncake_requires_slurm_or_store_env(monkeypatch, tmp_path: Pa
     with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
         rl(config)
     assert not run_dir.exists()
+
+
+@pytest.mark.parametrize("disaggregated", [False, True])
+def test_slurm_mooncake_store_runs_the_shared_entrypoints(tmp_path: Path, disaggregated: bool):
+    """The SLURM template starts the master and each node's client through the same prime-rl entrypoints
+    Kubernetes runs, instead of building mooncake_master / mooncake_client command lines itself."""
+    offload = {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 45.0}
+    if disaggregated:
+        deployment = {"type": "disaggregated", "decode_kv_cache_offload": None}
+    else:
+        deployment = {"type": "multi_node", "num_nodes": 2}
+    config = InferenceConfig(deployment=deployment, kv_cache_offload=offload, slurm={}, output_dir=tmp_path)
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+
+    assert 'python -m prime_rl.entrypoints.mooncake @ "$MC_BASE_CONFIG"' in script
+    assert "python -m prime_rl.entrypoints.mooncake_client" in script
+    assert 'MC_BASE_CONFIG="$CONFIG_PATH"' in script
+    # The flags live in the entrypoints only.
+    assert "-default_kv_lease_ttl" not in script
+    assert "-global_segment_size" not in script
+    if disaggregated:
+        assert '--role-configs "$CONFIG_DIR/inference-prefill.json" "$CONFIG_DIR/inference-decode.json"' in script
+        assert 'MC_ROLE_CONFIG="$CONFIG_DIR/inference-$MC_ROLE.json"' in script
+        # Decode doesn't offload, so only prefill nodes start a client.
+        assert 'if [ "$MC_ROLE" = "prefill" ]' in script
+        assert 'if [ "$MC_ROLE" = "decode" ]' not in script
+    else:
+        assert "--role-configs" not in script
+        assert 'if [ "$MC_ROLE" = "all" ]' in script
+    subprocess.run(["bash", "-n", script_path.as_posix()], check=True)
