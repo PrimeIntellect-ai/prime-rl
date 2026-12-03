@@ -6,6 +6,7 @@ from transformers import PretrainedConfig, PreTrainedTokenizer
 
 from prime_rl.configs.pretrain import PretrainConfig
 from prime_rl.configs.sft import SFTConfig, SFTDataConfig
+from prime_rl.trainer.sft.clef_flash import strategy as _clef_flash  # noqa: F401  # registers Clef-Flash's strategy
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset
 from prime_rl.trainer.sft.system_one.data import PackedQuestion, SystemOneSource, get_strategy_cls
 from prime_rl.trainer.utils import TensorStats

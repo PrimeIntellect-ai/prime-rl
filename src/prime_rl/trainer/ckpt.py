@@ -47,6 +47,7 @@ from prime_rl.trainer.models.fusions import (
     split_packed_optimizer_state_for_checkpoint,
     write_back_loaded_packed_optimizer_state,
 )
+from prime_rl.trainer.models.qwen3_5 import modeling_clef_flash
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
@@ -81,7 +82,10 @@ class ModelFiles:
 
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "config.json").write_text(self.config.to_json_string(use_diff=False))
+        config = self.config
+        if hasattr(config, "joint_head_config"):  # Clef-Flash: a stock config.json beside its head's, as vLLM loads it
+            config = modeling_clef_flash.release_config(config, directory)
+        (directory / "config.json").write_text(config.to_json_string(use_diff=False))
         if self.generation_config is not None:
             self.generation_config.to_json_file(directory / "generation_config.json")
         # The processor saves its own tokenizer, which the configured one (pad token, chat template) overrides.
@@ -142,11 +146,12 @@ def setup_model_files(
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
+    modeling_clef_flash.detect_clef_flash(config.name, model_config)  # Rewrites it in memory, as vLLM does
     return ModelFiles(model_config, tokenizer, processor, generation_config)
 
 
-# Fields of a saved config.json that are metadata, not architecture.
-NOT_ARCHITECTURE = {"transformers_version", "_name_or_path", "architectures", "dtype", "use_cache"}
+# Fields of a saved config.json that are metadata, not architecture; Clef-Flash keeps joint_head_config in its own file.
+NOT_ARCHITECTURE = {"transformers_version", "_name_or_path", "architectures", "dtype", "use_cache", "joint_head_config"}
 MISSING = "(missing)"
 
 

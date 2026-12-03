@@ -219,6 +219,8 @@ def train(config: TrainerConfig):
         if processor is None:
             raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    if model_files.config.architectures == ["ClefFlashForJointSchema"]:
+        raise ValueError(f"{config.model.name} is Clef-Flash, a pooling model, which trains with SFT only")
     ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, model_files, resume=config.resume)
 
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up

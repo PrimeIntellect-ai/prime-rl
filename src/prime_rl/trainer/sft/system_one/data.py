@@ -137,7 +137,8 @@ class PackedQuestion:
 class SystemOneStrategy(ABC):
     """How a decision model renders a request and reads each question's option logits. Rules: be deterministic (a
     resumed run must read the same samples), attend causally within a segment, call head modules rather than raw
-    weights, and freeze any trainable parameter the readout never uses."""
+    weights (an untied LM head's weight may be read: it stays gathered with the final norm through the forward), and
+    freeze any trainable parameter the readout never uses."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, config: PretrainedConfig):
         self.tokenizer, self.config = tokenizer, config

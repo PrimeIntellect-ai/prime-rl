@@ -1,5 +1,6 @@
 import logging.config
 import os
+from pathlib import Path
 
 from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -10,6 +11,9 @@ def setup_model_source(config: InferenceConfig) -> None:
     starts with placeholder weights, which the trainer's startup broadcast replaces."""
     if not is_checkpoint_step_dir(config.vllm.model):
         return
+    # Clef-Flash trains with SFT only, so no trainer would replace the placeholder weights
+    if (Path(config.vllm.model) / "joint_head_config.json").exists():
+        raise ValueError(f"{config.vllm.model} is a Clef-Flash step directory: serve its BF16 export")
     if config.vllm.enable_lora:
         raise ValueError(
             f"LoRA sends only the adapter, so inference loads the base weights from model.name, but {config.vllm.model} "
