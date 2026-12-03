@@ -107,11 +107,14 @@ def test_modelexpress_worker_initializes_once_per_worker_id(monkeypatch):
     import torch
 
     import prime_rl.inference.vllm.worker.modelexpress as worker_module
+    import prime_rl.trainer.models  # noqa: F401  (its import reads GPU properties, which the stub below lacks)
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(uuid="gpu-a"))
     monkeypatch.setattr(worker_module, "os", SimpleNamespace(getpid=lambda: 100))
+    nonces = iter(["nonce-1", "nonce-2"])
+    monkeypatch.setattr(worker_module, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(nonces))))
     closed = []
-    running = SimpleNamespace(worker_id="session-7:gpu-a:100", close=lambda: closed.append(True))
+    running = SimpleNamespace(worker_id="session-7:gpu-a:100:nonce-1", close=lambda: closed.append(True))
     worker = worker_module.ModelExpressWeightUpdateWorker()
     worker.device = torch.device("cuda", 0)
     worker._generator = running
@@ -138,8 +141,10 @@ def test_modelexpress_worker_initializes_once_per_worker_id(monkeypatch):
         [("gpu-0", 10, 0, 0), ("gpu-8", 10, 0, 0)],
         # Two engines sharing one GPU.
         [("gpu-0", 10, 0, 0), ("gpu-0", 20, 0, 0)],
+        # Two containers sharing one GPU: their PID namespaces give both workers the same pid.
+        [("gpu-0", 10, 0, 0), ("gpu-0", 10, 0, 0)],
     ],
-    ids=["dp4", "external-lb-tp2", "pd", "shared-gpu"],
+    ids=["dp4", "external-lb-tp2", "pd", "shared-gpu", "shared-gpu-across-containers"],
 )
 def test_modelexpress_worker_ids_are_unique_without_layout_knowledge(monkeypatch, workers):
     """Each worker registers with MX under its own id, which also names its version lease and NIXL agent. Every
@@ -181,7 +186,9 @@ def test_modelexpress_worker_ids_are_unique_without_layout_knowledge(monkeypatch
         )
         worker.init_broadcaster("host", 8001, 60, "session")
 
-    assert registered == [f"session:{gpu_uuid}:{pid}" for gpu_uuid, pid, _, _ in workers]
+    assert [worker_id.rsplit(":", 1)[0] for worker_id in registered] == [
+        f"session:{gpu_uuid}:{pid}" for gpu_uuid, pid, _, _ in workers
+    ]
     assert len(set(registered)) == len(workers)
 
 
@@ -239,6 +246,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     )
     monkeypatch.setattr(sender_module.ModelExpressTrainerClient, "initialize", lambda config: FakeTrainer())
     monkeypatch.setattr(sender_module.ModelExpressControlClient, "connect", lambda **kwargs: control)
+    monkeypatch.setattr(sender_module, "wait_for_port", lambda host, port: None)
     monkeypatch.setattr(sender_module, "ModelExpressTrainerConfig", lambda **kwargs: kwargs)
     monkeypatch.setattr(sender_module, "FSDPTrainerContext", lambda **kwargs: kwargs)
     monkeypatch.setattr(sender_module, "all_gather_bytes", lambda payload: [payload])
