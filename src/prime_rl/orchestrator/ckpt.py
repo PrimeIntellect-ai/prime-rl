@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import datetime
+import enum
 import gc
 import json
 import os
@@ -25,6 +27,7 @@ import signal
 import tempfile
 import time
 import traceback
+import uuid
 import warnings
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -33,15 +36,26 @@ from pathlib import Path
 from typing import Any
 
 import msgspec
+import numpy as np
 import torch
+import verifiers.v1 as vf
+from pydantic import BaseModel
 
 from prime_rl.configs.orchestrator import CheckpointConfig
 from prime_rl.configs.shared import ckpt_output_dir
-from prime_rl.env.heads import EpisodeHead
+from prime_rl.env.heads import EpisodeHead, EpisodeRecord
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
 from prime_rl.orchestrator.train_source import TrainSource
-from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, GroupCancellation, Progress, TrainBatch
+from prime_rl.orchestrator.types import (
+    DispatchFailure,
+    DispatchResult,
+    GroupCancellation,
+    GroupState,
+    OpenEpisode,
+    Progress,
+    TrainBatch,
+)
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
 from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads
 from prime_rl.utils.logger import format_time, get_logger
@@ -421,11 +435,44 @@ def write_open_work(work: dict, directory: Path) -> None:
         raise
 
 
+class OpenWorkUnpickler(pickle.Unpickler):
+    """Reads ``open_work.pkl``, building only the types an open work holds: the
+    pipeline's records, tasks, pydantic models and msgspec structs (heads, references),
+    numpy arrays and plain values."""
+
+    GLOBALS = {
+        EpisodeRecord,
+        QueuedSample,
+        DispatchFailure,
+        GroupCancellation,
+        GroupState,
+        OpenEpisode,
+        uuid.UUID,
+        datetime.datetime,
+        datetime.date,
+        datetime.timedelta,
+        datetime.timezone,
+        np.dtype,
+        np.ndarray,
+        np._core.numeric._frombuffer,
+        np._core.multiarray._reconstruct,
+        np._core.multiarray.scalar,
+    }
+
+    def find_class(self, module: str, name: str) -> Any:
+        found = super().find_class(module, name)
+        if found in self.GLOBALS or (
+            isinstance(found, type) and issubclass(found, (BaseModel, msgspec.Struct, enum.Enum, vf.Task))
+        ):
+            return found
+        raise pickle.UnpicklingError(f"{OPEN_WORK_FILE} holds {module}.{name}, which no open work holds")
+
+
 def read_open_work(directory: Path, arrays_url: str) -> dict:
     """The open work ``write_open_work`` wrote to ``directory``, with its training
     arrays read from ``arrays_url``."""
     with open(directory / OPEN_WORK_FILE, "rb") as f:
-        dumped = pickle.load(f)
+        dumped = OpenWorkUnpickler(f).load()
 
     def load_batch(batch: dict) -> TrainBatch:
         episodes = [_load_episode(episode, arrays_url) for episode in batch["episodes"]]
