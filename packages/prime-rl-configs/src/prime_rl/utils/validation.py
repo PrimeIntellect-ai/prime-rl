@@ -79,30 +79,6 @@ def propagate_shared_fields(data: Any) -> Any:
         "inference.log.json_logging",
     )
 
-    # [ckpt] leaves. (Bare empty ``[ckpt]`` block enablement is at the end.)
-    for leaf in ("output_dir", "interval", "keep_last", "keep_interval"):
-        propagate(f"ckpt.{leaf}", f"trainer.ckpt.{leaf}", f"orchestrator.ckpt.{leaf}")
-    propagate("ckpt.rollouts", "orchestrator.ckpt.rollouts")
-    propagate("ckpt.rollouts_save_timeout", "orchestrator.ckpt.rollouts_save_timeout")
-    propagate("ckpt.async_save", "trainer.ckpt.async_save")
-    propagate("ckpt.remote", "trainer.ckpt.remote")
-
-    # [monitors.wandb] leaves. (Bare empty ``[monitors.wandb]`` block enablement is at the end.)
-    # ``monitors.wandb.name`` flows verbatim to both sub-configs: the rl entrypoint
-    # always runs W&B in shared mode, so both log to one run.
-    for leaf in ("project", "entity", "name", "group", "tags"):
-        propagate(
-            f"monitors.wandb.{leaf}",
-            f"trainer.monitors.wandb.{leaf}",
-            f"orchestrator.monitors.wandb.{leaf}",
-        )
-
-    # [monitors.file] leaf. (Bare empty ``[monitors.file]`` block enablement is at the end.)
-    propagate("monitors.file.path", "trainer.monitors.file.path", "orchestrator.monitors.file.path")
-
-    # [monitors.prime] leaf.
-    propagate("monitors.prime.name", "trainer.monitors.prime.name", "orchestrator.monitors.prime.name")
-
     # [tokenizer]. ``name`` also flows to ``inference.vllm`` (vLLM's ``--tokenizer``, which also picks its "auto"
     # parsers) and ``chat_template`` too (vLLM's ``--chat-template``); ``trust_remote_code`` can legitimately differ
     # between sub-configs (auto-derived from model names, which may differ for FP8-quantized inference variants).
@@ -119,13 +95,6 @@ def propagate_shared_fields(data: Any) -> Any:
         "inference.vllm.chat_template",
     )
 
-    propagate("resume", "trainer.resume", "orchestrator.resume")
-
-    # [rollout_transport] → both sub-configs (host is launcher-injected for zmq multi-node).
-    propagate("rollout_transport", "trainer.rollout_transport", "orchestrator.rollout_transport")
-
-    # Top-level scalars.
-    propagate("max_steps", "trainer.max_steps", "orchestrator.max_steps")
     propagate("seq_len", "trainer.model.seq_len", "orchestrator.seq_len")
 
     # [deployment] gpus_per_node → inference: the nested inference deployment sizes its
@@ -143,32 +112,6 @@ def propagate_shared_fields(data: Any) -> Any:
     trainer_chat_template = get("trainer.tokenizer.chat_template")
     if trainer_chat_template is not None:
         fill("inference.vllm.chat_template", trainer_chat_template)
-
-    # Bare ``[ckpt]`` / ``[monitors.wandb]`` block: presence-only signal that
-    # enables the section with defaults on both sub-configs. Necessary because
-    # ``trainer.ckpt`` / ``orchestrator.ckpt`` are Optional[None] by default —
-    # without this an empty shared block would be a no-op. Leaf-level conflicts
-    # (e.g. shared ``ckpt.interval`` vs ``trainer.ckpt.interval``) are already
-    # caught above; the bare block is exempt because ``[ckpt]`` +
-    # ``[trainer.ckpt] skip_optimizer = true`` is a legitimate "enable + customise
-    # per side" pattern. CLI ``--no-ckpt`` / ``--no-monitors.wandb`` land as the
-    # *string* ``"None"`` until ``BaseConfig``'s parent-class validator converts
-    # it, which happens after this one — the disable must propagate too, since
-    # the monitor sub-configs default to enabled.
-    presence_targets = {
-        "ckpt": ("trainer", "orchestrator"),
-        "monitors.wandb": ("trainer", "orchestrator"),
-        "monitors.file": ("trainer", "orchestrator"),
-        "monitors.prime": ("trainer", "orchestrator"),
-    }
-    for key, targets in presence_targets.items():
-        value = get(key)
-        if isinstance(value, dict):
-            for target in targets:
-                fill(f"{target}.{key}", {})
-        elif value == "None":
-            for target in targets:
-                fill(f"{target}.{key}", "None")
 
     if conflicts:
         lines = [

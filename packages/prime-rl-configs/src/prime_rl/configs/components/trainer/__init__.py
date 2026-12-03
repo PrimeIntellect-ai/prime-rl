@@ -7,7 +7,7 @@ from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig
+from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
@@ -28,15 +28,6 @@ class TrainerSection(BaseTrainerConfig):
 
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
-
-    resume: ResumeConfig | None = None
-    """Resume training from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config."""
-
-    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
-    """Transport used to ship rollouts from orchestrator to trainer."""
-
-    monitors: MonitorsConfig = MonitorsConfig()
-    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,
@@ -66,8 +57,18 @@ class TrainerSection(BaseTrainerConfig):
         return self
 
 
-class TrainerConfig(TrainerSection, ComponentConfig):
-    """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``."""
+class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
+    """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
+    run-level settings of ``rl`` and the wiring to the other components."""
+
+    resume: ResumeConfig | None = None
+    """Resume training from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config."""
+
+    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
+    """Transport used to ship rollouts from orchestrator to trainer."""
+
+    monitors: MonitorsConfig = MonitorsConfig()
+    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
     """Transport used to broadcast updated weights from trainer to inference."""

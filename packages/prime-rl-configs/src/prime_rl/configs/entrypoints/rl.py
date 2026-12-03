@@ -9,7 +9,7 @@ from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig,
 from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
-from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig
+from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -33,10 +33,11 @@ from prime_rl.configs.components.env_worker_pool import (
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
-from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
@@ -54,64 +55,9 @@ class SharedLogConfig(BaseConfig):
     """Emit newline-delimited JSON logs for aggregation (Loki, Grafana, etc.). Propagated to trainer, orchestrator, and inference."""
 
 
-class SharedWandbConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared W&B config. Trainer and orchestrator log to one W&B run."""
-
-    project: str | None = "prime-rl"
-    """W&B project."""
-
-    entity: str | None = None
-    """W&B entity."""
-
-    name: str | None = None
-    """W&B run name. Inherits ``run.name`` when unset."""
-
-    group: str | None = None
-    """W&B group."""
-
-    tags: list[str] | None = None
-    """W&B tags attached to the run."""
-
-
-class SharedMonitorsConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared monitor configs, propagated to trainer and orchestrator."""
-
-    wandb: SharedWandbConfig | None = None
-    """Shared W&B config. Propagated to trainer and orchestrator."""
-
-    file: FileMonitorConfig | None = None
-    """Shared local JSONL metric sink. If set, enables ``<output_dir>/monitors/file/metrics.jsonl`` on both trainer and orchestrator."""
-
-    prime: PrimeMonitorConfig | None = None
-    """Shared Prime platform monitor. Propagated to trainer and orchestrator, which log to one Prime run."""
-
-
-class SharedCheckpointConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared checkpoint config, propagated to trainer and orchestrator."""
-
-    output_dir: Path | None = None
-    """Override directory for checkpoints and weights. When set, checkpoints and weight snapshots are written here instead of under the trainer ``output_dir``."""
-
-    interval: int | None = None
-    """Interval at which to save checkpoints."""
-
-    keep_last: int | None = Field(None, ge=1)
-    """Keep at most this many recent step checkpoints on disk. If None, never clean old checkpoints based on recency."""
-
-    keep_interval: int | None = Field(None, ge=1)
-    """Keep checkpoints at every N steps permanently (e.g. ``keep_interval=100`` keeps step 100, 200, ...). If None, no interval-based keeping."""
-
-    rollouts: bool = False
-    """Also checkpoint the orchestrator's finished but unshipped episodes and its running rollouts, so a resumed run continues them (``orchestrator.ckpt.rollouts``)."""
-
-    rollouts_save_timeout: int = Field(120, ge=1)
-    """Seconds each running rollout gets to take its memory checkpoint at a rollout checkpoint (``orchestrator.ckpt.rollouts_save_timeout``)."""
-
-    async_save: bool | None = None
-    """Write trainer checkpoints in the background (see ``trainer.ckpt.async_save``). If None, uses the trainer's default."""
-
-    remote: RemoteCheckpointConfig | None = None
-    """Mirror the trainer checkpoints to an object store (see ``trainer.ckpt.remote``)."""
+class RLCheckpointConfig(TrainerCheckpointConfig, OrchestratorCheckpointConfig):
+    """Checkpointing of an ``rl`` run. The trainer and the orchestrator save each step to one directory with one
+    retention policy, and each takes the fields it reads."""
 
 
 class SharedModelConfig(BaseConfig):
@@ -236,6 +182,15 @@ class RLConfig(EntrypointConfig):
             return 1
         return self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size
 
+    def _run_fields(self) -> dict[str, Any]:
+        """The run-level settings that the trainer and the orchestrator both read."""
+        return {
+            "max_steps": self.max_steps,
+            "resume": self.resume,
+            "rollout_transport": self.rollout_transport,
+            "monitors": self.monitors,
+        }
+
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
         # Inference servers on other nodes connect to the trainer's rendezvous.
@@ -243,6 +198,8 @@ class RLConfig(EntrypointConfig):
         return build_component_config(
             TrainerConfig,
             self.trainer,
+            **self._run_fields(),
+            ckpt=self.ckpt and build_component_config(TrainerCheckpointConfig, self.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
         )
@@ -252,6 +209,8 @@ class RLConfig(EntrypointConfig):
         return build_component_config(
             OrchestratorConfig,
             self.orchestrator,
+            **self._run_fields(),
+            ckpt=self.ckpt and build_component_config(OrchestratorCheckpointConfig, self.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
             env_worker_pool_replicas=self.env_worker_pool_replicas,
@@ -275,8 +234,8 @@ class RLConfig(EntrypointConfig):
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
-        retain = self.rollout_transport is not None and self.rollout_transport.retain
-        save_dir = ckpt_output_dir(self.run_dir, self.orchestrator.ckpt)
+        retain = self.rollout_transport.retain
+        save_dir = ckpt_output_dir(self.run_dir, self.ckpt)
         return {
             env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
                 source,
@@ -349,14 +308,14 @@ class RLConfig(EntrypointConfig):
     log: SharedLogConfig = SharedLogConfig()
     """Shared log config. Propagated to trainer, orchestrator, and inference."""
 
-    ckpt: SharedCheckpointConfig | None = None
-    """Shared checkpoint config. If None, falls back to the sub-config checkpoint settings."""
+    ckpt: RLCheckpointConfig | None = None
+    """Checkpointing of the trainer and the orchestrator. If None, the run saves no checkpoints."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. If None, does not resume."""
 
-    monitors: SharedMonitorsConfig = SharedMonitorsConfig()
-    """Shared monitor configs (``monitors.wandb``, ``monitors.file``, ``monitors.prime``). Propagated to trainer and orchestrator."""
+    monitors: MonitorsConfig = MonitorsConfig()
+    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``). The trainer and the orchestrator log to one run per monitor."""
 
     model: SharedModelConfig | None = None
     """Shared model config. If None, falls back to the sub-config model settings."""
@@ -365,7 +324,7 @@ class RLConfig(EntrypointConfig):
     """Shared tokenizer config. Propagated to trainer, orchestrator, and inference. If None, each component uses its own tokenizer config (defaulting to model name)."""
 
     max_steps: int | None = None
-    """Shared maximum training steps. If None, falls back to the sub-config ``max_steps``."""
+    """Maximum training steps of the trainer and the orchestrator. If None, the run does not stop on its own."""
 
     seq_len: int | None = None
     """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
@@ -374,8 +333,8 @@ class RLConfig(EntrypointConfig):
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
     uses NCCL with launcher-managed inference, else the filesystem."""
 
-    rollout_transport: ZMQTransportConfig | None = None
-    """How the orchestrator sends rollouts to the trainer. Propagated to both."""
+    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
+    """How the orchestrator sends rollouts to the trainer."""
 
     deployment: RLDeploymentConfig = RLSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and inference."""
@@ -456,22 +415,26 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_wandb_online(self):
+        """The trainer and the orchestrator log to one shared W&B run, which needs the W&B server."""
+        if self.monitors.wandb is not None and self.monitors.wandb.offline:
+            raise ValueError("rl logs to one shared W&B run, which cannot run offline: unset monitors.wandb.offline.")
+        return self
+
+    @model_validator(mode="after")
     def auto_setup_run_identity(self):
         """Default the W&B and Prime platform run names to ``run.name``.
 
-        Explicit names always win: only unset names inherit. Runs after the
-        orchestrator's own ``auto_setup_prime_monitor_name``, so an explicitly
-        set W&B name still takes precedence for the platform run name. The run
-        identity itself is runtime-only ($PRL_RUN_ID / $PRL_RUN_NAME, set by the
-        ``rl`` entrypoint), never sub-config.
+        Explicit names always win: only unset names inherit, and an explicit W&B
+        name also names the platform run. The run identity itself is runtime-only
+        ($PRL_RUN_ID / $PRL_RUN_NAME, set by the ``rl`` entrypoint), never sub-config.
         """
         self._resolve_run_name()
-        for wandb in (self.monitors.wandb, self.trainer.monitors.wandb, self.orchestrator.monitors.wandb):
-            if wandb is not None and wandb.name is None:
-                wandb.name = self.run.name
-        for prime in (self.monitors.prime, self.trainer.monitors.prime, self.orchestrator.monitors.prime):
-            if prime is not None and prime.name is None:
-                prime.name = self.run.name
+        wandb, prime = self.monitors.wandb, self.monitors.prime
+        if prime is not None and prime.name is None:
+            prime.name = (wandb.name if wandb is not None else None) or self.run.name
+        if wandb is not None and wandb.name is None:
+            wandb.name = self.run.name
         return self
 
     ### Validate shared configs (after sub-config construction)
@@ -486,16 +449,6 @@ class RLConfig(EntrypointConfig):
             if len({repr(v) for v in values.values()}) > 1:
                 found = ", ".join(f"{path}={value!r}" for path, value in values.items())
                 raise ValueError(f"{name} must match across components ({found}). Set the shared [{name}] instead.")
-
-        # The components log to one run per monitor, so a monitor is on in all or none.
-        for name in ("wandb", "file", "prime"):
-            require_equal(
-                f"monitors.{name}",
-                {
-                    f"{component}.monitors.{name}": getattr(config.monitors, name) is not None
-                    for component, config in (("trainer", trainer), ("orchestrator", orchestrator))
-                },
-            )
 
         if inference is not None:
             require_equal(
@@ -524,37 +477,10 @@ class RLConfig(EntrypointConfig):
         if inference is not None:
             chat_templates["inference.vllm.chat_template"] = inference.vllm.chat_template
         require_equal("tokenizer.chat_template", chat_templates)
-        require_equal(
-            "max_steps", {"trainer.max_steps": trainer.max_steps, "orchestrator.max_steps": orchestrator.max_steps}
-        )
-        require_equal("resume", {"trainer.resume": trainer.resume, "orchestrator.resume": orchestrator.resume})
         if trainer.model.seq_len < orchestrator.seq_len:
             raise ValueError(
                 f"trainer.model.seq_len ({trainer.model.seq_len}) must be >= orchestrator.seq_len "
                 f"({orchestrator.seq_len}) so the trainer can handle every sequence the orchestrator produces."
-            )
-        if (trainer.ckpt is None) != (orchestrator.ckpt is None):
-            raise ValueError(
-                "Checkpointing must be configured on both trainer and orchestrator. Use the shared [ckpt]."
-            )
-        if trainer.ckpt and orchestrator.ckpt:
-            # Both halves of a step share one directory and one retention policy.
-            for leaf in ("output_dir", "interval", "keep_last", "keep_interval"):
-                require_equal(
-                    f"ckpt.{leaf}",
-                    {
-                        f"trainer.ckpt.{leaf}": getattr(trainer.ckpt, leaf),
-                        f"orchestrator.ckpt.{leaf}": getattr(orchestrator.ckpt, leaf),
-                    },
-                )
-        trainer_wandb, orchestrator_wandb = trainer.monitors.wandb, orchestrator.monitors.wandb
-        if trainer_wandb and orchestrator_wandb:
-            require_equal(
-                "monitors.wandb.project",
-                {
-                    "trainer.monitors.wandb.project": trainer_wandb.project,
-                    "orchestrator.monitors.wandb.project": orchestrator_wandb.project,
-                },
             )
         return self
 
@@ -575,7 +501,7 @@ class RLConfig(EntrypointConfig):
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
         trainer cannot rejoin an in-memory transfer group).
         """
-        retain = self.trainer.rollout_transport.retain
+        retain = self.rollout_transport.retain
         if self.weight_broadcast is None:
             if self.trainer.model.lora is not None or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
@@ -603,26 +529,6 @@ class RLConfig(EntrypointConfig):
                     raise ValueError(
                         "NCCL weight broadcast requires at least 2 GPUs to build the broadcast process group."
                     )
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_rollout_transport(self):
-        """Resolve the shared ``rollout_transport`` from the sub-configs so the launcher can
-        read ``retain`` from it (mirrors ``auto_setup_weight_broadcast``).
-
-        ``rollout_transport`` may be set either as the shared block (propagated down to both
-        sub-configs by ``propagate_shared_fields``) or directly on
-        ``trainer.rollout_transport`` / ``orchestrator.rollout_transport`` (the documented
-        fallback). Either way the shared field must reflect the resolved per-component
-        transport.
-        """
-        if self.trainer.rollout_transport.retain != self.orchestrator.rollout_transport.retain:
-            raise ValueError(
-                "trainer.rollout_transport.retain != orchestrator.rollout_transport.retain; set the "
-                "shared [rollout_transport] instead."
-            )
-        if self.rollout_transport is None:
-            self.rollout_transport = self.trainer.rollout_transport
         return self
 
     @model_validator(mode="after")
