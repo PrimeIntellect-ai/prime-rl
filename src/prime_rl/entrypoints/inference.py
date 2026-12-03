@@ -148,32 +148,27 @@ def inference_local(config: InferenceConfig):
     router = config.router_config()
     setup_engine_process(engine)
 
-    router_process: subprocess.Popen | None = None
+    config_dir, _ = prepare_attempt_dirs(config.output_dir)
+    write_config(config_dir / ROUTER_CONFIG, router)
+    logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
+    router_process = start_router(config_dir / ROUTER_CONFIG, engine.server.admin_token_var)
     router_stopping = Event()
-    if router is not None:
-        config_dir, _ = prepare_attempt_dirs(config.output_dir)
-        write_config(config_dir / ROUTER_CONFIG, router)
-        logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-        router_process = start_router(config_dir / ROUTER_CONFIG, engine.server.admin_token_var)
 
-        def watch_router():
-            router_process.wait()
-            if not router_stopping.is_set():
-                logger.error(f"Router exited with code {router_process.returncode} - shutting down")
-                os.kill(os.getpid(), signal.SIGTERM)
+    def watch_router():
+        router_process.wait()
+        if not router_stopping.is_set():
+            logger.error(f"Router exited with code {router_process.returncode} - shutting down")
+            os.kill(os.getpid(), signal.SIGTERM)
 
-        Thread(target=watch_router, daemon=True).start()
-    else:
-        logger.info(f"Starting inference on http://{engine.server.host or '0.0.0.0'}:{engine.server.port}/v1\n")
+    Thread(target=watch_router, daemon=True).start()
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
     try:
         server(engine)
     finally:
-        if router_process is not None:
-            router_stopping.set()
-            cleanup_processes([router_process])
+        router_stopping.set()
+        cleanup_processes([router_process])
 
 
 def inference(config: InferenceConfig):

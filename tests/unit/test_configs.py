@@ -2770,7 +2770,6 @@ def test_launchers_give_inference_the_shared_weight_transport(transport):
 
 def test_backend_port_follows_the_server_port_unless_set():
     assert InferenceConfig(server={"port": 9000}).backend_port == 9100
-    assert InferenceConfig(server={"port": 9000}, router=None).backend_port == 9100
     assert InferenceConfig(server={"port": 9000}, backend_port=9500).backend_port == 9500
 
 
@@ -2901,12 +2900,13 @@ def test_sft_in_memory_weight_broadcast_requires_inference(transport):
         SFTConfig.model_validate({"weight_broadcast": {"type": transport}})
 
 
-def test_engine_behind_a_router_listens_on_the_backend_port():
+def test_every_engine_runs_behind_a_router_on_the_backend_port():
     config = InferenceConfig(server={"port": 9000})
     assert config.engine_config().server.port == 9100
     assert config.router_config().port == 9000
     assert config.router_config().worker_urls == ["http://localhost:9100"]
-    assert InferenceConfig(server={"port": 9000}, router=None).engine_config().server.port == 9000
+    with pytest.raises(ValidationError, match="router"):
+        InferenceConfig(router=None)
 
 
 def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
