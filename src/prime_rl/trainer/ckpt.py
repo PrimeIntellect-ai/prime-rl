@@ -37,7 +37,7 @@ from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrai
 from prime_rl.configs.shared import ResumeConfig, ckpt_output_dir
 from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
 from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
-from prime_rl.trainer.data import with_workers
+from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -759,7 +759,7 @@ class CheckpointManager:
                     raise RuntimeError(
                         f"Couldn't fallback to using the master rank's dataloader checkpoint, because dataloder checkpoint was not found at path {dataloader_path}. Cannot resume training."
                     )
-            state = torch.load(dataloader_path, weights_only=False)
+            state = load_dataloader_state(dataloader_path)
             dataloader.load_state_dict(with_workers(state, dataloader.num_workers))
 
         self.logger.debug(f"Loaded training checkpoint in {format_time(time.perf_counter() - start_time)}")
