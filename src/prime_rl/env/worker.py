@@ -50,7 +50,7 @@ from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.algorithm import ActionLossType
+    from prime_rl.configs.algorithm import ActionLossType
     from prime_rl.orchestrator.algo import Algorithm
 
 
@@ -284,7 +284,7 @@ class EnvWorker:
         """The train source's algorithm, built once per config."""
         from pydantic import TypeAdapter
 
-        from prime_rl.configs.components.algorithm import AlgoConfig
+        from prime_rl.configs.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
         key = json.dumps(req.train.algo, sort_keys=True)

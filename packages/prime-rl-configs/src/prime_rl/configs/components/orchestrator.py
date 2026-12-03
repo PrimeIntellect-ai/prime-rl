@@ -9,7 +9,7 @@ from pydantic.fields import FieldInfo
 from renderers import AutoRendererConfig, RendererConfig
 from verifiers.v1.configs.agent import agent_config_fields
 
-from prime_rl.configs.components.algorithm import (
+from prime_rl.configs.algorithm import (
     AlgoConfig,
     GRPOAlgoConfig,
 )

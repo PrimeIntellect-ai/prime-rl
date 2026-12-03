@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
-from prime_rl.configs.components.algorithm import (
+from prime_rl.configs.algorithm import (
     CostLengthPenaltyConfig,
     GRPOAlgoConfig,
     LinearLengthPenaltyConfig,

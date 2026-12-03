@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
-from prime_rl.configs.components.algorithm import (
+from prime_rl.configs.algorithm import (
     CostLengthPenaltyConfig,
     GRPOAlgoConfig,
     LinearSubagentLengthPenaltyConfig,
