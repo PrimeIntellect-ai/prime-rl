@@ -930,7 +930,7 @@ class RLConfig(EntrypointConfig):
                 f"disaggregated inference nodes per replica ({expected_infer_nodes})."
             )
 
-        if "inference_metrics_roles" not in self.orchestrator.model_fields_set:
+        if self.orchestrator.inference_metrics_roles is None:
             # External-LB: one admin client per DP rank, so roles expand per rank
             # (stride = dp_local = gpus_per_node / tp). ADMIN_URLS lists all prefill
             # ranks, then all decode ranks, per replica — match that order.
@@ -938,9 +938,7 @@ class RLConfig(EntrypointConfig):
             role_order = ["prefill"] * (infer_deploy.num_prefill_nodes * stride) + ["decode"] * (
                 infer_deploy.num_decode_nodes * stride
             )
-            self.orchestrator = self.orchestrator.model_copy(
-                update={"inference_metrics_roles": role_order * self.deployment.num_infer_replicas}
-            )
+            self.orchestrator.inference_metrics_roles = role_order * self.deployment.num_infer_replicas
         return self
 
     @model_validator(mode="after")
@@ -962,7 +960,7 @@ class RLConfig(EntrypointConfig):
         if (
             self.deployment.type == "single_node"
             and self.inference.router is not None
-            and "admin_base_url" not in client.model_fields_set
+            and client.admin_base_url is None
         ):
             # Admin ops (pause/update_weights/resume) must bypass the router and hit
             # the engine directly; multi-node runs get ADMIN_URLS from the sbatch.

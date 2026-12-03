@@ -108,7 +108,7 @@ class OrchestratorSection(BaseConfig):
     """Mirror inference-server metrics to W&B (requires wandb). The ``/metrics`` poll itself always runs — it feeds the concurrency controller."""
 
     inference_metrics_roles: list[Literal["prefill", "decode"]] | None = None
-    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates."""
+    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates. If None, ``rl`` derives it from a disaggregated deployment."""
 
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""

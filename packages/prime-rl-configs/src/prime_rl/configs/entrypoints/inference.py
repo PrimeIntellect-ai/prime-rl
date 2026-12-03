@@ -115,12 +115,8 @@ class InferenceSection(ServingSection):
 
     @model_validator(mode="after")
     def auto_setup_disaggregated(self):
-        """Auto-configure inference for disaggregated P/D: enable EP and compute DP."""
+        """Auto-configure inference for disaggregated P/D: compute DP."""
         if self.deployment.type == "disaggregated":
-            if "enable_expert_parallel" not in self.vllm.model_fields_set:
-                self.vllm.enable_expert_parallel = True
-            if "enable_eplb" not in self.vllm.model_fields_set:
-                self.vllm.enable_eplb = False
             gpus_per_node = self.deployment.gpus_per_node
             tp = self.vllm.tensor_parallel_size
             dp_per_node = gpus_per_node // tp
@@ -131,6 +127,10 @@ class InferenceSection(ServingSection):
             if self.vllm.api_server_count == 1:
                 self.vllm.api_server_count = dp_per_node
         return self
+
+    @property
+    def expert_parallel_default(self) -> bool:
+        return self.deployment.type == "disaggregated"
 
     @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
@@ -173,10 +173,7 @@ class InferenceSection(ServingSection):
             config.vllm.api_server_count = dp_local
         if role == "prefill":
             config.server.port = deployment.prefill_port
-            if (
-                deployment.bidirectional_kv_transfer is not None
-                and "kv_load_failure_policy" not in self.model_fields_set
-            ):
+            if deployment.bidirectional_kv_transfer is not None and config.kv_load_failure_policy is None:
                 config.kv_load_failure_policy = "recompute"
             role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
             role_vllm.update(deployment.prefill_vllm_overrides)

@@ -152,12 +152,12 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     micro batch under context parallelism (``model.seq_len / model.cp`` for RL,
     ``data.micro_batch_size * data.seq_len / model.cp`` for SFT) and cannot be smaller."""
 
-    num_reserved_sms: int = Field(16, ge=2)
+    num_reserved_sms: Annotated[int, Field(ge=2)] | Literal["auto"] = "auto"
     """SMs left free for concurrent NCCL kernels. In the worst case each NCCL kernel uses all ``NCCL_MAX_CTAS``, so
     at most ``num_reserved_sms // NCCL_MAX_CTAS`` NCCL kernels can run concurrently. FSDP overlaps an all-gather and
     a reduce-scatter, and HSDP (``dp_replicate > 1``) adds an all-reduce, so the trainer sets ``NCCL_MAX_CTAS`` to
-    this value divided by 2 (3 under HSDP) when it is unset and requires it to be at most that. Defaults to 32 with
-    ``llep``, whose weight copies run next to the grid."""
+    this value divided by 2 (3 under HSDP) when it is unset and requires it to be at most that. ``auto`` is 32 with
+    ``llep``, whose weight copies run next to the grid, and 16 without."""
 
     llep: LLEPConfig | None = None
     """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
@@ -179,8 +179,8 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
 
     @model_validator(mode="after")
     def llep_reserved_sms(self):
-        if self.llep is not None and "num_reserved_sms" not in self.model_fields_set:
-            self.num_reserved_sms = 32
+        if self.num_reserved_sms == "auto":
+            self.num_reserved_sms = 32 if self.llep is not None else 16
         return self
 
 
