@@ -878,6 +878,10 @@ class TrainerConfig(BaseTrainerConfig):
 
     data: DataLoaderConfig = DataLoaderConfig()
 
+    reclaim_host_memory: bool = False
+    """After backward and around checkpoint saves, collect Python cycles, release unused pinned host memory and
+    trim the glibc heap when available. Log available node RAM at these points. May slow training."""
+
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
 
