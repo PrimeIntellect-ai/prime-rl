@@ -46,7 +46,7 @@ offload = "none"
 
 [trainer.optim]
 type = "muon"
-lr = 5e-6
+lr = 2e-6
 
 [trainer.loss]
 type = "icepop"
