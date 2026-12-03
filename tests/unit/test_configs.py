@@ -1663,6 +1663,11 @@ def test_pd_role_connectors():
     assert [c["kv_connector"] for c in decode] == ["NixlConnector", "HiSparseConnector"]
     assert config.engine_config(role="prefill").hisparse is None
 
+    native = {"type": "native", "cpu": {"num_bytes": 1000}}
+    config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=native, hisparse={"host_pool_gib": 160})
+    assert config.engine_config(role="prefill").kv_cache_offload.type == "native"
+    assert config.engine_config(role="decode").kv_cache_offload is None
+
     with pytest.raises(ValidationError, match="native KV cache offload"):
         InferenceConfig(
             kv_cache_offload={"type": "native", "cpu": {"num_bytes": 1000}}, hisparse={"host_pool_gib": 160}

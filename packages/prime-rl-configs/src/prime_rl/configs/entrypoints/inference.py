@@ -48,9 +48,9 @@ class ServingSection(EngineSection):
             self.backend_port = self.server.port + 100
         return self
 
-    def engine_config(self, weight_broadcast: str = "filesystem") -> EngineConfig:
+    def engine_config(self, weight_broadcast: str = "filesystem", **wired: Any) -> EngineConfig:
         """The engine process's config. Behind a router, the engine listens on ``backend_port``."""
-        config = build_component_config(EngineConfig, self, weight_broadcast={"type": weight_broadcast})
+        config = build_component_config(EngineConfig, self, weight_broadcast={"type": weight_broadcast}, **wired)
         if self.router is not None:
             config.server.port = self.backend_port
         return config
@@ -154,9 +154,12 @@ class InferenceSection(ServingSection):
         if role is None:
             raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
         deployment = self.deployment
-        config = super().engine_config(weight_broadcast)
+        config = super().engine_config(
+            weight_broadcast,
+            kv_cache_offload=self.kv_cache_offload_by_role[role],
+            hisparse=self.hisparse if role == "decode" else None,
+        )
         config.pd_kv_transfer = PDKVTransferConfig(bidirectional=deployment.bidirectional_kv_transfer)
-        config.kv_cache_offload = self.kv_cache_offload_by_role[role]
         role_nodes = deployment.prefill_nodes_per_replica if role == "prefill" else deployment.decode_nodes_per_replica
         dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
         config.vllm.data_parallel_size = role_nodes * dp_local
@@ -165,7 +168,6 @@ class InferenceSection(ServingSection):
             config.vllm.api_server_count = dp_local
         if role == "prefill":
             config.server.port = deployment.prefill_port
-            config.hisparse = None
             if (
                 deployment.bidirectional_kv_transfer is not None
                 and "kv_load_failure_policy" not in self.model_fields_set
