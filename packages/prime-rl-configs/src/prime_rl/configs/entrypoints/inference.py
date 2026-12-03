@@ -21,7 +21,7 @@ from prime_rl.configs.components.engine.deployment import (
     prefill_uses_deepep_high_throughput,
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
-from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
+from prime_rl.configs.components.router import LlmdRouterConfig, RouterBackendConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
@@ -69,10 +69,10 @@ class ServingSection(EngineSection):
         )
 
     def router_config(self, local: bool = True, **wired: Any) -> RouterConfig | None:
-        """The router process's config, or None without a vllm-router. A ``local`` router fronts the one engine
+        """The router process's config, or None without a router. A ``local`` router fronts the one engine
         on its host. A router for engines on other nodes binds every interface, and its launcher passes the
         engine URLs on the command line once it knows the hosts."""
-        if not isinstance(self.router, VllmRouterConfig):
+        if self.router is None:
             return None
         host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
         worker_host = "localhost" if host == "0.0.0.0" else host
@@ -116,9 +116,7 @@ class InferenceSection(ServingSection):
 
     @model_validator(mode="after")
     def validate_router_deployment(self):
-        """The llm-d router (EPP + Envoy) is launched by the SLURM templates only; multi-node deployments need a router to front the per-rank engines."""
-        if self.router is not None and self.router.type == "llm-d" and self.deployment.type == "single_node":
-            raise ValueError("The llm-d router backend requires a multi-node or disaggregated SLURM deployment.")
+        """Multi-node deployments need a router to front the per-rank engines."""
         if self.router is None and self.deployment.type in ("multi_node", "disaggregated"):
             raise ValueError("Multi-node / disaggregated deployments require a router fronting the per-rank engines.")
         return self
@@ -242,8 +240,11 @@ class InferenceSection(ServingSection):
         """The router process's config. The router is ``local`` to a single-node deployment."""
         deployment = self.deployment
         wired: dict[str, Any] = {}
-        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig) and deployment.bidirectional_kv_transfer:
-            wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
+            if deployment.bidirectional_kv_transfer:
+                wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+            if isinstance(self.router, LlmdRouterConfig):
+                wired["decode_port"] = deployment.decode_port
         return super().router_config(deployment.type == "single_node" if local is None else local, **wired)
 
 

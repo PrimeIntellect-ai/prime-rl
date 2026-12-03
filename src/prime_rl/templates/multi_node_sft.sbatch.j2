@@ -229,7 +229,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     done
 
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
 {%- if eval_env_names %}
 
         mkdir -p $LOG_DIR/envs/eval

@@ -1,22 +1,80 @@
+import time
 from pathlib import Path
 
+import pytest
+import yaml
 from jinja2 import Environment, FileSystemLoader
 
-from prime_rl.components.router import router_command
-from prime_rl.configs.components.router import RouterConfig, VllmRouterConfig
+from prime_rl.components import router as router_module
+from prime_rl.components.router import llmd_commands, router_command, run_llmd
+from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.utils.config import cli
 
 TEMPLATES = Path(__file__).parents[2] / "src" / "prime_rl" / "templates"
 
 
-def _render(router: VllmRouterConfig) -> str:
-    env = Environment(loader=FileSystemLoader(TEMPLATES), keep_trailing_newline=True)
-    return env.get_template("_launch_router.sh.j2").render(router=router)
-
-
 def test_multi_node_launchers_start_the_router_from_its_config():
-    assert 'uv run router @ "$CONFIG_DIR/router.json" $worker_args' in _render(VllmRouterConfig())
+    env = Environment(loader=FileSystemLoader(TEMPLATES), keep_trailing_newline=True)
+    script = env.get_template("_launch_router.sh.j2").render()
+    assert 'uv run router @ "$CONFIG_DIR/router.json" $worker_args' in script
+
+
+def test_llmd_router_runs_epp_and_envoy_from_its_config(tmp_path):
+    config = RouterConfig(
+        router=LlmdRouterConfig(scorers={"prefix-cache-scorer": 3.0}),
+        port=8000,
+        worker_urls=["http://localhost:8100", "http://127.0.0.1:8101"],
+        prometheus_port=29000,
+    )
+    epp, envoy = llmd_commands(config, tmp_path)
+
+    endpoints = yaml.safe_load((tmp_path / "endpoints.yaml").read_text())["endpoints"]
+    assert [(e["name"], e["address"], e["port"]) for e in endpoints] == [
+        ("backend-0", "127.0.0.1", "8100"),
+        ("backend-1", "127.0.0.1", "8101"),
+    ]
+    picker = yaml.safe_load((tmp_path / "epp.yaml").read_text())
+    assert picker["plugins"][0]["parameters"]["path"] == str(tmp_path / "endpoints.yaml")
+    assert picker["schedulingProfiles"] == [
+        {
+            "name": "default",
+            "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 3.0}, {"pluginRef": "max-score-picker"}],
+        }
+    ]
+    listener = yaml.safe_load((tmp_path / "envoy.yaml").read_text())["static_resources"]["listeners"][0]
+    assert listener["address"]["socket_address"]["port_value"] == 8000
+    assert epp[0] == "epp" and epp[epp.index("--metrics-port") + 1] == "29000"
+    assert envoy == ["envoy", "-c", str(tmp_path / "envoy.yaml")]
+
+
+def test_llmd_pd_router_sends_decode_requests_to_the_sidecar(tmp_path):
+    inference = InferenceConfig(
+        router={"type": "llm-d", "decode_sidecar_port": 8300}, deployment={"type": "disaggregated"}, slurm={}
+    )
+    config = inference.router_config().model_copy(
+        update={"prefill_urls": ["http://127.0.0.1:8100"], "decode_urls": ["http://127.0.0.1:8201"]}
+    )
+    llmd_commands(config, tmp_path)
+    endpoints = yaml.safe_load((tmp_path / "endpoints.yaml").read_text())["endpoints"]
+    assert [(e["name"], e["port"], e["labels"]["llm-d.ai/role"]) for e in endpoints] == [
+        ("prefill-0", "8100", "prefill"),
+        ("decode-0", "8301", "decode"),
+    ]
+    profiles = yaml.safe_load((tmp_path / "epp.yaml").read_text())["schedulingProfiles"]
+    assert [profile["name"] for profile in profiles] == ["prefill", "decode"]
+
+    with pytest.raises(ValueError, match="needs decode_port"):
+        llmd_commands(config.model_copy(update={"decode_port": None}), tmp_path)
+
+
+@pytest.mark.parametrize("exiting", [["false"], ["true"]])
+def test_llmd_router_fails_when_epp_or_envoy_exits(monkeypatch, tmp_path, exiting):
+    monkeypatch.setattr(router_module, "llmd_commands", lambda config, config_dir: [["sleep", "60"], exiting])
+    start = time.monotonic()
+    assert run_llmd(RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://127.0.0.1:1"])) == 1
+    assert time.monotonic() - start < 10
 
 
 def test_pd_router_retries_turns_on_connection_errors():

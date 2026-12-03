@@ -144,8 +144,8 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
     assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
 
     llmd = InferenceConfig(router={"type": "llm-d"}, deployment={"type": "multi_node"}, slurm={})
-    assert llmd.router_config() is None
-    assert "router" not in llmd.components()
+    assert llmd.components()["router"] == llmd.router_config()
+    assert llmd.router_config().router.type == "llm-d"
 
 
 def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):

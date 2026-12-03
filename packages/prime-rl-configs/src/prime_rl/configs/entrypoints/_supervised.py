@@ -119,14 +119,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_router_deployment(self):
-        """The SLURM templates launch the llm-d router (EPP + Envoy) for the engines on dedicated nodes."""
-        router = self.inference.router if self.inference is not None else None
-        if router is not None and router.type == "llm-d" and self.deployment.type == "single_node":
-            raise ValueError("The llm-d router backend requires a multi-node SLURM deployment.")
-        return self
-
-    @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
         if self.weight_broadcast is not None and self.weight_broadcast.type != "filesystem" and self.inference is None:
             raise ValueError(

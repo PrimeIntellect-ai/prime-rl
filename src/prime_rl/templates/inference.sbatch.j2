@@ -282,7 +282,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     # Start the single global router on node 0 (external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
 {%- if router.type == "llm-d" %}
     # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
@@ -332,7 +332,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     # Start the single global router on node 0 (balances across per-rank endpoints — no intra-node DP header)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
 
     # External-LB: one vLLM API server per DP rank on this node (BACKEND_PORT + dp_local),
