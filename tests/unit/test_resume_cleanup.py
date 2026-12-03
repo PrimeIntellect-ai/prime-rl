@@ -1,0 +1,80 @@
+import json
+from pathlib import Path
+
+from prime_rl.scripts.resume_cleanup import main, run_resume_cleanup
+from prime_rl.utils.pathing import get_batch_dir, get_broadcast_dir, get_ckpt_dir
+
+
+def _touch_ckpt(root: Path, step: int, *, complete: bool, orchestrator: bool = False) -> Path:
+    step_dir = get_ckpt_dir(root) / f"step_{step}"
+    (step_dir / "trainer").mkdir(parents=True, exist_ok=True)
+    if complete:
+        (step_dir / "trainer" / ".metadata").write_text("ok")
+    if orchestrator:
+        orch_dir = step_dir / "orchestrator"
+        orch_dir.mkdir(parents=True, exist_ok=True)
+        (orch_dir / "progress.pt").write_text("ok")
+    return step_dir
+
+
+def test_resume_cleanup_fresh_run_wipes_stale_steps_and_incomplete_ckpts(tmp_path: Path):
+    output = tmp_path / "run"
+    incomplete = _touch_ckpt(output, 10, complete=False)
+    (get_batch_dir(output) / "step_5").mkdir(parents=True)
+    (get_broadcast_dir(output) / "step_5").mkdir(parents=True)
+    eval_resume = tmp_path / "data" / "eval-resume.json"
+
+    step = run_resume_cleanup(output, eval_resume_file=eval_resume)
+
+    assert step is None
+    assert not incomplete.exists()
+    assert not (get_batch_dir(output) / "step_5").exists()
+    assert not (get_broadcast_dir(output) / "step_5").exists()
+    assert json.loads(eval_resume.read_text()) == {"resume_step": None}
+
+
+def test_resume_cleanup_resolves_latest_complete_checkpoint_via_cli(tmp_path: Path):
+    run_dir = tmp_path / "outputs" / "exp1"
+    ckpt_root = tmp_path / "ckpts"
+    _touch_ckpt(ckpt_root, 10, complete=True)
+    incomplete = _touch_ckpt(ckpt_root, 20, complete=False)
+    for step in (5, 10, 15):
+        (get_batch_dir(run_dir) / f"step_{step}").mkdir(parents=True)
+        (get_broadcast_dir(run_dir) / f"step_{step}").mkdir(parents=True)
+    eval_resume = tmp_path / "eval-resume.json"
+
+    step = main(
+        [
+            "--run-dir",
+            run_dir.as_posix(),
+            "--ckpt-dir",
+            get_ckpt_dir(ckpt_root).as_posix(),
+            "--resume-step",
+            "latest",
+            "--eval-resume-file",
+            eval_resume.as_posix(),
+        ]
+    )
+
+    assert step == 10
+    assert not incomplete.exists()
+    assert (get_batch_dir(run_dir) / "step_10").exists()
+    assert not (get_batch_dir(run_dir) / "step_15").exists()
+    assert (get_broadcast_dir(run_dir) / "step_5").exists()
+    assert not (get_broadcast_dir(run_dir) / "step_10").exists()
+    assert json.loads(eval_resume.read_text()) == {"resume_step": 10}
+
+
+def test_resume_cleanup_rl_flag_skips_step_missing_orchestrator_half(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    _touch_ckpt(run_dir, 10, complete=True, orchestrator=True)
+    _touch_ckpt(run_dir, 20, complete=True, orchestrator=False)
+
+    step = main(["--run-dir", run_dir.as_posix(), "--resume-step", "latest", "--rl"])
+
+    assert step == 10
+
+
+def test_resume_cleanup_honors_explicit_step_via_cli(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    assert main(["--run-dir", run_dir.as_posix(), "--resume-step", "42"]) == 42
