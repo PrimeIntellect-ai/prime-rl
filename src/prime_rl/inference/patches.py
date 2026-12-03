@@ -537,7 +537,10 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
     (``speculative_config.kv_cache_dtype = "fp8"``). FlashInfer never serves DeepSeek V4's layers,
     so for it the format can only mean the draft's per-tensor fp8 e4m3 rows.
     """
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    try:
+        from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    except ImportError:  # no FlashInfer (e.g. Intel XPU); the patch only serves FlashInfer
+        return
 
     original = FlashInferBackend.get_dtype_for_flashinfer
     if getattr(original, "_prime_rl_maps_fp8_ds_mla", False):
