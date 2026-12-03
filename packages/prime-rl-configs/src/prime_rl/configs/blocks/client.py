@@ -55,6 +55,12 @@ class PolicyClientConfig(VLLMClientConfig):
     """Dynamo RL worker-discovery configuration."""
 
 
+def has_default_base_url(client: BaseClientConfig) -> bool:
+    """Whether ``client`` keeps its class's default ``base_url``, which a launcher replaces with the URL of the
+    server it starts. A resolved config holds the default too, so it re-parses to the same URL."""
+    return client.base_url == type(client).model_fields["base_url"].default
+
+
 def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
     """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
     if roles is None:

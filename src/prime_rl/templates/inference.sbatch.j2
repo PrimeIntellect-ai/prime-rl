@@ -45,7 +45,7 @@ export RPC_PORT={{ data_parallel_rpc_port }}
 {%- if router.type == "llm-d" %}
 export DECODE_SIDECAR_PORT={{ router.decode_sidecar_port }}
 {%- endif %}
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 export ROUTER_PORT={{ router_port }}
 export BACKEND_PORT={{ backend_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
@@ -107,7 +107,7 @@ done
 ROUTER_ARGS="--prefill-urls$PREFILL_URLS --decode-urls$DECODE_URLS"
 export INFER_URLS
 export ROUTER_ARGS
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 # External LB: one router on node 0; one endpoint per DP rank (BACKEND_PORT + dp_local) on every node.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
 DP_PER_NODE={{ dp_per_node }}
@@ -322,7 +322,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         fi
         launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 

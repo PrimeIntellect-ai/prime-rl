@@ -69,9 +69,10 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         is_disaggregated=is_disaggregated,
         mooncake_offloads=mooncake_offloads(config),
         inference_env_vars={**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars},
+        is_multi_node=config.deployment.type == "multi_node",
     )
 
-    is_multi_node = config.deployment.type == "multi_node"
+    is_multi_node = template_vars["is_multi_node"]
 
     if is_disaggregated:
         template_vars.update(

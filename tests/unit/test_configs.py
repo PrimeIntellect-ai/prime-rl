@@ -2453,6 +2453,23 @@ MULTI_NODE_PD = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 
 SCORE_CENTERING = {"loss": {"type": "icepop", "score_centering": True}}
 
 
+def test_components_share_no_run_level_instance():
+    config = rl_config(resume={"step": 3})
+    trainer, orchestrator = config.trainer_config(), config.orchestrator_config()
+    for field in ("monitors", "resume", "rollout_transport"):
+        assert getattr(trainer, field) == getattr(config, field)
+        assert getattr(trainer, field) is not getattr(config, field)
+        assert getattr(trainer, field) is not getattr(orchestrator, field)
+
+
+def test_a_component_error_names_the_component():
+    with pytest.raises(
+        ValidationError,
+        match=r"The TrainerConfig that this config builds is invalid: config: rollout_transport.retain needs ckpt.interval",
+    ):
+        rl_config(rollout_transport={"retain": True})
+
+
 def test_rl_checks_settings_that_must_agree_on_the_built_configs():
     """A setting that reaches an engine through a P/D role override is checked like one set on [inference]."""
     with pytest.raises(ValidationError, match="Score centering requires stochastic sampling"):
@@ -2502,7 +2519,7 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
 
 
 @pytest.mark.parametrize(
-    ("deployment", "inference", "layout", "trainer"),
+    ("deployment", "inference", "layout", "extra"),
     [
         # One engine fills a node's inference GPUs.
         ({"num_train_gpus": 2, "num_infer_gpus": 6}, {"vllm": {"tensor_parallel_size": 2}}, (3, None, 3), {}),
@@ -2512,16 +2529,30 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
         (MULTI_NODE_TP2, {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True}}, (8, 4, 4), {}),
         # LoRA runs one API server, also when the trainer turns it on.
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"enable_lora": True}}, (4, None, 1), {}),
-        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"model": {"lora": {"rank": 8}}}),
+        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"trainer": {"model": {"lora": {"rank": 8}}}}),
         # An explicit API server count stays.
-        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"api_server_count": 2}}, (4, None, 2), {}),
+        (
+            {"num_train_gpus": 1, "num_infer_gpus": 4},
+            {"vllm": {"api_server_count": 2}},
+            (4, None, 2),
+            {"weight_broadcast": {"type": "filesystem"}},
+        ),
     ],
 )
-def test_rl_engine_layout(deployment, inference, layout, trainer):
+def test_rl_engine_layout(deployment, inference, layout, extra):
     slurm = {"slurm": {}} if deployment.get("type") == "multi_node" else {}
-    config = rl_config(deployment=deployment, inference=inference, trainer=trainer, **slurm)
+    config = rl_config(deployment=deployment, inference=inference, **extra, **slurm)
     for vllm in (config.resolved_inference().vllm, config.engine_configs()["engine"].vllm):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
+
+
+@pytest.mark.parametrize("broadcast", ["nccl", "modelexpress"])
+def test_in_memory_weight_transfer_needs_an_api_server_per_rank(broadcast):
+    deployment = {"num_train_gpus": 1, "num_infer_gpus": 4}
+    with pytest.raises(ValidationError, match=r"api_server_count \(2\) is below the engine's 4 local data parallel"):
+        rl_config(
+            deployment=deployment, weight_broadcast={"type": broadcast}, inference={"vllm": {"api_server_count": 2}}
+        )
 
 
 def test_engine_layout_rejects_a_local_size_that_does_not_fill_the_node():
@@ -2795,6 +2826,10 @@ ROUND_TRIPS = {
     "rl-llep": lambda: rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", "llep": {}}}}}),
     "rl-lora": lambda: rl_config(inference={}, trainer={"model": {"lora": {"rank": 8}}}),
     "rl-kv-offload": lambda: rl_config(inference={"kv_cache_offload": {"type": "native", "cpu": {"num_bytes": 1000}}}),
+    "rl-inference-port": lambda: rl_config(inference={"server": {"port": 8001}}),
+    "sft-online-eval-port": lambda: SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": {"server": {"port": 8001}}}
+    ),
 }
 
 

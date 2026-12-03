@@ -15,6 +15,7 @@ from prime_rl.configs.base import (
     default_output_dir,
 )
 from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
@@ -424,7 +425,7 @@ class RLConfig(EntrypointConfig):
             client = orchestrator.model.client
             host = inference.server.host or "localhost"
             # Policy-sourced algorithms keep the client default, which is the router at inference.server.port = 8000.
-            if not orchestrator.any_policy_sourced and "base_url" not in client.model_fields_set:
+            if not orchestrator.any_policy_sourced and has_default_base_url(client):
                 client.base_url = f"http://{host}:{inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
             # ADMIN_URLS from the sbatch.
@@ -528,8 +529,8 @@ class RLConfig(EntrypointConfig):
         return placement
 
     def _resolve_run_name(self) -> None:
-        """Fill the auto-generated run name and directory (idempotent — called by every
-        validator that reads them, so it does not depend on validator ordering)."""
+        """Fill the auto-generated run name and directory. Every validator that reads them calls it first, so the
+        result does not depend on the order of the validators."""
         if self.run.name is None:
             envs = "+".join(dict.fromkeys(source.resolved_name for source in self.orchestrator.train.source))
             model = self.trainer.model.name.split("/")[-1]
@@ -851,6 +852,7 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def auto_setup_slurm_template(self):
         """Auto-setup the default single-node/multi-node SLURM template if no custom template is provided."""
+        self._resolve_run_name()
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = self.run.name
         if self.slurm is not None and self.slurm.template_path is None:
@@ -866,6 +868,7 @@ class RLConfig(EntrypointConfig):
     def validate_components(self):
         """Build every component config, so a config that resolves can always launch. Settings that must agree
         across processes are checked on the configs the processes read."""
+        self._resolve_run_name()
         components = self.components()
         engines = {name: config for name, config in components.items() if isinstance(config, EngineConfig)}
         orchestrator = components.get("orchestrator")

@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import BaseConfig
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -66,11 +66,22 @@ def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) 
 
     Takes the section fields that ``cls`` declares: a section can also hold settings of the launch (e.g. an
     inference ``deployment``) that the process does not read. Validates the result like a reload of its JSON,
-    so the component's own validators run.
+    so the component's own validators run. A failure names the component and the path of each error, not the
+    component's internal input. A wired config is copied, so two components never share one instance.
     """
     fields = cls.model_fields.keys()
     values = {key: value for key, value in dump_resolved_config(section).items() if key in fields}
-    return cls.model_validate({**values, **wired})
+    wired = {
+        key: dump_resolved_config(value) if isinstance(value, BaseModel) else value for key, value in wired.items()
+    }
+    try:
+        return cls.model_validate({**values, **wired})
+    except ValidationError as error:
+        problems = "; ".join(
+            ".".join(map(str, problem["loc"] or ("config",))) + ": " + problem["msg"].removeprefix("Value error, ")
+            for problem in error.errors()
+        )
+        raise ValueError(f"The {cls.__name__} that this config builds is invalid: {problems}") from None
 
 
 def dump_components(config: "EntrypointConfig") -> dict[str, dict]:

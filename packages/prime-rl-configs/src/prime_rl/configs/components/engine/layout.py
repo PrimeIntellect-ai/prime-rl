@@ -36,14 +36,14 @@ def engine_layout(
             )
         fit_local = gpus_per_node // tp
         dp = nodes * fit_local
-        for name, value, fit in (
-            ("data_parallel_size", vllm.data_parallel_size, dp),
-            ("data_parallel_size_local", vllm.data_parallel_size_local, fit_local),
+        for name, value, fit, scope in (
+            ("data_parallel_size", vllm.data_parallel_size, dp, "ranks"),
+            ("data_parallel_size_local", vllm.data_parallel_size_local, fit_local, "ranks per node"),
         ):
             if value not in ("auto", None, fit):
                 raise ValueError(
-                    f"inference.vllm.{name} ({value}) does not fill the engine's GPUs ({nodes} node(s) of "
-                    f"{gpus_per_node} GPUs at tensor_parallel_size {tp}, so {fit}). Remove it to fill the GPUs."
+                    f"inference.vllm.{name} ({value}) does not fill the engine's GPUs: {gpus_per_node} GPUs on "
+                    f"each of {nodes} node(s) at tensor_parallel_size {tp} give {fit} {scope}. Remove it to fill the GPUs."
                 )
         dp_local = fit_local if pin_local else vllm.data_parallel_size_local
     if vllm.api_server_count != "auto":

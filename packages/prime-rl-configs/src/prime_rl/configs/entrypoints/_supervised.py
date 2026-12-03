@@ -13,6 +13,7 @@ from prime_rl.configs.base import (
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
@@ -182,7 +183,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.inference is not None and self.deployment.type == "single_node":
             host = self.inference.server.host or "localhost"
             client = online_eval.client
-            if "base_url" not in client.model_fields_set:
+            if has_default_base_url(client):
                 client.base_url = f"http://{host}:{self.inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
             if self.inference.router is not None and client.admin_base_url is None:
@@ -355,7 +356,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         client = self.eval.client
-        if "base_url" in client.model_fields_set and urlparse(client.base_url).port != self.inference.server.port:
+        if not has_default_base_url(client) and urlparse(client.base_url).port != self.inference.server.port:
             raise ValueError(
                 f"eval.client.base_url port ({urlparse(client.base_url).port}) does not match "
                 f"inference.server.port ({self.inference.server.port})."

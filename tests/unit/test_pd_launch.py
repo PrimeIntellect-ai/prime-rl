@@ -20,6 +20,17 @@ def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     return script_path.read_text()
 
 
+def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Path):
+    """``inference.json`` of a multi-node deployment holds only the engine fields, so every node, also the only one,
+    runs it per rank with ``engine``."""
+    config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 1}, slurm={}, output_dir=tmp_path)
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert 'launch_inference_rank "$((BACKEND_PORT + d))"' in script
+    assert "uv run inference" not in script
+
+
 def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput():
     """vLLM cannot capture the DeepEP high-throughput dispatch in a breakable CUDA graph, so prefill turns them off
     for that backend (the default). With another backend it keeps them, and with them its prefill CUDA graphs."""

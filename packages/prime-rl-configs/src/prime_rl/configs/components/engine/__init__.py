@@ -133,6 +133,21 @@ class EngineConfig(EngineSection, ComponentConfig):
         set_engine_layout(self.vllm, engine_layout(self.vllm))
         return self
 
+    @model_validator(mode="after")
+    def validate_weight_transfer_servers(self):
+        """In-memory weight transfer waits for every worker, and vLLM starts ``api_server_count *
+        tensor_parallel_size`` workers per node, so fewer API servers than local ranks deadlock it. LoRA runs one API
+        server, a vLLM limit."""
+        vllm = self.vllm
+        local_ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+        if self.weight_broadcast.type != "filesystem" and not vllm.enable_lora and vllm.api_server_count < local_ranks:
+            raise ValueError(
+                f"inference.vllm.api_server_count ({vllm.api_server_count}) is below the engine's {local_ranks} "
+                f"local data parallel ranks, which deadlocks the {self.weight_broadcast.type} weight transfer. "
+                "Remove it to start one API server per rank."
+            )
+        return self
+
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
 

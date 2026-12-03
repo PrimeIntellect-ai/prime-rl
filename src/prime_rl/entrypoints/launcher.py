@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.orchestrator.sources import OnlineEvalSourceConfig
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
@@ -65,11 +66,6 @@ def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
             "trainer": TokenUse(checks=config.control.admin_token_var if config.control else None),
         }
     )
-
-
-def get_ckpt_base(config: SupervisedConfig) -> Path:
-    """Where checkpoints live: ``ckpt.output_dir`` when set, else the run dir."""
-    return (config.ckpt.output_dir if config.ckpt else None) or config.run_dir
 
 
 def config_components(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> list[tuple[str, Path | str]]:
@@ -218,9 +214,11 @@ def launch_slurm(config: SupervisedConfig, entrypoint: str):
     wandb_shared = online_eval and config.monitors.wandb is not None
 
     launcher_dir = get_launcher_dir(config.run_dir)
-    logger.info(
-        f"Configs:\n{format_config_message(config_dir, entrypoint, config_components(config, config_dir, entrypoint))}"
-    )
+    if config.deployment.type == "multi_node":
+        components = config_components(config, config_dir, entrypoint)
+    else:
+        components = [(entrypoint, config_path)]
+    logger.info(f"Configs:\n{format_config_message(config_dir, entrypoint, components)}")
     script_path = launcher_dir / f"{entrypoint}.sbatch"
     write_slurm_script(
         config,
@@ -422,7 +420,7 @@ def clean_stale_eval_artifacts(config: SupervisedConfig) -> None:
     if os.environ.get("NEVER_CLEAN"):
         logger.warning("NEVER_CLEAN is set - keeping stale weight broadcasts; the online-eval process may replay them")
         return
-    step = resolve_resume_step(config.resume, get_ckpt_dir(get_ckpt_base(config)))
+    step = resolve_resume_step(config.resume, get_ckpt_dir(ckpt_output_dir(config.run_dir, config.ckpt)))
     clean_resume_state(config.run_dir, step)
 
 
