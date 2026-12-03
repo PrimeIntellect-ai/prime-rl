@@ -144,7 +144,7 @@ def inference_local(config: InferenceConfig):
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
 
-    engine = config.engine_config(config.weight_broadcast.type)
+    engine = config.engine_config(config.weight_broadcast)
     router = config.router_config()
     setup_engine_process(engine)
 

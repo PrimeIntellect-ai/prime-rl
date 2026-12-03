@@ -33,6 +33,7 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    EngineWeightBroadcastConfig,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -352,9 +353,15 @@ class RLConfig(EntrypointConfig):
     def launch_draft(self) -> str | None:
         """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
         dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
+        if self.inference is None or (dynamo is not None and dynamo.enabled) or self.weight_pull:
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
+
+    @property
+    def weight_pull(self) -> bool:
+        """Whether the engines pull their weights from ModelExpress (``weight_broadcast.pull``)."""
+        broadcast = self.weight_broadcast
+        return broadcast is not None and broadcast.type == "modelexpress" and broadcast.pull
 
     def resolved_inference(self) -> InferenceSection | None:
         """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init, LoRA,
@@ -477,7 +484,24 @@ class RLConfig(EntrypointConfig):
         if inference is None:
             return {}
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-        return inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
+        return inference.engine_configs(self.engine_weight_broadcast(), require_admin_token=True)
+
+    def engine_weight_broadcast(self) -> EngineWeightBroadcastConfig:
+        """The weight transport every engine receives. Engines that pull also get the ModelExpress server and the
+        staging settings. On several nodes the launcher marks the first rank of each DP group as the one that pulls,
+        with the ModelExpress host it resolves at runtime."""
+        broadcast = self.weight_broadcast
+        if not self.weight_pull:
+            return EngineWeightBroadcastConfig(type=broadcast.type)
+        return EngineWeightBroadcastConfig(
+            type="modelexpress",
+            pull=self.deployment.type == "single_node",
+            host=broadcast.host,
+            port=broadcast.port,
+            staging_buffer_bytes=broadcast.staging_buffer_bytes,
+            staging_buffers_count=broadcast.staging_buffers_count,
+            timeout=broadcast.timeout,
+        )
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
@@ -618,6 +642,28 @@ class RLConfig(EntrypointConfig):
                 "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
                 "change it live with update_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_weight_pull(self):
+        """Engines that pull their weights replace the orchestrator's update, so the features that hook into it are
+        not supported yet. The trainer keeps training while engines read a published version, so it must publish
+        from a copy."""
+        if not self.weight_pull:
+            return self
+        dynamo = self.orchestrator.model.client.dynamo
+        unsupported = {
+            "Dynamo (its admin plane pushes every update)": dynamo is not None and dynamo.enabled,
+            "draft swaps (orchestrator.speculative_decoding)": self.orchestrator.speculative_decoding is not None,
+            "rollout checkpoints (their consistency point is the orchestrator's weight update)": (
+                self.orchestrator.ckpt is not None and self.orchestrator.ckpt.rollouts
+            ),
+            "staging_mode = 'IN_PLACE' (engines would read weights the trainer is still updating)": (
+                self.weight_broadcast.staging_mode == "IN_PLACE"
+            ),
+        }
+        if blocked := [name for name, hit in unsupported.items() if hit]:
+            raise ValueError(f"weight_broadcast.pull does not support {', '.join(blocked)} yet")
         return self
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
