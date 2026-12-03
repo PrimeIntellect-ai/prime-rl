@@ -14,10 +14,8 @@ import yaml
 
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
+from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 
-# scripts/install_llmd.sh installs epp, envoy and pd-sidecar here.
-LLMD_BIN_DIR = Path(__file__).resolve().parents[3] / "third_party" / "llmd" / "bin"
-LLMD_POOL = "prime-rl"
 EPP_GRPC_PORT = 9002
 # Not 9003: mooncake_master serves its metrics there and can share the router's node.
 EPP_GRPC_HEALTH_PORT = 9013
@@ -310,7 +308,7 @@ def llmd_commands(config: RouterConfig, config_dir: Path) -> list[list[str]]:
 def run_llmd(config: RouterConfig) -> int:
     """Run the llm-d EPP and Envoy until one of them exits, and return a non-zero exit code: the router is a
     service, so any exit is a failure."""
-    env = {**os.environ, "PATH": f"{LLMD_BIN_DIR}{os.pathsep}{os.environ.get('PATH', '')}"}
+    env = llmd_env()
     with tempfile.TemporaryDirectory(prefix="prime-rl-llmd-") as config_dir:
         processes = [subprocess.Popen(cmd, env=env) for cmd in llmd_commands(config, Path(config_dir))]
 

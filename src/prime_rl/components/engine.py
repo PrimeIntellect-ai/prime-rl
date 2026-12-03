@@ -1,8 +1,13 @@
 import os
 import resource
+import signal
+import subprocess
+import sys
+from threading import Event, Thread
 
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
+from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS, set_proc_title
 
@@ -44,14 +49,57 @@ def setup_engine_process(config: EngineConfig) -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
 
 
+def pd_sidecar_command(config: EngineConfig) -> list[str]:
+    """The llm-d pd-sidecar command line for the engine of ``config``."""
+    assert config.pd_sidecar is not None
+    return [
+        "pd-sidecar",
+        "--port",
+        str(config.server.port + config.pd_sidecar.port_offset),
+        "--vllm-port",
+        str(config.server.port),
+        "--kv-connector",
+        "nixlv2",
+        "--secure-proxy=false",
+        "--enable-ssrf-protection=false",
+        "--inference-pool",
+        LLMD_POOL,
+        "--data-parallel-size",
+        "1",
+    ]
+
+
 def engine(config: EngineConfig) -> None:
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
     setup_engine_process(config)
+    sidecar: subprocess.Popen | None = None
+    stopping, sidecar_failed = Event(), Event()
+    if config.pd_sidecar is not None:
+        cmd = pd_sidecar_command(config)
+        logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
+        sidecar = subprocess.Popen(cmd, env=llmd_env())
+
+        def watch_sidecar():
+            sidecar.wait()
+            if not stopping.is_set():
+                logger.error(f"pd-sidecar exited with code {sidecar.returncode} - shutting down")
+                sidecar_failed.set()
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        Thread(target=watch_sidecar, daemon=True).start()
     logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    server(config)
+    try:
+        server(config)
+    finally:
+        if sidecar is not None:
+            stopping.set()
+            sidecar.terminate()
+            sidecar.wait()
+    if sidecar_failed.is_set():
+        sys.exit(1)
 
 
 def main():

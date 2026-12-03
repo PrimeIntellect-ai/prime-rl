@@ -42,9 +42,6 @@ export PREFILL_PORT={{ prefill_port }}
 export DECODE_PORT={{ decode_port }}
 export ROUTER_PORT={{ router_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
-{%- if router.type == "llm-d" %}
-export DECODE_SIDECAR_PORT={{ router.decode_sidecar_port }}
-{%- endif %}
 {%- elif is_multi_node %}
 export ROUTER_PORT={{ router_port }}
 export BACKEND_PORT={{ backend_port }}
@@ -284,26 +281,6 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
         launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
-{%- if router.type == "llm-d" %}
-    # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
-    # + rank) -> vLLM decode (DECODE_PORT + rank) after orchestrating remote prefill.
-    # Every decode node fronts its own local ranks, so launch on each (not just the
-    # replica head), or decode nodes beyond the head get advertised but unserved endpoints.
-    if [ "$ROLE" = "decode" ]; then
-        SIDECAR_LOG="$LOG_DIR/inference/sidecar_${INFER_NODE_RANK}.log"
-        echo "Starting pd-sidecar on $LOCAL_IP:$DECODE_SIDECAR_PORT(+rank) -> vLLM $DECODE_PORT(+rank)" | tee $SIDECAR_LOG
-        export PATH="$PROJECT_DIR/third_party/llmd/bin:$PATH"
-        pd-sidecar \
-            --port $DECODE_SIDECAR_PORT \
-            --vllm-port $DECODE_PORT \
-            --kv-connector nixlv2 \
-            --secure-proxy=false \
-            --enable-ssrf-protection=false \
-            --inference-pool prime-rl \
-            --data-parallel-size {{ dp_per_node }} \
-            >> $SIDECAR_LOG 2>&1 &
-    fi
-{%- endif %}
 
     # External-LB: one vLLM API server per local DP rank (PORT + k), each pinned to its TP
     # slice of GPUs with a unique NIXL side-channel port. Each role is its own external-LB DP

@@ -63,7 +63,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         dp_per_node=dp_per_node,
         num_nodes=getattr(config.deployment, "num_nodes", 1),
         port=config.server.port,
-        router=config.router,
         router_port=config.server.port,
         is_disaggregated=is_disaggregated,
         mooncake_offloads=mooncake_offloads(config),

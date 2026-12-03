@@ -17,6 +17,7 @@ from prime_rl.configs.components.engine.deployment import (
     DisaggregatedInferenceDeploymentConfig,
     InferenceDeploymentConfig,
     PDKVTransferConfig,
+    PDSidecarConfig,
     SingleNodeInferenceDeploymentConfig,
     prefill_uses_deepep_high_throughput,
 )
@@ -112,6 +113,20 @@ class InferenceSection(ServingSection):
         return self
 
     @model_validator(mode="after")
+    def validate_pd_sidecar_ports(self):
+        """Each decode engine rank and its llm-d pd-sidecar listen on their own port."""
+        if self.deployment.type != "disaggregated" or not isinstance(self.router, LlmdRouterConfig):
+            return self
+        ranks = self.deployment.gpus_per_node // self.vllm.tensor_parallel_size
+        if abs(self.router.decode_sidecar_port - self.deployment.decode_port) < ranks:
+            raise ValueError(
+                f"router.decode_sidecar_port ({self.router.decode_sidecar_port}) must be at least {ranks} ports away "
+                f"from deployment.decode_port ({self.deployment.decode_port}): each of the {ranks} decode ranks on "
+                "a node listens on its own engine and sidecar port."
+            )
+        return self
+
+    @model_validator(mode="after")
     def auto_setup_disaggregated(self):
         """Each node of a disaggregated deployment runs one node's ranks of its role's engine. The role builder
         spans them over the role's nodes."""
@@ -183,6 +198,8 @@ class InferenceSection(ServingSection):
             }
             role_vllm.update(deployment.decode_vllm_overrides)
             role_env = dict(deployment.decode_env_vars)
+            if isinstance(self.router, LlmdRouterConfig):
+                wired["pd_sidecar"] = PDSidecarConfig(port_offset=self.router.decode_sidecar_port - port)
         vllm.update({key.replace("-", "_"): value for key, value in role_vllm.items()})
         return super().engine_config(
             weight_broadcast,
