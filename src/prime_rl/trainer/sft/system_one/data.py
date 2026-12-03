@@ -181,6 +181,10 @@ def check_rendered(rendered: RenderedRequest, request: SystemOneRequest, vocab_s
 
 def check_records(dataset: Dataset, columns: SystemOneColumnsConfig, rank: int, world_size: int, source, split) -> None:
     """Parse every ``world_size``-th row from ``rank`` once, so that a malformed record stops the run at startup."""
+    # state and questions must exist, as must any column set under another name; the others may be absent
+    for field, column in columns.model_dump().items():
+        if (field in ("state", "questions") or column != field) and column not in dataset.column_names:
+            raise ValueError(f"System One column {field} is {column!r}, but {source!r} has only {dataset.column_names}")
     names = [n for n in dict.fromkeys([*columns.model_dump().values(), "__index"]) if n in dataset.column_names]
     for batch in dataset.select_columns(names).shard(world_size, rank, contiguous=False).iter(batch_size=1024):
         for values in zip(*batch.values()):
@@ -193,10 +197,10 @@ class SystemOneSource(HFSource):
 
     def __init__(self, dataset, strategy, columns, *, name, split, shuffle, seed, seq_len):
         super().__init__(dataset, None, name=name, shuffle=shuffle, seed=seed, seq_len=seq_len)
-        self.strategy, self.system_one_columns, self.split = strategy, columns, split
+        self.strategy, self.columns, self.split = strategy, columns, split
 
     def _process(self, example: dict) -> Sample | None:
-        request, targets = parse_record(example, self.system_one_columns, self.name, self.split)
+        request, targets = parse_record(example, self.columns, self.name, self.split)
         if all(target is None for target in targets):
             self.logger.warning(f"Skipping record {request.id!r}: none of its questions has a label")
             return None

@@ -14,7 +14,7 @@ from prime_rl.configs.system_one import SystemOneColumnsConfig
 from prime_rl.trainer.data import CatDataset, cat_collate
 from prime_rl.trainer.models.layers.lm_head import _patch_model_forward
 from prime_rl.trainer.sft.data import SFTDataset
-from prime_rl.trainer.sft.system_one.data import SystemOneSource, SystemOneStrategy, parse_record
+from prime_rl.trainer.sft.system_one.data import SystemOneSource, SystemOneStrategy, check_records, parse_record
 from prime_rl.trainer.sft.system_one.train import build_inputs, decision_loss
 
 COLUMNS = SystemOneColumnsConfig()
@@ -69,6 +69,15 @@ STRATEGY = ToyStrategy(None, PretrainedConfig(vocab_size=8))
 def source(rows: list[dict]) -> SystemOneSource:
     dataset = Dataset.from_list([{**row, "__index": index} for index, row in enumerate(rows)])
     return SystemOneSource(dataset, STRATEGY, COLUMNS, name="s", split="train", shuffle=False, seed=0, seq_len=16)
+
+
+def test_check_records_refuses_missing_columns():
+    dataset = Dataset.from_list([row(label=LABEL)])
+    check_records(dataset, COLUMNS, 0, 1, "s", "train")
+    for columns in (SystemOneColumnsConfig(state="ticket"), SystemOneColumnsConfig(label="labels")):
+        with pytest.raises(ValueError, match="but 's' has only"):
+            check_records(dataset, columns, 0, 1, "s", "train")
+    check_records(dataset.remove_columns(["soft_label", "id"]), COLUMNS, 0, 1, "s", "train")
 
 
 def test_source_sample():
