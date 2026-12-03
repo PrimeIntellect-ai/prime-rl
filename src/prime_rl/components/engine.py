@@ -1,6 +1,7 @@
 import os
 import resource
 
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
@@ -46,12 +47,13 @@ def setup_engine_process(config: EngineConfig) -> None:
 
 def engine(config: EngineConfig) -> None:
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
-    setup_engine_process(config)
-    logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
+    with mooncake_client_context(config.kv_cache_offload):
+        setup_engine_process(config)
+        logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    server(config)
+        server(config)
 
 
 def main():

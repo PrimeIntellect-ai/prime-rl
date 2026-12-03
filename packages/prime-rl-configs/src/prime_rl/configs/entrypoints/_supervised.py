@@ -28,6 +28,7 @@ from prime_rl.configs.components.engine import (
 )
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, env_worker_pool_config, env_worker_pool_key
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
@@ -227,6 +228,12 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if source.serve.address is None
         }
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The Mooncake master config of online-eval inference, or None unless Mooncake KV offload is enabled."""
+        if self.eval is None or self.inference is None:
+            return None
+        return mooncake_master_config(self.inference.kv_cache_offload_by_role)
+
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
         """The config of the ModelExpress server that the online evals start, or None if they start none."""
         if self.eval is None or (self.slurm is not None and not self.slurm.launch_modelexpress):
@@ -243,6 +250,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
         components.update(self.engine_configs())
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -264,6 +274,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             placement["modelexpress-server"] = Placement()
         if self.inference is not None:
             placement["engine"] = engine
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement()
         if self.router_config() is not None:
             placement["router"] = Placement()
         for name in self.env_worker_pool_configs():

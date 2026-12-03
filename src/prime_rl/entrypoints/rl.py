@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
+from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig
 from prime_rl.configs.components.router import VllmRouterConfig
@@ -76,6 +77,8 @@ def rl_config_components(config: RLConfig, config_dir: Path) -> list[tuple[str, 
     ]
     if config.inference is not None:
         components.append(("Engine", f"{config_dir}/engine*.json"))
+        if config.mooncake_master_config() is not None:
+            components.append(("Mooncake", config_dir / "mooncake.json"))
         if config.router_config() is not None:
             components.append(("Router", config_dir / ROUTER_CONFIG))
     if env_worker_pools(config):
@@ -490,6 +493,7 @@ def rl_slurm(config: RLConfig):
 
 
 def rl(config: RLConfig):
+    require_mooncake_store(config.inference, slurm=config.slurm)
     ckpt_output_dir = config.ckpt.output_dir if config.ckpt else None
     prepare_run(config, ckpt_output_dir)
 
