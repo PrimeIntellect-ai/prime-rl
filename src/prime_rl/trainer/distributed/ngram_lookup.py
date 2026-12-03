@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 import torch.distributed._functional_collectives as funcol
@@ -17,7 +17,7 @@ def count_ids_per_rank(sorted_ids: Int[Tensor, "ids"], rows_per_rank: int, num_r
     return torch.searchsorted(sorted_ids, first_rows).diff()
 
 
-class NGramLookup[PlanT, RowsT](Protocol):
+class NGramLookup(Protocol):
     """Looks rows of a table up in three phases, so a model can start every table's lookup before its first layer:
 
     - `plan`, once for all tables of a forward: what each table's ids need (for a row-sharded mesh, one host sync,
@@ -27,11 +27,11 @@ class NGramLookup[PlanT, RowsT](Protocol):
     - `receive`, at the layer that reads the rows: wait for them, in the ids' order.
     """
 
-    def plan(self, num_rows: Sequence[int], ids: Sequence[Tensor]) -> list[PlanT]: ...
+    def plan(self, num_rows: Sequence[int], ids: Sequence[Tensor]) -> list[Any]: ...
 
-    def send(self, weight: Tensor, plan: PlanT) -> RowsT: ...
+    def send(self, weight: Tensor, plan: Any) -> Any: ...
 
-    def receive(self, rows: RowsT, plan: PlanT) -> Tensor: ...
+    def receive(self, rows: Any, plan: Any) -> Tensor: ...
 
 
 class LocalLookup:
@@ -173,7 +173,7 @@ class _ExpandRows(torch.autograd.Function):
     def backward(ctx, grad: Float[Tensor, "... head_dim"]) -> tuple[Float[Tensor, "unique head_dim"], None]:
         (inverse,) = ctx.saved_tensors
         grad_rows = grad.new_zeros((ctx.num_rows, grad.shape[-1]), dtype=torch.float32)
-        grad_rows.index_add_(0, inverse.flatten(), grad.reshape(-1, grad.shape[-1]).float())
+        grad_rows.index_put_((inverse.flatten(),), grad.reshape(-1, grad.shape[-1]).float(), accumulate=True)
         return grad_rows.to(grad.dtype), None
 
 

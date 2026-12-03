@@ -41,9 +41,9 @@ class NGramTable(nn.Module):
         for name, length in zip(LAYOUT_BUFFERS, (max_ngram_size, num_heads, num_heads), strict=True):
             self.register_buffer(name, torch.zeros(length, dtype=torch.long), persistent=persistent_layout)
         self.deduplicate_lookups = deduplicate_lookups
-        self.lookup: NGramLookup[Any, Any] = LocalLookup()
+        self.lookup: NGramLookup = LocalLookup()
 
-    def set_lookup(self, lookup: NGramLookup[Any, Any]) -> None:
+    def set_lookup(self, lookup: NGramLookup) -> None:
         self.lookup = lookup
 
     def set_layout(self, multipliers: list[int], sizes: list[int], offsets: list[int]) -> None:
@@ -211,7 +211,7 @@ class NGramEmbeddings(nn.Module):
         later on the mesh's process group (FSDP's, when it shards over the head mesh) can still queue behind them."""
         if ngram_ids is None:
             return NGramRows({})
-        groups: dict[int, tuple[NGramLookup[Any, Any], list[int]]] = {}
+        groups: dict[int, tuple[NGramLookup, list[int]]] = {}
         for layer_index in self.hash_positions:
             lookup = self.tables[str(layer_index)].lookup
             groups.setdefault(id(lookup), (lookup, []))[1].append(layer_index)
@@ -230,7 +230,7 @@ class NGramRows:
     """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan),
     or None once the layer has read its rows."""
 
-    started: dict[int, tuple[NGramLookup[Any, Any], Any, Any] | None]
+    started: dict[int, tuple[NGramLookup, Any, Any] | None]
 
     def embed(self, layer_index: int) -> torch.Tensor | None:
         """The rows of layer ``layer_index``'s table for the forward's n-grams, or None for a layer without a table.
