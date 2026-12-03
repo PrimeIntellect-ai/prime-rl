@@ -376,6 +376,14 @@ class BidirectionalKVTransferConfig(BaseConfig):
         return self
 
 
+class PDKVTransferConfig(BaseConfig):
+    """NIXL KV transfer between the prefill and decode engines of a disaggregated deployment."""
+
+    bidirectional: BidirectionalKVTransferConfig | None = None
+    """Bidirectional transfer: ``deployment.bidirectional_kv_transfer``. None transfers from prefill to decode
+    only."""
+
+
 class BaseInferenceDeploymentConfig(BaseConfig):
     gpus_per_node: int = 8
     """GPUs per node."""
@@ -550,14 +558,9 @@ class EngineConfig(EngineSection, ComponentConfig):
 
     weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
 
-    use_pd_kv_transfer: bool = False
-    """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
-
-    pd_decode_blocks_ttl_s: int | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
-    pd_spill_to_store: SpillToStoreConfig | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
-    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
+    pd_kv_transfer: PDKVTransferConfig | None = None
+    """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
+    decode engines. None for an engine that is not part of a disaggregated deployment."""
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
@@ -567,12 +570,16 @@ class EngineConfig(EngineSection, ComponentConfig):
         via ``MultiConnector``. Returns None when none applies.
         """
         connectors: list[dict[str, Any]] = []
-        bidirectional = self.use_pd_kv_transfer and self.pd_decode_blocks_ttl_s is not None
-        spill = self.pd_spill_to_store if bidirectional else None
-        if self.use_pd_kv_transfer:
+        pd = self.pd_kv_transfer
+        bidirectional = pd.bidirectional if pd is not None else None
+        spill = bidirectional.spill_to_store if bidirectional is not None else None
+        if pd is not None:
             nixl_extra: dict[str, Any] = {"num_threads": 1}
-            if bidirectional:
-                nixl_extra |= {"bidirectional_kv_xfer": True, "decoder_kv_blocks_ttl": self.pd_decode_blocks_ttl_s}
+            if bidirectional is not None:
+                nixl_extra |= {
+                    "bidirectional_kv_xfer": True,
+                    "decoder_kv_blocks_ttl": bidirectional.decode_blocks_ttl_s,
+                }
             if spill is not None:
                 nixl_extra |= {
                     "prime_rl_spill_lead_s": spill.start_before_expiry_s,
@@ -588,7 +595,7 @@ class EngineConfig(EngineSection, ComponentConfig):
                 # saves of its own.
                 connector["kv_role"] = "kv_consumer"
                 connector["kv_connector_extra_config"]["enable_lookup"] = False
-            elif self.use_pd_kv_transfer and connector["kv_connector"] == "MooncakeStoreConnector":
+            elif pd is not None and connector["kv_connector"] == "MooncakeStoreConnector":
                 # Decode instances also store the KV they generate, so the next turn's prefill can load it.
                 connector["kv_connector_extra_config"]["save_decode_cache"] = True
             connectors.append(connector)
