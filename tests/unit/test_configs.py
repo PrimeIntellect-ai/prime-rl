@@ -2726,16 +2726,17 @@ def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
 
 
 def test_sft_inference_takes_its_deployment_from_the_run():
-    """The sft launcher starts inference on the run's inference nodes, so llm-d works only on multi-node runs."""
+    """The sft launcher starts inference on the run's inference nodes, behind either router backend."""
     inference = {"router": {"type": "llm-d"}}
     multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
     config = SFTConfig.model_validate(
         {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
     )
     assert config.placement()["engine"].nodes == 2
-    assert "router" not in config.components()
-    with pytest.raises(ValidationError, match="llm-d router backend requires"):
-        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    assert config.components()["router"].router.type == "llm-d"
+    assert config.components()["router"].worker_urls == []
+    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    assert local.components()["router"].worker_urls == ["http://localhost:8100"]
 
 
 def test_rl_validates_the_component_configs_it_builds():

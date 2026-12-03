@@ -83,16 +83,14 @@ class LlmdRouterConfig(BaseConfig):
         return self
 
 
-# Discriminated on ``type`` so the launch path can pick the router backend.
 RouterBackendConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, Field(discriminator="type")]
 
 
 class RouterConfig(ComponentConfig):
-    """Config of the router process: a vllm-router fronting the engines. The llm-d router has no router process;
-    the SLURM templates start it."""
+    """Config of the router process: a vllm-router, or an llm-d EPP and Envoy, fronting the engines."""
 
-    router: VllmRouterConfig = VllmRouterConfig()
-    """Settings of the vllm-router backend."""
+    router: RouterBackendConfig = VllmRouterConfig()
+    """Router backend and its settings."""
 
     host: str = "0.0.0.0"
     """Host the router binds."""
@@ -110,11 +108,15 @@ class RouterConfig(ComponentConfig):
     """Decode engine URLs of a disaggregated deployment. The launcher passes them at start (``--decode-urls``)."""
 
     intra_node_data_parallel_size: int = Field(1, ge=1)
-    """Data-parallel ranks behind each URL."""
+    """Data-parallel ranks behind each URL. Only vllm-router addresses the ranks; llm-d sends to the URL."""
 
     pd_bidirectional_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode KV blocks for its next prefill. None disables
     bidirectional KV transfer."""
 
+    decode_port: int | None = Field(None, ge=1, le=65535)
+    """llm-d P/D only: first port of the decode engines on a node. The pd-sidecar of the engine on
+    ``decode_port + k`` listens on ``router.decode_sidecar_port + k``, and llm-d routes decode requests to it."""
+
     prometheus_port: int | None = Field(None, ge=1, le=65535)
-    """Port of the router's Prometheus metrics endpoint (None = the vllm-router default)."""
+    """Port of the router's Prometheus metrics endpoint (None = the backend's default)."""
