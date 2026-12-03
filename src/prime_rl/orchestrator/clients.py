@@ -35,6 +35,7 @@ from verifiers.v1.configs.client import (
 
 from prime_rl.configs.algorithm import FrozenModelConfig
 from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig
+from prime_rl.orchestrator.inference_metrics import resolve_client_roles
 from prime_rl.utils.logger import get_logger
 
 
@@ -625,9 +626,9 @@ async def _pause_engines(
     released blocks."""
     logger = get_logger()
     logger.debug(f"Pausing inference engines to update weights to policy v{step}")
-    roles = roles or [None] * len(admin_clients)
-    prefill = [client for client, role in zip(admin_clients, roles, strict=True) if role == "prefill"]
-    rest = [client for client, role in zip(admin_clients, roles, strict=True) if role != "prefill"]
+    resolved_roles = resolve_client_roles(len(admin_clients), roles)
+    prefill = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role == "prefill"]
+    rest = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role != "prefill"]
     pause_times: list[float] = []
     for clients in (prefill, rest):
         pause_times += await _post_all(clients, "/pause", params={"mode": "keep", "clear_cache": "false"})

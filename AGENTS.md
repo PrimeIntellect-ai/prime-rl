@@ -63,6 +63,14 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 - **Conservative test additions**: don't add new tests unless the user explicitly asks for them or it's clearly necessary. Editing existing tests is fine, but adding new test files or test functions should be the exception, not the default.
 - **Test what matters**: only test code with clear, isolated logic — pure functions, abstract base classes, data transformations, well-defined algorithms. Don't test runtime-level code, framework glue, or anything that requires extensive mocking/patching just to get a test to pass. If you need to patch everything out to make it testable, it's probably not worth testing.
 
+## Kubernetes and external orchestrators
+
+`prime-rl` owns run config resolution and process launch; external orchestrators (such as `prime-factory-operator`) only materialize infrastructure.
+
+- Put role-specific vLLM flags, parallelism, kernel workarounds, role env vars, and router/transport settings in `prime-rl-configs` (`for_pd_role`, `dump_rl_components`, `dump_pd_components`), never only in SLURM templates.
+- Ship `[project.scripts]` entrypoints (like `router`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
+- Keep orchestrator helpers (like `resolve_client_roles`) compatible with both SLURM per-rank external LB and Kubernetes per-pod internal DP.
+
 ## Git
 
 - **Branch prefixes**: use `feat/`, `fix/`, `chore/`; use `exp/` for experiment branches (configs, run summaries, pins, notes).

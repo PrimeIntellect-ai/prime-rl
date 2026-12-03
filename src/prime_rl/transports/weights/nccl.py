@@ -13,7 +13,7 @@ from prime_rl.configs.shared import NCCLWeightBroadcastConfig
 from prime_rl.trainer.models import PreTrainedModelPrimeRL
 from prime_rl.trainer.utils import get_world
 from prime_rl.trainer.vlm import get_layer_prefix
-from prime_rl.transports.weights.base import WeightReceiver, WeightSender
+from prime_rl.transports.weights.base import WeightReceiver, WeightSender, resolve_weight_broadcast_host
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.nccl import (
     create_nccl_communicator,
@@ -224,7 +224,7 @@ class NCCLWeightSender(WeightSender):
     ):
         super().__init__(output_dir, config.timeout)
         self.nccl_broadcast_sender = NCCLBroadcaster(
-            config.host,
+            resolve_weight_broadcast_host(config.host),
             config.port,
             0,
             config.inference_world_size + 1,
@@ -245,7 +245,7 @@ class NCCLWeightReceiver(WeightReceiver):
 
     async def initialize(self) -> None:
         await self.admin_plane.initialize_nccl(
-            host=self.config.host,
+            host=resolve_weight_broadcast_host(self.config.host),
             port=self.config.port,
             timeout=self.config.timeout,
             inference_world_size=self.config.inference_world_size,

@@ -24,9 +24,15 @@ from modelexpress_rl import (
 from torch import nn
 
 from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig
-from prime_rl.transports.weights.base import WeightReceiver, WeightSender, marker_exists
+from prime_rl.transports.weights.base import (
+    WeightReceiver,
+    WeightSender,
+    marker_exists,
+    resolve_weight_broadcast_host,
+)
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.pathing import wait_for_path
+from prime_rl.utils.process import wait_for_port
 
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
@@ -47,13 +53,16 @@ class ModelExpressWeightSender(WeightSender):
         tensors.update(model.state_dict())
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+        host = resolve_weight_broadcast_host(self.config.host)
+        server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
+        wait_for_port(host, self.config.port)
         self._trainer = ModelExpressTrainerClient.initialize(
             ModelExpressTrainerConfig(
                 engine_context=FSDPTrainerContext(wire_dtype_overrides=overrides),
                 model_name=self.model_name,
                 device_id=self.world.local_rank,
-                server_url=f"{self.config.host}:{self.config.port}",
+                server_url=server_url,
                 staging_mode=TrainerStagingMode[self.config.staging_mode],
                 payload_format=WeightPayloadFormat.FULL_TENSOR,
             )
@@ -78,7 +87,7 @@ class ModelExpressWeightSender(WeightSender):
             )
         if self.world.is_master:
             workers: dict[str, TrainerTensorsMetadata] = dict(gathered_workers)
-            self._control = ModelExpressControlClient.connect(server_url=f"{self.config.host}:{self.config.port}")
+            self._control = ModelExpressControlClient.connect(server_url=server_url)
             atexit.register(self._control.close)
             mesh = self._control.create_trainer_mesh(
                 model_name=self.model_name,
@@ -146,10 +155,12 @@ class ModelExpressWeightSender(WeightSender):
 
 class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
-        self._control = ModelExpressControlClient.connect(server_url=f"{self.config.host}:{self.config.port}")
+        host = resolve_weight_broadcast_host(self.config.host)
+        await asyncio.to_thread(wait_for_port, host, self.config.port)
+        self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
         atexit.register(self._control.close)
         await self.admin_plane.initialize_modelexpress(
-            self.config.host,
+            host,
             self.config.port,
             self.config.timeout,
             self.config.inference_world_size,

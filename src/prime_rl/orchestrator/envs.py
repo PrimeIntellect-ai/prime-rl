@@ -16,6 +16,8 @@ its workers keep the episode itself and its training samples.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
@@ -33,6 +35,7 @@ from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.utils.config import env_worker_pool_key
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
@@ -230,7 +233,7 @@ class Env:
             self.late_restores.extend(save.result().restores.values())
 
     async def discard(self, snapshots: list[dict]) -> list[str]:
-        """Delete box snapshots this run owns; returns the ids of the deleted."""
+        """Delete snapshots this run owns; returns the ids of the deleted."""
         return await self.env_clients[0].discard(snapshots)
 
 
@@ -318,6 +321,23 @@ class EvalEnv(Env):
 
 
 EnvT = TypeVar("EnvT", bound=Env)
+
+
+def with_peer_addresses(addresses: dict[tuple[str, str], str | None]) -> dict[tuple[str, str], str | None]:
+    """``addresses`` with the pools an external orchestrator runs: ``PRL_ENV_ADDRESSES``, a JSON
+    object of ``env_worker_pool_key`` to the address its pool listens on. A source's own
+    ``serve.address`` wins; a source with neither waits on its address file as before."""
+    raw = os.environ.get("PRL_ENV_ADDRESSES")
+    if not raw:
+        return addresses
+    peers = json.loads(raw)
+    keys = {env_worker_pool_key(split, name): (split, name) for split, name in addresses}
+    if unknown := sorted(set(peers) - set(keys)):
+        raise ValueError(f"PRL_ENV_ADDRESSES names no source of this run: {unknown}")
+    return {
+        key: address if address is not None else peers.get(env_worker_pool_key(*key))
+        for key, address in addresses.items()
+    }
 
 
 def replica_address_files(config_dir: Path, split: str, name: str, replicas: int | None) -> list[Path]:
