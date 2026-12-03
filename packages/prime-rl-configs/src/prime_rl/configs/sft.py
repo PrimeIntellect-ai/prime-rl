@@ -11,6 +11,7 @@ from prime_rl.configs.supervised import (
     SupervisedTrainerConfig,
     check_sources,
 )
+from prime_rl.configs.system_one import SystemOneConfig
 from prime_rl.utils.config import BaseConfig
 
 
@@ -107,6 +108,9 @@ class SFTDataConfig(BaseDataConfig):
     loss_mask: LossMaskConfig = LossMaskConfig()
     """Which message types contribute to the loss."""
 
+    system_one: SystemOneConfig | None = None
+    """Read the sources as System One records, rendered by the model's System One strategy and trained with the decision loss. Needs no renderer."""
+
     @model_validator(mode="after")
     def validate_sources(self):
         check_sources(self.source)
@@ -140,9 +144,16 @@ class SFTConfig(SupervisedTrainerConfig):
     """Validation configuration. If None, no validation runs."""
 
     @model_validator(mode="after")
+    def validate_val_system_one(self):
+        val = self.val.data.system_one if self.val is not None else None
+        if val is not None and (self.data.system_one is None or val.brier_weight != 0):
+            raise ValueError("val.data.system_one needs data.system_one and sets only its columns")
+        return self
+
+    @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
-        if self.data.fake is not None and self.val is None:
+        if self.data.system_one is not None or (self.data.fake is not None and self.val is None):
             return self
 
         model_id = self.tokenizer.name or self.model.name

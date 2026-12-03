@@ -56,6 +56,7 @@ from prime_rl.trainer.pretrain.data import (
     warn_if_no_document_separator,
 )
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset, setup_sft_dataset
+from prime_rl.trainer.sft.system_one.train import setup_system_one
 from prime_rl.trainer.val import Validation
 from prime_rl.trainer.utils import (
     GarbageCollection,
@@ -172,6 +173,8 @@ def train(config: SFTConfig | PretrainConfig):
         if checkpoint_step is not None:
             ckpt_manager.prefetch(checkpoint_step)
 
+    system_one = setup_system_one(config, tokenizer, model_files.config)  # None unless [data.system_one]
+
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
     from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
@@ -252,7 +255,7 @@ def train(config: SFTConfig | PretrainConfig):
         else:
             warn_if_no_document_separator(dataset.sampler.shards, tokenizer)
     else:
-        dataset = setup_sft_dataset(
+        dataset = (system_one.setup_dataset if system_one else setup_sft_dataset)(
             tokenizer,
             config.data,
             dp_rank=dp_rank,
@@ -319,6 +322,8 @@ def train(config: SFTConfig | PretrainConfig):
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
+        if system_one is not None:
+            return system_one.compute_loss(model, micro_batch)
         input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
         position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
         target_ids = micro_batch["target_ids"].to("cuda", non_blocking=True)
@@ -400,7 +405,7 @@ def train(config: SFTConfig | PretrainConfig):
         return mean_loss, nan_count.item()
 
     def run_sft_validation(step: int) -> dict[str, float]:
-        val_dataset = setup_sft_dataset(
+        val_dataset = (system_one.setup_dataset if system_one else setup_sft_dataset)(
             tokenizer,
             config.val.data,
             dp_rank=dp_rank,
@@ -695,6 +700,7 @@ def train(config: SFTConfig | PretrainConfig):
             "loss/mean": loss,
             "loss/perplexity": math.exp(min(loss, 20)),
             "loss/nan_count": result.nan_count,
+            **(system_one.stats.compute_stats() if system_one else {}),
             "step": progress.step,
         }
         # Log tensor stats

@@ -167,6 +167,8 @@ class CatDataset(StatefulIterableDataset):
             for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
                 packed_samples[key].append(sample[key])
             packed_samples["seq_lens"].extend(sample["seq_lens"])
+            if "sample_data" in sample:  # per-sample values a dataset attaches
+                packed_samples["sample_data"].append(sample["sample_data"])
 
             sample_mm_kwargs = sample.get("mm_kwargs")
             sample_mm_type_ids = sample.get("mm_token_type_ids")
@@ -232,6 +234,7 @@ class CatDataset(StatefulIterableDataset):
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
             result["seq_lens"][-1] += pad_len
         result["mm_kwargs"] = packed["mm_kwargs"]
+        result["sample_data"] = packed.get("sample_data")
         if packed["mm_token_type_ids"] is not None:
             type_ids = np.concatenate(packed["mm_token_type_ids"])[:seq_len]
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
@@ -255,6 +258,7 @@ def cat_collate(samples: list[Sample]) -> Batch:
         "mm_token_type_ids": torch.from_numpy(mm_token_type_ids).unsqueeze(0)
         if mm_token_type_ids is not None
         else None,
+        "sample_data": sample.get("sample_data"),
     }
 
 

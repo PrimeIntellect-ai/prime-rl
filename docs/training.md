@@ -14,6 +14,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Important Metrics](#important-metrics)
 - [SFT Trainer](#sft-trainer)
   - [Dataset Format](#dataset-format)
+  - [System One Data](#system-one-data)
   - [Launch](#launch-1)
   - [SFT-Specific Knobs](#sft-specific-knobs)
   - [Important Metrics](#important-metrics-1)
@@ -310,6 +311,30 @@ The same config selects the renderer for RL under `[orchestrator.renderer]`. The
 **VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, and Qwen3.8 Flash Next (`qwen4_exp`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
 
 See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectories) for the full picture.
+
+### System One Data
+
+`[data.system_one]` trains a decision model. The model's System One strategy renders each record as tokens and reads each question's option logits from the final hidden states, inside the model's forward in place of the LM head. The decision loss trains those logits on the record's labels. Sources, packing, resume and validation work as for chat data, and no `[renderer]` is needed. `[val.data]` sources are read as records too, with `[val.data.system_one.columns]` if set, else the training columns.
+
+**Records.** One row per record. `state`, `questions`, `label` and `soft_label` hold JSON text (a text state is a JSON string); `[data.system_one.columns]` renames them and `id`.
+
+| Column | Content |
+|---|---|
+| `questions` | question id → `{"type", "instructions", "criteria"}`. `noul`: options `false`, `true`; `criteria` may describe each. `choice`: `criteria` maps option ids to descriptions. `score`: `criteria` lists level descriptions, lowest first; options `0` … `n-1` |
+| `label` | optional; question id → hard label (`true`/`false`, an option id, or a level) |
+| `soft_label` | optional; question id → option → probability, normalised and used over `label` |
+| `id` | optional record name for errors; default `<source>/<split>/<row index>` |
+
+A question with neither `label` nor `soft_label` is not trained. A record with no labelled question or a rendering longer than `seq_len` is skipped with a warning; one the strategy renders as `None` is skipped silently, since the strategy says why. A malformed record stops the run when it is read, as a malformed chat row does.
+
+**Loss and metrics.** Soft cross-entropy plus `brier_weight` (default 0) × Brier score per labelled question, in float32. `loss_mask` is True at exactly one token per labelled question (the last token it is read at, which is what `log.log_data` shows), so `loss/mean`, `val/loss` and the gradient scaling count labelled questions. `loss/perplexity` and `val/perplexity` are exp of that loss. `loss/accuracy/*` and `val/accuracy/*` say how often the top logit is a top option of the target.
+
+**Strategies.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` under the first entry of `architectures` in the checkpoint's `config.json`; the trainer builds it as `Strategy(tokenizer, model_config)`. The registry ships empty.
+
+- `render_request(request, max_tokens)` returns a `RenderedRequest` (`input_ids`, attention segments `seq_lens`, and per question its `read_spans`: increasing `[start, end)` spans), or `None` to skip, for example a record with more questions or options than the model takes. It must be deterministic.
+- `option_logits(model, hidden_states, input_ids, packed_questions)` returns every question's option logits concatenated, 1-D, in `Question.options` order. It attends causally within a segment (padding joins the last one), calls the model's modules rather than their raw weights, and the model must freeze any trainable parameter it never uses.
+
+**Not supported:** `model.cp > 1`, `[model.vlm]` and `[data.fake]`.
 
 ### Launch
 
