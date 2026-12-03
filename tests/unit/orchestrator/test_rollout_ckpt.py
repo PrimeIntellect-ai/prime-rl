@@ -441,6 +441,33 @@ def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
         assert g.emitted + g.episodes_to_schedule == g.target_episodes
 
 
+def test_a_forked_run_never_owns_the_snapshots_a_restore_point_carries_over():
+    """An episode continued from another run's checkpoint is saved again before it
+    reaches a call: its new restore point still holds the other run's snapshot, which
+    this run neither records nor deletes."""
+
+    async def run():
+        env = FakeEnv()
+        d = dispatcher(env)
+        resumed = group(to_schedule=0, emitted=1)
+        d.resume_open_work([resumed], [OpenEpisode(resumed.group_id, restore_ref("parent"), owned=False)])
+        assert await d.try_schedule("train")
+        (meta,) = d.inflight.values()
+        carried = restore_ref("e1")
+        carried.snapshots = [{"id": "s-parent"}, {"id": "s-e1"}]
+
+        _, (episode,) = d.open_work({meta.dispatch_id: carried})
+        assert episode.foreign == {"s-parent"}
+        assert owned_snapshots({"episodes": [episode]}) == [{"id": "s-e1"}]
+        assert Orchestrator.own_snapshots(SimpleNamespace(dispatcher=d), [carried]) == [{"id": "s-e1"}]
+
+        for task in list(d.inflight):
+            task.cancel()
+        await asyncio.gather(*d.inflight, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_results_on_their_way_into_a_full_queue_are_queued_results():
     async def run():
         d = dispatcher(FakeEnv())

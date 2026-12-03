@@ -272,7 +272,13 @@ def count_open_work(work: dict) -> dict[str, int]:
 
 def owned_snapshots(work: dict) -> list[dict]:
     """The snapshots (boxes and tool server VMs) the checkpoint of ``work`` restores from and this run deletes."""
-    return [s for e in work["episodes"] if e.restore is not None and e.owned for s in e.restore.snapshots]
+    return [
+        s
+        for e in work["episodes"]
+        if e.restore is not None and e.owned
+        for s in e.restore.snapshots
+        if s["id"] not in e.foreign
+    ]
 
 
 def payload_refs(work: dict) -> dict[str, set[str]]:
