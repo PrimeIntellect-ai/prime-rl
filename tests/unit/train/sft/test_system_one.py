@@ -88,9 +88,6 @@ def test_source_sample():
     assert [skipped.sample(k) is None for k in range(5)] == [True, True, True, False, True]
     with pytest.raises(ValueError, match="RenderedRequest contract"):
         source([row("overlap", LABEL)]).sample(0)
-    dead = source([row(), row("skip", LABEL)])
-    with pytest.raises(ValueError, match="every record this rank reads is skipped"):
-        [dead.sample(k) for k in range(2)]
 
 
 def test_packing_carries_sample_data():

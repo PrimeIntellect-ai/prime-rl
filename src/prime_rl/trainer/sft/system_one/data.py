@@ -194,20 +194,8 @@ class SystemOneSource(HFSource):
     def __init__(self, dataset, strategy, columns, *, name, split, shuffle, seed, seq_len):
         super().__init__(dataset, None, name=name, shuffle=shuffle, seed=seed, seq_len=seq_len)
         self.strategy, self.system_one_columns, self.split = strategy, columns, split
-        self.skips, self.skipped = 0, set()
 
     def _process(self, example: dict) -> Sample | None:
-        if (sample := self._render(example)) is not None:
-            self.skips, self.skipped = 0, set()
-        else:
-            self.skips += 1
-            self.skipped.add(example["__index"])
-        # A data rank reads some rows per pass: shuffled, other rows each pass; unshuffled, the same ones
-        if len(self.skipped) == self.size or (not self.shuffle and self.skips > 2 * self.size):
-            raise ValueError(f"System One source {self.name!r}: every record this rank reads is skipped")
-        return sample
-
-    def _render(self, example: dict) -> Sample | None:
         request, targets = parse_record(example, self.system_one_columns, self.name, self.split)
         if all(target is None for target in targets):
             self.logger.warning(f"Skipping record {request.id!r}: none of its questions has a label")
