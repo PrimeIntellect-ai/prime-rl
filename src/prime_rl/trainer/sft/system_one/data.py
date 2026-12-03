@@ -212,6 +212,7 @@ class SystemOneSource(HFSource):
             return None
         loss_mask, questions = np.zeros(num_tokens, dtype=bool), []
         for question, question_read_spans, target in zip(request.questions, rendered["read_spans"], targets):
+            # Only for the trainer's count: one token per labelled question; the readout uses all read tokens
             if target is not None:
                 loss_mask[question_read_spans[-1][1] - 1] = True
             questions.append(
