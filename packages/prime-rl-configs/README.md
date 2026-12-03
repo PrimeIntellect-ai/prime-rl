@@ -31,7 +31,7 @@ prime_rl/configs/
     trainer/       __init__: TrainerSection, TrainerConfig · sft · pretrain · base · model · moe · optim · loss · data · ckpt
     orchestrator/  __init__: OrchestratorSection, OrchestratorConfig · sources · sampling · curriculum · ckpt
     engine/        __init__: EngineSection, EngineConfig · vllm · kv_cache · deployment
-    router.py  env_worker_pool.py  online_eval.py  resume_cleanup.py  modelexpress_server.py
+    router.py  env_worker_pool.py  online_eval.py  modelexpress_server.py
   blocks/          the blocks that several modules use: weight_broadcast, deployment, slurm, monitors, log, client,
                    run, ckpt, model, algorithm, transport
 ```
