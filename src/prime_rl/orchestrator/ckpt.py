@@ -43,12 +43,11 @@ from prime_rl.orchestrator.train_sink import QueuedSample
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, GroupCancellation, Progress, TrainBatch
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
-from prime_rl.transports.payload import link_or_copy, persist_payloads
+from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
 
 ROLLOUTS_DIR = "rollouts"
-ARRAYS_DIR = "arrays"
 OPEN_WORK_FILE = "open_work.pkl"
 RESUMED_DIR = "resumed"
 SNAPSHOTS_FILE = "rollout_snapshots.json"
