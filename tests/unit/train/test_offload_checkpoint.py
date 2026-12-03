@@ -329,6 +329,7 @@ class Run:
             offload=setup.offload,
             model=self.model,
             full_offload_dtype_policy=get_full_offload_dtype_policy(self.model) if setup.offload == "full" else None,
+            offload_chunk_bytes=self.config.offload_chunk_bytes,
         )
         if not setup.fused_adamw:
             for group in self.optimizer.param_groups:

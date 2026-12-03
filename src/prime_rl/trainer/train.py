@@ -193,6 +193,7 @@ def train(config: SFTConfig | PretrainConfig):
         offload=config.model.offload,
         model=model,
         full_offload_dtype_policy=(get_full_offload_dtype_policy(model) if config.model.offload == "full" else None),
+        offload_chunk_bytes=config.model.offload_chunk_bytes,
     )
 
     # Set up the learning rate scheduler
