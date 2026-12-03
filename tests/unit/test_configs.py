@@ -2506,13 +2506,21 @@ PD_INFERENCE = {"deployment": {"type": "disaggregated", "num_prefill_replicas": 
 
 RL_EVAL = {"eval": {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}}
 PRETRAIN_DATA = {"data": {"source": [{"name": "a", "path": "a"}]}}
+MODELEXPRESS = {"type": "modelexpress", "port": 9000}
 ENTRYPOINTS = {
     "rl": lambda: rl_config(),
     "rl-inference-eval": lambda: rl_config(inference={}, orchestrator=RL_EVAL),
     "rl-multi-node": lambda: rl_config(deployment=MULTI_NODE_RL, inference={}, slurm={}),
     "rl-multi-node-pd": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_INFERENCE, slurm={}),
+    "rl-modelexpress": lambda: rl_config(inference={}, weight_broadcast=MODELEXPRESS),
+    "rl-multi-node-modelexpress": lambda: rl_config(
+        deployment=MULTI_NODE_RL, inference={}, slurm={}, weight_broadcast=MODELEXPRESS
+    ),
     "sft": lambda: SFTConfig(),
     "sft-online-eval": lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}),
+    "sft-online-eval-modelexpress": lambda: SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": {}, "weight_broadcast": MODELEXPRESS}
+    ),
     "pretrain": lambda: PretrainConfig.model_validate(PRETRAIN_DATA),
     "inference": lambda: InferenceConfig(),
     "inference-pd": lambda: InferenceConfig(deployment=PD_INFERENCE["deployment"], slurm={}),
@@ -2551,3 +2559,27 @@ def test_engine_behind_a_router_listens_on_the_backend_port():
     assert config.router_config().port == 9000
     assert config.router_config().worker_urls == ["http://localhost:9100"]
     assert InferenceConfig(server={"port": 9000}, router=None).engine_config().server.port == 9000
+
+
+def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
+    """The server is a component: its builder gives it the broadcast's port, and the trainer's JSON is not its
+    config. A SLURM job that uses an external server starts none."""
+    from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
+    from prime_rl.utils.config import dump_components
+
+    config = ENTRYPOINTS["rl-modelexpress"]()
+    dumps = dump_components(config)
+    parsed = cli(ModelExpressServerConfig, args=["@", write_json(tmp_path / "mx.json", dumps["modelexpress-server"])])
+    assert parsed.port == 9000
+    with pytest.raises(ConfigFileError, match="--optim\\n  Extra inputs are not permitted"):
+        cli(ModelExpressServerConfig, args=["@", write_json(tmp_path / "trainer.json", dumps["trainer"])])
+
+    external = rl_config(
+        deployment=MULTI_NODE_RL, inference={}, slurm={"launch_modelexpress": False}, weight_broadcast=MODELEXPRESS
+    )
+    assert "modelexpress-server" not in external.components()
+
+
+def write_json(path, data) -> str:
+    path.write_text(json.dumps(data))
+    return path.as_posix()

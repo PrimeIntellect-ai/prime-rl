@@ -165,9 +165,10 @@ def rl_local(config: RLConfig):
             )
 
     with ProcessGroup() as processes:
-        if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
-            logger.info(f"Starting ModelExpress server on port {config.weight_broadcast.port}")
-            start_modelexpress(processes, config.weight_broadcast.port, log_dir, base_env)
+        modelexpress = config.modelexpress_server_config(log_dir)
+        if modelexpress is not None:
+            logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
+            start_modelexpress(processes, modelexpress.port, modelexpress.log_dir, base_env)
 
         if config.inference:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
