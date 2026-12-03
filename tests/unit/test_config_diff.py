@@ -3,8 +3,8 @@ from typing import Annotated
 import pytest
 from pydantic import BaseModel
 
+from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
-from prime_rl.configs.shared import ResumeConfig
 from prime_rl.utils.diff import Frozen, Live, diff_config, frozen_raw_changes, merge_resumed_config
 
 

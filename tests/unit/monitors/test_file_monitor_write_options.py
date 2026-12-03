@@ -9,7 +9,7 @@ import asyncio
 import orjson
 import pytest
 
-from prime_rl.configs.monitors import FileMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
 from prime_rl.monitors.file.traces import get_annotations_dir, get_trace_stream

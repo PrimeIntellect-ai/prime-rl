@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.shared import LogConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir, dump_resolved_config
+from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.blocks.log import LogConfig
+from prime_rl.utils.config import default_output_dir, dump_resolved_config
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.orchestrator import EnvConfig
+    from prime_rl.configs.components.orchestrator.sources import EnvConfig
 
 
 class StaticPoolConfig(BaseConfig):
@@ -128,3 +128,8 @@ def env_worker_pool_config(
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
         }
     )
+
+
+def env_worker_pool_key(split: str, name: str) -> str:
+    """How a run names one of its env worker pools, in ``components()`` and ``PRL_ENV_ADDRESSES``."""
+    return f"envs/{split}/{name}"

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import orjson
 
-from prime_rl.configs.monitors import FileMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.dashboard.server import trace_updates
 from prime_rl.monitors.file.monitor import FileMonitor
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path

@@ -1,123 +1,135 @@
 import uuid
+import warnings
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.ckpt import ResumeConfig
+from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig, RunConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastSection
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
-from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
-from prime_rl.configs.monitors import MonitorsConfig
-from prime_rl.configs.shared import ResumeConfig, RunConfig, SupervisedLogConfig, WeightBroadcastSection
-from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
+from prime_rl.configs.components.trainer.optim import (
+    AdamWConfig,
+    ConstantSchedulerConfig,
+    OptimizerConfig,
+    SchedulerConfig,
+    validate_scheduler,
+)
+from prime_rl.utils.config import default_output_dir
 
 
-class BaseDataConfig(BaseConfig):
-    batch_size: int = Field(128, ge=1)
-    """Global batch size."""
+class BaseTrainerConfig(BaseConfig):
+    """Fields and validators shared by the RL trainer (``TrainerConfig``) and the SFT and pretraining trainer
+    (``SupervisedTrainerConfig``)."""
 
-    seq_len: int = Field(128, ge=1)
-    """Sequence length."""
+    auto_freeze_moe_router: ClassVar[bool]
+    auto_weight_decay: ClassVar[float]
 
-    micro_batch_size: int = Field(1, ge=1)
-    """Per-step micro batch size. ``batch_size`` must be divisible by this."""
+    model: TrainerModelConfig = TrainerModelConfig()
 
-    num_workers: int = Field(1, ge=1)
-    """Number of dataloader worker processes. Batches are prepared and pinned in the background so tokenization/packing overlaps with training."""
+    tokenizer: TokenizerConfig = TokenizerConfig()
 
-    pad_to_seq_len: bool = False
-    """Pad every packed row to ``seq_len * micro_batch_size`` instead of to a multiple of ``model.cp``. Rows then have
-    one static shape, which avoids recompilation on dynamic sequence lengths (torch.compile, DeepGEMM JIT kernels, ...)
-    at the cost of extra padding."""
+    optim: OptimizerConfig = AdamWConfig()
+
+    scheduler: SchedulerConfig = ConstantSchedulerConfig()
+
+    ckpt: TrainerCheckpointConfig | None = None
+
+    log: TrainerLogConfig = TrainerLogConfig()
+
+    matmul_precision: Literal["highest", "high", "medium"] = "high"
+    """Precision for float32 matrix multiplications. ``highest`` is full FP32 (required on ROCm/AMD GPUs to avoid catastrophic precision loss in softmax over large vocabularies). ``high`` enables TF32 on NVIDIA GPUs for a speedup with minor precision tradeoff. See ``torch.set_float32_matmul_precision``."""
+
+    max_steps: int | None = None
+    """Maximum number of training steps. If None, runs indefinitely."""
+
+    memory_profiler_path: Path | None = None
+    """Path to write the memory profile to."""
+
+    gc: GCConfig | None = GCConfig()
+    """Garbage collection config. Disables automatic GC and runs deterministic collections every N steps to avoid stragglers. Set to null to use Python's default GC behavior."""
+
+    trace_path: Path | None = None
+    """Path to write the PyTorch profiler trace to."""
+
+    dist_timeout_seconds: int = 900
+    """Timeout in seconds for torch distributed ops: a hung collective (e.g. a dead rank) fails the run after this long."""
+
+    heartbeat: HeartbeatConfig | None = None
+    """BetterStack heartbeat configuration for monitoring training progress."""
+
+    control: ControlConfig | None = None
+    """Serve the run control API on the master rank (pause or checkpoint the run
+    after the next step). If None, the run takes no control requests."""
+
+    env_vars: EnvVars = {}
+    """Extra environment variables for the trainer process(es). Merged on top of the launcher defaults."""
 
     @model_validator(mode="after")
-    def validate_batch_size(self):
-        if self.batch_size % self.micro_batch_size != 0:
-            raise ValueError("Batch size must be divisible by micro batch size")
-        if self.batch_size < self.micro_batch_size:
-            raise ValueError("Batch size must be greater than or equal to micro batch size")
+    def resolve_auto_defaults(self):
+        if self.model.freeze_moe_router == "auto":
+            self.model.freeze_moe_router = self.auto_freeze_moe_router
+        if self.optim.weight_decay == "auto":
+            self.optim.weight_decay = self.auto_weight_decay
         return self
 
-
-class BaseSourceConfig(BaseConfig):
-    """One named source of the training data (``[[data.source]]``), in pretraining and SFT."""
-
-    name: str = Field(pattern=r"^[^/]+$")
-    """Names the source in the ``progress/<name>/*`` metrics."""
-
-    weight: float | None = Field(None, ge=0)
-    """The source's relative weight: its share of the training data (tokens in pretraining, samples in SFT) is its
-    weight over the sum of all weights. If None on every source, the share is the source's share of all sources' data
-    (tokens in pretraining, rows in SFT)."""
-
-
-def check_sources(sources: list[BaseSourceConfig]) -> None:
-    """Raise if two sources share a name, or the weights are set on only some sources or sum to 0."""
-    names = [source.name for source in sources]
-    if len(set(names)) < len(names):
-        raise ValueError(f"data.source: the names must be unique, got {names}")
-    weights = [source.weight for source in sources]
-    if None in weights and any(weight is not None for weight in weights):
-        raise ValueError("data.source: set weight on every source or on none (natural shares)")
-    if None not in weights and sum(weights) <= 0:
-        raise ValueError("data.source: the weights must sum to more than 0")
-
-
-class BaseValConfig(BaseConfig):
-    interval: int = Field(50, ge=1)
-    """Run validation every N training steps."""
-
-    eval_on_start: bool = False
-    """Run validation before the first training step."""
-
-    data: BaseDataConfig
-
-
-class DocumentsValSetConfig(BaseConfig):
-    """Pre-tokenized documents. Every document is scored on its own, from its first token, in non-overlapping windows
-    of ``seq_len`` scored tokens: a longer document continues in the next window, which does not see the tokens
-    before it."""
-
-    type: Literal["documents"] = "documents"
-
-    name: str = Field(pattern=r"^[^/]+$")
-    """Names the set's metrics, ``val/<name>/<metric>@<seq_len>``, e.g. ``val/fineweb-edu/bpb@2k``."""
-
-    path: Path
-    """Folder of datatrove tokenized shards, as for a pretraining source's ``path``. The tokens are scored as stored."""
-
-    seq_len: int | None = Field(None, ge=1)
-    """Context length: the most input tokens a scored sequence has. Defaults to the training ``data.seq_len``."""
-
-
-class ValConfig(BaseConfig):
-    interval: int = Field(50, ge=1)
-    """Run validation every N training steps."""
-
-    eval_on_start: bool = False
-    """Run validation before the first training step."""
-
-    set: list[DocumentsValSetConfig] = Field(min_length=1)
-    """The validation sets (``[[val.set]]``). Each logs ``val/<name>/loss@<seq_len>``, the mean loss per scored
-    token, and with a byte-level BPE tokenizer ``val/<name>/bpb@<seq_len>``, bits per UTF-8 byte of the scored
-    tokens."""
-
-    num_samples: int | None = Field(None, ge=1)
-    """Items per set and validation: the first ``num_samples`` documents of each set, the same ones every time. If
-    None, every item."""
-
-    micro_batch_tokens: int | None = Field(None, ge=1)
-    """Tokens per packed row of the sets (one forward pass). Defaults to the training micro-batch
-    (``data.seq_len * data.micro_batch_size``) or the longest set ``seq_len``, whichever is larger, rounded up to a
-    multiple of ``model.cp``; must be at least that longest ``seq_len``."""
-
-    save_arrays: bool = False
-    """Write the per-item arrays (npz) and summary (json) of every set to ``<run_dir>/val/step_N/``."""
+    @model_validator(mode="after")
+    def full_optimizer_offload_requires_supported_optimizer(self):
+        if self.model.offload == "full" and self.optim.type not in ("adamw", "sign_sgd"):
+            raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
+        return self
 
     @model_validator(mode="after")
-    def validate_unique_names(self):
-        names = [val_set.name for val_set in self.set]
-        if len(set(names)) < len(names):
-            raise ValueError(f"val.set names must be unique: {names}")
+    def full_optimizer_offload_disables_grad_clipping(self):
+        if self.model.offload == "full" and self.optim.max_norm is not None:
+            warnings.warn(
+                "Gradient clipping prevents optimizer-in-backward overlap with CPU optimizer offload. "
+                "Automatically setting optim.max_norm to None (disabled).",
+                stacklevel=1,
+            )
+            self.optim.max_norm = None
+        return self
+
+    @model_validator(mode="after")
+    def vlm_freeze_incompatible_with_lora(self):
+        if self.model.vlm is not None and not self.model.vlm.freeze_vision_encoder and self.model.lora is not None:
+            raise ValueError(
+                "freeze_vision_encoder=false is incompatible with LoRA. "
+                "LoRA freezes all non-adapter parameters including the vision encoder."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def dont_do_massive_traces(self):
+        if self.trace_path:
+            if self.max_steps is None:
+                raise ValueError("Must specify max_steps when tracing")
+            if self.max_steps >= 10:
+                raise ValueError(
+                    "Tracing more than 10 steps is not recommended as your trace will be massive. Remove this line if you really want to trace more steps."
+                )
+        return self
+
+    @model_validator(mode="after")
+    def validate_scheduler_steps(self):
+        validate_scheduler(self.scheduler, self.max_steps)
+        return self
+
+    @model_validator(mode="after")
+    def auto_setup_tokenizer(self):
+        if self.tokenizer.name is None:
+            self.tokenizer.name = self.model.name
+        if self.tokenizer.trust_remote_code is None:
+            self.tokenizer.trust_remote_code = self.model.trust_remote_code
         return self
 
 

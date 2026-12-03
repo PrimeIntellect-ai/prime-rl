@@ -5,14 +5,15 @@ from typing import Literal
 import verifiers.v1 as vf
 from pydantic import AliasChoices, Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_config
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, Placement
+from prime_rl.configs.blocks.client import ClientConfig
+from prime_rl.configs.blocks.log import PeriodicLogConfig
+from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.run import RunConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_config, env_worker_pool_key
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
-from prime_rl.configs.monitors import MonitorsConfig
-from prime_rl.configs.shared import ClientConfig, PeriodicLogConfig, RunConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir, env_worker_pool_key
+from prime_rl.utils.config import default_output_dir
 
 
 class EvalResumeConfig(BaseConfig):

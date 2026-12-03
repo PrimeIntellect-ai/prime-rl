@@ -13,7 +13,7 @@ import orjson
 from verifiers.v1.trace import EXCLUDE_FIELDS
 from verifiers.v1.types import decode_ndarray
 
-from prime_rl.configs.monitors import FileMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import ChunkedJsonl

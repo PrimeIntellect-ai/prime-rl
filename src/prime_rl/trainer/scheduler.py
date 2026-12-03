@@ -6,7 +6,7 @@ from functools import partial
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
-from prime_rl.configs.components.trainer import SchedulerConfig
+from prime_rl.configs.components.trainer.optim import SchedulerConfig
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 
 

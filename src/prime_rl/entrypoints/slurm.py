@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from prime_rl.configs.shared import SlurmConfig
+from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.logger import get_logger
 

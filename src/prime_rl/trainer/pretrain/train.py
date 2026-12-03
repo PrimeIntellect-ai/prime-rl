@@ -1,4 +1,4 @@
-from prime_rl.configs.components.pretrain_trainer import PretrainTrainerConfig
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
 from prime_rl.trainer.train import train
 from prime_rl.utils.config import cli
 from prime_rl.utils.process import set_proc_title

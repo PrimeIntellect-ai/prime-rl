@@ -1,65 +1,20 @@
-from pathlib import Path
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.components.supervised_trainer import (
-    BaseDataConfig,
-    BaseSourceConfig,
-    SupervisedTrainerSection,
-    ValConfig,
-    check_sources,
-)
-from prime_rl.configs.components.trainer import (
+from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.data import PretrainDataConfig, ValConfig
+from prime_rl.configs.components.trainer.model import InitConfig, ScratchInit, TrainerModelConfig
+from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
-    InitConfig,
     LinearSchedulerConfig,
-    ModelConfig,
     MuonConfig,
-    ScratchInit,
     SignSGDConfig,
 )
-from prime_rl.configs.shared import WeightBroadcastConfig
-
-
-class TokenSourceConfig(BaseSourceConfig):
-    """A folder of datatrove tokenized shards, one source of the training data."""
-
-    path: Path
-    """Folder of ``*.ds`` token files, each with its ``.ds.index`` and ``.ds.metadata``."""
-
-    repetitions: float | None = Field(None, ge=1)
-    """How often every token of a fixed subset of the source is seen over the run (needs ``max_steps``). If None, the
-    whole source is read."""
-
-
-class PretrainDataConfig(BaseDataConfig):
-    """Training shards: documents sampled from one or more sources into rows of ``seq_len`` tokens."""
-
-    type: Literal["datatrove"] = "datatrove"
-
-    source: list[TokenSourceConfig] = Field(min_length=1)
-    """The folders to sample documents from (``[[data.source]]``)."""
-
-    seed: int = Field(0, ge=0)
-    """Seed for the order of the documents, within rows too, and for the subsets."""
-
-    document_masking: bool = True
-    """Attention and positions restart at every document and piece. If False, a row is one sequence."""
-
-    eod_mask_loss: bool = True
-    """Don't train the model to predict the first token of the next, unrelated document: no loss where the input is
-    the document separator. The separator is the special token the training shards' documents end with, detected at
-    startup; startup fails if they don't all end with one, unless they start with BOS (then there is nothing to
-    mask)."""
-
-    @model_validator(mode="after")
-    def validate_sources(self):
-        check_sources(self.source)
-        return self
 
 
 class PretrainAdamWConfig(AdamWConfig):
@@ -88,7 +43,7 @@ PretrainSchedulerConfig: TypeAlias = Annotated[
 ]
 
 
-class PretrainModelConfig(ModelConfig):
+class PretrainModelConfig(TrainerModelConfig):
     init: InitConfig = ScratchInit()
 
 

@@ -8,8 +8,8 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
-from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.process import ProcessGroup, wait_for_port
 from prime_rl.utils.utils import get_free_port

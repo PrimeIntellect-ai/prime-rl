@@ -5,7 +5,7 @@ import pytest
 import torch
 from datasets import Dataset
 
-from prime_rl.configs.components.sft_trainer import SFTDataConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
 from prime_rl.trainer.data import get_dataset_progress, get_dataset_state, setup_dataloader, with_workers
 from prime_rl.trainer.sft.data import FakeSource, HFSource, SFTDataset
 

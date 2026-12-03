@@ -13,7 +13,7 @@ from prime_rl.orchestrator.curriculum.samplers.base import TaskSampler
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.orchestrator import DifficultyPoolSamplerConfig
+    from prime_rl.configs.components.orchestrator.curriculum import DifficultyPoolSamplerConfig
     from prime_rl.env.heads import EpisodeHead
 
 

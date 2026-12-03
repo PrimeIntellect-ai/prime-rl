@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.components.orchestrator import (
+from prime_rl.configs.components.orchestrator.curriculum import (
     AdvRangeGateConfig,
     CurriculumConfig,
     DifficultyPoolConfig,

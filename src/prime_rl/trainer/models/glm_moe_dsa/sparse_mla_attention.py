@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from prime_rl.configs.components.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels import cudnn_flashmla_error
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops

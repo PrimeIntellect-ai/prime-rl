@@ -2,8 +2,8 @@ from pathlib import Path
 
 from pydantic import Field
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.shared import ModelExpressWeightBroadcastSection, WeightBroadcastSection
+from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastSection, WeightBroadcastSection
 
 
 class ModelExpressServerConfig(ComponentConfig):

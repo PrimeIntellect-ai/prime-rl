@@ -15,44 +15,36 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
-from prime_rl.configs.algorithm import (
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig
+from prime_rl.configs.blocks.algorithm import (
     CostLengthPenaltyConfig,
     GRPOAlgoConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
 )
-from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
-from prime_rl.configs.components.orchestrator import (
+from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorModelConfig, OrchestratorSection
+from prime_rl.configs.components.orchestrator.sources import (
     EvalSourcesConfig,
-    OrchestratorConfig,
-    OrchestratorSection,
     RLOnlineEvalConfig,
     ScheduledEvalConfig,
     TrainConfig,
     TrainSourceConfig,
 )
-from prime_rl.configs.components.orchestrator import (
-    ModelConfig as OrchestratorModelConfig,
-)
-from prime_rl.configs.components.pretrain_trainer import (
-    PretrainDataConfig,
-    PretrainTrainerConfig,
-    PretrainTrainerSection,
-)
 from prime_rl.configs.components.router import RouterConfig
-from prime_rl.configs.components.sft_trainer import SFTDataConfig, SFTTrainerConfig, SFTTrainerSection
-from prime_rl.configs.components.trainer import ModelConfig as TrainerModelConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
-from prime_rl.configs.entrypoints.base import EntrypointConfig
+from prime_rl.configs.components.trainer.data import PretrainDataConfig, SFTDataConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig, PretrainTrainerSection
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig, SFTTrainerSection
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection, ServingSection
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
-from prime_rl.utils.config import MODES, BaseConfig, check_mode, cli, dump_resolved_config
+from prime_rl.utils.config import MODES, check_mode, cli, dump_resolved_config
 
 # All config config classes
 CONFIG_CLASSES = [
@@ -150,9 +142,32 @@ def test_launch_commands(entrypoint: str, stack: list[Path]):
     cli(SCRIPT_CONFIGS[entrypoint], args=args)
 
 
+CONFIGS_DIR = Path("packages/prime-rl-configs/src/prime_rl/configs")
+MAX_MODULE_LINES = 450
+# RLConfig alone wires every rl component and spans most of this module.
+LONG_MODULES = {"entrypoints/rl.py"}
+# A layer may import only the layers listed for it.
+LAYER_IMPORTS = {
+    "base": (),
+    "blocks": ("blocks",),
+    "components": ("blocks", "components"),
+    "entrypoints": ("blocks", "components", "entrypoints"),
+}
+
+
+def configs_modules() -> dict[str, Path]:
+    """Module name of every file in prime_rl.configs, keyed to its path."""
+    return {
+        ".".join(("prime_rl", "configs", *path.relative_to(CONFIGS_DIR).with_suffix("").parts)).removesuffix(
+            ".__init__"
+        ): path
+        for path in sorted(CONFIGS_DIR.rglob("*.py"))
+    }
+
+
 def test_config_layout():
     """Each public script parses an entrypoint config and each component script a component config, each kept in
-    its own package; components and blocks never import entrypoint configs."""
+    its own package."""
     scripts = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]
     assert scripts.keys() - SCRIPT_CONFIGS.keys() == {"launch", "dashboard"}
     for script, config_cls in SCRIPT_CONFIGS.items():
@@ -164,14 +179,44 @@ def test_config_layout():
         source = Path("src", *module.split(".")).with_suffix(".py").read_text()
         assert f"cli({config_cls.__name__})" in source, f"`{script}` does not parse {config_cls.__name__}"
 
-    configs_dir = Path("packages/prime-rl-configs/src/prime_rl/configs")
-    for path in configs_dir.rglob("*.py"):
-        forbidden = {"entrypoints": (), "components": ("prime_rl.configs.entrypoints",)}.get(
-            path.parent.name, ("prime_rl.configs.entrypoints", "prime_rl.configs.components")
+
+def test_config_package_follows_its_rules():
+    """Enforce the rules in packages/prime-rl-configs/README.md#package-layout."""
+    owners: dict[str, str] = {}
+    components_per_entry: dict[str, list[str]] = {}
+    for name, path in configs_modules().items():
+        relative = path.relative_to(CONFIGS_DIR)
+        layer = relative.parts[0].removesuffix(".py")
+        if layer == "__init__":
+            continue
+        assert layer in LAYER_IMPORTS, f"{relative} is outside base, blocks, components and entrypoints"
+
+        source = path.read_text()
+        lines = source.count("\n")
+        assert lines <= MAX_MODULE_LINES or relative.as_posix() in LONG_MODULES, (
+            f"{relative} has {lines} lines; split it along its TOML sub-tables"
         )
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(forbidden):
-                raise AssertionError(f"{path} imports {node.module}")
+        allowed = tuple(f"prime_rl.configs.{target}" for target in LAYER_IMPORTS[layer])
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("prime_rl.configs."):
+                assert node.module.startswith(allowed) or node.module == "prime_rl.configs.base", (
+                    f"{relative} ({layer}) imports {node.module}"
+                )
+
+        module = importlib.import_module(name)
+        classes = {cls for cls in vars(module).values() if isinstance(cls, type) and cls.__module__ == name}
+        for cls in classes:
+            assert cls.__name__ not in owners, f"{cls.__name__} is defined in {owners[cls.__name__]} and {name}"
+            owners[cls.__name__] = name
+        component_configs = [cls.__name__ for cls in classes if issubclass(cls, ComponentConfig)]
+        if layer == "components":
+            assert len(component_configs) <= 1, f"{relative} defines {component_configs}"
+            components_per_entry.setdefault(relative.parts[1].removesuffix(".py"), []).extend(component_configs)
+        elif layer != "base":
+            assert not component_configs, f"{relative} defines {component_configs} outside components/"
+    del components_per_entry["__init__"]
+    empty = sorted(entry for entry, component_configs in components_per_entry.items() if not component_configs)
+    assert not empty, f"components/ entries without a component config: {empty}"
 
 
 class NestedConfig(BaseConfig):
@@ -1761,7 +1806,7 @@ def test_pd_spill_to_store_runs_the_store_connector_in_capacity_only_mode():
 
 
 def test_pd_role_engines_bake_in_their_role_vllm_and_env():
-    from prime_rl.utils.config import dump_components
+    from prime_rl.configs.base import dump_components
 
     deployment = {
         "type": "disaggregated",
@@ -1808,7 +1853,7 @@ def test_pd_role_engines_bake_in_their_role_vllm_and_env():
 
 
 def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
-    from prime_rl.utils.config import dump_components
+    from prime_rl.configs.base import dump_components
 
     config = RLConfig(
         trainer={},
@@ -1841,7 +1886,7 @@ def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
 
 
 def test_pd_role_engines_set_multi_node_dp_sizes():
-    from prime_rl.utils.config import dump_components
+    from prime_rl.configs.base import dump_components
 
     config = InferenceConfig(
         deployment={
@@ -2262,8 +2307,8 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
 
 
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
+    from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs
-    from prime_rl.utils.config import dump_components
     from prime_rl.utils.pathing import env_worker_pool_command
 
     config = _rl_config_with_env_sources(tmp_path)
@@ -2283,8 +2328,8 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
 
 
 def test_sft_launcher_writes_exactly_the_components(tmp_path):
+    from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.launcher import write_configs
-    from prime_rl.utils.config import dump_components
 
     config = SFTConfig.model_validate(
         {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
@@ -2480,7 +2525,7 @@ def test_rl_fills_env_worker_pool_replicas_per_inference_node():
     )
     assert config.orchestrator_config().env_worker_pool_replicas == 2
 
-    from prime_rl.utils.config import dump_components
+    from prime_rl.configs.base import dump_components
 
     components = dump_components(config)
     assert components["orchestrator"]["env_worker_pool_replicas"] == 2
@@ -2580,7 +2625,7 @@ def test_entrypoints_place_every_component_they_launch(build):
 @pytest.mark.parametrize("build", ENTRYPOINTS.values(), ids=ENTRYPOINTS.keys())
 def test_component_dumps_parse_back_into_their_configs(build):
     """A component process reads its JSON with ``extra="forbid"``, so each dump must validate as its own class."""
-    from prime_rl.utils.config import dump_components
+    from prime_rl.configs.base import dump_components
 
     config = build()
     components = config.components()
@@ -2607,8 +2652,8 @@ def test_engine_behind_a_router_listens_on_the_backend_port():
 def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
     """The server is a component: its builder gives it the broadcast's port, and the trainer's JSON is not its
     config. A SLURM job that uses an external server starts none."""
+    from prime_rl.configs.base import dump_components
     from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
-    from prime_rl.utils.config import dump_components
 
     config = ENTRYPOINTS["rl-modelexpress"]()
     dumps = dump_components(config)
