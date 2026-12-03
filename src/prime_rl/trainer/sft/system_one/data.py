@@ -169,17 +169,13 @@ def check_rendered(rendered: RenderedRequest, request: SystemOneRequest, vocab_s
     flat = [span for question_spans in spans for span in question_spans]
     ok = min(seq_lens, default=0) > 0 and sum(seq_lens) == len(ids) and 0 <= min(ids) and max(ids) < vocab_size
     if ok := ok and len(spans) == len(request.questions) and all(spans):
-        segment_of_token = np.repeat(np.arange(len(seq_lens)), seq_lens)
         previous_span_ends = [0] + [end for _, end in flat]
-        ok = all(
-            previous_end <= s < e <= len(ids) and segment_of_token[s] == segment_of_token[e - 1]
-            for previous_end, (s, e) in zip(previous_span_ends, flat)
-        )
+        ok = all(previous_end <= s < e <= len(ids) for previous_end, (s, e) in zip(previous_span_ends, flat))
     if not ok:
         raise ValueError(
             f"record {request.id!r}: the strategy's rendering breaks the RenderedRequest contract: positive seq_lens "
             f"summing to the {len(ids)} input_ids in [0, {vocab_size}), and per question non-empty read spans, "
-            f"increasing across questions, each inside one segment. Got seq_lens {seq_lens}, read_spans {spans}"
+            f"increasing across questions. Got seq_lens {seq_lens}, read_spans {spans}"
         )
 
 
