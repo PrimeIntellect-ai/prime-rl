@@ -5,7 +5,14 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, Placement, build_component_config
+from prime_rl.configs.base import (
+    BaseConfig,
+    ComponentConfig,
+    EntrypointConfig,
+    Placement,
+    build_component_config,
+    copy_validated,
+)
 from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
@@ -220,11 +227,8 @@ class RLConfig(EntrypointConfig):
         """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
         if self.inference is None:
             return {}
-        engines = self.inference.engine_configs(self.weight_broadcast.type)
-        for engine in engines.values():
-            # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-            engine.server.require_admin_token = True
-        return engines
+        # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
+        return self.inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
@@ -653,7 +657,7 @@ class RLConfig(EntrypointConfig):
             k = 1 if sampling.truncates_distribution() else loss.score_centering_topk
             if sampling.logprobs is not None and sampling.logprobs < k:
                 raise ValueError(f"Score centering needs sampling.logprobs >= {k}")
-            return sampling.model_copy(update={"logprobs": max(sampling.logprobs or 0, k)})
+            return copy_validated(sampling, logprobs=max(sampling.logprobs or 0, k))
 
         self.orchestrator.update_policy_samplings(request_logprobs)
         return self

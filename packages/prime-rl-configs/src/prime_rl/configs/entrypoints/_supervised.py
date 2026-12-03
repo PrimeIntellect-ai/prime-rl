@@ -169,10 +169,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The engine process config of the online evals, keyed like ``components()``."""
         if self.inference is None:
             return {}
-        engine = self.inference.engine_config(self.weight_broadcast.type)
         # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
-        engine.server.require_admin_token = True
-        return {"engine": engine}
+        return {"engine": self.inference.engine_config(self.weight_broadcast.type, require_admin_token=True)}
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""

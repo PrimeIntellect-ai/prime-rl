@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
@@ -232,7 +232,7 @@ class OrchestratorSection(BaseConfig):
             )
             self.update_policy_samplings(
                 lambda sampling: (
-                    sampling.model_copy(update={"top_k": TRAIN_TOP_K_DEFAULT})
+                    copy_validated(sampling, top_k=TRAIN_TOP_K_DEFAULT)
                     if sampling.truncates_distribution() and sampling.top_k is None
                     else sampling
                 )
@@ -252,7 +252,7 @@ class OrchestratorSection(BaseConfig):
         """Replace each of ``policy_samplings`` with ``update(sampling)``. The group's sampling is
         a frozen field, so its config is copied rather than assigned."""
         if not self.train.source:
-            self.train = self.train.model_copy(update={"sampling": update(self.train.sampling)})
+            self.train = copy_validated(self.train, sampling=update(self.train.sampling))
         for env in self.train.source:
             if env.algo.rollout_model == "policy":
                 env.sampling = update(env.sampling)
