@@ -6,7 +6,7 @@ import httpx
 import pytest
 from verifiers.v1.configs.client import EvalClientConfig
 
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
     AdminPlane,
     _is_retryable_lora_error,

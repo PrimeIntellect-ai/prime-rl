@@ -27,15 +27,15 @@ from typing import Generic, TypeVar
 import verifiers.v1 as vf
 from renderers import RendererConfig
 
-from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.components.orchestrator import EnvConfig, EvalSourceConfig, TrainSourceConfig
+from prime_rl.configs.blocks.algorithm import FrozenModelConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
-from prime_rl.utils.config import env_worker_pool_key
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 

@@ -3,21 +3,19 @@ from typing import Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.engine import (
+from prime_rl.configs.base import EntrypointConfig, Placement, build_component_config
+from prime_rl.configs.blocks.slurm import SlurmConfig
+from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
+from prime_rl.configs.components.engine.deployment import (
     DisaggregatedInferenceDeploymentConfig,
-    EngineConfig,
-    EngineSection,
     InferenceDeploymentConfig,
-    KVCacheOffloadConfig,
     PDKVTransferConfig,
     SingleNodeInferenceDeploymentConfig,
-    WeightBroadcastConfig,
     prefill_uses_deepep_high_throughput,
 )
+from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
-from prime_rl.configs.shared import SlurmConfig
-from prime_rl.utils.config import build_component_config, default_output_dir, find_package_resource
+from prime_rl.utils.config import default_output_dir, find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
@@ -230,7 +228,7 @@ class InferenceSection(ServingSection):
 class InferenceConfig(InferenceSection, EntrypointConfig):
     """Serve a model: a router fronting one engine locally, or a multi-node or P/D deployment on SLURM."""
 
-    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Weight transport the engines accept updates over."""
 
     slurm: SlurmConfig | None = None

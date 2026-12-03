@@ -21,7 +21,7 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.components.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.control.controller import Controller
 from prime_rl.control.types import StepActionType
 from prime_rl.trainer.world import get_world
@@ -262,7 +262,7 @@ def configure_cpu_optimizer_threads() -> None:
     )
 
 
-def setup_cpu_offload(config: ModelConfig) -> None:
+def setup_cpu_offload(config: TrainerModelConfig) -> None:
     """NUMA-bind ranks that copy optimizer state, gradients or activations to host memory."""
     if config.offload != "none" or config.ac_offloading is not None:
         bind_process_to_gpu_numa_node()

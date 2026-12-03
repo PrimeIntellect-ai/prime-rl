@@ -4,10 +4,10 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.components.orchestrator import EnvConfig
+from prime_rl.configs.blocks.algorithm import FrozenModelConfig
+from prime_rl.configs.components.orchestrator.sources import EnvConfig
 from prime_rl.configs.components.router import VllmRouterConfig
-from prime_rl.configs.components.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
@@ -528,7 +528,7 @@ def rl(config: RLConfig):
         rl_local(config)
 
 
-def validate_remote_resume(ckpt: CheckpointConfig | None, resume_step: int | None) -> None:
+def validate_remote_resume(ckpt: TrainerCheckpointConfig | None, resume_step: int | None) -> None:
     """The orchestrator checkpoint is only on disk, so a trainer resuming from a later step in its remote would
     wait for an orchestrator that started from the disk's step."""
     if ckpt is None or ckpt.remote is None:

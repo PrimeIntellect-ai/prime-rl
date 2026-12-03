@@ -8,7 +8,8 @@ from typing import Any
 
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.components.router import router_command
-from prime_rl.configs.components.engine import MooncakeKVCacheOffloadConfig, prefill_uses_deepep_high_throughput
+from prime_rl.configs.components.engine.deployment import prefill_uses_deepep_high_throughput
+from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch

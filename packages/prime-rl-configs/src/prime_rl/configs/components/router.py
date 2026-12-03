@@ -2,8 +2,7 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig
 
 # Known llm-d EPP scorer plugins (used to guard the ``scorers`` map against typos).
 KNOWN_SCORERS = frozenset(

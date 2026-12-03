@@ -4,7 +4,7 @@ from typing import Callable, List
 import torch
 import torch.nn as nn
 
-from prime_rl.configs.components.trainer import LoRAConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.models.layers.lora import (
     LoRAGptOssGroupedExperts,
     LoRAGroupedExperts,

@@ -12,8 +12,8 @@ import torch
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
-from prime_rl.configs.components.trainer import FakeDataLoaderConfig
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
+from prime_rl.configs.components.trainer.data import FakeDataLoaderConfig
 from prime_rl.trainer.rl.planner import plan_digest, prepare_batch
 from prime_rl.trainer.world import get_world
 from prime_rl.transports.batch import (

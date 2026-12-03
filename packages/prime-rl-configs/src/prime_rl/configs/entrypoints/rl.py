@@ -5,7 +5,20 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, Placement, build_component_config
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
+from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig
+from prime_rl.configs.blocks.run import EnvVars, RunConfig
+from prime_rl.configs.blocks.slurm import SlurmConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
+from prime_rl.configs.blocks.weight_broadcast import (
+    FileSystemWeightBroadcastConfig,
+    NCCLWeightBroadcastSection,
+    WeightBroadcastSection,
+    weight_broadcast_config,
+)
 from prime_rl.configs.components.engine import (
     EngineConfig,
     reject_explicit_data_parallel_size,
@@ -16,48 +29,18 @@ from prime_rl.configs.components.env_worker_pool import (
     ROLLOUT_STORE_DIR,
     EnvWorkerPoolConfig,
     env_worker_pool_config,
+    env_worker_pool_key,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
-from prime_rl.configs.components.orchestrator import (
-    OrchestratorConfig,
-    OrchestratorSection,
-    SpeculativeDecodingConfig,
-    TrainSamplingConfig,
-)
+from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
+from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.router import RouterConfig
-from prime_rl.configs.components.trainer import (
-    InitConfig,
-    NVFP4MoEComputeConfig,
-    RemoteCheckpointConfig,
-    TokenizerConfig,
-    TrainerConfig,
-    TrainerSection,
-)
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
+from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
+from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig
+from prime_rl.configs.components.trainer.model import InitConfig
+from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
-from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
-from prime_rl.configs.shared import (
-    BaseMultiNodeDeploymentConfig,
-    BaseSingleNodeDeploymentConfig,
-    EnvVars,
-    FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
-    ResumeConfig,
-    RunConfig,
-    SlurmConfig,
-    VLMConfig,
-    WeightBroadcastSection,
-    ZMQTransportConfig,
-    ckpt_output_dir,
-    weight_broadcast_config,
-)
-from prime_rl.utils.config import (
-    BaseConfig,
-    build_component_config,
-    default_output_dir,
-    env_worker_pool_key,
-    find_package_resource,
-)
+from prime_rl.utils.config import default_output_dir, find_package_resource
 from prime_rl.utils.validation import propagate_shared_fields
 
 
@@ -136,7 +119,7 @@ class SharedModelConfig(BaseConfig):
     """Where the trainer's weights start. Propagates to ``trainer.model.init``."""
 
 
-class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+class RLSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
     @model_validator(mode="after")
     def validate_gpu_count(self):
         total = self.num_train_gpus + self.num_infer_gpus
@@ -148,7 +131,7 @@ class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
         return self
 
 
-class MultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     num_infer_nodes: int | None = Field(None, ge=0)
     """Inference nodes per replica. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
@@ -167,8 +150,8 @@ class MultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
         return self.infer_nodes_per_replica * self.num_infer_replicas
 
 
-DeploymentConfig: TypeAlias = Annotated[
-    SingleNodeDeploymentConfig | MultiNodeDeploymentConfig, Field(discriminator="type")
+RLDeploymentConfig: TypeAlias = Annotated[
+    RLSingleNodeDeploymentConfig | RLMultiNodeDeploymentConfig, Field(discriminator="type")
 ]
 
 
@@ -377,7 +360,7 @@ class RLConfig(EntrypointConfig):
     rollout_transport: ZMQTransportConfig | None = None
     """How the orchestrator sends rollouts to the trainer. Propagated to both."""
 
-    deployment: DeploymentConfig = SingleNodeDeploymentConfig()
+    deployment: RLDeploymentConfig = RLSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and inference."""
 
     slurm: SlurmConfig | None = None

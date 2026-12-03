@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from prime_rl.configs.components.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import load_dcp_from_hf
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config, DeepseekV4ForCausalLM
 from prime_rl.trainer.models.deepseek_v4 import attention as dsv4_attention
@@ -311,7 +311,7 @@ def test_deepseek_v4_hash_table_survives_the_load_path(tmp_path, monkeypatch):
     monkeypatch.setattr("prime_rl.trainer.model.wait_for_master", lambda *args, **kwargs: None)
     monkeypatch.setattr("prime_rl.trainer.model.get_dcp_group", lambda: None)
 
-    load_dcp_from_hf(meta_model, ModelConfig(name=str(tmp_path)))
+    load_dcp_from_hf(meta_model, TrainerModelConfig(name=str(tmp_path)))
 
     torch.testing.assert_close(meta_model.model.layers[0].mlp.router.tid2eid, expected)
 

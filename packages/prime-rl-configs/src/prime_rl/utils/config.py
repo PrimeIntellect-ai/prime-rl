@@ -3,17 +3,10 @@ import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any
 
 from pydantic import BaseModel
-from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
-
-if TYPE_CHECKING:
-    from prime_rl.configs.entrypoints.base import EntrypointConfig
-
-
-ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 def default_output_dir() -> Path:
@@ -29,29 +22,6 @@ def dump_resolved_config(config: BaseModel) -> dict:
     Hand-written configs stay TOML (sparse, commented); the format split is the marker.
     """
     return config.model_dump(mode="json")
-
-
-def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) -> ModelT:
-    """Build a component config from the public section it extends plus the fields a launcher fills.
-
-    Takes the section fields that ``cls`` declares: a section can also hold settings of the launch (e.g. an
-    inference ``deployment``) that the process does not read. Validates the result like a reload of its JSON,
-    so the component's own validators run. The result keeps the section's record of which fields the user set.
-    """
-    fields = cls.model_fields.keys()
-    values = {key: value for key, value in dump_resolved_config(section).items() if key in fields}
-    config = cls.model_validate({**values, **wired})
-    fields_set = (section.model_fields_set & fields) | wired.keys()
-    return cls.model_construct(_fields_set=fields_set, **dict(config))
-
-
-def dump_components(config: "EntrypointConfig") -> dict[str, dict]:
-    """The JSON of every component config that an entrypoint launches, keyed like ``config.components()``.
-
-    Keeps arbitrary schema fields and explicit nulls. External launchers use it from the CPU-only configs
-    distribution, like the local launchers.
-    """
-    return {name: dump_resolved_config(component) for name, component in config.components().items()}
 
 
 def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
@@ -71,11 +41,6 @@ def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> li
         else:
             return collapsed
     raise ValueError(f"Got {len(roles)} inference metric role(s) for {num_clients} admin client(s)")
-
-
-def env_worker_pool_key(split: str, name: str) -> str:
-    """How a run names one of its env worker pools, in ``components()`` and ``PRL_ENV_ADDRESSES``."""
-    return f"envs/{split}/{name}"
 
 
 def find_package_resource(subdir: str) -> Path | None:

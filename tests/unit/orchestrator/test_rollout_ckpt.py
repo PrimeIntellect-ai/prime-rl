@@ -13,8 +13,10 @@ import numpy as np
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.components.orchestrator import CheckpointConfig, CurriculumConfig, OrchestratorConfig
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
+from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import orchestrator as orchestrator_module
@@ -652,7 +654,7 @@ def test_a_checkpoint_with_rollouts_continues_its_open_groups_instead_of_rerunni
     work = open_work(episodes=episodes, open_groups=dict(source.open_groups))
 
     def checkpoint(output_dir, rollouts: bool) -> CheckpointManager:
-        manager = CheckpointManager(output_dir, CheckpointConfig(rollouts=rollouts))
+        manager = CheckpointManager(output_dir, OrchestratorCheckpointConfig(rollouts=rollouts))
         ckpt_path = manager.get_ckpt_path(6)
         (ckpt_path / "rollouts" / ARRAYS_DIR).mkdir(parents=True)
         (ckpt_path / "rollouts" / ARRAYS_DIR / "blob").write_bytes(b"arrays")
@@ -678,7 +680,7 @@ def test_a_checkpoint_with_rollouts_continues_its_open_groups_instead_of_rerunni
     assert (manager.ckpt_dir / RESUMED_DIR / "t1.restore").read_bytes() == b"point"
 
     # A fork of the checkpoint leaves the snapshots to the run that took them.
-    fork = CheckpointManager(tmp_path / "fork", CheckpointConfig(rollouts=True))
+    fork = CheckpointManager(tmp_path / "fork", OrchestratorCheckpointConfig(rollouts=True))
     source_path = checkpoint(tmp_path / "other", rollouts=True).get_ckpt_path(6)
     forked = fork.load(Progress(), TrainSource([train_env("a")]), step=6, path=source_path)
     assert owned_snapshots(forked) == []
@@ -696,7 +698,7 @@ def test_a_forked_writer_completes_the_checkpoint(tmp_path):
         s = sink(group_size={"open": 2}.get)
         await s.add(episode([trace()], group="open"))
         source = TrainSource([train_env("a")])
-        manager = CheckpointManager(tmp_path, CheckpointConfig(rollouts=True))
+        manager = CheckpointManager(tmp_path, OrchestratorCheckpointConfig(rollouts=True))
         work = open_work(sink=s.state_dict())
         state = build_state(Progress(step=7), source, {})
         pid = manager.fork_writer(state, work, step=6, freeze=False)

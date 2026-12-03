@@ -5,8 +5,7 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
-from prime_rl.configs.components.sft_trainer import SFTDataConfig
-from prime_rl.configs.components.supervised_trainer import BaseDataConfig
+from prime_rl.configs.components.trainer.data import BaseDataConfig, SFTDataConfig
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import has_step_dir_name
 

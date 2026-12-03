@@ -14,16 +14,16 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
 from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
-from prime_rl.configs.shared import ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
     get_step_path,
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
 )
-from prime_rl.configs.components.pretrain_trainer import PretrainTrainerConfig
-from prime_rl.configs.components.sft_trainer import SFTTrainerConfig
-from prime_rl.configs.components.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
@@ -276,7 +276,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     if checkpoint_step is not None:
         resume_dir = config.resume.dir if config.resume else None
-        skip = config.ckpt or CheckpointConfig()
+        skip = config.ckpt or TrainerCheckpointConfig()
         ckpt_manager.load(
             checkpoint_step,
             model,

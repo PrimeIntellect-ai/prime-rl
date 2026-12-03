@@ -5,12 +5,12 @@ from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
 
-from prime_rl.configs.components.trainer import (
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.moe import (
     BF16MoEComputeConfig,
     DeepEPMoEDispatchConfig,
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
-    ModelConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     NVFP4MoEComputeConfig,
@@ -42,14 +42,14 @@ from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
 
 
-def setup_moe_comm_env(config: ModelConfig) -> None:
+def setup_moe_comm_env(config: TrainerModelConfig) -> None:
     """Environment the MoE dispatch needs before torch distributed creates NCCL communicators."""
     dispatch = config.moe.dispatch
     if isinstance(dispatch, MegaMoeMoEDispatchConfig):
         default_nccl_max_ctas(dispatch.num_reserved_sms, num_concurrent_nccl_kernels(config.dp_replicate))
 
 
-def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
+def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
     compute = config.moe.compute
     if isinstance(compute, BF16MoEComputeConfig):
         if compute.backend == "sonicmoe":
@@ -111,7 +111,7 @@ def _resolve_mega_moe_compute(
     return MegaMoEExpertCompute(**kwargs, precision=dispatch.precision, four_over_six=dispatch.four_over_six)
 
 
-def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> None:
+def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     moe_layers = [module for module in model.modules() if isinstance(module, MoE)]
     if not moe_layers:
         if config.moe != MoERuntimeConfig():

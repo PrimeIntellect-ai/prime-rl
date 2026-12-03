@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import (
+from prime_rl.configs.blocks.algorithm import (
     CostLengthPenaltyConfig,
     DebugAlgoConfig,
     GRPOAlgoConfig,

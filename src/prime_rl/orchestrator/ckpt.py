@@ -35,8 +35,8 @@ from typing import Any
 import msgspec
 import torch
 
-from prime_rl.configs.components.orchestrator import CheckpointConfig
-from prime_rl.configs.shared import ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
@@ -59,7 +59,7 @@ WRITER_TIMEOUT_SECONDS = 1800.0
 
 
 class CheckpointManager:
-    def __init__(self, output_dir: Path, config: CheckpointConfig) -> None:
+    def __init__(self, output_dir: Path, config: OrchestratorCheckpointConfig) -> None:
         self.config = config
         self.ckpt_dir = get_ckpt_dir(output_dir)
         self.snapshots = SnapshotLedger(self.ckpt_dir / SNAPSHOTS_FILE)
@@ -508,7 +508,7 @@ class SnapshotLedger:
         tmp.replace(self.path)
 
 
-def setup_ckpt_manager(output_dir: Path, config: CheckpointConfig | None) -> CheckpointManager:
+def setup_ckpt_manager(output_dir: Path, config: OrchestratorCheckpointConfig | None) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
-    return CheckpointManager(ckpt_output_dir(output_dir, config), config or CheckpointConfig())
+    return CheckpointManager(ckpt_output_dir(output_dir, config), config or OrchestratorCheckpointConfig())

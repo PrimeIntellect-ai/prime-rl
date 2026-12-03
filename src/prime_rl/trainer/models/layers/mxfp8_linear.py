@@ -8,7 +8,7 @@ from torchao.prototype.moe_training.mxfp8_linear import _to_mxfp8_then_scaled_mm
 from torchao.prototype.mx_formats import ScaleCalculationMode
 from torchao.quantization.quantize_.common import KernelPreference
 
-from prime_rl.configs.components.trainer import MXFP8Recipe
+from prime_rl.configs.components.trainer.moe import MXFP8Recipe
 from prime_rl.utils.logger import get_logger
 
 

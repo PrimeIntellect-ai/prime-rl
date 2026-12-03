@@ -3,7 +3,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig
 
 
 class WandbMonitorConfig(BaseConfig):

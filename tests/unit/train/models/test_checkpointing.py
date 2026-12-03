@@ -7,7 +7,7 @@ from torch import nn
 from torch._dynamo.backends.common import aot_autograd
 from torch.utils.checkpoint import CheckpointPolicy, SelectiveCheckpointContext
 
-from prime_rl.configs.components.trainer import ActivationCheckpointConfig
+from prime_rl.configs.components.trainer.model import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
     _mandatory_checkpoint_policy,

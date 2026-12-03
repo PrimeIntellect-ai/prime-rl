@@ -3,9 +3,9 @@ import os
 import sys
 from pathlib import Path
 
-from prime_rl.configs.components.orchestrator import OnlineEvalSourceConfig
-from prime_rl.configs.components.supervised_trainer import BaseValConfig
-from prime_rl.configs.entrypoints.supervised import SupervisedConfig
+from prime_rl.configs.components.orchestrator.sources import OnlineEvalSourceConfig
+from prime_rl.configs.components.trainer.data import BaseValConfig
+from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch

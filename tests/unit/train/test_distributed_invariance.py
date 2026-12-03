@@ -36,7 +36,8 @@ import torch.distributed as dist
 from tiny_models import TOKENIZER, Case, compute_loss, load_rows, model_config, save_tiny_model
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import get_model, load_dcp_from_hf, setup_model, setup_tokenizer
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
@@ -135,7 +136,7 @@ def unwrapped_name(name: str) -> str:
     return name.replace("_checkpoint_wrapped_module.", "")
 
 
-def run_reference(config: ModelConfig, rows: list[dict]) -> dict:
+def run_reference(config: TrainerModelConfig, rows: list[dict]) -> dict:
     """All rows through an unsharded model in bf16 (FSDP's compute dtype), accumulating gradients in fp32. Parameters
     that get no gradient, like the indexers, which reach the loss only through top-k indices, have no entry. Also
     returns the experts each row routed to, which the cases replay."""
@@ -170,7 +171,7 @@ def run_reference(config: ModelConfig, rows: list[dict]) -> dict:
     return {"loss": loss_sum / num_tokens, "grad_norm": grad_norm.item(), "grads": grads, "routes": routes}
 
 
-def run_case(config: ModelConfig, parallel_dims, rows: list[dict], routes: list[torch.Tensor | None]) -> dict:
+def run_case(config: TrainerModelConfig, parallel_dims, rows: list[dict], routes: list[torch.Tensor | None]) -> dict:
     """One SFT trainer step up to the optimizer: forward and backward over this rank's rows, then the gradient
     scaling and norm of the trainer loop. MoE models replay the reference's routing of each row."""
     model = setup_model(config, parallel_dims)

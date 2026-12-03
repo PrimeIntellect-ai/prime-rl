@@ -5,8 +5,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
-from prime_rl.configs.shared import ResumeConfig
 from prime_rl.utils.pathing import clean_future_steps, get_ckpt_dir, resolve_latest_ckpt_step
 
 ResumeTarget = int | Literal["latest"] | None
