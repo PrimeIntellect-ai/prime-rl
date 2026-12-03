@@ -1,8 +1,10 @@
 import contextlib
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from subprocess import Popen
@@ -189,8 +191,8 @@ class ProcessGroup:
         sys.exit(1)
 
     def cleanup(self) -> None:
-        cleanup_threads(self.monitor_threads)
         cleanup_processes(self.processes)
+        cleanup_threads(self.monitor_threads)
 
     def start(self, name: str, cmd: list[str], env: dict[str, str], log_path: Path) -> None:
         get_logger().debug(f"{name[:1].upper() + name[1:]} command: {' '.join(cmd)}")
@@ -217,3 +219,26 @@ class ProcessGroup:
             if not pending:
                 return
             pending[0].wait(timeout=1)
+
+
+def wait_for_port(
+    host: str,
+    port: int,
+    processes: ProcessGroup | None = None,
+    name: str | None = None,
+    timeout: float = 120,
+) -> None:
+    """Block until ``host:port`` accepts TCP connections; fail early if ``name`` exits."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return
+        except OSError:
+            pass
+        if processes is not None and name is not None and processes.stop_events[name].is_set():
+            raise RuntimeError(f"{name} exited before listening on {host}:{port}")
+        if time.monotonic() >= deadline:
+            target = f"{name} did not listen on {host}:{port}" if name else f"Timed out waiting for {host}:{port}"
+            raise TimeoutError(f"{target} within {timeout}s")
+        time.sleep(0.5)

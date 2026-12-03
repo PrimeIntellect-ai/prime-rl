@@ -139,6 +139,11 @@ class BaseCheckpointConfig(BaseConfig):
     """Keep checkpoints at every N steps permanently (e.g. ``keep_interval=100`` keeps step 100, 200, ...). If None, no interval-based keeping."""
 
 
+def ckpt_output_dir(output_dir: Path, ckpt_config: BaseCheckpointConfig | None) -> Path:
+    """Where a run's checkpoints live: ``ckpt.output_dir`` when set, else the run's ``output_dir``."""
+    return (ckpt_config.output_dir if ckpt_config else None) or output_dir
+
+
 class ControlConfig(BaseConfig):
     host: str = "0.0.0.0"
     """Address the control API binds to."""

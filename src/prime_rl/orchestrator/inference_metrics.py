@@ -12,6 +12,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from prime_rl import monitors
 from prime_rl.orchestrator.concurrency import EngineLoadSample
+from prime_rl.utils.config import resolve_client_roles
 from prime_rl.utils.logger import get_logger
 
 POLL_INTERVAL = 5.0
@@ -134,14 +135,11 @@ def build_metrics_endpoints(
     admin_clients: list[AsyncClient], roles: list[str | None] | None = None
 ) -> list[MetricsEndpoint]:
     """Attach optional P/D roles and stable display names to admin clients."""
-    if roles is None:
-        roles = [None] * len(admin_clients)
-    if len(roles) != len(admin_clients):
-        raise ValueError(f"Got {len(roles)} inference metric role(s) for {len(admin_clients)} admin client(s)")
+    resolved_roles = resolve_client_roles(len(admin_clients), roles)
 
     endpoints: list[MetricsEndpoint] = []
     counts: dict[str, int] = {}
-    for client, role in zip(admin_clients, roles):
+    for client, role in zip(admin_clients, resolved_roles):
         if role is not None and role not in PD_ROLES:
             raise ValueError(f"Unsupported inference metrics role: {role}")
         prefix = role or "server"
