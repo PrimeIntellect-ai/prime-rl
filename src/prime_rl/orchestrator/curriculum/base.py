@@ -13,7 +13,7 @@ from prime_rl.orchestrator.curriculum.samplers import TaskSampler
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import CurriculumConfig
+    from prime_rl.configs.components.orchestrator import CurriculumConfig
     from prime_rl.env.heads import EpisodeHead
 
 
@@ -25,7 +25,7 @@ class Curriculum:
         config: CurriculumConfig | None,
         tasks: Sequence[vf.Task] | Iterator[vf.Task],
     ) -> None:
-        from prime_rl.configs.orchestrator import (
+        from prime_rl.configs.components.orchestrator import (
             AdvRangeGateConfig,
             CurriculumConfig,
             DifficultyPoolSamplerConfig,

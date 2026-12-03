@@ -42,7 +42,7 @@ from tiny_models import (
 from torch._dynamo.utils import clear_compilation_metrics, counters, get_compilation_metrics
 
 import prime_rl._compat  # noqa: F401
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.model import setup_model, setup_tokenizer
 from prime_rl.trainer.parallel_dims import ParallelDims, get_parallel_dims
 from prime_rl.trainer.rl.warmup import warmup_routed_experts

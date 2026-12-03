@@ -1,18 +1,19 @@
 import json
 import os
-import resource
 import signal
 import subprocess
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
-from prime_rl.configs.inference import (
-    InferenceConfig,
+from prime_rl.components.engine import setup_engine_process
+from prime_rl.components.router import build_vllm_router_cmd
+from prime_rl.configs.components.engine import (
     MooncakeKVCacheOffloadConfig,
+    keep_engine_fields,
     prefill_uses_deepep_high_throughput,
 )
-from prime_rl.entrypoints.router import build_vllm_router_cmd
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli, dump_pd_components, dump_resolved_config
@@ -51,14 +52,14 @@ def write_config(
 ) -> Path:
     """Write resolved config to disk.
 
-    With ``engine_only``, the router is nulled so per-rank processes run bare
-    engines — the sbatch script starts the single global router.
+    With ``engine_only``, only the engine fields are kept: per-rank processes run
+    ``engine``, and the sbatch script starts the single global router.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     config_path = output_dir / INFERENCE_CONFIG
     config_dict = dump_resolved_config(config, exclude=exclude)
     if engine_only:
-        config_dict["router"] = None
+        config_dict = keep_engine_fields(config_dict)
     with open(config_path, "w") as f:
         json.dump(config_dict, f, indent=2)
     return config_path
@@ -67,7 +68,7 @@ def write_config(
 def write_pd_configs(config: InferenceConfig, output_dir: Path) -> None:
     """Write one engine config per P/D role (``inference-{role}.json``); the sbatch picks it by ``$ROLE``."""
     for role, role_config in dump_pd_components(config).items():
-        (output_dir / f"inference-{role}.json").write_text(json.dumps(role_config, indent=2))
+        (output_dir / f"inference-{role}.json").write_text(json.dumps(keep_engine_fields(role_config), indent=2))
 
 
 def mooncake_offloads(config: InferenceConfig | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
@@ -192,52 +193,17 @@ def start_router(config: InferenceConfig) -> subprocess.Popen:
     return subprocess.Popen(cmd, env=env)
 
 
-def apply_multi_node_dp_env(config: InferenceConfig) -> None:
-    """Resolve hybrid-LB DP start rank and head address from PRL_DP_* env vars when a DP group spans nodes."""
-    dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
-    if config.vllm.data_parallel_size <= dp_local:
-        return
-    raw_rank = os.environ.get("PRL_DP_NODE_RANK")
-    if raw_rank is None:
-        return
-    node_rank = int(raw_rank)
-    if node_rank < 0:
-        raise ValueError(f"PRL_DP_NODE_RANK must be non-negative, got {node_rank}")
-    if getattr(config.vllm, "data_parallel_start_rank", None) is None:
-        config.vllm.data_parallel_start_rank = node_rank * dp_local
-    if getattr(config.vllm, "data_parallel_address", None) is None:
-        var = "PRL_DP_BIND_HOST" if node_rank == 0 else "PRL_DP_HEAD_HOST"
-        head = os.environ.get(var)
-        if not head:
-            raise ValueError(f"Multi-node DP node rank {node_rank} requires {var} to be set")
-        config.vllm.data_parallel_address = head
-
-
 def inference_local(config: InferenceConfig):
     """Run inference locally: a router on ``server.port`` fronting the engine on ``backend_port``."""
-    from prime_rl.inference.server import setup_vllm_env
-
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
 
     if config.dry_run:
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
 
-    apply_multi_node_dp_env(config)
-
     host = config.server.host or "0.0.0.0"
     port = config.server.port
-
-    # Apply the inference env (defaults + [inference.env_vars]) in-process so a standalone
-    # `uv run inference` gets the same environment the rl/SLURM launchers inject into the
-    # server subprocess. config.env_vars wins over the defaults; existing os.environ loses.
-    os.environ.update({**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars})
-
-    setup_vllm_env(config)
-
-    # The router holds a socket per in-flight request on each side; a 1024 soft limit runs out at ~500.
-    _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+    setup_engine_process(config)
 
     router_process: subprocess.Popen | None = None
     router_stopping = Event()

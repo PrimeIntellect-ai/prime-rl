@@ -28,7 +28,7 @@ import verifiers.v1 as vf
 from renderers import RendererConfig
 
 from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.orchestrator import EnvConfig, EvalSourceConfig, TrainSourceConfig
+from prime_rl.configs.components.orchestrator import EnvConfig, EvalSourceConfig, TrainSourceConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead

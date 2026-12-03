@@ -6,12 +6,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR
-from prime_rl.configs.inference import VllmRouterConfig
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.rl import RLConfig
+from prime_rl.configs.components.engine import keep_engine_fields
+from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR
+from prime_rl.configs.components.orchestrator import EnvConfig
+from prime_rl.configs.components.router import VllmRouterConfig
+from prime_rl.configs.components.trainer import CheckpointConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.shared import ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
@@ -112,20 +113,20 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
     filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
     for name, component in dump_rl_components(config).items():
         if name == "inference" and config.deployment.type == "multi_node":
-            # SLURM runs per-rank bare engines from inference.json and launches the router itself.
-            component = {k: v for k, v in component.items() if k != "deployment"}
-            component["router"] = None
+            # SLURM runs per-rank engines from inference.json and launches the router itself.
+            component = keep_engine_fields(component)
         with open(output_dir / filenames[name], "w") as f:
             json.dump(component, f, indent=2)
-    if config.inference is not None:
-        write_pd_configs(config.inference, output_dir)
+    inference = config.inference_config()
+    if inference is not None:
+        write_pd_configs(inference, output_dir)
 
     # One EnvWorkerPoolConfig per launcher-managed source: `env-worker-pool @ <path>` binds an
     # OS-assigned port and publishes it to the source's address file, where the
     # orchestrator picks it up.
     # Train pools of a retaining run keep their arrays on node-local disk, not in memory.
     retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(config.orchestrator.output_dir, config.orchestrator.ckpt)
+    save_dir = ckpt_output_dir(config.run_dir, config.orchestrator.ckpt)
     for split, source in env_worker_pools(config):
         store_dir = ROLLOUT_STORE_DIR if retain and split == "train" else None
         write_env_worker_pool_config(output_dir, split, source, config.orchestrator.log, save_dir, store_dir)

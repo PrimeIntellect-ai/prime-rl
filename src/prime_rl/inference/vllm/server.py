@@ -17,7 +17,7 @@ from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.shared import ADMIN_TOKEN_HEADER
 from prime_rl.inference.server import setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
@@ -123,7 +123,7 @@ async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: R
     prime-rl reloads a fixed-name adapter with fresh weights every step (the path
     changes per policy version; the name is constant — the model name every client
     sends. vLLM rejects an adapter named like a served base model, so with LoRA on
-    the base model is served as ``<model>-base``; see ``InferenceConfig.to_namespace``.)
+    the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.)
     vLLM's native loader rejects a same-name reload unless ``load_inplace=True``, so
     we force it here — that makes the worker re-read the new weights during
     ``add_lora``, reusing the existing ``lora_int_id``. vLLM resets the stored
@@ -256,7 +256,7 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 # Adapted from vllm/entrypoints/cli/serve.py
 # Only difference we do some config translation (i.e. pass populated namespace
 # to `parse_args`) and additional arg validation
-def server(config: InferenceConfig):
+def server(config: EngineConfig):
     from vllm.entrypoints.cli.serve import run_headless, run_multi_api_server
     from vllm.entrypoints.launchers.api_server.entry import run_server
 

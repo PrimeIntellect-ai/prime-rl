@@ -43,8 +43,7 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
-from prime_rl.configs.diff import ConfigChange, diff_config, merge_resumed_config
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
@@ -104,6 +103,7 @@ from prime_rl.transports.batch import BatchSender, StepBatch
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.config import dump_resolved_config
+from prime_rl.utils.diff import ConfigChange, diff_config, merge_resumed_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (

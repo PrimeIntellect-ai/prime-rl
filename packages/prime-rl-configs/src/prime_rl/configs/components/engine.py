@@ -9,8 +9,8 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import ConfigDict, Field, model_validator
 from pydantic_config import BaseConfig
 
-from prime_rl.configs.shared import EnvVars, LogConfig, SlurmConfig
-from prime_rl.utils.config import default_output_dir, find_package_resource
+from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.shared import EnvVars, LogConfig
 from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_parser
 
 # TODO: Set thinking/ solution budget
@@ -308,89 +308,6 @@ class HiSparseConfig(BaseConfig):
     """Pinned host pool per GPU worker, in GiB (``HiSparseConnector`` ``host_pool_gib``). Budget ``GPUs per node × host_pool_gib`` against node RAM."""
 
 
-# Known llm-d EPP scorer plugins (used to guard the ``scorers`` map against typos).
-KNOWN_SCORERS = frozenset(
-    {
-        "prefix-cache-scorer",
-        "precise-prefix-cache-scorer",
-        "queue-scorer",
-        "kv-cache-utilization-scorer",
-        "active-request-scorer",
-        "load-aware-scorer",
-        "running-requests-size-scorer",
-        "token-load-scorer",
-        "latency-scorer",
-        "session-affinity-scorer",
-        "lora-affinity-scorer",
-    }
-)
-
-
-class VllmRouterConfig(BaseConfig):
-    """PrimeIntellect vllm-router."""
-
-    type: Literal["vllm-router"] = "vllm-router"
-
-    request_timeout_secs: int = Field(14400, ge=1)
-    """Maximum lifetime of a routed request, including streamed completions."""
-
-    policy: str = "sticky_least_loaded"
-    """Routing policy. Defaults to session-affine least-loaded routing; alternatives include ``consistent_hash`` and ``round_robin``."""
-
-    pd_turn_retries: int = Field(2, ge=0)
-    """Disaggregated P/D only: how often the router reruns a turn whose prefill or decode request failed with a connection error (``--pd-turn-retries``). A retry runs a fresh prefill and then decode, without the previous turn's decode KV. 0 returns the first error to the client."""
-
-
-class LlmdRouterConfig(BaseConfig):
-    """llm-d router backend (EPP + Envoy)."""
-
-    type: Literal["llm-d"] = "llm-d"
-
-    scorers: dict[str, float] = {
-        "prefix-cache-scorer": 3.0,
-        "active-request-scorer": 2.0,
-    }
-    """EPP scorer name → weight, applied to every routing profile (before the per-profile P/D overrides). Defaults to prefix-cache affinity plus in-flight (active-request) load balancing. Unknown scorer names are rejected."""
-
-    prefill_scorer_overrides: dict[str, float] = {
-        "queue-scorer": 2.0,
-        "kv-cache-utilization-scorer": 2.0,
-    }
-    """P/D only: scorer → weight merged onto ``scorers`` for the prefill profile (a per-profile weight overrides the base)."""
-
-    decode_scorer_overrides: dict[str, float] = {}
-    """P/D only: scorer → weight merged onto ``scorers`` for the decode profile (a per-profile weight overrides the base); empty by default."""
-
-    non_cached_tokens: int = 16
-    """P/D only: requests with fewer than this many non-cached prompt tokens skip remote prefill and run decode-only."""
-
-    decode_sidecar_port: int = 8300
-    """P/D only: port the decode-side llm-d sidecar listens on."""
-
-    @property
-    def prefill_scorers(self) -> dict[str, float]:
-        """Effective prefill-profile scorers: ``scorers`` merged with ``prefill_scorer_overrides``."""
-        return {**self.scorers, **self.prefill_scorer_overrides}
-
-    @property
-    def decode_scorers(self) -> dict[str, float]:
-        """Effective decode-profile scorers: ``scorers`` merged with ``decode_scorer_overrides``."""
-        return {**self.scorers, **self.decode_scorer_overrides}
-
-    @model_validator(mode="after")
-    def validate_scorers(self):
-        unknown = (
-            set(self.scorers) | set(self.prefill_scorer_overrides) | set(self.decode_scorer_overrides)
-        ) - KNOWN_SCORERS
-        if unknown:
-            raise ValueError(f"Unknown llm-d scorer(s): {sorted(unknown)}. Known scorers: {sorted(KNOWN_SCORERS)}.")
-        return self
-
-
-# Discriminated on ``type`` so the launch path can pick the router backend.
-RouterConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, Field(discriminator="type")]
-
-
 class SpillToStoreConfig(BaseConfig):
     """Write a finished turn's KV from decode to the Mooncake store shortly before its lease ends unread, and let a
     turn that returns later fetch it from there (``prime_rl.inference.kv_spill``).
@@ -427,7 +344,8 @@ class BidirectionalKVTransferConfig(BaseConfig):
 
     router_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode handle. Must be shorter than ``decode_blocks_ttl_s`` so the router
-    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s."""
+    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s, or to
+    ``spill_to_store.fetchable_for_s`` with a spill."""
 
     spill_to_store: SpillToStoreConfig | None = None
     """Spill expiring turns to the Mooncake store. The router then keeps handles for
@@ -506,10 +424,10 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """Extra environment variables exported only on decode nodes."""
 
     prefill_vllm_overrides: dict[str, Any] = {}
-    """Extra vLLM config options merged into --vllm-extra only for prefill ranks (SLURM only)."""
+    """Extra vLLM config options for prefill engines only."""
 
     decode_vllm_overrides: dict[str, Any] = {}
-    """Extra vLLM config options merged into --vllm-extra only for decode ranks (SLURM only)."""
+    """Extra vLLM config options for decode engines only."""
 
     prefill_kv_cache_offload: KVCacheOffloadConfig | Literal["inherit"] | None = "inherit"
     """KV cache offload on prefill instances. ``inherit`` uses ``inference.kv_cache_offload``; None disables it."""
@@ -525,7 +443,7 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail
     (``UCX_NET_DEVICES``, ``UCX_MAX_RMA_RAILS=1``). Spreading GPUDirect RDMA over every NIC sends traffic across
     CPU sockets, which can stall the GPU under sustained P/D transfer load. Engines spanning several GPUs keep all
-    ports."""
+    ports. Applied by the SLURM launchers only."""
 
     @property
     def num_prefill_nodes(self) -> int:
@@ -546,14 +464,15 @@ InferenceDeploymentConfig: TypeAlias = Annotated[
 ]
 
 
-class InferenceConfig(BaseConfig):
+def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
+    """vLLM cannot capture DeepEP high-throughput dispatch in a breakable CUDA graph."""
+    return overrides.get("all2all_backend", "deepep_high_throughput") == "deepep_high_throughput"
+
+
+class EngineSection(BaseConfig):
+    """The settings of one inference engine that a user writes: a vLLM server without a router."""
+
     server: ServerConfig = ServerConfig()
-
-    router: RouterConfig | None = Field(default_factory=VllmRouterConfig)
-    """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
-
-    backend_port: int = 8100
-    """Port for the vLLM engine(s) behind the router. Defaults to ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
 
     vllm: VllmConfig = Field(default_factory=VllmConfig)
     """vLLM server arguments, under vLLM's own argument names. Unknown fields pass through verbatim."""
@@ -567,22 +486,11 @@ class InferenceConfig(BaseConfig):
     use_deep_gemm: bool = False
     """Enable vLLM DeepGEMM FP8 kernels ``VLLM_USE_DEEP_GEMM=1``. Only works with block-wise FP8 quantization (e.g. GLM-5-FP8)."""
 
-    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
-
     kv_cache_offload: KVCacheOffloadConfig | None = None
     """KV cache offload for inference workers, as composable CPU/disk tiers. Discriminated on ``type``: ``native`` (vLLM ``OffloadingConnector``/``TieringOffloadingSpec``, self-contained) or ``mooncake`` (per-node Mooncake distributed store). Disaggregated P/D combines the chosen connector with NIXL through ``MultiConnector``."""
 
     hisparse: HiSparseConfig | None = None
     """Enable vLLM HiSparse (experimental). Under disaggregated P/D it applies to decode instances only, and decode must not offload KV (``deployment.decode_kv_cache_offload = None``). vLLM checks its requirements at startup (a DSA model, no pipeline or decode context parallelism)."""
-
-    use_pd_kv_transfer: bool = False
-    """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
-
-    pd_decode_blocks_ttl_s: int | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
-    pd_spill_to_store: SpillToStoreConfig | None = None
-    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
-    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
 
     kv_load_failure_policy: Literal["recompute", "fail"] | None = None
     """What vLLM does when a KV load from another instance fails or is declined (``kv_transfer_config.kv_load_failure_policy``): ``recompute`` computes the missing tokens locally, ``fail`` ends the request with an error. None keeps vLLM's default (``fail``). Under bidirectional P/D, prefill defaults to ``recompute``: it declines reading decode blocks that are about to expire, and that turn should then prefill locally instead of failing."""
@@ -599,34 +507,17 @@ class InferenceConfig(BaseConfig):
     enable_fp32_router_logits: bool = True
     """Request FP32 MoE router logits via ``hf_overrides = {"moe_router_dtype": "float32"}``. Operand and weight precision depend on the serving model implementation; FP32 logits do not imply FP32 gate weights. Trainer routers use BF16 operands with FP32 logits; configure serving gate precision explicitly to match."""
 
-    # Launcher-only fields
-
-    deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
-
-    slurm: SlurmConfig | None = None
-    """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
-
-    output_dir: Path = Field(default_factory=default_output_dir)
-    """Directory for SLURM logs and generated scripts. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
-
-    dry_run: bool = False
-    """Only validate and dump resolved configs, then exit early."""
-
     @model_validator(mode="after")
-    def validate_multi_node_requires_slurm(self):
-        if self.deployment.type in ("multi_node", "disaggregated") and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node / disaggregated deployment.")
-        return self
+    def auto_setup_kv_cache_offload(self):
+        offloads = [offload for offload in self.kv_cache_offload_by_role.values() if offload is not None]
+        if len({offload.disk.path for offload in offloads if offload.type == "mooncake" and offload.disk}) > 1:
+            raise ValueError("Mooncake roles share one store master, so their disk tiers must use the same path.")
+        if offloads:
+            if self.vllm.enable_prefix_caching is False:
+                raise ValueError("KV cache offloading requires inference.vllm.enable_prefix_caching to be true.")
+            if "enable_prefix_caching" not in self.vllm.model_fields_set:
+                self.vllm.enable_prefix_caching = True
 
-    @model_validator(mode="after")
-    def validate_llmd_no_routed_experts(self):
-        """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node)."""
-        if self.router is not None and self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
-            raise ValueError(
-                "The llm-d router backend does not support routed-expert return "
-                "(enable_return_routed_experts): it breaks P/D and is unverified for multi-node. "
-                "Use router type 'vllm-router' for routed-expert runs."
-            )
         return self
 
     @model_validator(mode="after")
@@ -643,134 +534,30 @@ class InferenceConfig(BaseConfig):
             raise ValueError("HiSparse does not work with native KV cache offload: use Mooncake or no offload.")
         return self
 
-    @model_validator(mode="after")
-    def validate_bidirectional_kv_transfer(self):
-        """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
-        regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
-        if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
-            return self
-        if self.router is None or self.router.type != "vllm-router":
-            raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
-        if self.hisparse is not None:
-            raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
-        if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
-            offloads = self.kv_cache_offload_by_role
-            if any(offloads[role] is None or offloads[role].type != "mooncake" for role in ("prefill", "decode")):
-                raise ValueError(
-                    "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
-                    "decode: it provides the store that expiring turns are written to."
-                )
-        return self
-
-    @model_validator(mode="after")
-    def validate_router_deployment(self):
-        """The llm-d router (EPP + Envoy) is launched by the SLURM templates only; multi-node deployments need a router to front the per-rank engines."""
-        if self.router is not None and self.router.type == "llm-d" and self.deployment.type == "single_node":
-            raise ValueError("The llm-d router backend requires a multi-node or disaggregated SLURM deployment.")
-        if self.router is None and self.deployment.type in ("multi_node", "disaggregated"):
-            raise ValueError("Multi-node / disaggregated deployments require a router fronting the per-rank engines.")
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_backend_port(self):
-        if self.router is not None and "backend_port" not in self.model_fields_set:
-            self.backend_port = self.server.port + 100
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_kv_cache_offload(self):
-        offloads = [offload for offload in self.kv_cache_offload_by_role.values() if offload is not None]
-        if len({offload.disk.path for offload in offloads if offload.type == "mooncake" and offload.disk}) > 1:
-            raise ValueError("Mooncake roles share one store master, so their disk tiers must use the same path.")
-        if offloads:
-            if self.vllm.enable_prefix_caching is False:
-                raise ValueError("KV cache offloading requires inference.vllm.enable_prefix_caching to be true.")
-            if "enable_prefix_caching" not in self.vllm.model_fields_set:
-                self.vllm.enable_prefix_caching = True
-
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_disaggregated(self):
-        """Auto-configure inference for disaggregated P/D: enable EP and compute DP."""
-        if self.deployment.type == "disaggregated":
-            self.use_pd_kv_transfer = True
-            if self.deployment.bidirectional_kv_transfer is not None:
-                self.pd_decode_blocks_ttl_s = self.deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
-                self.pd_spill_to_store = self.deployment.bidirectional_kv_transfer.spill_to_store
-            if "enable_expert_parallel" not in self.vllm.model_fields_set:
-                self.vllm.enable_expert_parallel = True
-            if "enable_eplb" not in self.vllm.model_fields_set:
-                self.vllm.enable_eplb = False
-            gpus_per_node = self.deployment.gpus_per_node
-            tp = self.vllm.tensor_parallel_size
-            dp_per_node = gpus_per_node // tp
-            if self.vllm.data_parallel_size_local is None:
-                self.vllm.data_parallel_size_local = dp_per_node
-            if self.vllm.data_parallel_size == 1:
-                self.vllm.data_parallel_size = dp_per_node
-            if self.vllm.api_server_count == 1:
-                self.vllm.api_server_count = dp_per_node
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
-        if self.slurm is not None and self.slurm.job_name is None:
-            self.slurm.job_name = "inference"
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                self.slurm.template_path = templates_dir / "inference.sbatch.j2"
-        return self
-
     @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
-        """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` for other deployments."""
-        if self.deployment.type != "disaggregated":
-            return {"all": self.kv_cache_offload}
-        overrides = {
-            "prefill": self.deployment.prefill_kv_cache_offload,
-            "decode": self.deployment.decode_kv_cache_offload,
-        }
-        return {role: self.kv_cache_offload if offload == "inherit" else offload for role, offload in overrides.items()}
+        """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` when the config has no roles."""
+        return {"all": self.kv_cache_offload}
 
-    def for_pd_role(self, role: Literal["prefill", "decode"]) -> "InferenceConfig":
-        """Self-contained engine config for one disaggregated role."""
-        assert isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig)
-        config = self.model_copy(deep=True)
-        config.kv_cache_offload = self.kv_cache_offload_by_role[role]
-        role_nodes = (
-            self.deployment.prefill_nodes_per_replica if role == "prefill" else self.deployment.decode_nodes_per_replica
-        )
-        dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
-        config.vllm.data_parallel_size = role_nodes * dp_local
-        config.vllm.data_parallel_size_local = dp_local
-        if not config.vllm.enable_lora:
-            config.vllm.api_server_count = dp_local
-        if role == "prefill":
-            config.server.port = self.deployment.prefill_port
-            config.hisparse = None
-            if self.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
-                config.kv_load_failure_policy = "recompute"
-            role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
-            role_vllm.update(self.deployment.prefill_vllm_overrides)
-            role_env: dict[str, str] = {}
-            if prefill_uses_deepep_high_throughput(self.deployment.prefill_vllm_overrides):
-                role_env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
-            role_env.update(self.deployment.prefill_env_vars)
-        else:
-            config.server.port = self.deployment.decode_port
-            role_vllm = {
-                "all2all_backend": "deepep_low_latency",
-                "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
-            }
-            role_vllm.update(self.deployment.decode_vllm_overrides)
-            role_env = dict(self.deployment.decode_env_vars)
+    @property
+    def vllm_overrides(self) -> list[dict[str, Any]]:
+        """The untyped vLLM arguments of each engine this config starts."""
+        return [self.vllm.model_extra or {}]
 
-        for key, value in role_vllm.items():
-            setattr(config.vllm, key.replace("-", "_"), value)
-        config.env_vars = {**config.env_vars, **role_env}
-        return config
+
+class EngineConfig(EngineSection, ComponentConfig):
+    """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
+
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+
+    use_pd_kv_transfer: bool = False
+    """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
+
+    pd_decode_blocks_ttl_s: int | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
+    pd_spill_to_store: SpillToStoreConfig | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer.spill_to_store``. Persisted into the per-node config like
+    ``pd_decode_blocks_ttl_s``. Not meant to be set by hand."""
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
@@ -904,15 +691,38 @@ class InferenceConfig(BaseConfig):
         return namespace
 
 
-def prefill_uses_deepep_high_throughput(overrides: dict[str, Any]) -> bool:
-    """vLLM cannot capture DeepEP high-throughput dispatch in a breakable CUDA graph."""
-    return overrides.get("all2all_backend", "deepep_high_throughput") == "deepep_high_throughput"
+def keep_engine_fields(inference: dict[str, Any]) -> dict[str, Any]:
+    """The part of a dumped inference config that one engine reads, for a launcher that runs ``engine``."""
+    return {key: value for key, value in inference.items() if key in EngineConfig.model_fields}
+
+
+def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
+    """Serve adapters of the trainer's LoRA ``rank``. An explicit larger ``max_lora_rank`` stays."""
+    if "max_lora_rank" in vllm.model_fields_set and vllm.max_lora_rank is not None:
+        if vllm.max_lora_rank < rank:
+            raise ValueError(
+                f"inference.vllm.max_lora_rank ({vllm.max_lora_rank}) is below the trainer's LoRA rank ({rank}). "
+                "Remove it to inherit the LoRA rank."
+            )
+        return
+    vllm.max_lora_rank = rank
+
+
+def reject_explicit_data_parallel_size(vllm: VllmConfig, num_infer_gpus: int) -> None:
+    """The launchers size data parallelism to fill the inference GPUs; an explicit size that does not fill them
+    is an error, not a value to replace."""
+    if "data_parallel_size" in vllm.model_fields_set:
+        raise ValueError(
+            f"inference.vllm.data_parallel_size ({vllm.data_parallel_size}) × tensor_parallel_size "
+            f"({vllm.tensor_parallel_size}) does not match the {num_infer_gpus} inference GPUs of the deployment. "
+            "Remove data_parallel_size to fill the GPUs."
+        )
 
 
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")
 
 
-def setup_dummy_load(inference: InferenceConfig, dummy: bool) -> None:
+def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
     """With ``dummy``, the server starts with placeholder weights (``load_format = "dummy"``), which the trainer's
     startup broadcast replaces, unless ``load_format`` is set explicitly. That is the case when the trainer's weights
     are not HF weights stored at ``model.name``: a ``scratch`` init, known from the config, or a checkpoint step
@@ -923,14 +733,11 @@ def setup_dummy_load(inference: InferenceConfig, dummy: bool) -> None:
     Under a dummy-loaded target, a speculative draft with its own ``model`` still loads it from disk, except a
     ``draft_model`` draft, which vLLM loads with the target's load format. A draft that reads its weights from
     ``model.name`` (MTP, DSpark without a ``model``) gets none."""
-    if dummy and "load_format" not in (inference.vllm.model_extra or {}):
-        inference.vllm.load_format = "dummy"
-    if getattr(inference.vllm, "load_format", None) != "dummy":
+    if dummy and "load_format" not in (engine.vllm.model_extra or {}):
+        engine.vllm.load_format = "dummy"
+    if getattr(engine.vllm, "load_format", None) != "dummy":
         return
-    overrides = [inference.vllm.model_extra or {}]
-    if isinstance(inference.deployment, DisaggregatedInferenceDeploymentConfig):
-        overrides += [inference.deployment.prefill_vllm_overrides, inference.deployment.decode_vllm_overrides]
-    for override in overrides:
+    for override in engine.vllm_overrides:
         draft = next((value for key, value in override.items() if key.replace("-", "_") == "speculative_config"), None)
         if not draft:
             continue
@@ -940,7 +747,7 @@ def setup_dummy_load(inference: InferenceConfig, dummy: bool) -> None:
         if method == "draft_model":
             raise ValueError(
                 'vLLM loads a speculative_config method "draft_model" draft with the target\'s load format, here '
-                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit inference.vllm.load_format)'
+                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
             )
         if "model" in draft_keys:
             if "draft_load_config" not in draft_keys:
@@ -949,5 +756,5 @@ def setup_dummy_load(inference: InferenceConfig, dummy: bool) -> None:
         if method in MODEL_NAME_DRAFT_METHODS or method.endswith("_mtp"):
             raise ValueError(
                 f'speculative_config method "{method}" reads its draft weights from model.name, which a dummy-loaded '
-                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit inference.vllm.load_format)'
+                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
             )

@@ -1,18 +1,13 @@
 import os
 
-from prime_rl.configs.inference import (
-    DisaggregatedInferenceDeploymentConfig,
-    InferenceDeploymentConfig,
-    RouterConfig,
-    VllmRouterConfig,
-)
-from prime_rl.configs.router import RouterEntrypointConfig
+from prime_rl.configs.components.engine import DisaggregatedInferenceDeploymentConfig, InferenceDeploymentConfig
+from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 
 
 def build_vllm_router_cmd(
     *,
-    router: RouterConfig | None,
+    router: RouterBackendConfig | None,
     host: str,
     port: int,
     intra_node_dp: int,
@@ -84,7 +79,7 @@ def build_vllm_router_cmd(
     return cmd
 
 
-def router_command(config: RouterEntrypointConfig) -> list[str]:
+def router_command(config: RouterConfig) -> list[str]:
     intra_node_dp = (
         config.intra_node_data_parallel_size or config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
     )
@@ -102,7 +97,7 @@ def router_command(config: RouterEntrypointConfig) -> list[str]:
 
 
 def main() -> None:
-    cmd = router_command(cli(RouterEntrypointConfig))
+    cmd = router_command(cli(RouterConfig))
     os.execvp(cmd[0], cmd)
 
 

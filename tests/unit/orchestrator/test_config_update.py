@@ -2,9 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.diff import merge_resumed_config
-from prime_rl.configs.orchestrator import CheckpointConfig, ConcurrencyConfig, OrchestratorConfig
-from prime_rl.configs.rl import RLConfig
+from prime_rl.configs.components.orchestrator import CheckpointConfig, ConcurrencyConfig, OrchestratorConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.control.controller import validate_update
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError
 from prime_rl.orchestrator.ckpt import CheckpointManager
@@ -12,6 +11,7 @@ from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.types import Progress
 from prime_rl.utils.config import cli, dump_resolved_config
+from prime_rl.utils.diff import merge_resumed_config
 
 
 @pytest.fixture

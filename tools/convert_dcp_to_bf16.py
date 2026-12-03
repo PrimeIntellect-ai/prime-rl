@@ -22,7 +22,7 @@ from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
 from transformers import PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.ckpt import load_generation_config
 from prime_rl.trainer.model import get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL

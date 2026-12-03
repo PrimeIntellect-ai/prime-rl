@@ -1,7 +1,7 @@
 import pytest
 from transformers import Qwen3Config
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.inference.server import setup_model_source
 
 

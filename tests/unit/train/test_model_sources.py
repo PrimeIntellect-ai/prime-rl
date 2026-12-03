@@ -1,7 +1,7 @@
 import pytest
 from transformers import AutoTokenizer, Qwen3Config
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.components.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.model import check_ckpt_dir, setup_tokenizer, use_resumed_model_files
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 

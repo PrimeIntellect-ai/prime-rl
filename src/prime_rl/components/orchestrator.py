@@ -11,7 +11,7 @@ The actual orchestrator implementation lives in
 
 import asyncio
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.process import set_proc_title
 

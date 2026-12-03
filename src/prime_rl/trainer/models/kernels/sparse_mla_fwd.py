@@ -19,7 +19,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer import DSABackend
 from prime_rl.trainer.models.kernels.sparse_mla_bwd import (
     flat_kv_indices,
     sparse_mla_backward,

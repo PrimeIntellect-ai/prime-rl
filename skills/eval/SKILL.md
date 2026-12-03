@@ -21,7 +21,7 @@ uv run eval @ eval.toml --dry-run                                   # resolve an
 uv run eval @ eval.toml --no-monitors.prime                         # keep the run off the platform (on by default)
 ```
 
-- Config: `EvalConfig` (`packages/prime-rl-configs/src/prime_rl/configs/eval.py`); `uv run eval -h` lists the fields.
+- Config: `EvalConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/eval.py`); `uv run eval -h` lists the fields.
 - Entrypoint: `src/prime_rl/entrypoints/eval.py`; implementation `src/prime_rl/eval/eval.py`, shared engine `src/prime_rl/eval/runner.py`.
 - Shorthands (single-source runs): `<taskset-id>`, `--env.<field> <value>`, `-n` `select.limit`, `-s` `select.shuffle`, `-r` `group_size`, `-m` `model`, `-c N` pins `concurrency.min_inflight = max_inflight = N`. `<taskset-id>` cannot be combined with a TOML that defines `[[source]]` blocks; next to such a TOML, `--env.<field>` sets the shared `env` block.
 - Concurrency: an API exposes no vLLM `/metrics`, so run pinned there; against `uv run inference` set `min_inflight < max_inflight` in `[concurrency]` to adapt to the engines' load (queued share and measured throughput; `docs/inference.md`).

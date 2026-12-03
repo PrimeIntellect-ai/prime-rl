@@ -6,7 +6,7 @@ from beartype import beartype as typechecker
 from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     CustomLossConfig,
     IcePopLossConfig,
     IPOLossConfig,

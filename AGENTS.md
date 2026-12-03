@@ -68,7 +68,7 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 `prime-rl` owns run config resolution and process launch; external orchestrators (such as `prime-factory-operator`) only materialize infrastructure.
 
 - Put role-specific vLLM flags, parallelism, kernel workarounds, role env vars, and router/transport settings in `prime-rl-configs` (`for_pd_role`, `dump_rl_components`, `dump_pd_components`), never only in SLURM templates.
-- Ship `[project.scripts]` entrypoints (like `router`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
+- Ship `[project.scripts]` entrypoints (like `router` and `engine`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
 - Keep orchestrator helpers (like `resolve_client_roles`) compatible with both SLURM per-rank external LB and Kubernetes per-pod internal DP.
 
 ## Git

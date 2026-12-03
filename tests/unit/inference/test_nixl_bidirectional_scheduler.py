@@ -22,7 +22,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput, ModelR
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.inference.patches import monkey_patch_nixl_bidirectional_single_pull
 
 BLOCK_SIZE = 16

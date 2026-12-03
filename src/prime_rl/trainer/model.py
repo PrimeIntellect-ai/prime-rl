@@ -30,7 +30,7 @@ from torch.distributed.tensor import DTensor, Shard
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer import (
     MODULE_TARGET_SEPARATOR,
     ActivationCheckpointConfig,
     CompileConfig,

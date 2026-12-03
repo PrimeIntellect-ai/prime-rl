@@ -3,15 +3,18 @@ import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel
 from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
 
 if TYPE_CHECKING:
-    from prime_rl.configs.inference import InferenceConfig
-    from prime_rl.configs.rl import RLConfig
+    from prime_rl.configs.entrypoints.inference import InferenceConfig
+    from prime_rl.configs.entrypoints.rl import RLConfig
+
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 def default_output_dir() -> Path:
@@ -27,6 +30,16 @@ def dump_resolved_config(config: BaseModel, exclude: set[str] | dict[str, Any] |
     Hand-written configs stay TOML (sparse, commented); the format split is the marker.
     """
     return config.model_dump(exclude=exclude, mode="json")
+
+
+def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) -> ModelT:
+    """Build a component config from the public section it extends plus the fields a launcher fills.
+
+    Validates the section's resolved values like a reload of its JSON, so the component's own
+    validators run. The result keeps the section's record of which fields the user set.
+    """
+    config = cls.model_validate({**dump_resolved_config(section), **wired})
+    return cls.model_construct(_fields_set=section.model_fields_set | wired.keys(), **dict(config))
 
 
 def dump_pd_components(inference: "InferenceConfig") -> dict[str, dict]:
@@ -49,14 +62,15 @@ def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
     this from the CPU-only configs distribution, alongside the local launcher.
     """
     components = {
-        "trainer": dump_resolved_config(config.trainer),
-        "orchestrator": dump_resolved_config(config.orchestrator),
+        "trainer": dump_resolved_config(config.trainer_config()),
+        "orchestrator": dump_resolved_config(config.orchestrator_config()),
     }
-    if config.inference is not None:
+    inference = config.inference_config()
+    if inference is not None:
         exclude = {"slurm", "output_dir", "dry_run"}
-        if config.inference.deployment.type != "disaggregated":
+        if inference.deployment.type != "disaggregated":
             exclude.add("deployment")
-        components["inference"] = dump_resolved_config(config.inference, exclude=exclude)
+        components["inference"] = dump_resolved_config(inference, exclude=exclude)
     return components
 
 
@@ -93,12 +107,12 @@ def dump_env_worker_pool_components(config: "RLConfig") -> dict[str, dict]:
     ``PRL_ENV_ADDRESSES``. Unlike the local launcher's configs these carry no
     ``address_file``, and paths are kept as configured rather than made absolute here.
     """
-    from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
+    from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR, env_worker_pool_config
     from prime_rl.configs.shared import ckpt_output_dir
 
     orchestrator = config.orchestrator
     retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(orchestrator.output_dir, orchestrator.ckpt)
+    save_dir = ckpt_output_dir(config.run_dir, orchestrator.ckpt)
     return {
         env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
             source,

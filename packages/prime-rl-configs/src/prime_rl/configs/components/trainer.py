@@ -5,6 +5,7 @@ from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
@@ -870,7 +871,9 @@ class BaseTrainerConfig(BaseConfig):
         return self
 
 
-class TrainerConfig(BaseTrainerConfig):
+class TrainerSection(BaseTrainerConfig):
+    """The ``[trainer]`` block of the ``rl`` entrypoint."""
+
     # RL keeps the pretrained router.
     auto_freeze_moe_router = True
     # RL optimizes the reward objective, not a fixed dataset; L2 decay toward zero fights it.
@@ -884,17 +887,11 @@ class TrainerConfig(BaseTrainerConfig):
     resume: ResumeConfig | None = None
     """Resume training from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to broadcast updated weights from trainer to inference."""
-
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """Transport used to ship rollouts from orchestrator to trainer."""
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
-
-    output_dir: Path = Field(default_factory=default_output_dir)
-    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,
@@ -909,6 +906,29 @@ class TrainerConfig(BaseTrainerConfig):
 
     enable_router_replay: bool = False
     """Return routed experts in the batch so the trainer can replay routing. Requires ``enable_return_routed_experts=true`` on the vLLM server (or ``--enable-return-routed-experts``) and is only supported for custom models."""
+
+    @model_validator(mode="after")
+    def resolve_mega_moe_max_tokens_per_rank(self):
+        """RL micro batches are one packed sequence of up to ``model.seq_len`` tokens, padded to
+        ``rl_micro_batch_multiple`` and split over the CP ranks."""
+        dispatch = self.model.moe.dispatch
+        if dispatch.type == "mega_moe":
+            multiple = rl_micro_batch_multiple(self.model)
+            micro_batch_tokens = -(-self.model.seq_len // multiple) * multiple
+            dispatch.max_tokens_per_rank = mega_moe_max_tokens_per_rank(
+                dispatch.max_tokens_per_rank, micro_batch_tokens, self.model.cp
+            )
+        return self
+
+
+class TrainerConfig(TrainerSection, ComponentConfig):
+    """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``."""
+
+    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
+    """Transport used to broadcast updated weights from trainer to inference."""
+
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
@@ -930,18 +950,5 @@ class TrainerConfig(BaseTrainerConfig):
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
                 f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
                 "Use weight_broadcast.type = 'filesystem'."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def resolve_mega_moe_max_tokens_per_rank(self):
-        """RL micro batches are one packed sequence of up to ``model.seq_len`` tokens, padded to
-        ``rl_micro_batch_multiple`` and split over the CP ranks."""
-        dispatch = self.model.moe.dispatch
-        if dispatch.type == "mega_moe":
-            multiple = rl_micro_batch_multiple(self.model)
-            micro_batch_tokens = -(-self.model.seq_len // multiple) * multiple
-            dispatch.max_tokens_per_rank = mega_moe_max_tokens_per_rank(
-                dispatch.max_tokens_per_rank, micro_batch_tokens, self.model.cp
             )
         return self

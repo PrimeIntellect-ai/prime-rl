@@ -1,14 +1,19 @@
 import uuid
 import warnings
 from pathlib import Path
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.eval import SFTOnlineEvalConfig
-from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
-from prime_rl.configs.inference import WeightBroadcastConfig as InferenceWeightBroadcastConfig
+from prime_rl.configs.components.engine import (
+    reject_explicit_data_parallel_size,
+    set_max_lora_rank,
+    setup_dummy_load,
+)
+from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
+from prime_rl.configs.components.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
+from prime_rl.configs.entrypoints.inference import InferenceConfig, ServingSection
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
@@ -18,10 +23,16 @@ from prime_rl.configs.shared import (
     ResumeConfig,
     RunConfig,
     SlurmConfig,
+    SupervisedLogConfig,
     WeightBroadcastConfig,
 )
-from prime_rl.configs.trainer import BaseTrainerConfig, mega_moe_max_tokens_per_rank
-from prime_rl.utils.config import BaseConfig, default_output_dir, find_package_resource
+from prime_rl.utils.config import (
+    BaseConfig,
+    build_component_config,
+    default_output_dir,
+    dump_resolved_config,
+    find_package_resource,
+)
 
 
 class BaseDataConfig(BaseConfig):
@@ -161,14 +172,16 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
     auto_weight_decay = 0.01
     data: BaseDataConfig
 
+    log: SupervisedLogConfig = SupervisedLogConfig()
+
     val: BaseValConfig | ValConfig | None = None
     """Validation configuration. If None, no validation runs."""
 
-    eval: SFTOnlineEvalConfig | None = None
+    eval: SFTOnlineEvalSection | None = None
     """Online evaluation configuration: rollout-based evals against a live inference
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
-    inference: InferenceConfig | None = None
+    inference: ServingSection | None = None
     """Inference server for online evals. If None (with ``eval`` set), the launcher
     does not start a server and evals connect to ``eval.client.base_url``."""
 
@@ -258,6 +271,21 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
             raise ValueError("Must use SLURM for multi-node deployment.")
         return self
 
+    def inference_config(self) -> InferenceConfig | None:
+        """The online-eval inference config: ``[inference]`` plus the weight transport the trainer sends with
+        and the inference part of ``[deployment]``."""
+        if self.inference is None:
+            return None
+        wired: dict[str, Any] = {"weight_broadcast": {"type": self.weight_broadcast.type}}
+        if self.deployment.type == "multi_node":
+            wired["deployment"] = {
+                "type": "multi_node",
+                "gpus_per_node": self.deployment.gpus_per_node,
+                "num_nodes": self.deployment.num_infer_nodes,
+            }
+            wired["slurm"] = dump_resolved_config(self.slurm) if self.slurm is not None else None
+        return build_component_config(InferenceConfig, self.inference, **wired)
+
     @model_validator(mode="after")
     def auto_setup_online_eval(self):
         """Wire online evals and the trainer-to-inference weight transport."""
@@ -270,7 +298,7 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
         if self.model.lora is not None:
             if self.inference is not None:
                 self.inference.vllm.enable_lora = True
-                self.inference.vllm.max_lora_rank = self.model.lora.rank
+                set_max_lora_rank(self.inference.vllm, self.model.lora.rank)
             else:
                 warnings.warn(
                     "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
@@ -323,7 +351,6 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
                 self.weight_broadcast.inference_world_size = (
                     self.deployment.num_infer_nodes * self.deployment.gpus_per_node
                 )
-            self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
             if self.max_steps is None:
                 warnings.warn(
                     "Online evals without max_steps: the evals process never sees a final checkpoint, "
@@ -364,6 +391,7 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
         num_infer_gpus = self.deployment.num_infer_gpus
         vllm = self.inference.vllm
         if num_infer_gpus != vllm.data_parallel_size * vllm.tensor_parallel_size:
+            reject_explicit_data_parallel_size(vllm, num_infer_gpus)
             if num_infer_gpus % vllm.tensor_parallel_size != 0:
                 raise ValueError(
                     f"deployment.num_infer_gpus ({num_infer_gpus}) must be divisible by "
@@ -374,7 +402,6 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
             vllm.api_server_count = vllm.data_parallel_size
         if self.weight_broadcast.type != "filesystem":
             self.weight_broadcast.inference_world_size = vllm.data_parallel_size * vllm.tensor_parallel_size
-        self.inference.weight_broadcast = InferenceWeightBroadcastConfig(type=self.weight_broadcast.type)
 
         host = self.inference.server.host or "localhost"
         client = self.eval.client
@@ -455,4 +482,10 @@ class SupervisedTrainerConfig(BaseTrainerConfig):
                     self.slurm.template_path = templates_dir / "single_node_sft.sbatch.j2"
                 else:
                     self.slurm.template_path = templates_dir / "multi_node_sft.sbatch.j2"
+        return self
+
+    @model_validator(mode="after")
+    def validate_components(self):
+        """Build the inference config, so a config that resolves can always launch."""
+        self.inference_config()
         return self

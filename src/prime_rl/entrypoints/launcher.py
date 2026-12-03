@@ -3,10 +3,11 @@ import os
 import sys
 from pathlib import Path
 
-from prime_rl.configs.eval import SFTOnlineEvalConfig
-from prime_rl.configs.orchestrator import OnlineEvalSourceConfig
-from prime_rl.configs.shared import LogConfig
-from prime_rl.configs.supervised import BaseValConfig, SupervisedTrainerConfig
+from prime_rl.configs.components.engine import keep_engine_fields
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import OnlineEvalSourceConfig
+from prime_rl.configs.entrypoints.supervised import BaseValConfig, SupervisedTrainerConfig
+from prime_rl.configs.shared import PeriodicLogConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
@@ -79,8 +80,8 @@ def build_online_eval_config(config: SupervisedTrainerConfig) -> SFTOnlineEvalCo
     online-eval process finds each one through the address it publishes in the shared
     config attempt."""
     assert config.eval is not None
-    eval_config = config.eval.model_copy(deep=True)
-    run_fields = dict(
+    return SFTOnlineEvalConfig(
+        **config.eval.model_dump(),
         model=config.model.name,
         weight_broadcast=config.weight_broadcast,
         broadcasts_dir=get_broadcast_dir(config.run_dir),
@@ -92,10 +93,9 @@ def build_online_eval_config(config: SupervisedTrainerConfig) -> SFTOnlineEvalCo
         # is resolved by record merging in prime_rl.monitors.prime, not
         # by directory separation.
         output_dir=config.run_dir,
-        log=LogConfig(level=config.log.level, json_logging=config.log.json_logging),
+        log=PeriodicLogConfig(level=config.log.level, json_logging=config.log.json_logging),
         monitors=config.monitors,
     )
-    return SFTOnlineEvalConfig(**{**eval_config.model_dump(exclude=set(run_fields)), **run_fields})
 
 
 def config_components(
@@ -126,13 +126,14 @@ def write_eval_subconfigs(config: SupervisedTrainerConfig, config_dir: Path, str
     """Write the inference, online-eval, and env-worker-pool configs for online evals."""
     config_dir.mkdir(parents=True, exist_ok=True)
 
-    if config.inference is not None:
+    inference = config.inference_config()
+    if inference is not None:
         # Exclude launcher-only fields that are not needed by the vLLM server
         exclude_inference = {"deployment", "slurm", "output_dir", "dry_run"}
-        inference_dict = dump_resolved_config(config.inference, exclude=exclude_inference)
+        inference_dict = dump_resolved_config(inference, exclude=exclude_inference)
         if strip_router:
-            # Per-rank processes run bare engines; the sbatch starts the single global router.
-            inference_dict["router"] = None
+            # Per-rank processes run `engine`; the sbatch starts the single global router.
+            inference_dict = keep_engine_fields(inference_dict)
         with open(config_dir / INFERENCE_CONFIG, "w") as f:
             json.dump(inference_dict, f, indent=2)
 

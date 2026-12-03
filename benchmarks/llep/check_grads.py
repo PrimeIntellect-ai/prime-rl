@@ -15,7 +15,7 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).parent))
 from common import clamped_swiglu, make_routing  # noqa: E402
 
-from prime_rl.configs.trainer import LLEPConfig  # noqa: E402
+from prime_rl.configs.components.trainer import LLEPConfig  # noqa: E402
 from prime_rl.trainer.models.layers.activations import ClampedSilu  # noqa: E402
 from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute  # noqa: E402
 from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm  # noqa: E402

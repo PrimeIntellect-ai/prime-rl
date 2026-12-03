@@ -90,7 +90,7 @@ def propagate_shared_fields(data: Any) -> Any:
     # [monitors.wandb] leaves. (Bare empty ``[monitors.wandb]`` block enablement is at the end.)
     # ``monitors.wandb.name`` flows verbatim to both sub-configs: the rl entrypoint
     # always runs W&B in shared mode, so both log to one run.
-    for leaf in ("project", "entity", "name", "group", "tags", "offline"):
+    for leaf in ("project", "entity", "name", "group", "tags"):
         propagate(
             f"monitors.wandb.{leaf}",
             f"trainer.monitors.wandb.{leaf}",
@@ -131,12 +131,6 @@ def propagate_shared_fields(data: Any) -> Any:
     # [deployment] gpus_per_node → inference: the nested inference deployment sizes its
     # engines per node from its own copy.
     propagate("deployment.gpus_per_node", "inference.deployment.gpus_per_node")
-
-    # [slurm] → inference: a multi-node RL run drives its inference deployment under
-    # the same SLURM allocation, so the nested inference inherits [slurm]. This is
-    # what lets the nested InferenceConfig's multi-node / disaggregated SLURM check
-    # pass (the per-rank inference.toml drops slurm, so each rank still runs locally).
-    propagate("slurm", "inference.slurm")
 
     # Cascade trainer.tokenizer.chat_template → inference.vllm.chat_template
     # (vLLM ``--chat-template``). Read trainer's value *after* the shared

@@ -13,8 +13,9 @@ from prime_rl.configs.algorithm import (
     AlgoConfig,
     GRPOAlgoConfig,
 )
-from prime_rl.configs.diff import Frozen, Live
-from prime_rl.configs.env_worker_pool import ServeConfig
+from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.components.env_worker_pool import ServeConfig
+from prime_rl.configs.components.trainer import TokenizerConfig
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseCheckpointConfig,
@@ -24,14 +25,14 @@ from prime_rl.configs.shared import (
     FileSystemWeightBroadcastConfig,
     GCConfig,
     HeartbeatConfig,
-    LogConfig,
+    PeriodicLogConfig,
     PolicyClientConfig,
     ResumeConfig,
     WeightBroadcastConfig,
     ZMQTransportConfig,
 )
-from prime_rl.configs.trainer import TokenizerConfig
 from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.utils.diff import Frozen, Live
 
 
 class ModelConfig(BaseModelConfig):
@@ -497,7 +498,9 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
-class OrchestratorConfig(BaseConfig):
+class OrchestratorSection(BaseConfig):
+    """The orchestrator settings that a user writes: the ``[orchestrator]`` block of ``rl``."""
+
     model: ModelConfig = ModelConfig()
     """The model being trained: its model fields plus the client of the live
     vLLM deployment (``[orchestrator.model] name = ...`` with
@@ -517,7 +520,7 @@ class OrchestratorConfig(BaseConfig):
     eval: RLOnlineEvalConfig | None = None
     """Evaluation configuration."""
 
-    log: LogConfig = LogConfig()
+    log: PeriodicLogConfig = PeriodicLogConfig()
 
     env_vars: EnvVars = {}
     """Extra environment variables for the orchestrator process(es). Merged on top of the launcher defaults."""
@@ -537,21 +540,8 @@ class OrchestratorConfig(BaseConfig):
     resume: ResumeConfig | None = None
     """Resume the orchestrator from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to receive updated weights from the trainer."""
-
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """Transport used to ship rollouts from orchestrator to trainer."""
-
-    env_worker_pool_replicas: int | None = Field(None, ge=1)
-    """Replicas of each launcher-managed env worker pool, each publishing its address to
-    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
-    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
-    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
-    memory spreads over all of them."""
-
-    output_dir: Path = Field(default_factory=default_output_dir)
-    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Shared with the trainer; should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
@@ -808,3 +798,20 @@ class OrchestratorConfig(BaseConfig):
         the launcher starts the pool, whose broker binds an OS-assigned port and publishes it
         to the source's address file for the orchestrator to pick up."""
         return {(split, source.resolved_name): source.serve.address for split, source in self.env_sources}
+
+
+class OrchestratorConfig(OrchestratorSection, ComponentConfig):
+    """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``."""
+
+    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
+    """Transport used to receive updated weights from the trainer."""
+
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """The run directory, shared with the trainer: checkpoints, rollouts, and logs are written as subdirectories. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
+
+    env_worker_pool_replicas: int | None = Field(None, ge=1)
+    """Replicas of each launcher-managed env worker pool, each publishing its address to
+    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
+    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
+    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
+    memory spreads over all of them."""
