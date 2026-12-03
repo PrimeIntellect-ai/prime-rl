@@ -22,6 +22,7 @@ from prime_rl.configs.components.trainer import (
     ScratchInit,
     SignSGDConfig,
 )
+from prime_rl.configs.shared import WeightBroadcastConfig
 
 
 class TokenSourceConfig(BaseSourceConfig):
@@ -120,3 +121,6 @@ class PretrainTrainerSection(SupervisedTrainerSection):
 class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
     """Config of the pretraining trainer process. The ``pretrain`` launcher builds it from the top-level trainer
     fields."""
+
+    weight_broadcast: WeightBroadcastConfig | None = None
+    """Weight transport for online evals. None without online evals."""

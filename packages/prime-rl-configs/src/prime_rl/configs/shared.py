@@ -1,12 +1,12 @@
 import os
 import re
 from pathlib import Path
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import AfterValidator, Field, model_validator
 from verifiers.v1.configs.client import BaseClientConfig
 
-from prime_rl.utils.config import BaseConfig
+from prime_rl.utils.config import BaseConfig, dump_resolved_config
 
 # Launcher-managed env vars that a component's `env_vars` must not set: GPU partitioning
 # and the single shared W&B run. The launcher always sets these last, so allowing them in
@@ -49,26 +49,18 @@ class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
     type: Literal["filesystem"] = "filesystem"
 
 
-class InMemoryWeightBroadcastConfig(BaseWeightBroadcastConfig):
-    host: str = "localhost"
-    """Weight transfer host."""
-
-    port: int
-    """Weight transfer port."""
-
-    inference_world_size: int = Field(1, ge=1)
-    """Total inference workers across all servers. Set automatically by ``rl`` and ``sft``."""
-
-
-class NCCLWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
+class NCCLWeightBroadcastSection(BaseWeightBroadcastConfig):
     type: Literal["nccl"] = "nccl"
 
     port: int = 29501
     """Port for the NCCL broadcast rendezvous."""
 
 
-class ModelExpressWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
+class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     type: Literal["modelexpress"] = "modelexpress"
+
+    host: str = "localhost"
+    """ModelExpress server host. Set it only for a server that the run does not start."""
 
     port: int = 8001
     """ModelExpress gRPC port."""
@@ -86,11 +78,44 @@ class ModelExpressWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     """Number of receiver buffers. Two overlap the next read with installation."""
 
 
+WeightBroadcastSection: TypeAlias = Annotated[
+    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastSection | ModelExpressWeightBroadcastSection,
+    Field(discriminator="type"),
+]
+"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it."""
+
+
+class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
+    host: str = "localhost"
+    """Rendezvous host: the address the trainer binds, and the trainer's address for the other processes."""
+
+    inference_world_size: int = Field(1, ge=1)
+    """Inference GPUs across all engines. Each one joins the transfer group."""
+
+
+class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
+    inference_world_size: int = Field(1, ge=1)
+    """Inference GPUs across all engines. Each one pulls its shards from the server."""
+
+
 WeightBroadcastConfig: TypeAlias = Annotated[
     FileSystemWeightBroadcastConfig | NCCLWeightBroadcastConfig | ModelExpressWeightBroadcastConfig,
     Field(discriminator="type"),
 ]
-"""Weight transfer from trainer to inference. ``rl`` copies its ``[weight_broadcast]`` to the trainer and orchestrator."""
+"""Weight transfer from trainer to inference, as a process takes it."""
+
+
+def weight_broadcast_config(
+    section: WeightBroadcastSection, inference_world_size: int, nccl_host: str = "localhost"
+) -> dict[str, Any]:
+    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size and the
+    NCCL rendezvous host."""
+    config = dump_resolved_config(section)
+    if section.type != "filesystem":
+        config["inference_world_size"] = inference_world_size
+    if section.type == "nccl":
+        config["host"] = nccl_host
+    return config
 
 
 class BaseDeploymentConfig(BaseConfig):

@@ -23,8 +23,9 @@ from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
     BaseSingleNodeDeploymentConfig,
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastConfig,
+    NCCLWeightBroadcastSection,
     SlurmConfig,
+    weight_broadcast_config,
 )
 from prime_rl.utils.config import (
     build_component_config,
@@ -122,6 +123,21 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
         return self
 
+    @property
+    def inference_world_size(self) -> int:
+        """Inference GPUs across all engines. Each one is a worker of the in-memory weight transfer."""
+        if self.deployment.type == "multi_node":
+            return self.deployment.num_infer_nodes * self.deployment.gpus_per_node
+        if self.inference is None:
+            return 1
+        return self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size
+
+    def weight_broadcast_config(self, nccl_host: str = "localhost") -> dict | None:
+        """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
+        if self.weight_broadcast is None:
+            return None
+        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size, nccl_host)
+
     def trainer_config(self) -> SupervisedTrainerSection:
         """The trainer process's config: the trainer fields at the top level."""
         raise NotImplementedError
@@ -135,7 +151,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             SFTOnlineEvalConfig,
             self.eval,
             model=self.model.name,
-            weight_broadcast=dump_resolved_config(self.weight_broadcast) if self.weight_broadcast else None,
+            weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
             resume_step=resume_step,
             # The dashboard reads the eval's file-monitor artifacts from the trainer's run directory.
@@ -238,7 +254,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if self.model.lora is not None or self.inference is None:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
-                self.weight_broadcast = NCCLWeightBroadcastConfig()
+                self.weight_broadcast = NCCLWeightBroadcastSection()
         if self.weight_broadcast.type != "filesystem" and self.model.lora is not None:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
@@ -269,11 +285,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError(
                     f"deployment.gpus_per_node ({self.deployment.gpus_per_node}) must be divisible by "
                     f"inference.vllm.tensor_parallel_size ({self.inference.vllm.tensor_parallel_size})."
-                )
-            if self.weight_broadcast.type != "filesystem":
-                # Every inference GPU is an in-memory transfer worker.
-                self.weight_broadcast.inference_world_size = (
-                    self.deployment.num_infer_nodes * self.deployment.gpus_per_node
                 )
             if self.max_steps is None:
                 warnings.warn(
@@ -324,8 +335,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             vllm.data_parallel_size = num_infer_gpus // vllm.tensor_parallel_size
         if vllm.api_server_count < vllm.data_parallel_size and not vllm.enable_lora:
             vllm.api_server_count = vllm.data_parallel_size
-        if self.weight_broadcast.type != "filesystem":
-            self.weight_broadcast.inference_world_size = vllm.data_parallel_size * vllm.tensor_parallel_size
 
         host = self.inference.server.host or "localhost"
         client = self.eval.client

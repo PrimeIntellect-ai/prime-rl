@@ -12,6 +12,7 @@ from prime_rl.configs.components.supervised_trainer import (
     SupervisedTrainerSection,
     check_sources,
 )
+from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.utils.config import BaseConfig
 
 
@@ -173,3 +174,6 @@ class SFTTrainerSection(SupervisedTrainerSection):
 
 class SFTTrainerConfig(SFTTrainerSection, ComponentConfig):
     """Config of the SFT trainer process. The ``sft`` launcher builds it from the top-level trainer fields."""
+
+    weight_broadcast: WeightBroadcastConfig | None = None
+    """Weight transport for online evals. None without online evals."""

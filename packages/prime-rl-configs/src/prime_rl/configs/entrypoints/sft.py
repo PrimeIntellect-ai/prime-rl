@@ -13,4 +13,6 @@ class SFTConfig(SFTTrainerSection, SupervisedConfig):
     "sft" (or no mode)."""
 
     def trainer_config(self) -> SFTTrainerConfig:
-        return build_component_config(SFTTrainerConfig, self)
+        # Inference servers on other nodes connect to the trainer's rendezvous.
+        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
+        return build_component_config(SFTTrainerConfig, self, weight_broadcast=self.weight_broadcast_config(host))

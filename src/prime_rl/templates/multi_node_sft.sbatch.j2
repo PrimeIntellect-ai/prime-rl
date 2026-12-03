@@ -287,9 +287,7 @@ else
             --local-ranks-filter={{ ranks_filter }} \
             -m prime_rl.trainer.{{ entrypoint }}.train \
             @ $TRAIN_CONFIG_PATH \
-{%- if use_nccl_broadcast %}
-            --weight-broadcast.host 0.0.0.0 \
-{%- elif uses_modelexpress_server %}
+{%- if uses_modelexpress_server %}
             --weight-broadcast.host $WEIGHT_BROADCAST_HOST \
 {%- endif %}
             2>&1 | sed -u 's/^\[[a-zA-Z]*[0-9]*\]://' | tee -a $LOG_DIR/trainer/node_${TRAIN_NODE_RANK}.log
