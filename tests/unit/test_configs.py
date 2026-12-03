@@ -2412,8 +2412,60 @@ def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
 def test_rl_fills_inference_gpus_with_data_parallelism_unless_the_size_is_explicit():
     deployment = {"num_train_gpus": 1, "num_infer_gpus": 2}
     assert rl_config(deployment=deployment, inference={}).inference.vllm.data_parallel_size == 2
-    with pytest.raises(ValidationError, match="does not match the 2 inference GPUs"):
+    with pytest.raises(ValidationError, match=r"data_parallel_size \(1\) does not fill the engine's GPUs"):
         rl_config(deployment=deployment, inference={"vllm": {"data_parallel_size": 1}})
+
+
+MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8}
+
+
+@pytest.mark.parametrize(
+    ("deployment", "inference", "layout", "trainer"),
+    [
+        # One engine fills a node's inference GPUs.
+        ({"num_train_gpus": 2, "num_infer_gpus": 6}, {"vllm": {"tensor_parallel_size": 2}}, (3, None, 3), {}),
+        # Each inference node runs an engine of its own.
+        (MULTI_NODE_TP2, {"vllm": {"tensor_parallel_size": 2}}, (4, 4, 4), {}),
+        # An expert-parallel engine spans the inference nodes.
+        (MULTI_NODE_TP2, {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True}}, (8, 4, 4), {}),
+        # LoRA runs one API server, also when the trainer turns it on.
+        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"enable_lora": True}}, (4, None, 1), {}),
+        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"model": {"lora": {"rank": 8}}}),
+        # An explicit API server count stays.
+        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"api_server_count": 2}}, (4, None, 2), {}),
+    ],
+)
+def test_rl_engine_layout(deployment, inference, layout, trainer):
+    slurm = {"slurm": {}} if deployment.get("type") == "multi_node" else {}
+    config = rl_config(deployment=deployment, inference=inference, trainer=trainer, **slurm)
+    for vllm in (config.inference.vllm, config.engine_configs()["engine"].vllm):
+        assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
+
+
+def test_engine_layout_rejects_a_local_size_that_does_not_fill_the_node():
+    with pytest.raises(ValidationError, match=r"data_parallel_size_local \(2\) does not fill"):
+        rl_config(
+            deployment=MULTI_NODE_TP2,
+            slurm={},
+            inference={
+                "vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True, "data_parallel_size_local": 2}
+            },
+        )
+
+
+def test_engine_layout_rejects_gpus_that_tensor_parallelism_does_not_divide():
+    with pytest.raises(ValidationError, match=r"3 GPUs per node must be divisible"):
+        rl_config(
+            deployment={"num_train_gpus": 1, "num_infer_gpus": 3}, inference={"vllm": {"tensor_parallel_size": 2}}
+        )
+
+
+def test_a_standalone_engine_runs_the_sizes_of_its_config():
+    vllm = EngineConfig().vllm
+    assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == (1, None, 1)
+    assert InferenceConfig().engine_config().vllm.data_parallel_size == 1
+    vllm = InferenceConfig(vllm={"data_parallel_size": 2, "data_parallel_size_local": 1}).engine_config().vllm
+    assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == (2, 1, 1)
 
 
 SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1}}
