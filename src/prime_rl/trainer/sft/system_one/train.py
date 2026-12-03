@@ -7,9 +7,8 @@ from transformers import PretrainedConfig, PreTrainedTokenizer
 from prime_rl.configs.pretrain import PretrainConfig
 from prime_rl.configs.sft import SFTConfig, SFTDataConfig
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset
-from prime_rl.trainer.sft.system_one.data import PackedQuestion, SystemOneSource, check_records, get_strategy_cls
+from prime_rl.trainer.sft.system_one.data import PackedQuestion, SystemOneSource, get_strategy_cls
 from prime_rl.trainer.utils import TensorStats
-from prime_rl.trainer.world import get_world
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 
 
@@ -60,21 +59,12 @@ class SystemOne:
         refusals = {
             "model.cp > 1": config.model.cp > 1,
             "[model.vlm]": config.model.vlm is not None,
-            "[model.lora]": config.model.lora is not None,
             "[data.fake]": config.data.fake is not None,
-            "[eval]": config.eval is not None,
         }
         if refused := [name for name, condition in refusals.items() if condition]:
             raise ValueError(f"[data.system_one] does not support {', '.join(refused)}")
         self.config = config
         self.strategy = get_strategy_cls(model_config)(tokenizer, model_config)
-        # Parse every record before any weights load, each rank its share
-        world = get_world()
-        self.raw_datasets = load_sft_dataset(config.data)
-        val = [(config.val.data, load_sft_dataset(config.val.data))] if config.val is not None else []
-        for data, raw in [(config.data, self.raw_datasets), *val]:
-            for s in data.source:
-                check_records(raw[s.name], self.columns(data), world.rank, world.world_size, s.name, s.split)
         self.stats = TensorStats()
 
     def columns(self, data: SFTDataConfig):
@@ -83,7 +73,7 @@ class SystemOne:
     def setup_dataset(
         self, tokenizer, config: SFTDataConfig, *, dp_rank, dp_size, max_epochs=None, raw_datasets=None, **_
     ) -> SFTDataset:
-        raw, columns = self.raw_datasets if raw_datasets is None else raw_datasets, self.columns(config)
+        raw, columns = load_sft_dataset(config) if raw_datasets is None else raw_datasets, self.columns(config)
         kwargs = dict(shuffle=config.shuffle, seed=config.seed, seq_len=config.seq_len)
         sources = [
             SystemOneSource(raw[s.name], self.strategy, columns, name=s.name, split=s.split, **kwargs)

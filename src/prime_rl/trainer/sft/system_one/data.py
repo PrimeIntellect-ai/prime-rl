@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
 import numpy as np
-from datasets import Dataset
 from torch import Tensor, nn
 from transformers import PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
@@ -179,18 +178,6 @@ def check_rendered(rendered: RenderedRequest, request: SystemOneRequest, vocab_s
         )
 
 
-def check_records(dataset: Dataset, columns: SystemOneColumnsConfig, rank: int, world_size: int, source, split) -> None:
-    """Parse every ``world_size``-th row from ``rank`` once, so that a malformed record stops the run at startup."""
-    # state and questions must exist, as must any column set under another name; the others may be absent
-    for field, column in columns.model_dump().items():
-        if (field in ("state", "questions") or column != field) and column not in dataset.column_names:
-            raise ValueError(f"System One column {field} is {column!r}, but {source!r} has only {dataset.column_names}")
-    names = [n for n in dict.fromkeys([*columns.model_dump().values(), "__index"]) if n in dataset.column_names]
-    for batch in dataset.select_columns(names).shard(world_size, rank, contiguous=False).iter(batch_size=1024):
-        for values in zip(*batch.values()):
-            parse_record(dict(zip(batch, values)), columns, source, split)
-
-
 class SystemOneSource(HFSource):
     """Rows of a HF dataset of System One records, one sample per record with a labelled question. ``loss_mask`` is
     True at one token per labelled question, so the trainer's token counts count labelled questions."""
@@ -198,6 +185,10 @@ class SystemOneSource(HFSource):
     def __init__(self, dataset, strategy, columns, *, name, split, shuffle, seed, seq_len):
         super().__init__(dataset, None, name=name, shuffle=shuffle, seed=seed, seq_len=seq_len)
         self.strategy, self.columns, self.split = strategy, columns, split
+        # state and questions must exist, as must any column set under another name; the others may be absent
+        for field, column in columns.model_dump().items():
+            if (field in ("state", "questions") or column != field) and column not in dataset.column_names:
+                raise ValueError(f"columns.{field} is {column!r}, but source {name!r} has only {dataset.column_names}")
 
     def _process(self, example: dict) -> Sample | None:
         request, targets = parse_record(example, self.columns, self.name, self.split)
