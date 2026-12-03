@@ -118,17 +118,10 @@ class InferenceSection(ServingSection):
 
     @model_validator(mode="after")
     def auto_setup_disaggregated(self):
-        """Auto-configure inference for disaggregated P/D: compute DP."""
+        """Each node of a disaggregated deployment runs one node's ranks of its role's engine. The role builder
+        spans them over the role's nodes."""
         if self.deployment.type == "disaggregated":
-            gpus_per_node = self.deployment.gpus_per_node
-            tp = self.vllm.tensor_parallel_size
-            dp_per_node = gpus_per_node // tp
-            if self.vllm.data_parallel_size_local is None:
-                self.vllm.data_parallel_size_local = dp_per_node
-            if self.vllm.data_parallel_size == 1:
-                self.vllm.data_parallel_size = dp_per_node
-            if self.vllm.api_server_count == 1:
-                self.vllm.api_server_count = dp_per_node
+            self.fit_engines(self.deployment.gpus_per_node)
         return self
 
     @property
@@ -258,6 +251,13 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     dry_run: bool = False
     """Only validate and dump resolved configs, then exit early."""
+
+    @model_validator(mode="after")
+    def auto_setup_layout(self):
+        """An engine outside a disaggregated deployment runs the sizes of its config."""
+        if self.deployment.type != "disaggregated":
+            self.fit_engines()
+        return self
 
     @model_validator(mode="after")
     def validate_multi_node_requires_slurm(self):

@@ -13,6 +13,7 @@ from prime_rl.configs.components.engine.kv_cache import (
     KVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
+from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
@@ -89,6 +90,10 @@ class EngineSection(BaseConfig):
             raise ValueError("HiSparse does not work with native KV cache offload: use Mooncake or no offload.")
         return self
 
+    def fit_engines(self, gpus_per_node: int | None = None, nodes: int = 1, pin_local: bool = True) -> None:
+        """Size the engine's data parallelism (see ``engine_layout``)."""
+        set_engine_layout(self.vllm, engine_layout(self.vllm, gpus_per_node, nodes, pin_local))
+
     @property
     def expert_parallel_default(self) -> bool:
         """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
@@ -120,6 +125,13 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
+
+    @model_validator(mode="after")
+    def auto_setup_layout(self):
+        """The launchers size each engine's data parallelism; an engine config written by hand runs the sizes it
+        gives."""
+        set_engine_layout(self.vllm, engine_layout(self.vllm))
+        return self
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
@@ -267,17 +279,6 @@ def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
             )
         return
     vllm.max_lora_rank = rank
-
-
-def reject_explicit_data_parallel_size(vllm: VllmConfig, num_infer_gpus: int) -> None:
-    """The launchers size data parallelism to fill the inference GPUs; an explicit size that does not fill them
-    is an error, not a value to replace."""
-    if "data_parallel_size" in vllm.model_fields_set:
-        raise ValueError(
-            f"inference.vllm.data_parallel_size ({vllm.data_parallel_size}) × tensor_parallel_size "
-            f"({vllm.tensor_parallel_size}) does not match the {num_infer_gpus} inference GPUs of the deployment. "
-            "Remove data_parallel_size to fill the GPUs."
-        )
 
 
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")

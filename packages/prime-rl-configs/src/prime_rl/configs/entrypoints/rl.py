@@ -28,7 +28,6 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
-    reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -717,76 +716,18 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_deployment(self):
-        if self.deployment.type == "single_node":  # single-node
-            # fill up inference capacity with dp ranks
-            if self.inference is not None:
-                num_infer_gpus = self.deployment.num_infer_gpus
-                if num_infer_gpus != self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size:
-                    reject_explicit_data_parallel_size(self.inference.vllm, num_infer_gpus)
-                    assert num_infer_gpus % self.inference.vllm.tensor_parallel_size == 0, (
-                        "Number of inference GPUs must be divisible by the tensor parallel size"
-                    )
-                    self.inference.vllm.data_parallel_size = num_infer_gpus // self.inference.vllm.tensor_parallel_size
-                # Ensure api_server_count matches DP so all workers are created.
-                # Without this, in-memory weight transfer expects dp*tp workers
-                # but only api_server_count*tp exist, causing a deadlock.
-                dp = self.inference.vllm.data_parallel_size
-                if self.inference.vllm.api_server_count < dp and not self.inference.vllm.enable_lora:
-                    self.inference.vllm.api_server_count = dp
-
-        elif self.deployment.type == "multi_node":  # multi-node
-            if (
-                self.inference is not None
-                and self.inference.vllm.enable_expert_parallel
-                and self.inference.deployment.type != "disaggregated"
-            ):
-                inference_tp = self.inference.vllm.tensor_parallel_size
-                if self.deployment.gpus_per_node % inference_tp != 0:
-                    raise ValueError(
-                        "deployment.gpus_per_node must be divisible by inference.vllm.tensor_parallel_size "
-                        "when inference.vllm.enable_expert_parallel is enabled in multi-node deployment."
-                    )
-
-                inferred_dp_local = self.deployment.gpus_per_node // inference_tp
-                total_infer_gpus = self.deployment.infer_nodes_per_replica * self.deployment.gpus_per_node
-                expected_global_world_size = self.inference.vllm.data_parallel_size * inference_tp
-                if expected_global_world_size != total_infer_gpus:
-                    raise ValueError(
-                        "For multi-node expert parallel inference, inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size "
-                        f"must match total inference GPUs ({total_infer_gpus}), got {expected_global_world_size}."
-                    )
-
-                if self.inference.vllm.data_parallel_size_local is None:
-                    self.inference.vllm.data_parallel_size_local = inferred_dp_local
-                elif self.inference.vllm.data_parallel_size_local != inferred_dp_local:
-                    raise ValueError(
-                        "inference.vllm.data_parallel_size_local must equal deployment.gpus_per_node / inference.vllm.tensor_parallel_size "
-                        f"({inferred_dp_local}) when inference.vllm.enable_expert_parallel is enabled in multi-node deployment."
-                    )
-
-                if (
-                    not self.inference.vllm.enable_lora
-                    and self.inference.vllm.api_server_count == self.inference.vllm.data_parallel_size
-                ):
-                    self.inference.vllm.api_server_count = inferred_dp_local
-
-            # Auto-infer DP and api_server_count for standard multi-node inference.
-            # Without EP, vLLM only creates api_server_count * tp workers per node,
-            # not gpus_per_node workers. If DP isn't set, the broadcast group expects
-            # more workers than exist, deadlocking in-memory transfer initialization.
-            if (
-                self.inference is not None
-                and not self.inference.vllm.enable_expert_parallel
-                and self.inference.deployment.type != "disaggregated"
-            ):
-                dp_per_node = self.deployment.gpus_per_node // self.inference.vllm.tensor_parallel_size
-                if self.inference.vllm.data_parallel_size == 1 and dp_per_node > 1:
-                    self.inference.vllm.data_parallel_size = dp_per_node
-                if self.inference.vllm.data_parallel_size_local is None and dp_per_node > 1:
-                    self.inference.vllm.data_parallel_size_local = dp_per_node
-                if self.inference.vllm.api_server_count == 1 and dp_per_node > 1:
-                    self.inference.vllm.api_server_count = dp_per_node
-
+        """Size the engines to the inference GPUs (see ``engine_layout``). On a single node, one engine fills the
+        inference GPUs. On several nodes, an expert-parallel engine spans the inference nodes of a replica, and
+        otherwise each node runs an engine of its own. A disaggregated deployment sizes its role engines itself."""
+        inference = self.inference
+        if inference is None or inference.deployment.type == "disaggregated":
+            return self
+        if self.deployment.type == "single_node":
+            inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
+        elif inference.vllm.enable_expert_parallel:
+            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.deployment.infer_nodes_per_replica)
+        else:
+            inference.fit_engines(self.deployment.gpus_per_node)
         return self
 
     @model_validator(mode="after")

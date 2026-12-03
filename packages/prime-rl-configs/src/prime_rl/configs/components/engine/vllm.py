@@ -1,7 +1,7 @@
 import json
 import re
 import warnings
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -74,8 +74,8 @@ class VllmConfig(BaseConfig):
     tensor_parallel_size: int = 1
     """Tensor parallel size."""
 
-    data_parallel_size: int = Field(1, ge=1)
-    """Data parallel size."""
+    data_parallel_size: Annotated[int, Field(ge=1)] | Literal["auto"] = "auto"
+    """Data parallel ranks of the engine. ``auto`` fills the GPUs the launcher gives the engine, or runs one rank."""
 
     data_parallel_size_local: int | None = Field(None, ge=1)
     """Data parallel replicas to run on this node (None = all ``data_parallel_size`` replicas)."""
@@ -83,8 +83,9 @@ class VllmConfig(BaseConfig):
     data_parallel_rpc_port: int = Field(13345, ge=1, le=65535)
     """RPC port for data parallel communication."""
 
-    api_server_count: int = Field(1, ge=0)
-    """API servers to run. Set to 0 for headless mode."""
+    api_server_count: Annotated[int, Field(ge=0)] | Literal["auto"] = "auto"
+    """API servers to run. Set to 0 for headless mode. ``auto`` runs one per local data parallel rank, or one with
+    LoRA."""
 
     gpu_memory_utilization: float = 0.9
     """GPU memory utilization."""
@@ -187,21 +188,10 @@ class VllmConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_api_server_count(self):
-        """
-        Ensures that we have at least as many API servers as data parallel
-        size. Unless LoRA is enabled, in which case only one API server is
-        supported (vLLM limitation).
-        """
+    def headless_and_lora_api_servers(self):
+        """A headless engine runs no API server, and vLLM serves LoRA from one."""
         if self.model_extra and self.model_extra.get("headless", False):
             self.api_server_count = 0
-            return self
-
-        if "api_server_count" not in self.model_fields_set:
-            min_api_server_count = self.data_parallel_size_local or self.data_parallel_size
-            if self.api_server_count < min_api_server_count:
-                self.api_server_count = min_api_server_count
-
-        if self.enable_lora:
-            self.api_server_count = 1  # LoRA requires only one API server
+        elif self.enable_lora:
+            self.api_server_count = 1
         return self

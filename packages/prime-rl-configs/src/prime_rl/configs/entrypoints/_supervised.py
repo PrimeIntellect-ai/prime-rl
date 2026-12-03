@@ -15,7 +15,6 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
-    reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -297,6 +296,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                     "so the SFT SLURM job holds its allocation until its walltime.",
                     stacklevel=2,
                 )
+            self.inference.fit_engines()
             # The client is wired at runtime by the SFT sbatch script (the router and
             # per-rank admin URLs are only known once SLURM assigns hosts).
             return self
@@ -327,19 +327,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"({self.model.name}). Remove inference.vllm.model to inherit it."
             )
 
-        # Fill inference capacity with DP ranks (mirrors RLConfig.auto_setup_deployment).
-        num_infer_gpus = self.deployment.num_infer_gpus
-        vllm = self.inference.vllm
-        if num_infer_gpus != vllm.data_parallel_size * vllm.tensor_parallel_size:
-            reject_explicit_data_parallel_size(vllm, num_infer_gpus)
-            if num_infer_gpus % vllm.tensor_parallel_size != 0:
-                raise ValueError(
-                    f"deployment.num_infer_gpus ({num_infer_gpus}) must be divisible by "
-                    f"inference.vllm.tensor_parallel_size ({vllm.tensor_parallel_size})."
-                )
-            vllm.data_parallel_size = num_infer_gpus // vllm.tensor_parallel_size
-        if vllm.api_server_count < vllm.data_parallel_size and not vllm.enable_lora:
-            vllm.api_server_count = vllm.data_parallel_size
+        self.inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
 
         host = self.inference.server.host or "localhost"
         client = self.eval.client
