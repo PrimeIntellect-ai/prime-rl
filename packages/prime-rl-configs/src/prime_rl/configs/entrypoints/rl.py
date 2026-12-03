@@ -13,12 +13,13 @@ from prime_rl.configs.base import (
     build_component_config,
     copy_validated,
     default_output_dir,
+    dump_resolved_config,
 )
-from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
-from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -185,9 +186,17 @@ class SharedLogConfig(BaseConfig):
     """Emit newline-delimited JSON logs for aggregation (Loki, Grafana, etc.). Propagated to trainer, orchestrator, and inference."""
 
 
-class RLCheckpointConfig(TrainerCheckpointConfig, OrchestratorCheckpointConfig):
+class RLCheckpointConfig(BaseCheckpointConfig):
     """Checkpointing of an ``rl`` run. The trainer and the orchestrator save each step to one directory with one
-    retention policy, and each takes the fields it reads."""
+    retention policy. The settings that only one of them reads go in ``[trainer.ckpt]`` and ``[orchestrator.ckpt]``."""
+
+
+class RLMonitorsConfig(MonitorsConfig):
+    """The monitors of an ``rl`` run: the trainer and the orchestrator log to one run per monitor. The trace options
+    of the file monitor go in ``[orchestrator.monitors.file]``, as only the orchestrator logs episodes."""
+
+    file: FileMonitorStorageConfig | None = FileMonitorStorageConfig()
+    """Log metrics and episode traces to the run's output directory. Disable with ``--no-monitors.file``."""
 
 
 class SharedModelConfig(BaseConfig):
@@ -395,6 +404,19 @@ class RLConfig(EntrypointConfig):
             "monitors": self.monitors,
         }
 
+    def _component_ckpt(self, cls: type[BaseCheckpointConfig], section: BaseConfig | None) -> Any:
+        """A component's checkpointing: the run's ``[ckpt]`` plus the settings that only the component reads."""
+        if self.ckpt is None:
+            return None
+        return build_component_config(cls, self.ckpt, **(dump_resolved_config(section) if section else {}))
+
+    def _orchestrator_monitors(self) -> dict[str, Any]:
+        """The run's monitors plus the trace options that only the orchestrator reads."""
+        monitors = dump_resolved_config(self.monitors)
+        if monitors["file"] is not None:
+            monitors["file"] |= dump_resolved_config(self.orchestrator.monitors.file)
+        return monitors
+
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
         # Inference servers on other nodes connect to the trainer's rendezvous.
@@ -403,7 +425,7 @@ class RLConfig(EntrypointConfig):
             TrainerConfig,
             self.trainer,
             **self._run_fields(),
-            ckpt=self.ckpt and build_component_config(TrainerCheckpointConfig, self.ckpt),
+            ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
         )
@@ -445,8 +467,8 @@ class RLConfig(EntrypointConfig):
         return build_component_config(
             OrchestratorConfig,
             orchestrator,
-            **self._run_fields(),
-            ckpt=self.ckpt and build_component_config(OrchestratorCheckpointConfig, self.ckpt),
+            **(self._run_fields() | {"monitors": self._orchestrator_monitors()}),
+            ckpt=self._component_ckpt(OrchestratorCheckpointConfig, self.orchestrator.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
             env_worker_pool_replicas=self.env_worker_pool_replicas,
@@ -549,7 +571,7 @@ class RLConfig(EntrypointConfig):
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. If None, does not resume."""
 
-    monitors: MonitorsConfig = MonitorsConfig()
+    monitors: RLMonitorsConfig = RLMonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``). The trainer and the orchestrator log to one run per monitor."""
 
     model: SharedModelConfig | None = None
@@ -680,6 +702,16 @@ class RLConfig(EntrypointConfig):
         return self
 
     ### Validate shared configs (after sub-config construction)
+
+    @model_validator(mode="after")
+    def validate_component_ckpt(self):
+        """The trainer and the orchestrator checkpoint each step together, so a component's checkpoint settings
+        need the run's ``[ckpt]``."""
+        if self.ckpt is None:
+            for name in ("trainer", "orchestrator"):
+                if getattr(self, name).ckpt is not None:
+                    raise ValueError(f"[{name}.ckpt] needs [ckpt], which turns checkpointing on for the whole run.")
+        return self
 
     @model_validator(mode="after")
     def validate_shared_configs(self):

@@ -12,11 +12,11 @@ from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, TokenizerConfig
-from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
 from prime_rl.utils.diff import Live
@@ -72,6 +72,14 @@ class SpeculativeDecodingConfig(BaseConfig):
     """Draft checkpoint the inference engines serve; at launch, the one they started with. A live update
     loads the new draft on every engine at the next policy weight sync. It must keep the served draft's
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
+
+
+class OrchestratorMonitorsSection(BaseConfig):
+    """The monitor settings that only the orchestrator reads. The ``rl`` run's ``[monitors]`` turns the monitors
+    on and sets what the trainer and the orchestrator share."""
+
+    file: FileMonitorTracesConfig = FileMonitorTracesConfig()
+    """Which episode traces the file monitor writes. It applies while the run's ``monitors.file`` is on."""
 
 
 class OrchestratorSection(BaseConfig):
@@ -144,6 +152,13 @@ class OrchestratorSection(BaseConfig):
     speculative_decoding: SpeculativeDecodingConfig | None = None
     """Draft model served by the policy engines. Auto-filled by the ``rl`` entrypoint from the inference
     servers' speculative config; set it for standalone orchestrator runs that should swap drafts."""
+
+    ckpt: OrchestratorCheckpointSection | None = None
+    """The checkpoint settings that only the orchestrator reads. They need the run's ``[ckpt]``, which turns
+    checkpointing on and sets what the trainer and the orchestrator share."""
+
+    monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
+    """The monitor settings that only the orchestrator reads."""
 
     def dynamo_sampling_conflict(self) -> str | None:
         """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects

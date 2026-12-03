@@ -1440,7 +1440,14 @@ def test_shared_and_sub_model_name_conflict_raises():
 
 @pytest.mark.parametrize("component", ["trainer", "orchestrator"])
 @pytest.mark.parametrize(
-    "field", [{"max_steps": 10}, {"resume": {}}, {"ckpt": {}}, {"monitors": {}}, {"rollout_transport": {}}]
+    "field",
+    [
+        {"max_steps": 10},
+        {"resume": {}},
+        {"ckpt": {"interval": 5}},
+        {"monitors": {"wandb": {}}},
+        {"rollout_transport": {}},
+    ],
 )
 def test_run_level_fields_are_set_once_for_the_run(component, field):
     """The trainer and the orchestrator always share these, so ``rl`` takes them only at the top level."""
@@ -1465,7 +1472,7 @@ def test_run_level_fields_reach_trainer_and_orchestrator():
         assert component.max_steps == 7
         assert component.resume.step == 3
         assert component.rollout_transport.port == 6000
-        assert component.monitors == config.monitors
+        assert component.monitors.wandb == config.monitors.wandb
 
 
 def test_trainer_chat_template_cascades_to_inference():
@@ -2205,9 +2212,9 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
 def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
     config = RLConfig.model_validate(
         {
-            "ckpt": {"interval": 5, "rollouts": rollouts},
+            "ckpt": {"interval": 5},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": rollouts}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts is rollouts
@@ -2224,32 +2231,57 @@ def test_ckpt_rollouts_is_off_by_default():
 def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
     config = RLConfig.model_validate(
         {
-            "ckpt": {"rollouts": True, "rollouts_save_timeout": 900},
+            "ckpt": {},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True, "rollouts_save_timeout": 900}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts_save_timeout == 900
     assert RLConfig.model_validate_json(config.model_dump_json()) == config
     with pytest.raises(ValueError):
         RLConfig.model_validate(
-            {"ckpt": {"rollouts_save_timeout": 0}, "trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+            {
+                "ckpt": {},
+                "trainer": {},
+                "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts_save_timeout": 0}},
+            }
         )
 
 
-def test_ckpt_splits_into_the_trainer_and_orchestrator_fields():
+def test_ckpt_takes_shared_settings_at_the_top_and_component_settings_in_the_sections():
+    """``[ckpt]`` holds what the trainer and the orchestrator must agree on. Each component section holds the
+    settings that only it reads, so every field has one place."""
     config = RLConfig.model_validate(
         {
-            "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100, "skip_optimizer": True},
-            "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100},
+            "trainer": {"ckpt": {"skip_optimizer": True}},
+            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True}},
         }
     )
     trainer, orchestrator = config.trainer_config().ckpt, config.orchestrator_config().ckpt
     for ckpt in (trainer, orchestrator):
         assert (ckpt.output_dir, ckpt.keep_last, ckpt.keep_interval) == (Path("/ckpts"), 3, 100)
-    assert trainer.skip_optimizer and not hasattr(orchestrator, "skip_optimizer")
-    assert not hasattr(trainer, "rollouts")
+    assert trainer.skip_optimizer and orchestrator.rollouts
+    for component_field in ("skip_optimizer", "rollouts"):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            rl_config(ckpt={component_field: True})
+    with pytest.raises(ValidationError, match=r"\[trainer.ckpt\] needs \[ckpt\]"):
+        rl_config(trainer={"ckpt": {"skip_optimizer": True}})
+
+
+def test_trace_options_reach_only_the_orchestrator():
+    """Only the orchestrator logs episodes, so it alone takes the file monitor's trace options."""
+    config = rl_config(
+        monitors={"file": {"compress": False}},
+        orchestrator={"monitors": {"file": {"trace_sample": 0.1, "live": False}}},
+    )
+    orchestrator, trainer = config.orchestrator_config().monitors.file, config.trainer_config().monitors.file
+    assert (orchestrator.trace_sample, orchestrator.live, orchestrator.compress) == (0.1, False, False)
+    assert (trainer.trace_sample, trainer.live, trainer.compress) == (1.0, True, False)
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        rl_config(monitors={"file": {"trace_sample": 0.1}})
+    off = rl_config(monitors={"file": None}, orchestrator={"monitors": {"file": {"live": False}}})
+    assert off.orchestrator_config().monitors.file is None
 
 
 def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
@@ -2259,10 +2291,11 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
     config = RLConfig.model_validate(
         {
             "output_dir": str(tmp_path / "run"),
-            "ckpt": {"output_dir": str(ckpt_dir), "rollouts": True},
+            "ckpt": {"output_dir": str(ckpt_dir)},
             "trainer": {},
             "orchestrator": {
                 "renderer": {"name": "default"},
+                "ckpt": {"rollouts": True},
                 "train": {"source": [{"env": {"taskset": {"id": "harbor"}}}]},
             },
         }
@@ -2456,8 +2489,8 @@ SCORE_CENTERING = {"loss": {"type": "icepop", "score_centering": True}}
 def test_components_share_no_run_level_instance():
     config = rl_config(resume={"step": 3})
     trainer, orchestrator = config.trainer_config(), config.orchestrator_config()
+    assert (trainer.resume, trainer.rollout_transport) == (config.resume, config.rollout_transport)
     for field in ("monitors", "resume", "rollout_transport"):
-        assert getattr(trainer, field) == getattr(config, field)
         assert getattr(trainer, field) is not getattr(config, field)
         assert getattr(trainer, field) is not getattr(orchestrator, field)
 
@@ -2631,7 +2664,7 @@ def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, da
         entrypoint.model_validate(data)
 
 
-RL_RUN_FIELDS = {"max_steps", "resume", "ckpt", "monitors", "rollout_transport"}
+RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
 
 
 @pytest.mark.parametrize(
@@ -2649,7 +2682,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "ckpt", "monitors", "rollout_transport"}
             OrchestratorSection,
             {"env_worker_pool_replicas", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
         ),
-        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", *RL_RUN_FIELDS}),
+        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),
         (PretrainTrainerConfig, PretrainTrainerSection, set()),
         (SFTConfig, SFTTrainerSection, {"inference", "deployment", "slurm", "dashboard", "dry_run", "clean", "mode"}),

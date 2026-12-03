@@ -503,7 +503,7 @@ def rl(config: RLConfig):
     ckpt_dir = get_ckpt_dir(ckpt_base)
     step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
     if config.resume is not None and config.resume.dir is None and config.resume.step is None:
-        validate_remote_resume(config.ckpt, step)
+        validate_remote_resume(config.trainer_config().ckpt, step)
     if step is not None:
         get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
     else:

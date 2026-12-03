@@ -494,7 +494,7 @@ Checkpointing is split across processes because the orchestrator and trainer can
 | Process | What's saved | Where |
 |---|---|---|
 | Trainer | FSDP-sharded model (DCP), optimizer, progress | `<run_dir>/checkpoints/step_{n}/trainer/` |
-| Orchestrator | Progress, per-env data state, and with `ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
+| Orchestrator | Progress, per-env data state, and with `orchestrator.ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
 | Inference | _nothing_ — re-pushed from the latest checkpoint on restart | n/a |
 | Trainer, orchestrator, inference | The model's `config.json` and `generation_config.json`, the tokenizer files and a VLM's processor files | `<run_dir>/checkpoints/step_{n}/` |
 
@@ -511,10 +511,10 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `--ckpt.async-save`, a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 2 --ckpt.async-save
+uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
 uv run sft @ sft.toml --ckpt.interval 2 --ckpt.async-save
 ```
 
@@ -532,13 +532,13 @@ Some things to know:
 
 #### Remote Checkpoints
 
-`[ckpt.remote]` mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
+`[ckpt.remote]` (`[trainer.ckpt.remote]` in `rl`) mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
 
 ```toml
 [ckpt]
 keep_last = 2              # disk
 
-[ckpt.remote]
+[ckpt.remote]              # [trainer.ckpt.remote] in rl
 dir = "s3://bucket/run/checkpoints"
 keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
@@ -587,10 +587,10 @@ To start a fresh schedule at a resume, set `scheduler.start_step` to the resume 
 
 #### Checkpointing rollouts
 
-By default a resumed run starts with an empty pipeline. Set `--ckpt.rollouts` to also checkpoint the train rollouts:
+By default a resumed run starts with an empty pipeline. Set `--orchestrator.ckpt.rollouts` to also checkpoint the train rollouts:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
+uv run rl @ rl.toml --ckpt.interval 25 --orchestrator.ckpt.rollouts
 ```
 
 The orchestrator then saves step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
@@ -614,7 +614,7 @@ These start over:
   - A rollout in scoring, unless a rollout of its scoring is running. For example, an agentic judge runs inside the solver's scoring, in the solver's box (shared scoring) or in the grading box (isolated scoring). The judge's memory checkpoint of that box continues both: the solver scores again from the restored box, and the judge continues in it. A solver with tool server VMs has no restore point in scoring, because the judge's checkpoint holds only the box.
   - A rollout with tool server VMs that had a tool call open for the whole of the 60 seconds that its checkpoint waits.
 - A continued episode whose env program asks an agent for another task than at the save. It starts over without using a retry.
-- A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
+- A running rollout that did not take its memory checkpoint within `orchestrator.ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
 - All eval rollouts. Eval epochs are not checkpointed.
@@ -623,7 +623,7 @@ The orchestrator logs one line per checkpoint with the episode counts, the time 
 
 The memory checkpoints are sandbox snapshots, and the run that takes them owns them. The file `checkpoints/rollout_snapshots.json` records the snapshots of each checkpoint step. After each checkpoint and at a clean shutdown, the orchestrator deletes the snapshots of the steps whose directory is gone (`keep_last` and `keep_interval` remove whole step directories). At a clean shutdown it also deletes the snapshots of the steps that `keep_last` and `keep_interval` remove once the trainer has written its last checkpoint. The snapshots of a checkpoint that stays on disk stay too. If you delete a run directory by hand, delete its snapshots on the sandbox provider as well. A run that forks another run's checkpoint with `--resume.dir` never deletes the snapshots of that run.
 
-A checkpoint that has rollouts resumes without them when `ckpt.rollouts` is off: the open groups re-run whole.
+A checkpoint that has rollouts resumes without them when `orchestrator.ckpt.rollouts` is off: the open groups re-run whole.
 
 #### Changing sources on resume
 
@@ -681,7 +681,7 @@ curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/
 
 Once paused, both keep serving the API until the run is stopped, so its owner can read the committed step first.
 
-With `ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
+With `orchestrator.ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
 
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 
@@ -797,7 +797,7 @@ Monitors receive the run's metrics and episodes. The file monitor is on by defau
 
 The file monitor writes the run's metrics (`metrics.jsonl`) and trace stream under `<run_dir>/monitors/file/`, and feeds the local [dashboard](#dashboard). Turn it off with `--no-monitors.file`.
 
-On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
+On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` (`--orchestrator.monitors.file.trace-sample 0.1` in `rl`, where only the orchestrator logs episodes) keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` (`--no-orchestrator.monitors.file.live` in `rl`) stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
 
 ### Weights & Biases
 

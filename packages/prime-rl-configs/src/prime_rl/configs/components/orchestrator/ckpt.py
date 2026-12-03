@@ -1,10 +1,11 @@
 from pydantic import Field
 
+from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig
 
 
-class OrchestratorCheckpointConfig(BaseCheckpointConfig):
-    """Checkpointing of the orchestrator."""
+class OrchestratorCheckpointSection(BaseConfig):
+    """The checkpoint settings that only the orchestrator reads: whether it also saves the rollout pipeline."""
 
     rollouts: bool = False
     """Also checkpoint the pipeline: the finished but unshipped train episodes, and the
@@ -19,3 +20,7 @@ class OrchestratorCheckpointConfig(BaseCheckpointConfig):
     that takes longer has no restore point and starts over on resume. The trainer
     waits in its weight broadcast for the whole save. The save takes at most this
     long, plus the time the env worker pools take to write the restore files."""
+
+
+class OrchestratorCheckpointConfig(OrchestratorCheckpointSection, BaseCheckpointConfig):
+    """Checkpointing of the orchestrator."""
