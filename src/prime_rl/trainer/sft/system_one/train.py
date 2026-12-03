@@ -15,32 +15,32 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 
 @dataclass(frozen=True)
 class DecisionInputs:
-    questions: list[PackedQuestion]
+    packed_questions: list[PackedQuestion]
     option_slots: Tensor  # each option's flat index in a [questions, max options] grid
-    labelled: Tensor  # indices into questions of those with a target
+    labelled: Tensor  # indices into packed_questions of those with a target
     targets: Tensor  # float32 [labelled, max options], zero-padded
 
 
 def build_inputs(sample_data: list[dict]) -> DecisionInputs:
     """The decision loss inputs of a packed row, from the ``sample_data`` of its samples in pack order."""
-    questions, targets, offset = [], [], 0
+    packed_questions, targets, offset = [], [], 0
     for record in sample_data:
         for q in record["questions"]:
             reads = [(offset + start, offset + end) for start, end in q["reads"]]
-            questions.append(PackedQuestion(q["type"], q["options"], reads, (offset, offset + record["len"])))
+            packed_questions.append(PackedQuestion(q["type"], q["options"], reads, (offset, offset + record["len"])))
             targets.append(q["target"])
         offset += record["len"]
-    width = max(len(q.options) for q in questions)
-    slots = torch.tensor([i * width + j for i, q in enumerate(questions) for j in range(len(q.options))])
+    width = max(len(q.options) for q in packed_questions)
+    slots = torch.tensor([i * width + j for i, q in enumerate(packed_questions) for j in range(len(q.options))])
     labelled = [i for i, target in enumerate(targets) if target is not None]
     padded = torch.tensor([targets[i] + [0.0] * (width - len(targets[i])) for i in labelled], dtype=torch.float32)
-    return DecisionInputs(questions, slots, torch.tensor(labelled, dtype=torch.long), padded.reshape(-1, width))
+    return DecisionInputs(packed_questions, slots, torch.tensor(labelled, dtype=torch.long), padded.reshape(-1, width))
 
 
 def decision_loss(logits: Tensor, inputs: DecisionInputs, brier_weight: float) -> dict[str, Tensor]:
     """Summed soft cross-entropy plus ``brier_weight`` x Brier score over the labelled questions, in float32."""
     targets, width = inputs.targets, inputs.targets.shape[-1]
-    grid = logits.new_full((len(inputs.questions) * width,), float("-inf"), dtype=torch.float32)
+    grid = logits.new_full((len(inputs.packed_questions) * width,), float("-inf"), dtype=torch.float32)
     logits = grid.scatter(0, inputs.option_slots, logits.float()).view(-1, width)[inputs.labelled]
     logp = logits.log_softmax(-1)
     # An option with target 0 adds nothing, even at a logit of -inf (padding included)
@@ -103,7 +103,7 @@ class SystemOne:
         seq_lens = micro_batch["seq_lens"].to("cuda", non_blocking=True)
 
         def readout(hidden_states: Tensor) -> dict[str, Tensor]:
-            logits = self.strategy.option_logits(model, hidden_states[0], input_ids[0], inputs.questions)
+            logits = self.strategy.option_logits(model, hidden_states[0], input_ids[0], inputs.packed_questions)
             assert logits.shape == inputs.option_slots.shape, f"option_logits returned shape {tuple(logits.shape)}"
             return decision_loss(logits, inputs, self.config.data.system_one.brier_weight)
 

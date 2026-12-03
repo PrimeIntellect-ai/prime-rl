@@ -60,7 +60,7 @@ class ToyStrategy(SystemOneStrategy):
             read_spans[1] = [(3, 4)]
         return {"input_ids": input_ids, "seq_lens": [3, len(input_ids) - 3], "read_spans": read_spans}
 
-    def option_logits(self, model, hidden_states, input_ids, questions): ...
+    def option_logits(self, model, hidden_states, input_ids, packed_questions): ...
 
 
 STRATEGY = ToyStrategy(None, PretrainedConfig(vocab_size=8))
@@ -105,7 +105,7 @@ def test_packing_carries_sample_data():
     assert batch["seq_lens"].tolist() == [3, 6, 3, 8]
     assert [record["len"] for record in batch["sample_data"]] == [9, 9]
     assert batch["loss_mask"][0].nonzero().flatten().tolist() == [4, 8, 13, 17]
-    assert build_inputs(batch["sample_data"]).questions[5].reads == [(16, 18)]
+    assert build_inputs(batch["sample_data"]).packed_questions[5].reads == [(16, 18)]
     text = {"input_ids": np.arange(3), "position_ids": np.arange(3), "loss_mask": np.ones(3, dtype=bool)}
     text = {**text, "target_ids": np.arange(3), "seq_lens": [3]}
     assert cat_collate([next(iter(CatDataset([text], seq_len=4, pad_to_multiple_of=1)))])["sample_data"] is None
@@ -116,7 +116,7 @@ def test_decision_loss():
     choice = {"type": "choice", "options": ["a", "b", "c"], "reads": [[0, 1], [2, 3]], "target": None}
     score = {"type": "score", "options": ["0", "1", "2"], "reads": [[4, 5]], "target": [0.5, 0.5, 0.0]}
     inputs = build_inputs([{"len": 4, "questions": [noul]}, {"len": 5, "questions": [choice, score]}])
-    assert [(q.reads, q.record) for q in inputs.questions] == [
+    assert [(q.reads, q.record) for q in inputs.packed_questions] == [
         ([(1, 2)], (0, 4)),
         ([(4, 5), (6, 7)], (4, 9)),
         ([(8, 9)], (4, 9)),

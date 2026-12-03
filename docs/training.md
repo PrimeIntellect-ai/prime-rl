@@ -323,7 +323,7 @@ A question with neither `label` nor `soft_label` is not trained. A record with n
 **Strategies.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` under the first entry of `architectures` in the checkpoint's `config.json`; the trainer builds it as `Strategy(tokenizer, model_config)`. The registry ships empty.
 
 - `render_request(request, max_tokens)` returns a `RenderedRequest` (`input_ids`, attention segments `seq_lens`, and per question its `read_spans`: increasing `[start, end)` spans), or `None` to skip, for example a record with more questions or options than the model takes. It must be deterministic.
-- `option_logits(model, hidden_states, input_ids, questions)` returns every question's option logits concatenated, 1-D, in `Question.options` order. It attends causally within a segment (padding joins the last one), calls the model's modules rather than their raw weights, and the model must freeze any trainable parameter it never uses.
+- `option_logits(model, hidden_states, input_ids, packed_questions)` returns every question's option logits concatenated, 1-D, in `Question.options` order. It attends causally within a segment (padding joins the last one), calls the model's modules rather than their raw weights, and the model must freeze any trainable parameter it never uses.
 
 **Not supported:** `model.cp > 1`, `[model.vlm]`, `[model.lora]`, `[data.fake]` and `[eval]`.
 
