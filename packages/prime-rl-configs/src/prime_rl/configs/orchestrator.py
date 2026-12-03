@@ -795,6 +795,13 @@ class OrchestratorConfig(BaseConfig):
         return sources
 
     @property
+    def managed_env_sources(self) -> list[tuple[str, EnvConfig]]:
+        """``(split, source)`` for every source whose env worker pool the run starts: those
+        without ``serve.address``. A source with one is externally managed — its pool runs
+        elsewhere and only the orchestrator connects to it."""
+        return [(split, source) for split, source in self.env_sources if source.serve.address is None]
+
+    @property
     def env_addresses(self) -> dict[tuple[str, str], str | None]:
         """Where each source's env worker pool lives, keyed by ``(split, resolved_name)``: the
         source's own ``serve.address`` when set (an externally managed pool), else None —

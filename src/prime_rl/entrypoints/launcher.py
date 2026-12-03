@@ -10,11 +10,11 @@ from prime_rl.configs.supervised import BaseValConfig, SupervisedTrainerConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
-    clean_future_steps,
     format_config_message,
     format_log_message,
     get_broadcast_dir,
@@ -24,7 +24,6 @@ from prime_rl.utils.pathing import (
     launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
-    resolve_latest_ckpt_step,
     write_env_worker_pool_config,
     write_launch_artifacts,
 )
@@ -74,16 +73,6 @@ def get_ckpt_base(config: SupervisedTrainerConfig) -> Path:
     return (config.ckpt.output_dir if config.ckpt else None) or config.run_dir
 
 
-def resolve_resume_step(config: SupervisedTrainerConfig) -> int | None:
-    if config.resume is None:
-        return None
-    if config.resume.dir is not None:
-        return config.resume.dir_step
-    if config.resume.step is not None:
-        return config.resume.step
-    return resolve_latest_ckpt_step(get_ckpt_dir(get_ckpt_base(config)))
-
-
 def build_online_eval_config(config: SupervisedTrainerConfig) -> SFTOnlineEvalConfig:
     """The online-eval process's config: the resolved ``[eval]`` block with the run-level
     fields filled from the SFT config. The launcher spawns the env worker pools itself; the
@@ -96,7 +85,7 @@ def build_online_eval_config(config: SupervisedTrainerConfig) -> SFTOnlineEvalCo
         weight_broadcast=config.weight_broadcast,
         broadcasts_dir=get_broadcast_dir(config.run_dir),
         max_steps=config.max_steps,
-        resume_step=resolve_resume_step(config),
+        resume_step=resolve_resume_step(config.resume, get_ckpt_dir(get_ckpt_base(config))),
         # Same run dir as the trainer: the dashboard reads the eval's
         # file-monitor artifacts from the run directory, so a separate
         # output dir would hide them. The train-vs-eval record collision
@@ -485,8 +474,8 @@ def clean_stale_eval_artifacts(config: SupervisedTrainerConfig) -> None:
     if os.environ.get("NEVER_CLEAN"):
         logger.warning("NEVER_CLEAN is set - keeping stale weight broadcasts; the online-eval process may replay them")
         return
-    resume_step = resolve_resume_step(config)
-    clean_future_steps(config.run_dir, resume_step if resume_step is not None else -1)
+    step = resolve_resume_step(config.resume, get_ckpt_dir(get_ckpt_base(config)))
+    clean_resume_state(config.run_dir, step)
 
 
 def launch(config: SupervisedTrainerConfig, entrypoint: str):
