@@ -8,8 +8,6 @@ from pydantic import ConfigDict, Field, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_parser
 
-# TODO: Set thinking/ solution budget
-
 
 class ServerConfig(BaseConfig):
     """API server of an inference engine."""

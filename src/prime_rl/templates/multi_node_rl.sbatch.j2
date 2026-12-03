@@ -362,7 +362,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     export NIXL_NIC_AFFINITY={{ 1 if nixl_nic_affinity else 0 }}
 
     # EngineConfig.to_namespace() builds the kv_transfer_config (NIXL transfer + any KV
-    # offload connector) from the per-node config.
+    # offload connector) from the role's engine config.
 
     DECODE_COMPILE_CFG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 

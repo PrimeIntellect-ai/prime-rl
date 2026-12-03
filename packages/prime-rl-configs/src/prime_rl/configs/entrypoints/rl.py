@@ -370,24 +370,6 @@ class RLConfig(EntrypointConfig):
     inference: InferenceSection | None = None
     """Inference server configuration. If None, the rl entrypoint will not start an inference server (useful for manually started servers)."""
 
-    @model_validator(mode="after")
-    def auto_setup_draft_swaps(self):
-        """The orchestrator swaps drafts on the engines, starting from the draft they launch with."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
-            return self
-        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
-        if draft is None:
-            return self
-        if self.orchestrator.speculative_decoding is None:
-            self.orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=draft)
-        elif self.orchestrator.speculative_decoding.draft != Path(draft):
-            raise ValueError(
-                "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
-                "change it live with update_config"
-            )
-        return self
-
     env_vars: EnvVars = {}
     """Extra environment variables for every launched RL component. Component-specific env_vars override these."""
 
@@ -575,6 +557,24 @@ class RLConfig(EntrypointConfig):
 
     dry_run: bool = False
     """Only validate and dump resolved configs, then exit early."""
+
+    @model_validator(mode="after")
+    def auto_setup_draft_swaps(self):
+        """The orchestrator swaps drafts on the engines, starting from the draft they launch with."""
+        dynamo = self.orchestrator.model.client.dynamo
+        if self.inference is None or (dynamo is not None and dynamo.enabled):
+            return self
+        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
+        if draft is None:
+            return self
+        if self.orchestrator.speculative_decoding is None:
+            self.orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=draft)
+        elif self.orchestrator.speculative_decoding.draft != Path(draft):
+            raise ValueError(
+                "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
+                "change it live with update_config"
+            )
+        return self
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
 
