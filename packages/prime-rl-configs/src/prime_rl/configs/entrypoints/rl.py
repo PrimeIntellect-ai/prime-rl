@@ -261,17 +261,20 @@ class RLConfig(EntrypointConfig):
         """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
         if self.inference is None:
             return {}
-        return self.inference.engine_configs(self.weight_broadcast.type)
+        engines = self.inference.engine_configs(self.weight_broadcast.type)
+        for engine in engines.values():
+            # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
+            engine.server.require_admin_token = True
+        return engines
 
     def router_config(self) -> RouterConfig | None:
-        """The router process's config. A multi-node launcher fills the engine URLs."""
+        """The router process's config. A multi-node launcher passes the engine URLs at start."""
         if self.inference is None:
             return None
         return self.inference.router_config(local=self.deployment.type == "single_node")
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
-        """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``. A launcher
-        that starts a pool fills its ``address_file``."""
+        """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
         retain = self.rollout_transport is not None and self.rollout_transport.retain
         save_dir = ckpt_output_dir(self.run_dir, self.orchestrator.ckpt)
         return {
@@ -284,12 +287,11 @@ class RLConfig(EntrypointConfig):
             for split, source in self.orchestrator.managed_env_sources
         }
 
-    def modelexpress_server_config(self, log_dir: Path | None = None) -> ModelExpressServerConfig | None:
-        """The config of the ModelExpress server that the run starts, or None if it starts none. A launcher
-        fills ``log_dir`` with the attempt's log directory."""
+    def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
+        """The config of the ModelExpress server that the run starts, or None if it starts none."""
         if self.slurm is not None and not self.slurm.launch_modelexpress:
             return None
-        return modelexpress_server_config(self.weight_broadcast, log_dir or self.run_dir / "logs")
+        return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
 
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}

@@ -117,6 +117,7 @@ def main():
     from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
+        env_worker_pool_command,
         format_config_message,
         format_log_message,
         prepare_attempt_dirs,
@@ -170,7 +171,7 @@ def main():
         with open(env_worker_pool_log, "w") as log_file_handle:
             processes.append(
                 Popen(
-                    ["env-worker-pool", "@", (config_dir / "envs" / "eval" / f"{name}.json").as_posix()],
+                    env_worker_pool_command(config_dir, "eval", name),
                     env=pool_env,
                     stdout=log_file_handle,
                     stderr=log_file_handle,

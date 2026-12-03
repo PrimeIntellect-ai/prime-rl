@@ -89,20 +89,22 @@ export HOSTNAMES_STR="${HOSTNAMES[*]}"
 {% if is_disaggregated -%}
 # Single global router on node 0 fronts every per-rank endpoint.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
-ROUTER_ARGS=""
-# External-LB: one --prefill/--decode endpoint per DP rank (PORT + k) on each node.
+PREFILL_URLS=""
+DECODE_URLS=""
+# External-LB: one prefill/decode endpoint per DP rank (PORT + k) on each node.
 for ((p=0; p<NUM_PREFILL_NODES; p++)); do
     host="${HOSTNAMES[$p]}"
     for ((k=0; k<{{ dp_per_node }}; k++)); do
-        ROUTER_ARGS="$ROUTER_ARGS --prefill http://${host}:$((PREFILL_PORT + k))"
+        PREFILL_URLS="$PREFILL_URLS http://${host}:$((PREFILL_PORT + k))"
     done
 done
 for ((d=0; d<NUM_DECODE_NODES; d++)); do
     host="${HOSTNAMES[$((NUM_PREFILL_NODES + d))]}"
     for ((k=0; k<{{ dp_per_node }}; k++)); do
-        ROUTER_ARGS="$ROUTER_ARGS --decode http://${host}:$((DECODE_PORT + k))"
+        DECODE_URLS="$DECODE_URLS http://${host}:$((DECODE_PORT + k))"
     done
 done
+ROUTER_ARGS="--prefill-urls$PREFILL_URLS --decode-urls$DECODE_URLS"
 export INFER_URLS
 export ROUTER_ARGS
 {%- elif num_nodes > 1 %}
@@ -115,6 +117,7 @@ for host in ${HOSTNAMES[@]}; do
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + d))"
     done
 done
+ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 export INFER_URLS
 export ROUTER_ARGS
 {%- else %}
@@ -295,7 +298,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     # Start the single global router on node 0 (external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
     fi
 {%- if router.type == "llm-d" %}
     # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
@@ -345,7 +348,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     # Start the single global router on node 0 (balances across per-rank endpoints — no intra-node DP header)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
     fi
 
     # External-LB: one vLLM API server per DP rank on this node (BACKEND_PORT + dp_local),

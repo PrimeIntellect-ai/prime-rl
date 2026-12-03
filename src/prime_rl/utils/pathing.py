@@ -11,7 +11,6 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.utils.config import BaseConfig, dump_resolved_config
 from prime_rl.utils.logger import get_logger
 
@@ -246,19 +245,21 @@ def write_config(path: Path, config: BaseModel) -> Path:
 
 
 def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
-    """Write each component config to ``<name>.json``. The launcher starts the env worker pools
-    (``envs/<split>/<source>``), so it fills where each publishes the OS-assigned port it binds:
-    the address file next to its config."""
+    """Write each component config to ``<name>.json``."""
     for name, component in components.items():
-        if isinstance(component, EnvWorkerPoolConfig):
-            _, split, source = name.split("/")
-            component = component.model_copy(
-                update={
-                    "address_file": env_address_file(config_dir, split, source),
-                    "output_dir": component.output_dir.absolute(),
-                }
-            )
         write_config(config_dir / f"{name}.json", component)
+
+
+def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
+    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``. The pool
+    publishes the OS-assigned port it binds to the address file next to its config."""
+    return [
+        "env-worker-pool",
+        "@",
+        (config_dir / "envs" / split / f"{name}.json").as_posix(),
+        "--address-file",
+        env_address_file(config_dir, split, name).as_posix(),
+    ]
 
 
 def get_launcher_dir(output_dir: Path) -> Path:

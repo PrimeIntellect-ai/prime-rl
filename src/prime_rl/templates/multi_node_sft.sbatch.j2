@@ -107,6 +107,7 @@ for host in ${INFER_HOSTS[@]}; do
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + d))"
     done
 done
+ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 export INFER_URLS
 export ADMIN_URLS
 export ROUTER_ARGS
@@ -228,12 +229,13 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     done
 
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
 {%- if eval_env_names %}
 
         mkdir -p $LOG_DIR/envs/eval
 {%- for name in eval_env_names %}
         uv run env-worker-pool @ $CONFIG_DIR/envs/eval/{{ name }}.json \
+            --address-file $CONFIG_DIR/envs/eval/{{ name }}.address \
             > $LOG_DIR/envs/eval/{{ name }}.log 2>&1 &
 {%- endfor %}
 {%- endif %}
