@@ -1,11 +1,15 @@
+import tempfile
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
 from prime_rl.configs.shared import LogConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.utils.config import BaseConfig, default_output_dir, dump_resolved_config
+
+if TYPE_CHECKING:
+    from prime_rl.configs.orchestrator import EnvConfig
 
 
 class StaticPoolConfig(BaseConfig):
@@ -101,3 +105,32 @@ class EnvWorkerPoolConfig(BaseConfig):
         if not self.env_id:
             raise ValueError('no env configured — set env = { taskset = { id = "<id>" } }')
         return self
+
+
+ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
+"""Node-local directory a retaining run's train pools keep their arrays in."""
+
+
+def env_worker_pool_config(
+    source: "EnvConfig",
+    log: LogConfig,
+    output_dir: Path,
+    *,
+    address_file: Path | None = None,
+    store_dir: Path | None = None,
+) -> dict:
+    """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
+    its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
+    run's checkpoint root, where the pool keeps checkpoint files."""
+    source_dict = dump_resolved_config(source)
+    config = {
+        "env": source_dict["env"],
+        "serve": source_dict.get("serve") or {},
+        "log": {"level": log.level, "json_logging": log.json_logging},
+        "output_dir": output_dir.as_posix(),
+    }
+    if address_file is not None:
+        config["address_file"] = address_file.as_posix()
+    if store_dir is not None:
+        config["store_dir"] = store_dir.as_posix()
+    return config
