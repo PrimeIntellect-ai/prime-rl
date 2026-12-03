@@ -89,7 +89,7 @@ class EnvWorkerPoolConfig(ComponentConfig):
     """Logging of the env worker pool process."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
-    """The only directory under which the pool writes checkpoint files. The launchers set it to the run's checkpoint directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
+    """The only directory under which the pool writes checkpoint files. ``rl`` sets it to the run's checkpoint directory, ``sft`` to the run directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     @model_validator(mode="before")
     @classmethod

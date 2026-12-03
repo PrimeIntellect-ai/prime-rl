@@ -28,10 +28,10 @@ PDRole: TypeAlias = Literal["prefill", "decode"]
 
 
 class ServingSection(EngineSection):
-    """One engine behind a router on one node: the ``[inference]`` block of ``sft``."""
+    """One engine behind a router: the ``[inference]`` block of ``sft``."""
 
     router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
-    """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router (the SLURM launchers do this for per-rank engine processes; the sbatch script starts the router)."""
+    """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router."""
 
     backend_port: int | None = None
     """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""

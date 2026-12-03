@@ -565,7 +565,8 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses NCCL with launcher-managed inference, else the filesystem."""
+    uses NCCL with launcher-managed inference, and the filesystem without it, with LoRA, or with
+    ``rollout_transport.retain``."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -653,11 +654,6 @@ class RLConfig(EntrypointConfig):
         propagation table, transforms, and the mutex rule.
         """
         return propagate_shared_fields(data)
-
-    @model_validator(mode="after")
-    def auto_setup_run_name(self):
-        self._resolve_run_name()
-        return self
 
     @model_validator(mode="after")
     def validate_wandb_online(self):

@@ -320,7 +320,7 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         if method == "draft_model":
             raise ValueError(
                 'vLLM loads a speculative_config method "draft_model" draft with the target\'s load format, here '
-                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
+                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit vllm.load_format)'
             )
         if "model" in draft_keys:
             if "draft_load_config" not in draft_keys:
@@ -329,5 +329,5 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         if method in MODEL_NAME_DRAFT_METHODS or method.endswith("_mtp"):
             raise ValueError(
                 f'speculative_config method "{method}" reads its draft weights from model.name, which a dummy-loaded '
-                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
+                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit vllm.load_format)'
             )
