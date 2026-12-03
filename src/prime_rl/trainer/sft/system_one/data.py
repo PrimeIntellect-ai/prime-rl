@@ -128,7 +128,7 @@ class RenderedRequest(TypedDict):
 
 
 @dataclass(frozen=True)
-class ReadQuestion:
+class PackedQuestion:
     type: QuestionType
     options: list[str]
     reads: list[tuple[int, int]]  # [start, end) row positions
@@ -149,7 +149,7 @@ class SystemOneStrategy(ABC):
 
     @abstractmethod
     def option_logits(
-        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, questions: list[ReadQuestion]
+        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, questions: list[PackedQuestion]
     ) -> Tensor:
         """The row's [seq, hidden] states and [seq] ids -> every question's logits in ``Question.options`` order,
         concatenated into one 1-D tensor."""

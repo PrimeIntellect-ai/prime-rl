@@ -7,7 +7,7 @@ from transformers import PretrainedConfig, PreTrainedTokenizer
 from prime_rl.configs.pretrain import PretrainConfig
 from prime_rl.configs.sft import SFTConfig, SFTDataConfig
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset
-from prime_rl.trainer.sft.system_one.data import ReadQuestion, SystemOneSource, check_records, get_strategy_cls
+from prime_rl.trainer.sft.system_one.data import PackedQuestion, SystemOneSource, check_records, get_strategy_cls
 from prime_rl.trainer.utils import TensorStats
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.act_offloading import maybe_activation_offloading
@@ -15,7 +15,7 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 
 @dataclass(frozen=True)
 class DecisionInputs:
-    questions: list[ReadQuestion]
+    questions: list[PackedQuestion]
     option_slots: Tensor  # each option's flat index in a [questions, max options] grid
     labelled: Tensor  # indices into questions of those with a target
     targets: Tensor  # float32 [labelled, max options], zero-padded
@@ -27,7 +27,7 @@ def build_inputs(sample_data: list[dict]) -> DecisionInputs:
     for record in sample_data:
         for q in record["questions"]:
             reads = [(offset + start, offset + end) for start, end in q["reads"]]
-            questions.append(ReadQuestion(q["type"], q["options"], reads, (offset, offset + record["len"])))
+            questions.append(PackedQuestion(q["type"], q["options"], reads, (offset, offset + record["len"])))
             targets.append(q["target"])
         offset += record["len"]
     width = max(len(q.options) for q in questions)
