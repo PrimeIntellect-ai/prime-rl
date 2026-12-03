@@ -32,7 +32,7 @@ from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_trace
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
-from prime_rl.orchestrator.envs import EvalEnvs
+from prime_rl.orchestrator.envs import EvalEnvs, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
@@ -103,7 +103,9 @@ class EvalRunner:
         self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
 
         get_logger().info("Loading eval environment(s)")
-        self.eval_envs = EvalEnvs(config.source, config.env_addresses, get_config_dir(self.run_dir))
+        self.eval_envs = EvalEnvs(
+            config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
+        )
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 

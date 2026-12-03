@@ -1,6 +1,8 @@
 """vLLM extension using the public ModelExpress generator client."""
 
 import atexit
+import os
+import uuid
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -63,14 +65,19 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         self,
         host,
         port,
-        rank_offset,
-        inference_world_size,
         timeout,
-        session_id="default",
+        session_id,
         staging_buffer_bytes=None,
         staging_buffers_count=1,
     ):
-        worker_id = f"{session_id}:{rank_offset + self.rank}"
+        # The id names this worker's MX registration, version leases and NIXL agent, so it must be unique per worker.
+        # vLLM's ranks and device indices are not: they restart in every data-parallel engine, every external-LB server
+        # and every P/D role. Nor are process ids, across containers that share a GPU. The GPU's UUID, the process id
+        # and a nonce the worker draws once together are, without any knowledge of the inference layout.
+        if getattr(self, "_mx_nonce", None) is None:
+            self._mx_nonce = uuid.uuid4().hex[:8]
+        gpu_uuid = torch.cuda.get_device_properties(self.device).uuid
+        worker_id = f"{session_id}:{gpu_uuid}:{os.getpid()}:{self._mx_nonce}"
         # Admin planes that discover engines call this before every update; the client the engine runs stays.
         previous = getattr(self, "_generator", None)
         if previous is not None and previous.worker_id == worker_id:

@@ -11,8 +11,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from prime_rl.configs.env_worker_pool import env_worker_pool_config
 from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.shared import BaseCheckpointConfig, LogConfig
+from prime_rl.configs.shared import LogConfig
 from prime_rl.utils.config import BaseConfig, dump_resolved_config
 from prime_rl.utils.logger import get_logger
 
@@ -250,16 +251,13 @@ def write_env_worker_pool_config(
     ``store_dir``, the pool keeps its training arrays in a rollout store under it."""
     env_dir = config_dir / "envs" / split
     env_dir.mkdir(parents=True, exist_ok=True)
-    source_dict = dump_resolved_config(source)
-    pool_config = {
-        "env": source_dict["env"],
-        "serve": source_dict.get("serve") or {},
-        "address_file": env_address_file(config_dir, split, source.resolved_name).as_posix(),
-        "log": {"level": log.level, "json_logging": log.json_logging},
-        "output_dir": output_dir.absolute().as_posix(),
-    }
-    if store_dir is not None:
-        pool_config["store_dir"] = store_dir.as_posix()
+    pool_config = env_worker_pool_config(
+        source,
+        log,
+        output_dir.absolute(),
+        address_file=env_address_file(config_dir, split, source.resolved_name),
+        store_dir=store_dir,
+    )
     path = env_dir / f"{source.resolved_name}.json"
     path.write_text(json.dumps(pool_config, indent=2))
     return path
@@ -374,11 +372,6 @@ def is_complete_rl_ckpt(ckpt_dir: Path, orchestrator_ckpt_dir: Path, step: int) 
     trainer = get_step_path(ckpt_dir, step) / "trainer" / ".metadata"
     orchestrator = get_step_path(orchestrator_ckpt_dir, step) / "orchestrator" / "progress.pt"
     return trainer.exists() and orchestrator.exists()
-
-
-def ckpt_output_dir(output_dir: Path, ckpt_config: BaseCheckpointConfig | None) -> Path:
-    """Where a run's checkpoints live: ``ckpt.output_dir`` when set, else the run's ``output_dir``."""
-    return (ckpt_config.output_dir if ckpt_config else None) or output_dir
 
 
 def resolve_latest_ckpt_step(ckpt_dir: Path, orchestrator_ckpt_dir: Path | None = None) -> int | None:

@@ -1,15 +1,16 @@
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.algorithm import FrozenModelConfig
+from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR
 from prime_rl.configs.inference import VllmRouterConfig
 from prime_rl.configs.orchestrator import EnvConfig
 from prime_rl.configs.rl import RLConfig
+from prime_rl.configs.shared import ckpt_output_dir
 from prime_rl.configs.trainer import CheckpointConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
@@ -20,12 +21,11 @@ from prime_rl.entrypoints.inference import (
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
-    ckpt_output_dir,
-    clean_future_steps,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -34,7 +34,6 @@ from prime_rl.utils.pathing import (
     launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
-    resolve_latest_ckpt_step,
     write_env_worker_pool_config,
     write_launch_artifacts,
 )
@@ -56,7 +55,6 @@ ORCHESTRATOR_CONFIG = "orchestrator.json"
 INFERENCE_CONFIG = "inference.json"
 
 ENVS_DIR = "envs"
-ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
 
 
 def env_worker_pools(config: RLConfig) -> list[tuple[str, EnvConfig]]:
@@ -65,7 +63,7 @@ def env_worker_pools(config: RLConfig) -> list[tuple[str, EnvConfig]]:
     its address file, where the orchestrator picks it up. A source with ``serve.address``
     set is externally managed — its pool runs elsewhere and only the orchestrator
     connects to it — so the launcher neither writes its TOML nor starts a pool for it."""
-    return [(split, source) for split, source in config.orchestrator.env_sources if source.serve.address is None]
+    return config.orchestrator.managed_env_sources
 
 
 def env_worker_pool_names(config: RLConfig, split: str) -> list[str]:
@@ -113,6 +111,10 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
     for name, component in dump_rl_components(config).items():
+        if name == "inference" and config.deployment.type == "multi_node":
+            # SLURM runs per-rank bare engines from inference.json and launches the router itself.
+            component = {k: v for k, v in component.items() if k != "deployment"}
+            component["router"] = None
         with open(output_dir / filenames[name], "w") as f:
             json.dump(component, f, indent=2)
     if config.inference is not None:
@@ -516,23 +518,17 @@ def rl(config: RLConfig):
     # stale — without this, a fresh run in a dirty run dir would pick up rollouts
     # from a previous run and the orchestrator would see a negative async level.
     get_logger().info("Starting RL run")
-    resume_step: int | None = None
-    if config.resume is not None:
-        if config.resume.dir is not None:
-            resume_step = config.resume.dir_step
-        else:
-            resume_step = config.resume.step
-            if resume_step is None:
-                ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
-                resume_step = resolve_latest_ckpt_step(get_ckpt_dir(ckpt_base), get_ckpt_dir(ckpt_base))
-                validate_remote_resume(config.trainer.ckpt, resume_step)
+    ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
 
-    if resume_step is not None:
-        get_logger().info(f"Resuming from step {resume_step}, cleaning future rollouts and broadcasts")
-        clean_future_steps(config.run_dir, resume_step)
+    ckpt_dir = get_ckpt_dir(ckpt_base)
+    step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
+    if config.resume is not None and config.resume.dir is None and config.resume.step is None:
+        validate_remote_resume(config.trainer.ckpt, step)
+    if step is not None:
+        get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
     else:
         get_logger().info("Training from scratch, cleaning any stale rollouts and broadcasts")
-        clean_future_steps(config.run_dir, -1)
+    clean_resume_state(config.run_dir, step)
 
     if not config.dry_run:
         from prime_rl.utils.hf import pre_download_model
