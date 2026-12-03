@@ -17,6 +17,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
 )
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.orchestrator import (
     OrchestratorConfig,
     OrchestratorSection,
@@ -272,8 +273,18 @@ class RLConfig(EntrypointConfig):
             for split, source in self.orchestrator.managed_env_sources
         }
 
+    def modelexpress_server_config(self, log_dir: Path | None = None) -> ModelExpressServerConfig | None:
+        """The config of the ModelExpress server that the run starts, or None if it starts none. A launcher
+        fills ``log_dir`` with the attempt's log directory."""
+        if self.slurm is not None and not self.slurm.launch_modelexpress:
+            return None
+        return modelexpress_server_config(self.weight_broadcast, log_dir or self.run_dir / "logs")
+
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        modelexpress = self.modelexpress_server_config()
+        if modelexpress is not None:
+            components["modelexpress-server"] = modelexpress
         if self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0:
             return components
         components["orchestrator"] = self.orchestrator_config()
@@ -288,17 +299,19 @@ class RLConfig(EntrypointConfig):
         deployment = self.deployment
         if deployment.type == "single_node":
             placement = {"trainer": Placement(gpus_per_node=deployment.num_train_gpus)}
-            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus) if self.inference else {}
         else:
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
-            if deployment.infer_nodes_per_replica == 0:
-                return placement
-            engines = (
-                self.inference.engine_placement(
-                    deployment.num_infer_replicas, deployment.infer_nodes_per_replica, deployment.gpus_per_node
-                )
-                if self.inference
-                else {}
+        if self.modelexpress_server_config() is not None:
+            placement["modelexpress-server"] = Placement()
+        if deployment.type == "multi_node" and deployment.infer_nodes_per_replica == 0:
+            return placement
+        if self.inference is None:
+            engines = {}
+        elif deployment.type == "single_node":
+            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
+        else:
+            engines = self.inference.engine_placement(
+                deployment.num_infer_replicas, deployment.infer_nodes_per_replica, deployment.gpus_per_node
             )
         placement["orchestrator"] = Placement()
         placement.update(engines)

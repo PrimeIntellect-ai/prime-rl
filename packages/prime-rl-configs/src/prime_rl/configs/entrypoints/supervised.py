@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 from typing import Annotated, TypeAlias
 from urllib.parse import urlparse
 
@@ -12,6 +13,7 @@ from prime_rl.configs.components.engine import (
     setup_dummy_load,
 )
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, env_worker_pool_config
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.supervised_trainer import SupervisedTrainerSection
@@ -164,12 +166,22 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if source.serve.address is None
         }
 
+    def modelexpress_server_config(self, log_dir: Path | None = None) -> ModelExpressServerConfig | None:
+        """The config of the ModelExpress server that the online evals start, or None if they start none. A
+        launcher fills ``log_dir`` with the attempt's log directory."""
+        if self.eval is None or (self.slurm is not None and not self.slurm.launch_modelexpress):
+            return None
+        return modelexpress_server_config(self.weight_broadcast, log_dir or self.run_dir / "logs")
+
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
         online_eval = self.online_eval_config()
         if online_eval is None:
             return components
         components["online-eval"] = online_eval
+        modelexpress = self.modelexpress_server_config()
+        if modelexpress is not None:
+            components["modelexpress-server"] = modelexpress
         components.update(self.engine_configs())
         router = self.router_config()
         if router is not None:
@@ -188,6 +200,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.eval is None:
             return placement
         placement["online-eval"] = Placement()
+        if self.modelexpress_server_config() is not None:
+            placement["modelexpress-server"] = Placement()
         if self.inference is not None:
             placement["engine"] = engine
         if self.router_config() is not None:

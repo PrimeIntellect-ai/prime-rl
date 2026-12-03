@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from prime_rl.configs.modelexpress_server import ModelExpressServerConfig
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
 from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.process import ProcessGroup, wait_for_port
@@ -82,7 +82,7 @@ def serve_modelexpress(config: ModelExpressServerConfig) -> int:
     prev_term = signal.signal(signal.SIGTERM, _handle_stop)
     prev_int = signal.signal(signal.SIGINT, _handle_stop)
     try:
-        start_modelexpress(processes, config.resolved_port, config.log_dir, os.environ.copy())
+        start_modelexpress(processes, config.port, config.log_dir, os.environ.copy())
         while not shutdown.is_set():
             if processes.stop_events["valkey"].is_set() or processes.stop_events["modelexpress"].is_set():
                 return 1
