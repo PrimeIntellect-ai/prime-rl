@@ -12,8 +12,6 @@ from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
-    prefill_uses_deepep_high_throughput,
-    vllm_overrides_fragment,
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
@@ -365,14 +363,9 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             inference_tp=config.inference.vllm.tensor_parallel_size,
             inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
             use_deep_gemm=config.inference.use_deep_gemm,
-            prefill_env_vars=infer_deploy.prefill_env_vars,
-            decode_env_vars=infer_deploy.decode_env_vars,
             trainer_env_vars=trainer_env_vars,
             orchestrator_env_vars=orchestrator_env_vars,
             inference_env_vars=inference_env_vars,
-            prefill_vllm_extra_json=vllm_overrides_fragment(infer_deploy.prefill_vllm_overrides),
-            prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(infer_deploy.prefill_vllm_overrides),
-            decode_vllm_extra_json=vllm_overrides_fragment(infer_deploy.decode_vllm_overrides),
             nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
             dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
             **mooncake_vars,
