@@ -27,6 +27,7 @@ def test_keep_last_ignores_a_step_cut_off_mid_write(tmp_path):
 
     manager = CheckpointManager(tmp_path, CheckpointConfig(keep_last=1), Mock(spec=ModelFiles))
     manager.maybe_clean()
+    manager.close()
 
     assert manager.ckpt_steps == [2]
     assert not get_step_path(ckpt_dir, 1).exists()
