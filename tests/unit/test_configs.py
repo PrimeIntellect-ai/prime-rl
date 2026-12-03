@@ -2713,3 +2713,36 @@ def write_json(path, data) -> str:
 def test_mega_moe_reserves_more_sms_for_llep_unless_set(dispatch, reserved):
     config = rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", **dispatch}}}})
     assert config.trainer.model.moe.dispatch.num_reserved_sms == reserved
+
+
+ENGINE_BUILDS = {
+    **ROUND_TRIPS,
+    "rl-pd-prefill-overrides": lambda: rl_config(
+        deployment=MULTI_NODE_RL,
+        slurm={},
+        inference={
+            "deployment": {
+                **PD_INFERENCE["deployment"],
+                "prefill_vllm_overrides": {"enable_lora": True, "max-lora-rank": 24},
+            }
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("name", ENGINE_BUILDS)
+def test_engines_and_routers_are_built_whole(name):
+    """The builders validate each engine and router once with every value: reloading its JSON changes nothing,
+    so no value bypassed a validator."""
+    config = ENGINE_BUILDS[name]()
+    for key, component in config.components().items():
+        if isinstance(component, EngineConfig | RouterConfig):
+            dumped = dump_resolved_config(component)
+            assert dump_resolved_config(type(component).model_validate(dumped)) == dumped, key
+
+
+def test_pd_role_overrides_pass_the_vllm_validators():
+    config = ENGINE_BUILDS["rl-pd-prefill-overrides"]()
+    prefill = config.engine_configs()["engine-prefill"]
+    assert prefill.vllm.max_lora_rank == 32
+    assert prefill.vllm.api_server_count == 1

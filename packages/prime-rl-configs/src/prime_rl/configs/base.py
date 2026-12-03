@@ -55,6 +55,12 @@ class EntrypointConfig(BaseConfig):
         return {}
 
 
+def copy_validated(config: ModelT, **update: Any) -> ModelT:
+    """A copy of ``config`` with ``update`` applied, validated like a new config. Unlike ``model_copy(update=...)``,
+    the copy's validators see the updated values."""
+    return type(config).model_validate({**dump_resolved_config(config), **update})
+
+
 def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) -> ModelT:
     """Build a component config from the public section it extends plus the fields a launcher fills.
 
