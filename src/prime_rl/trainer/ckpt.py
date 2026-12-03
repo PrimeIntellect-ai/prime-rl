@@ -466,18 +466,16 @@ class AppState(Stateful):
         return self._build_state_dict(cpu_optimizer_state=True)
 
     def state_dict(self) -> dict[str, Any]:
-        # A restore writes into the live CPU moments. Moving them through CUDA here would
-        # hand DCP a stale copy and allocate every moment on the GPU at once.
-        cpu_load = self.saved_keys is not None and any(isinstance(o, CPUOffloadOptimizer) for o in self.optimizers)
+        # DCP can read and restore the live CPU moments directly. Only packed state
+        # split along a sharded dimension needs CUDA for a collective.
+        cpu_moments = any(isinstance(o, CPUOffloadOptimizer) for o in self.optimizers)
         staged = [
-            o
-            for o in self.optimizers
-            if isinstance(o, OffloadOptimizer) and not (cpu_load and isinstance(o, CPUOffloadOptimizer))
+            o for o in self.optimizers if isinstance(o, OffloadOptimizer) and not isinstance(o, CPUOffloadOptimizer)
         ]
         for optimizer in staged:
             optimizer.prepare_checkpoint_save()
 
-        state_dict = self._build_state_dict(cpu_optimizer_state=cpu_load)
+        state_dict = self._build_state_dict(cpu_optimizer_state=cpu_moments)
 
         for optimizer in staged:
             optimizer.finish_checkpoint_save()

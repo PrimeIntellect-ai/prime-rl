@@ -85,6 +85,7 @@ from prime_rl.trainer.utils import (
     get_ckpt_disk_metrics,
     get_peak_memory_across_ranks,
     prepare_gradient_offload,
+    reclaim_host_memory,
     scale_gradients_,
     setup_cpu_offload,
     setup_torch_distributed,
@@ -786,6 +787,8 @@ def train(config: TrainerConfig):
         )
         # Free this batch before the next one is received and converted
         del micro_batches
+        if config.reclaim_host_memory:
+            reclaim_host_memory(progress.step, "after backward")
 
         # Divide by max_scale and undo FSDP's per-rank averaging across dp_cp so the final
         # gradient is the true per-token mean over the global batch.
@@ -844,6 +847,8 @@ def train(config: TrainerConfig):
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         # The last step is written once after the loop (final ckpt), so skip it here.
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+            if config.reclaim_host_memory:
+                reclaim_host_memory(progress.step, "before checkpoint")
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
@@ -856,6 +861,8 @@ def train(config: TrainerConfig):
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
+            if config.reclaim_host_memory:
+                reclaim_host_memory(progress.step, "after checkpoint submission")
         else:
             save_ckpt_time = 0
 
@@ -974,6 +981,8 @@ def train(config: TrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        if config.reclaim_host_memory:
+            reclaim_host_memory(progress.step, "before final checkpoint")
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
@@ -983,6 +992,8 @@ def train(config: TrainerConfig):
         if not paused:
             ckpt_manager.maybe_clean()
         ckpt_manager.close()
+        if config.reclaim_host_memory:
+            reclaim_host_memory(progress.step, "after final checkpoint")
 
     if gradient_manager is not None:
         gradient_manager.close()

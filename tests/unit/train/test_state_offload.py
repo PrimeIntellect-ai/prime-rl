@@ -147,7 +147,10 @@ def test_checkpoint_resume_restores_param_groups(tmp_path, monkeypatch) -> None:
 
     model, optimizer = setup()
     run_steps(model, optimizer, num_steps=3, seed=1)
-    dcp_save({"app": AppState(model, [optimizer], progress=None)}, checkpoint_id=tmp_path)
+    with monkeypatch.context() as save:
+        save.setattr(optimizer, "prepare_checkpoint_save", lambda: pytest.fail("staged CPU moments during save"))
+        dcp_save({"app": AppState(model, [optimizer], progress=None)}, checkpoint_id=tmp_path)
+    assert_states_offloaded(optimizer)
     run_steps(model, optimizer, num_steps=2, seed=2)
 
     resumed_model, resumed_optimizer = setup()

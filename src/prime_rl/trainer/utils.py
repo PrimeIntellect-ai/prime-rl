@@ -1,3 +1,4 @@
+import ctypes
 import gc
 import json
 import math
@@ -12,6 +13,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import psutil
 import torch
 import torch.distributed as dist
 import triton
@@ -70,6 +72,24 @@ class GarbageCollection:
         begin = time.monotonic()
         gc.collect(generation)
         get_logger().debug(f"Collected garbage in {format_time(time.monotonic() - begin)}")
+
+
+@cache
+def _malloc_trim():
+    return getattr(ctypes.CDLL(None), "malloc_trim", None)
+
+
+def reclaim_host_memory(step: int, phase: str) -> None:
+    gc.collect()
+    torch.accelerator.memory.empty_host_cache()
+    if trim := _malloc_trim():
+        trim(0)
+    if get_world().local_rank == 0:
+        memory = psutil.virtual_memory()
+        get_logger().info(
+            f"Host memory at step {step} {phase}: {memory.available / 2**30:.1f} GiB available "
+            f"of {memory.total / 2**30:.1f} GiB"
+        )
 
 
 def prepare_gradient_offload(
