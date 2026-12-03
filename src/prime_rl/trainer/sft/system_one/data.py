@@ -131,8 +131,8 @@ class RenderedRequest(TypedDict):
 class PackedQuestion:
     type: QuestionType
     options: list[str]
-    reads: list[tuple[int, int]]  # [start, end) row positions
-    record: tuple[int, int]  # [start, end) row positions of its record
+    read_spans: list[tuple[int, int]]  # [start, end) row positions
+    record_span: tuple[int, int]  # [start, end) row positions of its record
 
 
 class SystemOneStrategy(ABC):
@@ -216,7 +216,12 @@ class SystemOneSource(HFSource):
             if target is not None:
                 loss_mask[question_read_spans[-1][1] - 1] = True
             questions.append(
-                {"type": question.type, "options": question.options, "reads": question_read_spans, "target": target}
+                {
+                    "type": question.type,
+                    "options": question.options,
+                    "read_spans": question_read_spans,
+                    "target": target,
+                }
             )
         return {
             "input_ids": np.array(rendered["input_ids"], dtype=np.int64),

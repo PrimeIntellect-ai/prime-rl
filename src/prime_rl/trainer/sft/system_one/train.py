@@ -26,8 +26,9 @@ def build_inputs(sample_data: list[dict]) -> DecisionInputs:
     packed_questions, targets, offset = [], [], 0
     for record in sample_data:
         for q in record["questions"]:
-            reads = [(offset + start, offset + end) for start, end in q["reads"]]
-            packed_questions.append(PackedQuestion(q["type"], q["options"], reads, (offset, offset + record["len"])))
+            read_spans = [(offset + start, offset + end) for start, end in q["read_spans"]]
+            record_span = (offset, offset + record["len"])
+            packed_questions.append(PackedQuestion(q["type"], q["options"], read_spans, record_span))
             targets.append(q["target"])
         offset += record["len"]
     width = max(len(q.options) for q in packed_questions)
