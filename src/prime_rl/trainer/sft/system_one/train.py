@@ -49,7 +49,7 @@ def decision_loss(logits: Tensor, inputs: DecisionInputs, brier_weight: float) -
     # Any top option of the target counts, so a tie scores the same in any option order
     accuracy = (targets.gather(-1, logits.argmax(-1, keepdim=True)).squeeze(-1) == targets.amax(-1)).float()
     loss = ce.sum() + brier_weight * brier.sum()
-    return {"loss": loss, "ce": ce.detach(), "brier": brier.detach(), "accuracy": accuracy}
+    return {"loss": loss, "accuracy": accuracy}
 
 
 class SystemOne:
@@ -99,10 +99,9 @@ class SystemOne:
         # Inside the forward, before FSDP reshards the root parameters; a closure, so FSDP casts no float32 target
         with maybe_activation_offloading(self.config.model.ac_offloading, model):
             out = model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens, hidden_states_fn=readout)
-        prefix = "loss" if torch.is_grad_enabled() else "val"
-        keep = ~torch.isnan(out["loss"].detach())
-        for name in ("ce", "brier", "accuracy"):
-            self.stats.add(f"{prefix}/{name}", out[name], mask=keep.expand_as(out[name]))
+        # Accuracy says how often the top option is right, which the loss alone does not show
+        prefix, keep = "loss" if torch.is_grad_enabled() else "val", ~torch.isnan(out["loss"].detach())
+        self.stats.add(f"{prefix}/accuracy", out["accuracy"], mask=keep.expand_as(out["accuracy"]))
         return out["loss"], micro_batch["loss_mask"].to("cuda", non_blocking=True).sum(dtype=torch.int64)
 
 

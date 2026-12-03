@@ -318,7 +318,7 @@ See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectorie
 
 A question with neither `label` nor `soft_label` is not trained. A record with no labelled question or a rendering longer than `seq_len` is skipped with a warning; one the strategy renders as `None` is skipped silently, since the strategy says why. A malformed record stops the run when it is read, as a malformed chat row does.
 
-**Loss and metrics.** Soft cross-entropy plus `brier_weight` (default 0) × Brier score per labelled question, in float32. `loss_mask` is True at exactly one token per labelled question (the last token it is read at, which is what `log.log_data` shows), so `loss/mean`, `val/loss` and the gradient scaling count labelled questions. `loss/perplexity` and `val/perplexity` are exp of that loss. `loss/{ce,brier,accuracy}/*` and `val/{ce,brier,accuracy}/*` are per-question stats; `accuracy` is whether the top logit is a top option of the target.
+**Loss and metrics.** Soft cross-entropy plus `brier_weight` (default 0) × Brier score per labelled question, in float32. `loss_mask` is True at exactly one token per labelled question (the last token it is read at, which is what `log.log_data` shows), so `loss/mean`, `val/loss` and the gradient scaling count labelled questions. `loss/perplexity` and `val/perplexity` are exp of that loss. `loss/accuracy/*` and `val/accuracy/*` say how often the top logit is a top option of the target.
 
 **Strategies.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` under the first entry of `architectures` in the checkpoint's `config.json`; the trainer builds it as `Strategy(tokenizer, model_config)`. The registry ships empty.
 
