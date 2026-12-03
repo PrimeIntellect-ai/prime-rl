@@ -1,6 +1,8 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import sympy
 import torch
@@ -18,13 +20,27 @@ def consecutive_primes_from(minimum: int, skip: int, count: int) -> list[int]:
 
 
 class NGramTable(nn.Module):
-    """One hashed n-gram embedding table and its hash layout, looked up through a swappable strategy."""
+    """One hashed n-gram embedding table and its hash layout, looked up through a swappable strategy.
 
-    def __init__(self, num_rows: int, head_dim: int, max_ngram_size: int, num_heads: int) -> None:
+    With ``persistent_layout=False`` the layout buffers stay out of the state dict, for checkpoints that carry none.
+    With ``deduplicate_lookups``, a row-sharded table fetches each distinct id once (`DeduplicatingRowShardedLookup`).
+    """
+
+    def __init__(
+        self,
+        num_rows: int,
+        head_dim: int,
+        max_ngram_size: int,
+        num_heads: int,
+        *,
+        persistent_layout: bool = True,
+        deduplicate_lookups: bool = False,
+    ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.empty(num_rows, head_dim))
         for name, length in zip(LAYOUT_BUFFERS, (max_ngram_size, num_heads, num_heads), strict=True):
-            self.register_buffer(name, torch.zeros(length, dtype=torch.long))
+            self.register_buffer(name, torch.zeros(length, dtype=torch.long), persistent=persistent_layout)
+        self.deduplicate_lookups = deduplicate_lookups
         self.lookup: NGramLookup = LocalLookup()
 
     def set_lookup(self, lookup: NGramLookup) -> None:
@@ -38,8 +54,12 @@ class NGramTable(nn.Module):
     def init_weights(self, init_std: float) -> None:
         nn.init.normal_(self.weight, mean=0.0, std=init_std)
 
-    def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        return self.lookup(self.weight, ids)
+    def forward(self, plan: Any) -> Any:
+        """Start this table's lookup of ``plan`` (`NGramLookup.plan`); `NGramLookup.receive` waits for the rows.
+
+        The lookup reads the weight here, in the module's forward, so FSDP's hooks unshard it and register its
+        gradient's reduction."""
+        return self.lookup.send(self.weight, plan)
 
 
 class NGramHasher(nn.Module, ABC):
@@ -146,6 +166,9 @@ class NGramEmbeddings(nn.Module):
         hasher: NGramHasher,
         table_indices: Mapping[int, int],
         head_dim: int,
+        *,
+        persistent_layout: bool = True,
+        deduplicate_lookups: bool = False,
     ) -> None:
         super().__init__()
         self.hasher = hasher
@@ -154,7 +177,12 @@ class NGramEmbeddings(nn.Module):
         self.tables = nn.ModuleDict(
             {
                 str(layer_index): NGramTable(
-                    hasher.num_table_rows(table_index), head_dim, hasher.max_ngram_size, hasher.num_heads
+                    hasher.num_table_rows(table_index),
+                    head_dim,
+                    hasher.max_ngram_size,
+                    hasher.num_heads,
+                    persistent_layout=persistent_layout,
+                    deduplicate_lookups=deduplicate_lookups,
                 )
                 for layer_index, table_index in self.table_indices.items()
             }
@@ -174,11 +202,50 @@ class NGramEmbeddings(nn.Module):
         )
         return self.hasher(input_ids, cu_seqlens, multipliers, sizes, offsets)
 
-    def embed(self, ngram_ids: torch.Tensor | None, layer_index: int) -> torch.Tensor | None:
-        if layer_index not in self.hash_positions:
+    def start(self, ngram_ids: torch.Tensor | None) -> "NGramRows":
+        """Start every table's lookup now, before the first layer; `NGramRows.embed` reads a layer's rows.
+
+        Tables that share a lookup are planned together: a row-sharded mesh then exchanges counts and syncs with the
+        host once per forward, and sends every table's ids before any table's rows, so no row gather waits for an
+        earlier table's rows and each table's rows travel while the layers before its consumer run. Collectives issued
+        later on the mesh's process group (FSDP's, when it shards over the head mesh) can still queue behind them."""
+        if ngram_ids is None:
+            return NGramRows({})
+        groups: dict[int, tuple[NGramLookup, list[int]]] = {}
+        for layer_index in self.hash_positions:
+            lookup = self.tables[str(layer_index)].lookup
+            groups.setdefault(id(lookup), (lookup, []))[1].append(layer_index)
+        started = {}
+        for lookup, layer_indices in groups.values():
+            tables = [self.tables[str(layer_index)] for layer_index in layer_indices]
+            ids = [ngram_ids[:, self.hash_positions[layer_index]] for layer_index in layer_indices]
+            plans = lookup.plan([table.weight.shape[0] for table in tables], ids)
+            for layer_index, table, plan in zip(layer_indices, tables, plans, strict=True):
+                started[layer_index] = (lookup, table(plan), plan)
+        return NGramRows(started)
+
+
+@dataclass(frozen=True)
+class NGramRows:
+    """The lookups `NGramEmbeddings.start` started, keyed by consuming layer index: (lookup, rows in flight, plan),
+    or None once the layer has read its rows."""
+
+    started: dict[int, tuple[NGramLookup, Any, Any] | None]
+
+    def embed(self, layer_index: int) -> torch.Tensor | None:
+        """The rows of layer ``layer_index``'s table for the forward's n-grams, or None for a layer without a table.
+
+        A layer reads its rows once: clearing its entry here frees the owned and received rows, which the backward
+        does not read. A second read raises instead of returning None, which would silently drop the layer's
+        n-gram input."""
+        if layer_index not in self.started:
             return None
-        table = self.tables[str(layer_index)]
-        return table(ngram_ids[:, self.hash_positions[layer_index]]).flatten(-2).unsqueeze(0)
+        entry = self.started[layer_index]
+        if entry is None:
+            raise RuntimeError(f"Layer {layer_index}'s n-gram rows were already read in this forward")
+        self.started[layer_index] = None
+        lookup, rows, plan = entry
+        return lookup.receive(rows, plan).flatten(-2).unsqueeze(0)
 
 
 __all__ = [
@@ -186,5 +253,6 @@ __all__ = [
     "NGramEmbeddings",
     "consecutive_primes_from",
     "NGramHasher",
+    "NGramRows",
     "NGramTable",
 ]
