@@ -242,7 +242,6 @@ def test_config_package_follows_its_rules():
     assert not empty, f"components/ entries without a component config: {empty}"
 
 
-
 def test_config_utils_hold_no_config_logic():
     """Enforce rule 6 in packages/prime-rl-configs/README.md#package-layout."""
     for path in sorted((CONFIGS_DIR.parent / "utils").glob("*.py")):
