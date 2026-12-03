@@ -2,7 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.components.orchestrator import CheckpointConfig, ConcurrencyConfig, OrchestratorConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig, OrchestratorConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.control.controller import validate_update
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError
@@ -10,7 +12,7 @@ from prime_rl.orchestrator.ckpt import CheckpointManager
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.types import Progress
-from prime_rl.utils.config import cli, dump_resolved_config
+from prime_rl.utils.config import cli
 from prime_rl.utils.diff import merge_resumed_config
 
 
@@ -109,7 +111,7 @@ def test_example_config_frozen_change_that_fails_validation_is_reported_frozen(e
 
 
 def test_checkpoint_keeps_config_state(tmp_path):
-    manager = CheckpointManager(tmp_path, CheckpointConfig())
+    manager = CheckpointManager(tmp_path, OrchestratorCheckpointConfig())
     config_state = {"base": {"batch_size": 64}, "applied": {"batch_size": 128}, "revision": 2}
     train_source = SimpleNamespace(state_dict=lambda: {"rng": None, "envs": {}})
 

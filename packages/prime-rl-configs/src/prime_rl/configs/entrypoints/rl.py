@@ -5,7 +5,27 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.base import (
+    BaseConfig,
+    ComponentConfig,
+    EntrypointConfig,
+    Placement,
+    build_component_config,
+    default_output_dir,
+)
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
+from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig
+from prime_rl.configs.blocks.run import EnvVars, RunConfig
+from prime_rl.configs.blocks.slurm import SlurmConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
+from prime_rl.configs.blocks.weight_broadcast import (
+    FileSystemWeightBroadcastConfig,
+    NCCLWeightBroadcastSection,
+    WeightBroadcastSection,
+    weight_broadcast_config,
+)
 from prime_rl.configs.components.engine import (
     EngineConfig,
     reject_explicit_data_parallel_size,
@@ -16,52 +36,203 @@ from prime_rl.configs.components.env_worker_pool import (
     ROLLOUT_STORE_DIR,
     EnvWorkerPoolConfig,
     env_worker_pool_config,
+    env_worker_pool_key,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
-from prime_rl.configs.components.orchestrator import (
-    OrchestratorConfig,
-    OrchestratorSection,
-    SpeculativeDecodingConfig,
-    TrainSamplingConfig,
-)
+from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
+from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.router import RouterConfig
-from prime_rl.configs.components.trainer import (
-    InitConfig,
-    NVFP4MoEComputeConfig,
-    RemoteCheckpointConfig,
-    TokenizerConfig,
-    TrainerConfig,
-    TrainerSection,
-)
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
+from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
+from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig
+from prime_rl.configs.components.trainer.model import InitConfig
+from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
-from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
-from prime_rl.configs.shared import (
-    BaseMultiNodeDeploymentConfig,
-    BaseSingleNodeDeploymentConfig,
-    EnvVars,
-    FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
-    ResumeConfig,
-    RunConfig,
-    SlurmConfig,
-    VLMConfig,
-    WeightBroadcastSection,
-    ZMQTransportConfig,
-    ckpt_output_dir,
-    weight_broadcast_config,
-)
-from prime_rl.utils.config import (
-    BaseConfig,
-    build_component_config,
-    default_output_dir,
-    env_worker_pool_key,
-    find_package_resource,
-)
-from prime_rl.utils.validation import propagate_shared_fields
+from prime_rl.utils.config import find_package_resource
+
+
+def propagate_shared_fields(data: Any) -> Any:
+    """Propagate ``RLConfig``'s shared top-level fields into the matching sub-config
+    dicts before sub-configs are constructed, so each sub-config's ``mode="after"``
+    validators see the resolved values at construction time.
+
+    Behaviour:
+      - **Fill-if-absent**: an explicit sub-config value is never overwritten.
+        The shared block acts as a default, not a stomper.
+      - **Consistency mutex**: setting the same field at both the shared and
+        sub-config level only raises when the values *disagree*. Matching
+        values are accepted as a harmless no-op so that the materialized
+        config (``model_dump`` writes both copies) round-trips through re-load.
+        The original footgun the mutex was designed to catch — a sub-config
+        value silently winning over a later CLI shared override — is still
+        caught because that scenario produces *different* values.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    def get(path: str) -> Any | None:
+        node: Any = data
+        for p in path.split("."):
+            if not isinstance(node, dict) or p not in node:
+                return None
+            node = node[p]
+        return node
+
+    def fill(path: str, value: Any) -> None:
+        parts = path.split(".")
+        if parts[0] not in data or not isinstance(data[parts[0]], dict):
+            return
+        node = data
+        for p in parts[:-1]:
+            if not isinstance(node, dict):
+                return
+            node = node.setdefault(p, {})
+        if isinstance(node, dict) and parts[-1] not in node:
+            node[parts[-1]] = value
+
+    conflicts: list[tuple[str, str]] = []
+
+    def propagate(shared_path: str, *targets: str) -> None:
+        """Verbatim shared → targets. Records *disagreeing* overlap into
+        ``conflicts`` and fills each target if the shared value is set. Matching
+        values are silently accepted so the materialized config round-trips
+        through re-load.
+        """
+        value = get(shared_path)
+        if value is None:
+            return
+        for target in targets:
+            sub_value = get(target)
+            if sub_value is not None and sub_value != value:
+                conflicts.append((shared_path, target))
+        for target in targets:
+            fill(target, value)
+
+    # [model] → trainer / orchestrator / inference.
+    propagate(
+        "model.name",
+        "trainer.model.name",
+        "inference.vllm.model",
+        "orchestrator.model.name",
+    )
+    propagate("model.vlm", "trainer.model.vlm")
+    propagate("model.init", "trainer.model.init")
+
+    # [log]
+    propagate("log.level", "trainer.log.level", "orchestrator.log.level", "inference.log.level")
+    propagate(
+        "log.json_logging",
+        "trainer.log.json_logging",
+        "orchestrator.log.json_logging",
+        "inference.log.json_logging",
+    )
+
+    # [ckpt] leaves. (Bare empty ``[ckpt]`` block enablement is at the end.)
+    for leaf in ("output_dir", "interval", "keep_last", "keep_interval"):
+        propagate(f"ckpt.{leaf}", f"trainer.ckpt.{leaf}", f"orchestrator.ckpt.{leaf}")
+    propagate("ckpt.rollouts", "orchestrator.ckpt.rollouts")
+    propagate("ckpt.rollouts_save_timeout", "orchestrator.ckpt.rollouts_save_timeout")
+    propagate("ckpt.async_save", "trainer.ckpt.async_save")
+    propagate("ckpt.remote", "trainer.ckpt.remote")
+
+    # [monitors.wandb] leaves. (Bare empty ``[monitors.wandb]`` block enablement is at the end.)
+    # ``monitors.wandb.name`` flows verbatim to both sub-configs: the rl entrypoint
+    # always runs W&B in shared mode, so both log to one run.
+    for leaf in ("project", "entity", "name", "group", "tags"):
+        propagate(
+            f"monitors.wandb.{leaf}",
+            f"trainer.monitors.wandb.{leaf}",
+            f"orchestrator.monitors.wandb.{leaf}",
+        )
+
+    # [monitors.file] leaf. (Bare empty ``[monitors.file]`` block enablement is at the end.)
+    propagate("monitors.file.path", "trainer.monitors.file.path", "orchestrator.monitors.file.path")
+
+    # [monitors.prime] leaf.
+    propagate("monitors.prime.name", "trainer.monitors.prime.name", "orchestrator.monitors.prime.name")
+
+    # [tokenizer]. ``name`` also flows to ``inference.vllm`` (vLLM's ``--tokenizer``, which also picks its "auto"
+    # parsers) and ``chat_template`` too (vLLM's ``--chat-template``); ``trust_remote_code`` can legitimately differ
+    # between sub-configs (auto-derived from model names, which may differ for FP8-quantized inference variants).
+    propagate("tokenizer.name", "trainer.tokenizer.name", "orchestrator.tokenizer.name", "inference.vllm.tokenizer")
+    propagate(
+        "tokenizer.trust_remote_code",
+        "trainer.tokenizer.trust_remote_code",
+        "orchestrator.tokenizer.trust_remote_code",
+    )
+    propagate(
+        "tokenizer.chat_template",
+        "trainer.tokenizer.chat_template",
+        "orchestrator.tokenizer.chat_template",
+        "inference.vllm.chat_template",
+    )
+
+    propagate("resume", "trainer.resume", "orchestrator.resume")
+
+    # [rollout_transport] → both sub-configs (host is launcher-injected for zmq multi-node).
+    propagate("rollout_transport", "trainer.rollout_transport", "orchestrator.rollout_transport")
+
+    # Top-level scalars.
+    propagate("max_steps", "trainer.max_steps", "orchestrator.max_steps")
+    propagate("seq_len", "trainer.model.seq_len", "orchestrator.seq_len")
+
+    # [deployment] gpus_per_node → inference: the nested inference deployment sizes its
+    # engines per node from its own copy.
+    propagate("deployment.gpus_per_node", "inference.deployment.gpus_per_node")
+
+    # Cascade trainer.tokenizer.chat_template → inference.vllm.chat_template
+    # (vLLM ``--chat-template``). Read trainer's value *after* the shared
+    # propagation above so we cover both:
+    #   - shared ``[tokenizer] chat_template`` (already filled all three above,
+    #     this re-fill is a no-op via fill-if-absent), and
+    #   - ``[trainer.tokenizer] chat_template`` set directly without shared
+    #     (only path that reaches inference; ``RLConfig.validate_shared_configs``
+    #     would otherwise complain about the missing inference value).
+    trainer_chat_template = get("trainer.tokenizer.chat_template")
+    if trainer_chat_template is not None:
+        fill("inference.vllm.chat_template", trainer_chat_template)
+
+    # Bare ``[ckpt]`` / ``[monitors.wandb]`` block: presence-only signal that
+    # enables the section with defaults on both sub-configs. Necessary because
+    # ``trainer.ckpt`` / ``orchestrator.ckpt`` are Optional[None] by default —
+    # without this an empty shared block would be a no-op. Leaf-level conflicts
+    # (e.g. shared ``ckpt.interval`` vs ``trainer.ckpt.interval``) are already
+    # caught above; the bare block is exempt because ``[ckpt]`` +
+    # ``[trainer.ckpt] skip_optimizer = true`` is a legitimate "enable + customise
+    # per side" pattern. CLI ``--no-ckpt`` / ``--no-monitors.wandb`` land as the
+    # *string* ``"None"`` until ``BaseConfig``'s parent-class validator converts
+    # it, which happens after this one — the disable must propagate too, since
+    # the monitor sub-configs default to enabled.
+    presence_targets = {
+        "ckpt": ("trainer", "orchestrator"),
+        "monitors.wandb": ("trainer", "orchestrator"),
+        "monitors.file": ("trainer", "orchestrator"),
+        "monitors.prime": ("trainer", "orchestrator"),
+    }
+    for key, targets in presence_targets.items():
+        value = get(key)
+        if isinstance(value, dict):
+            for target in targets:
+                fill(f"{target}.{key}", {})
+        elif value == "None":
+            for target in targets:
+                fill(f"{target}.{key}", "None")
+
+    if conflicts:
+        lines = [
+            "Shared config conflicts with matching sub-config field(s). Pick one place "
+            "to set each value — duplicating it is ambiguous and the sub-config "
+            "would silently shadow any later shared-level override (e.g. on the CLI):",
+        ]
+        for shared, sub in conflicts:
+            lines.append(f"  - [{shared!r}] is set, but [{sub!r}] is also set")
+        raise ValueError("\n".join(lines))
+
+    return data
 
 
 class SharedLogConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared log config, propagated to trainer, orchestrator, and inference."""
+
     level: str | None = None
     """Log level for trainer, orchestrator, and inference. When unset, each sub-config's own log level applies (defaults to ``$PRIME_LOG_LEVEL`` if set, else ``info``)."""
 
@@ -70,6 +241,8 @@ class SharedLogConfig(BaseConfig):
 
 
 class SharedWandbConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared W&B config. Trainer and orchestrator log to one W&B run."""
+
     project: str | None = "prime-rl"
     """W&B project."""
 
@@ -100,6 +273,8 @@ class SharedMonitorsConfig(BaseConfig):
 
 
 class SharedCheckpointConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared checkpoint config, propagated to trainer and orchestrator."""
+
     output_dir: Path | None = None
     """Override directory for checkpoints and weights. When set, checkpoints and weight snapshots are written here instead of under the trainer ``output_dir``."""
 
@@ -126,6 +301,8 @@ class SharedCheckpointConfig(BaseConfig):
 
 
 class SharedModelConfig(BaseConfig):
+    """The ``rl`` entrypoint's shared model config, propagated to trainer, orchestrator, and inference."""
+
     name: str = "Qwen/Qwen3-0.6B"
     """HF model name or local path."""
 
@@ -136,7 +313,9 @@ class SharedModelConfig(BaseConfig):
     """Where the trainer's weights start. Propagates to ``trainer.model.init``."""
 
 
-class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+class RLSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+    """Run the trainer, the orchestrator, and inference on one node."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         total = self.num_train_gpus + self.num_infer_gpus
@@ -148,7 +327,9 @@ class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
         return self
 
 
-class MultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+    """Run the trainer and inference on separate nodes as one SLURM job."""
+
     num_infer_nodes: int | None = Field(None, ge=0)
     """Inference nodes per replica. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
@@ -167,40 +348,27 @@ class MultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
         return self.infer_nodes_per_replica * self.num_infer_replicas
 
 
-DeploymentConfig: TypeAlias = Annotated[
-    SingleNodeDeploymentConfig | MultiNodeDeploymentConfig, Field(discriminator="type")
+RLDeploymentConfig: TypeAlias = Annotated[
+    RLSingleNodeDeploymentConfig | RLMultiNodeDeploymentConfig, Field(discriminator="type")
 ]
 
 
 class RLConfig(EntrypointConfig):
+    """Reinforcement learning: the trainer, the orchestrator, and an optional launcher-managed inference
+    server."""
+
     mode: Literal["rl"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run rl`` accepts only
     "rl" (or no mode)."""
 
     trainer: TrainerSection
+    """The trainer: model, optimizer, and loss."""
 
     orchestrator: OrchestratorSection
+    """The orchestrator: envs, sampling, and the rollouts it sends to the trainer."""
 
     inference: InferenceSection | None = None
     """Inference server configuration. If None, the rl entrypoint will not start an inference server (useful for manually started servers)."""
-
-    @model_validator(mode="after")
-    def auto_setup_draft_swaps(self):
-        """The orchestrator swaps drafts on the engines, starting from the draft they launch with."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
-            return self
-        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
-        if draft is None:
-            return self
-        if self.orchestrator.speculative_decoding is None:
-            self.orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=draft)
-        elif self.orchestrator.speculative_decoding.draft != Path(draft):
-            raise ValueError(
-                "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
-                "change it live with update_config"
-            )
-        return self
 
     env_vars: EnvVars = {}
     """Extra environment variables for every launched RL component. Component-specific env_vars override these."""
@@ -377,7 +545,7 @@ class RLConfig(EntrypointConfig):
     rollout_transport: ZMQTransportConfig | None = None
     """How the orchestrator sends rollouts to the trainer. Propagated to both."""
 
-    deployment: DeploymentConfig = SingleNodeDeploymentConfig()
+    deployment: RLDeploymentConfig = RLSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and inference."""
 
     slurm: SlurmConfig | None = None
@@ -389,6 +557,24 @@ class RLConfig(EntrypointConfig):
 
     dry_run: bool = False
     """Only validate and dump resolved configs, then exit early."""
+
+    @model_validator(mode="after")
+    def auto_setup_draft_swaps(self):
+        """The orchestrator swaps drafts on the engines, starting from the draft they launch with."""
+        dynamo = self.orchestrator.model.client.dynamo
+        if self.inference is None or (dynamo is not None and dynamo.enabled):
+            return self
+        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
+        if draft is None:
+            return self
+        if self.orchestrator.speculative_decoding is None:
+            self.orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=draft)
+        elif self.orchestrator.speculative_decoding.draft != Path(draft):
+            raise ValueError(
+                "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
+                "change it live with update_config"
+            )
+        return self
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
 
@@ -445,7 +631,7 @@ class RLConfig(EntrypointConfig):
     @classmethod
     def auto_setup_shared_configs(cls, data: Any) -> Any:
         """Propagate shared top-level fields into sub-config dicts before sub-configs
-        are constructed. See ``validation.propagate_shared_fields`` for the full
+        are constructed. See ``propagate_shared_fields`` for the full
         propagation table, transforms, and the mutex rule.
         """
         return propagate_shared_fields(data)

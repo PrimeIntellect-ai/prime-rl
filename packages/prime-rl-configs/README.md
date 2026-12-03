@@ -21,13 +21,42 @@ from prime_rl.configs.entrypoints.rl import RLConfig
 config = cli(RLConfig, args=["@", "path/to/rl.toml"])
 ```
 
+## Package layout
+
+```
+prime_rl/configs/
+  base.py          BaseConfig, EntrypointConfig, ComponentConfig, Placement, build_component_config, dump_components,
+                   dump_resolved_config, default_output_dir
+  entrypoints/     the configs that users write: rl, sft, pretrain, eval, inference (_supervised: shared by sft and pretrain)
+  components/      the configs that one process reads
+    trainer/       __init__: TrainerSection, TrainerConfig · sft · pretrain · base · model · moe · optim · loss · data · ckpt
+    orchestrator/  __init__: OrchestratorSection, OrchestratorConfig · sources · sampling · curriculum · ckpt
+    engine/        __init__: EngineSection, EngineConfig · vllm · kv_cache · deployment
+    router.py  env_worker_pool.py  online_eval.py  modelexpress_server.py
+  blocks/          the blocks that several modules use: weight_broadcast, deployment, slurm, monitors, log, client,
+                   run, ckpt, model, algorithm, length_penalty, transport
+```
+
+To find a field, follow its TOML path. `[trainer.optim]` is in `components/trainer/optim.py`. `[orchestrator.train.source]` is in `components/orchestrator/sources.py`. A top-level table that several entrypoints share, such as `[weight_broadcast]` or `[slurm]`, is in `blocks/`. A table that one entrypoint owns, such as the rl `[deployment]`, is in that entrypoint's module.
+
+`test_config_package_follows_its_rules` and `test_config_utils_hold_no_config_logic` enforce these rules:
+
+1. A module in `components/` defines at most one `ComponentConfig`, next to its section. Each entry in `components/` defines at least one. No module outside `components/` defines one.
+2. Each class name is unique in the package. Prefix a name with its component when two components need the same concept (`TrainerModelConfig`, `OrchestratorModelConfig`).
+3. Imports go one way: `entrypoints` → `components` → `blocks` → `base`. A block never imports a component, and a component never imports an entrypoint.
+4. A module stays under about 400 lines. Split a larger module along its TOML sub-tables. `entrypoints/rl.py` is the one exception, because `RLConfig` wires every rl component.
+5. Each config class and each field has a docstring. A class docstring says what the block configures. A field docstring says what the field controls, and what `None` or a sentinel such as `"auto"` means. Do not repeat the type, the default or the bounds: `--help` shows them from the annotation. A `type` discriminator needs no docstring, because its class docstring describes the variant.
+
+   ```python
+   class TimeoutConfig(BaseConfig):
+       """Time limits for one rollout."""
+
+       setup: float | None = Field(None, gt=0)
+       """Seconds for task setup (None = no limit)."""
+   ```
+6. Config logic lives in `prime_rl.configs`. `prime_rl.utils` holds the helpers that do not know any config, such as `cli`, the `mode` checks, config diffs and parser names, and imports nothing from `prime_rl.configs`.
+
 ## Config rules
-
-Configs are split by who writes them:
-
-- `prime_rl.configs.entrypoints.*` (`rl`, `sft`, `pretrain`, `eval`, `inference`): the public entrypoint configs that users write.
-- `prime_rl.configs.components.*` (`trainer`, `orchestrator`, `engine`, `router`, `env_worker_pool`, `online_eval`): the configs that each component process reads, and the blocks that only one component uses. An entrypoint builds them, or an external launcher (e.g. a Kubernetes operator) writes them.
-- `prime_rl.configs.*` (`shared`, `monitors`, `algorithm`, ...): the blocks that several components use.
 
 Each entrypoint (outer box) launches component processes (inner nodes). A node shows the public section the entrypoint nests, and the component config the process reads. Arrows show the main data flow.
 
@@ -76,7 +105,7 @@ The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worke
 An entrypoint gives every component config through one API:
 
 ```python
-from prime_rl.utils.config import dump_components
+from prime_rl.configs.base import dump_components
 
 config.components()  # {"trainer": TrainerConfig, "orchestrator": ..., "engine": EngineConfig, "router": RouterConfig, "envs/train/<source>": EnvWorkerPoolConfig, ...}
 config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
@@ -88,7 +117,7 @@ A key is the stem of the JSON file that a launcher writes. A disaggregated deplo
 Follow these rules when you add or move a field:
 
 1. An entrypoint config subclasses `EntrypointConfig`. A component config subclasses `ComponentConfig`. `test_config_layout` checks that each lives in its package.
-2. Define each field once. Put a block that one component uses with that component. Put a block that several components use in `prime_rl.configs.*`.
+2. Define each field once. Put a block that one component uses with that component. Put a block that several modules use in `blocks/`.
 3. An entrypoint nests sections, never component configs. A section (`TrainerSection`, `SFTTrainerSection`, `PretrainTrainerSection`, `OrchestratorSection`, `InferenceSection`, `ServingSection`, `EngineSection`) holds the fields that a user can set. The component config adds the fields that a launcher fills: `TrainerConfig(TrainerSection, ComponentConfig)`. The component config inherits the section, so the two cannot drift.
 4. A field that a launcher always fills is not public. Do not keep it on the section and reject user values: put it on the component config.
 5. One builder makes each component config from its section and the filled fields (e.g. `RLConfig.trainer_config()`, `InferenceSection.engine_config(role=...)`, `SupervisedConfig.online_eval_config()`). `components()` calls the builders. Each entrypoint calls `components()` when it validates, so a config that resolves can always launch. A launcher dumps each component whole, with no excludes, and never rewrites it. A value that is known before the launcher has hosts goes into the component config. Only host-dependent wiring (an address, the engine URLs, the attempt directory) goes on the command line at process start.

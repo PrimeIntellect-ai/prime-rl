@@ -1,8 +1,8 @@
 from typing import Literal
 
-from prime_rl.configs.components.sft_trainer import SFTTrainerConfig, SFTTrainerSection
-from prime_rl.configs.entrypoints.supervised import SupervisedConfig
-from prime_rl.utils.config import build_component_config
+from prime_rl.configs.base import build_component_config
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig, SFTTrainerSection
+from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 
 
 class SFTConfig(SFTTrainerSection, SupervisedConfig):

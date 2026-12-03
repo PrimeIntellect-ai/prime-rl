@@ -17,8 +17,8 @@ from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
 from prime_rl.configs.components.engine import EngineConfig
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER
 from prime_rl.inference.server import setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir

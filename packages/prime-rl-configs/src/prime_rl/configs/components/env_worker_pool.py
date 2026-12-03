@@ -5,12 +5,11 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.shared import LogConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir, dump_resolved_config
+from prime_rl.configs.base import BaseConfig, ComponentConfig, default_output_dir, dump_resolved_config
+from prime_rl.configs.blocks.log import LogConfig
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.orchestrator import EnvConfig
+    from prime_rl.configs.components.orchestrator.sources import EnvConfig
 
 
 class StaticPoolConfig(BaseConfig):
@@ -51,7 +50,7 @@ class ServeConfig(BaseConfig):
     episode bound."""
 
     pool: PoolConfig = Field(default_factory=ElasticPoolConfig)
-    """Worker-pool sizing. `elastic` (default) starts at one worker and scales up on
+    """Worker-pool sizing. `elastic` starts at one worker and scales up on
     demand; `static` pre-spawns a fixed `num_workers`."""
     address: str | None = None
     """ZMQ address the pool's broker binds (and clients connect to). None binds an
@@ -87,6 +86,7 @@ class EnvWorkerPoolConfig(ComponentConfig):
     on the node. Set by the ``rl`` launcher for ``rollout_transport.retain``."""
 
     log: LogConfig = LogConfig()
+    """Logging of the env worker pool process."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The only directory under which the pool writes checkpoint files. The launchers set it to the run's checkpoint directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
@@ -128,3 +128,8 @@ def env_worker_pool_config(
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
         }
     )
+
+
+def env_worker_pool_key(split: str, name: str) -> str:
+    """How a run names one of its env worker pools, in ``components()`` and ``PRL_ENV_ADDRESSES``."""
+    return f"envs/{split}/{name}"

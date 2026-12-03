@@ -84,8 +84,9 @@ jobs:
           from prime_rl.configs.entrypoints.inference import InferenceConfig
           from prime_rl.configs.entrypoints.rl import RLConfig
           from prime_rl.configs.entrypoints.sft import SFTConfig
-          from prime_rl.utils.config import BaseConfig, find_package_resource, rgetattr, rsetattr
-          from prime_rl.utils.validation import propagate_shared_fields
+          from prime_rl.configs.base import BaseConfig, default_output_dir, dump_resolved_config
+          from prime_rl.configs.entrypoints.rl import propagate_shared_fields
+          from prime_rl.utils.config import find_package_resource
 
           # `verifiers` (+ its `datasets` dep) is a declared slim dep: the v1 config types
           # (EnvConfig, Task, ...) extend verifiers.v1, which is pure-pydantic and pulls no
@@ -137,17 +138,17 @@ jobs:
                 - '{pyproject.toml,uv.lock,.python-version,.gitmodules}'
                 - 'deps/**'
                 - 'packages/**/pyproject.toml'
-                - 'packages/prime-rl-configs/src/prime_rl/configs/{shared,__init__}.py'
-                - 'packages/prime-rl-configs/src/prime_rl/configs/{components,entrypoints}/{base,__init__}.py'
-                - 'packages/prime-rl-configs/src/prime_rl/configs/components/trainer.py'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{base,__init__}.py'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{blocks,components/trainer}/**'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{components,entrypoints}/__init__.py'
                 - 'packages/prime-rl-configs/src/prime_rl/utils/**'
                 - 'src/prime_rl/*.py'
                 - 'src/prime_rl/{trainer,multimodal,transports,utils}/**'
                 - 'tests/{__init__.py,conftest.py,utils.py}'
                 - 'tests/integration/{__init__.py,conftest.py}'
-              - 'packages/prime-rl-configs/src/prime_rl/configs/{algorithm,monitors}.py'
               - 'packages/prime-rl-configs/src/prime_rl/configs/entrypoints/{eval,inference}.py'
-              - 'packages/prime-rl-configs/src/prime_rl/configs/components/{orchestrator,online_eval,engine,env_worker_pool}.py'
+              - 'packages/prime-rl-configs/src/prime_rl/configs/components/{orchestrator,engine}/**'
+              - 'packages/prime-rl-configs/src/prime_rl/configs/components/{online_eval,env_worker_pool}.py'
               - 'src/prime_rl/{control,eval,orchestrator,monitors}/**'
               - 'src/prime_rl/entrypoints/eval.py'
               - 'src/prime_rl/components/env_worker_pool.py'

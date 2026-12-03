@@ -17,7 +17,7 @@ import torch.distributed as dist
 from torch import nn
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.components.supervised_trainer import DocumentsValSetConfig, ValConfig
+from prime_rl.configs.components.trainer.data import DocumentsValSetConfig, ValConfig
 from prime_rl.trainer.model import forward
 from prime_rl.trainer.models.layers.fp32_linear import fp32_output_mm
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX

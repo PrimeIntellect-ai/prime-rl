@@ -25,7 +25,7 @@ import torch.distributed as dist
 from torch._utils import _get_available_device_type
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from prime_rl.configs.components.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.utils.logger import format_time, get_logger
 
 device_type = _get_available_device_type() or "cuda"
@@ -267,7 +267,7 @@ class ParallelDims:
         return get_logger()
 
 
-def _num_experts(config: ModelConfig) -> int | None:
+def _num_experts(config: TrainerModelConfig) -> int | None:
     """Return the routed expert count from the HuggingFace config, or None for non-MoE models."""
     from transformers import AutoConfig
 
@@ -288,7 +288,7 @@ def auto_ep(fsdp_island_size: int, num_experts: int, cp: int) -> int:
     )
 
 
-def resolve_ep(config: ModelConfig) -> None:
+def resolve_ep(config: TrainerModelConfig) -> None:
     """Resolve ``ep="auto"`` in-place to a concrete integer: ``auto_ep`` for MoE models, 1 otherwise."""
     if config.ep != "auto":
         return
@@ -318,7 +318,7 @@ def resolve_ep(config: ModelConfig) -> None:
         )
 
 
-def get_parallel_dims(config: ModelConfig) -> ParallelDims:
+def get_parallel_dims(config: TrainerModelConfig) -> ParallelDims:
     assert isinstance(config.ep, int), (
         f"config.ep must be resolved to an int before get_parallel_dims; got {config.ep!r}. "
         "Call resolve_ep(config) first."

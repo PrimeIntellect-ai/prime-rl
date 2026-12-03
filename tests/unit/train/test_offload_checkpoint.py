@@ -45,17 +45,15 @@ from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.components.trainer import (
-    ActivationOffloadingConfig,
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import ActivationOffloadingConfig, OffloadMode, TrainerModelConfig
+from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
-    CheckpointConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
-    ModelConfig,
     MuonConfig,
-    OffloadMode,
     SignSGDConfig,
-    TokenizerConfig,
 )
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, Progress, setup_model_files
 from prime_rl.trainer.micro_batches import run_micro_batches
@@ -105,8 +103,8 @@ class Setup:
     freeze_moe_router: bool = False
     async_save: bool = False
 
-    def model_config(self, models_dir: Path) -> ModelConfig:
-        config = ModelConfig(
+    def model_config(self, models_dir: Path) -> TrainerModelConfig:
+        config = TrainerModelConfig(
             name=(models_dir / self.model).as_posix(),
             cp=self.cp,
             ep=self.ep,
@@ -258,7 +256,7 @@ class Env:
                 compute_loss(model, row, cp_rank=0, cp_size=1)
                 self.rows[name].append({**row, "routed_experts": routing()})
 
-    def parallel_dims(self, config: ModelConfig) -> ParallelDims:
+    def parallel_dims(self, config: TrainerModelConfig) -> ParallelDims:
         # Device meshes are made once per layout, as in a trainer process
         if (config.cp, config.ep) not in self.layouts:
             self.layouts[config.cp, config.ep] = get_parallel_dims(config)
@@ -285,7 +283,9 @@ class Env:
 
     def ckpt_manager(self, setup: Setup) -> CheckpointManager:
         model_files = setup_model_files(setup.model_config(self.models_dir), self.tokenizer, processor=None)
-        return CheckpointManager(self.ckpt_dir(setup), CheckpointConfig(async_save=setup.async_save), model_files)
+        return CheckpointManager(
+            self.ckpt_dir(setup), TrainerCheckpointConfig(async_save=setup.async_save), model_files
+        )
 
     def save(self, run: "Run", until: int) -> tuple[CheckpointManager, dict]:
         """Train `run` up to step `until`, saving after SAVE_STEP. Returns the checkpoint and the hashed state it saved,

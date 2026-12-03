@@ -5,17 +5,19 @@ from typing import Literal
 import verifiers.v1 as vf
 from pydantic import AliasChoices, Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_config
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, Placement, default_output_dir
+from prime_rl.configs.blocks.client import ClientConfig
+from prime_rl.configs.blocks.log import PeriodicLogConfig
+from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.run import RunConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_config, env_worker_pool_key
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
-from prime_rl.configs.monitors import MonitorsConfig
-from prime_rl.configs.shared import ClientConfig, PeriodicLogConfig, RunConfig
-from prime_rl.utils.config import BaseConfig, default_output_dir, env_worker_pool_key
 
 
 class EvalResumeConfig(BaseConfig):
+    """Resume an interrupted eval run."""
+
     skip_checks: bool = False
     """Reuse saved episodes even when resolved configs differ or snapshots are missing."""
 
@@ -70,6 +72,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     landed episodes rejoin the epoch and only the rollouts still owed run."""
 
     log: PeriodicLogConfig = PeriodicLogConfig()
+    """Logging of the eval process, including its periodic pipeline log."""
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""

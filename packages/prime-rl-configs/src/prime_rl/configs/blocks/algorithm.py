@@ -39,8 +39,9 @@ from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 import verifiers.v1 as vf
 from pydantic import Field, field_validator, model_validator
 
-from prime_rl.configs.shared import VLLMClientConfig
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.client import VLLMClientConfig
+from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
 from prime_rl.utils.diff import Live
 
 
@@ -57,6 +58,7 @@ class FrozenModelConfig(VLLMClientConfig):
     """Served model name, sent as the ``model`` field of every request."""
 
     base_url: str
+    """Base URL of the model's OpenAI-compatible API."""
 
 
 ModelReference: TypeAlias = Literal["policy"] | FrozenModelConfig
@@ -68,70 +70,8 @@ ActionLossType: TypeAlias = Literal["rl", "ce", "ref_kl"]
 
 
 # ---------------------------------------------------------------------------
-# Shared sub-configs (length penalty, echo roles)
+# Shared sub-configs (echo roles)
 # ---------------------------------------------------------------------------
-
-
-class LinearLengthPenaltyConfig(BaseConfig):
-    """Linear ``pass_rate``-scaled penalty subtracted from each reward before the GRPO baseline — the sum of three terms (completion tokens, input tokens, turns), each normalized by the group's own max for that quantity and disabled by setting its coefficient to 0."""
-
-    type: Literal["linear"] = "linear"
-
-    num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
-    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before the GRPO baseline subtraction. Finite and non-negative; 0 disables the term."""
-
-    num_input_tokens_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
-    """Scale on the input-token term — tokens the model conditioned on but did not generate (``num_total_tokens - num_output_tokens``: prompts, tool responses), as a fraction of the group's max input tokens. 0 disables the term."""
-
-    num_turns_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
-    """Scale on the turns term (``pass_rate * (rollout num_turns / group's max num_turns)``). 0 disables the term."""
-
-
-class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
-    """Linear penalty using per-call output and new input tokens, weighted by semantic subagent membership before group normalization. Assumes branches do not share physical prefixes."""
-
-    type: Literal["linear-subagent"] = "linear-subagent"  # type: ignore[assignment]
-
-    subagent_token_weight: float = Field(0.0, ge=0, le=1, allow_inf_nan=False)
-    """Multiplier on subagent input and output tokens before group normalization. Uses harness-declared ``subagent_call`` edges and their continuations, compaction attempts, and compacted contexts; unlabelled calls count at full weight. Nested subagents use the same multiplier. 0 excludes subagent tokens, 1 counts them fully. Does not change the turns term or training-token weights."""
-
-
-class CostLengthPenaltyConfig(BaseConfig):
-    """Linear cost penalty subtracted from every rollout's reward before the GRPO baseline:
-    ``r - clip(weight * cost, 0, 1)``, with
-    ``cost = num_output_tokens_weight * output + num_input_tokens_weight * input`` in tokens. Subagent tokens
-    count like the main agent's, so delegating work does not lower the cost. The reward
-    ``R = S - lambda_e * C`` of Cognition's SWE-2, where ``weight`` is lambda_e for the source's reasoning
-    effort, set to the slope of the base model's reward-vs-cost Pareto curve at that effort so that moving
-    along the curve leaves the objective unchanged to first order. It neither scales with the group's pass
-    rate nor depends on the rest of the group, and it reaches failed rollouts too, unless every rollout of
-    the group failed (no positive reward), in which case the group is not charged. A rollout whose stop condition
-    is in ``skip_stop_conditions`` is not charged either."""
-
-    type: Literal["cost"] = "cost"
-
-    weight: float = Field(ge=0, allow_inf_nan=False)
-    """lambda: reward subtracted per cost token, before the clip to 1 (e.g. 4e-6). 0 disables the penalty. Each
-    source sets its own, so sources sampled at different reasoning efforts can each use their frontier slope."""
-
-    num_output_tokens_weight: float = Field(1.0, ge=0, allow_inf_nan=False)
-    """Weight of an output (sampled) token in the cost."""
-
-    num_input_tokens_weight: float = Field(1.0, ge=0, allow_inf_nan=False)
-    """Weight of a new input token in the cost: tokens the model conditioned on but did not generate (prompts,
-    tool responses), each counted once per trainable branch, as the ``linear`` penalty counts them."""
-
-    skip_stop_conditions: list[str] = ["max_turn_tokens"]
-    """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the cost, so it keeps its reward as
-    is: framework limits or ``@vf.stop`` names. Pair one with a fixed reward for it in the env (``scoring.skip``
-    or ``@vf.stop(skip_scoring=...)``). Run-wide caps such as ``max_turns`` or the token budgets keep the cost by
-    default, since they bound every rollout alike."""
-
-
-LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
-    Field(discriminator="type"),
-]
 
 
 class EchoRoleConfig(BaseConfig):
@@ -146,9 +86,16 @@ class EchoRolesConfig(BaseConfig):
     Setting any role replaces the whole table — unset roles stay disabled."""
 
     system: EchoRoleConfig | None = None
+    """Supervision of system-message tokens (None = they do not train)."""
+
     user: EchoRoleConfig | None = None
+    """Supervision of user-message tokens (None = they do not train)."""
+
     assistant: EchoRoleConfig | None = None
+    """Supervision of env-provided assistant-message tokens (None = they do not train)."""
+
     tool: EchoRoleConfig | None = None
+    """Supervision of tool-response tokens (None = they do not train)."""
 
     @model_validator(mode="after")
     def require_a_role(self):
@@ -211,9 +158,10 @@ class BaseAlgoConfig(BaseConfig):
 
 
 class GRPOAlgoConfig(BaseAlgoConfig):
-    type: Literal["grpo"] = "grpo"
     """GRPO: scalar advantage = reward minus the per-group mean baseline,
     consumed by the ``rl`` loss component on the rollout's action tokens."""
+
+    type: Literal["grpo"] = "grpo"
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
@@ -235,13 +183,14 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):
-    type: Literal["echo"] = "echo"  # type: ignore[assignment]
     """ECHO: group-relative advantage on action tokens (GRPO), plus weighted
     CE on env-provided tokens of later turns (tool output, user feedback),
     selected by message role via the renderer's per-token ``is_content``
     attribution (renderers that don't attribute content fall back to weighting
     the whole non-sampled span). Selected tokens feed the ``ce`` loss component
     at their role's ``alpha`` and stay outside the rl mask and its denominator."""
+
+    type: Literal["echo"] = "echo"  # type: ignore[assignment]
 
     roles: EchoRolesConfig = EchoRolesConfig(tool=EchoRoleConfig())
     """The role table. The default — tool-response bodies at ``alpha = 0.1``
@@ -252,7 +201,6 @@ class EchoAlgoConfig(GRPOAlgoConfig):
 
 
 class MaxRLAlgoConfig(BaseAlgoConfig):
-    type: Literal["max_rl"] = "max_rl"
     """MaxRL (arXiv:2602.02710): scalar advantage = (reward − group mean) /
     group mean, consumed by the ``rl`` loss component. Normalizing by the
     mean instead of GRPO's standard deviation makes the policy gradient
@@ -262,11 +210,12 @@ class MaxRLAlgoConfig(BaseAlgoConfig):
     likelihood (∞). Designed for non-negative (canonically binary) rewards;
     a group with mean reward 0 carries zero advantages everywhere."""
 
+    type: Literal["max_rl"] = "max_rl"
+
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
 
 class RAEAlgoConfig(BaseAlgoConfig):
-    type: Literal["rae"] = "rae"
     """RAE — role-conditioned advantage estimation (SPIRAL,
     https://arxiv.org/abs/2506.24119): scalar advantage = reward minus a
     per-agent EMA baseline of that agent's own rewards, consumed by the ``rl``
@@ -276,6 +225,8 @@ class RAEAlgoConfig(BaseAlgoConfig):
     opposite reward scales — a structural first-mover edge would read as
     permanent credit. Per-agent baselines measure each agent against its own
     expected reward instead. Works with any ``group_size`` (including 1)."""
+
+    type: Literal["rae"] = "rae"
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
@@ -287,13 +238,14 @@ class RAEAlgoConfig(BaseAlgoConfig):
 
 
 class HierarchicalGRPOAlgoConfig(BaseAlgoConfig):
-    type: Literal["hierarchical_grpo"] = "hierarchical_grpo"
     """GRPO for proposer-solver envs.
 
     Agents in ``episode_agents`` are compared with same-role attempts on the
     same proposed problem. Other agents are compared with the same role across
     proposals generated from one source task. This keeps rewards from different
     problems and different roles out of the same average."""
+
+    type: Literal["hierarchical_grpo"] = "hierarchical_grpo"
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
@@ -320,13 +272,14 @@ class HierarchicalGRPOAlgoConfig(BaseAlgoConfig):
 
 
 class OPDAlgoConfig(BaseAlgoConfig):
-    type: Literal["opd"] = "opd"
     """On-policy distillation: the per-token signal is the reverse KL to
     a reference model, evaluated in the trainer from reference prefill
     logprobs scored over each sample's own context (``ref_logprobs`` on the
     wire, ``ref_kl`` loss component). No scalar advantage is assigned —
     rollouts keep ``advantages=None`` and samples ship no advantage stream.
     ``group_size`` only fans out sampling."""
+
+    type: Literal["opd"] = "opd"
 
     action_loss_type: ClassVar[ActionLossType] = "ref_kl"
 
@@ -339,7 +292,6 @@ class OPDAlgoConfig(BaseAlgoConfig):
 
 
 class OPSDAlgoConfig(BaseAlgoConfig):
-    type: Literal["opsd"] = "opsd"
     """On-policy self-distillation (SDFT, https://arxiv.org/abs/2601.19897):
     the per-token signal is the reverse KL against the live policy conditioned
     on an expert demonstration. The teacher *is* the policy — self-distillation
@@ -348,6 +300,8 @@ class OPSDAlgoConfig(BaseAlgoConfig):
     re-rendering), so it's robust to tool/multimodal prompts and works for any
     number of turns. No scalar advantage is assigned — rollouts keep
     ``advantages=None`` and samples ship no advantage stream."""
+
+    type: Literal["opsd"] = "opsd"
 
     action_loss_type: ClassVar[ActionLossType] = "ref_kl"
 
@@ -363,11 +317,12 @@ class OPSDAlgoConfig(BaseAlgoConfig):
 
 
 class SFTAlgoConfig(BaseAlgoConfig):
-    type: Literal["sft"] = "sft"
     """SFT distillation: cross-entropy on the sampled tokens. The ``ce`` loss
     ignores advantages and SFT assigns none — it trains on every sampled token.
     A curriculum can reject results using reward or any other finalized
     rollout data."""
+
+    type: Literal["sft"] = "sft"
 
     action_loss_type: ClassVar[ActionLossType] = "ce"
 
@@ -382,14 +337,14 @@ class SFTAlgoConfig(BaseAlgoConfig):
 
 
 class DebugAlgoConfig(BaseAlgoConfig):
-    type: Literal["debug"] = "debug"
     """Debugging algorithm for infra work: every sampled token of every clean
-    trainable trace gets the same constant ``advantage`` (default 1.0),
-    ignoring rewards entirely. Every admitted rollout is trainable and every
+    trainable trace gets the same constant ``advantage``, ignoring rewards entirely. Every admitted rollout is trainable and every
     action token carries gradient signal, so the full RL path (advantage
     transport, importance ratios, trust region, optimizer, weight update)
     can be exercised regardless of the reward function. Not a real training
     signal — a policy pushed by it drifts monotonically."""
+
+    type: Literal["debug"] = "debug"
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 

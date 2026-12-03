@@ -23,7 +23,7 @@ from modelexpress_rl import (
 )
 from torch import nn
 
-from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,

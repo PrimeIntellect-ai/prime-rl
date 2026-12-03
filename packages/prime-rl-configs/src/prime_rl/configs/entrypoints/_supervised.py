@@ -4,38 +4,39 @@ from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.components.base import ComponentConfig
+from prime_rl.configs.base import (
+    ComponentConfig,
+    EntrypointConfig,
+    Placement,
+    build_component_config,
+    dump_resolved_config,
+)
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
+from prime_rl.configs.blocks.slurm import SlurmConfig
+from prime_rl.configs.blocks.weight_broadcast import (
+    FileSystemWeightBroadcastConfig,
+    NCCLWeightBroadcastSection,
+    weight_broadcast_config,
+)
 from prime_rl.configs.components.engine import (
     EngineConfig,
     reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
-from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, env_worker_pool_config
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, env_worker_pool_config, env_worker_pool_key
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
-from prime_rl.configs.components.supervised_trainer import SupervisedTrainerSection
-from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.entrypoints.inference import ServingSection
-from prime_rl.configs.shared import (
-    BaseMultiNodeDeploymentConfig,
-    BaseSingleNodeDeploymentConfig,
-    FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
-    SlurmConfig,
-    ckpt_output_dir,
-    weight_broadcast_config,
-)
-from prime_rl.utils.config import (
-    build_component_config,
-    dump_resolved_config,
-    env_worker_pool_key,
-    find_package_resource,
-)
+from prime_rl.utils.config import find_package_resource
 
 
-class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+    """Run the trainer, and the inference server of online evals, on one node."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         if self.num_train_gpus > self.gpus_per_node:
@@ -43,14 +44,16 @@ class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
         return self
 
 
-class MultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+class SupervisedMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
+    """Run the trainer, and the inference of online evals, on several nodes as one SLURM job."""
+
     num_infer_nodes: int = Field(0, ge=0)
     """Inference nodes for online evals. These nodes share one SLURM allocation with the
     trainer nodes."""
 
 
 SupervisedDeploymentConfig: TypeAlias = Annotated[
-    SingleNodeDeploymentConfig | MultiNodeDeploymentConfig, Field(discriminator="type")
+    SupervisedSingleNodeDeploymentConfig | SupervisedMultiNodeDeploymentConfig, Field(discriminator="type")
 ]
 
 
@@ -64,7 +67,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     clean: bool = False
     """Delete the run directory (``output_dir / run.name``) before starting training. Required to overwrite a run directory that contains artifacts from a previous run when not resuming."""
 
-    deployment: SupervisedDeploymentConfig = SingleNodeDeploymentConfig()
+    deployment: SupervisedDeploymentConfig = SupervisedSingleNodeDeploymentConfig()
+    """GPU and node placement of the trainer and the online-eval inference."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
