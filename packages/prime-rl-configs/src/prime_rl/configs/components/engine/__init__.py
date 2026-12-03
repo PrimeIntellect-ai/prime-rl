@@ -70,7 +70,7 @@ class EngineSection(BaseConfig):
         if offloads:
             if self.vllm.enable_prefix_caching is False:
                 raise ValueError("KV cache offloading requires inference.vllm.enable_prefix_caching to be true.")
-            if "enable_prefix_caching" not in self.vllm.model_fields_set:
+            if self.vllm.enable_prefix_caching is None:
                 self.vllm.enable_prefix_caching = True
 
         return self
@@ -87,6 +87,17 @@ class EngineSection(BaseConfig):
             )
         if isinstance(self.kv_cache_offload_by_role.get("all"), NativeKVCacheOffloadConfig):
             raise ValueError("HiSparse does not work with native KV cache offload: use Mooncake or no offload.")
+        return self
+
+    @property
+    def expert_parallel_default(self) -> bool:
+        """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
+        return False
+
+    @model_validator(mode="after")
+    def auto_setup_expert_parallel(self):
+        if self.vllm.enable_expert_parallel is None:
+            self.vllm.enable_expert_parallel = self.expert_parallel_default
         return self
 
     @property
@@ -248,7 +259,7 @@ class EngineConfig(EngineSection, ComponentConfig):
 
 def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
     """Serve adapters of the trainer's LoRA ``rank``. An explicit larger ``max_lora_rank`` stays."""
-    if "max_lora_rank" in vllm.model_fields_set and vllm.max_lora_rank is not None:
+    if vllm.max_lora_rank is not None:
         if vllm.max_lora_rank < rank:
             raise ValueError(
                 f"inference.vllm.max_lora_rank ({vllm.max_lora_rank}) is below the trainer's LoRA rank ({rank}). "

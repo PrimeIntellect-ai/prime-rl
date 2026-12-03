@@ -45,13 +45,11 @@ def build_component_config(cls: type[ModelT], section: BaseModel, **wired: Any) 
 
     Takes the section fields that ``cls`` declares: a section can also hold settings of the launch (e.g. an
     inference ``deployment``) that the process does not read. Validates the result like a reload of its JSON,
-    so the component's own validators run. The result keeps the section's record of which fields the user set.
+    so the component's own validators run.
     """
     fields = cls.model_fields.keys()
     values = {key: value for key, value in dump_resolved_config(section).items() if key in fields}
-    config = cls.model_validate({**values, **wired})
-    fields_set = (section.model_fields_set & fields) | wired.keys()
-    return cls.model_construct(_fields_set=fields_set, **dict(config))
+    return cls.model_validate({**values, **wired})
 
 
 def dump_components(config: "EntrypointConfig") -> dict[str, dict]:

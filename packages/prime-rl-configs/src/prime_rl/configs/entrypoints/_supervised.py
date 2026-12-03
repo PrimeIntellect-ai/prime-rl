@@ -80,7 +80,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     @classmethod
     def propagate_model_to_inference(cls, data):
         """Fill ``inference.vllm.model`` and ``tokenizer`` from ``model.name`` and ``tokenizer.name`` before
-        InferenceConfig construction, so its parser auto-resolution sees the right names."""
+        InferenceConfig construction, so its parser auto-resolution sees the right names. An unset tokenizer is the
+        model's, as the trainer resolves it, so a resolved config parses to the same engine."""
         if not isinstance(data, dict):
             return data
         inference = data.get("inference")
@@ -89,11 +90,17 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         vllm = inference.setdefault("vllm", {})
         if not isinstance(vllm, dict):
             return data
-        for section, key in (("model", "model"), ("tokenizer", "tokenizer")):
+
+        def name(section: str) -> str | None:
             config = data.get(section)
-            name = config.get("name") if isinstance(config, dict) else None
-            if name:
-                vllm.setdefault(key, name)
+            return config.get("name") if isinstance(config, dict) else None
+
+        model = name("model")
+        if model:
+            vllm.setdefault("model", model)
+        tokenizer = name("tokenizer") or model or cls.model_fields["model"].default.name
+        if tokenizer:
+            vllm.setdefault("tokenizer", tokenizer)
         return data
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
@@ -345,7 +352,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"eval.client.base_url port ({urlparse(client.base_url).port}) does not match "
                 f"inference.server.port ({self.inference.server.port})."
             )
-        if self.inference.router is not None and "admin_base_url" not in client.model_fields_set:
+        if self.inference.router is not None and client.admin_base_url is None:
             # Admin ops (pause/update_weights/resume) must bypass the router and hit
             # the engine directly.
             client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]

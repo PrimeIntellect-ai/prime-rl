@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, dump_components
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import (
     CostLengthPenaltyConfig,
@@ -2530,14 +2530,6 @@ def test_launchers_give_inference_the_shared_weight_transport(transport):
     assert sft.engine_configs()["engine"].weight_broadcast.type == transport
 
 
-def test_built_inference_keeps_which_fields_the_user_set():
-    """The prefill engine defaults kv_load_failure_policy only when the user left it unset."""
-    config = rl_config(inference={"kv_load_failure_policy": "fail"})
-    built = config.engine_configs()["engine"]
-    assert "kv_load_failure_policy" in built.model_fields_set
-    assert "hisparse" not in built.model_fields_set
-
-
 def test_backend_port_follows_the_server_port_unless_set():
     assert InferenceConfig(server={"port": 9000}).backend_port == 9100
     assert InferenceConfig(server={"port": 9000}, router=None).backend_port == 9100
@@ -2606,6 +2598,42 @@ ENTRYPOINTS = {
 }
 
 
+PD_BIDIRECTIONAL = {
+    "deployment": {
+        "type": "disaggregated",
+        "num_prefill_replicas": 1,
+        "num_decode_replicas": 1,
+        "bidirectional_kv_transfer": {},
+    }
+}
+
+
+@pytest.mark.parametrize("policy", [None, "fail"])
+def test_bidirectional_prefill_recomputes_unless_a_policy_is_set(policy):
+    inference = {**PD_BIDIRECTIONAL, "kv_load_failure_policy": policy}
+    config = rl_config(deployment=MULTI_NODE_RL, inference=inference, slurm={})
+    assert config.engine_configs()["engine-prefill"].kv_load_failure_policy == (policy or "recompute")
+    assert config.engine_configs()["engine-decode"].kv_load_failure_policy == policy
+
+
+ROUND_TRIPS = {
+    **ENTRYPOINTS,
+    "rl-pd-bidirectional": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_BIDIRECTIONAL, slurm={}),
+    "rl-llep": lambda: rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", "llep": {}}}}}),
+    "rl-lora": lambda: rl_config(inference={}, trainer={"model": {"lora": {"rank": 8}}}),
+    "rl-kv-offload": lambda: rl_config(inference={"kv_cache_offload": {"type": "native", "cpu": {"num_bytes": 1000}}}),
+}
+
+
+@pytest.mark.parametrize("name", ROUND_TRIPS)
+def test_resolved_configs_parse_to_the_same_components(name):
+    """A resolved config (``configs/<entrypoint>.json``, or a pod's CLI flags) counts every field as set. Parsing
+    it again must give the components of the first parse, so no default may depend on whether a field was set."""
+    config = ROUND_TRIPS[name]()
+    again = type(config).model_validate(json.loads(json.dumps(dump_resolved_config(config))))
+    assert dump_components(again) == dump_components(config)
+
+
 @pytest.mark.parametrize("build", ENTRYPOINTS.values(), ids=ENTRYPOINTS.keys())
 def test_entrypoints_place_every_component_they_launch(build):
     config = build()
@@ -2661,3 +2689,12 @@ def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
 def write_json(path, data) -> str:
     path.write_text(json.dumps(data))
     return path.as_posix()
+
+
+@pytest.mark.parametrize(
+    ("dispatch", "reserved"),
+    [({}, 16), ({"llep": {}}, 32), ({"llep": {}, "num_reserved_sms": 8}, 8)],
+)
+def test_mega_moe_reserves_more_sms_for_llep_unless_set(dispatch, reserved):
+    config = rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", **dispatch}}}})
+    assert config.trainer.model.moe.dispatch.num_reserved_sms == reserved
