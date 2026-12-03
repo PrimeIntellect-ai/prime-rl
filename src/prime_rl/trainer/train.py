@@ -58,11 +58,11 @@ from prime_rl.trainer.pretrain.data import (
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset, setup_sft_dataset
 from prime_rl.trainer.val import Validation
 from prime_rl.trainer.utils import (
+    BackgroundSystemMetrics,
     GarbageCollection,
     MemoryProfiler,
     broadcast_step_action,
     clip_grad_norm_,
-    get_ckpt_disk_metrics,
     get_peak_memory_across_ranks,
     prepare_gradient_offload,
     print_sample,
@@ -474,6 +474,10 @@ def train(config: SFTConfig | PretrainConfig):
     controller = Controller(requires_step=False)
     control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
     control_server.start()
+    # Every node's first rank reads its memory cgroup, rank 0 logs its node's and the checkpoint disk metrics
+    system_metrics = (
+        BackgroundSystemMetrics(config.run_dir if world.is_master else None) if world.local_rank == 0 else None
+    )
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
@@ -562,6 +566,7 @@ def train(config: SFTConfig | PretrainConfig):
         logger.debug("Optimizer step")
         optimizer.step()
         optimizer.zero_grad()
+        ckpt_manager.prepare_async_save(model, [optimizer], progress)
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -710,10 +715,12 @@ def train(config: SFTConfig | PretrainConfig):
         }
         asyncio.run(monitors.log(time_metrics, step=progress.step))
 
-        # Log disk metrics
-        disk_metrics = get_ckpt_disk_metrics(config.run_dir)
-        disk_metrics["step"] = progress.step
-        asyncio.run(monitors.log(disk_metrics, step=progress.step))
+        # Log disk and memory metrics
+        if system_metrics is not None:
+            polled = system_metrics.poll(progress.step)
+            if world.is_master:
+                polled["step"] = progress.step
+                asyncio.run(monitors.log(polled, step=progress.step))
 
         if result.metrics:
             asyncio.run(monitors.log({**result.metrics, "step": progress.step}, step=progress.step))

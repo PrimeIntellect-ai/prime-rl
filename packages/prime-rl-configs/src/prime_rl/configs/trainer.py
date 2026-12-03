@@ -678,7 +678,11 @@ class CheckpointConfig(BaseCheckpointConfig):
     buffers and returns; a background thread writes the copy while training continues. The buffers are kept for
     the next save, so this costs pinned host memory about the size of the rank's checkpoint shard. Without
     optimizer offload the copy also overlaps the next step, until its optimizer step. A save first waits for the
-    previous write to finish."""
+    previous write to finish. The buffers are allocated right after the first optimizer step."""
+
+    write_sync_mib: int | None = Field(64, ge=1)
+    """MiB written to each checkpoint file between fsyncs; each synced range is then dropped from the page cache. If
+    None, each file is synced (and dropped) once at its end."""
 
 
 class IPOLossConfig(BaseConfig):
