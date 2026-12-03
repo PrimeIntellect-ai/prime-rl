@@ -11,8 +11,6 @@ from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import write_component_configs
 
-BREAKABLE_OFF = "export VLLM_USE_BREAKABLE_CUDAGRAPH=0"
-
 
 def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     deployment = {"type": "disaggregated", "prefill_vllm_overrides": prefill_vllm_overrides}
@@ -22,12 +20,36 @@ def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     return script_path.read_text()
 
 
-def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput(tmp_path):
+def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Path):
+    """``inference.json`` of a multi-node deployment holds only the engine fields, so every node, also the only one,
+    runs it per rank with ``engine``."""
+    config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 1}, slurm={}, output_dir=tmp_path)
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert 'launch_inference_rank "$((BACKEND_PORT + d))"' in script
+    assert "uv run inference" not in script
+
+
+def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput():
     """vLLM cannot capture the DeepEP high-throughput dispatch in a breakable CUDA graph, so prefill turns them off
     for that backend (the default). With another backend it keeps them, and with them its prefill CUDA graphs."""
-    assert BREAKABLE_OFF in _script(tmp_path, {})
-    assert BREAKABLE_OFF in _script(tmp_path, {"all2all_backend": "deepep_high_throughput"})
-    assert BREAKABLE_OFF not in _script(tmp_path, {"all2all_backend": "flashinfer_nvlink_one_sided"})
+
+    def prefill_env(overrides: dict) -> dict[str, str]:
+        deployment = {"type": "disaggregated", "prefill_vllm_overrides": overrides}
+        return InferenceConfig(deployment=deployment, slurm={}).engine_config(role="prefill").env_vars
+
+    assert prefill_env({})["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+    assert prefill_env({"all2all_backend": "deepep_high_throughput"})["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+    assert "VLLM_USE_BREAKABLE_CUDAGRAPH" not in prefill_env({"all2all_backend": "flashinfer_nvlink_one_sided"})
+
+
+def test_pd_ranks_take_their_role_settings_from_the_engine_configs(tmp_path: Path):
+    """``engine-<role>.json`` holds the role's vLLM settings and env vars. The sbatch script adds only what depends
+    on the host, so the two cannot disagree."""
+    script = _script(tmp_path, {"max_num_seqs": 7})
+    for setting in ("all2all_backend", "cudagraph_mode", "max_num_seqs", "VLLM_USE_BREAKABLE_CUDAGRAPH"):
+        assert setting not in script
 
 
 @pytest.mark.parametrize(

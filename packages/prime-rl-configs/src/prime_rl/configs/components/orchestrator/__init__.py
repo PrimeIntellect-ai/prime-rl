@@ -6,17 +6,17 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, default_output_dir
+from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, default_output_dir
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, TokenizerConfig
-from prime_rl.configs.blocks.monitors import MonitorsConfig
+from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
 from prime_rl.utils.diff import Live
@@ -74,6 +74,14 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
+class OrchestratorMonitorsSection(BaseConfig):
+    """The monitor settings that only the orchestrator reads. The ``rl`` run's ``[monitors]`` turns the monitors
+    on and sets what the trainer and the orchestrator share."""
+
+    file: FileMonitorTracesConfig = FileMonitorTracesConfig()
+    """Which episode traces the file monitor writes. It applies while the run's ``monitors.file`` is on."""
+
+
 class OrchestratorSection(BaseConfig):
     """The orchestrator settings that a user writes: the ``[orchestrator]`` block of ``rl``."""
 
@@ -104,23 +112,11 @@ class OrchestratorSection(BaseConfig):
     env_vars: EnvVars = {}
     """Extra environment variables for the orchestrator process(es). Merged on top of the launcher defaults."""
 
-    monitors: MonitorsConfig = MonitorsConfig()
-    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
-
     collect_inference_metrics: bool = True
     """Mirror inference-server metrics to W&B (requires wandb). The ``/metrics`` poll itself always runs — it feeds the concurrency controller."""
 
     inference_metrics_roles: list[Literal["prefill", "decode"]] | None = None
-    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates."""
-
-    ckpt: OrchestratorCheckpointConfig | None = None
-    """Checkpoint configuration."""
-
-    resume: ResumeConfig | None = None
-    """Resume the orchestrator from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints."""
-
-    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
-    """Transport used to ship rollouts from orchestrator to trainer."""
+    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates. If None, ``rl`` derives it from a disaggregated deployment."""
 
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
@@ -140,9 +136,6 @@ class OrchestratorSection(BaseConfig):
     seq_len: int = 2048
     """Training sequence length. Shorter samples are padded; longer samples are truncated."""
 
-    max_steps: int | None = None
-    """Maximum training steps. If None, runs indefinitely."""
-
     max_staleness: Annotated[int, Live()] = Field(8, ge=0)
     """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
 
@@ -159,6 +152,13 @@ class OrchestratorSection(BaseConfig):
     speculative_decoding: SpeculativeDecodingConfig | None = None
     """Draft model served by the policy engines. Auto-filled by the ``rl`` entrypoint from the inference
     servers' speculative config; set it for standalone orchestrator runs that should swap drafts."""
+
+    ckpt: OrchestratorCheckpointSection | None = None
+    """The checkpoint settings that only the orchestrator reads. They need the run's ``[ckpt]``, which turns
+    checkpointing on and sets what the trainer and the orchestrator share."""
+
+    monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
+    """The monitor settings that only the orchestrator reads."""
 
     def dynamo_sampling_conflict(self) -> str | None:
         """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects
@@ -190,16 +190,6 @@ class OrchestratorSection(BaseConfig):
             self.tokenizer.name = self.model.name
         if self.tokenizer.trust_remote_code is None:
             self.tokenizer.trust_remote_code = self.model.trust_remote_code
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_prime_monitor_name(self):
-        """Default ``monitors.prime.name`` to the W&B run name when monitoring
-        is enabled and the user hasn't named the platform run explicitly."""
-        if self.monitors.prime is None or self.monitors.prime.name is not None:
-            return self
-        if self.monitors.wandb is not None and self.monitors.wandb.name:
-            self.monitors.prime.name = self.monitors.wandb.name
         return self
 
     @model_validator(mode="after")
@@ -256,7 +246,7 @@ class OrchestratorSection(BaseConfig):
             )
             self.update_policy_samplings(
                 lambda sampling: (
-                    sampling.model_copy(update={"top_k": TRAIN_TOP_K_DEFAULT})
+                    copy_validated(sampling, top_k=TRAIN_TOP_K_DEFAULT)
                     if sampling.truncates_distribution() and sampling.top_k is None
                     else sampling
                 )
@@ -276,7 +266,7 @@ class OrchestratorSection(BaseConfig):
         """Replace each of ``policy_samplings`` with ``update(sampling)``. The group's sampling is
         a frozen field, so its config is copied rather than assigned."""
         if not self.train.source:
-            self.train = self.train.model_copy(update={"sampling": update(self.train.sampling)})
+            self.train = copy_validated(self.train, sampling=update(self.train.sampling))
         for env in self.train.source:
             if env.algo.rollout_model == "policy":
                 env.sampling = update(env.sampling)
@@ -380,7 +370,23 @@ class OrchestratorSection(BaseConfig):
 
 
 class OrchestratorConfig(OrchestratorSection, ComponentConfig):
-    """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``."""
+    """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``:
+    the run-level settings of ``rl`` and the wiring to the other components."""
+
+    monitors: MonitorsConfig = MonitorsConfig()
+    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
+
+    ckpt: OrchestratorCheckpointConfig | None = None
+    """Checkpoint configuration."""
+
+    resume: ResumeConfig | None = None
+    """Resume the orchestrator from a checkpoint. None starts from scratch; an empty block resumes from the latest checkpoint, ``resume.step`` from that step, ``resume.dir`` from an external checkpoint step directory. Without ``ckpt`` the run loads but saves no new checkpoints."""
+
+    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
+    """Transport used to ship rollouts from orchestrator to trainer."""
+
+    max_steps: int | None = None
+    """Maximum training steps. If None, runs indefinitely."""
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
     """Transport used to receive updated weights from the trainer."""
@@ -394,3 +400,13 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     least loaded first. None means one pool publishing to ``<name>.address``. Set by the
     ``rl`` launcher: multi-node runs start one replica per inference node, so pool
     memory spreads over all of them."""
+
+    @model_validator(mode="after")
+    def auto_setup_prime_monitor_name(self):
+        """Default ``monitors.prime.name`` to the W&B run name when monitoring
+        is enabled and the user hasn't named the platform run explicitly."""
+        if self.monitors.prime is None or self.monitors.prime.name is not None:
+            return self
+        if self.monitors.wandb is not None and self.monitors.wandb.name:
+            self.monitors.prime.name = self.monitors.wandb.name
+        return self

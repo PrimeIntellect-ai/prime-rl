@@ -28,8 +28,8 @@ class WandbMonitorConfig(BaseConfig):
     """Run W&B in offline mode."""
 
 
-class FileMonitorConfig(BaseConfig):
-    """Log metrics and episode traces to files in the run's output directory."""
+class FileMonitorStorageConfig(BaseConfig):
+    """How the file monitor stores metrics and trace streams in the run's output directory."""
 
     path: Path = Path("metrics.jsonl")
     """Path of the metrics JSONL file, relative to the file monitor's directory under the
@@ -49,6 +49,10 @@ class FileMonitorConfig(BaseConfig):
     trace and annotation records; ``None`` keeps every digit. Training reads the wire,
     not the records, so this only trades record size against overlay precision."""
 
+
+class FileMonitorTracesConfig(BaseConfig):
+    """Which episode traces the file monitor writes. Only a process that logs episodes reads these."""
+
     live: bool = True
     """Write in-flight traces under ``traces/live/`` for the dashboard's live view: one file
     per trace, appended as each turn streams, plus a placeholder per dispatched episode. Off,
@@ -62,6 +66,10 @@ class FileMonitorConfig(BaseConfig):
     id, so every written group is complete. Eval episodes and metrics are always written.
     Annotations from a process that logs no episodes (the trainer's ``annotations``) are
     not sampled. Lower it to cut the run directory's write load on a busy run."""
+
+
+class FileMonitorConfig(FileMonitorTracesConfig, FileMonitorStorageConfig):
+    """Log metrics and episode traces to files in the run's output directory."""
 
 
 class PrimeMonitorConfig(BaseConfig):

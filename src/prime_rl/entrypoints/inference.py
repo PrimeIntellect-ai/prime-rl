@@ -1,14 +1,11 @@
-import json
 import os
 import signal
 import subprocess
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any
 
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.components.router import router_command
-from prime_rl.configs.components.engine.deployment import prefill_uses_deepep_high_throughput
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
@@ -35,17 +32,6 @@ from prime_rl.utils.process import (
 INFERENCE_CONFIG = "inference.json"
 ENGINE_CONFIG = "engine.json"
 INFERENCE_SBATCH = "inference.sbatch"
-
-
-def vllm_overrides_fragment(overrides: dict[str, Any]) -> str:
-    """Render per-role vLLM overrides as a JSON fragment for the ROLE_EXTRA bash string.
-
-    Returns a leading-comma fragment with quotes escaped for the double-quoted assignment
-    (e.g. `, \\"max_num_seqs\\": 256`), or an empty string when there are no overrides.
-    """
-    if not overrides:
-        return ""
-    return ", " + json.dumps(overrides)[1:-1].replace('"', '\\"')
 
 
 def mooncake_offloads(config: InferenceSection | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
@@ -83,9 +69,10 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         is_disaggregated=is_disaggregated,
         mooncake_offloads=mooncake_offloads(config),
         inference_env_vars={**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars},
+        is_multi_node=config.deployment.type == "multi_node",
     )
 
-    is_multi_node = config.deployment.type == "multi_node"
+    is_multi_node = template_vars["is_multi_node"]
 
     if is_disaggregated:
         template_vars.update(
@@ -99,13 +86,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             decode_port=config.deployment.decode_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
             use_deep_gemm=config.use_deep_gemm,
-            prefill_env_vars=config.deployment.prefill_env_vars,
-            decode_env_vars=config.deployment.decode_env_vars,
-            prefill_vllm_extra_json=vllm_overrides_fragment(config.deployment.prefill_vllm_overrides),
-            prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(
-                config.deployment.prefill_vllm_overrides
-            ),
-            decode_vllm_extra_json=vllm_overrides_fragment(config.deployment.decode_vllm_overrides),
             nixl_nic_affinity=config.deployment.nixl_nic_affinity,
         )
     elif is_multi_node:

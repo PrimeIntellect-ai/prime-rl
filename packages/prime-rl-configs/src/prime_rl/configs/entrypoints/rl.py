@@ -11,12 +11,15 @@ from prime_rl.configs.base import (
     EntrypointConfig,
     Placement,
     build_component_config,
+    copy_validated,
     default_output_dir,
+    dump_resolved_config,
 )
-from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
-from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -28,7 +31,6 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
-    reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -40,10 +42,11 @@ from prime_rl.configs.components.env_worker_pool import (
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
-from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
@@ -126,30 +129,6 @@ def propagate_shared_fields(data: Any) -> Any:
         "inference.log.json_logging",
     )
 
-    # [ckpt] leaves. (Bare empty ``[ckpt]`` block enablement is at the end.)
-    for leaf in ("output_dir", "interval", "keep_last", "keep_interval"):
-        propagate(f"ckpt.{leaf}", f"trainer.ckpt.{leaf}", f"orchestrator.ckpt.{leaf}")
-    propagate("ckpt.rollouts", "orchestrator.ckpt.rollouts")
-    propagate("ckpt.rollouts_save_timeout", "orchestrator.ckpt.rollouts_save_timeout")
-    propagate("ckpt.async_save", "trainer.ckpt.async_save")
-    propagate("ckpt.remote", "trainer.ckpt.remote")
-
-    # [monitors.wandb] leaves. (Bare empty ``[monitors.wandb]`` block enablement is at the end.)
-    # ``monitors.wandb.name`` flows verbatim to both sub-configs: the rl entrypoint
-    # always runs W&B in shared mode, so both log to one run.
-    for leaf in ("project", "entity", "name", "group", "tags"):
-        propagate(
-            f"monitors.wandb.{leaf}",
-            f"trainer.monitors.wandb.{leaf}",
-            f"orchestrator.monitors.wandb.{leaf}",
-        )
-
-    # [monitors.file] leaf. (Bare empty ``[monitors.file]`` block enablement is at the end.)
-    propagate("monitors.file.path", "trainer.monitors.file.path", "orchestrator.monitors.file.path")
-
-    # [monitors.prime] leaf.
-    propagate("monitors.prime.name", "trainer.monitors.prime.name", "orchestrator.monitors.prime.name")
-
     # [tokenizer]. ``name`` also flows to ``inference.vllm`` (vLLM's ``--tokenizer``, which also picks its "auto"
     # parsers) and ``chat_template`` too (vLLM's ``--chat-template``); ``trust_remote_code`` can legitimately differ
     # between sub-configs (auto-derived from model names, which may differ for FP8-quantized inference variants).
@@ -166,13 +145,6 @@ def propagate_shared_fields(data: Any) -> Any:
         "inference.vllm.chat_template",
     )
 
-    propagate("resume", "trainer.resume", "orchestrator.resume")
-
-    # [rollout_transport] → both sub-configs (host is launcher-injected for zmq multi-node).
-    propagate("rollout_transport", "trainer.rollout_transport", "orchestrator.rollout_transport")
-
-    # Top-level scalars.
-    propagate("max_steps", "trainer.max_steps", "orchestrator.max_steps")
     propagate("seq_len", "trainer.model.seq_len", "orchestrator.seq_len")
 
     # [deployment] gpus_per_node → inference: the nested inference deployment sizes its
@@ -190,32 +162,6 @@ def propagate_shared_fields(data: Any) -> Any:
     trainer_chat_template = get("trainer.tokenizer.chat_template")
     if trainer_chat_template is not None:
         fill("inference.vllm.chat_template", trainer_chat_template)
-
-    # Bare ``[ckpt]`` / ``[monitors.wandb]`` block: presence-only signal that
-    # enables the section with defaults on both sub-configs. Necessary because
-    # ``trainer.ckpt`` / ``orchestrator.ckpt`` are Optional[None] by default —
-    # without this an empty shared block would be a no-op. Leaf-level conflicts
-    # (e.g. shared ``ckpt.interval`` vs ``trainer.ckpt.interval``) are already
-    # caught above; the bare block is exempt because ``[ckpt]`` +
-    # ``[trainer.ckpt] skip_optimizer = true`` is a legitimate "enable + customise
-    # per side" pattern. CLI ``--no-ckpt`` / ``--no-monitors.wandb`` land as the
-    # *string* ``"None"`` until ``BaseConfig``'s parent-class validator converts
-    # it, which happens after this one — the disable must propagate too, since
-    # the monitor sub-configs default to enabled.
-    presence_targets = {
-        "ckpt": ("trainer", "orchestrator"),
-        "monitors.wandb": ("trainer", "orchestrator"),
-        "monitors.file": ("trainer", "orchestrator"),
-        "monitors.prime": ("trainer", "orchestrator"),
-    }
-    for key, targets in presence_targets.items():
-        value = get(key)
-        if isinstance(value, dict):
-            for target in targets:
-                fill(f"{target}.{key}", {})
-        elif value == "None":
-            for target in targets:
-                fill(f"{target}.{key}", "None")
 
     if conflicts:
         lines = [
@@ -240,64 +186,17 @@ class SharedLogConfig(BaseConfig):
     """Emit newline-delimited JSON logs for aggregation (Loki, Grafana, etc.). Propagated to trainer, orchestrator, and inference."""
 
 
-class SharedWandbConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared W&B config. Trainer and orchestrator log to one W&B run."""
-
-    project: str | None = "prime-rl"
-    """W&B project."""
-
-    entity: str | None = None
-    """W&B entity."""
-
-    name: str | None = None
-    """W&B run name. Inherits ``run.name`` when unset."""
-
-    group: str | None = None
-    """W&B group."""
-
-    tags: list[str] | None = None
-    """W&B tags attached to the run."""
+class RLCheckpointConfig(BaseCheckpointConfig):
+    """Checkpointing of an ``rl`` run. The trainer and the orchestrator save each step to one directory with one
+    retention policy. The settings that only one of them reads go in ``[trainer.ckpt]`` and ``[orchestrator.ckpt]``."""
 
 
-class SharedMonitorsConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared monitor configs, propagated to trainer and orchestrator."""
+class RLMonitorsConfig(MonitorsConfig):
+    """The monitors of an ``rl`` run: the trainer and the orchestrator log to one run per monitor. The trace options
+    of the file monitor go in ``[orchestrator.monitors.file]``, as only the orchestrator logs episodes."""
 
-    wandb: SharedWandbConfig | None = None
-    """Shared W&B config. Propagated to trainer and orchestrator."""
-
-    file: FileMonitorConfig | None = None
-    """Shared local JSONL metric sink. If set, enables ``<output_dir>/monitors/file/metrics.jsonl`` on both trainer and orchestrator."""
-
-    prime: PrimeMonitorConfig | None = None
-    """Shared Prime platform monitor. Propagated to trainer and orchestrator, which log to one Prime run."""
-
-
-class SharedCheckpointConfig(BaseConfig):
-    """The ``rl`` entrypoint's shared checkpoint config, propagated to trainer and orchestrator."""
-
-    output_dir: Path | None = None
-    """Override directory for checkpoints and weights. When set, checkpoints and weight snapshots are written here instead of under the trainer ``output_dir``."""
-
-    interval: int | None = None
-    """Interval at which to save checkpoints."""
-
-    keep_last: int | None = Field(None, ge=1)
-    """Keep at most this many recent step checkpoints on disk. If None, never clean old checkpoints based on recency."""
-
-    keep_interval: int | None = Field(None, ge=1)
-    """Keep checkpoints at every N steps permanently (e.g. ``keep_interval=100`` keeps step 100, 200, ...). If None, no interval-based keeping."""
-
-    rollouts: bool = False
-    """Also checkpoint the orchestrator's finished but unshipped episodes and its running rollouts, so a resumed run continues them (``orchestrator.ckpt.rollouts``)."""
-
-    rollouts_save_timeout: int = Field(120, ge=1)
-    """Seconds each running rollout gets to take its memory checkpoint at a rollout checkpoint (``orchestrator.ckpt.rollouts_save_timeout``)."""
-
-    async_save: bool | None = None
-    """Write trainer checkpoints in the background (see ``trainer.ckpt.async_save``). If None, uses the trainer's default."""
-
-    remote: RemoteCheckpointConfig | None = None
-    """Mirror the trainer checkpoints to an object store (see ``trainer.ckpt.remote``)."""
+    file: FileMonitorStorageConfig | None = FileMonitorStorageConfig()
+    """Log metrics and episode traces to the run's output directory. Disable with ``--no-monitors.file``."""
 
 
 class SharedModelConfig(BaseConfig):
@@ -353,6 +252,35 @@ RLDeploymentConfig: TypeAlias = Annotated[
 ]
 
 
+def validate_nvfp4_engines(compute: NVFP4MoEComputeConfig, engines: dict[str, EngineConfig]) -> None:
+    """NVFP4 trainer experts reproduce vLLM's online ``nvfp4_per_token`` experts on the FlashInfer TRT-LLM backend
+    (vLLM's other backends round differently), so every engine must run them, with the trainer's FlashInfer
+    quantizer settings."""
+    for name, engine in engines.items():
+        vllm = engine.vllm
+        quantization, quantization_config, moe_backend = vllm.quantization, vllm.quantization_config, vllm.moe_backend
+        if (
+            quantization != "online"
+            or (quantization_config or {}).get("moe") != "nvfp4_per_token"
+            or moe_backend != "flashinfer_trtllm"
+        ):
+            raise ValueError(
+                "trainer.model.moe.compute.type = 'nvfp4' needs engines on vLLM's online nvfp4_per_token experts "
+                f"with moe_backend = 'flashinfer_trtllm', but the {name} config runs quantization = "
+                f"{quantization!r}, quantization_config = {quantization_config!r}, moe_backend = {moe_backend!r}."
+            )
+        disagreeing = {
+            key: engine.env_vars.get(key)
+            for key, value in compute.flashinfer_env.items()
+            if engine.env_vars.get(key) != value
+        }
+        if disagreeing:
+            raise ValueError(
+                f"The {name} config's {disagreeing} disagree with the trainer's NVFP4 experts "
+                f"({compute.flashinfer_env}); set them through trainer.model.moe.compute."
+            )
+
+
 class RLConfig(EntrypointConfig):
     """Reinforcement learning: the trainer, the orchestrator, and an optional launcher-managed inference
     server."""
@@ -400,9 +328,94 @@ class RLConfig(EntrypointConfig):
         if self.deployment.type == "multi_node":
             # The launchers start gpus_per_node / tp servers per node, each sharded over tp GPUs.
             return self.deployment.total_infer_nodes * self.deployment.gpus_per_node
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return 1
-        return self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size
+        return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
+
+    @property
+    def score_centering(self) -> bool:
+        loss = self.trainer.loss
+        return loss.type == "icepop" and loss.score_centering
+
+    def score_centering_logprobs(self, sampling: TrainSamplingConfig) -> int:
+        """The sampler logprobs that score centering reads. A replayed support comes back whole with its sampler
+        logprobs, whatever the count."""
+        return 1 if sampling.truncates_distribution() else self.trainer.loss.score_centering_topk
+
+    @property
+    def captures_sampling_masks(self) -> bool:
+        """Truncated train sampling needs the engines to return the sampling masks that the trainer replays.
+        Recorded sampler logprobs, which score centering requests, are captured next to them."""
+        return self.score_centering or any(
+            sampling.truncates_distribution() or sampling.logprobs for sampling in self.orchestrator.policy_samplings
+        )
+
+    @property
+    def launch_draft(self) -> str | None:
+        """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
+        dynamo = self.orchestrator.model.client.dynamo
+        if self.inference is None or (dynamo is not None and dynamo.enabled):
+            return None
+        return (self.inference.vllm.speculative_config or {}).get("model")
+
+    def resolved_inference(self) -> InferenceSection | None:
+        """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init, LoRA,
+        router replay and NVFP4 experts, the orchestrator's sampling, and the engine layout of the deployment."""
+        if self.inference is None:
+            return None
+        inference = self.inference.model_copy(deep=True)
+        vllm = inference.vllm
+        # A scratch init reaches the engines with the trainer's startup broadcast.
+        setup_dummy_load(inference, self.trainer.model.init.type == "scratch")
+        if self.trainer.model.lora is not None:
+            vllm.enable_lora = True
+            set_max_lora_rank(vllm, self.trainer.model.lora.rank)
+        if self.trainer.enable_router_replay:
+            vllm.enable_return_routed_experts = True
+        compute = self.trainer.model.moe.compute
+        if isinstance(compute, NVFP4MoEComputeConfig):
+            if vllm.moe_backend is None:
+                vllm.moe_backend = "flashinfer_trtllm"
+            for name, value in compute.flashinfer_env.items():
+                inference.env_vars.setdefault(name, value)
+        if self.captures_sampling_masks:
+            inference.enable_return_sampling_mask = True
+        inference = copy_validated(inference)
+        # On a single node, one engine fills the inference GPUs. On several nodes, an expert-parallel engine spans
+        # the inference nodes of a replica, and otherwise each node runs an engine of its own. A disaggregated
+        # deployment sizes its role engines itself.
+        if inference.deployment.type == "disaggregated":
+            return inference
+        if self.deployment.type == "single_node":
+            inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
+        elif inference.vllm.enable_expert_parallel:
+            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.deployment.infer_nodes_per_replica)
+        else:
+            inference.fit_engines(self.deployment.gpus_per_node)
+        return inference
+
+    def _run_fields(self) -> dict[str, Any]:
+        """The run-level settings that the trainer and the orchestrator both read."""
+        return {
+            "max_steps": self.max_steps,
+            "resume": self.resume,
+            "rollout_transport": self.rollout_transport,
+            "monitors": self.monitors,
+        }
+
+    def _component_ckpt(self, cls: type[BaseCheckpointConfig], section: BaseConfig | None) -> Any:
+        """A component's checkpointing: the run's ``[ckpt]`` plus the settings that only the component reads."""
+        if self.ckpt is None:
+            return None
+        return build_component_config(cls, self.ckpt, **(dump_resolved_config(section) if section else {}))
+
+    def _orchestrator_monitors(self) -> dict[str, Any]:
+        """The run's monitors plus the trace options that only the orchestrator reads."""
+        monitors = dump_resolved_config(self.monitors)
+        if monitors["file"] is not None:
+            monitors["file"] |= dump_resolved_config(self.orchestrator.monitors.file)
+        return monitors
 
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
@@ -411,15 +424,51 @@ class RLConfig(EntrypointConfig):
         return build_component_config(
             TrainerConfig,
             self.trainer,
+            **self._run_fields(),
+            ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
-        """The orchestrator process's config: ``[orchestrator]`` plus the fields the launcher fills."""
+        """The orchestrator process's config: ``[orchestrator]`` plus the fields the launcher fills and the settings
+        that the rest of the run implies."""
+        orchestrator = self.orchestrator.model_copy(deep=True)
+        if self.launch_draft is not None and orchestrator.speculative_decoding is None:
+            orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=self.launch_draft)
+        if self.score_centering:
+            orchestrator.update_policy_samplings(
+                lambda sampling: copy_validated(
+                    sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
+                )
+            )
+        inference = self.inference
+        if inference is not None:
+            client = orchestrator.model.client
+            host = inference.server.host or "localhost"
+            # Policy-sourced algorithms keep the client default, which is the router at inference.server.port = 8000.
+            if not orchestrator.any_policy_sourced and has_default_base_url(client):
+                client.base_url = f"http://{host}:{inference.server.port}/v1"
+            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
+            # ADMIN_URLS from the sbatch.
+            if self.deployment.type == "single_node" and inference.router is not None and client.admin_base_url is None:
+                client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
+            pd = inference.deployment
+            if (
+                self.deployment.type == "multi_node"
+                and pd.type == "disaggregated"
+                and orchestrator.inference_metrics_roles is None
+            ):
+                # External-LB: one admin client per DP rank, so roles expand per rank (stride = dp_local =
+                # gpus_per_node / tp). ADMIN_URLS lists all prefill ranks, then all decode ranks, per replica.
+                stride = self.deployment.gpus_per_node // inference.vllm.tensor_parallel_size
+                roles = ["prefill"] * (pd.num_prefill_nodes * stride) + ["decode"] * (pd.num_decode_nodes * stride)
+                orchestrator.inference_metrics_roles = roles * self.deployment.num_infer_replicas
         return build_component_config(
             OrchestratorConfig,
-            self.orchestrator,
+            orchestrator,
+            **(self._run_fields() | {"monitors": self._orchestrator_monitors()}),
+            ckpt=self._component_ckpt(OrchestratorCheckpointConfig, self.orchestrator.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
             env_worker_pool_replicas=self.env_worker_pool_replicas,
@@ -427,24 +476,23 @@ class RLConfig(EntrypointConfig):
 
     def engine_configs(self) -> dict[str, EngineConfig]:
         """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return {}
-        engines = self.inference.engine_configs(self.weight_broadcast.type)
-        for engine in engines.values():
-            # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-            engine.server.require_admin_token = True
-        return engines
+        # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
+        return inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return None
-        return self.inference.router_config(local=self.deployment.type == "single_node")
+        return inference.router_config(local=self.deployment.type == "single_node")
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
-        retain = self.rollout_transport is not None and self.rollout_transport.retain
-        save_dir = ckpt_output_dir(self.run_dir, self.orchestrator.ckpt)
+        retain = self.rollout_transport.retain
+        save_dir = ckpt_output_dir(self.run_dir, self.ckpt)
         return {
             env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
                 source,
@@ -503,8 +551,8 @@ class RLConfig(EntrypointConfig):
         return placement
 
     def _resolve_run_name(self) -> None:
-        """Fill the auto-generated run name and directory (idempotent — called by every
-        validator that reads them, so it does not depend on validator ordering)."""
+        """Fill the auto-generated run name and directory. Every validator that reads them calls it first, so the
+        result does not depend on the order of the validators."""
         if self.run.name is None:
             envs = "+".join(dict.fromkeys(source.resolved_name for source in self.orchestrator.train.source))
             model = self.trainer.model.name.split("/")[-1]
@@ -517,14 +565,14 @@ class RLConfig(EntrypointConfig):
     log: SharedLogConfig = SharedLogConfig()
     """Shared log config. Propagated to trainer, orchestrator, and inference."""
 
-    ckpt: SharedCheckpointConfig | None = None
-    """Shared checkpoint config. If None, falls back to the sub-config checkpoint settings."""
+    ckpt: RLCheckpointConfig | None = None
+    """Checkpointing of the trainer and the orchestrator. If None, the run saves no checkpoints."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. If None, does not resume."""
 
-    monitors: SharedMonitorsConfig = SharedMonitorsConfig()
-    """Shared monitor configs (``monitors.wandb``, ``monitors.file``, ``monitors.prime``). Propagated to trainer and orchestrator."""
+    monitors: RLMonitorsConfig = RLMonitorsConfig()
+    """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``). The trainer and the orchestrator log to one run per monitor."""
 
     model: SharedModelConfig | None = None
     """Shared model config. If None, falls back to the sub-config model settings."""
@@ -533,17 +581,18 @@ class RLConfig(EntrypointConfig):
     """Shared tokenizer config. Propagated to trainer, orchestrator, and inference. If None, each component uses its own tokenizer config (defaulting to model name)."""
 
     max_steps: int | None = None
-    """Shared maximum training steps. If None, falls back to the sub-config ``max_steps``."""
+    """Maximum training steps of the trainer and the orchestrator. If None, the run does not stop on its own."""
 
     seq_len: int | None = None
     """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses NCCL with launcher-managed inference, else the filesystem."""
+    uses NCCL with launcher-managed inference, and the filesystem without it, with LoRA, or with
+    ``rollout_transport.retain``."""
 
-    rollout_transport: ZMQTransportConfig | None = None
-    """How the orchestrator sends rollouts to the trainer. Propagated to both."""
+    rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
+    """How the orchestrator sends rollouts to the trainer."""
 
     deployment: RLDeploymentConfig = RLSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and inference."""
@@ -559,17 +608,10 @@ class RLConfig(EntrypointConfig):
     """Only validate and dump resolved configs, then exit early."""
 
     @model_validator(mode="after")
-    def auto_setup_draft_swaps(self):
+    def validate_draft_swaps(self):
         """The orchestrator swaps drafts on the engines, starting from the draft they launch with."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
-            return self
-        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
-        if draft is None:
-            return self
-        if self.orchestrator.speculative_decoding is None:
-            self.orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=draft)
-        elif self.orchestrator.speculative_decoding.draft != Path(draft):
+        speculative = self.orchestrator.speculative_decoding
+        if self.launch_draft is not None and speculative is not None and speculative.draft != Path(self.launch_draft):
             raise ValueError(
                 "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
                 "change it live with update_config"
@@ -637,30 +679,39 @@ class RLConfig(EntrypointConfig):
         return propagate_shared_fields(data)
 
     @model_validator(mode="after")
-    def auto_setup_run_name(self):
-        self._resolve_run_name()
+    def validate_wandb_online(self):
+        """The trainer and the orchestrator log to one shared W&B run, which needs the W&B server."""
+        if self.monitors.wandb is not None and self.monitors.wandb.offline:
+            raise ValueError("rl logs to one shared W&B run, which cannot run offline: unset monitors.wandb.offline.")
         return self
 
     @model_validator(mode="after")
     def auto_setup_run_identity(self):
         """Default the W&B and Prime platform run names to ``run.name``.
 
-        Explicit names always win: only unset names inherit. Runs after the
-        orchestrator's own ``auto_setup_prime_monitor_name``, so an explicitly
-        set W&B name still takes precedence for the platform run name. The run
-        identity itself is runtime-only ($PRL_RUN_ID / $PRL_RUN_NAME, set by the
-        ``rl`` entrypoint), never sub-config.
+        Explicit names always win: only unset names inherit, and an explicit W&B
+        name also names the platform run. The run identity itself is runtime-only
+        ($PRL_RUN_ID / $PRL_RUN_NAME, set by the ``rl`` entrypoint), never sub-config.
         """
         self._resolve_run_name()
-        for wandb in (self.monitors.wandb, self.trainer.monitors.wandb, self.orchestrator.monitors.wandb):
-            if wandb is not None and wandb.name is None:
-                wandb.name = self.run.name
-        for prime in (self.monitors.prime, self.trainer.monitors.prime, self.orchestrator.monitors.prime):
-            if prime is not None and prime.name is None:
-                prime.name = self.run.name
+        wandb, prime = self.monitors.wandb, self.monitors.prime
+        if prime is not None and prime.name is None:
+            prime.name = (wandb.name if wandb is not None else None) or self.run.name
+        if wandb is not None and wandb.name is None:
+            wandb.name = self.run.name
         return self
 
     ### Validate shared configs (after sub-config construction)
+
+    @model_validator(mode="after")
+    def validate_component_ckpt(self):
+        """The trainer and the orchestrator checkpoint each step together, so a component's checkpoint settings
+        need the run's ``[ckpt]``."""
+        if self.ckpt is None:
+            for name in ("trainer", "orchestrator"):
+                if getattr(self, name).ckpt is not None:
+                    raise ValueError(f"[{name}.ckpt] needs [ckpt], which turns checkpointing on for the whole run.")
+        return self
 
     @model_validator(mode="after")
     def validate_shared_configs(self):
@@ -672,16 +723,6 @@ class RLConfig(EntrypointConfig):
             if len({repr(v) for v in values.values()}) > 1:
                 found = ", ".join(f"{path}={value!r}" for path, value in values.items())
                 raise ValueError(f"{name} must match across components ({found}). Set the shared [{name}] instead.")
-
-        # The components log to one run per monitor, so a monitor is on in all or none.
-        for name in ("wandb", "file", "prime"):
-            require_equal(
-                f"monitors.{name}",
-                {
-                    f"{component}.monitors.{name}": getattr(config.monitors, name) is not None
-                    for component, config in (("trainer", trainer), ("orchestrator", orchestrator))
-                },
-            )
 
         if inference is not None:
             require_equal(
@@ -710,46 +751,11 @@ class RLConfig(EntrypointConfig):
         if inference is not None:
             chat_templates["inference.vllm.chat_template"] = inference.vllm.chat_template
         require_equal("tokenizer.chat_template", chat_templates)
-        require_equal(
-            "max_steps", {"trainer.max_steps": trainer.max_steps, "orchestrator.max_steps": orchestrator.max_steps}
-        )
-        require_equal("resume", {"trainer.resume": trainer.resume, "orchestrator.resume": orchestrator.resume})
         if trainer.model.seq_len < orchestrator.seq_len:
             raise ValueError(
                 f"trainer.model.seq_len ({trainer.model.seq_len}) must be >= orchestrator.seq_len "
                 f"({orchestrator.seq_len}) so the trainer can handle every sequence the orchestrator produces."
             )
-        if (trainer.ckpt is None) != (orchestrator.ckpt is None):
-            raise ValueError(
-                "Checkpointing must be configured on both trainer and orchestrator. Use the shared [ckpt]."
-            )
-        if trainer.ckpt and orchestrator.ckpt:
-            # Both halves of a step share one directory and one retention policy.
-            for leaf in ("output_dir", "interval", "keep_last", "keep_interval"):
-                require_equal(
-                    f"ckpt.{leaf}",
-                    {
-                        f"trainer.ckpt.{leaf}": getattr(trainer.ckpt, leaf),
-                        f"orchestrator.ckpt.{leaf}": getattr(orchestrator.ckpt, leaf),
-                    },
-                )
-        trainer_wandb, orchestrator_wandb = trainer.monitors.wandb, orchestrator.monitors.wandb
-        if trainer_wandb and orchestrator_wandb:
-            require_equal(
-                "monitors.wandb.project",
-                {
-                    "trainer.monitors.wandb.project": trainer_wandb.project,
-                    "orchestrator.monitors.wandb.project": orchestrator_wandb.project,
-                },
-            )
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_dummy_load(self):
-        """A scratch init reaches inference with the trainer's startup broadcast, so vLLM loads no weights unless
-        ``inference.vllm.load_format`` is set."""
-        if self.inference is not None:
-            setup_dummy_load(self.inference, self.trainer.model.init.type == "scratch")
         return self
 
     @model_validator(mode="after")
@@ -761,7 +767,7 @@ class RLConfig(EntrypointConfig):
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
         trainer cannot rejoin an in-memory transfer group).
         """
-        retain = self.trainer.rollout_transport.retain
+        retain = self.rollout_transport.retain
         if self.weight_broadcast is None:
             if self.trainer.model.lora is not None or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
@@ -792,124 +798,28 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_rollout_transport(self):
-        """Resolve the shared ``rollout_transport`` from the sub-configs so the launcher can
-        read ``retain`` from it (mirrors ``auto_setup_weight_broadcast``).
-
-        ``rollout_transport`` may be set either as the shared block (propagated down to both
-        sub-configs by ``propagate_shared_fields``) or directly on
-        ``trainer.rollout_transport`` / ``orchestrator.rollout_transport`` (the documented
-        fallback). Either way the shared field must reflect the resolved per-component
-        transport.
-        """
-        if self.trainer.rollout_transport.retain != self.orchestrator.rollout_transport.retain:
-            raise ValueError(
-                "trainer.rollout_transport.retain != orchestrator.rollout_transport.retain; set the "
-                "shared [rollout_transport] instead."
-            )
-        if self.rollout_transport is None:
-            self.rollout_transport = self.trainer.rollout_transport
-        return self
-
-    @model_validator(mode="after")
     def validate_eplb(self):
         if self.inference is not None and self.inference.vllm.enable_eplb:
             raise ValueError("inference.vllm.enable_eplb is not supported with RL weight updates.")
         return self
 
     @model_validator(mode="after")
-    def auto_setup_lora(self):
-        if self.trainer.model.lora is not None:
-            if self.inference is not None:
-                self.inference.vllm.enable_lora = True
-                set_max_lora_rank(self.inference.vllm, self.trainer.model.lora.rank)
-            else:
-                warnings.warn(
-                    "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
-                    "make sure to set --enable_lora and --max-lora-rank.",
-                    stacklevel=2,
-                )
-
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_router_replay(self):
-        if self.trainer.enable_router_replay:
-            if self.inference is not None:
-                if self.inference.vllm.enable_return_routed_experts is False:
-                    warnings.warn(
-                        "Router replay is enabled, but inference.vllm.enable_return_routed_experts is False. Setting to True.",
-                        stacklevel=2,
-                    )
-                self.inference.vllm.enable_return_routed_experts = True
-            else:
-                warnings.warn(
-                    "Router replay is enabled, but inference is not configured. When manually starting the inference server, make sure to pass `--enable-return-routed-experts` to the vLLM server.",
-                    stacklevel=2,
-                )
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_nvfp4_experts(self):
-        """NVFP4 trainer experts reproduce vLLM's online ``nvfp4_per_token`` experts on the FlashInfer TRT-LLM backend
-        (vLLM's other backends round differently), so every engine must run them, with the trainer's FlashInfer
-        quantizer settings. Disaggregated roles can override both, so each role is checked."""
-        compute = self.trainer.model.moe.compute
-        if not isinstance(compute, NVFP4MoEComputeConfig) or self.inference is None:
-            return self
-        vllm = self.inference.vllm
-        if getattr(vllm, "moe_backend", None) is None:
-            vllm.moe_backend = "flashinfer_trtllm"
-        for name, value in compute.flashinfer_env.items():
-            self.inference.env_vars.setdefault(name, value)
-        deployment = self.inference.deployment
-        roles = {"inference": ({}, {})} | {
-            role: (getattr(deployment, f"{role}_vllm_overrides", {}), getattr(deployment, f"{role}_env_vars", {}))
-            for role in ("prefill", "decode")
-        }
-        for role, (overrides, env_vars) in roles.items():
-            quantization, quantization_config, moe_backend = (
-                overrides.get(key, getattr(vllm, key, None))
-                for key in ("quantization", "quantization_config", "moe_backend")
+    def warn_lora_without_inference(self):
+        if self.trainer.model.lora is not None and self.inference is None:
+            warnings.warn(
+                "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
+                "make sure to set --enable_lora and --max-lora-rank.",
+                stacklevel=2,
             )
-            if (
-                quantization != "online"
-                or (quantization_config or {}).get("moe") != "nvfp4_per_token"
-                or moe_backend != "flashinfer_trtllm"
-            ):
-                raise ValueError(
-                    "trainer.model.moe.compute.type = 'nvfp4' needs engines on vLLM's online nvfp4_per_token experts "
-                    f"with moe_backend = 'flashinfer_trtllm', but the {role} engines run quantization = "
-                    f"{quantization!r}, quantization_config = {quantization_config!r}, moe_backend = {moe_backend!r}."
-                )
-            env_vars = {**self.inference.env_vars, **env_vars}
-            disagreeing = {
-                name: env_vars[name] for name, value in compute.flashinfer_env.items() if env_vars[name] != value
-            }
-            if disagreeing:
-                raise ValueError(
-                    f"The {role} engines' {disagreeing} disagree with the trainer's NVFP4 experts "
-                    f"({compute.flashinfer_env}); set them through trainer.model.moe.compute."
-                )
         return self
 
     @model_validator(mode="after")
-    def validate_llmd_no_routed_experts(self):
-        """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node).
-
-        Runs after ``auto_setup_router_replay`` so it also catches the
-        ``trainer.enable_router_replay`` path, which sets the inference flag here
-        (after InferenceSection's own validators, which therefore miss it).
-        """
-        if self.inference is not None and self.inference.vllm.enable_return_routed_experts:
-            router = self.inference.router
-            if router is not None and router.type == "llm-d":
-                raise ValueError(
-                    "The llm-d router backend does not support routed-expert return "
-                    "(inference.vllm.enable_return_routed_experts / trainer.enable_router_replay): it "
-                    "breaks P/D and is unverified for multi-node. Use router type 'vllm-router' "
-                    "for router-replay runs."
-                )
+    def warn_router_replay_without_inference(self):
+        if self.trainer.enable_router_replay and self.inference is None:
+            warnings.warn(
+                "Router replay is enabled, but inference is not configured. When manually starting the inference server, make sure to pass `--enable-return-routed-experts` to the vLLM server.",
+                stacklevel=2,
+            )
         return self
 
     @model_validator(mode="after")
@@ -919,62 +829,28 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_score_centering(self):
-        loss = self.trainer.loss
-        if loss.type != "icepop" or not loss.score_centering:
+    def validate_score_centering(self):
+        if not self.score_centering:
             return self
         if not self.orchestrator.policy_samplings:
             raise ValueError("Score centering requires a policy-sampled training source")
-
-        def request_logprobs(sampling: TrainSamplingConfig) -> TrainSamplingConfig:
+        for sampling in self.orchestrator.policy_samplings:
             if sampling.temperature <= 0:
                 raise ValueError("Score centering requires stochastic sampling (temperature > 0)")
-            # A replayed support comes back whole with its sampler logprobs, whatever the count
-            k = 1 if sampling.truncates_distribution() else loss.score_centering_topk
+            k = self.score_centering_logprobs(sampling)
             if sampling.logprobs is not None and sampling.logprobs < k:
                 raise ValueError(f"Score centering needs sampling.logprobs >= {k}")
-            return sampling.model_copy(update={"logprobs": max(sampling.logprobs or 0, k)})
-
-        self.orchestrator.update_policy_samplings(request_logprobs)
         return self
 
     @model_validator(mode="after")
-    def validate_dynamo_sampling(self):
-        """Score centering requests a logprob head after the orchestrator validated, so check again."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if dynamo is not None and dynamo.enabled and (conflict := self.orchestrator.dynamo_sampling_conflict()):
-            raise ValueError(f"Dynamo engines cannot serve {conflict}: their sidecar rejects prime-rl's extra_args")
-        return self
-
-    @model_validator(mode="after")
-    def validate_speculative_sampler_logprobs(self):
-        """Speculative verification captures replayed supports, not untruncated sampler rows."""
-        if self.inference is None or not getattr(self.inference.vllm, "speculative_config", None):
-            return self
-        if any(not s.truncates_distribution() and s.logprobs for s in self.orchestrator.policy_samplings):
-            raise ValueError(
-                "With speculative decoding, sampler logprobs (e.g. score centering) need truncated train sampling"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_sampling_mask_capture(self):
-        """Truncated train sampling needs the inference server to return the sampling
-        masks the trainer replays, and recorded sampler logprobs are captured next to them.
-        Only opted-in requests capture masks; eval requests retain independent sampling settings."""
-        if not any(
-            sampling.truncates_distribution() or sampling.logprobs for sampling in self.orchestrator.policy_samplings
-        ):
-            return self
-        if self.inference is None:
+    def warn_sampling_masks_without_inference(self):
+        if self.captures_sampling_masks and self.inference is None:
             warnings.warn(
                 "Truncated train sampling or sampler logprobs with no managed inference server: set "
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
             )
-            return self
-        self.inference.enable_return_sampling_mask = True
         return self
 
     @model_validator(mode="after")
@@ -992,138 +868,23 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_deployment(self):
-        if self.deployment.type == "single_node":  # single-node
-            # fill up inference capacity with dp ranks
-            if self.inference is not None:
-                num_infer_gpus = self.deployment.num_infer_gpus
-                if num_infer_gpus != self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size:
-                    reject_explicit_data_parallel_size(self.inference.vllm, num_infer_gpus)
-                    assert num_infer_gpus % self.inference.vllm.tensor_parallel_size == 0, (
-                        "Number of inference GPUs must be divisible by the tensor parallel size"
-                    )
-                    self.inference.vllm.data_parallel_size = num_infer_gpus // self.inference.vllm.tensor_parallel_size
-                # Ensure api_server_count matches DP so all workers are created.
-                # Without this, in-memory weight transfer expects dp*tp workers
-                # but only api_server_count*tp exist, causing a deadlock.
-                dp = self.inference.vllm.data_parallel_size
-                if self.inference.vllm.api_server_count < dp and not self.inference.vllm.enable_lora:
-                    self.inference.vllm.api_server_count = dp
-
-        elif self.deployment.type == "multi_node":  # multi-node
-            if (
-                self.inference is not None
-                and self.inference.vllm.enable_expert_parallel
-                and self.inference.deployment.type != "disaggregated"
-            ):
-                inference_tp = self.inference.vllm.tensor_parallel_size
-                if self.deployment.gpus_per_node % inference_tp != 0:
-                    raise ValueError(
-                        "deployment.gpus_per_node must be divisible by inference.vllm.tensor_parallel_size "
-                        "when inference.vllm.enable_expert_parallel is enabled in multi-node deployment."
-                    )
-
-                inferred_dp_local = self.deployment.gpus_per_node // inference_tp
-                total_infer_gpus = self.deployment.infer_nodes_per_replica * self.deployment.gpus_per_node
-                expected_global_world_size = self.inference.vllm.data_parallel_size * inference_tp
-                if expected_global_world_size != total_infer_gpus:
-                    raise ValueError(
-                        "For multi-node expert parallel inference, inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size "
-                        f"must match total inference GPUs ({total_infer_gpus}), got {expected_global_world_size}."
-                    )
-
-                if self.inference.vllm.data_parallel_size_local is None:
-                    self.inference.vllm.data_parallel_size_local = inferred_dp_local
-                elif self.inference.vllm.data_parallel_size_local != inferred_dp_local:
-                    raise ValueError(
-                        "inference.vllm.data_parallel_size_local must equal deployment.gpus_per_node / inference.vllm.tensor_parallel_size "
-                        f"({inferred_dp_local}) when inference.vllm.enable_expert_parallel is enabled in multi-node deployment."
-                    )
-
-                if (
-                    not self.inference.vllm.enable_lora
-                    and self.inference.vllm.api_server_count == self.inference.vllm.data_parallel_size
-                ):
-                    self.inference.vllm.api_server_count = inferred_dp_local
-
-            # Auto-infer DP and api_server_count for standard multi-node inference.
-            # Without EP, vLLM only creates api_server_count * tp workers per node,
-            # not gpus_per_node workers. If DP isn't set, the broadcast group expects
-            # more workers than exist, deadlocking in-memory transfer initialization.
-            if (
-                self.inference is not None
-                and not self.inference.vllm.enable_expert_parallel
-                and self.inference.deployment.type != "disaggregated"
-            ):
-                dp_per_node = self.deployment.gpus_per_node // self.inference.vllm.tensor_parallel_size
-                if self.inference.vllm.data_parallel_size == 1 and dp_per_node > 1:
-                    self.inference.vllm.data_parallel_size = dp_per_node
-                if self.inference.vllm.data_parallel_size_local is None and dp_per_node > 1:
-                    self.inference.vllm.data_parallel_size_local = dp_per_node
-                if self.inference.vllm.api_server_count == 1 and dp_per_node > 1:
-                    self.inference.vllm.api_server_count = dp_per_node
-
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_disaggregated_inference(self):
-        """Auto-setup for disaggregated P/D inference within a multi-node deployment."""
+    def validate_disaggregated_nodes(self):
         if self.inference is None or self.inference.deployment.type != "disaggregated":
             return self
         if self.deployment.type != "multi_node":
             return self
-
-        infer_deploy = self.inference.deployment
-        expected_infer_nodes = infer_deploy.num_nodes
+        expected_infer_nodes = self.inference.deployment.num_nodes
         if self.deployment.infer_nodes_per_replica != expected_infer_nodes:
             raise ValueError(
                 f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the derived "
                 f"disaggregated inference nodes per replica ({expected_infer_nodes})."
             )
-
-        if "inference_metrics_roles" not in self.orchestrator.model_fields_set:
-            # External-LB: one admin client per DP rank, so roles expand per rank
-            # (stride = dp_local = gpus_per_node / tp). ADMIN_URLS lists all prefill
-            # ranks, then all decode ranks, per replica — match that order.
-            stride = self.deployment.gpus_per_node // self.inference.vllm.tensor_parallel_size
-            role_order = ["prefill"] * (infer_deploy.num_prefill_nodes * stride) + ["decode"] * (
-                infer_deploy.num_decode_nodes * stride
-            )
-            self.orchestrator = self.orchestrator.model_copy(
-                update={"inference_metrics_roles": role_order * self.deployment.num_infer_replicas}
-            )
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_inference_client(self):
-        """Auto-configure the orchestrator policy client from the inference server config.
-
-        When no train env samples from the policy (e.g. sft_distill), set
-        base_url. Policy-sourced algorithms rely on the ClientConfig default
-        (``["http://localhost:8000/v1"]``), which already matches the
-        auto-launched policy router at inference.server.port = 8000.
-        """
-        if self.inference is None:
-            return self
-        client = self.orchestrator.model.client
-        if not self.orchestrator.any_policy_sourced and "base_url" not in client.model_fields_set:
-            host = self.inference.server.host or "localhost"
-            port = self.inference.server.port
-            client.base_url = f"http://{host}:{port}/v1"
-        if (
-            self.deployment.type == "single_node"
-            and self.inference.router is not None
-            and "admin_base_url" not in client.model_fields_set
-        ):
-            # Admin ops (pause/update_weights/resume) must bypass the router and hit
-            # the engine directly; multi-node runs get ADMIN_URLS from the sbatch.
-            host = self.inference.server.host or "localhost"
-            client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return self
 
     @model_validator(mode="after")
     def auto_setup_slurm_template(self):
         """Auto-setup the default single-node/multi-node SLURM template if no custom template is provided."""
+        self._resolve_run_name()
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = self.run.name
         if self.slurm is not None and self.slurm.template_path is None:
@@ -1137,8 +898,21 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def validate_components(self):
-        """Build every component config, so a config that resolves can always launch."""
-        self.components()
+        """Build every component config, so a config that resolves can always launch. Settings that must agree
+        across processes are checked on the configs the processes read."""
+        self._resolve_run_name()
+        components = self.components()
+        engines = {name: config for name, config in components.items() if isinstance(config, EngineConfig)}
+        orchestrator = components.get("orchestrator")
+        compute = self.trainer.model.moe.compute
+        if isinstance(compute, NVFP4MoEComputeConfig):
+            validate_nvfp4_engines(compute, engines)
+        if isinstance(orchestrator, OrchestratorConfig) and any(e.speculative_configs for e in engines.values()):
+            # Speculative verification captures replayed supports, not untruncated sampler rows.
+            if any(not s.truncates_distribution() and s.logprobs for s in orchestrator.policy_samplings):
+                raise ValueError(
+                    "With speculative decoding, sampler logprobs (e.g. score centering) need truncated train sampling"
+                )
         return self
 
     ### Warnings

@@ -18,9 +18,9 @@ def apply_multi_node_dp_env(config: EngineConfig) -> None:
     node_rank = int(raw_rank)
     if node_rank < 0:
         raise ValueError(f"PRL_DP_NODE_RANK must be non-negative, got {node_rank}")
-    if getattr(config.vllm, "data_parallel_start_rank", None) is None:
+    if config.vllm.data_parallel_start_rank is None:
         config.vllm.data_parallel_start_rank = node_rank * dp_local
-    if getattr(config.vllm, "data_parallel_address", None) is None:
+    if config.vllm.data_parallel_address is None:
         var = "PRL_DP_BIND_HOST" if node_rank == 0 else "PRL_DP_HEAD_HOST"
         head = os.environ.get(var)
         if not head:

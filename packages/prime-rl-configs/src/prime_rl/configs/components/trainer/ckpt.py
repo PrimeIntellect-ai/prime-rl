@@ -17,8 +17,8 @@ class RemoteCheckpointConfig(BaseConfig):
     """Keep remote checkpoints at every N steps permanently. If None, no interval-based keeping."""
 
 
-class TrainerCheckpointConfig(BaseCheckpointConfig):
-    """Trainer checkpoints: the model, optimizer, scheduler and dataloader state of a step."""
+class TrainerCheckpointSection(BaseConfig):
+    """The checkpoint settings that only the trainer reads: how it saves, mirrors and loads its state."""
 
     remote: RemoteCheckpointConfig | None = None
     """Mirror checkpoints to an object store. A sync process per node uploads each step once it is on disk, with ``.metadata`` last; ``keep_last``/``keep_interval`` apply to the disk and ``remote.keep_last``/``remote.keep_interval`` to the remote. Resume pulls a step that is not complete on disk while the trainer starts up."""
@@ -36,3 +36,7 @@ class TrainerCheckpointConfig(BaseCheckpointConfig):
     the next save, so this costs pinned host memory about the size of the rank's checkpoint shard. Without
     optimizer offload the copy also overlaps the next step, until its optimizer step. A save first waits for the
     previous write to finish."""
+
+
+class TrainerCheckpointConfig(TrainerCheckpointSection, BaseCheckpointConfig):
+    """Trainer checkpoints: the model, optimizer, scheduler and dataloader state of a step."""

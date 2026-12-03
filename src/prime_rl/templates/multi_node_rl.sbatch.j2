@@ -364,7 +364,6 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     # EngineConfig.to_namespace() builds the kv_transfer_config (NIXL transfer + any KV
     # offload connector) from the role's engine config.
 
-    DECODE_COMPILE_CFG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 
     REPLICA_BASE=$((REPLICA_IDX * NODES_PER_INFER_REPLICA))
 
@@ -376,17 +375,6 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         PORT=$PREFILL_PORT
         START_RANK=$((ROLE_RANK * INFERENCE_DP_LOCAL))
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + SUB_REPLICA * NODES_PER_PREFILL_REPLICA))]}"
-{% if prefill_deepep_high_throughput %}
-        # vLLM >= 0.29 auto-enables breakable CUDA graphs; capturing the DeepEP
-        # high-throughput internode dispatch then fails ("timeout (dispatch CPU)").
-        # Only for that backend: without breakable graphs vLLM captures decode-only
-        # graphs, and every prefill step runs the model eagerly.
-        export VLLM_USE_BREAKABLE_CUDAGRAPH=0
-{% endif %}
-{% for key, value in prefill_env_vars.items() %}
-        export {{ key }}="{{ value }}"
-{% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_high_throughput\"{{ prefill_vllm_extra_json }}"
     else
         ROLE="decode"
         RANK_IN_DECODE=$((RANK_IN_REPLICA - NUM_PREFILL_NODES))
@@ -396,10 +384,6 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         PORT=$DECODE_PORT
         START_RANK=$((ROLE_RANK * INFERENCE_DP_LOCAL))
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + NUM_PREFILL_NODES + SUB_REPLICA * NODES_PER_DECODE_REPLICA))]}"
-{% for key, value in decode_env_vars.items() %}
-        export {{ key }}="{{ value }}"
-{% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
     fi
 
     CONFIG_PATH="$CONFIG_DIR/engine-$ROLE.json"
@@ -442,9 +426,9 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         # A single-engine role (DP=1, e.g. one TP=8 engine per node) is not an external-LB DP rank: vLLM rejects
         # data_parallel_rank/address there ("data_parallel_external_lb can only be set when data_parallel_size > 1").
         if [ "$DP" -gt 1 ]; then
-            RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK, $ROLE_EXTRA}"
+            RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK}"
         else
-            RANK_EXTRA="{$ROLE_EXTRA}"
+            RANK_EXTRA=""
         fi
         launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$INFERENCE_DATA_PARALLEL_RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done

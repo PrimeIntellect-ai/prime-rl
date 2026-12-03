@@ -1,7 +1,7 @@
 import json
 import re
 import warnings
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -72,8 +72,8 @@ class VllmConfig(BaseConfig):
     tensor_parallel_size: int = 1
     """Tensor parallel size."""
 
-    data_parallel_size: int = Field(1, ge=1)
-    """Data parallel size."""
+    data_parallel_size: Annotated[int, Field(ge=1)] | Literal["auto"] = "auto"
+    """Data parallel ranks of the engine. ``auto`` fills the GPUs the launcher gives the engine, or runs one rank."""
 
     data_parallel_size_local: int | None = Field(None, ge=1)
     """Data parallel replicas to run on this node (None = all ``data_parallel_size`` replicas)."""
@@ -81,8 +81,9 @@ class VllmConfig(BaseConfig):
     data_parallel_rpc_port: int = Field(13345, ge=1, le=65535)
     """RPC port for data parallel communication."""
 
-    api_server_count: int = Field(1, ge=0)
-    """API servers to run. Set to 0 for headless mode."""
+    api_server_count: Annotated[int, Field(ge=0)] | Literal["auto"] = "auto"
+    """API servers to run. Set to 0 for headless mode. ``auto`` runs one per local data parallel rank, or one with
+    LoRA."""
 
     gpu_memory_utilization: float = 0.9
     """GPU memory utilization."""
@@ -104,8 +105,8 @@ class VllmConfig(BaseConfig):
     lora_target_modules: list[str] | None = None
     """LoRA target modules (None = vLLM's default)."""
 
-    enable_expert_parallel: bool = False
-    """Enable expert parallelism for MoE models."""
+    enable_expert_parallel: bool | None = None
+    """Enable expert parallelism for MoE models. None turns it on for a disaggregated deployment only."""
 
     enable_eplb: bool = False
     """Enable expert parallel load balancer (EPLB)."""
@@ -118,6 +119,36 @@ class VllmConfig(BaseConfig):
 
     enable_return_routed_experts: bool = False
     """Return routed experts in responses."""
+
+    tokenizer: str | None = None
+    """Tokenizer name or path (None = ``model``). It also picks the ``auto`` parsers."""
+
+    load_format: str | None = None
+    """Weight load format (None = vLLM's default). The ``rl`` and ``sft`` entrypoints load placeholder weights
+    (``dummy``) when the trainer's first broadcast replaces them."""
+
+    speculative_config: dict[str, Any] | None = None
+    """Speculative decoding config, e.g. ``{method = "eagle3", model = "...", num_speculative_tokens = 3}``."""
+
+    quantization_config: dict[str, Any] | None = None
+    """Per-layer-kind schemes for ``quantization = "online"``, e.g. ``{moe = "nvfp4_per_token"}``."""
+
+    moe_backend: str | None = None
+    """MoE kernel backend (None = vLLM's default, or ``$PRL_DEFAULT_MOE_BACKEND``)."""
+
+    pipeline_parallel_size: int = Field(1, ge=1)
+    """Pipeline parallel size."""
+
+    headless: bool = False
+    """Run the engine's workers without an API server."""
+
+    data_parallel_start_rank: int | None = None
+    """First data parallel rank on this node. The engine sets it from ``PRL_DP_NODE_RANK`` when a data parallel
+    group spans nodes."""
+
+    data_parallel_address: str | None = None
+    """Address of the data parallel head node. The engine sets it from ``PRL_DP_BIND_HOST`` or ``PRL_DP_HEAD_HOST``
+    when a data parallel group spans nodes."""
 
     @model_validator(mode="before")
     @classmethod
@@ -146,7 +177,7 @@ class VllmConfig(BaseConfig):
         propagated the shared ``[model] name`` and ``[tokenizer] name`` into ``inference.vllm``, so the
         names are set even when only the shared blocks specify them.
         """
-        tokenizer = (self.model_extra or {}).get("tokenizer")
+        tokenizer = self.tokenizer
         names = [name for name in (tokenizer, self.model) if name]
         unresolved = []
         for field, resolve in (
@@ -185,21 +216,10 @@ class VllmConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_api_server_count(self):
-        """
-        Ensures that we have at least as many API servers as data parallel
-        size. Unless LoRA is enabled, in which case only one API server is
-        supported (vLLM limitation).
-        """
-        if self.model_extra and self.model_extra.get("headless", False):
+    def headless_and_lora_api_servers(self):
+        """A headless engine runs no API server, and vLLM serves LoRA from one."""
+        if self.headless:
             self.api_server_count = 0
-            return self
-
-        if "api_server_count" not in self.model_fields_set:
-            min_api_server_count = self.data_parallel_size_local or self.data_parallel_size
-            if self.api_server_count < min_api_server_count:
-                self.api_server_count = min_api_server_count
-
-        if self.enable_lora:
-            self.api_server_count = 1  # LoRA requires only one API server
+        elif self.enable_lora:
+            self.api_server_count = 1
         return self

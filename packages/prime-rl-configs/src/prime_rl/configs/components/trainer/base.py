@@ -45,17 +45,11 @@ class BaseTrainerConfig(BaseConfig):
     scheduler: SchedulerConfig = ConstantSchedulerConfig()
     """Learning rate schedule."""
 
-    ckpt: TrainerCheckpointConfig | None = None
-    """Checkpointing. If None, the run saves no checkpoints."""
-
     log: TrainerLogConfig = TrainerLogConfig()
     """Logging."""
 
     matmul_precision: Literal["highest", "high", "medium"] = "high"
     """Precision for float32 matrix multiplications. ``highest`` is full FP32 (required on ROCm/AMD GPUs to avoid catastrophic precision loss in softmax over large vocabularies). ``high`` enables TF32 on NVIDIA GPUs for a speedup with minor precision tradeoff. See ``torch.set_float32_matmul_precision``."""
-
-    max_steps: int | None = None
-    """Maximum number of training steps. If None, runs indefinitely."""
 
     memory_profiler_path: Path | None = None
     """Path to write the memory profile to. If None, does not profile memory."""
@@ -114,6 +108,25 @@ class BaseTrainerConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def auto_setup_tokenizer(self):
+        if self.tokenizer.name is None:
+            self.tokenizer.name = self.model.name
+        if self.tokenizer.trust_remote_code is None:
+            self.tokenizer.trust_remote_code = self.model.trust_remote_code
+        return self
+
+
+class TrainerRunConfig(BaseTrainerConfig):
+    """A trainer with the run-level settings: checkpointing and the step count. ``rl`` sets these once for the
+    whole run, so its ``[trainer]`` block leaves them out."""
+
+    ckpt: TrainerCheckpointConfig | None = None
+    """Checkpointing. If None, the run saves no checkpoints."""
+
+    max_steps: int | None = None
+    """Maximum number of training steps. If None, runs indefinitely."""
+
+    @model_validator(mode="after")
     def dont_do_massive_traces(self):
         if self.trace_path:
             if self.max_steps is None:
@@ -129,16 +142,8 @@ class BaseTrainerConfig(BaseConfig):
         validate_scheduler(self.scheduler, self.max_steps)
         return self
 
-    @model_validator(mode="after")
-    def auto_setup_tokenizer(self):
-        if self.tokenizer.name is None:
-            self.tokenizer.name = self.model.name
-        if self.tokenizer.trust_remote_code is None:
-            self.tokenizer.trust_remote_code = self.model.trust_remote_code
-        return self
 
-
-class SupervisedTrainerSection(BaseTrainerConfig):
+class SupervisedTrainerSection(TrainerRunConfig):
     """The trainer fields of SFT and pretraining (next-token loss on a fixed dataset, as opposed to RL), at the top
     level of their entrypoints."""
 

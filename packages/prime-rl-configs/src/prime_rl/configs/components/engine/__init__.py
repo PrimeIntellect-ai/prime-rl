@@ -13,6 +13,7 @@ from prime_rl.configs.components.engine.kv_cache import (
     KVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
+from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
@@ -70,7 +71,7 @@ class EngineSection(BaseConfig):
         if offloads:
             if self.vllm.enable_prefix_caching is False:
                 raise ValueError("KV cache offloading requires inference.vllm.enable_prefix_caching to be true.")
-            if "enable_prefix_caching" not in self.vllm.model_fields_set:
+            if self.vllm.enable_prefix_caching is None:
                 self.vllm.enable_prefix_caching = True
 
         return self
@@ -89,15 +90,30 @@ class EngineSection(BaseConfig):
             raise ValueError("HiSparse does not work with native KV cache offload: use Mooncake or no offload.")
         return self
 
+    def fit_engines(self, gpus_per_node: int | None = None, nodes: int = 1, pin_local: bool = True) -> None:
+        """Size the engine's data parallelism (see ``engine_layout``)."""
+        set_engine_layout(self.vllm, engine_layout(self.vllm, gpus_per_node, nodes, pin_local))
+
+    @property
+    def expert_parallel_default(self) -> bool:
+        """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
+        return False
+
+    @model_validator(mode="after")
+    def auto_setup_expert_parallel(self):
+        if self.vllm.enable_expert_parallel is None:
+            self.vllm.enable_expert_parallel = self.expert_parallel_default
+        return self
+
     @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` when the config has no roles."""
         return {"all": self.kv_cache_offload}
 
     @property
-    def vllm_overrides(self) -> list[dict[str, Any]]:
-        """The untyped vLLM arguments of each engine this config starts."""
-        return [self.vllm.model_extra or {}]
+    def speculative_configs(self) -> list[dict[str, Any]]:
+        """The ``speculative_config`` of each engine this config starts."""
+        return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
 class EngineConfig(EngineSection, ComponentConfig):
@@ -109,6 +125,28 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
+
+    @model_validator(mode="after")
+    def auto_setup_layout(self):
+        """The launchers size each engine's data parallelism; an engine config written by hand runs the sizes it
+        gives."""
+        set_engine_layout(self.vllm, engine_layout(self.vllm))
+        return self
+
+    @model_validator(mode="after")
+    def validate_weight_transfer_servers(self):
+        """In-memory weight transfer waits for every worker, and vLLM starts ``api_server_count *
+        tensor_parallel_size`` workers per node, so fewer API servers than local ranks deadlock it. LoRA runs one API
+        server, a vLLM limit."""
+        vllm = self.vllm
+        local_ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+        if self.weight_broadcast.type != "filesystem" and not vllm.enable_lora and vllm.api_server_count < local_ranks:
+            raise ValueError(
+                f"inference.vllm.api_server_count ({vllm.api_server_count}) is below the engine's {local_ranks} "
+                f"local data parallel ranks, which deadlocks the {self.weight_broadcast.type} weight transfer. "
+                "Remove it to start one API server per rank."
+            )
+        return self
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
         """Build the single vLLM ``kv_transfer_config`` from the transfer, offload and HiSparse connectors.
@@ -174,7 +212,21 @@ class EngineConfig(EngineSection, ComponentConfig):
     # Fields vLLM rejects as None — omitted from the namespace so vLLM applies its
     # own default (e.g. quantization is inferred from the checkpoint).
     _OMIT_IF_NONE = frozenset(
-        {"chat_template", "tool_call_parser", "reasoning_parser", "lora_target_modules", "quantization", "rope_scaling"}
+        {
+            "chat_template",
+            "tool_call_parser",
+            "reasoning_parser",
+            "lora_target_modules",
+            "quantization",
+            "rope_scaling",
+            "tokenizer",
+            "load_format",
+            "speculative_config",
+            "quantization_config",
+            "moe_backend",
+            "data_parallel_start_rank",
+            "data_parallel_address",
+        }
     )
 
     def to_namespace(self) -> Namespace:
@@ -240,7 +292,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             namespace.kv_transfer_config = kv_transfer_config
 
         default_moe_backend = os.environ.get("PRL_DEFAULT_MOE_BACKEND")
-        if default_moe_backend and getattr(namespace, "moe_backend", None) is None:
+        if default_moe_backend and self.vllm.moe_backend is None:
             namespace.moe_backend = default_moe_backend
 
         return namespace
@@ -248,7 +300,7 @@ class EngineConfig(EngineSection, ComponentConfig):
 
 def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
     """Serve adapters of the trainer's LoRA ``rank``. An explicit larger ``max_lora_rank`` stays."""
-    if "max_lora_rank" in vllm.model_fields_set and vllm.max_lora_rank is not None:
+    if vllm.max_lora_rank is not None:
         if vllm.max_lora_rank < rank:
             raise ValueError(
                 f"inference.vllm.max_lora_rank ({vllm.max_lora_rank}) is below the trainer's LoRA rank ({rank}). "
@@ -256,17 +308,6 @@ def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:
             )
         return
     vllm.max_lora_rank = rank
-
-
-def reject_explicit_data_parallel_size(vllm: VllmConfig, num_infer_gpus: int) -> None:
-    """The launchers size data parallelism to fill the inference GPUs; an explicit size that does not fill them
-    is an error, not a value to replace."""
-    if "data_parallel_size" in vllm.model_fields_set:
-        raise ValueError(
-            f"inference.vllm.data_parallel_size ({vllm.data_parallel_size}) × tensor_parallel_size "
-            f"({vllm.tensor_parallel_size}) does not match the {num_infer_gpus} inference GPUs of the deployment. "
-            "Remove data_parallel_size to fill the GPUs."
-        )
 
 
 MODEL_NAME_DRAFT_METHODS = ("mtp", "dspark")
@@ -283,21 +324,18 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
     Under a dummy-loaded target, a speculative draft with its own ``model`` still loads it from disk, except a
     ``draft_model`` draft, which vLLM loads with the target's load format. A draft that reads its weights from
     ``model.name`` (MTP, DSpark without a ``model``) gets none."""
-    if dummy and "load_format" not in (engine.vllm.model_extra or {}):
+    if dummy and engine.vllm.load_format is None:
         engine.vllm.load_format = "dummy"
-    if getattr(engine.vllm, "load_format", None) != "dummy":
+    if engine.vllm.load_format != "dummy":
         return
-    for override in engine.vllm_overrides:
-        draft = next((value for key, value in override.items() if key.replace("-", "_") == "speculative_config"), None)
-        if not draft:
-            continue
+    for draft in engine.speculative_configs:
         draft_keys = {key.replace("-", "_") for key in draft}
         # vLLM treats a draft with a model but no method as a draft_model draft
         method = str(draft.get("method") or ("draft_model" if "model" in draft_keys else None))
         if method == "draft_model":
             raise ValueError(
                 'vLLM loads a speculative_config method "draft_model" draft with the target\'s load format, here '
-                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
+                'dummy: use a method such as "eagle3", or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit vllm.load_format)'
             )
         if "model" in draft_keys:
             if "draft_load_config" not in draft_keys:
@@ -306,5 +344,5 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         if method in MODEL_NAME_DRAFT_METHODS or method.endswith("_mtp"):
             raise ValueError(
                 f'speculative_config method "{method}" reads its draft weights from model.name, which a dummy-loaded '
-                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit engine.vllm.load_format)'
+                'server does not load: set speculative_config.model to a draft checkpoint, or load the target from disk (HF weights at model.name with model.init.type = "pretrained", or an explicit vllm.load_format)'
             )

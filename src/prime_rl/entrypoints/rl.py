@@ -12,8 +12,6 @@ from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
-    prefill_uses_deepep_high_throughput,
-    vllm_overrides_fragment,
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
@@ -155,7 +153,7 @@ def rl_local(config: RLConfig):
 
     # Validate client port matches inference server port
     if config.inference is not None:
-        parsed = urlparse(config.orchestrator.model.client.base_url)
+        parsed = urlparse(config.orchestrator_config().model.client.base_url)
         client_port = parsed.port
         expected_port = config.inference.server.port
         if client_port != expected_port:
@@ -181,7 +179,7 @@ def rl_local(config: RLConfig):
                     **DEFAULT_COMMON_ENV_VARS,
                     **DEFAULT_INFERENCE_ENV_VARS,
                     **config.env_vars,
-                    **config.inference.env_vars,
+                    **config.resolved_inference().env_vars,
                     **admin_envs.get("inference", {}),
                     "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
                 },
@@ -284,7 +282,7 @@ def rl_local(config: RLConfig):
         )
 
         logger.success("Launcher complete")
-        links = run_links(config.run_dir, log_dir, config.orchestrator.monitors, lambda: bool(processes.error_queue))
+        links = run_links(config.run_dir, log_dir, config.monitors, lambda: bool(processes.error_queue))
         log_run_links(dashboard_url, links)
 
         # Trainer and orchestrator completion is the successful stop condition.
@@ -309,7 +307,12 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
     }
     orchestrator_env_vars = {**DEFAULT_COMMON_ENV_VARS, **config.env_vars, **config.orchestrator.env_vars}
     inference_env_vars = (
-        {**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars, **config.inference.env_vars}
+        {
+            **DEFAULT_COMMON_ENV_VARS,
+            **DEFAULT_INFERENCE_ENV_VARS,
+            **config.env_vars,
+            **config.resolved_inference().env_vars,
+        }
         if config.inference
         else {}
     )
@@ -320,7 +323,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
 
     modelexpress_vars = modelexpress_template_vars(config.weight_broadcast, config.slurm.launch_modelexpress)
 
-    ckpt_dir = get_ckpt_dir(config.trainer.ckpt.output_dir or config.run_dir) if config.trainer.ckpt else None
+    ckpt_dir = get_ckpt_dir(config.ckpt.output_dir or config.run_dir) if config.ckpt else None
 
     if config.deployment.type == "single_node":
         script = template.render(
@@ -365,14 +368,9 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             inference_tp=config.inference.vllm.tensor_parallel_size,
             inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
             use_deep_gemm=config.inference.use_deep_gemm,
-            prefill_env_vars=infer_deploy.prefill_env_vars,
-            decode_env_vars=infer_deploy.decode_env_vars,
             trainer_env_vars=trainer_env_vars,
             orchestrator_env_vars=orchestrator_env_vars,
             inference_env_vars=inference_env_vars,
-            prefill_vllm_extra_json=vllm_overrides_fragment(infer_deploy.prefill_vllm_overrides),
-            prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(infer_deploy.prefill_vllm_overrides),
-            decode_vllm_extra_json=vllm_overrides_fragment(infer_deploy.decode_vllm_overrides),
             nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
             dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
             **mooncake_vars,
@@ -505,7 +503,7 @@ def rl(config: RLConfig):
     ckpt_dir = get_ckpt_dir(ckpt_base)
     step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
     if config.resume is not None and config.resume.dir is None and config.resume.step is None:
-        validate_remote_resume(config.trainer.ckpt, step)
+        validate_remote_resume(config.trainer_config().ckpt, step)
     if step is not None:
         get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
     else:
@@ -524,7 +522,7 @@ def rl(config: RLConfig):
     if config.slurm is not None:
         rl_slurm(config)
         return
-    with launch_run(config, None if config.dry_run else config.orchestrator.monitors.prime):
+    with launch_run(config, None if config.dry_run else config.monitors.prime):
         rl_local(config)
 
 

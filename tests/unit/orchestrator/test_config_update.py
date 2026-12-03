@@ -18,7 +18,7 @@ from prime_rl.utils.diff import merge_resumed_config
 
 @pytest.fixture
 def example():
-    return cli(RLConfig, args=["@", "dev/examples/reverse-text/rl.toml"]).orchestrator
+    return cli(RLConfig, args=["@", "dev/examples/reverse-text/rl.toml"]).orchestrator_config()
 
 
 @pytest.mark.parametrize(
