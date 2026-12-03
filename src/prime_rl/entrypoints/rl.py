@@ -153,7 +153,7 @@ def rl_local(config: RLConfig):
 
     # Validate client port matches inference server port
     if config.inference is not None:
-        parsed = urlparse(config.orchestrator.model.client.base_url)
+        parsed = urlparse(config.orchestrator_config().model.client.base_url)
         client_port = parsed.port
         expected_port = config.inference.server.port
         if client_port != expected_port:
@@ -179,7 +179,7 @@ def rl_local(config: RLConfig):
                     **DEFAULT_COMMON_ENV_VARS,
                     **DEFAULT_INFERENCE_ENV_VARS,
                     **config.env_vars,
-                    **config.inference.env_vars,
+                    **config.resolved_inference().env_vars,
                     **admin_envs.get("inference", {}),
                     "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
                 },
@@ -307,7 +307,12 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
     }
     orchestrator_env_vars = {**DEFAULT_COMMON_ENV_VARS, **config.env_vars, **config.orchestrator.env_vars}
     inference_env_vars = (
-        {**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars, **config.inference.env_vars}
+        {
+            **DEFAULT_COMMON_ENV_VARS,
+            **DEFAULT_INFERENCE_ENV_VARS,
+            **config.env_vars,
+            **config.resolved_inference().env_vars,
+        }
         if config.inference
         else {}
     )

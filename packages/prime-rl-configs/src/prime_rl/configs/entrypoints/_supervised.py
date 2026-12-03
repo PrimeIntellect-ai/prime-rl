@@ -9,6 +9,7 @@ from prime_rl.configs.base import (
     EntrypointConfig,
     Placement,
     build_component_config,
+    copy_validated,
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
@@ -138,9 +139,29 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """Inference GPUs across all engines. Each one is a worker of the in-memory weight transfer."""
         if self.deployment.type == "multi_node":
             return self.deployment.num_infer_nodes * self.deployment.gpus_per_node
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return 1
-        return self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size
+        return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
+
+    def resolved_inference(self) -> ServingSection | None:
+        """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init and LoRA,
+        and the engine layout of the deployment."""
+        if self.inference is None:
+            return None
+        inference = self.inference.model_copy(deep=True)
+        # A scratch init reaches the server with the trainer's startup broadcast.
+        setup_dummy_load(inference, self.model.init.type == "scratch")
+        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
+        if self.model.lora is not None:
+            inference.vllm.enable_lora = True
+            set_max_lora_rank(inference.vllm, self.model.lora.rank)
+        inference = copy_validated(inference)
+        if self.deployment.type == "multi_node":
+            inference.fit_engines()
+        else:
+            inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
+        return inference
 
     def weight_broadcast_config(self, nccl_host: str = "localhost") -> dict | None:
         """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
@@ -156,9 +177,19 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The online-eval process's config: ``[eval]`` plus the run fields it reads."""
         if self.eval is None:
             return None
+        online_eval = self.eval.model_copy(deep=True)
+        # A multi-node launcher passes the client URLs at runtime, once SLURM assigns the hosts.
+        if self.inference is not None and self.deployment.type == "single_node":
+            host = self.inference.server.host or "localhost"
+            client = online_eval.client
+            if "base_url" not in client.model_fields_set:
+                client.base_url = f"http://{host}:{self.inference.server.port}/v1"
+            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
+            if self.inference.router is not None and client.admin_base_url is None:
+                client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return build_component_config(
             SFTOnlineEvalConfig,
-            self.eval,
+            online_eval,
             model=self.model.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
@@ -172,16 +203,18 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     def engine_configs(self) -> dict[str, EngineConfig]:
         """The engine process config of the online evals, keyed like ``components()``."""
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return {}
         # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
-        return {"engine": self.inference.engine_config(self.weight_broadcast.type, require_admin_token=True)}
+        return {"engine": inference.engine_config(self.weight_broadcast.type, require_admin_token=True)}
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
-        if self.inference is None:
+        inference = self.resolved_inference()
+        if inference is None:
             return None
-        return self.inference.router_config(local=self.deployment.type == "single_node")
+        return inference.router_config(local=self.deployment.type == "single_node")
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the online evals start, keyed ``envs/eval/<source name>``."""
@@ -238,27 +271,18 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_online_eval(self):
-        """Wire online evals and the trainer-to-inference weight transport."""
+        """Check the online evals, and default the trainer-to-inference weight transport."""
         if self.eval is None:
             if self.inference is not None:
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
-        if self.model.lora is not None:
-            if self.inference is not None:
-                self.inference.vllm.enable_lora = True
-                set_max_lora_rank(self.inference.vllm, self.model.lora.rank)
-            else:
-                warnings.warn(
-                    "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
-                    "make sure to set --enable_lora and --max-lora-rank.",
-                    stacklevel=2,
-                )
-
-        # A scratch init reaches the server with the trainer's startup broadcast.
-        if self.inference is not None:
-            setup_dummy_load(self.inference, self.model.init.type == "scratch")
+        if self.model.lora is not None and self.inference is None:
+            warnings.warn(
+                "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
+                "make sure to set --enable_lora and --max-lora-rank.",
+                stacklevel=2,
+            )
 
         if self.weight_broadcast is None:
             if self.model.lora is not None or self.inference is None:
@@ -302,9 +326,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                     "so the SFT SLURM job holds its allocation until its walltime.",
                     stacklevel=2,
                 )
-            self.inference.fit_engines()
-            # The client is wired at runtime by the SFT sbatch script (the router and
-            # per-rank admin URLs are only known once SLURM assigns hosts).
             return self
 
         if self.inference is None:
@@ -333,21 +354,12 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"({self.model.name}). Remove inference.vllm.model to inherit it."
             )
 
-        self.inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
-
-        host = self.inference.server.host or "localhost"
         client = self.eval.client
-        if "base_url" not in client.model_fields_set:
-            client.base_url = f"http://{host}:{self.inference.server.port}/v1"
-        elif urlparse(client.base_url).port != self.inference.server.port:
+        if "base_url" in client.model_fields_set and urlparse(client.base_url).port != self.inference.server.port:
             raise ValueError(
                 f"eval.client.base_url port ({urlparse(client.base_url).port}) does not match "
                 f"inference.server.port ({self.inference.server.port})."
             )
-        if self.inference.router is not None and client.admin_base_url is None:
-            # Admin ops (pause/update_weights/resume) must bypass the router and hit
-            # the engine directly.
-            client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return self
 
     ### Auto-setup and validate shared configs

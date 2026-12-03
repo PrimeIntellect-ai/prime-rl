@@ -319,8 +319,8 @@ def test_rl_launcher_config_roundtrip(tmp_path):
     reloaded = cli(RLConfig, args=["@", str(tmp_path / "rl.json")])
     assert reloaded.run_dir == config.run_dir
     assert reloaded.trainer_config().weight_broadcast == config.trainer_config().weight_broadcast
-    assert reloaded.orchestrator.train.source[0].sampling.logprobs == 4
-    assert reloaded.inference.enable_return_sampling_mask
+    assert reloaded.orchestrator_config().train.source[0].sampling.logprobs == 4
+    assert reloaded.engine_configs()["engine"].enable_return_sampling_mask
     assert reloaded.orchestrator.train.source[0].sampling.top_k is None
 
 
@@ -1073,11 +1073,11 @@ def test_single_node_auto_inference_ports_follow_server_port():
     )
 
     assert config.inference is not None
-    assert config.inference.vllm.data_parallel_size == 2
+    assert config.engine_configs()["engine"].vllm.data_parallel_size == 2
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
-    assert config.orchestrator.model.client.admin_base_url == ["http://localhost:8101/v1"]
+    assert config.orchestrator_config().model.client.admin_base_url == ["http://localhost:8101/v1"]
 
 
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
@@ -1251,8 +1251,9 @@ def test_multi_node_auto_inference_parallelism():
     )
 
     assert config.inference is not None
-    assert config.inference.vllm.data_parallel_size_local == 2
-    assert config.inference.vllm.data_parallel_size == 2
+    engine = config.engine_configs()["engine"]
+    assert engine.vllm.data_parallel_size_local == 2
+    assert engine.vllm.data_parallel_size == 2
 
 
 def test_disaggregated_inference_inherits_deployment_gpus_per_node():
@@ -1287,7 +1288,7 @@ def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 16
-    assert config.orchestrator.inference_metrics_roles == ["prefill"] * 8 + ["decode"] * 8
+    assert config.orchestrator_config().inference_metrics_roles == ["prefill"] * 8 + ["decode"] * 8
 
 
 def test_ac_none_disables_ac_offloading():
@@ -2027,8 +2028,8 @@ def test_score_centering_captures_complete_bounded_support(top_k, top_p):
             "inference": {},
         }
     )
-    assert config.orchestrator.train.source[0].sampling.logprobs == 1
-    assert config.inference.enable_return_sampling_mask
+    assert config.orchestrator_config().train.source[0].sampling.logprobs == 1
+    assert config.engine_configs()["engine"].enable_return_sampling_mask
     assert RLConfig.model_validate_json(config.model_dump_json()) == config
 
 
@@ -2134,7 +2135,7 @@ def test_modelexpress_serves_a_draft_and_swaps_it():
             "inference": {"vllm": {"speculative_config": {"method": "eagle3", "model": "drafts/eagle3"}}},
         }
     )
-    assert config.orchestrator.speculative_decoding.draft == Path("drafts/eagle3")
+    assert config.orchestrator_config().speculative_decoding.draft == Path("drafts/eagle3")
 
 
 @pytest.mark.parametrize(
@@ -2170,10 +2171,10 @@ def test_score_centering_replays_top_p_alone():
             "inference": {},
         }
     )
-    sampling = config.orchestrator.train.source[0].sampling
+    sampling = config.orchestrator_config().train.source[0].sampling
     assert sampling.top_k == 10000 and sampling.logprobs == 1
     assert sampling.extra_body["extra_args"]["prl_replay"]
-    assert config.inference.enable_return_sampling_mask
+    assert config.engine_configs()["engine"].enable_return_sampling_mask
 
 
 def test_rl_nvfp4_experts_set_up_matching_engines():
@@ -2188,10 +2189,10 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
         )
 
     nvfp4 = {"quantization": "online", "quantization_config": {"linear": "mxfp8", "moe": "nvfp4_per_token"}}
-    config = rl(nvfp4)
-    assert config.inference.env_vars["FLASHINFER_NVFP4_4OVER6"] == "1"
-    assert config.inference.env_vars["FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH"] == "1"
-    assert config.inference.vllm.moe_backend == "flashinfer_trtllm"
+    engine = rl(nvfp4).engine_configs()["engine"]
+    assert engine.env_vars["FLASHINFER_NVFP4_4OVER6"] == "1"
+    assert engine.env_vars["FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH"] == "1"
+    assert engine.vllm.moe_backend == "flashinfer_trtllm"
     with pytest.raises(ValueError, match="moe_backend"):
         rl({**nvfp4, "moe_backend": "flashinfer_cutedsl"})
     with pytest.raises(ValueError, match="nvfp4_per_token"):
@@ -2395,17 +2396,104 @@ def rl_config(**data) -> RLConfig:
     return RLConfig.model_validate(merged)
 
 
+def test_rl_sections_keep_the_values_the_user_wrote():
+    """The builders derive what the run implies for each process, so the sections, and the rl.json they dump to,
+    keep the user's values and re-parse to the same components."""
+    config = rl_config(
+        trainer={
+            "model": {"lora": {"rank": 8}},
+            "enable_router_replay": True,
+            "loss": {"type": "icepop", "score_centering": True},
+        },
+        inference={},
+        deployment={"num_train_gpus": 1, "num_infer_gpus": 2},
+    )
+    assert config.inference == InferenceSection.model_validate({"vllm": {"model": config.inference.vllm.model}})
+    assert config.orchestrator.policy_samplings[0].logprobs is None
+    assert config.orchestrator.model.client.admin_base_url is None
+
+    engine = config.engine_configs()["engine"]
+    assert engine.vllm.enable_lora and engine.vllm.enable_return_routed_experts and engine.enable_return_sampling_mask
+    assert (engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (8, 2)
+    orchestrator = config.orchestrator_config()
+    assert orchestrator.policy_samplings[0].logprobs and orchestrator.model.client.admin_base_url
+
+    reloaded = RLConfig.model_validate_json(config.model_dump_json())
+    assert dump_components(reloaded) == dump_components(config)
+
+
+def test_sft_sections_keep_the_values_the_user_wrote():
+    config = SFTConfig.model_validate(
+        {
+            "model": {"lora": {"rank": 8}},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {"server": {"port": 8001}},
+            "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
+        }
+    )
+    assert not config.inference.vllm.enable_lora and config.eval.client.admin_base_url is None
+    engine = config.engine_configs()["engine"]
+    assert (engine.vllm.enable_lora, engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (True, 8, 2)
+    client = config.online_eval_config().client
+    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
+
+    scratch = SFTConfig.model_validate(
+        {"model": {"init": {"type": "scratch"}}, "eval": SFT_ONLINE_EVAL, "inference": {}}
+    )
+    assert scratch.inference.vllm.load_format is None
+    assert scratch.engine_configs()["engine"].vllm.load_format == "dummy"
+
+
+PD_INFERENCE = {
+    "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
+    "router": {"type": "vllm-router"},
+    "vllm": {"tensor_parallel_size": 1},
+}
+MULTI_NODE_PD = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8}
+SCORE_CENTERING = {"loss": {"type": "icepop", "score_centering": True}}
+
+
+def test_rl_checks_settings_that_must_agree_on_the_built_configs():
+    """A setting that reaches an engine through a P/D role override is checked like one set on [inference]."""
+    with pytest.raises(ValidationError, match="Score centering requires stochastic sampling"):
+        rl_config(trainer=SCORE_CENTERING, orchestrator={"train": {"sampling": {"temperature": 0.0}}})
+
+    draft = {"speculative_config": {"method": "eagle3", "model": "drafts/eagle3"}}
+    with pytest.raises(ValidationError, match="With speculative decoding, sampler logprobs"):
+        rl_config(trainer=SCORE_CENTERING, inference={"vllm": draft})
+    pd = copy.deepcopy(PD_INFERENCE)
+    pd["deployment"]["decode_vllm_overrides"] = draft
+    with pytest.raises(ValidationError, match="With speculative decoding, sampler logprobs"):
+        rl_config(trainer=SCORE_CENTERING, inference=pd, deployment=MULTI_NODE_PD, slurm={})
+
+    with pytest.raises(ValidationError, match="llm-d router backend does not support routed-expert return"):
+        rl_config(
+            trainer={"enable_router_replay": True},
+            inference={
+                "router": {"type": "llm-d"},
+                "deployment": {"type": "multi_node", "num_nodes": 2},
+                "vllm": {"tensor_parallel_size": 2},
+            },
+            deployment=MULTI_NODE_TP2,
+            slurm={},
+        )
+
+
 def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
     lora = {"model": {"lora": {"rank": 16}}}
-    assert rl_config(trainer=lora, inference={}).inference.vllm.max_lora_rank == 16
-    assert rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 64}}).inference.vllm.max_lora_rank == 64
+
+    def max_lora_rank(inference):
+        return rl_config(trainer=lora, inference=inference).engine_configs()["engine"].vllm.max_lora_rank
+
+    assert max_lora_rank({}) == 16
+    assert max_lora_rank({"vllm": {"max_lora_rank": 64}}) == 64
     with pytest.raises(ValidationError, match="below the trainer's LoRA rank"):
         rl_config(trainer=lora, inference={"vllm": {"max_lora_rank": 8}})
 
 
 def test_rl_fills_inference_gpus_with_data_parallelism_unless_the_size_is_explicit():
     deployment = {"num_train_gpus": 1, "num_infer_gpus": 2}
-    assert rl_config(deployment=deployment, inference={}).inference.vllm.data_parallel_size == 2
+    assert rl_config(deployment=deployment, inference={}).engine_configs()["engine"].vllm.data_parallel_size == 2
     with pytest.raises(ValidationError, match=r"data_parallel_size \(1\) does not fill the engine's GPUs"):
         rl_config(deployment=deployment, inference={"vllm": {"data_parallel_size": 1}})
 
@@ -2432,7 +2520,7 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
 def test_rl_engine_layout(deployment, inference, layout, trainer):
     slurm = {"slurm": {}} if deployment.get("type") == "multi_node" else {}
     config = rl_config(deployment=deployment, inference=inference, trainer=trainer, **slurm)
-    for vllm in (config.inference.vllm, config.engine_configs()["engine"].vllm):
+    for vllm in (config.resolved_inference().vllm, config.engine_configs()["engine"].vllm):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
 
 

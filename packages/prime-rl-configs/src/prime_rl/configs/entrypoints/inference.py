@@ -42,8 +42,8 @@ class ServingSection(EngineSection):
         if self.router is not None and self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
             raise ValueError(
                 "The llm-d router backend does not support routed-expert return "
-                "(enable_return_routed_experts): it breaks P/D and is unverified for multi-node. "
-                "Use router type 'vllm-router' for routed-expert runs."
+                "(inference.vllm.enable_return_routed_experts, which trainer.enable_router_replay turns on): it "
+                "breaks P/D and is unverified for multi-node. Use router type 'vllm-router' for routed-expert runs."
             )
         return self
 
