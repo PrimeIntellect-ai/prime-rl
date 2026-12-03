@@ -47,6 +47,7 @@ from prime_rl.trainer.models.fusions import (
     split_packed_optimizer_state_for_checkpoint,
     write_back_loaded_packed_optimizer_state,
 )
+from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import JOINT_HEAD_CONFIG, read_joint_head_config
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
@@ -71,12 +72,13 @@ class Progress:
 @dataclass
 class ModelFiles:
     """What a checkpoint step directory holds besides the weights, so that it loads as a model name: the model's
-    config.json, the tokenizer, a VLM's processor and the generation config."""
+    config.json, the tokenizer, a VLM's processor, the generation config and Clef-Flash's joint_head_config.json."""
 
     config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
     processor: ProcessorMixin | None
     generation_config: GenerationConfig | None
+    joint_head_config: dict | None = None
 
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -87,6 +89,8 @@ class ModelFiles:
         if self.processor is not None:
             self.processor.save_pretrained(directory)
         self.tokenizer.save_pretrained(directory)
+        if self.joint_head_config is not None:
+            (directory / JOINT_HEAD_CONFIG).write_text(json.dumps(self.joint_head_config, indent=2))
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
@@ -141,7 +145,9 @@ def setup_model_files(
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    return ModelFiles(model_config, tokenizer, processor, generation_config)
+    # The stock config stays as is, so a step directory is laid out as the release is
+    joint_head_config = read_joint_head_config(config.name, model_config)
+    return ModelFiles(model_config, tokenizer, processor, generation_config, joint_head_config)
 
 
 # Fields of a saved config.json that are metadata, not architecture.

@@ -1,6 +1,7 @@
 import gc
 import json
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
@@ -130,6 +131,62 @@ def test_fake_dataset_single_rank_state_with_packing():
 
     for key in ("input_ids", "position_ids", "target_ids", "loss_mask", "seq_lens"):
         torch.testing.assert_close(resumed_batch[key], expected_batch[key])
+
+
+class ClefRecords:
+    """Samples shaped like Clef records, of 3 to 7 tokens, each holding its draw index as its tokens."""
+
+    name, size = "clef", None
+
+    def sample(self, k: int) -> dict:
+        length = 3 + k % 5
+        return {
+            "input_ids": np.full(length, k, dtype=np.int64),
+            "position_ids": np.arange(length),
+            "loss_mask": np.ones(length, dtype=bool),
+            "target_ids": np.zeros(length, dtype=np.int64),
+            "seq_lens": [length],
+            "mm_kwargs": None,
+            "mm_token_type_ids": None,
+            "clef": {
+                "id": f"clef/train/{k}",
+                "len": length,
+                "joint_schema": {
+                    "question_types": [0],
+                    "question_spans": [[-length, -2]],
+                    "option_spans": [[-2, -1], [-1, 0]],
+                    "option_counts": [2],
+                },
+                "targets": [[float(k % 2), float(1 - k % 2)]],
+            },
+        }
+
+
+def test_clef_records_survive_packing_resume_and_collate():
+    config = SFTDataConfig(source=[{"name": "clef", "dataset": "unused"}], batch_size=1, seq_len=16)
+
+    def read(dataiter, micro_batches: int) -> list[dict]:
+        records = []
+        for _ in range(micro_batches):
+            batch = next(dataiter)
+            assert [record["len"] for record in batch["clef"]] == batch["seq_lens"].tolist()
+            for record, tokens in zip(batch["clef"], batch["input_ids"][0].split(batch["seq_lens"].tolist())):
+                assert record["id"] == f"clef/train/{tokens[0].item()}"
+            records.extend(batch["clef"])
+        return records
+
+    dataloader = setup_dataloader(SFTDataset([ClefRecords()]), config, cp=1)
+    dataiter = iter(dataloader)
+    first = read(dataiter, 3)
+    state = dataloader.state_dict()
+    pending = state["_snapshot"]["_worker_snapshots"]["worker_0"]["dataset_state"]["pending_sample"]
+    assert pending["clef"] == ClefRecords().sample(len(first))["clef"]
+    expected = read(dataiter, 3)
+    assert [record["id"] for record in first + expected] == [f"clef/train/{k}" for k in range(len(first + expected))]
+
+    resumed = setup_dataloader(SFTDataset([ClefRecords()]), config, cp=1)
+    resumed.load_state_dict(state)
+    assert read(iter(resumed), 3) == expected
 
 
 @pytest.mark.parametrize("num_workers", [1, 2])
