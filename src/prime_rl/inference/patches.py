@@ -44,6 +44,7 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
+    monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
@@ -1575,3 +1576,64 @@ def monkey_patch_moe_runner_loads_score_correction_bias():
 
     load_weights._prime_loads_bias = True
     MoERunner.load_weights = load_weights
+
+
+def monkey_patch_flashinfer_allreduce_trtllm_fallback():
+    """INTERIM workaround for a vLLM bug; remove once upstream fixes FlashInfer TRT-LLM all-reduce on SM100.
+
+    When NVSwitch multicast is unavailable on a single-node B200 host (e.g. ``cuMulticastBindMem`` returns
+    ``CUDA_ERROR_ILLEGAL_STATE`` after a fabric-manager desync), vLLM's ``get_fi_ar_workspace`` falls back from
+    ``mnnvl`` to ``trtllm``. Two defects in that path corrupt TP=8 generations into NaN logits:
+
+    1. ``FlashInferAllReduce.all_reduce`` passes ``trigger_completion_at_end=num_tokens > PDL_ADVANCE_LAUNCH_TOKENS``
+       unconditionally, omitting the one-shot Lamport PDL guard that ``allreduce_rms_fusion.py`` applies so the next
+       PDL-launched kernel does not read an uncommitted Lamport buffer.
+    2. On SM100+ at TP>=8, the ``trtllm`` fallback still corrupts activations across both CUDA-graph and eager decode
+       (and reserves ~4.8 GiB more workspace per GPU). Disallowing the ``trtllm`` fallback on SM100+ at TP>=8 lets
+       ``CudaCommunicator`` fall through cleanly to ``CUSTOM``/``PYNCCL`` while keeping healthy hosts on ``mnnvl``.
+    """
+    import torch.distributed as dist
+    from vllm.distributed.device_communicators import flashinfer_all_reduce
+    from vllm.platforms import current_platform
+
+    original_resolve = flashinfer_all_reduce._resolve_fi_ar_backend
+    if not getattr(original_resolve, "_prime_rl_trtllm_guard", False):
+
+        def _resolve_fi_ar_backend(group):
+            backend, allow_trtllm_fallback = original_resolve(group)
+            if (
+                allow_trtllm_fallback
+                and current_platform.has_device_capability(100)
+                and dist.get_world_size(group) >= 8
+            ):
+                allow_trtllm_fallback = False
+            return backend, allow_trtllm_fallback
+
+        _resolve_fi_ar_backend._prime_rl_trtllm_guard = True
+        flashinfer_all_reduce._resolve_fi_ar_backend = _resolve_fi_ar_backend
+
+    cls = flashinfer_all_reduce.FlashInferAllReduce
+    original_all_reduce = cls.all_reduce
+    if not getattr(original_all_reduce, "_prime_rl_trtllm_guard", False):
+
+        def all_reduce(self, input_tensor: torch.Tensor) -> torch.Tensor:
+            num_tokens, hidden_dim = input_tensor.shape
+            workspace = flashinfer_all_reduce.get_fi_ar_workspace(
+                world_size=self.world_size,
+                rank=self.rank,
+                max_token_num=self.max_num_tokens,
+                hidden_dim=hidden_dim,
+                dtype=input_tensor.dtype,
+                group=self.group,
+            )
+            return flashinfer_all_reduce.flashinfer_comm.allreduce_fusion(
+                input=input_tensor,
+                workspace=workspace,
+                pattern=flashinfer_all_reduce.flashinfer_comm.AllReduceFusionPattern.kAllReduce,
+                launch_with_pdl=True,
+                trigger_completion_at_end=(getattr(workspace, "backend", None) == "trtllm")
+                or num_tokens > flashinfer_all_reduce.PDL_ADVANCE_LAUNCH_TOKENS,
+            )
+
+        all_reduce._prime_rl_trtllm_guard = True
+        cls.all_reduce = all_reduce
