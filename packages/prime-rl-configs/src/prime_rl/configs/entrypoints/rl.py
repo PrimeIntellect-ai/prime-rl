@@ -463,7 +463,7 @@ class RLConfig(EntrypointConfig):
         dynamo = self.orchestrator.model.client.dynamo
         if self.inference is None or (dynamo is not None and dynamo.enabled):
             return self
-        draft = (getattr(self.inference.vllm, "speculative_config", None) or {}).get("model")
+        draft = (self.inference.vllm.speculative_config or {}).get("model")
         if draft is None:
             return self
         if self.orchestrator.speculative_decoding is None:
@@ -704,7 +704,7 @@ class RLConfig(EntrypointConfig):
         if not isinstance(compute, NVFP4MoEComputeConfig) or self.inference is None:
             return self
         vllm = self.inference.vllm
-        if getattr(vllm, "moe_backend", None) is None:
+        if vllm.moe_backend is None:
             vllm.moe_backend = "flashinfer_trtllm"
         for name, value in compute.flashinfer_env.items():
             self.inference.env_vars.setdefault(name, value)
@@ -715,8 +715,7 @@ class RLConfig(EntrypointConfig):
         }
         for role, (overrides, env_vars) in roles.items():
             quantization, quantization_config, moe_backend = (
-                overrides.get(key, getattr(vllm, key, None))
-                for key in ("quantization", "quantization_config", "moe_backend")
+                overrides.get(key, getattr(vllm, key)) for key in ("quantization", "quantization_config", "moe_backend")
             )
             if (
                 quantization != "online"
@@ -795,7 +794,7 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def validate_speculative_sampler_logprobs(self):
         """Speculative verification captures replayed supports, not untruncated sampler rows."""
-        if self.inference is None or not getattr(self.inference.vllm, "speculative_config", None):
+        if self.inference is None or not self.inference.vllm.speculative_config:
             return self
         if any(not s.truncates_distribution() and s.logprobs for s in self.orchestrator.policy_samplings):
             raise ValueError(
