@@ -140,11 +140,14 @@ class InferenceSection(ServingSection):
         return {role: self.kv_cache_offload if offload == "inherit" else offload for role, offload in overrides.items()}
 
     @property
-    def vllm_overrides(self) -> list[dict[str, Any]]:
-        overrides = super().vllm_overrides
+    def speculative_configs(self) -> list[dict[str, Any]]:
+        drafts = super().speculative_configs
         if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
-            overrides += [self.deployment.prefill_vllm_overrides, self.deployment.decode_vllm_overrides]
-        return overrides
+            for overrides in (self.deployment.prefill_vllm_overrides, self.deployment.decode_vllm_overrides):
+                drafts += [
+                    value for key, value in overrides.items() if key.replace("-", "_") == "speculative_config" and value
+                ]
+        return drafts
 
     def engine_config(
         self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, role: PDRole | None = None
@@ -292,7 +295,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         deployment = self.deployment
         if deployment.type == "single_node":
             vllm = self.vllm
-            gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * getattr(vllm, "pipeline_parallel_size", 1)
+            gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * vllm.pipeline_parallel_size
             placement = self.engine_placement(1, 1, gpus)
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)

@@ -2445,6 +2445,30 @@ def test_engine_layout_rejects_gpus_that_tensor_parallelism_does_not_divide():
         )
 
 
+TYPED_VLLM_ARGS = {
+    "tokenizer": "Qwen/Qwen3-0.6B",
+    "load_format": "dummy",
+    "speculative_config": {"method": "eagle3", "model": "draft"},
+    "quantization_config": {"moe": "nvfp4_per_token"},
+    "moe_backend": "flashinfer_trtllm",
+    "pipeline_parallel_size": 2,
+    "headless": True,
+    "data_parallel_start_rank": 4,
+    "data_parallel_address": "10.0.0.1",
+}
+
+
+def test_the_vllm_args_prime_rl_reads_are_typed():
+    engine = EngineConfig(vllm={key.replace("_", "-"): value for key, value in TYPED_VLLM_ARGS.items()})
+    assert not engine.vllm.model_extra
+    namespace = vars(engine.to_namespace())
+    assert {key: namespace[key] for key in TYPED_VLLM_ARGS} == TYPED_VLLM_ARGS
+    unset = vars(EngineConfig().to_namespace())
+    assert not {key for key in TYPED_VLLM_ARGS if unset.get(key) is None} & unset.keys()
+    with pytest.raises(ValidationError):
+        EngineConfig(vllm={"pipeline_parallel_size": 0})
+
+
 def test_a_standalone_engine_runs_the_sizes_of_its_config():
     vllm = EngineConfig().vllm
     assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == (1, None, 1)
@@ -2776,6 +2800,17 @@ def test_engines_and_routers_are_built_whole(name):
         if isinstance(component, EngineConfig | RouterConfig):
             dumped = dump_resolved_config(component)
             assert dump_resolved_config(type(component).model_validate(dumped)) == dumped, key
+
+
+def test_a_pd_role_draft_without_its_own_weights_fails_under_a_dummy_target():
+    deployment = {**PD_INFERENCE["deployment"], "prefill_vllm_overrides": {"speculative-config": {"method": "mtp"}}}
+    with pytest.raises(ValidationError, match="reads its draft weights from model.name"):
+        rl_config(
+            model={"init": {"type": "scratch"}},
+            deployment=MULTI_NODE_RL,
+            slurm={},
+            inference={"deployment": deployment},
+        )
 
 
 def test_pd_role_overrides_pass_the_vllm_validators():

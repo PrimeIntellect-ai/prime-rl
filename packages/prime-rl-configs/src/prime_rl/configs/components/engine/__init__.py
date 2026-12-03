@@ -111,9 +111,9 @@ class EngineSection(BaseConfig):
         return {"all": self.kv_cache_offload}
 
     @property
-    def vllm_overrides(self) -> list[dict[str, Any]]:
-        """The untyped vLLM arguments of each engine this config starts."""
-        return [self.vllm.model_extra or {}]
+    def speculative_configs(self) -> list[dict[str, Any]]:
+        """The ``speculative_config`` of each engine this config starts."""
+        return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
 class EngineConfig(EngineSection, ComponentConfig):
@@ -197,7 +197,21 @@ class EngineConfig(EngineSection, ComponentConfig):
     # Fields vLLM rejects as None — omitted from the namespace so vLLM applies its
     # own default (e.g. quantization is inferred from the checkpoint).
     _OMIT_IF_NONE = frozenset(
-        {"chat_template", "tool_call_parser", "reasoning_parser", "lora_target_modules", "quantization", "rope_scaling"}
+        {
+            "chat_template",
+            "tool_call_parser",
+            "reasoning_parser",
+            "lora_target_modules",
+            "quantization",
+            "rope_scaling",
+            "tokenizer",
+            "load_format",
+            "speculative_config",
+            "quantization_config",
+            "moe_backend",
+            "data_parallel_start_rank",
+            "data_parallel_address",
+        }
     )
 
     def to_namespace(self) -> Namespace:
@@ -263,7 +277,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             namespace.kv_transfer_config = kv_transfer_config
 
         default_moe_backend = os.environ.get("PRL_DEFAULT_MOE_BACKEND")
-        if default_moe_backend and getattr(namespace, "moe_backend", None) is None:
+        if default_moe_backend and self.vllm.moe_backend is None:
             namespace.moe_backend = default_moe_backend
 
         return namespace
@@ -295,14 +309,11 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
     Under a dummy-loaded target, a speculative draft with its own ``model`` still loads it from disk, except a
     ``draft_model`` draft, which vLLM loads with the target's load format. A draft that reads its weights from
     ``model.name`` (MTP, DSpark without a ``model``) gets none."""
-    if dummy and "load_format" not in (engine.vllm.model_extra or {}):
+    if dummy and engine.vllm.load_format is None:
         engine.vllm.load_format = "dummy"
-    if getattr(engine.vllm, "load_format", None) != "dummy":
+    if engine.vllm.load_format != "dummy":
         return
-    for override in engine.vllm_overrides:
-        draft = next((value for key, value in override.items() if key.replace("-", "_") == "speculative_config"), None)
-        if not draft:
-            continue
+    for draft in engine.speculative_configs:
         draft_keys = {key.replace("-", "_") for key in draft}
         # vLLM treats a draft with a model but no method as a draft_model draft
         method = str(draft.get("method") or ("draft_model" if "model" in draft_keys else None))

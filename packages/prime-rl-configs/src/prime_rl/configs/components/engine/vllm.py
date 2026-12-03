@@ -122,6 +122,36 @@ class VllmConfig(BaseConfig):
     enable_return_routed_experts: bool = False
     """Return routed experts in responses."""
 
+    tokenizer: str | None = None
+    """Tokenizer name or path (None = ``model``). It also picks the ``auto`` parsers."""
+
+    load_format: str | None = None
+    """Weight load format (None = vLLM's default). The ``rl`` and ``sft`` entrypoints load placeholder weights
+    (``dummy``) when the trainer's first broadcast replaces them."""
+
+    speculative_config: dict[str, Any] | None = None
+    """Speculative decoding config, e.g. ``{method = "eagle3", model = "...", num_speculative_tokens = 3}``."""
+
+    quantization_config: dict[str, Any] | None = None
+    """Per-layer-kind schemes for ``quantization = "online"``, e.g. ``{moe = "nvfp4_per_token"}``."""
+
+    moe_backend: str | None = None
+    """MoE kernel backend (None = vLLM's default, or ``$PRL_DEFAULT_MOE_BACKEND``)."""
+
+    pipeline_parallel_size: int = Field(1, ge=1)
+    """Pipeline parallel size."""
+
+    headless: bool = False
+    """Run the engine's workers without an API server."""
+
+    data_parallel_start_rank: int | None = None
+    """First data parallel rank on this node. The engine sets it from ``PRL_DP_NODE_RANK`` when a data parallel
+    group spans nodes."""
+
+    data_parallel_address: str | None = None
+    """Address of the data parallel head node. The engine sets it from ``PRL_DP_BIND_HOST`` or ``PRL_DP_HEAD_HOST``
+    when a data parallel group spans nodes."""
+
     @model_validator(mode="before")
     @classmethod
     def parse_extra_values(cls, data: dict) -> dict:
@@ -149,7 +179,7 @@ class VllmConfig(BaseConfig):
         propagated the shared ``[model] name`` and ``[tokenizer] name`` into ``inference.vllm``, so the
         names are set even when only the shared blocks specify them.
         """
-        tokenizer = (self.model_extra or {}).get("tokenizer")
+        tokenizer = self.tokenizer
         names = [name for name in (tokenizer, self.model) if name]
         unresolved = []
         for field, resolve in (
@@ -190,7 +220,7 @@ class VllmConfig(BaseConfig):
     @model_validator(mode="after")
     def headless_and_lora_api_servers(self):
         """A headless engine runs no API server, and vLLM serves LoRA from one."""
-        if self.model_extra and self.model_extra.get("headless", False):
+        if self.headless:
             self.api_server_count = 0
         elif self.enable_lora:
             self.api_server_count = 1
