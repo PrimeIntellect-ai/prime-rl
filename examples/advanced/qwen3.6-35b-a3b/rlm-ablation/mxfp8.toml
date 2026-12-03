@@ -18,5 +18,4 @@ type = "mxfp8"
 quantization = "mxfp8"
 quantization_config = { ignore = ["*visual*"] }
 kv_cache_dtype = "fp8"
-all2all_backend = "flashinfer_nvlink_one_sided"
 moe_backend = "flashinfer_trtllm"

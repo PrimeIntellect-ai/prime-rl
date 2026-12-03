@@ -4,7 +4,7 @@
 #   uv run rl @ examples/advanced/qwen3.6-35b-a3b/rlm-ablation/base.toml
 #   uv run rl @ examples/advanced/qwen3.6-35b-a3b/rlm-ablation/base.toml @ examples/advanced/qwen3.6-35b-a3b/rlm-ablation/h200.toml
 #
-# 1 trainer node (cp 4, ep 8 at 128K) and 1 inference node (DP8 + EP), batch 64 x group 8, Muon lr 5e-6, and the
+# 1 trainer node (cp 4, ep 8 at 128K) and 1 inference node (DP8), batch 64 x group 8, Muon lr 2e-6, and the
 # solved-only length penalty. Rollouts run the rlm harness without sub-agents (one compaction attempt; a failed
 # compaction ends the rollout truncated), with 128K tokens per rollout, a 32K-token turn cap and a 6 h timeout.
 # Truncated rollouts train with reward 0; timed-out rollouts are kept out of the batch.
@@ -58,8 +58,10 @@ score_centering = true
 batch_size = 64
 max_staleness = 8
 
+# 192 rollouts in flight per inference node: more thrashes the prefix cache on H200 with DP8.
 [orchestrator.concurrency]
-max_inflight = 512
+initial_inflight = 192
+max_inflight = 192
 
 [orchestrator.train]
 group_size = 8
@@ -88,10 +90,13 @@ algo.length_penalty = { type = "linear-subagent", apply_to = "solved", num_outpu
 [inference.router]
 type = "vllm-router"
 
+# DP8: 8 independent TP1 engines per node, each holding the full model. On H200 this decodes ~1.8x faster per GPU
+# than DP8 + EP, whose ranks run in lockstep, so one rank's prefill stalls every rank's decode.
 [inference.vllm]
 max_model_len = 131072
+tensor_parallel_size = 1
 data_parallel_size = 8
-enable_expert_parallel = true
+enable_expert_parallel = false
 enable_prefix_caching = true
 gpu_memory_utilization = 0.85
 

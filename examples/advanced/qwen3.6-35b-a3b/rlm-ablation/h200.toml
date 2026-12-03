@@ -1,6 +1,11 @@
-# H200 overlay for base.toml: two one-node DP8 + EP inference replicas behind the router, BF16 on trainer and engines.
+# H200 overlay for base.toml: two one-node DP8 inference replicas behind the router, BF16 on trainer and engines.
 #
 #   uv run rl @ examples/advanced/qwen3.6-35b-a3b/rlm-ablation/base.toml @ examples/advanced/qwen3.6-35b-a3b/rlm-ablation/h200.toml
 
 [deployment]
 num_infer_replicas = 2
+
+# 192 rollouts in flight per inference node.
+[orchestrator.concurrency]
+initial_inflight = 384
+max_inflight = 384

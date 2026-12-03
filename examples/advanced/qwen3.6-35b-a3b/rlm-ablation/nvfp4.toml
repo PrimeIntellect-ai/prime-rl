@@ -20,5 +20,4 @@ four_over_six = true
 quantization = "online"
 quantization_config = { linear = "mxfp8", moe = "nvfp4_per_token", ignore = ["*visual*"] }
 kv_cache_dtype = "fp8"
-all2all_backend = "flashinfer_nvlink_one_sided"
 moe_backend = "flashinfer_trtllm"
