@@ -64,7 +64,7 @@ class SampleServer:
     def algorithm(self, request: ScoreRequest) -> Algorithm:
         from pydantic import TypeAdapter
 
-        from prime_rl.configs.components.algorithm import AlgoConfig
+        from prime_rl.configs.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
         key = json.dumps([request.train.algo, request.client.model_dump(mode="json"), request.model], sort_keys=True)

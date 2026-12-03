@@ -53,7 +53,7 @@ import msgspec
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.components.algorithm import ActionLossType
+from prime_rl.configs.algorithm import ActionLossType
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import stamp_loss_routing
 from prime_rl.orchestrator.trajectories import BranchSample, trace_to_samples

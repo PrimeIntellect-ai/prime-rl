@@ -1,6 +1,6 @@
 """Orchestrator-side algorithm runtime.
 
-The config side (``prime_rl.configs.components.algorithm``) defines *what* an algorithm
+The config side (``prime_rl.configs.algorithm``) defines *what* an algorithm
 is — a bundle of sampling and the per-token training signal. This package
 turns the signal half into runtime objects (the sampling half is interpreted by
 :class:`~prime_rl.orchestrator.envs.TrainEnv`):
@@ -41,7 +41,7 @@ from prime_rl.orchestrator.algo.routing import (
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.algorithm import AlgoConfig
+    from prime_rl.configs.algorithm import AlgoConfig
     from prime_rl.orchestrator.clients import InferenceClient
 
 # Runtime dispatch is keyed on ``algo.type`` — it names the algorithm, and
