@@ -796,6 +796,7 @@ class DeepseekV4Indexer(nn.Module):
         )
         self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
+        self.logits_dtype = config.indexer_logits_dtype
 
     @torch.no_grad()  # Returns non-differentiable integer indices.
     def forward(
@@ -830,6 +831,7 @@ class DeepseekV4Indexer(nn.Module):
             amax_floor=VLLM_INDEXER_FP8_AMAX_FLOOR,
             cp_group_name=cp_group.group_name if cp_world_size > 1 else None,
             host_row_lengths=packed.index_row_lengths,
+            logits_dtype=self.logits_dtype,
         ).unsqueeze(0)
 
         # Mark indices-to-ignore with IGNORE_SLOT

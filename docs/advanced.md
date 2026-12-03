@@ -7,6 +7,7 @@ This page covers the specialized features layered on top of the core training st
 - [Custom Modeling](#custom-modeling)
   - [Router Precision](#router-precision)
   - [LM Head Precision](#lm-head-precision)
+  - [Sparse-Attention Indexer Precision](#sparse-attention-indexer-precision)
   - [Expert Parallelism Backends](#expert-parallelism-backends)
   - [Runtime Fusions](#runtime-fusions)
 - [Multimodal Training](#multimodal-training)
@@ -142,6 +143,10 @@ kernels and does not share this accumulation guarantee.
 ### LM head precision
 
 The LM head computes FP32 logits from its BF16 operands: one GEMM writes the logits in FP32 instead of rounding them to BF16 (fused and vanilla head). Gradients stay BF16. This matches inference, whose `enable_fp32_lm_head` defaults to `true` (vLLM's FP32 head), and lowers the trainer–inference mismatch.
+
+### Sparse-attention indexer precision
+
+DeepSeek-V4's indexer picks the top-k compressed KV entries each query attends to. On SM100 GPUs (B200, B300) vLLM computes its logits in BF16 by default, where exact ties at the top-k cutoff are common at long context: vLLM then picks other entries than the trainer, and other entries from one run to the next. Both sides compute them in FP32 instead, where ties are rare and the trainer and vLLM pick the same entries: the trainer through `trainer.model.dsv4_indexer_logits_dtype` (default `float32`), and the inference server by setting vLLM's `attention_config.indexer_logits_dtype = "float32"` whenever the served model's HF config has `model_type = "deepseek_v4"`, unless `inference.vllm.attention_config` sets its own. In `rl`, `trainer.model.dsv4_indexer_logits_dtype = "bfloat16"` also keeps the engines on vLLM's `auto` (BF16 on SM100). Engines that prime-rl does not launch (e.g. Dynamo workers) need `--attention-config '{"indexer_logits_dtype": "float32"}'` from their launcher. Other GPUs compute FP32 logits either way.
 
 ### FP32 parameters
 
