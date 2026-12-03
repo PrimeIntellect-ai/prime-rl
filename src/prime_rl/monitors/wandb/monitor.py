@@ -113,7 +113,7 @@ class WandbMonitor(Monitor):
 
         # Non-primary processes in shared mode wait for the primary to create the run.
         # Everyone else still retries to absorb transient W&B server errors (e.g. 404 on upsertBucket).
-        max_retries = 30 if shared_mode and not primary else 5
+        max_retries = 180 if shared_mode and not primary else 5
         try:
             self.wandb = init_wandb(max_retries)
         except UsageError as e:

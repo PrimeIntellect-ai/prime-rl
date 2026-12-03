@@ -1667,6 +1667,11 @@ def test_pd_bidirectional_kv_transfer():
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
     decode = config.for_pd_role("decode").build_kv_transfer_config()
     assert decode["kv_connector_extra_config"] == {"num_threads": 1}
+    config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}, pd_kv_lease_duration_s=180)
+    for role in ("prefill", "decode"):
+        assert (
+            config.for_pd_role(role).build_kv_transfer_config()["kv_connector_extra_config"]["kv_lease_duration"] == 180
+        )
 
 
 def test_pd_spill_to_store_runs_the_store_connector_in_capacity_only_mode():

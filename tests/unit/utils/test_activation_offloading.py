@@ -1,6 +1,7 @@
 import gc
 import weakref
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,7 @@ def offloader(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
     monkeypatch.setattr(torch.accelerator, "current_stream", nullcontext)
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda *args: torch.device("cpu"))
-    yield OffloadActivations
+    yield partial(OffloadActivations, torch.nn.Identity())
     gc.collect(2)
     if was_enabled:
         gc.enable()

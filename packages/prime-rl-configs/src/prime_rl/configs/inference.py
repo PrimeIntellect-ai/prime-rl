@@ -575,6 +575,9 @@ class InferenceConfig(BaseConfig):
     hisparse: HiSparseConfig | None = None
     """Enable vLLM HiSparse (experimental). Under disaggregated P/D it applies to decode instances only, and decode must not offload KV (``deployment.decode_kv_cache_offload = None``). vLLM checks its requirements at startup (a DSA model, no pipeline or decode context parallelism)."""
 
+    pd_kv_lease_duration_s: int | None = Field(None, gt=0)
+    """How long NIXL retains prefill KV blocks for a decode worker to read. None uses the connector default."""
+
     use_pd_kv_transfer: bool = False
     """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
 
@@ -784,6 +787,8 @@ class InferenceConfig(BaseConfig):
         spill = self.pd_spill_to_store if bidirectional else None
         if self.use_pd_kv_transfer:
             nixl_extra: dict[str, Any] = {"num_threads": 1}
+            if self.pd_kv_lease_duration_s is not None:
+                nixl_extra["kv_lease_duration"] = self.pd_kv_lease_duration_s
             if bidirectional:
                 nixl_extra |= {"bidirectional_kv_xfer": True, "decoder_kv_blocks_ttl": self.pd_decode_blocks_ttl_s}
             if spill is not None:

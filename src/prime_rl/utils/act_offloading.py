@@ -1,5 +1,6 @@
 # Adapted/copied from https://github.com/meta-pytorch/torchtune/blob/10c31c0abadf51dfa2bf606637cd81e812e3f8c9/torchtune/training/_activation_offloading.py
 
+import builtins
 from contextlib import nullcontext
 
 import psutil
@@ -316,7 +317,7 @@ class OffloadActivations(saved_tensors_hooks):
                     #    unpacked tensor to exist after the backward node has executed.
                     storage_refcount = torch._C._storage_Use_Count(maybe_gpu_tensor.untyped_storage()._cdata)
 
-                def hook(outputs, inputs):
+                def hook(outputs, inputs, node_identity=builtins.id(node)):
                     # create events for the current node inputs/outputs if they were streamed in
                     if brought_back_from_cpu:
                         # See Note: [Track views of the unpacked]
@@ -350,6 +351,8 @@ class OffloadActivations(saved_tensors_hooks):
                         self.s1.wait_event(event)
                         del self.bwd_tensor_stash[id]
 
+                    if builtins.id(self.curr_autograd_node) == node_identity:
+                        self.curr_autograd_node = None
                     return outputs
 
                 node.register_hook(hook)
