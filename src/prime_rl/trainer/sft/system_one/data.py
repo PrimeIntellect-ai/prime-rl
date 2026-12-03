@@ -211,10 +211,12 @@ class SystemOneSource(HFSource):
             self.logger.warning(f"Skipping record {request.id!r}: {num_tokens} tokens exceed seq_len {self.seq_len}")
             return None
         loss_mask, questions = np.zeros(num_tokens, dtype=bool), []
-        for question, spans, target in zip(request.questions, rendered["read_spans"], targets):
+        for question, question_read_spans, target in zip(request.questions, rendered["read_spans"], targets):
             if target is not None:
-                loss_mask[spans[-1][1] - 1] = True
-            questions.append({"type": question.type, "options": question.options, "reads": spans, "target": target})
+                loss_mask[question_read_spans[-1][1] - 1] = True
+            questions.append(
+                {"type": question.type, "options": question.options, "reads": question_read_spans, "target": target}
+            )
         return {
             "input_ids": np.array(rendered["input_ids"], dtype=np.int64),
             "position_ids": np.concatenate([np.arange(n) for n in rendered["seq_lens"]]),
