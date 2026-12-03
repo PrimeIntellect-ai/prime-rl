@@ -3,16 +3,15 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.base import ComponentConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
-from prime_rl.configs.blocks.client import VLLMClientConfig
+from prime_rl.configs.blocks.client import VLLMClientConfig, resolve_client_roles
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, HeartbeatConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.configs.components.orchestrator.sources import EvalSourcesConfig, ScheduledEvalConfig
-from prime_rl.utils.config import default_output_dir, resolve_client_roles
 
 
 class ServedEvalConfig(EvalSourcesConfig):

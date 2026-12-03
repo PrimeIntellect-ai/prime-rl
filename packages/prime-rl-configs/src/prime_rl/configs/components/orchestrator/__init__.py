@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated
+from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, default_output_dir
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
@@ -19,7 +19,6 @@ from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastCo
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
-from prime_rl.utils.config import default_output_dir
 from prime_rl.utils.diff import Live
 
 

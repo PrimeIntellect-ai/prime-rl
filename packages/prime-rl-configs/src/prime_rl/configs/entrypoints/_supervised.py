@@ -4,7 +4,13 @@ from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, EntrypointConfig, Placement, build_component_config
+from prime_rl.configs.base import (
+    ComponentConfig,
+    EntrypointConfig,
+    Placement,
+    build_component_config,
+    dump_resolved_config,
+)
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
@@ -24,7 +30,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.entrypoints.inference import ServingSection
-from prime_rl.utils.config import dump_resolved_config, find_package_resource
+from prime_rl.utils.config import find_package_resource
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):

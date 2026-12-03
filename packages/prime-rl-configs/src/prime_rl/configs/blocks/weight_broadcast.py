@@ -2,8 +2,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field
 
-from prime_rl.configs.base import BaseConfig
-from prime_rl.utils.config import dump_resolved_config
+from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
 
 class BaseWeightBroadcastConfig(BaseConfig):

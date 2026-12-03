@@ -25,7 +25,8 @@ config = cli(RLConfig, args=["@", "path/to/rl.toml"])
 
 ```
 prime_rl/configs/
-  base.py          BaseConfig, EntrypointConfig, ComponentConfig, Placement, build_component_config, dump_components
+  base.py          BaseConfig, EntrypointConfig, ComponentConfig, Placement, build_component_config, dump_components,
+                   dump_resolved_config, default_output_dir
   entrypoints/     the configs that users write: rl, sft, pretrain, eval, inference (_supervised: shared by sft and pretrain)
   components/      the configs that one process reads
     trainer/       __init__: TrainerSection, TrainerConfig · sft · pretrain · base · model · moe · optim · loss · data · ckpt
@@ -38,7 +39,7 @@ prime_rl/configs/
 
 To find a field, follow its TOML path. `[trainer.optim]` is in `components/trainer/optim.py`. `[orchestrator.train.source]` is in `components/orchestrator/sources.py`. A top-level table that several entrypoints share, such as `[weight_broadcast]` or `[slurm]`, is in `blocks/`. A table that one entrypoint owns, such as the rl `[deployment]`, is in that entrypoint's module.
 
-`test_config_package_follows_its_rules` enforces these rules:
+`test_config_package_follows_its_rules` and `test_config_utils_hold_no_config_logic` enforce these rules:
 
 1. A module in `components/` defines at most one `ComponentConfig`, next to its section. Each entry in `components/` defines at least one. No module outside `components/` defines one.
 2. Each class name is unique in the package. Prefix a name with its component when two components need the same concept (`TrainerModelConfig`, `OrchestratorModelConfig`).
@@ -53,6 +54,7 @@ To find a field, follow its TOML path. `[trainer.optim]` is in `components/train
        setup: float | None = Field(None, gt=0)
        """Seconds for task setup (None = no limit)."""
    ```
+6. Config logic lives in `prime_rl.configs`. `prime_rl.utils` holds the helpers that do not know any config, such as `cli`, the `mode` checks, config diffs and parser names, and imports nothing from `prime_rl.configs`.
 
 ## Config rules
 

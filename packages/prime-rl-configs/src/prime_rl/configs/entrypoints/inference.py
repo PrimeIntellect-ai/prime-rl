@@ -3,7 +3,13 @@ from typing import Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import EntrypointConfig, Placement, build_component_config
+from prime_rl.configs.base import (
+    EntrypointConfig,
+    Placement,
+    build_component_config,
+    default_output_dir,
+    dump_resolved_config,
+)
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
 from prime_rl.configs.components.engine.deployment import (
@@ -15,7 +21,7 @@ from prime_rl.configs.components.engine.deployment import (
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
-from prime_rl.utils.config import default_output_dir, dump_resolved_config, find_package_resource
+from prime_rl.utils.config import find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
