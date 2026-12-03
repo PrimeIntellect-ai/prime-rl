@@ -16,7 +16,7 @@ from prime_rl.configs.shared import (
     VLLMClientConfig,
     WeightBroadcastConfig,
 )
-from prime_rl.utils.config import BaseConfig, default_output_dir
+from prime_rl.utils.config import BaseConfig, default_output_dir, resolve_client_roles
 
 
 class ServedEvalConfig(EvalSourcesConfig):
@@ -56,11 +56,14 @@ class ServedEvalConfig(EvalSourcesConfig):
     def validate_inference_metrics_roles(self):
         if self.inference_metrics_roles is not None:
             admin_urls = self.client.admin_base_url or []
-            if len(self.inference_metrics_roles) != len(admin_urls):
+            try:
+                resolve_client_roles(len(admin_urls), self.inference_metrics_roles)
+            except ValueError as err:
                 raise ValueError(
                     f"inference_metrics_roles has {len(self.inference_metrics_roles)} role(s) but "
-                    f"client.admin_base_url has {len(admin_urls)} URL(s): give one role per admin URL"
-                )
+                    f"client.admin_base_url has {len(admin_urls)} URL(s): give one role per admin URL "
+                    "(or one uniform block per pod under internal DP)"
+                ) from err
         return self
 
     @property
