@@ -91,14 +91,14 @@ class SystemOne:
         position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
         seq_lens = micro_batch["seq_lens"].to("cuda", non_blocking=True)
 
-        def readout(hidden_states: Tensor) -> dict[str, Tensor]:
+        def decision_head(hidden_states: Tensor) -> dict[str, Tensor]:
             logits = self.strategy.option_logits(model, hidden_states[0], input_ids[0], inputs.packed_questions)
             assert logits.shape == inputs.option_slots.shape, f"option_logits returned shape {tuple(logits.shape)}"
             return decision_loss(logits, inputs, self.config.data.system_one.brier_weight)
 
         # Inside the forward, before FSDP reshards the root parameters; a closure, so FSDP casts no float32 target
         with maybe_activation_offloading(self.config.model.ac_offloading, model):
-            out = model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens, hidden_states_fn=readout)
+            out = model(input_ids=input_ids, position_ids=position_ids, seq_lens=seq_lens, head_fn=decision_head)
         # Accuracy says how often the top option is right, which the loss alone does not show
         prefix, keep = "loss" if torch.is_grad_enabled() else "val", ~torch.isnan(out["loss"].detach())
         self.stats.add(f"{prefix}/accuracy", out["accuracy"], mask=keep.expand_as(out["accuracy"]))

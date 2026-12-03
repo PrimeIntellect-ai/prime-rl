@@ -136,13 +136,13 @@ def test_decision_loss():
     assert logits.grad[2:5].tolist() == [0.0, 0.0, 0.0]  # the unlabelled question
 
 
-def test_hidden_states_fn():
+def test_head_fn():
     model = nn.Module()
     model.model = lambda input_ids, position_ids, **kwargs: SimpleNamespace(last_hidden_state=2 * input_ids[..., None])
     model.lm_head = lambda hidden_states, labels, temperature, support: ("lm_head", hidden_states)
     _patch_model_forward(model)
     input_ids = torch.tensor([[1, 2, 3]])
-    assert model(input_ids=input_ids, hidden_states_fn=lambda hidden: {"loss": hidden.sum()})["loss"].item() == 12
+    assert model(input_ids=input_ids, head_fn=lambda hidden: {"loss": hidden.sum()})["loss"].item() == 12
     name, hidden_states = model(input_ids=input_ids)
     assert name == "lm_head" and hidden_states.flatten().tolist() == [2, 4, 6]
 

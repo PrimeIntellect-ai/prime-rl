@@ -686,7 +686,7 @@ def _patch_model_forward(model: nn.Module) -> None:
         logits_to_keep: int = 0,
         temperature: torch.Tensor | None = None,
         support: TokenSupport | None = None,
-        hidden_states_fn=None,
+        head_fn=None,
         **kwargs: object,
     ) -> PrimeLmOutput:
         if position_ids is None:
@@ -697,8 +697,8 @@ def _patch_model_forward(model: nn.Module) -> None:
             model_kwargs["inputs_embeds"] = inputs_embeds
         outputs = self.model(**model_kwargs)
         hidden_states = outputs.last_hidden_state
-        if hidden_states_fn is not None:
-            return hidden_states_fn(hidden_states)
+        if head_fn is not None:
+            return head_fn(hidden_states)
 
         # Slice hidden states for logits_to_keep
         slice_indices = (
