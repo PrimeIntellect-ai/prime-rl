@@ -1820,7 +1820,7 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
     assert components["router"]["router"]["policy"] == "consistent_hash"
     assert components["router"]["router"]["request_timeout_secs"] == 600
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
-    assert components["engine-prefill"]["use_pd_kv_transfer"]
+    assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None}
 
 
 def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
@@ -2360,7 +2360,7 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
         (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
-        (RLConfig, {**RL_MINIMAL, "inference": {"use_pd_kv_transfer": True}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"deployment": {"type": "single_node"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
@@ -2378,7 +2378,7 @@ def test_entrypoints_reject_component_fields_their_launcher_fills(entrypoint, da
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "use_pd_kv_transfer", "pd_decode_blocks_ttl_s", "pd_spill_to_store"},
+            {"weight_broadcast", "pd_kv_transfer"},
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),

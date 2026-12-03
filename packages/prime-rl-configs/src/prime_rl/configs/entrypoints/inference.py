@@ -9,6 +9,7 @@ from prime_rl.configs.components.engine import (
     EngineSection,
     InferenceDeploymentConfig,
     KVCacheOffloadConfig,
+    PDKVTransferConfig,
     SingleNodeInferenceDeploymentConfig,
     WeightBroadcastConfig,
     prefill_uses_deepep_high_throughput,
@@ -153,10 +154,7 @@ class InferenceSection(ServingSection):
             raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
         deployment = self.deployment
         config = super().engine_config(weight_broadcast)
-        config.use_pd_kv_transfer = True
-        if deployment.bidirectional_kv_transfer is not None:
-            config.pd_decode_blocks_ttl_s = deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
-            config.pd_spill_to_store = deployment.bidirectional_kv_transfer.spill_to_store
+        config.pd_kv_transfer = PDKVTransferConfig(bidirectional=deployment.bidirectional_kv_transfer)
         config.kv_cache_offload = self.kv_cache_offload_by_role[role]
         role_nodes = deployment.prefill_nodes_per_replica if role == "prefill" else deployment.decode_nodes_per_replica
         dp_local = config.vllm.data_parallel_size_local or config.vllm.data_parallel_size
@@ -167,7 +165,10 @@ class InferenceSection(ServingSection):
         if role == "prefill":
             config.server.port = deployment.prefill_port
             config.hisparse = None
-            if config.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
+            if (
+                deployment.bidirectional_kv_transfer is not None
+                and "kv_load_failure_policy" not in self.model_fields_set
+            ):
                 config.kv_load_failure_policy = "recompute"
             role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
             role_vllm.update(deployment.prefill_vllm_overrides)
