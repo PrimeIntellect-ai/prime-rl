@@ -12,7 +12,7 @@ import psutil
 import pytest
 
 from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
-from prime_rl.entrypoints.env_worker_pool import start_sample_server, stop_sample_server
+from prime_rl.entrypoints.env_worker_pool import bind_address, start_sample_server, stop_sample_server
 from prime_rl.env.sample_server import SampleServer
 from prime_rl.env.types import SampleToScore
 from prime_rl.transports.batch.types import SampleBody
@@ -100,3 +100,31 @@ def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
     finally:
         if pool.poll() is None:
             pool.kill()
+
+
+# A taskset that ships with verifiers, so these run wherever prime-rl does.
+BUILTIN_ENV = {"taskset": {"id": "harbor"}}
+
+
+def test_the_pool_binds_its_own_address_else_the_pods(monkeypatch):
+    monkeypatch.delenv("PRL_ENV_BIND_ADDRESS", raising=False)
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV)) is None
+
+    monkeypatch.setenv("PRL_ENV_BIND_ADDRESS", "tcp://0.0.0.0:5000")
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV)) == "tcp://0.0.0.0:5000"
+    assert (
+        bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, serve={"address": "tcp://127.0.0.1:6000"}))
+        == "tcp://127.0.0.1:6000"
+    )
+
+
+def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_them(monkeypatch):
+    # A pool an external orchestrator runs has no serve.address: its sample server must
+    # not fall back to loopback, which trainer ranks on other hosts can't reach.
+    monkeypatch.setenv("PRL_ENV_BIND_ADDRESS", "tcp://0.0.0.0:5000")
+    process, death_pipe, store_url, _ = start_sample_server(EnvWorkerPoolConfig(env=BUILTIN_ENV), None)
+    try:
+        assert "127.0.0.1" not in store_url
+    finally:
+        death_pipe.close()
+        stop_sample_server(process)

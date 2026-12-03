@@ -110,8 +110,10 @@ def kept(hook: PayloadHook) -> vf.Trace:
     return t
 
 
-def restore_ref(trace_id: str, directory="/ckpt") -> RestoreRef:
-    return RestoreRef(trace_id=trace_id, path=f"{directory}/{trace_id}.restore", snapshot={"id": f"s-{trace_id}"})
+def restore_ref(episode_id: str, directory="/ckpt") -> RestoreRef:
+    return RestoreRef(
+        episode_id=episode_id, path=f"{directory}/{episode_id}.restore", snapshots=[{"id": f"s-{episode_id}"}]
+    )
 
 
 def test_the_sink_state_round_trips_through_the_checkpoint_file(tmp_path):
@@ -322,6 +324,7 @@ class FakeEnv:
 
 def dispatcher(env: FakeEnv) -> Dispatcher:
     d = Dispatcher.__new__(Dispatcher)
+    d.foreign = set()
     d.train_envs = SimpleNamespace(get=lambda name: env)
     d.eval_envs = None
     d.train_scheduling_disabled = False
@@ -417,14 +420,14 @@ def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
     by_id = {g.group_id: g for g in groups}
     assert set(by_id) == {a_id, b.group_id}
     assert by_id[a_id].episodes_to_schedule == 1 and by_id[b.group_id].episodes_to_schedule == 0
-    assert [(e.group_id, e.restore and e.restore.trace_id) for e in episodes] == [
+    assert [(e.group_id, e.restore and e.restore.episode_id) for e in episodes] == [
         (a_id, "t0"),
         (a_id, "t1"),
         (a_id, None),
         (b.group_id, "t3"),
     ]
     # What continues no train episode in flight is left for the caller to delete.
-    assert {ref.trace_id for ref in restores.values()} == {"t4", "t5"}
+    assert {ref.episode_id for ref in restores.values()} == {"t4", "t5"}
     # Writing the checkpoint moves or drops a restore point: the waiting episode keeps its own.
     episodes[0].restore.path = "/elsewhere"
     episodes[0].restore = None
@@ -437,6 +440,33 @@ def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
     resumed.resume_open_work(groups, episodes)
     for g in resumed.groups.values():
         assert g.emitted + g.episodes_to_schedule == g.target_episodes
+
+
+def test_a_forked_run_never_owns_the_snapshots_a_restore_point_carries_over():
+    """An episode continued from another run's checkpoint is saved again before it
+    reaches a call: its new restore point still holds the other run's snapshot, which
+    this run neither records nor deletes."""
+
+    async def run():
+        env = FakeEnv()
+        d = dispatcher(env)
+        resumed = group(to_schedule=0, emitted=1)
+        d.resume_open_work([resumed], [OpenEpisode(resumed.group_id, restore_ref("parent"), owned=False)])
+        assert await d.try_schedule("train")
+        (meta,) = d.inflight.values()
+        carried = restore_ref("e1")
+        carried.snapshots = [{"id": "s-parent"}, {"id": "s-e1"}]
+
+        _, (episode,) = d.open_work({meta.dispatch_id: carried})
+        assert episode.foreign == {"s-parent"}
+        assert owned_snapshots({"episodes": [episode]}) == [{"id": "s-e1"}]
+        assert Orchestrator.own_snapshots(SimpleNamespace(dispatcher=d), [carried]) == [{"id": "s-e1"}]
+
+        for task in list(d.inflight):
+            task.cancel()
+        await asyncio.gather(*d.inflight, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_results_on_their_way_into_a_full_queue_are_queued_results():
@@ -475,7 +505,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     o.control_steps = set()
     o.progress = o.train_source = None
     o.config_state = lambda: {}
-    restore = RestoreRef(trace_id="t1", path=str(tmp_path / "t1.restore"), snapshot={"id": "s1"})
+    restore = RestoreRef(episode_id="e1", path=str(tmp_path / "e1.restore"), snapshots=[{"id": "s1"}])
 
     class Env:
         orphan_snapshots: list = []
@@ -488,7 +518,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
             events.append("release")
 
     o.train_envs = [Env()]
-    o.dispatcher = SimpleNamespace(inflight_train_count=1)
+    o.dispatcher = SimpleNamespace(inflight_train_count=1, foreign=set())
     ledger = SimpleNamespace(record=lambda step, snapshots: events.append(("record", step)), orphan=lambda _: None)
     o.ckpt_manager = SimpleNamespace(
         get_ckpt_path=lambda step: tmp_path / f"step_{step}",
