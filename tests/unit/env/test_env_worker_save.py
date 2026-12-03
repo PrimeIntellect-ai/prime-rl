@@ -97,12 +97,13 @@ def test_save_writes_one_restore_point_per_episode_and_deletes_the_snapshots_of_
     ]
 
 
-def test_a_restore_point_of_an_older_checkpoint_still_reads(tmp_path, monkeypatch):
-    """A file and a reference written when a restore point continued a single trace."""
+def test_a_restore_point_of_an_older_checkpoint(tmp_path, monkeypatch):
+    """A file and a reference written when a restore point continued a single trace: the
+    reference still reads, the file (pickled then) does not, so its episode starts over."""
     monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
     path = tmp_path / "t1.restore"
     path.write_bytes(pickle.dumps({"episode_id": "e1", "trace": point("t1")}))
-    assert read_restore(str(path)) == ("e1", point("t1"))
+    assert read_restore(str(path)) is None
 
     ref = RestoreRef.__new__(RestoreRef)
     ref.__setstate__(
@@ -119,7 +120,7 @@ def test_a_restore_point_of_an_older_checkpoint_still_reads(tmp_path, monkeypatc
 def test_an_unreadable_restore_file_starts_the_rollout_over(tmp_path, monkeypatch):
     monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
     assert read_restore(str(tmp_path / "missing.restore")) is None
-    (tmp_path / "broken.restore").write_bytes(b"not a pickle")
+    (tmp_path / "broken.restore").write_bytes(b"\xc1 not msgpack")
     assert read_restore(str(tmp_path / "broken.restore")) is None
 
 

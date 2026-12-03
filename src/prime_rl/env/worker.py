@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import pickle
 import tempfile
 import threading
 import time
@@ -25,7 +24,7 @@ from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
-from prime_rl.env.encoding import pack
+from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -201,7 +200,7 @@ def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Pa
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                pickle.dump({"episode_id": episode_id, "restore": point}, f, protocol=5)
+                f.write(pack({"episode_id": episode_id, "restore": point}))
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -211,13 +210,11 @@ def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Pa
 
 
 def read_restore(path: str) -> tuple[str, dict] | None:
-    """The episode id and restore point `write_restores` wrote to `path`, or the saved
-    trace of a file written before episodes were saved whole; None if the file cannot be
-    read or is outside the run directory."""
+    """The episode id and restore point `write_restores` wrote to `path`; None if the
+    file cannot be read or is outside the run directory."""
     try:
-        with open(confined(path), "rb") as f:
-            saved = pickle.load(f)
-        return saved["episode_id"], saved["restore"] if "restore" in saved else saved["trace"]
+        saved = unpack(confined(path).read_bytes())
+        return saved["episode_id"], saved["restore"]
     except Exception as e:  # noqa: BLE001 - the episode starts over instead
         get_logger().warning(f"Could not read restore file {path}, so its episode starts over - {e!r}")
         return None
