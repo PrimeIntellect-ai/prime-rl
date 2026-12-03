@@ -1,0 +1,473 @@
+import ctypes
+import errno
+import json
+import mmap
+import os
+import signal
+import socket
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event, Thread
+from typing import Any
+
+from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig
+from prime_rl.configs.entrypoints.inference import InferenceSection
+from prime_rl.utils.config import cli
+from prime_rl.utils.logger import get_logger
+from prime_rl.utils.process import cleanup_processes, wait_for_port
+
+MOONCAKE_RPC_PORT = 50051
+MOONCAKE_METADATA_PORT = 8080
+MOONCAKE_CLIENT_PORT = 50052
+MOONCAKE_LOCAL_BUFFER_SIZE = 4294967296
+MOONCAKE_MASTER_WAIT_TIMEOUT_S = 3600.0
+MOONCAKE_CLIENT_WAIT_TIMEOUT_S = 600.0
+DEFAULT_MOONCAKE_CONFIG_PATH = Path("/tmp/prime-rl-mooncake/config.json")
+CACHELIB_SLAB_SIZE = 16 * 1024 * 1024
+_MPOL_BIND = 2
+
+
+def build_mooncake_master_cmd(config: MooncakeMasterConfig) -> list[str]:
+    lease_ttl_ms = int(config.lease_ttl_s * 1000)
+    cmd = [
+        "mooncake_master",
+        f"-rpc_port={MOONCAKE_RPC_PORT}",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        f"-http_metadata_server_port={MOONCAKE_METADATA_PORT}",
+        f"-default_kv_lease_ttl={lease_ttl_ms}",
+    ]
+    if config.disk_path is not None:
+        cmd.extend(["-enable_offload=true", f"-root_fs_dir={config.disk_path}"])
+    return cmd
+
+
+def run_mooncake_master(config: MooncakeMasterConfig) -> None:
+    cmd = build_mooncake_master_cmd(config)
+    if config.disk_path is not None:
+        config.disk_path.mkdir(parents=True, exist_ok=True)
+    os.execvp(cmd[0], cmd)
+
+
+def build_mooncake_client_cmd(
+    offload: MooncakeKVCacheOffloadConfig,
+    *,
+    local_ip: str,
+    master_host: str,
+    device_name: str | None = None,
+    port: int = MOONCAKE_CLIENT_PORT,
+    global_segment_size: int | None = None,
+) -> list[str]:
+    assert offload.cpu is not None
+    resolved_device = offload.device_name if device_name is None else device_name
+    segment_bytes = offload.cpu.num_bytes if global_segment_size is None else global_segment_size
+    cmd = [
+        "mooncake_client",
+        f"-host={local_ip}",
+        f"-port={port}",
+        f"-master_server_address={master_host}:{MOONCAKE_RPC_PORT}",
+        f"-metadata_server=http://{master_host}:{MOONCAKE_METADATA_PORT}/metadata",
+        "-protocol=rdma",
+        f"-global_segment_size={segment_bytes}",
+    ]
+    if resolved_device:
+        cmd.append(f"-device_names={resolved_device}")
+    if offload.disk is not None:
+        cmd.append("-enable_offload=true")
+    return cmd
+
+
+def build_standalone_store_config(
+    offload: MooncakeKVCacheOffloadConfig,
+    *,
+    master_host: str,
+    device_name: str | None = None,
+) -> dict[str, Any]:
+    resolved_device = offload.device_name if device_name is None else device_name
+    return {
+        "mode": "standalone-store",
+        "global_segment_size": 0,
+        "local_buffer_size": MOONCAKE_LOCAL_BUFFER_SIZE,
+        "protocol": "rdma",
+        "device_name": resolved_device,
+        "master_server_address": f"{master_host}:{MOONCAKE_RPC_PORT}",
+        "metadata_server": f"http://{master_host}:{MOONCAKE_METADATA_PORT}/metadata",
+        "enable_offload": bool(offload.disk),
+    }
+
+
+def resolve_device_name(offload: MooncakeKVCacheOffloadConfig) -> str:
+    return os.environ.get("MOONCAKE_DEVICE_NAME") or offload.device_name or ""
+
+
+def require_mooncake_store(inference: InferenceSection | None, *, slurm: object | None) -> None:
+    """Fail fast when a local launcher run enables Mooncake offload without SLURM or an external store."""
+    if slurm is not None or inference is None or inference.mooncake_master_config() is None:
+        return
+    if os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
+        return
+    raise ValueError(
+        "Mooncake KV cache offload requires SLURM ([slurm]) or an external Mooncake store "
+        "(MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH). Use type = 'native' for local runs."
+    )
+
+
+def _mbind_permitted() -> bool:
+    """Probe whether seccomp/capabilities permit ``mbind(MPOL_BIND)``."""
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return True
+    libnuma.mbind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_uint,
+    ]
+    libnuma.mbind.restype = ctypes.c_long
+    mm = mmap.mmap(-1, 4096)
+    try:
+        buf = (ctypes.c_char * 1).from_buffer(mm)
+        nodemask = ctypes.c_ulong(1)
+        rc = libnuma.mbind(
+            ctypes.addressof(buf),
+            4096,
+            _MPOL_BIND,
+            ctypes.byref(nodemask),
+            8 * ctypes.sizeof(ctypes.c_ulong),
+            0,
+        )
+        return not (rc != 0 and ctypes.get_errno() == errno.EPERM)
+    finally:
+        buf = None  # release exported buffer before closing mmap
+        mm.close()
+
+
+def _filter_nccl_ib_hca(devices: list[str], spec: str) -> list[str]:
+    spec = spec.strip()
+    if not spec:
+        return devices
+    exclude = spec.startswith("^")
+    if exclude:
+        spec = spec[1:]
+    exact = spec.startswith("=")
+    if exact:
+        spec = spec[1:]
+    terms = [t.split(":", 1)[0].strip() for t in spec.split(",") if t.strip()]
+    if not terms:
+        return devices
+
+    def matches(dev: str) -> bool:
+        return dev in terms if exact else any(dev.startswith(t) for t in terms)
+
+    if exclude:
+        return [d for d in devices if not matches(d)]
+    return [d for d in devices if matches(d)]
+
+
+def _discover_active_rdma_devices(
+    sysfs_ib: Path = Path("/sys/class/infiniband"),
+    sysfs_verbs: Path = Path("/sys/class/infiniband_verbs"),
+    dev_ib: Path = Path("/dev/infiniband"),
+) -> list[str]:
+    if not sysfs_ib.is_dir():
+        return []
+    accessible: set[str] = set()
+    if sysfs_verbs.is_dir():
+        for uverbs in sysfs_verbs.glob("uverbs*"):
+            ibdev_file = uverbs / "ibdev"
+            if ibdev_file.is_file() and os.access(dev_ib / uverbs.name, os.R_OK | os.W_OK):
+                accessible.add(ibdev_file.read_text().strip())
+
+    devices: list[str] = []
+    for dev_dir in sorted(sysfs_ib.iterdir()):
+        dev = dev_dir.name
+        if accessible and dev not in accessible:
+            continue
+        ports_dir = dev_dir / "ports"
+        if not ports_dir.is_dir():
+            continue
+        if any(
+            (p / "state").is_file() and (p / "state").read_text().strip().startswith("4: ACTIVE")
+            for p in ports_dir.iterdir()
+        ):
+            devices.append(dev)
+    return _filter_nccl_ib_hca(devices, os.environ.get("NCCL_IB_HCA", ""))
+
+
+def _group_devices_by_numa(
+    devices: list[str],
+    sysfs_ib: Path = Path("/sys/class/infiniband"),
+) -> dict[int, list[str]]:
+    groups: dict[int, list[str]] = {}
+    for dev in devices:
+        numa_file = sysfs_ib / dev / "device" / "numa_node"
+        if not numa_file.is_file():
+            continue
+        try:
+            node = int(numa_file.read_text().strip())
+        except ValueError:
+            continue
+        if node >= 0:
+            groups.setdefault(node, []).append(dev)
+    return groups
+
+
+def _discover_gpu_numa_nodes(sysfs_pci: Path = Path("/sys/bus/pci/devices")) -> set[int]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        return set()
+    nodes: set[int] = set()
+    for line in out.splitlines():
+        bus = line.strip().lower()
+        if not bus:
+            continue
+        domain, _, rest = bus.partition(":")
+        if len(domain) == 8 and domain.startswith("0000"):
+            bus = f"{domain[4:]}:{rest}"
+        numa_file = sysfs_pci / bus / "numa_node"
+        if numa_file.is_file():
+            try:
+                node = int(numa_file.read_text().strip())
+                if node >= 0:
+                    nodes.add(node)
+            except ValueError:
+                pass
+    return nodes
+
+
+def _parse_cpulist(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _numa_allowed_cpus(numa_node: int, sysfs_node: Path = Path("/sys/devices/system/node")) -> set[int]:
+    cpulist_file = sysfs_node / f"node{numa_node}" / "cpulist"
+    if not cpulist_file.is_file():
+        return set()
+    cpus = _parse_cpulist(cpulist_file.read_text())
+    if hasattr(os, "sched_getaffinity"):
+        cpus &= os.sched_getaffinity(0)
+    return cpus
+
+
+def _split_segment_bytes(total_bytes: int, count: int) -> list[int]:
+    if count <= 1 or total_bytes < count * CACHELIB_SLAB_SIZE:
+        return [total_bytes]
+    total_slabs = total_bytes // CACHELIB_SLAB_SIZE
+    remainder_bytes = total_bytes % CACHELIB_SLAB_SIZE
+    base_slabs, extra_slabs = divmod(total_slabs, count)
+    shards = [(base_slabs + (1 if i < extra_slabs else 0)) * CACHELIB_SLAB_SIZE for i in range(count)]
+    shards[0] += remainder_bytes
+    return shards
+
+
+def plan_mooncake_clients(
+    offload: MooncakeKVCacheOffloadConfig,
+    *,
+    device_name: str,
+    mbind_ok: bool,
+    discovered_devices: list[str],
+    device_numa_groups: dict[int, list[str]],
+    gpu_numa_nodes: set[int],
+) -> tuple[list[tuple[int, str, int, int | None]], str]:
+    """Plan ``mooncake_client`` process(es) and the vLLM ``standalone-store`` device string.
+
+    Under containerd ``RuntimeDefault`` seccomp without ``CAP_SYS_NICE``, ``mooncake_client``
+    aborts on ``mbind`` whenever a single process spans >1 RDMA NIC NUMA node. Splitting into one
+    process per socket-local HCA group keeps ``GetNicNumaNodes().size() == 1`` (skipping
+    ``mbind``) while pinning CPU affinity for local first-touch DRAM allocation.
+    """
+    assert offload.cpu is not None
+    effective_device = device_name or ",".join(discovered_devices)
+    if mbind_ok or len(device_numa_groups) <= 1:
+        return [(MOONCAKE_CLIENT_PORT, effective_device, offload.cpu.num_bytes, None)], effective_device
+
+    matching_nodes = sorted(device_numa_groups.keys() & gpu_numa_nodes)
+    target_nodes = matching_nodes or sorted(device_numa_groups)
+    shards = _split_segment_bytes(offload.cpu.num_bytes, len(target_nodes))
+    plans = [
+        (MOONCAKE_CLIENT_PORT + idx, ",".join(device_numa_groups[node]), shard, node)
+        for idx, (node, shard) in enumerate(zip(target_nodes, shards))
+    ]
+    return plans, effective_device
+
+
+def setup_mooncake_client(
+    offload: MooncakeKVCacheOffloadConfig,
+    *,
+    master_host: str,
+) -> list[subprocess.Popen]:
+    """Wait for the shared Mooncake master, start local ``mooncake_client`` process(es) if this
+    node contributes DRAM capacity, and write the standalone-store JSON for vLLM.
+    """
+    assert offload.cpu is not None
+    logger = get_logger()
+    logger.info(f"Waiting for Mooncake master on {master_host}:{MOONCAKE_RPC_PORT} and :{MOONCAKE_METADATA_PORT}")
+    wait_for_port(
+        master_host,
+        MOONCAKE_RPC_PORT,
+        name="mooncake_master RPC",
+        timeout=MOONCAKE_MASTER_WAIT_TIMEOUT_S,
+        poll_interval=1.0,
+    )
+    wait_for_port(
+        master_host,
+        MOONCAKE_METADATA_PORT,
+        name="mooncake_master HTTP metadata",
+        timeout=MOONCAKE_MASTER_WAIT_TIMEOUT_S,
+        poll_interval=1.0,
+    )
+
+    device_name = resolve_device_name(offload)
+    explicit_devices = [d.strip() for d in device_name.split(",") if d.strip()]
+    discovered = explicit_devices or _discover_active_rdma_devices()
+    mbind_ok = _mbind_permitted()
+    numa_groups = {} if mbind_ok else _group_devices_by_numa(discovered)
+    gpu_nodes = set() if (mbind_ok or len(numa_groups) <= 1) else _discover_gpu_numa_nodes()
+
+    plans, store_device_name = plan_mooncake_clients(
+        offload,
+        device_name=device_name,
+        mbind_ok=mbind_ok,
+        discovered_devices=discovered,
+        device_numa_groups=numa_groups,
+        gpu_numa_nodes=gpu_nodes,
+    )
+
+    client_procs: list[subprocess.Popen] = []
+    if offload.cpu.num_bytes > 0:
+        local_ip = (
+            os.environ.get("PRL_INFERENCE_HOST")
+            or os.environ.get("POD_IP")
+            or socket.gethostbyname(socket.gethostname())
+        )
+        base_disk_dir: Path | None = None
+        if offload.disk is not None:
+            offload.disk.path.mkdir(parents=True, exist_ok=True)
+            base_disk_dir = offload.disk.path
+            os.environ["MOONCAKE_OFFLOAD_FSDIR"] = str(base_disk_dir)
+            os.environ["MOONCAKE_OFFLOAD_FILE_STORAGE_PATH"] = str(base_disk_dir)
+            os.environ["MOONCAKE_OFFLOAD_ENABLE_EVICTION"] = "true"
+
+        try:
+            for port, client_devices, shard_bytes, numa_node in plans:
+                client_cmd = build_mooncake_client_cmd(
+                    offload,
+                    local_ip=local_ip,
+                    master_host=master_host,
+                    device_name=client_devices,
+                    port=port,
+                    global_segment_size=shard_bytes,
+                )
+                launch_cmd = client_cmd
+                if numa_node is not None and (cpus := _numa_allowed_cpus(numa_node)):
+                    launch_cmd = [
+                        sys.executable,
+                        "-c",
+                        "import os, sys; os.sched_setaffinity(0, set(map(int, sys.argv[1].split(',')))); os.execvp(sys.argv[2], sys.argv[2:])",
+                        ",".join(str(c) for c in sorted(cpus)),
+                        *client_cmd,
+                    ]
+                proc_env = None
+                if base_disk_dir is not None and len(plans) > 1 and numa_node is not None:
+                    shard_disk = base_disk_dir / f"numa_{numa_node}"
+                    shard_disk.mkdir(parents=True, exist_ok=True)
+                    proc_env = {
+                        **os.environ,
+                        "MOONCAKE_OFFLOAD_FSDIR": str(shard_disk),
+                        "MOONCAKE_OFFLOAD_FILE_STORAGE_PATH": str(shard_disk),
+                    }
+                logger.info(
+                    f"Starting mooncake_client on {local_ip}:{port} "
+                    f"(master={master_host}:{MOONCAKE_RPC_PORT}, contributed_bytes={shard_bytes}, "
+                    f"devices={client_devices or 'auto'}, numa={numa_node})"
+                )
+                proc = subprocess.Popen(launch_cmd, env=proc_env)
+                client_procs.append(proc)
+                wait_for_port(
+                    local_ip,
+                    port,
+                    name="mooncake_client",
+                    timeout=MOONCAKE_CLIENT_WAIT_TIMEOUT_S,
+                    process=proc,
+                    poll_interval=1.0,
+                )
+        except Exception:
+            cleanup_processes(client_procs)
+            raise
+
+    store_config = build_standalone_store_config(offload, master_host=master_host, device_name=store_device_name)
+    config_path = Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(store_config))
+    os.environ["MOONCAKE_CONFIG_PATH"] = str(config_path)
+    os.environ.setdefault("PYTHONHASHSEED", "0")
+    logger.info(
+        f"Configured Mooncake standalone-store at {config_path} "
+        f"(master={master_host}:{MOONCAKE_RPC_PORT}, contributed_bytes={offload.cpu.num_bytes}, "
+        f"devices={store_device_name or 'auto'})"
+    )
+    return client_procs
+
+
+@contextmanager
+def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Iterator[None]:
+    """Ensure ``PYTHONHASHSEED=0`` for offloaded engines and manage Kubernetes ``mooncake_client`` lifecycle."""
+    if kv_cache_offload is not None:
+        os.environ.setdefault("PYTHONHASHSEED", "0")
+    client_procs: list[subprocess.Popen] = []
+    stopping = Event()
+    if isinstance(kv_cache_offload, MooncakeKVCacheOffloadConfig):
+        if master_host := os.environ.get("MOONCAKE_MASTER_HOST", "").strip():
+            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host)
+        elif not os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
+            raise RuntimeError(
+                "Mooncake KV cache offload requires MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH "
+                "(run via `rl` on SLURM/Kubernetes, or start `mooncake` separately)"
+            )
+    logger = get_logger()
+    for proc in client_procs:
+
+        def watch_mooncake_client(client_proc: subprocess.Popen = proc) -> None:
+            client_proc.wait()
+            if not stopping.is_set():
+                logger.error(f"mooncake_client exited with code {client_proc.returncode} - shutting down")
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        Thread(target=watch_mooncake_client, daemon=True).start()
+    try:
+        yield
+    finally:
+        if client_procs:
+            stopping.set()
+            cleanup_processes(client_procs)
+
+
+def main() -> None:
+    run_mooncake_master(cli(MooncakeMasterConfig))
+
+
+if __name__ == "__main__":
+    main()

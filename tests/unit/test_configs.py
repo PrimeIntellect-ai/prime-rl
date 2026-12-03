@@ -25,6 +25,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorModelConfig, OrchestratorSection
 from prime_rl.configs.components.orchestrator.sources import (
@@ -83,6 +84,7 @@ SCRIPT_CONFIGS = {
     "eval": EvalConfig,
     "router": RouterConfig,
     "engine": EngineConfig,
+    "mooncake": MooncakeMasterConfig,
 }
 
 # A launch command in a config's comments, e.g. `#   uv run rl @ base.toml @ overlay.toml --max-steps 5`.
