@@ -5,9 +5,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from prime_rl.components.engine import setup_engine_process
-from prime_rl.components.router import router_command
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
-from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
@@ -31,6 +29,7 @@ from prime_rl.utils.process import (
 
 INFERENCE_CONFIG = "inference.json"
 ENGINE_CONFIG = "engine.json"
+ROUTER_CONFIG = "router.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
@@ -129,12 +128,12 @@ def inference_slurm(config: InferenceConfig):
     submit_sbatch(script_path, log_message)
 
 
-def start_router(config: RouterConfig, admin_token_var: str) -> subprocess.Popen:
-    """Start the vllm-router of ``config``."""
+def start_router(config_path: Path, admin_token_var: str) -> subprocess.Popen:
+    """Start the router of the config at ``config_path``."""
     # The router never calls the engine's admin routes.
     token_vars = (admin_token_var, digest_var(admin_token_var))
     env = {key: value for key, value in os.environ.items() if key not in token_vars}
-    return subprocess.Popen(router_command(config), env=env)
+    return subprocess.Popen(["router", "@", config_path.as_posix()], env=env)
 
 
 def inference_local(config: InferenceConfig):
@@ -149,30 +148,27 @@ def inference_local(config: InferenceConfig):
     router = config.router_config()
     setup_engine_process(engine)
 
-    router_process: subprocess.Popen | None = None
+    config_dir, _ = prepare_attempt_dirs(config.output_dir)
+    write_config(config_dir / ROUTER_CONFIG, router)
+    logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
+    router_process = start_router(config_dir / ROUTER_CONFIG, engine.server.admin_token_var)
     router_stopping = Event()
-    if router is not None:
-        logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-        router_process = start_router(router, engine.server.admin_token_var)
 
-        def watch_router():
-            router_process.wait()
-            if not router_stopping.is_set():
-                logger.error(f"Router exited with code {router_process.returncode} - shutting down")
-                os.kill(os.getpid(), signal.SIGTERM)
+    def watch_router():
+        router_process.wait()
+        if not router_stopping.is_set():
+            logger.error(f"Router exited with code {router_process.returncode} - shutting down")
+            os.kill(os.getpid(), signal.SIGTERM)
 
-        Thread(target=watch_router, daemon=True).start()
-    else:
-        logger.info(f"Starting inference on http://{engine.server.host or '0.0.0.0'}:{engine.server.port}/v1\n")
+    Thread(target=watch_router, daemon=True).start()
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
     try:
         server(engine)
     finally:
-        if router_process is not None:
-            router_stopping.set()
-            cleanup_processes([router_process])
+        router_stopping.set()
+        cleanup_processes([router_process])
 
 
 def inference(config: InferenceConfig):

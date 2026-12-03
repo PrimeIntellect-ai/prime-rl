@@ -1,21 +1,60 @@
 import os
 import resource
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
-from prime_rl.configs.components.router import RouterConfig
+import yaml
+
+from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 
+# scripts/install_llmd.sh installs epp, envoy and pd-sidecar here.
+LLMD_BIN_DIR = Path(__file__).resolve().parents[3] / "third_party" / "llmd" / "bin"
+LLMD_POOL = "prime-rl"
+EPP_GRPC_PORT = 9002
+# Not 9003: mooncake_master serves its metrics there and can share the router's node.
+EPP_GRPC_HEALTH_PORT = 9013
+EPP_METRICS_PORT = 9090
+ENVOY_ADMIN_PORT = 9901
+# Envoy's default circuit breakers (~1024) reset requests at high inflight concurrency.
+UNLIMITED_CIRCUIT_BREAKERS = {
+    "thresholds": [
+        {
+            "priority": priority,
+            "max_connections": 100000,
+            "max_pending_requests": 100000,
+            "max_requests": 100000,
+            "max_retries": 1000,
+        }
+        for priority in ("DEFAULT", "HIGH")
+    ]
+}
 
-def router_command(config: RouterConfig) -> list[str]:
-    """The vllm-router command line for ``config``."""
-    is_pd = bool(config.prefill_urls or config.decode_urls)
-    if is_pd:
+
+def is_disaggregated(config: RouterConfig) -> bool:
+    """Whether ``config`` routes to prefill and decode engines. Raises for an incomplete set of engine URLs."""
+    if config.prefill_urls or config.decode_urls:
         if config.worker_urls:
             raise ValueError("Specify either worker_urls or prefill_urls/decode_urls, not both.")
         if not config.prefill_urls or not config.decode_urls:
             raise ValueError("Disaggregated routing requires both prefill_urls and decode_urls.")
-    elif not config.worker_urls:
+        return True
+    if not config.worker_urls:
         raise ValueError("Colocated routing requires at least one entry in worker_urls.")
+    return False
 
+
+def router_command(config: RouterConfig) -> list[str]:
+    """The vllm-router command line for ``config``."""
+    assert isinstance(config.router, VllmRouterConfig)
+    is_pd = is_disaggregated(config)
     cmd = [
         "vllm-router",
         "--policy",
@@ -57,11 +96,249 @@ def router_command(config: RouterConfig) -> list[str]:
     return cmd
 
 
+def _endpoint(name: str, url: str, role: str | None = None, port_offset: int = 0) -> dict[str, Any]:
+    parts = urlsplit(url)
+    if parts.hostname is None or parts.port is None:
+        raise ValueError(f"Engine URL {url!r} needs a host and a port.")
+    try:
+        # llm-d's file discovery takes IPv4 addresses only.
+        address = socket.getaddrinfo(parts.hostname, None, socket.AF_INET)[0][4][0]
+    except socket.gaierror as e:
+        raise ValueError(f"Cannot resolve the host of engine URL {url!r} to an IPv4 address: {e}") from e
+    labels = {"llm-d.ai/pool": LLMD_POOL}
+    if role is not None:
+        labels["llm-d.ai/role"] = role
+    return {
+        "name": name,
+        "address": address,
+        "port": str(parts.port + port_offset),
+        "namespace": "default",
+        "labels": labels,
+    }
+
+
+def llmd_endpoints(config: RouterConfig) -> list[dict[str, Any]]:
+    """One llm-d endpoint per engine URL. Under P/D, a decode endpoint is the pd-sidecar in front of the engine."""
+    llmd = config.router
+    assert isinstance(llmd, LlmdRouterConfig)
+    if not is_disaggregated(config):
+        return [_endpoint(f"backend-{i}", url) for i, url in enumerate(config.worker_urls)]
+    if config.decode_port is None:
+        raise ValueError("Disaggregated llm-d routing needs decode_port to find the pd-sidecar of each decode engine.")
+    sidecar_offset = llmd.decode_sidecar_port - config.decode_port
+    return [_endpoint(f"prefill-{i}", url, "prefill") for i, url in enumerate(config.prefill_urls)] + [
+        _endpoint(f"decode-{i}", url, "decode", sidecar_offset) for i, url in enumerate(config.decode_urls)
+    ]
+
+
+def _profile(name: str, scorers: dict[str, float], filter_ref: str | None = None) -> dict[str, Any]:
+    plugins = [{"pluginRef": filter_ref}] if filter_ref else []
+    plugins += [{"pluginRef": scorer, "weight": weight} for scorer, weight in scorers.items()]
+    return {"name": name, "plugins": [*plugins, {"pluginRef": "max-score-picker"}]}
+
+
+def epp_config(config: RouterConfig, endpoints_path: Path) -> dict[str, Any]:
+    """The llm-d Endpoint Picker config. The vllmhttp parser also parses ``/inference/v1/generate`` (token ids),
+    so prefix-cache scoring covers the OpenAI and the token-in routes."""
+    llmd = config.router
+    assert isinstance(llmd, LlmdRouterConfig)
+    plugins: list[dict[str, Any]] = [
+        {"name": "file-disc", "type": "file-discovery", "parameters": {"path": str(endpoints_path), "watchFile": True}},
+        {"name": "vllmhttp-parser", "type": "vllmhttp-parser"},
+    ]
+    if is_disaggregated(config):
+        # A request with at least non_cached_tokens uncached prompt tokens runs the prefill profile first.
+        plugins += [
+            {
+                "name": "pd-decider",
+                "type": "prefix-based-pd-decider",
+                "parameters": {"nonCachedTokens": llmd.non_cached_tokens},
+            },
+            {
+                "name": "profile-handler",
+                "type": "disagg-profile-handler",
+                "parameters": {"deciders": {"prefill": "pd-decider"}},
+            },
+            {"type": "prefill-filter"},
+            {"type": "decode-filter"},
+        ]
+        scorers = [*dict.fromkeys([*llmd.prefill_scorers, *llmd.decode_scorers])]
+        profiles = [
+            _profile("prefill", llmd.prefill_scorers, "prefill-filter"),
+            _profile("decode", llmd.decode_scorers, "decode-filter"),
+        ]
+        handler = []
+    else:
+        scorers = [*llmd.scorers]
+        profiles = [_profile("default", llmd.scorers)]
+        handler = [{"type": "single-profile-handler"}]
+    plugins += [{"type": scorer} for scorer in scorers] + [{"type": "max-score-picker"}] + handler
+    return {
+        "apiVersion": "inference.networking.x-k8s.io/v1alpha1",
+        "kind": "EndpointPickerConfig",
+        "plugins": plugins,
+        "schedulingProfiles": profiles,
+        "requestHandler": {"parser": {"pluginRef": "vllmhttp-parser"}},
+        "dataLayer": {"discovery": {"pluginRef": "file-disc"}},
+    }
+
+
+def envoy_config(config: RouterConfig) -> dict[str, Any]:
+    """The Envoy data plane. The EPP picks an endpoint per request (ext_proc) and names it in the
+    ``x-gateway-destination-endpoint`` header, which the ORIGINAL_DST cluster routes to."""
+    route = {"cluster": "backend_cluster", "timeout": "0s", "idle_timeout": "86400s"}
+    ext_proc = {
+        "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+        "grpc_service": {"envoy_grpc": {"cluster_name": "epp_cluster"}, "timeout": "10s"},
+        "processing_mode": {
+            "request_header_mode": "SEND",
+            "response_header_mode": "SEND",
+            "request_body_mode": "FULL_DUPLEX_STREAMED",
+            "response_body_mode": "FULL_DUPLEX_STREAMED",
+            "request_trailer_mode": "SEND",
+            "response_trailer_mode": "SEND",
+        },
+        "message_timeout": "1000s",
+    }
+    connection_manager = {
+        "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+        "stat_prefix": "prime_rl",
+        "codec_type": "AUTO",
+        "stream_idle_timeout": "0s",
+        "request_timeout": "0s",
+        "route_config": {
+            "virtual_hosts": [
+                {
+                    "name": "prime_rl",
+                    "domains": ["*"],
+                    "routes": [
+                        {"match": {"prefix": "/v1/"}, "route": route},
+                        {"match": {"prefix": "/inference/v1/"}, "route": route},
+                    ],
+                }
+            ]
+        },
+        "http_filters": [
+            {"name": "envoy.filters.http.ext_proc", "typed_config": ext_proc},
+            {
+                "name": "envoy.filters.http.router",
+                "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+                    "suppress_envoy_headers": True,
+                },
+            },
+        ],
+    }
+    epp_endpoint = {"endpoint": {"address": {"socket_address": {"address": "127.0.0.1", "port_value": EPP_GRPC_PORT}}}}
+    return {
+        "admin": {"address": {"socket_address": {"address": "127.0.0.1", "port_value": ENVOY_ADMIN_PORT}}},
+        "static_resources": {
+            "listeners": [
+                {
+                    "name": "prime_rl",
+                    "address": {"socket_address": {"address": config.host, "port_value": config.port}},
+                    "filter_chains": [
+                        {
+                            "filters": [
+                                {
+                                    "name": "envoy.filters.network.http_connection_manager",
+                                    "typed_config": connection_manager,
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ],
+            "clusters": [
+                {
+                    "name": "backend_cluster",
+                    "type": "ORIGINAL_DST",
+                    "lb_policy": "CLUSTER_PROVIDED",
+                    "original_dst_lb_config": {
+                        "use_http_header": True,
+                        "http_header_name": "x-gateway-destination-endpoint",
+                    },
+                    "connect_timeout": "5s",
+                    "circuit_breakers": UNLIMITED_CIRCUIT_BREAKERS,
+                },
+                {
+                    "name": "epp_cluster",
+                    "type": "STRICT_DNS",
+                    "typed_extension_protocol_options": {
+                        "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+                            "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+                            "explicit_http_config": {"http2_protocol_options": {}},
+                        }
+                    },
+                    "load_assignment": {"cluster_name": "epp_cluster", "endpoints": [{"lb_endpoints": [epp_endpoint]}]},
+                    "connect_timeout": "5s",
+                    # ext_proc calls are 1:1 with inflight requests.
+                    "circuit_breakers": UNLIMITED_CIRCUIT_BREAKERS,
+                },
+            ],
+        },
+    }
+
+
+def llmd_commands(config: RouterConfig, config_dir: Path) -> list[list[str]]:
+    """Write the llm-d configs to ``config_dir`` and return the EPP and Envoy command lines."""
+    endpoints_path = config_dir / "endpoints.yaml"
+    endpoints_path.write_text(yaml.safe_dump({"endpoints": llmd_endpoints(config)}, sort_keys=False))
+    (config_dir / "epp.yaml").write_text(yaml.safe_dump(epp_config(config, endpoints_path), sort_keys=False))
+    (config_dir / "envoy.yaml").write_text(yaml.safe_dump(envoy_config(config), sort_keys=False))
+    epp = [
+        "epp",
+        "--pool-name",
+        LLMD_POOL,
+        "--pool-namespace",
+        "slurm",
+        "--config-file",
+        str(config_dir / "epp.yaml"),
+        "--grpc-port",
+        str(EPP_GRPC_PORT),
+        "--grpc-health-port",
+        str(EPP_GRPC_HEALTH_PORT),
+        "--metrics-port",
+        str(config.prometheus_port or EPP_METRICS_PORT),
+        "--secure-serving=false",
+        "--metrics-endpoint-auth=false",
+        "--tracing=false",
+    ]
+    return [epp, ["envoy", "-c", str(config_dir / "envoy.yaml")]]
+
+
+def run_llmd(config: RouterConfig) -> int:
+    """Run the llm-d EPP and Envoy until one of them exits, and return a non-zero exit code: the router is a
+    service, so any exit is a failure."""
+    env = {**os.environ, "PATH": f"{LLMD_BIN_DIR}{os.pathsep}{os.environ.get('PATH', '')}"}
+    with tempfile.TemporaryDirectory(prefix="prime-rl-llmd-") as config_dir:
+        processes = [subprocess.Popen(cmd, env=env) for cmd in llmd_commands(config, Path(config_dir))]
+
+        def stop(signum, _frame):
+            for process in processes:
+                process.terminate()
+            for process in processes:
+                process.wait()
+            sys.exit(128 + signum)
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        while (exited := next((p for p in processes if p.poll() is not None), None)) is None:
+            time.sleep(1)
+        for process in processes:
+            process.terminate()
+            process.wait()
+        return exited.returncode or 1
+
+
 def main() -> None:
-    cmd = router_command(cli(RouterConfig))
+    config = cli(RouterConfig)
     # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
     _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+    if isinstance(config.router, LlmdRouterConfig):
+        sys.exit(run_llmd(config))
+    cmd = router_command(config)
     os.execvp(cmd[0], cmd)
 
 

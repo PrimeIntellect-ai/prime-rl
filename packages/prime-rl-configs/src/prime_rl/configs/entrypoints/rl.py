@@ -451,7 +451,7 @@ class RLConfig(EntrypointConfig):
                 client.base_url = f"http://{host}:{inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
             # ADMIN_URLS from the sbatch.
-            if self.deployment.type == "single_node" and inference.router is not None and client.admin_base_url is None:
+            if self.deployment.type == "single_node" and client.admin_base_url is None:
                 client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
             pd = inference.deployment
             if (
@@ -822,12 +822,6 @@ class RLConfig(EntrypointConfig):
                 "Router replay is enabled, but inference is not configured. When manually starting the inference server, make sure to pass `--enable-return-routed-experts` to the vLLM server.",
                 stacklevel=2,
             )
-        return self
-
-    @model_validator(mode="after")
-    def validate_multi_node_requires_router(self):
-        if self.deployment.type == "multi_node" and self.inference is not None and self.inference.router is None:
-            raise ValueError("Multi-node deployments require inference.router to front the per-rank engines.")
         return self
 
     @model_validator(mode="after")

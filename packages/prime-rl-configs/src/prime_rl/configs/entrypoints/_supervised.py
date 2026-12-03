@@ -120,14 +120,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_router_deployment(self):
-        """The SLURM templates launch the llm-d router (EPP + Envoy) for the engines on dedicated nodes."""
-        router = self.inference.router if self.inference is not None else None
-        if router is not None and router.type == "llm-d" and self.deployment.type == "single_node":
-            raise ValueError("The llm-d router backend requires a multi-node SLURM deployment.")
-        return self
-
-    @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
         if self.weight_broadcast is not None and self.weight_broadcast.type != "filesystem" and self.inference is None:
             raise ValueError(
@@ -187,7 +179,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if has_default_base_url(client):
                 client.base_url = f"http://{host}:{self.inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
-            if self.inference.router is not None and client.admin_base_url is None:
+            if client.admin_base_url is None:
                 client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return build_component_config(
             SFTOnlineEvalConfig,
@@ -309,11 +301,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
-            if self.inference.router is None:
-                raise ValueError(
-                    "Multi-node online evals require an inference router - the launcher starts one "
-                    "router in front of the per-rank engines. Remove inference.router = 'None'."
-                )
             if self.inference.vllm.model != self.model.name:
                 raise ValueError(
                     f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "

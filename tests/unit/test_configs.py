@@ -2726,16 +2726,17 @@ def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
 
 
 def test_sft_inference_takes_its_deployment_from_the_run():
-    """The sft launcher starts inference on the run's inference nodes, so llm-d works only on multi-node runs."""
+    """The sft launcher starts inference on the run's inference nodes, behind either router backend."""
     inference = {"router": {"type": "llm-d"}}
     multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
     config = SFTConfig.model_validate(
         {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
     )
     assert config.placement()["engine"].nodes == 2
-    assert "router" not in config.components()
-    with pytest.raises(ValidationError, match="llm-d router backend requires"):
-        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    assert config.components()["router"].router.type == "llm-d"
+    assert config.components()["router"].worker_urls == []
+    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    assert local.components()["router"].worker_urls == ["http://localhost:8100"]
 
 
 def test_rl_validates_the_component_configs_it_builds():
@@ -2769,7 +2770,6 @@ def test_launchers_give_inference_the_shared_weight_transport(transport):
 
 def test_backend_port_follows_the_server_port_unless_set():
     assert InferenceConfig(server={"port": 9000}).backend_port == 9100
-    assert InferenceConfig(server={"port": 9000}, router=None).backend_port == 9100
     assert InferenceConfig(server={"port": 9000}, backend_port=9500).backend_port == 9500
 
 
@@ -2900,12 +2900,13 @@ def test_sft_in_memory_weight_broadcast_requires_inference(transport):
         SFTConfig.model_validate({"weight_broadcast": {"type": transport}})
 
 
-def test_engine_behind_a_router_listens_on_the_backend_port():
+def test_every_engine_runs_behind_a_router_on_the_backend_port():
     config = InferenceConfig(server={"port": 9000})
     assert config.engine_config().server.port == 9100
     assert config.router_config().port == 9000
     assert config.router_config().worker_urls == ["http://localhost:9100"]
-    assert InferenceConfig(server={"port": 9000}, router=None).engine_config().server.port == 9000
+    with pytest.raises(ValidationError, match="router"):
+        InferenceConfig(router=None)
 
 
 def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
