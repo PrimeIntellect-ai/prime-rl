@@ -96,6 +96,8 @@ INFER_URLS="http://${INFER_HOSTS[0]}:${ROUTER_PORT}/v1"
 ADMIN_URLS=""
 ROUTER_ARGS=""
 {% if is_disaggregated -%}
+PREFILL_URLS=""
+DECODE_URLS=""
 # External-LB: one prefill/decode endpoint per DP rank (PORT + k) on each node.
 for ((r=0; r<NUM_INFER_REPLICAS; r++)); do
     replica_base=$((r * NODES_PER_INFER_REPLICA))
@@ -103,17 +105,18 @@ for ((r=0; r<NUM_INFER_REPLICAS; r++)); do
         host="${INFER_HOSTS[$((replica_base + p))]}"
         for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
             ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((PREFILL_PORT + k))/v1"
-            ROUTER_ARGS="$ROUTER_ARGS --prefill http://${host}:$((PREFILL_PORT + k))"
+            PREFILL_URLS="$PREFILL_URLS http://${host}:$((PREFILL_PORT + k))"
         done
     done
     for ((d=0; d<NUM_DECODE_NODES; d++)); do
         host="${INFER_HOSTS[$((replica_base + NUM_PREFILL_NODES + d))]}"
         for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
             ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((DECODE_PORT + k))/v1"
-            ROUTER_ARGS="$ROUTER_ARGS --decode http://${host}:$((DECODE_PORT + k))"
+            DECODE_URLS="$DECODE_URLS http://${host}:$((DECODE_PORT + k))"
         done
     done
 done
+ROUTER_ARGS="--prefill-urls$PREFILL_URLS --decode-urls$DECODE_URLS"
 {%- else -%}
 # External-LB: one endpoint per DP rank (BACKEND_PORT + dp_local) on each node.
 for ((n=0; n<NUM_INFER_NODES; n++)); do
@@ -123,6 +126,7 @@ for ((n=0; n<NUM_INFER_NODES; n++)); do
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + k))"
     done
 done
+ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 {%- endif %}
 export INFER_URLS
 export ADMIN_URLS
@@ -322,7 +326,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     echo "INFER_NODE_RANK=$INFER_NODE_RANK REPLICA=$REPLICA_IDX RANK_IN_REPLICA=$RANK_IN_REPLICA LOCAL_IP=$LOCAL_IP" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
-    CONFIG_PATH="$CONFIG_DIR/inference.json"
+    CONFIG_PATH="$CONFIG_DIR/engine.json"
 {%- if admin_token.guards and admin_token.by_process.inference.checks %}
     ADMIN_TOKEN_ENV="{{ admin_token.by_process.inference.checks }}_SHA256=$ADMIN_TOKEN_DIGEST"
 {%- endif %}
@@ -398,13 +402,13 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
         ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
     fi
 
-    CONFIG_PATH="$CONFIG_DIR/inference-$ROLE.json"
+    CONFIG_PATH="$CONFIG_DIR/engine-$ROLE.json"
     echo "ROLE=$ROLE REPLICA=$REPLICA_IDX SUB_REPLICA=$SUB_REPLICA ROLE_RANK=$ROLE_RANK DP=$DP PORT=$PORT" \
         | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
     # Start the single global router on inference node 0 (PD mode, external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
     fi
 {%- if router.type == "llm-d" %}
     # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
@@ -447,7 +451,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 {%- else -%}
     # Start the single global router on inference node 0 (external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "$LOG_DIR/inference/router.log"
     fi
 
     # External-LB: one vLLM API server per DP rank on this node (BACKEND_PORT + d),

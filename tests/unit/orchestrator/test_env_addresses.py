@@ -18,7 +18,9 @@ def test_without_peer_addresses_the_sources_keep_their_own(monkeypatch):
 def test_peer_addresses_fill_only_the_sources_without_one(monkeypatch):
     monkeypatch.setenv(
         "PRL_ENV_ADDRESSES",
-        json.dumps({"train/reverse-text": "tcp://run-env-0-headless:5000", "train/remote": "tcp://elsewhere:5000"}),
+        json.dumps(
+            {"envs/train/reverse-text": "tcp://run-env-0-headless:5000", "envs/train/remote": "tcp://elsewhere:5000"}
+        ),
     )
 
     assert with_peer_addresses(ADDRESSES) == {
@@ -29,7 +31,7 @@ def test_peer_addresses_fill_only_the_sources_without_one(monkeypatch):
 
 
 def test_a_peer_address_for_no_source_is_refused(monkeypatch):
-    monkeypatch.setenv("PRL_ENV_ADDRESSES", json.dumps({"train/typo": "tcp://x:5000"}))
+    monkeypatch.setenv("PRL_ENV_ADDRESSES", json.dumps({"envs/train/typo": "tcp://x:5000"}))
 
-    with pytest.raises(ValueError, match="train/typo"):
+    with pytest.raises(ValueError, match="envs/train/typo"):
         with_peer_addresses(ADDRESSES)

@@ -7,22 +7,21 @@ from threading import Event, Thread
 from typing import Any
 
 from prime_rl.components.engine import setup_engine_process
-from prime_rl.components.router import build_vllm_router_cmd
-from prime_rl.configs.components.engine import (
-    MooncakeKVCacheOffloadConfig,
-    keep_engine_fields,
-    prefill_uses_deepep_high_throughput,
-)
-from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.components.router import router_command
+from prime_rl.configs.components.engine import MooncakeKVCacheOffloadConfig, prefill_uses_deepep_high_throughput
+from prime_rl.configs.components.router import RouterConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
-from prime_rl.utils.config import cli, dump_pd_components, dump_resolved_config
+from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
     format_log_message,
     get_launcher_dir,
     get_launcher_log_dir,
     prepare_attempt_dirs,
+    write_component_configs,
+    write_config,
     write_launch_artifacts,
 )
 from prime_rl.utils.process import (
@@ -33,6 +32,7 @@ from prime_rl.utils.process import (
 )
 
 INFERENCE_CONFIG = "inference.json"
+ENGINE_CONFIG = "engine.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
@@ -47,31 +47,7 @@ def vllm_overrides_fragment(overrides: dict[str, Any]) -> str:
     return ", " + json.dumps(overrides)[1:-1].replace('"', '\\"')
 
 
-def write_config(
-    config: InferenceConfig, output_dir: Path, exclude: set[str] | None = None, engine_only: bool = False
-) -> Path:
-    """Write resolved config to disk.
-
-    With ``engine_only``, only the engine fields are kept: per-rank processes run
-    ``engine``, and the sbatch script starts the single global router.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    config_path = output_dir / INFERENCE_CONFIG
-    config_dict = dump_resolved_config(config, exclude=exclude)
-    if engine_only:
-        config_dict = keep_engine_fields(config_dict)
-    with open(config_path, "w") as f:
-        json.dump(config_dict, f, indent=2)
-    return config_path
-
-
-def write_pd_configs(config: InferenceConfig, output_dir: Path) -> None:
-    """Write one engine config per P/D role (``inference-{role}.json``); the sbatch picks it by ``$ROLE``."""
-    for role, role_config in dump_pd_components(config).items():
-        (output_dir / f"inference-{role}.json").write_text(json.dumps(keep_engine_fields(role_config), indent=2))
-
-
-def mooncake_offloads(config: InferenceConfig | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
+def mooncake_offloads(config: InferenceSection | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
     """Mooncake offload per role (``prefill``/``decode``, or ``all``), for the shared-store launch in the SLURM templates."""
     if config is None:
         return {}
@@ -129,7 +105,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
                 config.deployment.prefill_vllm_overrides
             ),
             decode_vllm_extra_json=vllm_overrides_fragment(config.deployment.decode_vllm_overrides),
-            pd_bidirectional=config.deployment.bidirectional_kv_transfer,
             nixl_nic_affinity=config.deployment.nixl_nic_affinity,
         )
     elif is_multi_node:
@@ -155,14 +130,12 @@ def inference_slurm(config: InferenceConfig):
 
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     write_launch_artifacts(config_dir, "inference")
-    is_multi_node = config.deployment.type in ("multi_node", "disaggregated")
-    exclude = {"deployment", "slurm", "dry_run"} if is_multi_node else {"slurm", "dry_run"}
-    config_path = write_config(config, config_dir, exclude=exclude, engine_only=is_multi_node)
-    write_pd_configs(config, config_dir)
-    logger.info(f"Wrote config to {config_path}")
+    write_config(config_dir / INFERENCE_CONFIG, config)
+    write_component_configs(config_dir, config.components())
+    logger.info(f"Wrote configs to {config_dir}")
 
     script_path = get_launcher_dir(config.output_dir) / INFERENCE_SBATCH
-    write_slurm_script(config, config_path, log_dir, script_path)
+    write_slurm_script(config, config_dir / ENGINE_CONFIG, log_dir, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 
     num_nodes = getattr(config.deployment, "num_nodes", 1)
@@ -175,22 +148,12 @@ def inference_slurm(config: InferenceConfig):
     submit_sbatch(script_path, log_message)
 
 
-def start_router(config: InferenceConfig) -> subprocess.Popen:
-    """Start the vllm-router on ``server.port``, fronting the local engine at ``backend_port``."""
-    host = config.server.host
-    worker_host = "localhost" if host in (None, "0.0.0.0") else host
-    cmd = build_vllm_router_cmd(
-        router=config.router,
-        host=host or "0.0.0.0",
-        port=config.server.port,
-        intra_node_dp=config.vllm.data_parallel_size_local or config.vllm.data_parallel_size,
-        worker_urls=[f"http://{worker_host}:{config.backend_port}"],
-        prometheus_port=config.server.port + 21000,
-    )
+def start_router(config: RouterConfig, admin_token_var: str) -> subprocess.Popen:
+    """Start the vllm-router of ``config``."""
     # The router never calls the engine's admin routes.
-    token_vars = (config.server.admin_token_var, digest_var(config.server.admin_token_var))
+    token_vars = (admin_token_var, digest_var(admin_token_var))
     env = {key: value for key, value in os.environ.items() if key not in token_vars}
-    return subprocess.Popen(cmd, env=env)
+    return subprocess.Popen(router_command(config), env=env)
 
 
 def inference_local(config: InferenceConfig):
@@ -201,17 +164,15 @@ def inference_local(config: InferenceConfig):
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
 
-    host = config.server.host or "0.0.0.0"
-    port = config.server.port
-    setup_engine_process(config)
+    engine = config.engine_config(config.weight_broadcast.type)
+    router = config.router_config()
+    setup_engine_process(engine)
 
     router_process: subprocess.Popen | None = None
     router_stopping = Event()
-    if config.router is not None:
-        logger.info(f"Starting router on http://{host}:{port}/v1 (engine on port {config.backend_port})\n")
-        router_process = start_router(config)
-        # The router owns the client-facing port; the engine moves behind it.
-        config.server.port = config.backend_port
+    if router is not None:
+        logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
+        router_process = start_router(router, engine.server.admin_token_var)
 
         def watch_router():
             router_process.wait()
@@ -221,12 +182,12 @@ def inference_local(config: InferenceConfig):
 
         Thread(target=watch_router, daemon=True).start()
     else:
-        logger.info(f"Starting inference on http://{host}:{port}/v1\n")
+        logger.info(f"Starting inference on http://{engine.server.host or '0.0.0.0'}:{engine.server.port}/v1\n")
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
     try:
-        server(config)
+        server(engine)
     finally:
         if router_process is not None:
             router_stopping.set()

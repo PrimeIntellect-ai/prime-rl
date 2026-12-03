@@ -5,17 +5,26 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
+from prime_rl.configs.components.base import ComponentConfig
 from prime_rl.configs.components.engine import (
+    EngineConfig,
     reject_explicit_data_parallel_size,
     set_max_lora_rank,
     setup_dummy_load,
 )
+from prime_rl.configs.components.env_worker_pool import (
+    ROLLOUT_STORE_DIR,
+    EnvWorkerPoolConfig,
+    env_worker_pool_config,
+)
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.orchestrator import (
     OrchestratorConfig,
     OrchestratorSection,
     SpeculativeDecodingConfig,
     TrainSamplingConfig,
 )
+from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import (
     InitConfig,
     NVFP4MoEComputeConfig,
@@ -24,27 +33,29 @@ from prime_rl.configs.components.trainer import (
     TrainerConfig,
     TrainerSection,
 )
-from prime_rl.configs.entrypoints.base import EntrypointConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
+from prime_rl.configs.entrypoints.base import EntrypointConfig, Placement
+from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig
 from prime_rl.configs.shared import (
     BaseMultiNodeDeploymentConfig,
     BaseSingleNodeDeploymentConfig,
     EnvVars,
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastConfig,
+    NCCLWeightBroadcastSection,
     ResumeConfig,
     RunConfig,
     SlurmConfig,
     VLMConfig,
-    WeightBroadcastConfig,
+    WeightBroadcastSection,
     ZMQTransportConfig,
+    ckpt_output_dir,
+    weight_broadcast_config,
 )
 from prime_rl.utils.config import (
     BaseConfig,
     build_component_config,
     default_output_dir,
-    dump_resolved_config,
+    env_worker_pool_key,
     find_package_resource,
 )
 from prime_rl.utils.validation import propagate_shared_fields
@@ -215,14 +226,25 @@ class RLConfig(EntrypointConfig):
             return self.deployment.total_infer_nodes
         return None
 
+    @property
+    def inference_world_size(self) -> int:
+        """Inference GPUs across all engines. Each one is a worker of the in-memory weight transfer."""
+        if self.deployment.type == "multi_node":
+            # The launchers start gpus_per_node / tp servers per node, each sharded over tp GPUs.
+            return self.deployment.total_infer_nodes * self.deployment.gpus_per_node
+        if self.inference is None:
+            return 1
+        return self.inference.vllm.data_parallel_size * self.inference.vllm.tensor_parallel_size
+
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
-        weight_broadcast = dump_resolved_config(self.weight_broadcast)
-        if self.deployment.type == "multi_node" and self.weight_broadcast.type == "nccl":
-            # Inference servers on other nodes connect to the trainer's rendezvous.
-            weight_broadcast["host"] = "0.0.0.0"
+        # Inference servers on other nodes connect to the trainer's rendezvous.
+        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
         return build_component_config(
-            TrainerConfig, self.trainer, output_dir=self.run_dir, weight_broadcast=weight_broadcast
+            TrainerConfig,
+            self.trainer,
+            output_dir=self.run_dir,
+            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
@@ -231,20 +253,86 @@ class RLConfig(EntrypointConfig):
             OrchestratorConfig,
             self.orchestrator,
             output_dir=self.run_dir,
-            weight_broadcast=dump_resolved_config(self.weight_broadcast),
+            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
             env_worker_pool_replicas=self.env_worker_pool_replicas,
         )
 
-    def inference_config(self) -> InferenceConfig | None:
-        """The inference config: ``[inference]`` plus the fields the launcher fills."""
+    def engine_configs(self) -> dict[str, EngineConfig]:
+        """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
+        if self.inference is None:
+            return {}
+        engines = self.inference.engine_configs(self.weight_broadcast.type)
+        for engine in engines.values():
+            # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
+            engine.server.require_admin_token = True
+        return engines
+
+    def router_config(self) -> RouterConfig | None:
+        """The router process's config. A multi-node launcher passes the engine URLs at start."""
         if self.inference is None:
             return None
-        return build_component_config(
-            InferenceConfig,
-            self.inference,
-            weight_broadcast={"type": self.weight_broadcast.type},
-            slurm=dump_resolved_config(self.slurm) if self.slurm is not None else None,
-        )
+        return self.inference.router_config(local=self.deployment.type == "single_node")
+
+    def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
+        """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
+        retain = self.rollout_transport is not None and self.rollout_transport.retain
+        save_dir = ckpt_output_dir(self.run_dir, self.orchestrator.ckpt)
+        return {
+            env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
+                source,
+                self.orchestrator.log,
+                save_dir,
+                store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
+            )
+            for split, source in self.orchestrator.managed_env_sources
+        }
+
+    def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
+        """The config of the ModelExpress server that the run starts, or None if it starts none."""
+        if self.slurm is not None and not self.slurm.launch_modelexpress:
+            return None
+        return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
+
+    def components(self) -> dict[str, ComponentConfig]:
+        components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        modelexpress = self.modelexpress_server_config()
+        if modelexpress is not None:
+            components["modelexpress-server"] = modelexpress
+        if self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0:
+            return components
+        components["orchestrator"] = self.orchestrator_config()
+        components.update(self.engine_configs())
+        router = self.router_config()
+        if router is not None:
+            components["router"] = router
+        components.update(self.env_worker_pool_configs())
+        return components
+
+    def placement(self) -> dict[str, Placement]:
+        deployment = self.deployment
+        if deployment.type == "single_node":
+            placement = {"trainer": Placement(gpus_per_node=deployment.num_train_gpus)}
+        else:
+            placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
+        if self.modelexpress_server_config() is not None:
+            placement["modelexpress-server"] = Placement()
+        if deployment.type == "multi_node" and deployment.infer_nodes_per_replica == 0:
+            return placement
+        if self.inference is None:
+            engines = {}
+        elif deployment.type == "single_node":
+            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
+        else:
+            engines = self.inference.engine_placement(
+                deployment.num_infer_replicas, deployment.infer_nodes_per_replica, deployment.gpus_per_node
+            )
+        placement["orchestrator"] = Placement()
+        placement.update(engines)
+        if self.router_config() is not None:
+            placement["router"] = Placement()
+        for name in self.env_worker_pool_configs():
+            placement[name] = Placement(replicas=self.env_worker_pool_replicas or 1)
+        return placement
 
     def _resolve_run_name(self) -> None:
         """Fill the auto-generated run name and directory (idempotent — called by every
@@ -282,7 +370,7 @@ class RLConfig(EntrypointConfig):
     seq_len: int | None = None
     """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
-    weight_broadcast: WeightBroadcastConfig | None = None
+    weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
     uses NCCL with launcher-managed inference, else the filesystem."""
 
@@ -492,7 +580,7 @@ class RLConfig(EntrypointConfig):
             if self.trainer.model.lora is not None or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
-                self.weight_broadcast = NCCLWeightBroadcastConfig()
+                self.weight_broadcast = NCCLWeightBroadcastSection()
         if self.weight_broadcast.type != "filesystem" and self.trainer.model.lora is not None:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -625,7 +713,7 @@ class RLConfig(EntrypointConfig):
 
         Runs after ``auto_setup_router_replay`` so it also catches the
         ``trainer.enable_router_replay`` path, which sets the inference flag here
-        (after InferenceConfig's own validators, which therefore miss it).
+        (after InferenceSection's own validators, which therefore miss it).
         """
         if self.inference is not None and self.inference.vllm.enable_return_routed_experts:
             router = self.inference.router
@@ -735,10 +823,6 @@ class RLConfig(EntrypointConfig):
                 dp = self.inference.vllm.data_parallel_size
                 if self.inference.vllm.api_server_count < dp and not self.inference.vllm.enable_lora:
                     self.inference.vllm.api_server_count = dp
-                if self.weight_broadcast.type != "filesystem":
-                    # Every inference GPU joins the in-memory transfer group, so size it after the DP fill.
-                    world_size = dp * self.inference.vllm.tensor_parallel_size
-                    self.weight_broadcast.inference_world_size = world_size
 
         elif self.deployment.type == "multi_node":  # multi-node
             if (
@@ -793,17 +877,6 @@ class RLConfig(EntrypointConfig):
                 if self.inference.vllm.api_server_count == 1 and dp_per_node > 1:
                     self.inference.vllm.api_server_count = dp_per_node
 
-            if self.weight_broadcast is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
-                # Every allocated inference GPU is an in-memory transfer worker.
-                # The external-LB launcher starts dp_per_node (= gpus_per_node / tp)
-                # TP-sharded servers per node, i.e. gpus_per_node workers per node, so use
-                # the GPU count directly. Deriving it from api_server_count double-counts:
-                # api_server_count can resolve to the *global* DP size, making the node
-                # factor count twice and wait for ranks that never connect. Matches
-                # the disaggregated path below.
-                total_infer_workers = self.deployment.total_infer_nodes * self.deployment.gpus_per_node
-                self.weight_broadcast.inference_world_size = total_infer_workers
-
         return self
 
     @model_validator(mode="after")
@@ -822,7 +895,6 @@ class RLConfig(EntrypointConfig):
                 f"disaggregated inference nodes per replica ({expected_infer_nodes})."
             )
 
-        total_infer_gpus = self.deployment.total_infer_nodes * self.deployment.gpus_per_node
         if "inference_metrics_roles" not in self.orchestrator.model_fields_set:
             # External-LB: one admin client per DP rank, so roles expand per rank
             # (stride = dp_local = gpus_per_node / tp). ADMIN_URLS lists all prefill
@@ -834,9 +906,6 @@ class RLConfig(EntrypointConfig):
             self.orchestrator = self.orchestrator.model_copy(
                 update={"inference_metrics_roles": role_order * self.deployment.num_infer_replicas}
             )
-        if self.weight_broadcast is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
-            self.weight_broadcast.inference_world_size = total_infer_gpus
-
         return self
 
     @model_validator(mode="after")
@@ -883,9 +952,7 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def validate_components(self):
         """Build every component config, so a config that resolves can always launch."""
-        self.trainer_config()
-        self.orchestrator_config()
-        self.inference_config()
+        self.components()
         return self
 
     ### Warnings

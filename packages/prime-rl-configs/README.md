@@ -34,7 +34,7 @@ Each entrypoint (outer box) launches component processes (inner nodes). A node s
 ```mermaid
 flowchart LR
   subgraph rl["uv run rl · RLConfig"]
-    subgraph rl_inference["inference · InferenceSection → InferenceConfig"]
+    subgraph rl_inference["inference · InferenceSection"]
       rl_router["router · RouterConfig"] --> rl_engine["engine ×N · EngineConfig"]
     end
     rl_orchestrator["orchestrator · OrchestratorSection → OrchestratorConfig"]
@@ -47,8 +47,8 @@ flowchart LR
   end
 
   subgraph sft["uv run sft · SFTConfig"]
-    sft_trainer["trainer · fields at the top level"]
-    subgraph sft_inference["inference · ServingSection → InferenceConfig"]
+    sft_trainer["trainer · SFTTrainerSection → SFTTrainerConfig"]
+    subgraph sft_inference["inference · ServingSection"]
       sft_router["router · RouterConfig"] --> sft_engine["engine ×N · EngineConfig"]
     end
     sft_eval["online eval · SFTOnlineEvalSection → SFTOnlineEvalConfig"]
@@ -67,21 +67,33 @@ flowchart LR
   end
 
   subgraph pretrain["uv run pretrain · PretrainConfig"]
-    pretrain_trainer["trainer · fields at the top level"]
+    pretrain_trainer["trainer · PretrainTrainerSection → PretrainTrainerConfig"]
   end
 ```
 
-The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worker-pool`) run one process from its component config. External launchers use them.
+The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worker-pool`) and modules (`prime_rl.trainer.sft.train`, `prime_rl.trainer.pretrain.train`, `prime_rl.eval.online`, `prime_rl.entrypoints.modelexpress_server`) each run one process from its component config. The local, SLURM and external launchers start the same processes.
+
+An entrypoint gives every component config through one API:
+
+```python
+from prime_rl.utils.config import dump_components
+
+config.components()  # {"trainer": TrainerConfig, "orchestrator": ..., "engine": EngineConfig, "router": RouterConfig, "envs/train/<source>": EnvWorkerPoolConfig, ...}
+config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
+dump_components(config)  # the same keys -> the JSON each process reads
+```
+
+A key is the stem of the JSON file that a launcher writes. A disaggregated deployment has `engine-prefill` and `engine-decode` in place of `engine`. SFT online evals add `online-eval`. A run with a `modelexpress` weight broadcast adds `modelexpress-server`, unless a SLURM job uses an external server (`slurm.launch_modelexpress = false`).
 
 Follow these rules when you add or move a field:
 
 1. An entrypoint config subclasses `EntrypointConfig`. A component config subclasses `ComponentConfig`. `test_config_layout` checks that each lives in its package.
 2. Define each field once. Put a block that one component uses with that component. Put a block that several components use in `prime_rl.configs.*`.
-3. An entrypoint nests sections, never component configs. A section (`TrainerSection`, `OrchestratorSection`, `InferenceSection`, `ServingSection`, `EngineSection`) holds the fields that a user can set. The component config adds the fields that a launcher fills: `TrainerConfig(TrainerSection, ComponentConfig)`. The component config inherits the section, so the two cannot drift.
+3. An entrypoint nests sections, never component configs. A section (`TrainerSection`, `SFTTrainerSection`, `PretrainTrainerSection`, `OrchestratorSection`, `InferenceSection`, `ServingSection`, `EngineSection`) holds the fields that a user can set. The component config adds the fields that a launcher fills: `TrainerConfig(TrainerSection, ComponentConfig)`. The component config inherits the section, so the two cannot drift.
 4. A field that a launcher always fills is not public. Do not keep it on the section and reject user values: put it on the component config.
-5. A builder makes each component config from its section and the filled fields: `RLConfig.trainer_config()`, `RLConfig.orchestrator_config()`, `RLConfig.inference_config()`, `SFTConfig.inference_config()`. `RLConfig` runs its builders when it validates, so a config that resolves can always launch. `dump_rl_components` dumps the built configs for external launchers.
+5. One builder makes each component config from its section and the filled fields (e.g. `RLConfig.trainer_config()`, `InferenceSection.engine_config(role=...)`, `SupervisedConfig.online_eval_config()`). `components()` calls the builders. Each entrypoint calls `components()` when it validates, so a config that resolves can always launch. A launcher dumps each component whole, with no excludes, and never rewrites it. A value that is known before the launcher has hosts goes into the component config. Only host-dependent wiring (an address, the engine URLs, the attempt directory) goes on the command line at process start.
 6. A shared top-level field (e.g. `[model]`, `max_steps`, `[ckpt]`) fills the component fields that the user leaves unset. A different explicit value on a component is an error.
-7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. `RouterConfig`, `ResumeCleanupConfig` and `ModelExpressServerConfig` ignore unknown keys, because they read the JSON of another component.
+7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. No process reads the JSON of another component.
 8. A renamed or removed field fails as an unknown key. Do not add aliases or import shims.
 
 `import prime_rl` on its own succeeds but is empty — it's a [PEP 420](https://peps.python.org/pep-0420/) namespace package with no top-level attributes. Always import a submodule.

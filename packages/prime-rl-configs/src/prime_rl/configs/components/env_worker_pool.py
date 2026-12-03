@@ -75,9 +75,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     """How it's served: the worker pool, the bind address, each worker's episode bound."""
 
     address_file: Path | None = None
-    """Publish the bound address to this file once serving. Set by the launchers for the
-    pools they spawn, so the address never has to be agreed on up front (``serve.address``
-    unset binds an OS-assigned port)."""
+    """Publish the bound address to this file once serving. The launchers pass it at start
+    (``--address-file``) for the pools they spawn, so the address never has to be agreed on up
+    front (``serve.address`` unset binds an OS-assigned port)."""
 
     store_dir: Path | None = None
     """Keep finished episodes' training arrays as files in a directory of this pool's
@@ -113,25 +113,18 @@ ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
 
 
 def env_worker_pool_config(
-    source: "EnvConfig",
-    log: LogConfig,
-    output_dir: Path,
-    *,
-    address_file: Path | None = None,
-    store_dir: Path | None = None,
-) -> dict:
+    source: "EnvConfig", log: LogConfig, output_dir: Path, *, store_dir: Path | None = None
+) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
     run's checkpoint root, where the pool keeps checkpoint files."""
     source_dict = dump_resolved_config(source)
-    config = {
-        "env": source_dict["env"],
-        "serve": source_dict.get("serve") or {},
-        "log": {"level": log.level, "json_logging": log.json_logging},
-        "output_dir": output_dir.as_posix(),
-    }
-    if address_file is not None:
-        config["address_file"] = address_file.as_posix()
-    if store_dir is not None:
-        config["store_dir"] = store_dir.as_posix()
-    return config
+    return EnvWorkerPoolConfig.model_validate(
+        {
+            "env": source_dict["env"],
+            "serve": source_dict.get("serve") or {},
+            "log": {"level": log.level, "json_logging": log.json_logging},
+            "output_dir": output_dir.as_posix(),
+            "store_dir": store_dir.as_posix() if store_dir is not None else None,
+        }
+    )

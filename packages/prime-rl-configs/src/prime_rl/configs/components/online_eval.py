@@ -10,6 +10,7 @@ from prime_rl.configs.shared import (
     ControlConfig,
     HeartbeatConfig,
     PeriodicLogConfig,
+    ResumeConfig,
     VLLMClientConfig,
     WeightBroadcastConfig,
 )
@@ -104,9 +105,16 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     """Trainer step at which the run ends. The final checkpoint always fires every eval
     env, and the process exits after processing it. If None, runs until terminated."""
 
+    resume: ResumeConfig | None = None
+    """The trainer's ``resume``. The process resumes at the step that the trainer resumes from."""
+
+    ckpt_output_dir: Path | None = None
+    """The trainer's checkpoint root (``ckpt.output_dir``, else the run directory). With ``resume`` and no step,
+    the process resumes at the latest complete checkpoint under it."""
+
     resume_step: int | None = None
-    """Trainer step the run resumed from. When set, the startup (base-model) eval is
-    skipped; set ``retrigger_on_resume`` to re-fire interval-aligned evals at this step."""
+    """Trainer step the run resumed from. Takes precedence over ``resume``. When set, the startup (base-model)
+    eval is skipped; set ``retrigger_on_resume`` to re-fire interval-aligned evals at this step."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory, shared with the trainer. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""

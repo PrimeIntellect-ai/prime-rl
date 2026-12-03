@@ -19,7 +19,7 @@ from typing import Any
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.shared import ControlConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
-from prime_rl.utils.config import check_mode, cli, config_files, dump_resolved_config
+from prime_rl.utils.config import check_mode, cli, config_files
 from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, cleanup_processes, set_proc_title
 
 USAGE = """\
@@ -117,11 +117,13 @@ def main():
     from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
+        env_worker_pool_command,
         format_config_message,
         format_log_message,
         prepare_attempt_dirs,
         prepare_run,
-        write_env_worker_pool_config,
+        write_component_configs,
+        write_config,
         write_launch_artifacts,
     )
 
@@ -135,22 +137,18 @@ def main():
     logger.info("Starting eval")
 
     write_launch_artifacts(config_dir, "eval")
-    (config_dir / "eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
-    components: list[tuple[str, Path | str]] = [("Eval", config_dir / "eval.json")]
+    write_config(config_dir / "eval.json", config)
     # One env worker pool per source without an explicit `serve.address`, like the rl launcher's:
     # `env-worker-pool @ <path>` binds an OS-assigned port and publishes it to the source's
     # address file, where the eval picks it up.
+    write_component_configs(config_dir, config.components())
+    components: list[tuple[str, Path | str]] = [("Eval", config_dir / "eval.json")]
     env_worker_pools = [source for source in config.source if source.serve.address is None]
     env_names = [source.resolved_name for source in env_worker_pools]
     if env_worker_pools:
         components.append(("Envs", f"{config_dir}/envs/eval/*.json"))
-        for source in env_worker_pools:
-            components.append(
-                (
-                    f" {source.resolved_name}",
-                    write_env_worker_pool_config(config_dir, "eval", source, config.log, config.run_dir),
-                )
-            )
+        for name in env_names:
+            components.append((f" {name}", config_dir / "envs" / "eval" / f"{name}.json"))
     if config.dry_run:
         logger.info(f"Configs:\n{format_config_message(config_dir, 'eval', components)}")
         logger.success("Dry run complete. To start the eval, remove --dry-run from your command.")
@@ -173,7 +171,7 @@ def main():
         with open(env_worker_pool_log, "w") as log_file_handle:
             processes.append(
                 Popen(
-                    ["env-worker-pool", "@", (config_dir / "envs" / "eval" / f"{name}.json").as_posix()],
+                    env_worker_pool_command(config_dir, "eval", name),
                     env=pool_env,
                     stdout=log_file_handle,
                     stderr=log_file_handle,

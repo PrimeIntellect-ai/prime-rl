@@ -2,31 +2,27 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 
 from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.components.engine import keep_engine_fields
-from prime_rl.configs.components.env_worker_pool import ROLLOUT_STORE_DIR
 from prime_rl.configs.components.orchestrator import EnvConfig
 from prime_rl.configs.components.router import VllmRouterConfig
 from prime_rl.configs.components.trainer import CheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
-from prime_rl.configs.shared import ckpt_output_dir
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
     prefill_uses_deepep_high_throughput,
     vllm_overrides_fragment,
-    write_pd_configs,
 )
 from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
-from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
+from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    env_worker_pool_command,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -35,7 +31,8 @@ from prime_rl.utils.pathing import (
     launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
-    write_env_worker_pool_config,
+    write_component_configs,
+    write_config,
     write_launch_artifacts,
 )
 from prime_rl.utils.process import (
@@ -53,7 +50,8 @@ RL_SBATCH = "rl.sbatch"
 
 TRAINER_CONFIG = "trainer.json"
 ORCHESTRATOR_CONFIG = "orchestrator.json"
-INFERENCE_CONFIG = "inference.json"
+ENGINE_CONFIG = "engine.json"
+ROUTER_CONFIG = "router.json"
 
 ENVS_DIR = "envs"
 
@@ -72,21 +70,16 @@ def env_worker_pool_names(config: RLConfig, split: str) -> list[str]:
     return [source.resolved_name for source_split, source in env_worker_pools(config) if source_split == split]
 
 
-def write_config(config: RLConfig, output_dir: Path, exclude: set[str] | dict[str, Any] | None = None) -> None:
-    """Write resolved config to disk, excluding launcher-only fields."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_dir / RL_CONFIG, "w") as f:
-        json.dump(dump_resolved_config(config, exclude=exclude), f, indent=2)
-
-
 def rl_config_components(config: RLConfig, config_dir: Path) -> list[tuple[str, Path | str]]:
-    """The resolved per-component configs ``write_subconfigs`` leaves in ``config_dir``."""
+    """The resolved per-component configs ``write_configs`` leaves in ``config_dir``."""
     components: list[tuple[str, Path | str]] = [
         ("Orchestrator", config_dir / ORCHESTRATOR_CONFIG),
         ("Trainer", config_dir / TRAINER_CONFIG),
     ]
     if config.inference is not None:
-        components.append(("Inference", config_dir / INFERENCE_CONFIG))
+        components.append(("Engine", f"{config_dir}/engine*.json"))
+        if config.router_config() is not None:
+            components.append(("Router", config_dir / ROUTER_CONFIG))
     if env_worker_pools(config):
         components.append(("Envs", f"{config_dir}/{ENVS_DIR}/*/*.json"))
     return components
@@ -107,29 +100,10 @@ def admin_token_uses(config: RLConfig) -> AdminTokenUses:
     )
 
 
-def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
-    """Write resolved subconfigs to disk as JSON files."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
-    for name, component in dump_rl_components(config).items():
-        if name == "inference" and config.deployment.type == "multi_node":
-            # SLURM runs per-rank engines from inference.json and launches the router itself.
-            component = keep_engine_fields(component)
-        with open(output_dir / filenames[name], "w") as f:
-            json.dump(component, f, indent=2)
-    inference = config.inference_config()
-    if inference is not None:
-        write_pd_configs(inference, output_dir)
-
-    # One EnvWorkerPoolConfig per launcher-managed source: `env-worker-pool @ <path>` binds an
-    # OS-assigned port and publishes it to the source's address file, where the
-    # orchestrator picks it up.
-    # Train pools of a retaining run keep their arrays on node-local disk, not in memory.
-    retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(config.run_dir, config.orchestrator.ckpt)
-    for split, source in env_worker_pools(config):
-        store_dir = ROLLOUT_STORE_DIR if retain and split == "train" else None
-        write_env_worker_pool_config(output_dir, split, source, config.orchestrator.log, save_dir, store_dir)
+def write_configs(config: RLConfig, config_dir: Path) -> None:
+    """Write the resolved RL config and the config of every component it launches."""
+    write_config(config_dir / RL_CONFIG, config)
+    write_component_configs(config_dir, config.components())
 
 
 def rl_local(config: RLConfig):
@@ -142,8 +116,9 @@ def rl_local(config: RLConfig):
 
     config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
     write_launch_artifacts(config_dir, "rl")
-    write_subconfigs(config, config_dir)
-    logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', rl_config_components(config, config_dir))}")
+    write_configs(config, config_dir)
+    components = [("RL", config_dir / RL_CONFIG), *rl_config_components(config, config_dir)]
+    logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
 
     if config.dry_run:
         logger.success("Dry run complete. To start an RL run locally, remove --dry-run from your command.")
@@ -191,15 +166,16 @@ def rl_local(config: RLConfig):
             )
 
     with ProcessGroup() as processes:
-        if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
-            logger.info(f"Starting ModelExpress server on port {config.weight_broadcast.port}")
-            start_modelexpress(processes, config.weight_broadcast.port, log_dir, base_env)
+        modelexpress = config.modelexpress_server_config()
+        if modelexpress is not None:
+            logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
+            start_modelexpress(processes, modelexpress.port, log_dir, base_env)
 
         if config.inference:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
             processes.start(
                 "inference",
-                ["inference", "@", (config_dir / INFERENCE_CONFIG).as_posix(), "--server.require-admin-token"],
+                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix()],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -211,6 +187,13 @@ def rl_local(config: RLConfig):
                 },
                 log_path=log_dir / "inference.log",
             )
+            if config.router_config() is not None:
+                processes.start(
+                    "router",
+                    ["router", "@", (config_dir / ROUTER_CONFIG).as_posix()],
+                    env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                    log_path=log_dir / "router.log",
+                )
         else:
             logger.warning(
                 "No [inference] block configured - the policy inference server will not be started here. "
@@ -241,7 +224,7 @@ def rl_local(config: RLConfig):
             logger.info(f"Starting {name} env worker pool")
             processes.start(
                 f"{split} env worker pool {name}",
-                ["env-worker-pool", "@", (config_dir / ENVS_DIR / split / f"{name}.json").as_posix()],
+                env_worker_pool_command(config_dir, split, name),
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -390,7 +373,6 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             prefill_vllm_extra_json=vllm_overrides_fragment(infer_deploy.prefill_vllm_overrides),
             prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(infer_deploy.prefill_vllm_overrides),
             decode_vllm_extra_json=vllm_overrides_fragment(infer_deploy.decode_vllm_overrides),
-            pd_bidirectional=infer_deploy.bidirectional_kv_transfer,
             nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
             dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
             **mooncake_vars,
@@ -461,7 +443,8 @@ def rl_slurm(config: RLConfig):
     write_launch_artifacts(config_dir, "rl")
 
     if config.deployment.type == "single_node":
-        write_config(config, config_dir, exclude={"slurm", "dry_run", "clean"})
+        # The job runs this config locally: `rl @ rl.json --slurm None`.
+        write_config(config_dir / RL_CONFIG, config)
         logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', [('RL', config_dir / RL_CONFIG)])}")
 
         train_env_names = env_worker_pool_names(config, "train")
@@ -475,10 +458,8 @@ def rl_slurm(config: RLConfig):
             env_names={"train": train_env_names, "eval": eval_env_names},
         )
     else:
-        # The job's run owner registers the Prime run with the whole config; nothing runs it.
-        # It keeps [slurm], which multi-node needs, so it drops the copy in [inference].
-        write_config(config, config_dir, exclude={"dry_run": True, "clean": True, "inference": {"slurm"}})
-        write_subconfigs(config, config_dir)
+        # The job's run owner registers the Prime run with rl.json; the processes run the component configs.
+        write_configs(config, config_dir)
         components = [("RL", config_dir / RL_CONFIG), *rl_config_components(config, config_dir)]
         logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
 
