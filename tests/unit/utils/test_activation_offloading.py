@@ -2,11 +2,11 @@ import gc
 import weakref
 from contextlib import nullcontext
 from functools import partial
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+from prime_rl.configs.trainer import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.utils.act_offloading import OffloadActivations
 
@@ -131,7 +131,7 @@ def test_selective_checkpoint_preserves_cached_metadata_identity(offloader):
             scale = cached_lengths(cu_seqlens).sum()
             return value.sin().sin() * scale
 
-    checkpointed = get_activation_checkpoint_wrapper(SimpleNamespace(mode="full"))(Block())
+    checkpointed = get_activation_checkpoint_wrapper(ActivationCheckpointConfig(mode="full"))(Block())
     value = torch.ones(1024, requires_grad=True)
     with offloader(use_pin_memory=False):
         output = checkpointed(value, metadata)
