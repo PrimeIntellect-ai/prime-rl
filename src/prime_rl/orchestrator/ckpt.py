@@ -130,8 +130,8 @@ class CheckpointManager:
         if not state_file.exists():
             raise FileNotFoundError(f"Orchestrator checkpoint not found at {state_file}")
         get_logger().debug(f"Loading checkpoint from {state_file}")
-        with open(state_file, "rb") as f:
-            return torch.load(f, weights_only=False)
+        with open(state_file, "rb") as f, torch.serialization.safe_globals([Progress]):
+            return torch.load(f, weights_only=True)
 
     def read_config_state(self, step: int, path: Path | None = None) -> dict | None:
         """The checkpoint's ``{base, applied, revision}`` configs, None for checkpoints
