@@ -33,16 +33,16 @@ from prime_rl.transports.weights.base import (
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.pathing import wait_for_path
 from prime_rl.utils.process import wait_for_port
-from prime_rl.utils.weights import drop_frozen_ngram_tables, get_chunked_conversion_ops
+from prime_rl.utils.weights import get_chunked_conversion_ops
 
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
 
 def transfer_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """The state dict to publish: frozen n-gram tables never change and stay out, and a trainable one must be split
-    by a chunked conversion, since the trainer client gathers each tensor whole."""
-    state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+    """The state dict to publish. A trainable n-gram table must be split by a chunked conversion, since the trainer
+    client gathers each tensor whole. Frozen tables are rejected at config validation."""
+    state_dict = model.state_dict()
     get_chunked_conversion_ops(model, state_dict)
     return state_dict
 

@@ -13,7 +13,6 @@ freeze_engram_tables = true
 
 [optim]
 type = "sign_sgd"
-lr = 5e-5
 weight_decay = 0.01
 
 [data]

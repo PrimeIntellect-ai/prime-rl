@@ -35,4 +35,4 @@ staging_buffers_count = 2          # overlap the next read with the current inst
 
 ## Limitations
 
-LoRA is rejected at config validation. Pipeline parallelism is untested.
+LoRA is rejected at config validation, and so are frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1): the trainer leaves them out of every update, but an MX refit must write every vLLM parameter. Pipeline parallelism is untested.

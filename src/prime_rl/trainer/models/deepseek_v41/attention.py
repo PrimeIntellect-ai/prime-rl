@@ -219,20 +219,22 @@ class DeepseekV41Compressor(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """`(1, t, hidden)` -> unrotated and rotated `(n_entries, head_dim)` entries over the whole row."""
         layout = packed.compression_layouts[self.compress_ratio]
+        x = hidden_states.float()
+        # As in vLLM, the latent stays fp32 through the norm and is rounded once after it.
         if self.gate_proj is None:
-            # One entry per token, so the entries are the token stream itself.
-            latent = self.kv_norm(self.kv_proj(hidden_states))
+            # One entry per token, so the entries are the token stream itself. The norm is per entry, so it runs
+            # before the CP gather, which then moves bf16 entries.
+            latent = self.kv_norm(x @ self.kv_proj.weight.float().t()).to(hidden_states.dtype)
             if cp_world_size > 1:
                 latent = gather_for_cp(latent, cp_group)
             latent = latent[0]
         else:
-            x = hidden_states.float()
             proj = torch.cat([x @ self.kv_proj.weight.float().t(), x @ self.gate_proj.weight.float().t()], dim=-1)
             if cp_world_size > 1:
                 proj = gather_for_cp(proj, cp_group)
             kv, gate = proj[0].split(self.head_dim, dim=-1)
             kv, gate = kv[layout.entry_tok_idx], gate[layout.entry_tok_idx]  # (n_entries, ratio, head_dim)
-            latent = self.kv_norm((kv * gate.softmax(dim=1)).sum(dim=1).to(hidden_states.dtype))
+            latent = self.kv_norm((kv * gate.softmax(dim=1)).sum(dim=1)).to(hidden_states.dtype)
 
         entry_pos = entry_positions(layout, self.compress_ratio)
         rotated = dsv4_rope(latent.unsqueeze(1), self.rotary_emb.cos_sin_cache("compress"), entry_pos).squeeze(1)
