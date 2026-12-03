@@ -178,7 +178,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if has_default_base_url(client):
                 client.base_url = f"http://{host}:{self.inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
-            if self.inference.router is not None and client.admin_base_url is None:
+            if client.admin_base_url is None:
                 client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return build_component_config(
             SFTOnlineEvalConfig,
@@ -298,11 +298,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
-            if self.inference.router is None:
-                raise ValueError(
-                    "Multi-node online evals require an inference router - the launcher starts one "
-                    "router in front of the per-rank engines. Remove inference.router = 'None'."
-                )
             if self.inference.vllm.model != self.model.name:
                 raise ValueError(
                     f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "

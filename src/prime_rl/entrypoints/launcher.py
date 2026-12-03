@@ -77,8 +77,7 @@ def config_components(config: SupervisedConfig, config_dir: Path, entrypoint: st
     if config.eval is not None:
         if config.inference is not None:
             components.append(("Engine", config_dir / ENGINE_CONFIG))
-            if config.router_config() is not None:
-                components.append(("Router", config_dir / ROUTER_CONFIG))
+            components.append(("Router", config_dir / ROUTER_CONFIG))
         components.append(("Eval", config_dir / ONLINE_EVAL_CONFIG))
         if eval_env_worker_pools(config):
             components.append(("Envs", f"{config_dir}/{ENVS_DIR}/eval/*.json"))
@@ -317,13 +316,12 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
         # Optionally, start the inference server for online evals
         if config.inference is not None:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
-            if config.router_config() is not None:
-                processes.start(
-                    "router",
-                    ["router", "@", (config_dir / ROUTER_CONFIG).as_posix()],
-                    env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
-                    log_path=log_dir / "router.log",
-                )
+            processes.start(
+                "router",
+                ["router", "@", (config_dir / ROUTER_CONFIG).as_posix()],
+                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                log_path=log_dir / "router.log",
+            )
             processes.start(
                 "inference",
                 ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix()],

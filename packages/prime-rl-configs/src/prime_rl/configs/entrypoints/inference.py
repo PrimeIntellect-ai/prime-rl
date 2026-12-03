@@ -30,8 +30,8 @@ PDRole: TypeAlias = Literal["prefill", "decode"]
 class ServingSection(EngineSection):
     """One engine behind a router: the ``[inference]`` block of ``sft``."""
 
-    router: RouterBackendConfig | None = Field(default_factory=VllmRouterConfig)
-    """Router fronting the engine(s). Every deployment runs a single global router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``. Set to ``None`` to run a bare engine on ``server.port`` without a router."""
+    router: RouterBackendConfig = VllmRouterConfig()
+    """Router fronting the engine(s). Every deployment runs one router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``."""
 
     backend_port: int | None = None
     """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
@@ -39,7 +39,7 @@ class ServingSection(EngineSection):
     @model_validator(mode="after")
     def validate_llmd_no_routed_experts(self):
         """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node)."""
-        if self.router is not None and self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
+        if self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
             raise ValueError(
                 "The llm-d router backend does not support routed-expert return "
                 "(inference.vllm.enable_return_routed_experts, which trainer.enable_router_replay turns on): it "
@@ -56,11 +56,10 @@ class ServingSection(EngineSection):
     def engine_config(
         self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, **wired: Any
     ) -> EngineConfig:
-        """The engine process's config. Behind a router, the engine listens on ``backend_port``. A launcher that
+        """The engine process's config. The engine listens on ``backend_port``, behind the router. A launcher that
         gives the engine an admin token asks it to ``require_admin_token``."""
         server = dump_resolved_config(self.server)
-        if self.router is not None:
-            server["port"] = self.backend_port
+        server["port"] = self.backend_port
         if require_admin_token:
             server["require_admin_token"] = True
         server.update(wired.pop("server", {}))
@@ -68,12 +67,10 @@ class ServingSection(EngineSection):
             EngineConfig, self, weight_broadcast={"type": weight_broadcast}, server=server, **wired
         )
 
-    def router_config(self, local: bool = True, **wired: Any) -> RouterConfig | None:
-        """The router process's config, or None without a router. A ``local`` router fronts the one engine
-        on its host. A router for engines on other nodes binds every interface, and its launcher passes the
-        engine URLs on the command line once it knows the hosts."""
-        if self.router is None:
-            return None
+    def router_config(self, local: bool = True, **wired: Any) -> RouterConfig:
+        """The router process's config. A ``local`` router fronts the one engine on its host. A router for
+        engines on other nodes binds every interface, and its launcher passes the engine URLs on the command
+        line once it knows the hosts."""
         host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
         worker_host = "localhost" if host == "0.0.0.0" else host
         return RouterConfig(
@@ -101,7 +98,7 @@ class InferenceSection(ServingSection):
         regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
         if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
             return self
-        if self.router is None or self.router.type != "vllm-router":
+        if self.router.type != "vllm-router":
             raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
         if self.hisparse is not None:
             raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
@@ -112,13 +109,6 @@ class InferenceSection(ServingSection):
                     "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
                     "decode: it provides the store that expiring turns are written to."
                 )
-        return self
-
-    @model_validator(mode="after")
-    def validate_router_deployment(self):
-        """Multi-node deployments need a router to front the per-rank engines."""
-        if self.router is None and self.deployment.type in ("multi_node", "disaggregated"):
-            raise ValueError("Multi-node / disaggregated deployments require a router fronting the per-rank engines.")
         return self
 
     @model_validator(mode="after")
@@ -236,7 +226,7 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
-    def router_config(self, local: bool | None = None) -> RouterConfig | None:
+    def router_config(self, local: bool | None = None) -> RouterConfig:
         """The router process's config. The router is ``local`` to a single-node deployment."""
         deployment = self.deployment
         wired: dict[str, Any] = {}
@@ -293,11 +283,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     def components(self) -> dict[str, ComponentConfig]:
-        components: dict[str, ComponentConfig] = dict(self.engine_configs(self.weight_broadcast.type))
-        router = self.router_config()
-        if router is not None:
-            components["router"] = router
-        return components
+        return {**self.engine_configs(self.weight_broadcast.type), "router": self.router_config()}
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment
@@ -307,6 +293,4 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             placement = self.engine_placement(1, 1, gpus)
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
-        if self.router_config() is not None:
-            placement["router"] = Placement()
-        return placement
+        return {**placement, "router": Placement()}
