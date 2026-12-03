@@ -21,6 +21,7 @@ from prime_rl.configs.components.engine.deployment import (
     prefill_uses_deepep_high_throughput,
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.router import RouterBackendConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import find_package_resource
 
@@ -238,6 +239,10 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
+        return mooncake_master_config(self.kv_cache_offload_by_role)
+
     def router_config(self, local: bool | None = None) -> RouterConfig | None:
         """The router process's config. The router is ``local`` to a single-node deployment."""
         deployment = self.deployment
@@ -293,6 +298,9 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = dict(self.engine_configs(self.weight_broadcast.type))
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -306,6 +314,8 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             placement = self.engine_placement(1, 1, gpus)
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement()
         if self.router_config() is not None:
             placement["router"] = Placement()
         return placement
