@@ -64,12 +64,12 @@ def _parse_question(question_id: str, definition: Any) -> Question:
             raise ValueError(f"{where}: noul criteria may only describe true and false")
         criteria = {option: text for option, text in (criteria or {}).items() if text is not None} or None
     elif kind == "choice":
-        if not isinstance(criteria, Mapping) or not 1 <= len(criteria) <= 255 or "" in criteria:
-            raise ValueError(f"{where}: choice criteria must map 1 to 255 non-empty option ids")
+        if not isinstance(criteria, Mapping) or not criteria or "" in criteria:
+            raise ValueError(f"{where}: choice criteria must map one or more non-empty option ids")
     elif kind == "score":
         levels = criteria if isinstance(criteria, list) else []
-        if not 2 <= len(set(map(str, levels))) == len(levels) <= 10 or "" in levels:
-            raise ValueError(f"{where}: score criteria must list 2 to 10 distinct levels")
+        if not 2 <= len(set(map(str, levels))) == len(levels) or "" in levels:
+            raise ValueError(f"{where}: score criteria must list 2 or more distinct levels")
     else:
         raise ValueError(f"{where}: type must be noul, choice or score, got {kind!r}")
     return Question(question_id, kind, "" if instructions is None else instructions, criteria)
