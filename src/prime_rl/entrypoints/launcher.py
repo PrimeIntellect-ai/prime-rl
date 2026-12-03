@@ -13,6 +13,7 @@ from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_s
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
+    env_worker_pool_command,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -89,14 +90,9 @@ def config_components(config: SupervisedConfig, config_dir: Path, entrypoint: st
 
 
 def write_configs(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> None:
-    """Write the resolved entrypoint config and the config of every component it launches. The online evals
-    resume at the step of the trainer's checkpoint."""
+    """Write the resolved entrypoint config and the config of every component it launches."""
     write_config(config_dir / f"{entrypoint}.json", config)
-    components = config.components()
-    if config.eval is not None:
-        resume_step = resolve_resume_step(config.resume, get_ckpt_dir(get_ckpt_base(config)))
-        components["online-eval"] = config.online_eval_config(resume_step)
-    write_component_configs(config_dir, components)
+    write_component_configs(config_dir, config.components())
 
 
 def write_slurm_script(
@@ -315,10 +311,10 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
     base_env, admin_envs = admin_token_uses(config).split(os.environ)
 
     with ProcessGroup() as processes:
-        modelexpress = config.modelexpress_server_config(log_dir)
+        modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
             logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
-            start_modelexpress(processes, modelexpress.port, modelexpress.log_dir, base_env)
+            start_modelexpress(processes, modelexpress.port, log_dir, base_env)
 
         # Optionally, start the inference server for online evals
         if config.inference is not None:
@@ -332,7 +328,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
                 )
             processes.start(
                 "inference",
-                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix(), "--server.require-admin-token"],
+                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix()],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -352,7 +348,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             logger.info(f"Starting {name} env worker pool")
             processes.start(
                 f"env/eval/{name}",
-                ["env-worker-pool", "@", (config_dir / ENVS_DIR / "eval" / f"{name}.json").as_posix()],
+                env_worker_pool_command(config_dir, "eval", name),
                 env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
                 log_path=log_dir / ENVS_DIR / "eval" / f"{name}.log",
             )

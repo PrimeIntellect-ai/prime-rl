@@ -57,10 +57,11 @@ class ServingSection(EngineSection):
 
     def router_config(self, local: bool = True) -> RouterConfig | None:
         """The router process's config, or None without a vllm-router. A ``local`` router fronts the one engine
-        on its host; for engines on other nodes, the launcher fills the URLs."""
+        on its host. A router for engines on other nodes binds every interface, and its launcher passes the
+        engine URLs on the command line once it knows the hosts."""
         if not isinstance(self.router, VllmRouterConfig):
             return None
-        host = self.server.host or "0.0.0.0"
+        host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
         worker_host = "localhost" if host == "0.0.0.0" else host
         return RouterConfig(
             router=self.router,

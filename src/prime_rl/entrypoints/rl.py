@@ -22,6 +22,7 @@ from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    env_worker_pool_command,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -165,16 +166,16 @@ def rl_local(config: RLConfig):
             )
 
     with ProcessGroup() as processes:
-        modelexpress = config.modelexpress_server_config(log_dir)
+        modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
             logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
-            start_modelexpress(processes, modelexpress.port, modelexpress.log_dir, base_env)
+            start_modelexpress(processes, modelexpress.port, log_dir, base_env)
 
         if config.inference:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
             processes.start(
                 "inference",
-                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix(), "--server.require-admin-token"],
+                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix()],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -223,7 +224,7 @@ def rl_local(config: RLConfig):
             logger.info(f"Starting {name} env worker pool")
             processes.start(
                 f"{split} env worker pool {name}",
-                ["env-worker-pool", "@", (config_dir / ENVS_DIR / split / f"{name}.json").as_posix()],
+                env_worker_pool_command(config_dir, split, name),
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -372,7 +373,6 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             prefill_vllm_extra_json=vllm_overrides_fragment(infer_deploy.prefill_vllm_overrides),
             prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(infer_deploy.prefill_vllm_overrides),
             decode_vllm_extra_json=vllm_overrides_fragment(infer_deploy.decode_vllm_overrides),
-            pd_bidirectional=infer_deploy.bidirectional_kv_transfer,
             nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
             dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
             **mooncake_vars,

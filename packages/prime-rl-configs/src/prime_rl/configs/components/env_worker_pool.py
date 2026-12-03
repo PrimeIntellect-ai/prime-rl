@@ -75,9 +75,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     """How it's served: the worker pool, the bind address, each worker's episode bound."""
 
     address_file: Path | None = None
-    """Publish the bound address to this file once serving. Set by the launchers for the
-    pools they spawn, so the address never has to be agreed on up front (``serve.address``
-    unset binds an OS-assigned port)."""
+    """Publish the bound address to this file once serving. The launchers pass it at start
+    (``--address-file``) for the pools they spawn, so the address never has to be agreed on up
+    front (``serve.address`` unset binds an OS-assigned port)."""
 
     store_dir: Path | None = None
     """Keep finished episodes' training arrays as files in a directory of this pool's
@@ -117,8 +117,7 @@ def env_worker_pool_config(
 ) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
-    run's checkpoint root, where the pool keeps checkpoint files. A launcher that starts
-    the pool fills ``address_file``."""
+    run's checkpoint root, where the pool keeps checkpoint files."""
     source_dict = dump_resolved_config(source)
     return EnvWorkerPoolConfig.model_validate(
         {

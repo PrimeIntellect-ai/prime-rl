@@ -1,5 +1,4 @@
 import warnings
-from pathlib import Path
 from typing import Annotated, TypeAlias
 from urllib.parse import urlparse
 
@@ -25,6 +24,7 @@ from prime_rl.configs.shared import (
     FileSystemWeightBroadcastConfig,
     NCCLWeightBroadcastSection,
     SlurmConfig,
+    ckpt_output_dir,
     weight_broadcast_config,
 )
 from prime_rl.utils.config import (
@@ -142,9 +142,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The trainer process's config: the trainer fields at the top level."""
         raise NotImplementedError
 
-    def online_eval_config(self, resume_step: int | None = None) -> SFTOnlineEvalConfig | None:
-        """The online-eval process's config: ``[eval]`` plus the run fields it reads. A launcher fills
-        ``resume_step`` from the checkpoints on disk."""
+    def online_eval_config(self) -> SFTOnlineEvalConfig | None:
+        """The online-eval process's config: ``[eval]`` plus the run fields it reads."""
         if self.eval is None:
             return None
         return build_component_config(
@@ -153,7 +152,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             model=self.model.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
-            resume_step=resume_step,
+            resume=dump_resolved_config(self.resume) if self.resume else None,
+            ckpt_output_dir=ckpt_output_dir(self.run_dir, self.ckpt),
             # The dashboard reads the eval's file-monitor artifacts from the trainer's run directory.
             output_dir=self.run_dir,
             log={"level": self.log.level, "json_logging": self.log.json_logging},
@@ -164,10 +164,13 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The engine process config of the online evals, keyed like ``components()``."""
         if self.inference is None:
             return {}
-        return {"engine": self.inference.engine_config(self.weight_broadcast.type)}
+        engine = self.inference.engine_config(self.weight_broadcast.type)
+        # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
+        engine.server.require_admin_token = True
+        return {"engine": engine}
 
     def router_config(self) -> RouterConfig | None:
-        """The router process's config. A multi-node launcher fills the engine URLs."""
+        """The router process's config. A multi-node launcher passes the engine URLs at start."""
         if self.inference is None:
             return None
         return self.inference.router_config(local=self.deployment.type == "single_node")
@@ -182,12 +185,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             if source.serve.address is None
         }
 
-    def modelexpress_server_config(self, log_dir: Path | None = None) -> ModelExpressServerConfig | None:
-        """The config of the ModelExpress server that the online evals start, or None if they start none. A
-        launcher fills ``log_dir`` with the attempt's log directory."""
+    def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
+        """The config of the ModelExpress server that the online evals start, or None if they start none."""
         if self.eval is None or (self.slurm is not None and not self.slurm.launch_modelexpress):
             return None
-        return modelexpress_server_config(self.weight_broadcast, log_dir or self.run_dir / "logs")
+        return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
 
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}

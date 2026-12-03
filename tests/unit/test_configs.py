@@ -1821,6 +1821,9 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
     assert components["router"]["router"]["request_timeout_secs"] == 600
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
     assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None}
+    # The launcher hands each engine the run's admin token, so none may serve its admin routes open.
+    assert components["engine-prefill"]["server"]["require_admin_token"]
+    assert components["engine-decode"]["server"]["require_admin_token"]
 
 
 def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
@@ -2253,23 +2256,42 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
     )
 
 
-def test_env_worker_pool_components_are_the_launchers_pools_without_address_files(tmp_path):
+def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.entrypoints.rl import write_configs
     from prime_rl.utils.config import dump_components
+    from prime_rl.utils.pathing import env_worker_pool_command
 
     config = _rl_config_with_env_sources(tmp_path)
     cfg_dir = tmp_path / "configs"
     write_configs(config, cfg_dir)
 
-    components = {name: c for name, c in dump_components(config).items() if name.startswith("envs/")}
-
+    components = dump_components(config)
     # The externally served source gets no pool.
-    assert sorted(components) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
     for name, component in components.items():
-        written = json.loads((cfg_dir / f"{name}.json").read_text())
-        assert written.pop("address_file").endswith(f"{name}.address")
-        assert component.pop("address_file") is None
-        assert written == component
+        assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
+    # The pool publishes its address next to its config, which the orchestrator reads from the same attempt.
+    assert env_worker_pool_command(cfg_dir, "train", "harbor")[-2:] == [
+        "--address-file",
+        (cfg_dir / "envs" / "train" / "harbor.address").as_posix(),
+    ]
+
+
+def test_sft_launcher_writes_exactly_the_components(tmp_path):
+    from prime_rl.entrypoints.launcher import write_configs
+    from prime_rl.utils.config import dump_components
+
+    config = SFTConfig.model_validate(
+        {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
+    )
+    write_configs(config, tmp_path / "configs", "sft")
+
+    components = dump_components(config)
+    assert {"trainer", "online-eval", "engine"} <= components.keys()
+    for name, component in components.items():
+        assert json.loads((tmp_path / "configs" / f"{name}.json").read_text()) == component
+    assert components["online-eval"]["resume"] == {"step": 5, "dir": None}
+    assert components["engine"]["server"]["require_admin_token"]
 
 
 def test_env_worker_pool_config_keeps_paths_as_given_and_adds_only_what_is_set(tmp_path):

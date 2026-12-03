@@ -20,6 +20,7 @@ from prime_rl import monitors
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.shared import FileSystemWeightBroadcastConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
+from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.config import cli, dump_resolved_config
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -212,6 +213,7 @@ async def run_online_eval(config: SFTOnlineEvalConfig) -> None:
 def main():
     set_proc_title("OnlineEvals")
     config = cli(SFTOnlineEvalConfig)
+    config.resume_step = resolve_online_eval_resume_step(config)
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)
     os.environ["PRL_ATTEMPT_LOG_DIR"] = str(log_dir)

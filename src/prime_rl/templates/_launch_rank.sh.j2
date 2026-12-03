@@ -51,7 +51,6 @@ launch_inference_rank() {
     fi
     if [ -n "${ADMIN_TOKEN_ENV:-}" ]; then
         rank_env+=("$ADMIN_TOKEN_ENV")
-        cmd+=(--server.require-admin-token)
     fi
     env "${rank_env[@]}" "${cmd[@]}" 2>&1 | tee -a "$log" &
     INFERENCE_PORT_BY_PID[$!]="$port"

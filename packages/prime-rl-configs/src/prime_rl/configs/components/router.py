@@ -101,13 +101,13 @@ class RouterConfig(ComponentConfig):
     """Client-facing port."""
 
     worker_urls: list[str] = []
-    """Engine URLs of a colocated deployment. Launchers of multi-node deployments fill them once hosts are known."""
+    """Engine URLs of a colocated deployment. A multi-node launcher passes them at start (``--worker-urls``)."""
 
     prefill_urls: list[str] = []
-    """Prefill engine URLs of a disaggregated deployment. Filled by the launcher."""
+    """Prefill engine URLs of a disaggregated deployment. The launcher passes them at start (``--prefill-urls``)."""
 
     decode_urls: list[str] = []
-    """Decode engine URLs of a disaggregated deployment. Filled by the launcher."""
+    """Decode engine URLs of a disaggregated deployment. The launcher passes them at start (``--decode-urls``)."""
 
     intra_node_data_parallel_size: int = Field(1, ge=1)
     """Data-parallel ranks behind each URL."""
