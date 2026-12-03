@@ -68,11 +68,11 @@ CASES = [
 # moves the loss by ~1e-5 (1.4e-5 measured for Qwen3.5 MoE with cp2 and identical routing). Attention CP moves it by
 # ~1e-8, which the default loss tolerance is calibrated on.
 GATED_DELTA_NET_CP_TOLERANCES = {"loss": 1e-4}
-# DeepSeek-V4.1's compressed layers do not compute bitwise alike in two processes, unlike V4's: the unsharded
-# reference's loss on one row differs by 1.7e-5 between two GPUs, from the first compressing layer on, and later
-# indexers pick other entries with it. Measured over six runs: loss up to 5.4e-5, grad norm up to 7.4e-4, and 4.5% on
-# the last layer's query projections (1.7% of the grad norm), the layer whose picks the candidate filter narrows.
-# Engram rows looked up from the wrong hash columns move the engram projections' gradients by 140%.
+# DeepSeek-V4.1 matches the unsharded reference bitwise through layer 0 and drifts from the first compressing layer
+# on, where later indexers pick other entries; the source of that first difference is not pinned down yet. Measured:
+# loss up to 5.4e-5, grad norm up to 5.4e-4, and 4.5% on the last layer's query projections (1.6% of the grad norm),
+# the layer whose picks the candidate filter narrows. Engram rows looked up from the wrong hash columns move the
+# engram projections' gradients by 140%.
 DEEPSEEK_V41_TOLERANCES = {"loss": 1e-4, "grad_norm": 3e-3, "grad": 1e-1}
 # Too slow to compile in a fresh process for the tiny subset: torch.compile of the MoE layers takes ~25 s, and the
 # newer archs' kernels take minutes (the cuDNN sparse-attention backward, DeepGEMM, TileLang, FLA's Triton autotuning)
