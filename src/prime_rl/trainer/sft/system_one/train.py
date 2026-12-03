@@ -69,14 +69,12 @@ class SystemOne:
         self.config = config
         self.strategy = get_strategy_cls(model_config)(tokenizer, model_config)
         # Parse every record before any weights load, each rank its share
-        self.raw_datasets, world = load_sft_dataset(config.data), get_world()
-        checks = [(config.data, self.raw_datasets)]
-        if config.val is not None:
-            checks.append((config.val.data, load_sft_dataset(config.val.data)))
-        for data, raw in checks:
-            columns = self.columns(data)
-            for source in data.source:
-                check_records(raw[source.name], columns, world.rank, world.world_size, source.name, source.split)
+        world = get_world()
+        self.raw_datasets = load_sft_dataset(config.data)
+        val = [(config.val.data, load_sft_dataset(config.val.data))] if config.val is not None else []
+        for data, raw in [(config.data, self.raw_datasets), *val]:
+            for s in data.source:
+                check_records(raw[s.name], self.columns(data), world.rank, world.world_size, s.name, s.split)
         self.stats = TensorStats()
 
     def columns(self, data: SFTDataConfig):
