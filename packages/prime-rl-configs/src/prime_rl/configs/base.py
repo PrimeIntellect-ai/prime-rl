@@ -1,9 +1,9 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, ClassVar, Literal, NamedTuple, TypeVar
+from typing import Any, ClassVar, Literal, TypeVar
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_config import BaseConfig
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -24,7 +24,11 @@ def dump_resolved_config(config: BaseModel) -> dict:
     return config.model_dump(mode="json")
 
 
-class AdminTokenUse(NamedTuple):
+Role = Literal["trainer", "orchestrator", "engine", "router", "env_worker_pool", "modelexpress", "online_eval"]
+"""What a component is, whatever key a run gives it."""
+
+
+class AdminTokenUse(BaseModel, frozen=True):
     """How a component uses the run's admin token, by the variable it reads the token through."""
 
     sends: str | None = None
@@ -37,6 +41,9 @@ class AdminTokenUse(NamedTuple):
 class ComponentConfig(BaseConfig):
     """Config of a component process (trainer, orchestrator, router, ...): resolved by an entrypoint, or by an
     external launcher such as a Kubernetes operator, and read by one process."""
+
+    role: ClassVar[Role]
+    """What the component is (``engine-prefill`` and ``engine-decode`` are engines)."""
 
     command: ClassVar[list[str]]
     """How a launcher starts the component: ``<command> @ <path of its JSON>``."""
@@ -67,7 +74,10 @@ class Placement(BaseConfig):
 
     colocate: list[str] = []
     """Run on the nodes of these components, in this order, instead of nodes of its own. Its node ``i``
-    (replica-major) is node ``colocate_node + i`` of theirs, wrapping around."""
+    (replica-major) is node ``colocate_node + i`` of theirs, wrapping around.
+
+    A hint for packing nodes, never a requirement: every process reaches its peers at their hosts in ``PRL_HOSTS``,
+    so a launcher may run a component on nodes of its own instead (e.g. untrusted ones in sandboxed CPU pods)."""
 
     colocate_node: int = 0
     """The node of ``colocate`` that the component's first node shares. Negative counts from its last node."""
@@ -136,14 +146,73 @@ def dump_components(config: "EntrypointConfig") -> dict[str, dict]:
 
 
 LAUNCH_VERSION = 1
+"""The version of ``launch.json``. Readers ignore fields they do not know, so only a change that breaks a reader
+bumps it."""
+
 LAUNCH_FILE = "launch.json"
+
+
+class LaunchComponent(Placement):
+    """How and where to start one component."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    role: Role
+    """``ComponentConfig.role``."""
+
+    command: list[str]
+    """``ComponentConfig.command``: the launcher runs ``<command> @ <key>.json``."""
+
+    kind: Literal["task", "service"]
+    """``ComponentConfig.kind``."""
+
+    admin_token: AdminTokenUse = AdminTokenUse()
+    """How the component uses the run's admin token. A launcher gives the raw token in ``PRL_ADMIN_TOKEN`` only to a
+    component that sends it, and its SHA-256 digest in ``PRL_ADMIN_TOKEN_SHA256`` to one that only checks it."""
+
+
+class LaunchStep(BaseModel):
+    """A command that a launcher runs once, before it starts the components."""
+
+    command: list[str]
+    """The command, without its config."""
+
+    config: str
+    """The config file of the step, next to ``launch.json``: the command runs as ``<command> @ <config>``."""
+
+
+class Launch(BaseModel):
+    """``launch.json``: how and where to start each component of a run."""
+
+    version: int
+    """``LAUNCH_VERSION`` of the writer."""
+
+    init: LaunchStep
+    """The step that prepares the attempt (``prepare-attempt``)."""
+
+    components: dict[str, LaunchComponent]
+    """Each component, by the key of its config file (``<key>.json``)."""
+
+    @property
+    def admin_token_vars(self) -> list[str]:
+        """Every variable that a component sends or checks the run's admin token through."""
+        uses = (component.admin_token for component in self.components.values())
+        names = (name for use in uses for name in (use.sends, use.checks) if name is not None)
+        return list(dict.fromkeys(names))
+
+    @classmethod
+    def read(cls, path: Path) -> "Launch":
+        launch = cls.model_validate_json(path.read_text())
+        if launch.version != LAUNCH_VERSION:
+            raise ValueError(f"{path} has launch version {launch.version}; this prime-rl reads {LAUNCH_VERSION}")
+        return launch
 
 
 def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     """Every file a launcher needs to start the run of ``config``, by path.
 
-    - ``launch.json``: how to start each component (see ``ComponentConfig.command`` and ``kind``) and where
-      (``Placement``), the admin-token variables, and the init step to run once before them.
+    - ``launch.json`` (``Launch``): how to start each component (see ``ComponentConfig.role``, ``command`` and
+      ``kind``), where (``Placement``), how it uses the admin token, and the init step to run once before them.
     - ``<key>.json``: the config of each component of ``config.components()``.
     - ``<entrypoint>.json``: the resolved entrypoint config, which the init step reads.
 
@@ -152,18 +221,21 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     name = config.entrypoint
     components = config.components()
     placement = config.placement()
-    uses = [component.admin_token_use() for component in components.values()]
-    token_vars = dict.fromkeys(var for use in uses for var in use if var is not None)
-    launch = {
-        "version": LAUNCH_VERSION,
-        "admin_token_vars": list(token_vars),
-        "init": {"command": ["prepare-attempt", name], "config": f"{name}.json"},
-        "components": {
-            key: {"command": type(component).command, "kind": type(component).kind, **placement[key].model_dump()}
+    launch = Launch(
+        version=LAUNCH_VERSION,
+        init=LaunchStep(command=["prepare-attempt", name], config=f"{name}.json"),
+        components={
+            key: LaunchComponent(
+                role=type(component).role,
+                command=type(component).command,
+                kind=type(component).kind,
+                admin_token=component.admin_token_use(),
+                **placement[key].model_dump(),
+            )
             for key, component in components.items()
         },
-    }
-    files = {LAUNCH_FILE: json.dumps(launch, indent=2), f"{name}.json": _dump_json(config)}
+    )
+    files = {LAUNCH_FILE: launch.model_dump_json(indent=2), f"{name}.json": _dump_json(config)}
     files.update({f"{key}.json": _dump_json(component) for key, component in components.items()})
     return files
 

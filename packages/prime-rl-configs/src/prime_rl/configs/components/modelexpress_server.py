@@ -9,6 +9,7 @@ from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcast
 class ModelExpressServerConfig(ComponentConfig):
     """Config of the run-scoped ModelExpress server process and its Valkey metadata store."""
 
+    role = "modelexpress"
     command = ["python", "-m", "prime_rl.entrypoints.modelexpress_server"]
     kind = "service"
 

@@ -88,6 +88,7 @@ class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
     """Config of the pretraining trainer process. The ``pretrain`` launcher builds it from the top-level trainer
     fields."""
 
+    role = "trainer"
     command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.pretrain.train"]
     kind = "task"
 
