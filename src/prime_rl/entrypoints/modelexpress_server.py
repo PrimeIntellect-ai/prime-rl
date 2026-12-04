@@ -79,7 +79,7 @@ def launch_modelexpress_server(
         [
             sys.executable,
             "-m",
-            "prime_rl.components.modelexpress_server",
+            "prime_rl.entrypoints.modelexpress_server",
             "@",
             config_path.as_posix(),
             "--log-dir",

@@ -4,7 +4,6 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from prime_rl.components.modelexpress_server import launch_modelexpress_server
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -12,6 +11,7 @@ from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
 )
+from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
 from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
