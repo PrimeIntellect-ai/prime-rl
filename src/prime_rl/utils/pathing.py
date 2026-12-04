@@ -7,11 +7,13 @@ import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.utils.logger import get_logger
 
 
@@ -244,10 +246,35 @@ def write_config(path: Path, config: BaseModel) -> Path:
     return path
 
 
+def component_config_path(config_dir: Path, key: str) -> Path:
+    """Where ``write_component_configs`` writes the config of the component ``key``."""
+    return config_dir / f"{key}.json"
+
+
 def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
-    """Write each component config to ``<name>.json``."""
-    for name, component in components.items():
-        write_config(config_dir / f"{name}.json", component)
+    """Write each component config to ``<key>.json``."""
+    for key, component in components.items():
+        write_config(component_config_path(config_dir, key), component)
+
+
+def env_worker_pool_names(keys: Iterable[str], split: str) -> list[str]:
+    """The env worker pools of ``split`` among the ``components()`` keys, which name them ``envs/<split>/<name>``."""
+    prefix = f"envs/{split}/"
+    return [key.removeprefix(prefix) for key in keys if key.startswith(prefix)]
+
+
+def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tuple[str, Path | str]]:
+    """The ``format_config_message`` entries for the configs of the ``components()`` keys. The env worker pools
+    are sub-entries under one ``envs`` entry."""
+    keys = list(keys)
+    entries: list[tuple[str, Path | str]] = [
+        (key, component_config_path(config_dir, key)) for key in keys if not key.startswith("envs/")
+    ]
+    env_keys = [key for key in keys if key.startswith("envs/")]
+    if env_keys:
+        entries.append(("envs", f"{config_dir}/envs/*/*.json"))
+        entries += [(f" {key.rsplit('/', 1)[-1]}", component_config_path(config_dir, key)) for key in env_keys]
+    return entries
 
 
 def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
@@ -256,7 +283,7 @@ def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str
     return [
         "env-worker-pool",
         "@",
-        (config_dir / "envs" / split / f"{name}.json").as_posix(),
+        component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix(),
         "--address-file",
         env_address_file(config_dir, split, name).as_posix(),
     ]

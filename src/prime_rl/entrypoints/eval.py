@@ -117,7 +117,9 @@ def main():
     from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
+        component_config_entries,
         env_worker_pool_command,
+        env_worker_pool_names,
         format_config_message,
         format_log_message,
         prepare_attempt_dirs,
@@ -141,14 +143,10 @@ def main():
     # One env worker pool per source without an explicit `serve.address`, like the rl launcher's:
     # `env-worker-pool @ <path>` binds an OS-assigned port and publishes it to the source's
     # address file, where the eval picks it up.
-    write_component_configs(config_dir, config.components())
-    components: list[tuple[str, Path | str]] = [("Eval", config_dir / "eval.json")]
-    env_worker_pools = [source for source in config.source if source.serve.address is None]
-    env_names = [source.resolved_name for source in env_worker_pools]
-    if env_worker_pools:
-        components.append(("Envs", f"{config_dir}/envs/eval/*.json"))
-        for name in env_names:
-            components.append((f" {name}", config_dir / "envs" / "eval" / f"{name}.json"))
+    component_configs = config.components()
+    write_component_configs(config_dir, component_configs)
+    components = [("eval", config_dir / "eval.json"), *component_config_entries(config_dir, component_configs)]
+    env_names = env_worker_pool_names(component_configs, "eval")
     if config.dry_run:
         logger.info(f"Configs:\n{format_config_message(config_dir, 'eval', components)}")
         logger.success("Dry run complete. To start the eval, remove --dry-run from your command.")
@@ -163,8 +161,7 @@ def main():
     token_use = TokenUse(sends=config.client.admin_token_var, checks=control.admin_token_var)
     pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
     processes: list[Popen] = []
-    for source in env_worker_pools:
-        name = source.resolved_name
+    for name in env_names:
         logger.info(f"Starting {name} env worker pool")
         env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
         env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)

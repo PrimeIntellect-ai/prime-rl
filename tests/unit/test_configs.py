@@ -2335,17 +2335,24 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs
-    from prime_rl.utils.pathing import env_worker_pool_command
+    from prime_rl.utils.pathing import component_config_entries, env_worker_pool_command, env_worker_pool_names
 
     config = _rl_config_with_env_sources(tmp_path)
     cfg_dir = tmp_path / "configs"
-    write_configs(config, cfg_dir)
+    keys = write_configs(config, cfg_dir)
 
     components = dump_components(config)
+    assert keys == list(components)
     # The externally served source gets no pool.
     assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
+    # The configs listing points at every written file: one entry per component, the pools under one glob.
+    entries = component_config_entries(cfg_dir, keys)
+    assert ("envs", f"{cfg_dir}/envs/*/*.json") in entries
+    files = [path.relative_to(cfg_dir).as_posix() for _, path in entries if isinstance(path, Path)]
+    assert sorted(files) == sorted(f"{key}.json" for key in components)
     # The pool publishes its address next to its config, which the orchestrator reads from the same attempt.
     assert env_worker_pool_command(cfg_dir, "train", "harbor")[-2:] == [
         "--address-file",
