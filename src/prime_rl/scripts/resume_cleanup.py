@@ -9,9 +9,7 @@ from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.utils.pathing import (
     clean_future_steps,
-    get_all_ckpt_steps,
     get_ckpt_dir,
-    get_step_path,
     resolve_latest_ckpt_step,
 )
 
@@ -53,6 +51,8 @@ def prune_incomplete_checkpoints(ckpt_dir: Path, *, remote_steps: set[int] | fro
             if trainer_dir.exists():
                 print(f"Removing partial trainer checkpoint {trainer_dir}", flush=True)
                 shutil.rmtree(trainer_dir)
+            if not any(step_dir.iterdir()):
+                step_dir.rmdir()
             continue
         print(f"Removing incomplete checkpoint {step_dir}", flush=True)
         shutil.rmtree(step_dir)
@@ -81,39 +81,22 @@ def run_resume_cleanup(
     eval_resume_file: Path | None = None,
     remote_dir: str | None = None,
 ) -> int | None:
+    from prime_rl.utils.ckpt_store import RemoteSteps, list_remote_steps, resolve_latest_step
+
     checkpoints = ckpt_dir if ckpt_dir is not None else get_ckpt_dir(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    remote_steps = _load_remote_steps(remote_dir)
-    prune_incomplete_checkpoints(checkpoints, remote_steps=remote_steps)
+    remote_steps = RemoteSteps()
+    if remote_dir is not None:
+        from obstore.store import from_url
+
+        remote_steps = list_remote_steps(from_url(remote_dir))
+    prune_incomplete_checkpoints(checkpoints, remote_steps=remote_steps.trainer_committed)
     step = (
-        _resolve_latest_step(checkpoints, rl=rl, remote_steps=remote_steps) if resume_step == "latest" else resume_step
+        resolve_latest_step(checkpoints, remote_steps, require_orchestrator=rl, remote_dir=remote_dir)
+        if resume_step == "latest"
+        else resume_step
     )
     return clean_resume_state(run_dir, step, eval_resume_file=eval_resume_file)
-
-
-def _load_remote_steps(remote_dir: str | None) -> frozenset[int]:
-    if remote_dir is None:
-        return frozenset()
-    from obstore.store import from_url
-
-    from prime_rl.trainer.ckpt_sync import get_remote_steps
-
-    _, committed = get_remote_steps(from_url(remote_dir))
-    return frozenset(committed)
-
-
-def _resolve_latest_step(checkpoints: Path, *, rl: bool, remote_steps: frozenset[int]) -> int | None:
-    if not remote_steps:
-        return resolve_latest_ckpt_step(checkpoints, orchestrator_ckpt_dir=checkpoints if rl else None)
-    local_steps = {
-        step
-        for step in get_all_ckpt_steps(checkpoints)
-        if (get_step_path(checkpoints, step) / "trainer" / ".metadata").exists()
-    }
-    steps = local_steps | remote_steps
-    if rl:
-        steps = {step for step in steps if (get_step_path(checkpoints, step) / "orchestrator" / "progress.pt").exists()}
-    return max(steps, default=None)
 
 
 def _step_number(step_dir: Path) -> int | None:
