@@ -370,9 +370,11 @@ class RLConfig(EntrypointConfig):
         vllm = inference.vllm
         # A scratch init reaches the engines with the trainer's startup broadcast.
         setup_dummy_load(inference, self.trainer.model.init.type == "scratch")
-        if self.trainer.model.lora is not None:
+        lora = self.trainer.model.lora
+        # A merged adapter reaches inference inside plain weights
+        if lora is not None and not lora.merge_for_inference:
             vllm.enable_lora = True
-            set_max_lora_rank(vllm, self.trainer.model.lora.rank)
+            set_max_lora_rank(vllm, lora.rank)
         if self.trainer.enable_router_replay:
             vllm.enable_return_routed_experts = True
         compute = self.trainer.model.moe.compute
@@ -770,21 +772,24 @@ class RLConfig(EntrypointConfig):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
         Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA is enabled (not yet supported by in-memory transfer), when no
+        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
         trainer cannot rejoin an in-memory transfer group).
         """
         retain = self.rollout_transport.retain
+        lora = self.trainer.model.lora
+        sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            if self.trainer.model.lora is not None or self.inference is None or retain:
+            if sends_adapter or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and self.trainer.model.lora is not None:
+        if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
-                "have no disk artifact to load from."
+                "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
+                "send merged weights instead."
             )
         if self.weight_broadcast.type != "filesystem" and retain:
             raise ValueError(
@@ -841,7 +846,8 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_lora_without_inference(self):
-        if self.trainer.model.lora is not None and self.inference is None:
+        lora = self.trainer.model.lora
+        if lora is not None and not lora.merge_for_inference and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",

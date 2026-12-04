@@ -85,10 +85,19 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
-        if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
+        lora, broadcast = self.model.lora, self.weight_broadcast
+        if lora is None:
+            return self
+        if not lora.merge_for_inference and broadcast.type in ("nccl", "modelexpress"):
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
-                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
+                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
+                "Set model.lora.merge_for_inference = true to send merged weights instead."
+            )
+        if lora.merge_for_inference and broadcast.type == "modelexpress" and broadcast.staging_mode == "IN_PLACE":
+            raise ValueError(
+                "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+                "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
             )
         return self
 

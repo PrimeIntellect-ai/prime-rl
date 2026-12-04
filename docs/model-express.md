@@ -35,4 +35,4 @@ staging_buffers_count = 2          # overlap the next read with the current inst
 
 ## Limitations
 
-LoRA is rejected at config validation. Pipeline parallelism is untested.
+LoRA requires `model.lora.merge_for_inference = true` and a copying `staging_mode`. Pipeline parallelism is untested.
