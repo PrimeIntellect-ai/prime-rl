@@ -1850,6 +1850,7 @@ def test_pd_role_engines_bake_in_their_role_vllm_and_env():
     assert prefill.vllm.enable_expert_parallel is True
     assert prefill.to_namespace().all2all_backend == "deepep_high_throughput"
     assert prefill.env_vars == {
+        "VLLM_SSM_CONV_STATE_LAYOUT": "DS",
         "COMMON_VAR": "1",
         "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
         "UCX_TLS": "cuda_ipc,rc",
@@ -1859,7 +1860,7 @@ def test_pd_role_engines_bake_in_their_role_vllm_and_env():
     assert decode.to_namespace().all2all_backend == "deepep_low_latency"
     assert decode.to_namespace().compilation_config == {"cudagraph_mode": "FULL_DECODE_ONLY"}
     assert decode.to_namespace().max_num_seqs == 64
-    assert decode.env_vars == {"COMMON_VAR": "1", "UCX_TLS": "rc"}
+    assert decode.env_vars == {"VLLM_SSM_CONV_STATE_LAYOUT": "DS", "COMMON_VAR": "1", "UCX_TLS": "rc"}
 
     custom = InferenceConfig(
         deployment={**deployment, "prefill_vllm_overrides": {"all2all_backend": "flashinfer_nvlink_one_sided"}},
