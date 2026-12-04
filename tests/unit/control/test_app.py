@@ -95,6 +95,30 @@ def test_checkpoints(tmp_path):
     assert TestClient(create_app(Controller(requires_step=False))).get("/v1/checkpoints").status_code == 404
 
 
+def test_checkpoints_with_remote(tmp_path):
+    import obstore
+    from obstore.store import LocalStore
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5: pruned from disk, committed in remote.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    # Step 10: on disk with local .metadata, but upload not yet committed in remote.
+    (local / "step_10" / "trainer").mkdir(parents=True)
+    (local / "step_10" / "trainer" / ".metadata").touch()
+    obstore.put(remote, "step_10/trainer/__0_0.distcp", b"partial")
+
+    client = TestClient(create_app(Controller(requires_step=False), ckpt_dir=local, remote=remote))
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [{"step": 5, "complete": True}, {"step": 10, "complete": False}]
+    }
+
+
 @pytest.mark.parametrize("variable", ["PRIME_RL_ADMIN_TOKEN", "PRIME_RL_ADMIN_TOKEN_SHA256"])
 def test_control_api_requires_the_admin_token(run, monkeypatch, variable):
     monkeypatch.setenv(variable, "secret" if variable == "PRIME_RL_ADMIN_TOKEN" else admin_token_digest("secret"))

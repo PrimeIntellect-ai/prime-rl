@@ -126,6 +126,7 @@ def test_remove_uncommitted_drops_steps_without_metadata(tmp_path: Path, remote:
     ("commands", "expected_stdout", "expected_exit_code", "expected_steps"),
     [
         ("upload 3\npull 3\nexit\n", "pulled 3\n", 0, {3}),
+        ("upload 3\nflush\nexit\n", "flushed\n", 0, {3}),
         # deletions run after the upload queued before them
         ("upload 3\ndelete-remote 3\nexit\n", "", 0, set()),
         # step 4 is not on disk, so its .metadata cannot be uploaded

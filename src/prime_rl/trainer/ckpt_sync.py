@@ -9,6 +9,7 @@ files (config.json, tokenizer) and, once every node's files are in the remote, `
 ``delete-remote <step>`` removes a step from the remote, ``.metadata`` first.
 ``delete-local <step>`` removes a step from the disk. Queued after the step's upload, it never removes a step from
 disk before it is in the remote.
+``flush`` finishes the queued commands and answers ``flushed``.
 ``exit`` finishes the queued commands and exits.
 
 The trainer decides what to delete (``CheckpointManager.maybe_clean``); this process only executes it. A step is in
@@ -29,7 +30,6 @@ from pathlib import Path
 import obstore
 from obstore.exceptions import BaseError
 from obstore.store import ObjectStore, from_url
-from torch.distributed.checkpoint import FileSystemReader
 
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_step_path, try_rmtree
@@ -221,6 +221,9 @@ def main() -> None:
     if args.node_rank == 0:
         sync.remove_uncommitted()
     while (line := commands.get()) != "exit":
+        if line == "flush":
+            print("flushed", file=answers, flush=True)
+            continue
         command, step = line.split()
         answer = command_to_handler[command](int(step))
         if answer is not None:
@@ -235,6 +238,8 @@ def _get_rank_files(path: Path, ranks: range) -> list[Path]:
     """The files the save on disk at ``path`` has from ``ranks``: their DCP shards, as its ``.metadata`` lists them,
     and their dataloader states. A shard of an earlier save of the step by more ranks or threads is not listed, so it is
     neither uploaded nor waited for."""
+    from torch.distributed.checkpoint import FileSystemReader
+
     storage = FileSystemReader(path).read_metadata().storage_data
     shards = sorted({info.relative_path for info in storage.values()})
     dataloader_files = [path / "dataloader" / f"rank_{rank}.pt" for rank in ranks]
