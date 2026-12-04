@@ -49,7 +49,7 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import InitConfig
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.utils.config import find_package_resource
@@ -786,6 +786,8 @@ class RLConfig(EntrypointConfig):
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
                 "have no disk artifact to load from."
             )
+        if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         if self.weight_broadcast.type != "filesystem" and retain:
             raise ValueError(
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "

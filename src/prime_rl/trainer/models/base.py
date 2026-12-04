@@ -72,6 +72,8 @@ class PreTrainedModelPrimeRL(nn.Module):
 
     cp_context: CPContext = CPContext()
     supports_tied_word_embeddings: ClassVar[bool] = False
+    # Whether the model's n-gram tables must be frozen (`model.freeze_engram_tables`) to train.
+    requires_frozen_engram_tables: ClassVar[bool] = False
 
     def __init__(self, config) -> None:
         super().__init__()

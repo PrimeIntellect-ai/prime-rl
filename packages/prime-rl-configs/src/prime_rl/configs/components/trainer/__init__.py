@@ -11,7 +11,7 @@ from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerR
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 
 
@@ -90,6 +90,12 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_frozen_engram_tables_broadcast(self):
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         return self
 
     @model_validator(mode="after")
