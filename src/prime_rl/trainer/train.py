@@ -165,6 +165,17 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, model_files, resume=config.resume)
 
+    # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
+    controller = Controller(requires_step=False)
+    control_server = ControlServer(
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
+    )
+    control_server.start()
+
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
     if config.resume is not None and config.resume.dir is None:
         if config.resume.step is None:
@@ -471,15 +482,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         logger.info(f"Tracing to {config.trace_path}")
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
     max_peak_memory = 0.0
-    controller = Controller(requires_step=False)
-    control_server = ControlServer(
-        controller,
-        config.control if world.is_master else None,
-        ckpt_manager.ckpt_dir,
-        remote=ckpt_manager.remote,
-        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
-    )
-    control_server.start()
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
