@@ -1,63 +1,10 @@
-{#- The body of the srun step of a multi-node job, on every node: node-local setup, then the node agent
-    (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Included
-    inside a quoted heredoc, so it needs no escaping. Requires jinja vars: node_map, engine_keys, mooncake_offloads,
-    is_disaggregated, ckpt_dir, grace_period. -#}
-{%- macro node_rank(var, nodes) -%}
-{{ var }}=""; case "$SLURM_PROCID" in{% for node in nodes %} {{ node }}) {{ var }}={{ loop.index0 }} ;;{% endfor %} esac
-{%- endmacro %}
+{#- The body of the srun step of a multi-node job, on every node: the environment, then the node agent
+    (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Each process
+    sets up its node itself. Included inside a quoted heredoc, so it needs no escaping. Requires jinja vars:
+    ckpt_dir, grace_period. -#}
     cd $PROJECT_DIR
     [ -f .env ] && source .env
     source .venv/bin/activate
-
-    ulimit -n 65536
-    IB_HCA=$(ibv_devinfo 2>/dev/null | sed -n -e "/hca_id/p" -e "/link_layer:/p" | grep -B1 InfiniBand | grep hca_id | sed -e "s/^hca_id://g" | tr -d "[[:blank:]]" | paste -sd,)
-    [ -n "$IB_HCA" ] && export NCCL_IB_HCA=$IB_HCA
-{%- if engine_keys %}
-
-    ENGINE=""
-{%- for key in engine_keys %}
-    {{ node_rank("NODE_RANK", node_map[key]) }}; [ -z "$NODE_RANK" ] || { ENGINE={{ key }}; ENGINE_NODE_RANK=$NODE_RANK; }
-{%- endfor %}
-    if [ -n "$ENGINE" ]; then
-        INFER_NODE_RANK=$SLURM_PROCID
-        LOCAL_IP=$(hostname -I | awk "{print \$1}")
-        echo "INFER_NODE_RANK=$INFER_NODE_RANK ENGINE=$ENGINE ENGINE_NODE_RANK=$ENGINE_NODE_RANK LOCAL_IP=$LOCAL_IP"
-        # FlashInfer autotune results on shared storage, so a restart reuses them on any host. One directory per
-        # node gives each file a single writer: a rank of this node's engine.
-        export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
-        # NIXL/RDMA registers pinned host memory (KV offload pools, the HiSparse host pool).
-        ulimit -l unlimited
-{%- if mooncake_offloads %}
-{% include "_mooncake_store.sh.j2" %}
-{%- endif %}
-{%- if is_disaggregated %}
-
-        # NVSHMEM libs for DeepEP: ensure the rpath target exists on every node.
-        if [ ! -d /tmp/deepep_build/nvshmem/lib ] && [ -d "$OUTPUT_DIR/nvshmem/lib" ]; then
-            mkdir -p /tmp/deepep_build/nvshmem
-            ln -sfn "$OUTPUT_DIR/nvshmem/lib" /tmp/deepep_build/nvshmem/lib
-        fi
-        # Bind gloo to the interface that owns LOCAL_IP (the rendezvous IP): NIC names vary across clusters (bond0,
-        # eth0, ...). If the lookup fails, leave GLOO_SOCKET_IFNAME unset so gloo falls back to its own detection.
-        GLOO_IFNAME=$(ip -o -4 addr show to "$LOCAL_IP" 2>/dev/null | awk "{print \$2; exit}")
-        if [ -n "$GLOO_IFNAME" ]; then export GLOO_SOCKET_IFNAME=$GLOO_IFNAME; fi
-        # Enumerate RDMA NICs for UCX/NIXL from sysfs (ibv_devices is not on the job PATH). Prefer InfiniBand ports
-        # and fall back to RoCE: "all" would also pick up non-functional devices (e.g. an Ethernet bond UCX cannot
-        # open), which fails NIXL backend creation. Hosts without RDMA devices keep "all" (TCP).
-        rdma_ports() {
-            for port in /sys/class/infiniband/*/ports/*; do
-                [ "$(cat "$port/link_layer" 2>/dev/null)" = "$1" ] || continue
-                grep -q ACTIVE "$port/state" 2>/dev/null || continue
-                dev=${port%/ports/*}
-                echo "$(basename "$dev"):$(basename "$port")"
-            done | paste -sd,
-        }
-        UCX_NET_DEVICES=$(rdma_ports InfiniBand)
-        [ -n "$UCX_NET_DEVICES" ] || UCX_NET_DEVICES=$(rdma_ports Ethernet)
-        export UCX_NET_DEVICES=${UCX_NET_DEVICES:-all}
-{%- endif %}
-    fi
-{%- endif %}
 
     # A non-zero exit of the agent on any node ends the step on every node (srun --kill-on-bad-exit=1).
     exec python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node $SLURM_PROCID \

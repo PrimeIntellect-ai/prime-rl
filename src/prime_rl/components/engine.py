@@ -1,26 +1,39 @@
+import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
+from prime_rl.configs.components.mooncake_master import CLIENT_PORT, MASTER_PORT, METADATA_PORT, MOONCAKE_MASTER
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
+from prime_rl.utils.pathing import attempt_run_dir
 from prime_rl.utils.process import (
     companion,
     get_physical_gpu_ids,
+    set_proc_title,
     stop_process_groups,
+    wait_for_port,
 )
+from prime_rl.utils.rdma import rdma_net_devices
 from prime_rl.utils.startup import inference_env, start_component
-from prime_rl.utils.wiring import Wiring
+from prime_rl.utils.wiring import Wiring, interface_of
 
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
+AUTOTUNE_CACHE_VAR = "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
+NVSHMEM_LIB = Path("/tmp/deepep_build/nvshmem/lib")
+RANK_SERVER = "--rank-server"
+"""The first argument of an engine command that starts one API server of a ``server_per_rank`` engine."""
 
 
 @dataclass(frozen=True)
@@ -115,7 +128,7 @@ def serve_per_rank(config: EngineConfig) -> int:
             if config.pd_kv_transfer is not None and config.pd_kv_transfer.nic_affinity and len(server.gpus) == 1:
                 env |= nic_env(server.gpus[0])
             logger.info(f"Starting server on port {server.config.server.port} with GPUs {server.gpus}")
-            cmd = [sys.executable, "-m", "prime_rl.components.engine", "@", str(config_path)]
+            cmd = [sys.executable, "-m", "prime_rl.components.engine", RANK_SERVER, "@", str(config_path)]
             # Its own process group, so a teardown also reaches the engine cores of a server that died first.
             processes.append(subprocess.Popen(cmd, env=env, start_new_session=True))
         while True:
@@ -128,12 +141,115 @@ def serve_per_rank(config: EngineConfig) -> int:
         stop_process_groups(processes)
 
 
+def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict[str, str]:
+    """Env defaults of an engine node that depend on its hardware and on the run's shared storage."""
+    env: dict[str, str] = {}
+    if wiring.is_local:
+        return env
+    # FlashInfer autotune results on shared storage, so a restart reuses them on any host. A directory per node gives
+    # each file a single writer.
+    base = os.environ.get(AUTOTUNE_CACHE_VAR) or (run_dir and run_dir / "flashinfer-autotune")
+    if base:
+        env[AUTOTUNE_CACHE_VAR] = str(Path(base) / (wiring.component or "engine") / f"node_{wiring.node_rank}")
+    if config.pd_kv_transfer is not None:
+        # NIC names vary across clusters (bond0, eth0, ...). Without a match, gloo picks an interface itself.
+        if interface := interface_of(wiring.own_ip):
+            env["GLOO_SOCKET_IFNAME"] = interface
+        env["UCX_NET_DEVICES"] = rdma_net_devices()
+    return env
+
+
+def link_nvshmem(run_dir: Path) -> None:
+    """Point DeepEP's NVSHMEM rpath in /tmp at the run's copy, on a node that lacks it."""
+    source = run_dir / "nvshmem" / "lib"
+    if NVSHMEM_LIB.is_dir() or not source.is_dir():
+        return
+    NVSHMEM_LIB.parent.mkdir(parents=True, exist_ok=True)
+    NVSHMEM_LIB.unlink(missing_ok=True)
+    NVSHMEM_LIB.symlink_to(source)
+
+
 def setup_engine_process(config: EngineConfig) -> None:
     """Prepare this process to serve an engine. Call it before vLLM is imported and before a router starts."""
     from prime_rl.inference.server import setup_vllm_env
 
     start_component("Engine", config, inference_env())
+    run_dir = attempt_run_dir()
+    node = node_env(config, Wiring.from_env(), run_dir)
+    os.environ.update({key: value for key, value in node.items() if key not in config.env_vars})
+    if config.pd_kv_transfer is not None and run_dir is not None:
+        link_nvshmem(run_dir)
     setup_vllm_env(config)
+
+
+def mooncake_store_config(offload: MooncakeKVCacheOffloadConfig, master: str) -> dict:
+    """The ``MOONCAKE_CONFIG_PATH`` JSON of vLLM's store connector, for the store whose master runs on ``master``."""
+    return {
+        "mode": "standalone-store",
+        "global_segment_size": 0,
+        "local_buffer_size": 4 * 1024**3,
+        "protocol": "rdma",
+        "device_name": offload.device_name,
+        "master_server_address": f"{master}:{MASTER_PORT}",
+        "metadata_server": f"http://{master}:{METADATA_PORT}/metadata",
+        "enable_offload": offload.disk is not None,
+    }
+
+
+def mooncake_client_command(offload: MooncakeKVCacheOffloadConfig, master: str, own_ip: str) -> list[str]:
+    assert offload.cpu is not None
+    command = [
+        "mooncake_client",
+        f"-host={own_ip}",
+        f"-port={CLIENT_PORT}",
+        f"-master_server_address={master}:{MASTER_PORT}",
+        f"-metadata_server=http://{master}:{METADATA_PORT}/metadata",
+        "-protocol=rdma",
+        f"-global_segment_size={offload.cpu.num_bytes}",
+    ]
+    if offload.device_name:
+        command.append(f"-device_names={offload.device_name}")
+    if offload.disk is not None:
+        command.append("-enable_offload=true")
+    return command
+
+
+@contextmanager
+def mooncake_store(config: EngineConfig, wiring: Wiring) -> Iterator[None]:
+    """Serve in the ``with`` block as a node of the run's Mooncake store, if the engine offloads KV to it: wait for
+    the master, and start this node's store client when the node contributes DRAM to the pool."""
+    offload = config.kv_cache_offload
+    if not isinstance(offload, MooncakeKVCacheOffloadConfig):
+        yield
+        return
+    assert offload.cpu is not None
+    master = wiring.host(MOONCAKE_MASTER)
+    for port in (MASTER_PORT, METADATA_PORT):
+        wait_for_port(master, port)
+    store_dir = Path(tempfile.mkdtemp(prefix="mooncake-"))
+    config_path = store_dir / "config.json"
+    config_path.write_text(json.dumps(mooncake_store_config(offload, master)))
+    os.environ |= {"PYTHONHASHSEED": "0", "MOONCAKE_CONFIG_PATH": str(config_path)}
+    if offload.cpu.num_bytes == 0:
+        yield
+        return
+    if offload.disk is not None:
+        offload.disk.path.mkdir(parents=True, exist_ok=True)
+        os.environ |= {
+            "MOONCAKE_OFFLOAD_FSDIR": str(offload.disk.path),
+            "MOONCAKE_OFFLOAD_FILE_STORAGE_PATH": str(offload.disk.path),
+            "MOONCAKE_OFFLOAD_ENABLE_EVICTION": "true",
+        }
+    log_dir = Path(os.environ.get("PRL_ATTEMPT_LOG_DIR", store_dir)) / "mooncake-client"
+    log_path = log_dir / f"{wiring.component or 'engine'}-node_{wiring.node_rank}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    command = mooncake_client_command(offload, master, wiring.own_ip)
+    get_logger().info(f"Starting the Mooncake store client (log: {log_path}): {' '.join(command)}")
+    with open(log_path, "a") as log:
+        client = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+    with companion(client, "mooncake_client"):
+        wait_for_port(wiring.own_ip, CLIENT_PORT, timeout=60)
+        yield
 
 
 def pd_sidecar_command(config: EngineConfig) -> list[str]:
@@ -157,11 +273,29 @@ def pd_sidecar_command(config: EngineConfig) -> list[str]:
 
 
 def engine(config: EngineConfig) -> None:
-    logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
+    """Serve the engine of this node: its one API server, or a server per rank."""
+    setup_logger(config.log.level, json_logging=config.log.json_logging)
     setup_engine_process(config)
-    # Each per-rank server is an engine process of its own, which starts its own sidecar.
-    if config.server_per_rank:
-        sys.exit(serve_per_rank(config))
+    with mooncake_store(config, Wiring.from_env()):
+        if config.server_per_rank:
+            sys.exit(serve_per_rank(config))
+        serve(config)
+
+
+def rank_server(config: EngineConfig) -> None:
+    """Serve one API server of a ``server_per_rank`` engine. The engine process of the node starts it, and has
+    already set up the node and the process environment."""
+    from prime_rl.inference.server import setup_vllm_env
+
+    setup_logger(config.log.level, json_logging=config.log.json_logging)
+    set_proc_title("Engine")
+    setup_vllm_env(config)
+    serve(config)
+
+
+def serve(config: EngineConfig) -> None:
+    """Serve the API server of ``config`` in this process, next to its pd-sidecar if it has one."""
+    logger = get_logger()
     logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
@@ -176,7 +310,10 @@ def engine(config: EngineConfig) -> None:
 
 
 def main():
-    engine(cli(EngineConfig))
+    if sys.argv[1:2] == [RANK_SERVER]:
+        rank_server(cli(EngineConfig, args=sys.argv[2:]))
+    else:
+        engine(cli(EngineConfig))
 
 
 if __name__ == "__main__":

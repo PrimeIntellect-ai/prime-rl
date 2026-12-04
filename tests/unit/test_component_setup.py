@@ -1,0 +1,149 @@
+"""Node setup that each component does for itself: NICs, shared caches and the Mooncake store."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+import prime_rl.components.engine as engine_module
+from prime_rl.components.mooncake_master import master_command
+from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, MooncakeMasterConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.entrypoints.inference import write_slurm_script
+from prime_rl.utils import rdma
+from prime_rl.utils.startup import host_env
+from prime_rl.utils.utils import get_free_port
+from prime_rl.utils.wiring import Wiring
+
+MOONCAKE = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
+
+
+def _sysfs(root: Path, ports: dict[str, tuple[str, str]]) -> Path:
+    """A fake /sys/class/infiniband: ``<hca>:<port>`` -> (link layer, state)."""
+    for name, (link_layer, state) in ports.items():
+        hca, port = name.split(":")
+        port_dir = root / hca / "ports" / port
+        port_dir.mkdir(parents=True)
+        (port_dir / "link_layer").write_text(f"{link_layer}\n")
+        (port_dir / "state").write_text(f"{state}\n")
+    return root
+
+
+def test_nccl_and_ucx_use_only_the_rdma_ports_they_can_open(tmp_path: Path, monkeypatch):
+    ports = {
+        "mlx5_0:1": ("InfiniBand", "4: ACTIVE"),
+        "mlx5_1:1": ("InfiniBand", "1: DOWN"),
+        "bond0:1": ("Ethernet", "4: ACTIVE"),
+    }
+    monkeypatch.setattr(rdma, "SYSFS_INFINIBAND", _sysfs(tmp_path / "ib", ports))
+    assert host_env() == {"NCCL_IB_HCA": "mlx5_0,mlx5_1"}
+    assert rdma.rdma_net_devices() == "mlx5_0:1"
+
+    monkeypatch.setattr(rdma, "SYSFS_INFINIBAND", _sysfs(tmp_path / "roce", {"mlx5_0:1": ("Ethernet", "4: ACTIVE")}))
+    assert host_env() == {}
+    assert rdma.rdma_net_devices() == "mlx5_0:1"
+
+    monkeypatch.setattr(rdma, "SYSFS_INFINIBAND", tmp_path / "none")
+    assert host_env() == {}
+    assert rdma.rdma_net_devices() == "all"
+
+
+def test_engine_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv(engine_module.AUTOTUNE_CACHE_VAR, raising=False)
+    wiring = Wiring({"engine": ["node-a", "node-b"]}, "engine", 1)
+    env = engine_module.node_env(EngineConfig(), wiring, tmp_path)
+    assert env == {engine_module.AUTOTUNE_CACHE_VAR: f"{tmp_path}/flashinfer-autotune/engine/node_1"}
+
+    monkeypatch.setenv(engine_module.AUTOTUNE_CACHE_VAR, "/shared/autotune")
+    env = engine_module.node_env(EngineConfig(), wiring, None)
+    assert env == {engine_module.AUTOTUNE_CACHE_VAR: "/shared/autotune/engine/node_1"}
+
+    assert engine_module.node_env(EngineConfig(), Wiring({"engine": ["localhost"]}, "engine", 0), tmp_path) == {}
+
+
+def test_pd_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(engine_module, "interface_of", lambda ip: "bond0")
+    monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1,mlx5_1:1")
+    config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-decode"]
+    env = engine_module.node_env(config, Wiring({"engine-decode": ["node-a"]}, "engine-decode", 0), tmp_path)
+    assert env["GLOO_SOCKET_IFNAME"] == "bond0"
+    assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
+
+
+def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
+    deployment = {"type": "disaggregated", "decode_kv_cache_offload": {**MOONCAKE, "lease_ttl_s": 90}}
+    config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE)
+    master = config.components()[MOONCAKE_MASTER]
+    assert isinstance(master, MooncakeMasterConfig) and master.lease_ttl_s == 90
+    assert config.placement()[MOONCAKE_MASTER].colocate == "engine-prefill"
+    assert MOONCAKE_MASTER not in InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()
+
+
+def test_the_master_takes_its_lease_and_disk_tier_from_its_config(tmp_path: Path):
+    command = master_command(MooncakeMasterConfig(lease_ttl_s=1.5, disk_path=tmp_path))
+    assert "-default_kv_lease_ttl=1500" in command
+    assert command[-2:] == ["-enable_offload=true", f"-root_fs_dir={tmp_path}"]
+    assert "-enable_offload=true" not in master_command(MooncakeMasterConfig(lease_ttl_s=1.5))
+
+
+def _listen(port: int) -> list[str]:
+    script = f"import socket, time; s = socket.create_server(('127.0.0.1', {port})); time.sleep(60)"
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.parametrize("num_bytes", [1000, 0])
+def test_an_engine_node_joins_the_store_and_runs_its_client_while_it_serves(monkeypatch, num_bytes: int):
+    """The engine waits for the master, points vLLM's connector at it, and runs a store client next to its server
+    when the node contributes DRAM. The client stops with the server."""
+    import subprocess
+
+    for name in ("MASTER_PORT", "METADATA_PORT", "CLIENT_PORT"):
+        monkeypatch.setattr(engine_module, name, get_free_port())
+    masters = [
+        subprocess.Popen(_listen(engine_module.MASTER_PORT)),
+        subprocess.Popen(_listen(engine_module.METADATA_PORT)),
+    ]
+    clients: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def popen(command, **kwargs):
+        clients.append(real_popen(_listen(engine_module.CLIENT_PORT), **kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(engine_module.subprocess, "Popen", popen)
+    for name in ("MOONCAKE_CONFIG_PATH", "PYTHONHASHSEED", "PRL_ATTEMPT_LOG_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    config = EngineConfig(kv_cache_offload={**MOONCAKE, "cpu": {"num_bytes": num_bytes}})
+    wiring = Wiring({"engine": ["localhost"], MOONCAKE_MASTER: ["localhost"]}, "engine", 0)
+    try:
+        with engine_module.mooncake_store(config, wiring):
+            store = json.loads(Path(os.environ["MOONCAKE_CONFIG_PATH"]).read_text())
+            assert store["master_server_address"] == f"localhost:{engine_module.MASTER_PORT}"
+            assert os.environ["PYTHONHASHSEED"] == "0"
+            assert [client.poll() for client in clients] == ([None] if num_bytes else [])
+        assert all(client.poll() is not None for client in clients)
+    finally:
+        for process in masters + clients:
+            process.kill()
+
+
+def test_rank_servers_skip_the_node_setup_of_their_engine(monkeypatch):
+    calls = []
+    monkeypatch.setattr(engine_module, "rank_server", lambda config: calls.append("rank_server"))
+    monkeypatch.setattr(engine_module, "engine", lambda config: calls.append("engine"))
+    monkeypatch.setattr(sys, "argv", ["engine", engine_module.RANK_SERVER])
+    engine_module.main()
+    monkeypatch.setattr(sys, "argv", ["engine"])
+    engine_module.main()
+    assert calls == ["rank_server", "engine"]
+
+
+def test_the_slurm_job_leaves_node_setup_to_the_processes(tmp_path: Path):
+    deployment = {"type": "disaggregated", "decode_kv_cache_offload": MOONCAKE}
+    config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE, output_dir=tmp_path)
+    script = write_slurm_script(config).read_text()
+    for setup in ("NCCL_IB_HCA", "UCX_NET_DEVICES", "GLOO_SOCKET_IFNAME", "AUTOTUNE_CACHE_DIR", "mooncake_master -"):
+        assert setup not in script

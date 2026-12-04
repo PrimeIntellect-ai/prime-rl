@@ -35,6 +35,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, mooncake_master_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
@@ -264,7 +265,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
-        components.update(self.engine_configs())
+        engines = self.engine_configs()
+        components.update(engines)
+        if (master := mooncake_master_config(engines.values())) is not None:
+            components[MOONCAKE_MASTER] = master
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -287,6 +291,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if self.inference is not None:
             placement["engine"] = engine
+        if mooncake_master_config(self.engine_configs().values()) is not None:
+            placement[MOONCAKE_MASTER] = Placement(colocate=["engine"])
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():

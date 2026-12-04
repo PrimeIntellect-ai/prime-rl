@@ -100,6 +100,16 @@ class Wiring:
         return local_ip()
 
 
+def interface_of(ip: str) -> str | None:
+    """The network interface that holds the IPv4 address ``ip``, if one does."""
+    import psutil
+
+    for name, addresses in psutil.net_if_addrs().items():
+        if any(address.family == socket.AF_INET and address.address == ip for address in addresses):
+            return name
+    return None
+
+
 def local_ip() -> str:
     """The IPv4 address of the interface that routes off this machine. A UDP connect sends no packet; it only picks
     the route. Unlike resolving the host name, it never yields a loopback alias such as 127.0.1.1."""

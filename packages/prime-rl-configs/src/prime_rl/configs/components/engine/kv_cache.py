@@ -64,7 +64,7 @@ class NativeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
 
 
 class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
-    """Mooncake distributed store offloading (SLURM only). One ``mooncake_master`` + metadata server runs on the head inference node; every node runs a ``mooncake_client`` contributing its segment to the single shared pool, so prefixes cached on any node are reusable by all. The cpu tier sizes each node's DRAM segment; the optional disk tier adds an SSD tier."""
+    """Mooncake distributed store offloading over RDMA. The run's ``mooncake-master`` component runs one master + metadata server on the first engine node; every engine node runs a ``mooncake_client`` contributing its segment to the single shared pool, so prefixes cached on any node are reusable by all. The cpu tier sizes each node's DRAM segment; the optional disk tier adds an SSD tier."""
 
     type: Literal["mooncake"] = "mooncake"
 
@@ -86,9 +86,8 @@ class MooncakeKVCacheOffloadConfig(BaseKVCacheOffloadConfig):
     stalls them all."""
 
     def to_connector_dict(self) -> dict[str, Any]:
-        # Addresses/sizes/tiers are realized by the per-node store launch in the sbatch
-        # template (MOONCAKE_CONFIG_PATH JSON); blocks are keyed by model + parallel rank +
-        # content hash (no instance id), so the shared pool is reused across nodes/replicas.
+        # The engine gives the connector the store's addresses (MOONCAKE_CONFIG_PATH JSON); blocks are keyed by
+        # model + parallel rank + content hash (no instance id), so the shared pool is reused across nodes/replicas.
         return {
             "kv_connector": "MooncakeStoreConnector",
             "kv_role": "kv_both",
