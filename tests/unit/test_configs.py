@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -1078,6 +1079,35 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
     assert config.orchestrator_config().model.client.admin_base_url == ["http://localhost:8101/v1"]
+
+
+def test_single_node_orchestrator_must_send_to_the_inference_server_port():
+    with pytest.raises(ValidationError, match=r"base_url port \(8002\) does not match inference.server.port \(8001\)"):
+        rl_config(
+            inference={"server": {"port": 8001}},
+            orchestrator={"model": {"client": {"base_url": "http://localhost:8002/v1"}}},
+        )
+    rl_config(
+        inference={"server": {"port": 8001}}, orchestrator={"model": {"client": {"base_url": "http://x:8001/v1"}}}
+    )
+
+
+def test_rl_warns_about_servers_it_does_not_start():
+    with pytest.warns(UserWarning, match="does not start the policy inference server"):
+        rl_config()
+    teacher = {"name": "teacher", "base_url": "http://teacher:9000/v1"}
+    source = {"env": {"taskset": {"id": "reverse-text"}}, "algo": {"type": "opd", "teacher": teacher}}
+    with pytest.warns(UserWarning, match=r"does not start frozen models.*teacher \(http://teacher:9000/v1\)"):
+        rl_config(inference={}, orchestrator={"train": {"source": [source]}})
+    trainer_only = {"type": "multi_node", "num_train_nodes": 1}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rl_config(
+            deployment=trainer_only,
+            slurm={},
+            trainer={"data": {"fake": {}}},
+            orchestrator={"train": {"source": [source]}},
+        )
 
 
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
