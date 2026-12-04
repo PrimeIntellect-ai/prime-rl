@@ -19,6 +19,7 @@ from renderers import custom_renderer_config
 from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, dump_components, dump_resolved_config
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import (
+    BudgetLengthPenaltyConfig,
     CostLengthPenaltyConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
@@ -474,6 +475,11 @@ def test_toml_discriminated_union_switch_variant(tmp_path):
         ({"type": "linear-subagent"}, LinearSubagentLengthPenaltyConfig),
         ({"type": "linear-subagent", "subagent_token_weight": 0.2}, LinearSubagentLengthPenaltyConfig),
         ({"type": "cost", "weight": 4e-6, "num_input_tokens_weight": 0.25}, CostLengthPenaltyConfig),
+        ({"type": "budget", "budget": 500000, "alpha": 1.5, "weight": 0.5}, BudgetLengthPenaltyConfig),
+        (
+            {"type": "budget", "budget": 500000, "penalty_metrics": ["format_violations"], "penalty_weight": 0.04},
+            BudgetLengthPenaltyConfig,
+        ),
     ],
 )
 def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
@@ -498,6 +504,16 @@ def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
     ):
         with pytest.raises(ValidationError):
             GRPOAlgoConfig.model_validate({"length_penalty": {"type": "cost", **bad}})
+    for bad in (
+        {},
+        {"budget": 0},
+        {"budget": 1024, "alpha": 0},
+        {"budget": 1024, "weight": -1},
+        {"budget": 1024, "penalty_weight": 0.04},
+        {"budget": 1024, "apply_to": "failed"},
+    ):
+        with pytest.raises(ValidationError):
+            GRPOAlgoConfig.model_validate({"length_penalty": {"type": "budget", **bad}})
 
 
 def test_toml_discriminated_union_override_switch_variant(tmp_path):
