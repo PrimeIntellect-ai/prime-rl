@@ -78,12 +78,9 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             num_decode_nodes=config.deployment.num_decode_nodes,
             prefill_nodes_per_replica=config.deployment.prefill_nodes_per_replica,
             decode_nodes_per_replica=config.deployment.decode_nodes_per_replica,
-            num_prefill_replicas=config.deployment.num_prefill_replicas,
-            num_decode_replicas=config.deployment.num_decode_replicas,
             prefill_port=config.deployment.prefill_port,
             decode_port=config.deployment.decode_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
-            use_deep_gemm=config.use_deep_gemm,
             nixl_nic_affinity=config.deployment.nixl_nic_affinity,
         )
     elif is_multi_node:
@@ -91,7 +88,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             backend_port=config.backend_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
             enable_expert_parallel=config.vllm.enable_expert_parallel,
-            infer_nodes_per_replica=config.deployment.num_nodes,
         )
 
     script = template.render(**template_vars)
