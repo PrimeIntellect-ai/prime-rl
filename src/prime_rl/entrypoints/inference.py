@@ -12,6 +12,9 @@ from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
+    component_config_entries,
+    component_config_path,
+    format_config_message,
     format_log_message,
     get_launcher_dir,
     get_launcher_log_dir,
@@ -28,8 +31,6 @@ from prime_rl.utils.process import (
 )
 
 INFERENCE_CONFIG = "inference.json"
-ENGINE_CONFIG = "engine.json"
-ROUTER_CONFIG = "router.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
@@ -106,11 +107,16 @@ def inference_slurm(config: InferenceConfig):
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     write_launch_artifacts(config_dir, "inference")
     write_config(config_dir / INFERENCE_CONFIG, config)
-    write_component_configs(config_dir, config.components())
-    logger.info(f"Wrote configs to {config_dir}")
+    component_configs = config.components()
+    write_component_configs(config_dir, component_configs)
+    components = [
+        ("inference", config_dir / INFERENCE_CONFIG),
+        *component_config_entries(config_dir, component_configs),
+    ]
+    logger.info(f"Configs:\n{format_config_message(config_dir, 'inference', components)}")
 
     script_path = get_launcher_dir(config.output_dir) / INFERENCE_SBATCH
-    write_slurm_script(config, config_dir / ENGINE_CONFIG, log_dir, script_path)
+    write_slurm_script(config, component_config_path(config_dir, "engine"), log_dir, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 
     num_nodes = getattr(config.deployment, "num_nodes", 1)
@@ -144,9 +150,9 @@ def inference_local(config: InferenceConfig):
     setup_engine_process(engine)
 
     config_dir, _ = prepare_attempt_dirs(config.output_dir)
-    write_config(config_dir / ROUTER_CONFIG, router)
+    router_path = write_config(component_config_path(config_dir, "router"), router)
     logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    router_process = start_router(config_dir / ROUTER_CONFIG, engine.server.admin_token_var)
+    router_process = start_router(router_path, engine.server.admin_token_var)
     router_stopping = Event()
 
     def watch_router():
