@@ -15,7 +15,8 @@ from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex, TensorStorageMetadata
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import get_model
 from prime_rl.trainer.models.layers.ngram import LAYOUT_BUFFERS
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextForCausalLM, Qwen3_8FlashNextTextConfig
@@ -307,7 +308,7 @@ def test_model_assets_carry_the_source_generation_config(tmp_path, exporter, sou
         (model_dir / "generation_config.json").write_text(json.dumps({"eos_token_id": [0, 1], "top_p": 0.95}))
     tokenizer = Tokenizer(WordLevel({"<eos>": 0, "a": 1}, unk_token="<eos>"))
     PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="<eos>").save_pretrained(model_dir)
-    model_config = ModelConfig(name=str(model_dir), attn="flash_attention_2")
+    model_config = TrainerModelConfig(name=str(model_dir), attn="flash_attention_2")
     model = get_model(model_config, dtype=torch.float32)
     output = tmp_path / "export"
     exporter.save_model_assets(model, model_config, TokenizerConfig(), output)
@@ -358,7 +359,7 @@ def test_convert_exports_a_run_checkpoint_end_to_end(tmp_path, exporter, monkeyp
     run_config = {"model": {"name": str(model_dir)}, "tokenizer": {}}
     (config_dir / "trainer.json").write_text(json.dumps(run_config))
     # The run config keeps attn=auto, which the exporter must resolve without a GPU.
-    model_config = ModelConfig(**run_config["model"], attn="flash_attention_2")
+    model_config = TrainerModelConfig(**run_config["model"], attn="flash_attention_2")
     model = get_model(model_config, dtype=torch.float32)
     state = {
         name: torch.randn(tensor.shape) if tensor.is_floating_point() else torch.zeros(tensor.shape, dtype=tensor.dtype)

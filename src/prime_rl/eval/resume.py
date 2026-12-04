@@ -19,7 +19,7 @@ from pathlib import Path
 import orjson
 import verifiers.v1 as vf
 
-from prime_rl.configs.eval import EvalConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_numbers, open_chunk
 from prime_rl.utils.logger import get_logger

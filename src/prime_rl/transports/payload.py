@@ -53,7 +53,7 @@ import msgspec
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import ActionLossType
+from prime_rl.configs.blocks.algorithm import ActionLossType
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import stamp_loss_routing
 from prime_rl.orchestrator.trajectories import BranchSample, trace_to_samples
@@ -86,6 +86,10 @@ from prime_rl.utils.pathing import confined, is_file_name
 
 _encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(SampleBody)
+
+ARRAYS_DIR = "arrays"
+"""The only directory name `PayloadServer.persist` writes into: a checkpoint's training
+arrays, so persisted blobs never replace the checkpoint's other files."""
 
 
 def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExperts | None:
@@ -274,9 +278,11 @@ class PayloadServer:
     def persist(self, directory: str, keys: list[str]) -> list[str]:
         """Write the blobs `keys` name to `<directory>/<key>` and return the keys
         written. A blob an earlier call persisted is linked from that file while it
-        exists. `directory` lies in the run directory (`confined`) and only plain file
-        names are written, so nothing lands outside it."""
+        exists. `directory` lies in the run directory (`confined`), is named `ARRAYS_DIR`,
+        and only plain file names are written, so nothing lands outside it."""
         target = confined(directory)
+        if target.name != ARRAYS_DIR:
+            raise ValueError(f"{directory!r} is not an {ARRAYS_DIR!r} directory")
         target.mkdir(parents=True, exist_ok=True)
         return [
             key for key in keys if isinstance(key, str) and is_file_name(key) and self.persist_blob(key, target / key)

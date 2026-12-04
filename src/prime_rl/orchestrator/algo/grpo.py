@@ -5,11 +5,8 @@ from typing import TYPE_CHECKING
 import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
-from prime_rl.configs.algorithm import (
-    CostLengthPenaltyConfig,
-    GRPOAlgoConfig,
-    LinearSubagentLengthPenaltyConfig,
-)
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 

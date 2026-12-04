@@ -42,7 +42,8 @@ from tiny_models import (
 from torch._dynamo.utils import clear_compilation_metrics, counters, get_compilation_metrics
 
 import prime_rl._compat  # noqa: F401
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import setup_model, setup_tokenizer
 from prime_rl.trainer.parallel_dims import ParallelDims, get_parallel_dims
 from prime_rl.trainer.rl.warmup import warmup_routed_experts
@@ -184,7 +185,7 @@ def num_layer_graphs(model: torch.nn.Module) -> int:
 
 
 def run_step(
-    config: ModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool, progress: dict
+    config: TrainerModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool, progress: dict
 ) -> dict:
     """One forward and backward of this rank's row through the trainer's model, with its summed loss and grad norm.
     `progress` holds the stage reached and the number of graphs the decoder layers compile to, also when the step
@@ -222,7 +223,9 @@ def failures(result: dict) -> list[str]:
     return found
 
 
-def compile_case(config: ModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool) -> dict:
+def compile_case(
+    config: TrainerModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool
+) -> dict:
     torch._dynamo.reset()
     counters.clear()
     clear_compilation_metrics()

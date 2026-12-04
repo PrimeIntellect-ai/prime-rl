@@ -9,8 +9,8 @@ import torch.distributed as dist
 from obstore.store import LocalStore
 from torch import nn
 
-from prime_rl.configs.shared import ResumeConfig
-from prime_rl.configs.trainer import CheckpointConfig, RemoteCheckpointConfig
+from prime_rl.configs.blocks.ckpt import ResumeConfig
+from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig, TrainerCheckpointConfig
 from prime_rl.entrypoints.rl import validate_remote_resume
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.ckpt_sync import get_remote_steps
@@ -35,11 +35,13 @@ def remote_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def config(remote_dir: Path) -> CheckpointConfig:
-    return CheckpointConfig(remote=RemoteCheckpointConfig(dir=f"file://{remote_dir}"))
+def config(remote_dir: Path) -> TrainerCheckpointConfig:
+    return TrainerCheckpointConfig(remote=RemoteCheckpointConfig(dir=f"file://{remote_dir}"))
 
 
-def make_manager(output_dir: Path, config: CheckpointConfig, resume: ResumeConfig | None = None) -> CheckpointManager:
+def make_manager(
+    output_dir: Path, config: TrainerCheckpointConfig, resume: ResumeConfig | None = None
+) -> CheckpointManager:
     return CheckpointManager(output_dir, config, Mock(spec=ModelFiles, config=None), resume)
 
 
@@ -62,7 +64,7 @@ def save(manager: CheckpointManager, *steps: int, clean: bool = False) -> None:
     manager.close()
 
 
-def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: CheckpointConfig) -> None:
+def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: TrainerCheckpointConfig) -> None:
     model, optimizer = make_trained(seed=0)
     save(make_manager(tmp_path / "run", config), 3)
     manager = make_manager(tmp_path / "fresh", config, ResumeConfig())
@@ -76,7 +78,7 @@ def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: Checkpoi
     assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), resumed_model.state_dict().values()))
 
 
-def test_save_raises_once_the_sync_process_died(tmp_path: Path, config: CheckpointConfig) -> None:
+def test_save_raises_once_the_sync_process_died(tmp_path: Path, config: TrainerCheckpointConfig) -> None:
     manager = make_manager(tmp_path / "run", config)
     manager.sync.kill()
     manager.sync.wait()
@@ -85,16 +87,18 @@ def test_save_raises_once_the_sync_process_died(tmp_path: Path, config: Checkpoi
         save(manager, 3)
 
 
-def test_fresh_run_refuses_a_remote_with_steps(tmp_path: Path, config: CheckpointConfig) -> None:
+def test_fresh_run_refuses_a_remote_with_steps(tmp_path: Path, config: TrainerCheckpointConfig) -> None:
     save(make_manager(tmp_path / "run", config), 3)
 
     with pytest.raises(FileExistsError, match="--resume"):
         make_manager(tmp_path / "other", config)
 
 
-def test_disk_and_remote_keep_their_own_last_steps(tmp_path: Path, config: CheckpointConfig, remote_dir: Path) -> None:
+def test_disk_and_remote_keep_their_own_last_steps(
+    tmp_path: Path, config: TrainerCheckpointConfig, remote_dir: Path
+) -> None:
     # Step 10 was saved before the remote was turned on, so it is only on disk
-    save(make_manager(tmp_path / "run", CheckpointConfig()), 10)
+    save(make_manager(tmp_path / "run", TrainerCheckpointConfig()), 10)
     config.keep_last, config.remote.keep_last = 1, 2
 
     save(make_manager(tmp_path / "run", config, ResumeConfig()), 20, 30, 40, clean=True)
@@ -104,7 +108,7 @@ def test_disk_and_remote_keep_their_own_last_steps(tmp_path: Path, config: Check
 
 
 def test_remote_steps_past_the_resume_step_take_no_keep_last_slot(
-    tmp_path: Path, config: CheckpointConfig, remote_dir: Path
+    tmp_path: Path, config: TrainerCheckpointConfig, remote_dir: Path
 ) -> None:
     save(make_manager(tmp_path / "run", config), 3, 5)
     config.remote.keep_last = 1
@@ -114,7 +118,9 @@ def test_remote_steps_past_the_resume_step_take_no_keep_last_slot(
     assert get_remote_steps(LocalStore(remote_dir))[1] == {4, 5}
 
 
-def test_resume_takes_the_later_of_the_disk_step_and_the_remote(tmp_path: Path, config: CheckpointConfig) -> None:
+def test_resume_takes_the_later_of_the_disk_step_and_the_remote(
+    tmp_path: Path, config: TrainerCheckpointConfig
+) -> None:
     save(make_manager(tmp_path / "run", config), 3)
     manager = make_manager(tmp_path / "run", config, ResumeConfig())
 
@@ -129,7 +135,7 @@ def test_resume_takes_the_later_of_the_disk_step_and_the_remote(tmp_path: Path, 
     [(None, pytest.raises(ValueError)), (2, pytest.raises(ValueError)), (3, nullcontext())],
 )
 def test_rl_resume_fails_fast_when_remote_is_ahead_of_disk(
-    tmp_path: Path, config: CheckpointConfig, disk_step: int | None, expectation
+    tmp_path: Path, config: TrainerCheckpointConfig, disk_step: int | None, expectation
 ) -> None:
     save(make_manager(tmp_path / "run", config), 3)
 

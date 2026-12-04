@@ -12,7 +12,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from prime_rl.configs.shared import ClientConfig, PolicyClientConfig
+from prime_rl.configs.blocks.client import ClientConfig, PolicyClientConfig
 from prime_rl.orchestrator.clients import (
     ADMIN_TIMEOUT_S,
     ENGINE_ADMIN_LIMITS,

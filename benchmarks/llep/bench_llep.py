@@ -29,7 +29,7 @@ from common import (  # noqa: E402
     rel_err,
 )
 
-from prime_rl.configs.trainer import LLEPConfig
+from prime_rl.configs.components.trainer.moe import LLEPConfig
 from prime_rl.trainer.distributed.token_dispatcher import TorchTokenDispatcher  # noqa: E402
 
 

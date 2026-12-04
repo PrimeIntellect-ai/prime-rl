@@ -25,7 +25,7 @@ from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import AssistantMessage, Usage, UserMessage
 
 from prime_rl import monitors
-from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord, recorded_head
 from prime_rl.monitors.file.monitor import FileMonitor
 from prime_rl.monitors.file.traces import get_trace_stream

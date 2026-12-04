@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from prime_rl.configs.shared import PolicyClientConfig
+from prime_rl.configs.blocks.client import PolicyClientConfig
 from prime_rl.inference.dynamo import (
     DynamoAdminPlane,
     DynamoDiscoveryPending,

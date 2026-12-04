@@ -8,8 +8,8 @@ import torch
 from renderers import AutoRendererConfig
 from transformers import AutoModelForCausalLM, Glm4MoeConfig, LlamaConfig, PretrainedConfig, Qwen3Config, Qwen3MoeConfig
 
-from prime_rl.configs.sft import SFTDataConfig
-from prime_rl.configs.trainer import CompileConfig, ModelConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
+from prime_rl.configs.components.trainer.model import CompileConfig, TrainerModelConfig
 from prime_rl.trainer.data import setup_dataloader
 from prime_rl.trainer.model import forward, resolve_auto_attn
 from prime_rl.trainer.models import get_custom_causal_lm_cls
@@ -329,14 +329,14 @@ class Case:
     """torch.compile costs seconds per case, so few cases turn it on."""
     fullgraph: bool = False
     overrides: dict = field(default_factory=dict)
-    """ModelConfig fields on top of the trainer defaults (full AC with activation offloading, fusions)."""
+    """TrainerModelConfig fields on top of the trainer defaults (full AC with activation offloading, fusions)."""
     tolerances: dict = field(default_factory=dict)
     """Tolerances on top of the invariance test's defaults, each measured for this case."""
 
 
-def model_config(case: Case, models_dir: Path) -> ModelConfig:
-    # SFT does not freeze the router, and the ModelConfig default "auto" is resolved by the trainer config
-    config = ModelConfig(
+def model_config(case: Case, models_dir: Path) -> TrainerModelConfig:
+    # SFT does not freeze the router, and the TrainerModelConfig default "auto" is resolved by the trainer config
+    config = TrainerModelConfig(
         name=(models_dir / case.model).as_posix(),
         cp=case.cp,
         ep=case.ep,

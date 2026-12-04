@@ -494,7 +494,13 @@ def test_persist_writes_blobs_only_inside_the_directory(tmp_path, monkeypatch):
     assert server.persist(str(directory), ["t1-0", "../evil", "sub/evil", "..", "", "gone"]) == ["t1-0"]
     assert [file.name for file in (tmp_path / "ckpt").rglob("*") if file.is_file()] == ["t1-0"]
     assert (directory / "t1-0").read_bytes() == b"arrays"
-    for outside in ("relative/dir", str(tmp_path.parent / "other"), str(tmp_path / ".." / "other")):
+    # Only into an `arrays` directory: the checkpoint's other files stay as written.
+    for outside in (
+        "relative/dir",
+        str(tmp_path.parent / "other"),
+        str(tmp_path / ".." / "other"),
+        str(tmp_path / "ckpt"),
+    ):
         with pytest.raises(ValueError):
             server.persist(outside, ["t1-0"])
     monkeypatch.setattr(pathing, "_save_root", None)
@@ -506,7 +512,7 @@ def test_persist_links_a_blob_an_earlier_checkpoint_holds(tmp_path, monkeypatch)
     monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
     server = PayloadServer("127.0.0.1")
     server.put("t1-0", b"arrays")
-    first, second, third = tmp_path / "step_1", tmp_path / "step_2", tmp_path / "step_3"
+    first, second, third = (tmp_path / f"step_{step}" / "arrays" for step in (1, 2, 3))
     assert persist_payloads(server.url, first, ["t1-0", "../evil"]) == ["t1-0"]
     assert persist_payloads(server.url, second, ["t1-0"]) == ["t1-0"]
     assert (second / "t1-0").samefile(first / "t1-0")
@@ -517,7 +523,7 @@ def test_persist_links_a_blob_an_earlier_checkpoint_holds(tmp_path, monkeypatch)
     assert (third / "t1-0").read_bytes() == b"arrays"
     # A deleted blob is in no later checkpoint.
     server.delete("t1-0")
-    assert persist_payloads(server.url, tmp_path / "step_4", ["t1-0"]) == []
+    assert persist_payloads(server.url, tmp_path / "step_4" / "arrays", ["t1-0"]) == []
 
 
 def test_a_checkpoints_arrays_survive_a_delete(tmp_path):

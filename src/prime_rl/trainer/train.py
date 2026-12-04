@@ -14,16 +14,16 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
 from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
-from prime_rl.configs.shared import ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
     get_step_path,
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
 )
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.sft import SFTConfig
-from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
@@ -82,7 +82,7 @@ import torch.distributed as dist
 
 
 @clean_exit
-def train(config: SFTConfig | PretrainConfig):
+def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # Setup world and logger
     world = get_world()
     logger = setup_logger(
@@ -203,7 +203,7 @@ def train(config: SFTConfig | PretrainConfig):
     logger.info(f"Initializing data ({config.data})")
     multimodal = config.model.vlm is not None
     dp_rank, dp_size = parallel_dims.data_parallel
-    if isinstance(config, PretrainConfig):
+    if isinstance(config, PretrainTrainerConfig):
         rows = dp_size * config.data.num_workers * config.data.micro_batch_size
         assert config.data.batch_size % rows == 0, (
             f"batch_size ({config.data.batch_size}) must be divisible by data-parallel size x num_workers x "
@@ -264,11 +264,11 @@ def train(config: SFTConfig | PretrainConfig):
     dataloader = setup_dataloader(dataset, config.data, config.model.cp)
 
     val_raw_datasets = None
-    if config.val is not None and isinstance(config, SFTConfig):
+    if config.val is not None and isinstance(config, SFTTrainerConfig):
         logger.info(f"Loading validation dataset ({config.val.data})")
         val_raw_datasets = load_sft_dataset(config.val.data)
     validation = None
-    if config.val is not None and isinstance(config, PretrainConfig):
+    if config.val is not None and isinstance(config, PretrainTrainerConfig):
         validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
 
     # Optionally, resume training from a checkpoint
@@ -276,7 +276,7 @@ def train(config: SFTConfig | PretrainConfig):
 
     if checkpoint_step is not None:
         resume_dir = config.resume.dir if config.resume else None
-        skip = config.ckpt or CheckpointConfig()
+        skip = config.ckpt or TrainerCheckpointConfig()
         ckpt_manager.load(
             checkpoint_step,
             model,

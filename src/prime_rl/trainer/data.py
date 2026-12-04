@@ -1,4 +1,5 @@
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, TypedDict
 
 import numpy as np
@@ -9,7 +10,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import IterableDataset, get_worker_info
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from prime_rl.configs.supervised import BaseDataConfig
+from prime_rl.configs.components.trainer.data import BaseDataConfig
 from prime_rl.utils.logger import get_logger
 
 
@@ -270,6 +271,22 @@ def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, c
         num_workers=config.num_workers,
         pin_memory=True,
     )
+
+
+NUMPY_ARRAY_GLOBALS = [
+    np._core.multiarray._reconstruct,
+    np.ndarray,
+    np.dtype,
+    *(getattr(np.dtypes, name) for name in np.dtypes.__all__ if name != "ObjectDType"),
+]
+"""What ``torch.load(weights_only=True)`` needs to rebuild numpy arrays of plain dtypes."""
+
+
+def load_dataloader_state(path: Path) -> dict:
+    """A dataloader state file (``torch.save(dataloader.state_dict())``). It holds plain values, tensors and the
+    numpy arrays of a sample drawn but not packed yet (``CatDataset.pending_sample``)."""
+    with torch.serialization.safe_globals(NUMPY_ARRAY_GLOBALS):
+        return torch.load(path, weights_only=True)
 
 
 def get_dataset_state(dataloader: StatefulDataLoader) -> dict:

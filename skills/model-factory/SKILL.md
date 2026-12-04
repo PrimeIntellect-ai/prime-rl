@@ -125,8 +125,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 
 data = tomllib.loads(Path(sys.argv[1]).read_text())
 schema = SFTConfig if "data" in data and not {"trainer", "orchestrator"} & data.keys() else RLConfig

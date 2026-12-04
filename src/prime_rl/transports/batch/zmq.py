@@ -8,7 +8,7 @@ import msgspec
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.batch.types import StepBatch
 from prime_rl.utils.logger import get_logger
