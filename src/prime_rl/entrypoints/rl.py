@@ -2,10 +2,8 @@ import json
 import os
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
 
 from prime_rl.components.modelexpress_server import launch_modelexpress_server
-from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
@@ -120,18 +118,6 @@ def rl_local(config: RLConfig):
     attempt_env = launcher_attempt_env(config_dir, log_dir)
     base_env, admin_envs = admin_token_uses(config).split(os.environ)
 
-    # Validate client port matches inference server port
-    if config.inference is not None:
-        parsed = urlparse(config.orchestrator_config().model.client.base_url)
-        client_port = parsed.port
-        expected_port = config.inference.server.port
-        if client_port != expected_port:
-            raise ValueError(
-                f"orchestrator.model.client.base_url port ({client_port}) does not match "
-                f"inference.server.port ({expected_port}). "
-                f"Update the base_url to use port {expected_port} to match the inference server."
-            )
-
     with ProcessGroup() as processes:
         modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
@@ -165,27 +151,6 @@ def rl_local(config: RLConfig):
                 ["router", "@", component_config_path(config_dir, "router").as_posix()],
                 env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
                 log_path=log_dir / "router.log",
-            )
-        else:
-            logger.warning(
-                "No [inference] block configured - the policy inference server will not be started here. "
-                "Every algorithm requires a policy inference pool for evals + weight sync; "
-                "make sure one is running at orchestrator.model.client.base_url "
-                f"({config.orchestrator.model.client.base_url}), otherwise the orchestrator "
-                "will hang waiting for it."
-            )
-
-        frozen_endpoints: list[str] = []
-        for env in config.orchestrator.train.source:
-            ref = getattr(env.algo, "teacher", None)
-            if isinstance(ref, FrozenModelConfig):
-                frozen_endpoints.append(f"{ref.name} ({ref.base_url})")
-        if frozen_endpoints:
-            endpoints = ", ".join(dict.fromkeys(frozen_endpoints))
-            logger.info(
-                "Frozen model references are configured - the rl entrypoint does not start them. "
-                f"Make sure these endpoints are serving before the orchestrator starts: {endpoints}; "
-                "otherwise rollouts will hang."
             )
 
         # Start one env worker pool per source. The orchestrator waits for each broker's

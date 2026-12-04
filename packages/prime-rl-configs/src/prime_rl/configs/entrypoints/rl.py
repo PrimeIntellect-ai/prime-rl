@@ -2,6 +2,7 @@ import uuid
 import warnings
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeAlias
+from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
@@ -15,6 +16,7 @@ from prime_rl.configs.base import (
     default_output_dir,
     dump_resolved_config,
 )
+from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
@@ -804,6 +806,33 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
+    def warn_policy_without_inference(self):
+        if self.inference is None:
+            warnings.warn(
+                "No [inference] block is configured, so the launcher does not start the policy inference server. "
+                "Every algorithm needs one for evals and weight updates: make sure one serves "
+                f"orchestrator.model.client.base_url ({self.orchestrator.model.client.base_url}), or the "
+                "orchestrator hangs waiting for it.",
+                stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def warn_frozen_models_are_external(self):
+        endpoints = [
+            f"{teacher.name} ({teacher.base_url})"
+            for source in self.orchestrator.train.source
+            if isinstance(teacher := getattr(source.algo, "teacher", None), FrozenModelConfig)
+        ]
+        if endpoints:
+            warnings.warn(
+                "The launcher does not start frozen models. Make sure these endpoints serve before the orchestrator "
+                f"starts, or rollouts hang: {', '.join(dict.fromkeys(endpoints))}",
+                stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
     def warn_lora_without_inference(self):
         if self.trainer.model.lora is not None and self.inference is None:
             warnings.warn(
@@ -901,6 +930,15 @@ class RLConfig(EntrypointConfig):
         compute = self.trainer.model.moe.compute
         if isinstance(compute, NVFP4MoEComputeConfig):
             validate_nvfp4_engines(compute, engines)
+        if self.deployment.type == "single_node" and self.inference is not None:
+            # The local launch serves the policy on inference.server.port; the orchestrator must send there.
+            assert isinstance(orchestrator, OrchestratorConfig)
+            client_port = urlparse(orchestrator.model.client.base_url).port
+            if client_port != self.inference.server.port:
+                raise ValueError(
+                    f"orchestrator.model.client.base_url port ({client_port}) does not match inference.server.port "
+                    f"({self.inference.server.port}). Update the base_url to use port {self.inference.server.port}."
+                )
         if isinstance(orchestrator, OrchestratorConfig) and any(e.speculative_configs for e in engines.values()):
             # Speculative verification captures replayed supports, not untruncated sampler rows.
             if any(not s.truncates_distribution() and s.logprobs for s in orchestrator.policy_samplings):
