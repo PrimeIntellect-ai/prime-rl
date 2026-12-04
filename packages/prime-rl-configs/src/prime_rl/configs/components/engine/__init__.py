@@ -62,6 +62,9 @@ class EngineSection(BaseConfig):
     engine_dp_sync_shared_memory: bool = False
     """Run the EngineCore busy loop's data-parallel state sync (whether any rank has unfinished requests or all ranks want to pause, a gloo all-reduce every ``dp_sync_interval`` steps that blocks every rank until the slowest arrives) through node-local shared memory. A rank with unfinished requests and no pending pause already knows the result and does not wait; the others wait for every rank's flags. Every rank gets exactly the gloo all-reduce's result. Only takes effect when every DP rank runs on the same host, on x86, and without ``vllm.enable_fault_tolerance``; otherwise the engine logs why and keeps gloo."""
 
+    frontend_block_hashes: bool = False
+    """Hash each request's prompt blocks (for prefix caching and KV connectors) in the API server process and send them with the request, instead of in the EngineCore's input thread, where they compete with the engine's busy loop for the GIL. vLLM hashes at the GCD of the KV cache groups' block sizes (4 tokens for DeepSeek-V4), about 60 ms of Python per 75k-token prompt. The API server builds the engine's own request with the engine's reported prefix hash config and block hasher, so the hashes are bitwise the engine's. Only when every engine the API server talks to reports the same config (one engine per API server, as with an external DP load balancer); requests with multimodal inputs or prompt embeddings are still hashed by the engine."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 

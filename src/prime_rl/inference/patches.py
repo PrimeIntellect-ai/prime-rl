@@ -51,6 +51,13 @@ def apply_shared_vllm_patches():
 
     if engine_dp_sync_shm_enabled():
         monkey_patch_engine_dp_sync_shared_memory()
+    from prime_rl.inference.vllm.frontend_block_hashes import (
+        frontend_block_hashes_enabled,
+        monkey_patch_frontend_block_hashes,
+    )
+
+    if frontend_block_hashes_enabled():
+        monkey_patch_frontend_block_hashes()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
