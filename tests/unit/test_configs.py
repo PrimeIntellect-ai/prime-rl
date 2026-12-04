@@ -1857,7 +1857,7 @@ def test_pd_role_engines_bake_in_their_role_vllm_and_env():
     config = InferenceConfig(
         deployment=deployment,
         slurm={},
-        vllm={"tensor_parallel_size": 1},
+        vllm={"tensor_parallel_size": 1, "enable_expert_parallel": True},
         env_vars={"COMMON_VAR": "1"},
     )
 

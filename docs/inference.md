@@ -139,6 +139,8 @@ prefill_nodes_per_replica = 2
 decode_nodes_per_replica = 2
 ```
 
+Each node runs one vLLM server per data parallel rank, and the router balances them. For a MoE model, set `inference.vllm.enable_expert_parallel = true` to put the ranks of each prefill or decode replica in one expert parallel group (wide-EP). Without it, each rank runs as an independent engine, which is the only option for a dense model.
+
 Sometimes, you may want to run multiple independent vLLM instances within the prefill and decode stages. You can do this by setting `inference.deployment.num_prefill_replicas` and `inference.deployment.num_decode_replicas` to the number of role replicas you want to run.
 
 ```toml

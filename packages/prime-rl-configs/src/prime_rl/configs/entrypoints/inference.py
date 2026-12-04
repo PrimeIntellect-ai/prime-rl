@@ -135,10 +135,6 @@ class InferenceSection(ServingSection):
         return self
 
     @property
-    def expert_parallel_default(self) -> bool:
-        return self.deployment.type == "disaggregated"
-
-    @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` for other deployments."""
         if self.deployment.type != "disaggregated":

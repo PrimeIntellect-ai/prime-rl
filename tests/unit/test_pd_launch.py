@@ -197,6 +197,24 @@ def test_pd_sidecar_ports_must_not_overlap_the_decode_ranks():
         )
 
 
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
+    """vLLM rejects external-LB data parallel ranks for a dense model, so P/D ranks join one external-LB group only
+    when the user turns on expert parallelism. Otherwise each rank runs as an independent engine."""
+    vllm = {"enable_expert_parallel": True} if expert_parallel else {}
+    config = InferenceConfig(deployment={"type": "disaggregated"}, vllm=vllm, slurm={}, output_dir=tmp_path)
+    assert all(
+        engine.vllm.enable_expert_parallel is expert_parallel
+        for key, engine in config.components().items()
+        if key.startswith("engine")
+    )
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert f"EP={int(expert_parallel)}\n" in script
+    assert 'if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then' in script
+
+
 def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path):
     config = InferenceConfig(
         router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
