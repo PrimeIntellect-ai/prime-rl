@@ -63,9 +63,9 @@ async def setup(
     if rank != 0:
         return
 
-    # A platform launch creates the run ($RUN_ID, or a hosted eval's $PRIME_RUNS_EVAL_ID) and builds
-    # the component configs with the default, which leaves the monitor off: log to that run anyway.
-    if prime is None and (os.getenv("RUN_ID") or os.getenv(EVAL_ID_VAR)):
+    # A hosted eval creates its evaluation ($PRIME_RUNS_EVAL_ID) and builds the eval config with the
+    # default, which leaves the monitor off: log to that evaluation anyway.
+    if prime is None and os.getenv(EVAL_ID_VAR):
         prime = PrimeMonitorConfig()
 
     monitors: list[tuple[str, Monitor, dict[str, Any]]] = []

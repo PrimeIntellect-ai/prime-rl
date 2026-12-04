@@ -35,7 +35,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, terminate)
     try:
         with launch_run(config, prime):
-            # Started inside launch_run, so the step inherits the run's $RUN_ID.
+            # Started inside launch_run, so the step inherits the run's $PRL_RUN_ID.
             step = subprocess.Popen(command)
             code = step.wait()
             if code != 0:

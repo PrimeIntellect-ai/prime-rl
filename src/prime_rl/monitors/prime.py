@@ -114,16 +114,20 @@ def register(
 @contextmanager
 def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Iterator[None]:
     """Register the launch's Prime run around starting its components, which attach to
-    it: its id becomes ``$PRL_RUN_ID`` and ``$RUN_ID``. A launch that fails marks the
-    run failed, and one that ends cleanly finishes it once every component exited - the
-    components only flush their attached run. So the process that registers the run
-    supervises the launch: the local ``rl`` or ``sft`` launcher, or a multi-node SLURM
-    job's ``run_owner``. A run a managed launch pre-created (``$RUN_ID``) is the platform's."""
-    if prime is None or os.getenv("RUN_ID") or (os.getenv(pr.MODE_ENV) or "online") != "online":
+    it: its id becomes ``$PRL_RUN_ID``. A launch that fails marks the run failed, and one
+    that ends cleanly finishes it once every component exited - the components only flush
+    their attached run. So the process that registers the run supervises the launch: the
+    local ``rl`` or ``sft`` launcher, or a SLURM job's ``run_owner``. A run that a platform
+    created (``prime.run_id``) is the platform's: the launch only attaches to it."""
+    if prime is not None and prime.run_id is not None:
+        os.environ["PRL_RUN_ID"] = prime.run_id
+        yield
+        return
+    if prime is None or (os.getenv(pr.MODE_ENV) or "online") != "online":
         yield
         return
     run = register(config, prime.name, "online")
-    os.environ["PRL_RUN_ID"] = os.environ["RUN_ID"] = run.id
+    os.environ["PRL_RUN_ID"] = run.id
     try:
         yield
     except BaseException as e:
@@ -137,7 +141,7 @@ class PrimeMonitor(Monitor):
     """Logs metrics and episodes to the Prime platform through ``prime_runs``.
 
     A training run's processes log to one Prime training run: the ``rl`` or ``sft``
-    launcher registers it (``launch_run``) and its components attach through ``$RUN_ID``.
+    launcher registers it (``launch_run``) and its components attach through ``$PRL_RUN_ID``.
     The process that registered a run finishes it; an attached process only flushes, and
     a component started without a launcher registers and finishes its own. A standalone eval instead opens one evaluation per env and epoch when
     the epoch starts (``log_eval_plan``), streams its episodes into it, and finishes
@@ -149,7 +153,7 @@ class PrimeMonitor(Monitor):
     reports a process that exits without finalizing, but an abrupt kill
     (SIGKILL, OOM, node loss) skips the hook and a lost finalize is not
     retried here — the platform owns the terminal state of attached
-    ($RUN_ID) and managed runs. `FINISH_TIMEOUT` bounds the queued-upload
+    and managed runs. `FINISH_TIMEOUT` bounds the queued-upload
     drain, not the SDK's finalize HTTP retries.
 
     ``init``/``finish`` do network I/O and run in worker threads; the log
@@ -172,7 +176,8 @@ class PrimeMonitor(Monitor):
             return
         # The SFT online-eval process and the RL trainer log into the run their launcher registers.
         attaches = isinstance(config, (SFTOnlineEvalConfig, TrainerConfig))
-        run_id = os.getenv("RUN_ID")
+        # Every launch sets $PRL_RUN_ID, but it names a Prime run only when the launch registered one (online).
+        run_id = os.getenv("PRL_RUN_ID") if mode == "online" else None
         if attaches and run_id is None and mode == "online":
             raise RuntimeError(f"This process logs to its launcher's run: launch it with `rl` or `sft`, or {OFF_HINT}")
         # The launcher registered the run (or a managed launch pre-created it) - attach
@@ -181,7 +186,7 @@ class PrimeMonitor(Monitor):
         train_config = None if attaches else config
         self.run = await asyncio.to_thread(register, train_config, self.config.name, mode, run_id)
         if self.run.url:
-            attached = " (attached via $RUN_ID)" if self.run.attached else ""
+            attached = " (attached via $PRL_RUN_ID)" if self.run.attached else ""
             self.logger.info(f"Logging metrics and episodes to Prime run {self.run.id} ({self.run.url}){attached}")
         else:
             self.logger.info("Prime run disabled")

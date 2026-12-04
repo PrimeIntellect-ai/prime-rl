@@ -34,7 +34,7 @@ def prime_init(monkeypatch):
         )
 
     monkeypatch.setattr("prime_rl.monitors.prime.pr.init", fake_init)
-    monkeypatch.delenv("RUN_ID", raising=False)
+    monkeypatch.delenv("PRL_RUN_ID", raising=False)
     monkeypatch.delenv("PRIME_RUNS_MODE", raising=False)
     monkeypatch.setenv("PRIME_API_KEY", "test-key")
     return calls
@@ -140,8 +140,7 @@ def sdk_runs(monkeypatch):
         return run
 
     monkeypatch.setattr("prime_rl.monitors.prime.pr.init", fake_init)
-    for var in ("RUN_ID", "PRIME_RUNS_MODE"):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("PRIME_RUNS_MODE", raising=False)
     monkeypatch.setenv("PRIME_API_KEY", "test-key")
     monkeypatch.setenv("PRL_RUN_ID", "local-uuid")
     return runs
@@ -164,7 +163,7 @@ def test_online_evals_share_the_launchers_run(sdk_runs, tmp_path):
     with launch_run(config, config.monitors.prime):
         launched = sdk_runs[0]
         assert launched.kwargs["model"] == "PrimeIntellect/Qwen3-0.6B" and not launched.attached
-        assert os.environ["PRL_RUN_ID"] == os.environ["RUN_ID"] == launched.id
+        assert os.environ["PRL_RUN_ID"] == launched.id and "RUN_ID" not in os.environ
         asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
         asyncio.run(online_eval.init(config=eval_config, output_dir=tmp_path, producer="online-eval"))
         assert trainer.run.attached and online_eval.run.attached
@@ -189,7 +188,7 @@ def test_a_failed_launch_fails_the_run(sdk_runs):
     assert sdk_runs[0].failed is error
 
 
-@pytest.mark.parametrize("command,code", [(["bash", "-c", '[ "$RUN_ID" = run-123 ]'], 0), (["false"], 1)])
+@pytest.mark.parametrize("command,code", [(["bash", "-c", '[ "$PRL_RUN_ID" = run-123 ]'], 0), (["false"], 1)])
 def test_slurm_run_owner_fails_the_run_with_its_step(sdk_runs, tmp_path, monkeypatch, command, code):
     """A multi-node SLURM job's run owner registers the run around the job step, exports
     its id to the step, and finishes the run when the step succeeds or fails it when the
@@ -197,7 +196,6 @@ def test_slurm_run_owner_fails_the_run_with_its_step(sdk_runs, tmp_path, monkeyp
     from prime_rl.entrypoints import run_owner
     from prime_rl.utils.pathing import write_config
 
-    monkeypatch.setenv("RUN_ID", "")
     monkeypatch.setattr(run_owner.signal, "signal", lambda *args: None)
     path = tmp_path / "sft.json"
     write_config(path, _sft_config())
@@ -211,32 +209,61 @@ def test_slurm_run_owner_fails_the_run_with_its_step(sdk_runs, tmp_path, monkeyp
         run_owner.main()
 
     (run,) = sdk_runs
-    assert not run.attached and os.environ["RUN_ID"] == os.environ["PRL_RUN_ID"] == run.id
+    assert not run.attached and os.environ["PRL_RUN_ID"] == run.id
     assert (run.failed is not None) == bool(code) and run.finished == (not code)
 
 
-@pytest.mark.parametrize("env", [{"RUN_ID": "hosted-1"}, {"PRIME_RUNS_MODE": "disabled"}])
-def test_launch_registers_no_run_it_does_not_own(sdk_runs, monkeypatch, env):
-    """A managed launch pre-created the run, or the monitor opens no platform run."""
+def test_a_launch_attaches_to_the_run_a_platform_created_and_registers_none(sdk_runs, tmp_path):
+    """A platform that created the run names it in the config; the launch makes it the run identity, registers
+    nothing and leaves its status to the platform, and the components attach to it."""
     from prime_rl.monitors.prime import launch_run
 
-    for var, value in env.items():
-        monkeypatch.setenv(var, value)
+    config = _sft_config({"monitors": {"prime": {"run_id": "hosted-1"}}})
+    trainer = PrimeMonitor(config.monitors.prime)
+    with launch_run(config, config.monitors.prime):
+        assert os.environ["PRL_RUN_ID"] == "hosted-1"
+        asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
+    (run,) = sdk_runs
+    assert run.attached and run.id == "hosted-1" and not run.finished and run.failed is None
+
+
+def test_a_launch_with_the_platform_run_off_registers_no_run(sdk_runs, monkeypatch):
+    from prime_rl.monitors.prime import launch_run
+
+    monkeypatch.setenv("PRIME_RUNS_MODE", "disabled")
     config = _sft_config()
     with launch_run(config, config.monitors.prime):
         pass
     assert sdk_runs == [] and os.environ["PRL_RUN_ID"] == "local-uuid"
 
 
-def test_a_platform_launch_turns_the_monitor_on(sdk_runs, tmp_path, monkeypatch, clear_monitors):
-    """A platform launch builds its components' configs with the monitor off; they still
-    log to the run it created."""
+def test_a_component_attaches_through_prl_run_id_only(sdk_runs, tmp_path, monkeypatch):
+    """``$RUN_ID`` is not a run id of prime-rl: a component attaches to ``$PRL_RUN_ID``."""
+    monkeypatch.setenv("PRL_RUN_ID", "hosted-1")
+    monkeypatch.setenv("RUN_ID", "other")
+    config = _sft_config()
+    trainer = PrimeMonitor(config.monitors.prime)
+    asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
+    assert trainer.run.attached and trainer.run.id == "hosted-1"
+
+
+def test_a_component_off_the_platform_does_not_attach_to_the_launchs_local_id(sdk_runs, tmp_path, monkeypatch):
+    """Every launch sets ``$PRL_RUN_ID``; off the platform it names no Prime run, so a component does not attach."""
+    monkeypatch.setenv("PRIME_RUNS_MODE", "offline")
+    config = _sft_config()
+    trainer = PrimeMonitor(config.monitors.prime)
+    asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
+    assert not trainer.run.attached and "id" not in trainer.run.kwargs
+
+
+def test_a_run_id_in_the_env_does_not_turn_the_monitor_on(sdk_runs, tmp_path, monkeypatch, clear_monitors):
+    """A platform turns the monitor on in the configs it builds (``monitors.prime``), not through the env."""
     monkeypatch.setenv("RUN_ID", "hosted-1")
+    monkeypatch.setenv("PRL_RUN_ID", "hosted-1")
 
     asyncio.run(monitors.setup(prime=None, output_dir=tmp_path, run_config=_sft_config({"monitors": {}})))
 
-    monitor = monitors.get(PrimeMonitor)
-    assert monitor is not None and monitor.run.attached and monitor.run.id == "hosted-1"
+    assert monitors.get(PrimeMonitor) is None and sdk_runs == []
 
 
 def test_platform_record_lock_keeps_a_stable_inode(tmp_path):

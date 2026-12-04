@@ -45,7 +45,7 @@ def test_previous_attempt_links_never_count(tmp_path, attempt, monkeypatch):
 def test_prime_monitor_without_credentials_fails_informatively(tmp_path, monkeypatch):
     monkeypatch.delenv("PRIME_API_KEY", raising=False)
     monkeypatch.delenv("PRIME_RUNS_MODE", raising=False)
-    monkeypatch.delenv("RUN_ID", raising=False)
+    monkeypatch.delenv("PRL_RUN_ID", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(RuntimeError, match=r"prime login.*--no-monitors\.prime"):
         asyncio.run(PrimeMonitor(PrimeMonitorConfig()).init(config=None, output_dir=tmp_path))
