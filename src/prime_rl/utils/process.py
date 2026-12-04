@@ -171,29 +171,35 @@ def companion(process: Popen, name: str):
         sys.exit(1)
 
 
-def monitor_process(process: Popen, stop_event: Event, error_queue: list, process_name: str):
-    """Monitor a subprocess and signal errors via shared queue."""
+def monitor_process(process: Popen, stop_event: Event, error_queue: list, process_name: str, terminal: bool):
+    """Wait for a subprocess and queue an error unless it is a terminal process that exited cleanly."""
     process.wait()
 
     if process.returncode != 0:
-        err_msg = f"{process_name.capitalize()} failed with exit code {process.returncode}"
+        err_msg = f"{process_name[:1].upper() + process_name[1:]} failed with exit code {process.returncode}"
         if process.stderr:
             err_msg += f"\n{process.stderr.read().decode('utf-8')}"
         error_queue.append(RuntimeError(err_msg))
+    elif not terminal:
+        error_queue.append(
+            RuntimeError(f"{process_name[:1].upper() + process_name[1:]} exited before the run finished")
+        )
     stop_event.set()
 
 
 class ProcessGroup:
     """Launcher subprocesses, each logging to its own file and watched by a monitor thread.
 
-    As a context manager, SIGTERM, Ctrl-C, errors and normal exit all terminate every
-    started process."""
+    A terminal process (trainer, orchestrator, online eval) ends the run when it and the other terminal processes
+    exit 0. Every other process is a service that must outlive the run: any exit of one, also with code 0, fails it.
+    As a context manager, SIGTERM, Ctrl-C, errors and normal exit all terminate every started process."""
 
     def __init__(self):
         self.processes: list[Popen] = []
         self.monitor_threads: list[Thread] = []
         self.error_queue: list[Exception] = []
         self.stop_events: dict[str, Event] = {}
+        self.terminal: list[str] = []
 
     def __enter__(self) -> "ProcessGroup":
         signal.signal(signal.SIGTERM, self._sigterm_handler)
@@ -218,7 +224,7 @@ class ProcessGroup:
         cleanup_processes(self.processes)
         cleanup_threads(self.monitor_threads)
 
-    def start(self, name: str, cmd: list[str], env: dict[str, str], log_path: Path) -> None:
+    def start(self, name: str, cmd: list[str], env: dict[str, str], log_path: Path, terminal: bool = False) -> None:
         get_logger().debug(f"{name[:1].upper() + name[1:]} command: {' '.join(cmd)}")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         # If we don't log stdout, the inference server hangs
@@ -227,13 +233,17 @@ class ProcessGroup:
         self.processes.append(process)
         stop_event = Event()
         self.stop_events[name] = stop_event
-        monitor_thread = Thread(target=monitor_process, args=(process, stop_event, self.error_queue, name), daemon=True)
+        if terminal:
+            self.terminal.append(name)
+        monitor_thread = Thread(
+            target=monitor_process, args=(process, stop_event, self.error_queue, name, terminal), daemon=True
+        )
         monitor_thread.start()
         self.monitor_threads.append(monitor_thread)
 
-    def wait(self, *names: str) -> None:
-        """Block until the named processes exit; exit with code 1 as soon as any started process fails."""
-        events = [self.stop_events[name] for name in names]
+    def wait(self) -> None:
+        """Block until every terminal process exits 0; exit with code 1 as soon as any started process fails."""
+        events = [self.stop_events[name] for name in self.terminal]
         while True:
             pending = [event for event in events if not event.is_set()]
             if self.error_queue:
