@@ -376,7 +376,9 @@ def train(config: TrainerConfig):
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
     controller = Controller(requires_step=False)
-    control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
+    control_server = ControlServer(
+        controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir, remote=ckpt_manager.remote
+    )
     control_server.start()
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
@@ -855,8 +857,11 @@ def train(config: TrainerConfig):
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
-            if step_action == "checkpoint" or config.rollout_transport.retain:
-                # The action and the release of retained rollouts both need the checkpoint on storage
+            if step_action == "checkpoint":
+                # The action commits once the checkpoint is on storage, including the remote.
+                ckpt_manager.flush()
+            elif config.rollout_transport.retain:
+                # Releasing retained rollouts needs the checkpoint on storage.
                 ckpt_manager.wait()
             dataloader.commit(progress.step, release=is_data_master)
             if step_action == "checkpoint":
@@ -986,11 +991,11 @@ def train(config: TrainerConfig):
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
-        if step_action is not None:
-            controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
         ckpt_manager.close()
+        if step_action is not None:
+            controller.mark_saved(progress.step)
 
     if gradient_manager is not None:
         gradient_manager.close()

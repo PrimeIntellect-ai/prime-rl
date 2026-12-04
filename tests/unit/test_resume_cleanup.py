@@ -80,6 +80,56 @@ def test_resume_cleanup_honors_explicit_step_via_cli(tmp_path: Path):
     assert main(["--run-dir", run_dir.as_posix(), "--resume-step", "42"]) == 42
 
 
+def test_resume_cleanup_remote_preserves_orchestrator_and_resolves_step(tmp_path: Path):
+    import obstore
+    from obstore.store import LocalStore
+
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+    obstore.put(remote, "step_10/trainer/.metadata", b"ok")
+    obstore.put(remote, "step_30/trainer/.metadata", b"ok")
+
+    # Hybrid RL: step 10 has orchestrator half + partial trainer dir; step 20 is uncommitted everywhere;
+    # step 30 is remote-only (no orchestrator half on disk).
+    rl_run = tmp_path / "rl_run"
+    step_10 = _touch_ckpt(rl_run, 10, complete=False, orchestrator=True)
+    step_20 = _touch_ckpt(rl_run, 20, complete=False, orchestrator=True)
+    rl_eval_resume = tmp_path / "rl-eval-resume.json"
+
+    rl_step = main(
+        [
+            "--run-dir",
+            rl_run.as_posix(),
+            "--resume-step",
+            "latest",
+            "--rl",
+            "--remote-dir",
+            f"file://{remote_dir}",
+            "--eval-resume-file",
+            rl_eval_resume.as_posix(),
+        ]
+    )
+
+    assert rl_step == 10
+    assert (step_10 / "orchestrator" / "progress.pt").exists()
+    assert not (step_10 / "trainer").exists()
+    assert not step_20.exists()
+    assert json.loads(rl_eval_resume.read_text()) == {"resume_step": 10}
+
+    # Non-RL (SFT/pretrain): empty local disk resolves latest committed step from remote.
+    sft_run = tmp_path / "sft_run"
+    sft_eval_resume = tmp_path / "sft-eval-resume.json"
+    sft_step = run_resume_cleanup(
+        sft_run,
+        resume_step="latest",
+        remote_dir=f"file://{remote_dir}",
+        eval_resume_file=sft_eval_resume,
+    )
+    assert sft_step == 30
+    assert json.loads(sft_eval_resume.read_text()) == {"resume_step": 30}
+
+
 def test_online_eval_resumes_where_the_trainer_does(tmp_path: Path):
     from prime_rl.configs.entrypoints.sft import SFTConfig
 

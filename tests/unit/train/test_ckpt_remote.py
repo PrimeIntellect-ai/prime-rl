@@ -78,6 +78,20 @@ def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: TrainerC
     assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), resumed_model.state_dict().values()))
 
 
+def test_flush_commits_remote_before_returning(
+    tmp_path: Path, config: TrainerCheckpointConfig, remote_dir: Path
+) -> None:
+    model, optimizer = make_trained(seed=0)
+    manager = make_manager(tmp_path / "run", config)
+    manager.save(3, model, [optimizer], Progress(step=3))
+
+    manager.flush()
+
+    assert get_remote_steps(LocalStore(remote_dir))[1] == {3}
+    assert manager.sync is not None and manager.sync.poll() is None
+    manager.close()
+
+
 def test_save_raises_once_the_sync_process_died(tmp_path: Path, config: TrainerCheckpointConfig) -> None:
     manager = make_manager(tmp_path / "run", config)
     manager.sync.kill()

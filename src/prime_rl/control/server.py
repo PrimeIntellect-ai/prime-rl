@@ -6,6 +6,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from obstore.store import ObjectStore
 
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
 from prime_rl.configs.blocks.run import ControlConfig
@@ -18,9 +19,18 @@ from prime_rl.utils.logger import get_logger
 class ControlServer:
     """Serves the control API from a background thread. A no-op without a ``[control]`` config."""
 
-    def __init__(self, controller: Controller, config: ControlConfig | None, ckpt_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        controller: Controller,
+        config: ControlConfig | None,
+        ckpt_dir: Path | None = None,
+        *,
+        remote: ObjectStore | None = None,
+    ) -> None:
         self.server = (
-            _UvicornServer(_uvicorn_config(create_app(controller, ckpt_dir), config)) if config is not None else None
+            _UvicornServer(_uvicorn_config(create_app(controller, ckpt_dir, remote=remote), config))
+            if config is not None
+            else None
         )
         self.thread: threading.Thread | None = None
 
