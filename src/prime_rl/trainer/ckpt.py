@@ -16,7 +16,7 @@ from typing import Any
 import torch
 from obstore.store import from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
+from torch.distributed.checkpoint import DefaultSavePlanner, FileSystemReader, FileSystemWriter
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
@@ -689,7 +689,12 @@ class CheckpointManager:
         # Before the sharded state, so the mapping is in place once .metadata appears
         self._save_mapping(path, model)
         if not self.config.async_save:
-            dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            dcp_save(
+                {"app": app_state},
+                storage_writer=CheckpointWriter(path),
+                planner=DefaultSavePlanner(enable_plan_caching=True),
+                process_group=get_dcp_group(),
+            )
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, start_time)
@@ -725,7 +730,12 @@ class CheckpointManager:
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
-        dcp_save(staging.wait(), storage_writer=writer, process_group=self.write_group)
+        dcp_save(
+            staging.wait(),
+            storage_writer=writer,
+            planner=DefaultSavePlanner(enable_plan_caching=True),
+            process_group=self.write_group,
+        )
 
     def _save_mapping(self, path: Path, model: nn.Module) -> None:
         """Write the prime -> HF conversion of the saved model weights as views, so a reader can
