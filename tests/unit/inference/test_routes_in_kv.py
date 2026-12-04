@@ -8,7 +8,6 @@ from prime_rl.inference.vllm import routes_in_kv
 from prime_rl.inference.vllm.routed_experts import PackedAuxOutputs
 from prime_rl.inference.vllm.routes_in_kv import (
     RoutesKVSchedulerConnector,
-    copy_block_rows,
     emit_start,
     gather_slot_index,
 )
@@ -24,10 +23,18 @@ def _kv_cache_config(num_blocks=16):
     return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["l0"], spec)])
 
 
-def _connector(block_ids, requests=None, kv_connector=None):
-    manager = SimpleNamespace(
-        kv_cache_config=_kv_cache_config(), get_block_ids=lambda request_id: (block_ids[request_id],)
+def _kv_cache_manager(block_ids=None, partial_hash_hits=False, hit_alignment=BLOCK):
+    group_manager = SimpleNamespace(block_size=BLOCK, cache_hit_alignment_tokens=hit_alignment)
+    return SimpleNamespace(
+        kv_cache_config=_kv_cache_config(),
+        get_block_ids=lambda request_id: (block_ids[request_id],),
+        enable_caching=True,
+        coordinator=SimpleNamespace(enable_partial_hash_hits=partial_hash_hits, single_type_managers=(group_manager,)),
     )
+
+
+def _connector(block_ids, requests=None, kv_connector=None):
+    manager = _kv_cache_manager(block_ids)
     return RoutesKVSchedulerConnector(manager, requests if requests is not None else {}, kv_connector, BLOCK)
 
 
@@ -83,12 +90,19 @@ def test_gather_slot_index_maps_positions_through_block_ids():
     assert offsets.tolist() == [0, 9, 11]
 
 
-def test_copy_on_write_copies_the_routes_rows_of_each_block_pair():
-    routes = torch.arange(6 * BLOCK * LAYERS * TOP_K, dtype=torch.int64).to(torch.uint8).view(6, BLOCK, LAYERS, TOP_K)
-    before = routes.clone()
-    copy_block_rows(routes, torch.tensor([[1, 4], [2, 5]]))
-    assert torch.equal(routes[4], before[1]) and torch.equal(routes[5], before[2])
-    assert torch.equal(routes[:4], before[:4])
+@pytest.mark.parametrize("partial_hash_hits, hit_alignment", [(True, BLOCK), (False, BLOCK // 2)])
+def test_prefix_hits_inside_a_block_are_refused(partial_hash_hits, hit_alignment):
+    # Such hits share their last block copy-on-write, which the routes do not follow.
+    manager = _kv_cache_manager(partial_hash_hits=partial_hash_hits, hit_alignment=hit_alignment)
+    with pytest.raises(ValueError, match="disable routed_experts_in_kv_cache"):
+        RoutesKVSchedulerConnector(manager, {}, None, BLOCK)
+
+
+def test_block_aligned_prefix_hits_are_accepted():
+    RoutesKVSchedulerConnector(_kv_cache_manager(hit_alignment=2 * BLOCK), {}, None, BLOCK)
+    no_caching = _kv_cache_manager(partial_hash_hits=True)
+    no_caching.enable_caching = False
+    RoutesKVSchedulerConnector(no_caching, {}, None, BLOCK)
 
 
 def test_emit_start_is_capped_at_the_prompt():

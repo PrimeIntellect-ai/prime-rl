@@ -11,7 +11,8 @@ then replaces vLLM's AuxOutput connectors (scheduler and worker) with the ones b
   (padding mapped to the sink) right after ``prepare_attn``. Rejected draft positions are rewritten when the real
   token at that position is computed, as their KV is.
 * No per-step snapshot, D2H copy, commit loop or block store. Prefix-cache hits carry their routes, because they live
-  in the shared blocks; copy-on-write of a partial-block hit copies the routes rows with the KV.
+  in the shared blocks. Hits must end on a block boundary of the routes group: models whose hits can end inside a
+  block (shared copy-on-write, which vLLM enables for Mamba "align" state groups) are refused at startup.
 * Emission once per request, at finish: the scheduler holds the final EngineCoreOutput and sends the request's block
   ids and row range ``[emit_start, num_tokens - 1)`` with the next step; the worker gathers those rows on the GPU
   before that step's forward (a freed block may be reused by it), copies them to the host on the output copy stream,
@@ -28,7 +29,8 @@ vLLM's extensible KV cache the table is allocated before the KV cache is committ
 size unless ``gpu_memory_utilization`` is raised by as much; otherwise it is allocated after the KV cache, on top of
 ``gpu_memory_utilization``. The worker logs its size and which case applies.
 
-Not supported: pipeline parallelism, decode/prefill context parallelism, dual-batch overlap, more than 256 experts.
+Not supported: pipeline parallelism, decode/prefill context parallelism, dual-batch overlap, more than 256 experts,
+prefix-cache hits that end inside a block.
 """
 
 from __future__ import annotations
@@ -81,9 +83,16 @@ def gather_slot_index(gathers, block_size: int) -> tuple[np.ndarray, np.ndarray]
     return np.concatenate(index), np.asarray(offsets, dtype=np.int64)
 
 
-def copy_block_rows(routes_blocks: torch.Tensor, copies: torch.Tensor) -> None:
-    """Copy-on-write of the routes: ``routes_blocks[dst] = routes_blocks[src]`` for each ``(src, dst)`` row."""
-    routes_blocks[copies[:, 1]] = routes_blocks[copies[:, 0]]
+def partial_block_hits(kv_cache_manager, group: int) -> bool:
+    """Whether a prefix-cache hit can end inside a block of ``group``.
+
+    vLLM shares such a block copy-on-write; it allows these hits for models with Mamba "align" state groups.
+    """
+    if not kv_cache_manager.enable_caching:
+        return False
+    coordinator = kv_cache_manager.coordinator
+    manager = coordinator.single_type_managers[group]
+    return bool(coordinator.enable_partial_hash_hits) or manager.cache_hit_alignment_tokens % manager.block_size != 0
 
 
 # Finished requests that should have returned routes and did not (logged as errors).
@@ -114,6 +123,12 @@ class RoutesKVSchedulerConnector:
         config = kv_cache_manager.kv_cache_config
         self.group = routes_group(config)
         self.block_size = config.kv_cache_groups[self.group].kv_cache_spec.block_size
+        if partial_block_hits(kv_cache_manager, self.group):
+            raise ValueError(
+                "routed_experts_in_kv_cache: this model's prefix-cache hits can end inside a KV-cache block (vLLM "
+                "enables them for models with Mamba 'align' state groups). Copying the routes of such hits is "
+                "untested; disable routed_experts_in_kv_cache for this model."
+            )
         # Block size external hits are aligned to (the scheduler's).
         self.hit_block_size = block_size or self.block_size
         self.kv_cache_manager = kv_cache_manager
@@ -404,7 +419,6 @@ class RoutesKVWorkerConnector:
         self.slots = None  # [1, max_tokens] int64 view of safe_slots, PAD -> sink
         self.enabled1 = None
         self.stash: RoutesKVPending | None = None
-        self.kv_cache_block_copies = None  # this step's scheduler_output.kv_cache_block_copies
         self.h2d = _PinnedH2D()
 
     def initialize_output_storage(self, kv_cache_config):
@@ -488,14 +502,6 @@ class RoutesKVWorkerConnector:
     def begin_step(self, metadata):
         if isinstance(metadata, RoutesKVMeta) and metadata.gathers and self.capturer.routes is not None:
             self._gather(metadata)
-        # Copy-on-write of partial prefix-cache hits: the KV copies ran in update_requests (before this call); the
-        # routes rows of the same blocks must follow, after this step's gather (a freed finished block can be a CoW
-        # destination in the same step) and before the forward.
-        copies, self.kv_cache_block_copies = self.kv_cache_block_copies, None
-        if copies and self.capturer.routes is not None:
-            idx = self.h2d.put(np.asarray(copies, dtype=np.int64), self.capturer.routes.device)
-            blocks = self.capturer.routes[:-1].view(-1, self.block_size, *self.capturer.shape_per_token)
-            copy_block_rows(blocks, idx)
 
     def _gather(self, metadata):
         index, offsets = gather_slot_index(metadata.gathers, self.block_size)
@@ -561,8 +567,6 @@ def patch_model_runner():
 
     def execute_model(self, scheduler_output, *a, **k):
         c = self.aux_output_connector
-        if isinstance(c, RoutesKVWorkerConnector) and scheduler_output is not None:
-            c.kv_cache_block_copies = getattr(scheduler_output, "kv_cache_block_copies", None)
         out = o_exec(self, scheduler_output, *a, **k)
         if isinstance(c, RoutesKVWorkerConnector) and c.stash is not None and isinstance(out, ModelRunnerOutput):
             # No forward this step (early return): deliver the gathered rows synchronously.
@@ -575,8 +579,10 @@ def patch_model_runner():
 
 
 def patch_scheduler():
+    from vllm.v1.core import kv_cache_coordinator
     from vllm.v1.core.sched import scheduler as mod
 
+    _require(kv_cache_coordinator.KVCacheCoordinator, "enable_partial_hash_hits")
     S = mod.Scheduler
     _require(S, "__init__", "update_from_output", "has_finished_requests", "add_request")
     if getattr(S.update_from_output, "_prime_rl_routes_in_kv", False):
