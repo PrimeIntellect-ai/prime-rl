@@ -369,11 +369,15 @@ def test_a_process_sets_its_env_defaults_under_its_config_env_vars(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "8")
     monkeypatch.setenv("NCCL_IB_HCA", "inherited")
     monkeypatch.setattr(sys, "argv", ["engine"])
-    monkeypatch.setattr(startup, "host_env", lambda: {"NCCL_IB_HCA": "mlx5_0", "VLLM_X": "host"})
+    monkeypatch.delenv("NCCL_IB_GID_INDEX", raising=False)
+    host = {"NCCL_IB_HCA": "mlx5_0", "NCCL_IB_GID_INDEX": "3", "VLLM_X": "host"}
+    monkeypatch.setattr(startup, "host_env", lambda: host)
     config = rl_config().components()["engine"].model_copy(update={"env_vars": {"UCX_TLS": "rc"}})
     start_component("Engine", config, {"UCX_TLS": "all", "VLLM_X": "1"})
     assert os.environ["OMP_NUM_THREADS"] == common_env()["OMP_NUM_THREADS"]
-    assert (os.environ["UCX_TLS"], os.environ["VLLM_X"], os.environ["NCCL_IB_HCA"]) == ("rc", "1", "mlx5_0")
+    assert (os.environ["UCX_TLS"], os.environ["VLLM_X"]) == ("rc", "1")
+    # The node's own setting wins over what the process detects.
+    assert (os.environ["NCCL_IB_HCA"], os.environ["NCCL_IB_GID_INDEX"]) == ("inherited", "3")
 
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):

@@ -116,17 +116,17 @@ def serve_per_rank(config: EngineConfig) -> int:
         stop_process_groups(processes)
         sys.exit(128 + signum)
 
-    signal.signal(signal.SIGTERM, stop)
+    previous_handler = signal.signal(signal.SIGTERM, stop)
     try:
         for server in servers:
             # The mooncake-store lookup socket lives here, and every server is local data parallel rank 0, so the
             # directory must be unique per server.
-            rpc_dir = Path(tempfile.mkdtemp(prefix=f"vllm-rpc-{server.config.server.port}-"))
+            rpc_dir = Path(tempfile.mkdtemp(prefix=f"vllm-rpc-{server.config.server.port}-", dir="/tmp"))
             config_path = rpc_dir / "engine.json"
             config_path.write_text(server.config.model_dump_json())
             env = {**os.environ, **server.env, "VLLM_RPC_BASE_PATH": str(rpc_dir)}
             if config.pd_kv_transfer is not None and config.pd_kv_transfer.nic_affinity and len(server.gpus) == 1:
-                env |= nic_env(server.gpus[0])
+                env |= {key: value for key, value in nic_env(server.gpus[0]).items() if key not in config.env_vars}
             logger.info(f"Starting server on port {server.config.server.port} with GPUs {server.gpus}")
             cmd = [sys.executable, "-m", "prime_rl.components.engine", RANK_SERVER, "@", str(config_path)]
             # Its own process group, so a teardown also reaches the engine cores of a server that died first.
@@ -139,6 +139,7 @@ def serve_per_rank(config: EngineConfig) -> int:
             time.sleep(1)
     finally:
         stop_process_groups(processes)
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict[str, str]:

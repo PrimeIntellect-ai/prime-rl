@@ -90,7 +90,7 @@ def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
     config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE)
     master = config.components()[MOONCAKE_MASTER]
     assert isinstance(master, MooncakeMasterConfig) and master.lease_ttl_s == 90
-    assert config.placement()[MOONCAKE_MASTER].colocate == "engine-prefill"
+    assert config.placement()[MOONCAKE_MASTER].colocate == ["engine-prefill"]
     assert MOONCAKE_MASTER not in InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()
 
 
@@ -181,3 +181,33 @@ def test_the_slurm_job_leaves_node_setup_to_the_processes(tmp_path: Path):
     script = write_slurm_script(config).read_text()
     for setup in ("NCCL_IB_HCA", "UCX_NET_DEVICES", "GLOO_SOCKET_IFNAME", "AUTOTUNE_CACHE_DIR", "mooncake_master -"):
         assert setup not in script
+
+
+def test_a_rank_server_keeps_the_nic_its_config_sets(monkeypatch):
+    envs = []
+
+    class Exited:
+        def __init__(self, command, env, **kwargs):
+            envs.append(env)
+            self.args = command
+
+        def poll(self):
+            return 0
+
+    config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-prefill"]
+    config = config.model_copy(update={"env_vars": {"UCX_NET_DEVICES": "mlx5_7:1"}})
+    server = engine_module.RankServer(config, [0], {})
+    monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
+    monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module, "nic_env", lambda gpu: {"UCX_NET_DEVICES": "mlx5_0:1", "UCX_MAX_RMA_RAILS": "1"})
+    monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
+    engine_module.serve_per_rank(config)
+    [env] = envs
+    assert env.get("UCX_NET_DEVICES") != "mlx5_0:1"
+    assert env["UCX_MAX_RMA_RAILS"] == "1"
+
+
+def test_the_master_of_an_inference_deployment_gets_its_env_vars():
+    config = InferenceConfig(kv_cache_offload=MOONCAKE, env_vars={"HF_HOME": "/models"})
+    assert config.components()[MOONCAKE_MASTER].env_vars == {"HF_HOME": "/models"}
