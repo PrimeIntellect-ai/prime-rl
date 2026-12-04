@@ -39,9 +39,7 @@ def submit_sbatch(script_path: Path, log_message: str) -> None:
     logger.success(f"{result.stdout.strip()}\n\n{log_message}")
 
 
-def node_agent_template_vars(
-    bundle: Path, num_nodes: int, ckpt_dir: Path | None = None, grace_period: int = 0
-) -> dict[str, Any]:
+def node_agent_template_vars(bundle: Path, num_nodes: int) -> dict[str, Any]:
     """The variables of a template's init step and node agents (``_node_agent.sh.j2`` on several nodes), for the
     launch files in ``bundle`` on ``num_nodes`` nodes."""
     launch = Launch.read(bundle / LAUNCH_FILE)
@@ -49,6 +47,4 @@ def node_agent_template_vars(
         "init_command": shlex.join([*launch.init.command, "@", str(bundle / launch.init.config)]),
         "node_map": node_map(launch.components, num_nodes),
         "admin_token_var": launch.admin_token_vars[0] if launch.admin_token_vars else None,
-        "ckpt_dir": ckpt_dir,
-        "grace_period": grace_period,
     }

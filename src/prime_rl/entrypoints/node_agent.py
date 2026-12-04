@@ -8,13 +8,17 @@ and watches them:
 
 - A task (trainer, orchestrator, online evals) that exits 0 on its node rank 0 marks itself done in ``done_dir``.
 - The run succeeds when every task is done. Each node's agent then stops its processes and exits 0.
-- The run fails when a process exits non-zero, or a service exits before the run succeeds. The agent then waits
-  for an in-flight trainer checkpoint, stops its processes and exits non-zero.
+- The run fails when a process exits non-zero, or a service exits before the run succeeds. The agent writes the
+  exit code to ``done_dir/stop``, which stops the agents of the other nodes too, then stops its processes and exits
+  with that code.
+- To stop a process, the agent sends SIGTERM to its process group, and SIGKILL once its ``stop_grace_s`` passes. A
+  trainer finishes its checkpoint in flight in that time.
 
 Each process does its own startup (``prime_rl.utils.startup``), so the agent sets no other env.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import secrets
@@ -30,20 +34,24 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from prime_rl.configs.base import LAUNCH_FILE, LAUNCH_VERSION, Placement
+from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, LAUNCH_FILE, LAUNCH_VERSION, Placement
 from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import config_attempt
-from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
+from prime_rl.utils.process import get_physical_gpu_ids, group_alive, set_proc_title
 from prime_rl.utils.startup import ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
 
 DONE_DIR = "done"
+STOP_FILE = "stop"
+"""The file in the done dir whose exit code stops the run on every node: the agent that decides that the run failed
+writes it, and the agents of the other nodes read it."""
 
 
 class LaunchComponent(Placement):
     command: list[str]
     kind: Literal["task", "service"]
+    stop_grace_s: int = DEFAULT_STOP_GRACE_S
 
 
 class LaunchStep(BaseModel):
@@ -104,12 +112,6 @@ def log_name(key: str) -> str:
     return {"online-eval": "eval", "modelexpress-server": "modelexpress"}.get(key, key)
 
 
-def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
-    """Whether the newest trainer checkpoint is still being written: it has no DCP ``.metadata`` yet."""
-    steps = sorted(ckpt_dir.glob("step_*/trainer"), key=lambda path: int(path.parent.name.removeprefix("step_")))
-    return bool(steps) and not (steps[-1] / ".metadata").exists()
-
-
 def admin_token(launch: Launch, environ: Mapping[str, str], num_nodes: int) -> str | None:
     """The run's admin token: the launcher's, else, for a run on one node, a fresh one when a process sends or
     checks it. The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass
@@ -134,8 +136,6 @@ class NodeAgent:
         node: int,
         hosts: list[str],
         environ: Mapping[str, str] = os.environ,
-        ckpt_dir: Path | None = None,
-        grace_period: int = 0,
     ):
         self.launch = Launch.read(launch_path)
         attempt = config_attempt(launch_path)
@@ -150,8 +150,6 @@ class NodeAgent:
         external = json.loads(environ.get(HOSTS_VAR) or "{}")
         own = {key: [hosts[index] for index in nodes] for key, nodes in self.node_map.items()}
         self.wiring = Wiring({**external, **own})
-        self.ckpt_dir = ckpt_dir
-        self.grace_period = grace_period
         token = admin_token(self.launch, environ, len(hosts))
         hidden = {ADMIN_TOKEN_VAR, *self.launch.admin_token_vars, *map(digest_var, self.launch.admin_token_vars)}
         self.base_env = {key: value for key, value in environ.items() if key not in hidden}
@@ -232,8 +230,25 @@ class NodeAgent:
         tasks = [key for key, component in self.launch.components.items() if component.kind == "task"]
         return bool(tasks) and all((self.done_dir / f"{key}.done").exists() for key in tasks)
 
+    def stopped_elsewhere(self) -> int | None:
+        """The exit code of a run that another node's agent stopped, if one did."""
+        try:
+            return int((self.done_dir / STOP_FILE).read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def announce_stop(self, code: int) -> None:
+        """Tell the agents of the other nodes that the run failed with ``code``, through the shared run dir."""
+        path = self.done_dir / STOP_FILE
+        if not path.exists():
+            self.done_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(code))
+
     def poll(self) -> int | None:
         """Check every process once. Return the run's exit code once it is decided on this node."""
+        if (code := self.stopped_elsewhere()) is not None:
+            get_logger().error(f"Another node stopped the run (exit code {code})")
+            return code
         for (key, rank), process in list(self.running.items()):
             code = process.poll()
             if code is None:
@@ -265,16 +280,28 @@ class NodeAgent:
         while (code := self.poll()) is None:
             time.sleep(1)
         self.exit_code = code
+        if code != 0:
+            self.announce_stop(code)
         return code
 
     def stop(self) -> None:
-        if self.exit_code not in (None, 0) and self.ckpt_dir is not None and self.grace_period > 0:
-            deadline = time.monotonic() + self.grace_period
-            if latest_checkpoint_in_flight(self.ckpt_dir):
-                get_logger().warning(f"Waiting up to {self.grace_period}s for the trainer checkpoint to finish")
-            while time.monotonic() < deadline and latest_checkpoint_in_flight(self.ckpt_dir):
-                time.sleep(10)
-        stop_process_groups(list(self.running.values()))
+        """SIGTERM every process of this node, and SIGKILL each one that outlives its ``stop_grace_s``."""
+        for process in self.running.values():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+        start = time.monotonic()
+        left = dict(self.running)
+        while left:
+            for (key, rank), process in list(left.items()):
+                if process.poll() is not None and not group_alive(process.pid):
+                    del left[(key, rank)]
+                elif time.monotonic() - start > self.launch.components[key].stop_grace_s:
+                    get_logger().warning(f"Killing {key} (node rank {rank}): it outlived its stop grace")
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    del left[(key, rank)]
+            time.sleep(0.2)
         self.running.clear()
 
     def __enter__(self) -> "NodeAgent":
@@ -288,6 +315,8 @@ class NodeAgent:
         if exc_type is not None and self.exit_code is None:
             self.exit_code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
             get_logger().warning(f"Stopping every process ({exc_type.__name__})")
+        if self.exit_code not in (None, 0):
+            self.announce_stop(self.exit_code)
         try:
             self.stop()
         finally:
@@ -311,15 +340,9 @@ def main() -> None:
     parser.add_argument("launch", type=Path, help="The run's launch.json, in configs/latest/resolved.")
     parser.add_argument("--node", type=int, required=True, help="This node's index in --hosts.")
     parser.add_argument("--hosts", nargs="+", required=True, help="The host of every node, by index.")
-    parser.add_argument(
-        "--ckpt-dir",
-        type=Path,
-        help="The trainer's checkpoint dir, whose in-flight checkpoint a failing run waits for.",
-    )
-    parser.add_argument("--grace-period", type=int, default=0, help="Seconds a failing run waits for that checkpoint.")
     args = parser.parse_args()
     setup_logger(os.environ.get("PRIME_LOG_LEVEL", "info"))
-    with NodeAgent(args.launch, args.node, args.hosts, ckpt_dir=args.ckpt_dir, grace_period=args.grace_period) as agent:
+    with NodeAgent(args.launch, args.node, args.hosts) as agent:
         agent.start()
         code = agent.wait()
     get_logger().info(f"Node {args.node} done (exit code {code})")

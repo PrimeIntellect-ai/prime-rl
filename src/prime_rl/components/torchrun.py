@@ -20,11 +20,20 @@ from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
 
 RENDEZVOUS_PORT = 29500
+SHUTDOWN_MARGIN_S = 15
+"""torchrun kills the ranks this long before the launcher kills torchrun, so no rank outlives it: the ranks run in
+sessions of their own, out of reach of the launcher's signal to torchrun's process group."""
 TRAINERS = (TrainerConfig, SFTTrainerConfig, PretrainTrainerConfig)
 
 
 def torchrun_command(
-    module: str, config_args: list[str], ranks_filter: list[int], wiring: Wiring, gpus: int, log_dir: Path
+    module: str,
+    config_args: list[str],
+    ranks_filter: list[int],
+    wiring: Wiring,
+    gpus: int,
+    log_dir: Path,
+    stop_grace_s: int,
 ) -> list[str]:
     nodes = len(wiring.nodes("trainer"))
     if nodes == 1:
@@ -39,6 +48,8 @@ def torchrun_command(
         f"--nproc-per-node={gpus}",
         f"--rdzv-endpoint={endpoint}",
         f"--rdzv-id={run_id}",
+        # On SIGTERM torchrun forwards it to the ranks, and kills them once this time passes.
+        f"--shutdown-timeout={max(stop_grace_s - SHUTDOWN_MARGIN_S, 0)}",
         # Every rank logs to a file; only the ranks in the filter also log to stdout.
         f"--log-dir={log_dir / 'trainer' / 'torchrun'}",
         f"--local-ranks-filter={','.join(map(str, ranks_filter))}",
@@ -57,7 +68,13 @@ def main() -> None:
     start_component("TrainerLauncher", config, trainer_env())
     log_dir = Path(os.environ.get("PRL_ATTEMPT_LOG_DIR", "logs"))
     command = torchrun_command(
-        module, config_args, config.log.ranks_filter, Wiring.from_env(), len(get_physical_gpu_ids()), log_dir
+        module,
+        config_args,
+        config.log.ranks_filter,
+        Wiring.from_env(),
+        len(get_physical_gpu_ids()),
+        log_dir,
+        config.stop_grace_s(),
     )
     os.execvp(command[0], command)
 

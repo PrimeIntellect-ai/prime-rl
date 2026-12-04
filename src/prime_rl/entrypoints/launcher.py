@@ -48,10 +48,9 @@ def write_slurm_script(config: SupervisedConfig) -> tuple[Path, Path]:
     if config.deployment.type == "multi_node":
         num_infer_nodes = config.deployment.num_infer_nodes if config.eval is not None else 0
         nodes = dict(num_train_nodes=config.deployment.num_train_nodes, num_infer_nodes=num_infer_nodes)
-    ckpt_dir = get_ckpt_dir(ckpt_output_dir(config.run_dir, config.ckpt)) if config.ckpt else None
     script = template.render(
         **common,
-        **node_agent_template_vars(bundle, sum(nodes.values()) or 1, ckpt_dir, config.slurm.cleanup_grace_period),
+        **node_agent_template_vars(bundle, sum(nodes.values()) or 1),
         **nodes,
         prl_run_id=os.environ["PRL_RUN_ID"],
     )

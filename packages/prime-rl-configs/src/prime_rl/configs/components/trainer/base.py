@@ -5,7 +5,7 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, default_output_dir
+from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, BaseConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
 from prime_rl.configs.blocks.model import TokenizerConfig
@@ -125,6 +125,10 @@ class TrainerRunConfig(BaseTrainerConfig):
 
     max_steps: int | None = None
     """Maximum number of training steps. If None, runs indefinitely."""
+
+    def stop_grace_s(self) -> int:
+        """A trainer that saves checkpoints may finish its checkpoint in flight before it exits."""
+        return self.ckpt.stop_grace_s if self.ckpt is not None else DEFAULT_STOP_GRACE_S
 
     @model_validator(mode="after")
     def dont_do_massive_traces(self):

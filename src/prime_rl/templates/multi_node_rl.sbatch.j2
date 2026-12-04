@@ -109,13 +109,14 @@ srun bash -s <<'CLEANUP_SH'
 CLEANUP_SH
 
 # Run RL: one node agent per node starts that node's processes from $CONFIG_DIR/launch.json.
-# --kill-on-bad-exit=1 propagates a non-zero exit on any node to all other tasks.
+# A failure on any node stops every node through the agents, not srun, so the trainer gets
+# its stop grace to finish a checkpoint.
 #
 # The body goes to bash on stdin through a quoted heredoc: srun broadcasts stdin to
 # every task, and the quoted delimiter passes the script through verbatim.
 #
 # The run owner registers the Prime run around the step and fails it when the
 # step fails; every component attaches through the $PRL_RUN_ID it exports.
-python -m prime_rl.entrypoints.run_owner rl $CONFIG_DIR/rl.json srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
+python -m prime_rl.entrypoints.run_owner rl $CONFIG_DIR/rl.json srun bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

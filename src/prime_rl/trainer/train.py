@@ -164,6 +164,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, model_files, resume=config.resume)
+    ckpt_manager.finish_on_sigterm()
 
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
     if config.resume is not None and config.resume.dir is None:

@@ -4,11 +4,13 @@ import gc
 import json
 import math
 import queue
+import signal
 import subprocess
 import sys
 import time
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -573,6 +575,9 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
+        self.busy = 0
+        """How many saves and waits are running; a stop signal waits for them."""
+        self.stop_signal: int | None = None
 
         # Only complete steps count toward keep_last: a step cut off mid-write before a resume must not displace one
         all_steps = [
@@ -798,6 +803,37 @@ class CheckpointManager:
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
 
+    def finish_on_sigterm(self) -> None:
+        """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write), then exit with
+        143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
+        signal.signal(signal.SIGTERM, self._on_stop_signal)
+
+    def _on_stop_signal(self, signum: int, frame: Any) -> None:
+        if self.busy:
+            # The save or wait that runs stops the process when it finishes
+            self.stop_signal = signum
+            return
+        self._stop(signum)
+
+    def _stop(self, signum: int) -> None:
+        if self.pending is not None:
+            self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
+            self.wait()
+        self.logger.warning(f"Stopping on signal {signum}")
+        raise SystemExit(128 + signum)
+
+    @contextmanager
+    def _finishing(self):
+        """Run a save or wait to its end, even when a stop signal arrives during it."""
+        self.busy += 1
+        try:
+            yield
+        finally:
+            self.busy -= 1
+        if not self.busy and self.stop_signal is not None:
+            signum, self.stop_signal = self.stop_signal, None
+            self._stop(signum)
+
     def save(
         self,
         step: int,
@@ -809,6 +845,17 @@ class CheckpointManager:
         """Save the full checkpoint state for a specified step. With ``async_save``, this returns once the state is
         staged (without optimizer offload, once staging started) and the write finishes in the background: call
         ``wait_for_staging`` before the next optimizer step and ``wait`` before relying on the checkpoint."""
+        with self._finishing():
+            self._save(step, model, optimizers, progress, dataloader)
+
+    def _save(
+        self,
+        step: int,
+        model: nn.Module,
+        optimizers: list[OptimizerLike],
+        progress: Progress,
+        dataloader: StatefulDataLoader | None,
+    ) -> None:
         # One save in flight: the previous write must finish before its host buffers are reused
         self.wait()
         start_time = time.perf_counter()
@@ -857,6 +904,10 @@ class CheckpointManager:
         """Block until the pending save is written to storage. Raises if the write failed."""
         if self.pending is None:
             return
+        with self._finishing():
+            self._wait()
+
+    def _wait(self) -> None:
         pending, self.pending = self.pending, None
         wait_start_time = time.perf_counter()
         # Raises the background writer's exception, so a failed write stops training instead of being lost

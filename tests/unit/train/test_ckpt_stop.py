@@ -1,0 +1,41 @@
+import signal
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from prime_rl.trainer.ckpt import CheckpointManager, PendingSave
+from prime_rl.utils.logger import get_logger
+
+
+def manager_writing(step: int, seconds: float) -> tuple[CheckpointManager, list[int]]:
+    """A checkpoint manager whose background write of ``step`` takes ``seconds``."""
+    manager = CheckpointManager.__new__(CheckpointManager)
+    manager.logger = get_logger()
+    manager.busy = 0
+    manager.stop_signal = None
+    registered: list[int] = []
+    manager._register = registered.append
+    write = ThreadPoolExecutor(1).submit(time.sleep, seconds)
+    manager.pending = PendingSave(step=step, staging=None, write=write, start_time=time.perf_counter())
+    return manager, registered
+
+
+def test_sigterm_finishes_the_checkpoint_in_flight_before_the_trainer_exits():
+    manager, registered = manager_writing(7, 1.0)
+    with pytest.raises(SystemExit) as exc:
+        manager._on_stop_signal(signal.SIGTERM, None)
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert registered == [7]
+
+
+def test_sigterm_during_a_save_stops_the_trainer_once_the_save_ends():
+    manager, registered = manager_writing(7, 1.0)
+    save_ended = False
+    with pytest.raises(SystemExit) as exc:
+        with manager._finishing():
+            manager._on_stop_signal(signal.SIGTERM, None)
+            save_ended = True
+    assert save_ended
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert registered == [7]

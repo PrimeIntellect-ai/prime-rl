@@ -105,8 +105,8 @@ srun bash -s <<'CLEANUP_SH'
 CLEANUP_SH
 
 # Run inference until the job ends or a process fails: one node agent per node starts
-# that node's processes from $CONFIG_DIR/launch.json. --kill-on-bad-exit=1 propagates a
-# non-zero exit on any node to all other tasks.
-srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
+# that node's processes from $CONFIG_DIR/launch.json. A failure on any node stops every
+# node through the agents.
+srun bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

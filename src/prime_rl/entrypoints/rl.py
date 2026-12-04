@@ -88,10 +88,9 @@ def write_slurm_script(config: RLConfig) -> tuple[Path, Path]:
         nodes = dict(
             num_train_nodes=config.deployment.num_train_nodes, num_infer_nodes=config.deployment.total_infer_nodes
         )
-    ckpt_dir = get_ckpt_dir(config.ckpt.output_dir or config.run_dir) if config.ckpt else None
     script = template.render(
         **common,
-        **node_agent_template_vars(bundle, sum(nodes.values()) or 1, ckpt_dir, config.slurm.cleanup_grace_period),
+        **node_agent_template_vars(bundle, sum(nodes.values()) or 1),
         **nodes,
         entrypoint="rl",
         prl_run_id=os.environ["PRL_RUN_ID"],

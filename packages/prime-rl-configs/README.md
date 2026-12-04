@@ -121,7 +121,8 @@ dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.jso
   "init": {"command": ["prepare-attempt", "rl"], "config": "rl.json"},
   "components": {
     "trainer": {"command": ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"],
-                "kind": "task", "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": [], "colocate_node": 0},
+                "kind": "task", "stop_grace_s": 3600, "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": [],
+                "colocate_node": 0},
     "engine": {"command": ["engine"], "kind": "service", "replicas": 1, "nodes": 1, "gpus_per_node": 8, ...},
     "router": {"command": ["router"], "kind": "service", "colocate": ["engine"], ...}
   }
@@ -141,7 +142,7 @@ A launcher runs a run in two steps, and adds no flag of its own:
 
 `replicas`, `nodes` and `gpus_per_node` size each component. `colocate` packs a component onto the nodes of other ones, to save nodes. A launcher that gives every component nodes of its own can ignore it: processes find each other through `PRL_HOSTS` either way.
 
-A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. Each process does its own startup (`prime_rl.utils.startup.start_component`): its env defaults and `env_vars`, its share of the admin token, its file limits. `prime_rl.entrypoints.node_agent` runs the steps for the local and SLURM launchers. The `version` of `launch.json` changes when its meaning changes.
+A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. To stop a process, send SIGTERM and give it `stop_grace_s` seconds before SIGKILL (on Kubernetes, `terminationGracePeriodSeconds`; for a pod with several components, the largest). The trainer uses its grace (`trainer.ckpt.stop_grace_s`, 3600 s) to finish the checkpoint it is writing; the other components get 60 s. The node agents of a run on several nodes stop each other through the shared run dir: the agent that sees the run fail writes its exit code to `configs/attempt_<n>/done/stop`. Each process does its own startup (`prime_rl.utils.startup.start_component`): its env defaults and `env_vars`, its share of the admin token, its file limits. `prime_rl.entrypoints.node_agent` runs the steps for the local and SLURM launchers. The `version` of `launch.json` changes when its meaning changes.
 
 A launcher gives each process only these environment variables:
 

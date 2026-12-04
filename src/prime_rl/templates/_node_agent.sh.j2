@@ -1,12 +1,11 @@
 {#- The body of the srun step of a multi-node job, on every node: the environment, then the node agent
     (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Each process
-    sets up its node itself. Included inside a quoted heredoc, so it needs no escaping. Requires jinja vars:
-    ckpt_dir, grace_period. -#}
+    sets up its node itself. Included inside a quoted heredoc, so it needs no escaping. -#}
     cd $PROJECT_DIR
     [ -f .env ] && source .env
     source .venv/bin/activate
 
-    # A non-zero exit of the agent on any node ends the step on every node (srun --kill-on-bad-exit=1).
+    # The agent that sees the run fail tells the agents of the other nodes through the shared run dir, and each
+    # one stops its processes within their stop grace. srun ends the step once every agent exited.
     exec python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node $SLURM_PROCID \
-        --hosts $(scontrol show hostnames "$SLURM_JOB_NODELIST"){% if ckpt_dir %} \
-        --ckpt-dir {{ ckpt_dir }} --grace-period {{ grace_period }}{% endif %}
+        --hosts $(scontrol show hostnames "$SLURM_JOB_NODELIST")

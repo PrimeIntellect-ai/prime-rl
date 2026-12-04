@@ -12,13 +12,13 @@ from pathlib import Path
 import pytest
 
 from prime_rl.components.torchrun import torchrun_command
-from prime_rl.configs.base import LAUNCH_FILE, AdminTokenUse, dump_launch
+from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, LAUNCH_FILE, AdminTokenUse, dump_launch
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.entrypoints import node_agent as node_agent_module
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
-from prime_rl.entrypoints.node_agent import LaunchComponent, NodeAgent, local_agent, node_map
+from prime_rl.entrypoints.node_agent import STOP_FILE, LaunchComponent, NodeAgent, local_agent, node_map
 from prime_rl.utils import startup
 from prime_rl.utils.admin_token import admin_token_digest
 from prime_rl.utils.startup import common_env, pin_attempt, scope_admin_token, start_component
@@ -85,7 +85,10 @@ def test_a_failing_or_finished_service_fails_the_run_and_stops_every_process(
         assert agent.failed()
         survivors = list(agent.running.values())
     assert all(process.poll() is not None for process in survivors)
-    assert not (tmp_path / "configs" / "attempt_1" / "done").exists()
+    # No task is done, and the other nodes learn the exit code from the stop marker.
+    done = tmp_path / "configs" / "attempt_1" / "done"
+    assert [path.name for path in done.iterdir()] == [STOP_FILE]
+    assert (done / STOP_FILE).read_text() == str(exit_code)
 
 
 def test_a_run_waits_for_the_tasks_of_other_nodes(tmp_path):
@@ -177,15 +180,48 @@ def test_services_take_the_first_nodes_and_colocated_components_share_them():
         node_map(components, 4)
 
 
-def test_a_failing_run_waits_for_an_in_flight_checkpoint(tmp_path):
-    """The agent waits until the newest trainer checkpoint has its DCP metadata, up to the grace period."""
-    ckpt = tmp_path / "ckpt"
-    (ckpt / "step_10" / "trainer").mkdir(parents=True)
-    (ckpt / "step_10" / "trainer" / ".metadata").touch()
-    (ckpt / "step_20" / "trainer").mkdir(parents=True)
-    assert node_agent_module.latest_checkpoint_in_flight(ckpt)
-    (ckpt / "step_20" / "trainer" / ".metadata").touch()
-    assert not node_agent_module.latest_checkpoint_in_flight(ckpt)
+# Exits 0 a second after SIGTERM, and marks that it got to.
+TRAP_SIGTERM = (
+    "import pathlib, signal, sys, time; out = pathlib.Path(sys.argv[-1]).with_suffix('.stopped');"
+    " signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1), out.touch(), sys.exit(0)));"
+    " pathlib.Path(sys.argv[-1]).with_suffix('.ready').touch(); time.sleep(60)"
+)
+
+
+@pytest.mark.parametrize(("grace", "stopped"), [(10, True), (0, False)])
+def test_the_agent_gives_each_process_its_stop_grace_before_it_kills_it(tmp_path, grace, stopped):
+    config_dir = launch(tmp_path, {"engine": python(TRAP_SIGTERM, kind="service", stop_grace_s=grace)})
+    with local_agent(config_dir, {"PATH": os.environ["PATH"]}):
+        deadline = time.monotonic() + 30
+        while not (config_dir / "engine.ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+    assert (config_dir / "engine.stopped").exists() == stopped
+
+
+def test_a_failure_on_one_node_stops_the_agents_of_the_others(tmp_path):
+    """Node 0's engine fails; node 1's agent learns it from the shared attempt dir, not from its own processes."""
+    components = {"engine": python("import sys; sys.exit(3)", kind="service"), "trainer": python(SLEEP)}
+    path = launch(tmp_path, components) / LAUNCH_FILE
+    with NodeAgent(path, 1, ["n0", "n1"]) as trainer_node:
+        trainer_node.start()
+        with NodeAgent(path, 0, ["n0", "n1"]) as engine_node:
+            engine_node.start()
+            assert engine_node.wait() == 3
+        start = time.monotonic()
+        assert trainer_node.wait() == 3
+        assert time.monotonic() - start < 5
+
+
+def test_launch_json_gives_the_trainer_its_checkpoint_grace():
+    def grace(config) -> dict[str, int]:
+        launch = json.loads(dump_launch(config)[LAUNCH_FILE])
+        return {key: component["stop_grace_s"] for key, component in launch["components"].items()}
+
+    assert set(grace(rl_config()).values()) == {DEFAULT_STOP_GRACE_S}
+    with_ckpt = grace(rl_config(ckpt={}, trainer={"ckpt": {"stop_grace_s": 900}}))
+    assert with_ckpt.pop("trainer") == 900
+    assert set(with_ckpt.values()) == {DEFAULT_STOP_GRACE_S}
+    assert grace(SFTConfig(ckpt={}))["trainer"] == 3600
 
 
 def test_prepare_attempt_allocates_a_new_attempt_from_the_bundle_on_each_start(tmp_path, monkeypatch):
@@ -385,16 +421,18 @@ def test_a_process_sets_its_env_defaults_under_its_config_env_vars(monkeypatch):
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):
     args = ["@", "trainer.json"]
-    single = torchrun_command("m", args, [0, 8], Wiring(), 2, tmp_path)
+    single = torchrun_command("m", args, [0, 8], Wiring(), 2, tmp_path, 900)
     assert "--nnodes=1" in single and "--nproc-per-node=2" in single
     assert next(arg for arg in single if arg.startswith("--rdzv-endpoint=")).startswith("--rdzv-endpoint=localhost:")
     assert single[-3:] == ["m", *args]
 
     monkeypatch.setenv("PRL_RUN_ID", "run-1")
     wiring = Wiring({"trainer": ["n2", "n3"]}, "trainer", 1)
-    multi = torchrun_command("m", args, [0, 8], wiring, 8, tmp_path)
+    multi = torchrun_command("m", args, [0, 8], wiring, 8, tmp_path, 900)
     assert {"--nnodes=2", "--node-rank=1", "--rdzv-endpoint=n2:29500", "--rdzv-id=run-1"} <= set(multi)
     assert "--local-ranks-filter=0,8" in multi
+    # torchrun kills the ranks before the launcher's grace for torchrun ends.
+    assert "--shutdown-timeout=885" in single and "--shutdown-timeout=885" in multi
 
 
 def test_an_agent_restores_the_sigterm_handler_of_its_launcher(tmp_path):

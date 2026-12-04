@@ -30,6 +30,11 @@ class TrainerCheckpointSection(BaseConfig):
     """Start the optimizer state fresh: new moments and Muon step counts. Loads none of the checkpoint's param
     groups, so it has no hyperparameters to compare and logs no mismatch warning."""
 
+    stop_grace_s: int = Field(3600, ge=30)
+    """Seconds the trainer may take to stop after SIGTERM. It first finishes the checkpoint it is writing, so a
+    failing or cancelled run keeps its newest checkpoint. Launchers kill it after this time; a Kubernetes launcher
+    sets ``terminationGracePeriodSeconds`` from it."""
+
     async_save: bool = False
     """Write checkpoints in the background. A save copies this rank's model and optimizer state into pinned host
     buffers and returns; a background thread writes the copy while training continues. The buffers are kept for

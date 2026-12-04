@@ -51,6 +51,10 @@ class ComponentConfig(BaseConfig):
     def admin_token_use(self) -> AdminTokenUse:
         return AdminTokenUse()
 
+    def stop_grace_s(self) -> int:
+        """Seconds the process may take to exit after SIGTERM, before a launcher kills it."""
+        return DEFAULT_STOP_GRACE_S
+
 
 class Placement(BaseConfig):
     """Where a launcher runs one component: ``replicas`` copies, each on ``nodes`` nodes with ``gpus_per_node`` GPUs
@@ -137,12 +141,14 @@ def dump_components(config: "EntrypointConfig") -> dict[str, dict]:
 
 LAUNCH_VERSION = 1
 LAUNCH_FILE = "launch.json"
+DEFAULT_STOP_GRACE_S = 60
 
 
 def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     """Every file a launcher needs to start the run of ``config``, by path.
 
-    - ``launch.json``: how to start each component (see ``ComponentConfig.command`` and ``kind``) and where
+    - ``launch.json``: how to start and stop each component (see ``ComponentConfig.command``, ``kind`` and
+      ``stop_grace_s``) and where
       (``Placement``), the admin-token variables, and the init step to run once before them.
     - ``<key>.json``: the config of each component of ``config.components()``.
     - ``<entrypoint>.json``: the resolved entrypoint config, which the init step reads.
@@ -159,7 +165,12 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
         "admin_token_vars": list(token_vars),
         "init": {"command": ["prepare-attempt", name], "config": f"{name}.json"},
         "components": {
-            key: {"command": type(component).command, "kind": type(component).kind, **placement[key].model_dump()}
+            key: {
+                "command": type(component).command,
+                "kind": type(component).kind,
+                "stop_grace_s": component.stop_grace_s(),
+                **placement[key].model_dump(),
+            }
             for key, component in components.items()
         },
     }

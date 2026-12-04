@@ -50,5 +50,4 @@ uv sync {{ sync_args }}
 # The run owner registers the Prime run around the node agent and fails it when the agent fails; every component
 # attaches through the $PRL_RUN_ID it exports.
 exec python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json \
-    python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node 0 --hosts localhost{% if ckpt_dir %} \
-    --ckpt-dir {{ ckpt_dir }} --grace-period {{ grace_period }}{% endif %}
+    python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node 0 --hosts localhost
