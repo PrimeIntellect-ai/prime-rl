@@ -287,7 +287,7 @@ def _gdn_fwd(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     q, q_rstd = l2norm_fwd(q)
     k, k_rstd = l2norm_fwd(k)
-    g_cumsum, o, A, _, h0, *_ = chunk_gated_delta_rule_fwd(
+    g_cumsum, o, A, _final_state, h0, _g_input, _h, _w, _v_new = chunk_gated_delta_rule_fwd(
         q=q,
         k=k,
         v=v,
