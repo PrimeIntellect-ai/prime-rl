@@ -105,8 +105,9 @@ class VllmConfig(BaseConfig):
     lora_target_modules: list[str] | None = None
     """LoRA target modules (None = vLLM's default)."""
 
-    enable_expert_parallel: bool | None = None
-    """Enable expert parallelism for MoE models. None turns it on for a disaggregated deployment only."""
+    enable_expert_parallel: bool = False
+    """Enable expert parallelism for MoE models. On multi-node and disaggregated deployments, it also puts each
+    engine's per-rank servers in one external-LB data parallel group; without it they run as independent engines."""
 
     enable_eplb: bool = False
     """Enable expert parallel load balancer (EPLB)."""

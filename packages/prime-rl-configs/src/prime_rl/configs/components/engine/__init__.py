@@ -95,17 +95,6 @@ class EngineSection(BaseConfig):
         set_engine_layout(self.vllm, engine_layout(self.vllm, gpus_per_node, nodes, pin_local))
 
     @property
-    def expert_parallel_default(self) -> bool:
-        """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
-        return False
-
-    @model_validator(mode="after")
-    def auto_setup_expert_parallel(self):
-        if self.vllm.enable_expert_parallel is None:
-            self.vllm.enable_expert_parallel = self.expert_parallel_default
-        return self
-
-    @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` when the config has no roles."""
         return {"all": self.kv_cache_offload}

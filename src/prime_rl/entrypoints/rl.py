@@ -303,6 +303,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             prefill_port=infer_deploy.prefill_port,
             decode_port=infer_deploy.decode_port,
             inference_tp=config.inference.vllm.tensor_parallel_size,
+            inference_enable_expert_parallel=config.inference.vllm.enable_expert_parallel,
             inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
             trainer_env_vars=trainer_env_vars,
             orchestrator_env_vars=orchestrator_env_vars,

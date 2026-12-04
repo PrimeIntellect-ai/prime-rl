@@ -81,6 +81,7 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             decode_port=config.deployment.decode_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
             nixl_nic_affinity=config.deployment.nixl_nic_affinity,
+            enable_expert_parallel=config.vllm.enable_expert_parallel,
         )
     elif is_multi_node:
         template_vars.update(
