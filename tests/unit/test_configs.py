@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -1098,6 +1099,15 @@ def test_rl_warns_about_servers_it_does_not_start():
     source = {"env": {"taskset": {"id": "reverse-text"}}, "algo": {"type": "opd", "teacher": teacher}}
     with pytest.warns(UserWarning, match=r"does not start frozen models.*teacher \(http://teacher:9000/v1\)"):
         rl_config(inference={}, orchestrator={"train": {"source": [source]}})
+    trainer_only = {"type": "multi_node", "num_train_nodes": 1}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rl_config(
+            deployment=trainer_only,
+            slurm={},
+            trainer={"data": {"fake": {}}},
+            orchestrator={"train": {"source": [source]}},
+        )
 
 
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():

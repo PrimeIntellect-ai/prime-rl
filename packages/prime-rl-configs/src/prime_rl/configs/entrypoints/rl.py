@@ -511,12 +511,17 @@ class RLConfig(EntrypointConfig):
             return None
         return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
 
+    @property
+    def launches_orchestrator(self) -> bool:
+        """A multi-node run without inference nodes trains only: it starts no orchestrator."""
+        return not (self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0)
+
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
-        if self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0:
+        if not self.launches_orchestrator:
             return components
         components["orchestrator"] = self.orchestrator_config()
         components.update(self.engine_configs())
@@ -807,7 +812,7 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_policy_without_inference(self):
-        if self.inference is None:
+        if self.inference is None and self.launches_orchestrator:
             warnings.warn(
                 "No [inference] block is configured, so the launcher does not start the policy inference server. "
                 "Every algorithm needs one for evals and weight updates: make sure one serves "
@@ -819,6 +824,8 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_frozen_models_are_external(self):
+        if not self.launches_orchestrator:
+            return self
         endpoints = [
             f"{teacher.name} ({teacher.base_url})"
             for source in self.orchestrator.train.source
