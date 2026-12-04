@@ -100,24 +100,25 @@ def _remote_checkpoint_status(
     progress: dict | None,
     remote_dir: str | None,
 ) -> CheckpointStatus:
-    if step in committed:
-        url = f"{remote_dir.rstrip('/')}/step_{step}/" if remote_dir else None
+    is_committed = step in committed
+    url = f"{remote_dir.rstrip('/')}/step_{step}/" if is_committed and remote_dir else None
+    direction = progress.get("direction") if progress is not None and progress.get("step") == step else None
+    if direction == "download" or (direction == "upload" and not is_committed):
+        return CheckpointStatus(
+            step=step,
+            complete=is_committed,
+            phase="downloading" if direction == "download" else "uploading",
+            storage_url=url,
+            transfer=TransferProgress(
+                direction=direction,
+                bytes_transferred=int(progress.get("bytes_transferred", 0)),
+                bytes_total=int(progress.get("bytes_total", 0)),
+                rate_bytes_per_sec=int(progress.get("rate_bytes_per_sec", 0)),
+                eta_seconds=progress.get("eta_seconds"),
+            ),
+        )
+    if is_committed:
         return CheckpointStatus(step=step, complete=True, phase="ready", storage_url=url)
-    if progress is not None and progress.get("step") == step:
-        direction = progress.get("direction")
-        if direction in ("upload", "download"):
-            return CheckpointStatus(
-                step=step,
-                complete=False,
-                phase="uploading" if direction == "upload" else "downloading",
-                transfer=TransferProgress(
-                    direction=direction,
-                    bytes_transferred=int(progress.get("bytes_transferred", 0)),
-                    bytes_total=int(progress.get("bytes_total", 0)),
-                    rate_bytes_per_sec=int(progress.get("rate_bytes_per_sec", 0)),
-                    eta_seconds=progress.get("eta_seconds"),
-                ),
-            )
     if (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists():
         return CheckpointStatus(step=step, complete=False, phase="uploading")
     return CheckpointStatus(step=step, complete=False, phase="saving")
