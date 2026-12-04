@@ -145,7 +145,6 @@ export WEIGHT_BROADCAST_HOST="$MASTER_ADDR"
 export WEIGHT_BROADCAST_HOST="{{ modelexpress_host }}"
 {% endif -%}
 export MODEL_EXPRESS_PORT={{ modelexpress_port }}
-export MODEL_EXPRESS_VALKEY_PORT={{ modelexpress_valkey_port }}
 echo "WEIGHT_BROADCAST_HOST=${WEIGHT_BROADCAST_HOST}"
 echo "MODEL_EXPRESS_PORT=${MODEL_EXPRESS_PORT}"
 {% endif %}

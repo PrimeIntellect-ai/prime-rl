@@ -1198,7 +1198,9 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
 
     host = "$MASTER_ADDR" if launch else "mx-host"
     assert f'export WEIGHT_BROADCAST_HOST="{host}"' in script
-    assert ('"$MX_BIN/modelexpress-server"' in script) == launch
+    # The job starts the server from the config the launcher writes, only when it launches one.
+    assert ('@ "$CONFIG_DIR/modelexpress-server.json"' in script) == launch
+    assert ("modelexpress-server" in config.components()) == launch
     # The trainer and the online evals both reach the server through its host.
     assert script.count("--weight-broadcast.host $WEIGHT_BROADCAST_HOST") == 2
 
