@@ -4,17 +4,19 @@ import sys
 from pathlib import Path
 
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
-from prime_rl.configs.components.orchestrator.sources import OnlineEvalSourceConfig
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
-from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
-from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
+from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
+    component_config_entries,
+    component_config_path,
     env_worker_pool_command,
+    env_worker_pool_names,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -36,21 +38,6 @@ from prime_rl.utils.process import (
     torchrun_cmd,
 )
 
-TRAINER_CONFIG = "trainer.json"
-ENGINE_CONFIG = "engine.json"
-ROUTER_CONFIG = "router.json"
-ONLINE_EVAL_CONFIG = "online-eval.json"
-
-ENVS_DIR = "envs"
-
-
-def eval_env_worker_pools(config: SupervisedConfig) -> list[OnlineEvalSourceConfig]:
-    """Every launcher-managed eval source. A source with ``serve.address`` set is
-    externally managed — the launcher neither writes its config nor spawns a server for it."""
-    if config.eval is None:
-        return []
-    return [source for source in config.eval.source if source.serve.address is None]
-
 
 def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
     """The online evals call the engines' admin routes, so they get the token; the inference
@@ -68,26 +55,13 @@ def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
     )
 
 
-def config_components(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> list[tuple[str, Path | str]]:
-    """The resolved configs ``write_configs`` leaves in ``config_dir``."""
-    components: list[tuple[str, Path | str]] = [
-        (entrypoint, config_dir / f"{entrypoint}.json"),
-        ("Trainer", config_dir / TRAINER_CONFIG),
-    ]
-    if config.eval is not None:
-        if config.inference is not None:
-            components.append(("Engine", config_dir / ENGINE_CONFIG))
-            components.append(("Router", config_dir / ROUTER_CONFIG))
-        components.append(("Eval", config_dir / ONLINE_EVAL_CONFIG))
-        if eval_env_worker_pools(config):
-            components.append(("Envs", f"{config_dir}/{ENVS_DIR}/eval/*.json"))
-    return components
-
-
-def write_configs(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> None:
-    """Write the resolved entrypoint config and the config of every component it launches."""
+def write_configs(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> list[str]:
+    """Write the resolved entrypoint config and the config of every component it launches. Return the component
+    keys."""
     write_config(config_dir / f"{entrypoint}.json", config)
-    write_component_configs(config_dir, config.components())
+    components = config.components()
+    write_component_configs(config_dir, components)
+    return list(components)
 
 
 def write_slurm_script(
@@ -150,7 +124,7 @@ def write_slurm_script(
                     "LOGURU_FORCE_COLORS": "1",
                     **config.env_vars,
                 },
-                "eval_env_names": [source.resolved_name for source in eval_env_worker_pools(config)],
+                "eval_env_names": env_worker_pool_names(config.components(), "eval"),
             }
         script = template.render(
             **config.slurm.template_vars,
@@ -202,21 +176,20 @@ def launch_slurm(config: SupervisedConfig, entrypoint: str):
     if config.deployment.type == "multi_node":
         # The job's run owner registers the Prime run with the entrypoint config; the processes run the
         # component configs.
-        write_configs(config, config_dir, entrypoint)
-        trainer_config_path = config_dir / TRAINER_CONFIG
+        keys = write_configs(config, config_dir, entrypoint)
+        trainer_config_path = component_config_path(config_dir, "trainer")
+        components = [(entrypoint, config_path), *component_config_entries(config_dir, keys)]
     else:
         # The job runs this config locally: `<entrypoint> @ <entrypoint>.json --slurm None`.
         write_config(config_path, config)
         trainer_config_path = config_path
+        keys = list(config.components())
+        components = [(entrypoint, config_path)]
 
     # Trainer and online-eval processes log to a single shared W&B run.
     wandb_shared = online_eval and config.monitors.wandb is not None
 
     launcher_dir = get_launcher_dir(config.run_dir)
-    if config.deployment.type == "multi_node":
-        components = config_components(config, config_dir, entrypoint)
-    else:
-        components = [(entrypoint, config_path)]
     logger.info(f"Configs:\n{format_config_message(config_dir, entrypoint, components)}")
     script_path = launcher_dir / f"{entrypoint}.sbatch"
     write_slurm_script(
@@ -238,7 +211,7 @@ def launch_slurm(config: SupervisedConfig, entrypoint: str):
         num_train_nodes=num_nodes,
         eval=online_eval,
         inference=online_eval,
-        env_names={"eval": [source.resolved_name for source in eval_env_worker_pools(config)]} if online_eval else None,
+        env_names={"eval": env_worker_pool_names(keys, "eval")} if online_eval else None,
         num_infer_nodes=config.deployment.num_infer_nodes if online_eval else 0,
     )
 
@@ -261,10 +234,9 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
     logger.info(f"Starting {entrypoint} run")
     config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
     write_launch_artifacts(config_dir, entrypoint)
-    write_configs(config, config_dir, entrypoint)
-    logger.info(
-        f"Configs:\n{format_config_message(config_dir, entrypoint, config_components(config, config_dir, entrypoint))}"
-    )
+    keys = write_configs(config, config_dir, entrypoint)
+    components = [(entrypoint, config_dir / f"{entrypoint}.json"), *component_config_entries(config_dir, keys)]
+    logger.info(f"Configs:\n{format_config_message(config_dir, entrypoint, components)}")
 
     if config.dry_run:
         logger.success("Dry run complete. To start the run locally, remove --dry-run from your command.")
@@ -276,7 +248,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             trainer=True,
             eval=config.eval is not None,
             inference=config.inference is not None,
-            env_names={"eval": [source.resolved_name for source in eval_env_worker_pools(config)]},
+            env_names={"eval": env_worker_pool_names(keys, "eval")},
         )
     )
     dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
@@ -311,20 +283,26 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
         modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
             logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
-            start_modelexpress(processes, modelexpress.port, log_dir, base_env)
+            launch_modelexpress_server(
+                processes,
+                component_config_path(config_dir, "modelexpress-server"),
+                modelexpress.port,
+                log_dir,
+                base_env,
+            )
 
         # Optionally, start the inference server for online evals
         if config.inference is not None:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
             processes.start(
                 "router",
-                ["router", "@", (config_dir / ROUTER_CONFIG).as_posix()],
+                ["router", "@", component_config_path(config_dir, "router").as_posix()],
                 env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
                 log_path=log_dir / "router.log",
             )
             processes.start(
                 "inference",
-                ["engine", "@", (config_dir / ENGINE_CONFIG).as_posix()],
+                ["engine", "@", component_config_path(config_dir, "engine").as_posix()],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -339,21 +317,26 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
 
         # Start one env worker pool per eval source. The online-eval process waits for each
         # server's published address and polls until it answers.
-        for source in eval_env_worker_pools(config):
-            name = source.resolved_name
+        for name in env_worker_pool_names(keys, "eval"):
             logger.info(f"Starting {name} env worker pool")
             processes.start(
                 f"env/eval/{name}",
                 env_worker_pool_command(config_dir, "eval", name),
                 env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
-                log_path=log_dir / ENVS_DIR / "eval" / f"{name}.log",
+                log_path=log_dir / "envs" / "eval" / f"{name}.log",
             )
 
         if config.eval is not None:
             logger.info("Starting online evals")
             processes.start(
                 "online-eval",
-                [sys.executable, "-m", "prime_rl.eval.online", "@", (config_dir / ONLINE_EVAL_CONFIG).as_posix()],
+                [
+                    sys.executable,
+                    "-m",
+                    "prime_rl.eval.online",
+                    "@",
+                    component_config_path(config_dir, "online-eval").as_posix(),
+                ],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
@@ -389,7 +372,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             "trainer",
             torchrun_cmd(
                 f"prime_rl.trainer.{entrypoint}.train",
-                config_dir / TRAINER_CONFIG,
+                component_config_path(config_dir, "trainer"),
                 config.deployment.num_train_gpus,
                 log_dir,
                 config.log.ranks_filter,

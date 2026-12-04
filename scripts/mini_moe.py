@@ -9,6 +9,9 @@ Usage:
 
     # Verify only (on an existing checkpoint)
     uv run python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe --verify-only
+
+    # Architectures without an HF class run the model's code from the Hub
+    uv run python scripts/mini_moe.py --arch minimax_m2 --output-dir ./mini-minimax --trust-remote-code
 """
 
 import argparse
@@ -37,7 +40,7 @@ setup_logger("info")
 
 def _qwen3_5_moe_vlm_config():
     """Build a tiny composite VLM config for Qwen3.5 MoE."""
-    config = AutoConfig.from_pretrained("Qwen/Qwen3.5-35B-A3B", trust_remote_code=True, attn_implementation="sdpa")
+    config = AutoConfig.from_pretrained("Qwen/Qwen3.5-35B-A3B", attn_implementation="sdpa")
     config.use_cache = False
 
     tc = config.text_config
@@ -128,7 +131,7 @@ ARCH_PRESETS = {
             qk_norm_type="per_layer",
             auto_map={"AutoModelForCausalLM": "MiniMaxAI/MiniMax-M2.1--modeling_minimax_m2.MiniMaxM2ForCausalLM"},
         ),
-        "hf_model_class": None,  # uses AutoModelForCausalLM with trust_remote_code
+        "hf_model_class": None,  # uses AutoModelForCausalLM with the model's remote code (--trust-remote-code)
         "prime_model_class": PrimeRLMiniMaxM2ForCausalLM,
         "tokenizer_source": "MiniMaxAI/MiniMax-M2.1",
     },
@@ -195,20 +198,20 @@ ARCH_PRESETS = {
 }
 
 
-def _create_hf_model(preset, config):
+def _create_hf_model(preset, config, trust_remote_code: bool):
     """Create an HF model from a preset and config."""
     hf_cls = preset["hf_model_class"]
     if hf_cls is not None:
         return hf_cls(config)
-    return AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+    return AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
 
 
-def _load_hf_model(preset, model_dir, config):
+def _load_hf_model(preset, model_dir, config, trust_remote_code: bool):
     """Load an HF model from a preset and directory."""
     hf_cls = preset["hf_model_class"]
     if hf_cls is not None:
         return hf_cls.from_pretrained(str(model_dir), config=config)
-    return AutoModelForCausalLM.from_pretrained(str(model_dir), config=config, trust_remote_code=True)
+    return AutoModelForCausalLM.from_pretrained(str(model_dir), config=config, trust_remote_code=trust_remote_code)
 
 
 def _build_config(preset):
@@ -218,7 +221,7 @@ def _build_config(preset):
     return preset["config_class"](**preset["config_kwargs"])
 
 
-def create(arch: str, output_dir: Path) -> None:
+def create(arch: str, output_dir: Path, trust_remote_code: bool) -> None:
     preset = ARCH_PRESETS[arch]
     config = _build_config(preset)
 
@@ -227,13 +230,13 @@ def create(arch: str, output_dir: Path) -> None:
     print(f"  hidden_size={text_config.hidden_size}, layers={text_config.num_hidden_layers}")
 
     with torch.device("cpu"):
-        model = _create_hf_model(preset, config)
+        model = _create_hf_model(preset, config, trust_remote_code)
 
     param_count = sum(p.numel() for p in model.parameters())
     print(f"  Parameters: {param_count / 1e6:.1f}M")
 
     print(f"  Copying tokenizer from {preset['tokenizer_source']}...")
-    tokenizer = AutoTokenizer.from_pretrained(preset["tokenizer_source"], trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(preset["tokenizer_source"], trust_remote_code=trust_remote_code)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output_dir)
@@ -241,12 +244,11 @@ def create(arch: str, output_dir: Path) -> None:
     print(f"  Saved to {output_dir}")
 
 
-def verify(arch: str, model_dir: Path) -> None:
+def verify(arch: str, model_dir: Path, trust_remote_code: bool) -> None:
     preset = ARCH_PRESETS[arch]
     is_vlm = preset.get("is_vlm", False)
     print(f"Verifying HF <-> PrimeRL roundtrip for {model_dir}...")
 
-    trust_remote_code = preset["hf_model_class"] is None
     config = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=trust_remote_code)
     config._attn_implementation = "sdpa"
     if hasattr(config, "text_config"):
@@ -255,7 +257,7 @@ def verify(arch: str, model_dir: Path) -> None:
     text_config = getattr(config, "text_config", config)
     vocab_size = text_config.vocab_size
 
-    hf_model = _load_hf_model(preset, model_dir, config).to(device="cuda", dtype=torch.float32)
+    hf_model = _load_hf_model(preset, model_dir, config, trust_remote_code).to(device="cuda", dtype=torch.float32)
     with torch.device("cuda"), default_dtype(torch.float32):
         prime_model = preset["prime_model_class"]._from_config(config)
 
@@ -307,12 +309,17 @@ def main():
     parser.add_argument("--arch", choices=list(ARCH_PRESETS.keys()), required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--verify-only", action="store_true", help="Skip creation, only verify an existing model")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Run the model's code from the Hub, for architectures without an HF class (minimax_m2, laguna)",
+    )
     args = parser.parse_args()
 
     if not args.verify_only:
-        create(args.arch, args.output_dir)
+        create(args.arch, args.output_dir, args.trust_remote_code)
 
-    verify(args.arch, args.output_dir)
+    verify(args.arch, args.output_dir, args.trust_remote_code)
 
 
 if __name__ == "__main__":

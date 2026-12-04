@@ -379,7 +379,6 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33 never loads Laguna's mlp.experts.e_score_correction_bias, so it routes without it",
     ),
     Case(
         "minimax_m2",
@@ -397,7 +396,6 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33's layerwise reload reads __name__ of MiniMax-M2's functools.partial QK-norm weight loaders",
     ),
     Case(
         "deepseek_v4",

@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -1080,6 +1081,35 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.orchestrator_config().model.client.admin_base_url == ["http://localhost:8101/v1"]
 
 
+def test_single_node_orchestrator_must_send_to_the_inference_server_port():
+    with pytest.raises(ValidationError, match=r"base_url port \(8002\) does not match inference.server.port \(8001\)"):
+        rl_config(
+            inference={"server": {"port": 8001}},
+            orchestrator={"model": {"client": {"base_url": "http://localhost:8002/v1"}}},
+        )
+    rl_config(
+        inference={"server": {"port": 8001}}, orchestrator={"model": {"client": {"base_url": "http://x:8001/v1"}}}
+    )
+
+
+def test_rl_warns_about_servers_it_does_not_start():
+    with pytest.warns(UserWarning, match="does not start the policy inference server"):
+        rl_config()
+    teacher = {"name": "teacher", "base_url": "http://teacher:9000/v1"}
+    source = {"env": {"taskset": {"id": "reverse-text"}}, "algo": {"type": "opd", "teacher": teacher}}
+    with pytest.warns(UserWarning, match=r"does not start frozen models.*teacher \(http://teacher:9000/v1\)"):
+        rl_config(inference={}, orchestrator={"train": {"source": [source]}})
+    trainer_only = {"type": "multi_node", "num_train_nodes": 1}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rl_config(
+            deployment=trainer_only,
+            slurm={},
+            trainer={"data": {"fake": {}}},
+            orchestrator={"train": {"source": [source]}},
+        )
+
+
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
     from prime_rl.entrypoints.rl import admin_token_uses
     from prime_rl.utils.admin_token import admin_token_digest
@@ -1198,7 +1228,9 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
 
     host = "$MASTER_ADDR" if launch else "mx-host"
     assert f'export WEIGHT_BROADCAST_HOST="{host}"' in script
-    assert ('"$MX_BIN/modelexpress-server"' in script) == launch
+    # The job starts the server from the config the launcher writes, only when it launches one.
+    assert ('@ "$CONFIG_DIR/modelexpress-server.json"' in script) == launch
+    assert ("modelexpress-server" in config.components()) == launch
     # The trainer and the online evals both reach the server through its host.
     assert script.count("--weight-broadcast.host $WEIGHT_BROADCAST_HOST") == 2
 
@@ -1825,7 +1857,7 @@ def test_pd_role_engines_bake_in_their_role_vllm_and_env():
     config = InferenceConfig(
         deployment=deployment,
         slurm={},
-        vllm={"tensor_parallel_size": 1},
+        vllm={"tensor_parallel_size": 1, "enable_expert_parallel": True},
         env_vars={"COMMON_VAR": "1"},
     )
 
@@ -2335,17 +2367,24 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs
-    from prime_rl.utils.pathing import env_worker_pool_command
+    from prime_rl.utils.pathing import component_config_entries, env_worker_pool_command, env_worker_pool_names
 
     config = _rl_config_with_env_sources(tmp_path)
     cfg_dir = tmp_path / "configs"
-    write_configs(config, cfg_dir)
+    keys = write_configs(config, cfg_dir)
 
     components = dump_components(config)
+    assert keys == list(components)
     # The externally served source gets no pool.
     assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
+    # The configs listing points at every written file: one entry per component, the pools under one glob.
+    entries = component_config_entries(cfg_dir, keys)
+    assert ("envs", f"{cfg_dir}/envs/*/*.json") in entries
+    files = [path.relative_to(cfg_dir).as_posix() for _, path in entries if isinstance(path, Path)]
+    assert sorted(files) == sorted(f"{key}.json" for key in components)
     # The pool publishes its address next to its config, which the orchestrator reads from the same attempt.
     assert env_worker_pool_command(cfg_dir, "train", "harbor")[-2:] == [
         "--address-file",
@@ -2673,7 +2712,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer"},
+            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar"},
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),

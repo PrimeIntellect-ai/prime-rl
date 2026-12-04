@@ -1,8 +1,6 @@
 import os
-import signal
 import subprocess
 from pathlib import Path
-from threading import Event, Thread
 
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
@@ -12,6 +10,9 @@ from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
+    component_config_entries,
+    component_config_path,
+    format_config_message,
     format_log_message,
     get_launcher_dir,
     get_launcher_log_dir,
@@ -23,13 +24,11 @@ from prime_rl.utils.pathing import (
 from prime_rl.utils.process import (
     DEFAULT_COMMON_ENV_VARS,
     DEFAULT_INFERENCE_ENV_VARS,
-    cleanup_processes,
+    companion,
     set_proc_title,
 )
 
 INFERENCE_CONFIG = "inference.json"
-ENGINE_CONFIG = "engine.json"
-ROUTER_CONFIG = "router.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
@@ -63,7 +62,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         dp_per_node=dp_per_node,
         num_nodes=getattr(config.deployment, "num_nodes", 1),
         port=config.server.port,
-        router=config.router,
         router_port=config.server.port,
         is_disaggregated=is_disaggregated,
         mooncake_offloads=mooncake_offloads(config),
@@ -79,20 +77,17 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             num_decode_nodes=config.deployment.num_decode_nodes,
             prefill_nodes_per_replica=config.deployment.prefill_nodes_per_replica,
             decode_nodes_per_replica=config.deployment.decode_nodes_per_replica,
-            num_prefill_replicas=config.deployment.num_prefill_replicas,
-            num_decode_replicas=config.deployment.num_decode_replicas,
             prefill_port=config.deployment.prefill_port,
             decode_port=config.deployment.decode_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
-            use_deep_gemm=config.use_deep_gemm,
             nixl_nic_affinity=config.deployment.nixl_nic_affinity,
+            enable_expert_parallel=config.vllm.enable_expert_parallel,
         )
     elif is_multi_node:
         template_vars.update(
             backend_port=config.backend_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
             enable_expert_parallel=config.vllm.enable_expert_parallel,
-            infer_nodes_per_replica=config.deployment.num_nodes,
         )
 
     script = template.render(**template_vars)
@@ -111,11 +106,16 @@ def inference_slurm(config: InferenceConfig):
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     write_launch_artifacts(config_dir, "inference")
     write_config(config_dir / INFERENCE_CONFIG, config)
-    write_component_configs(config_dir, config.components())
-    logger.info(f"Wrote configs to {config_dir}")
+    component_configs = config.components()
+    write_component_configs(config_dir, component_configs)
+    components = [
+        ("inference", config_dir / INFERENCE_CONFIG),
+        *component_config_entries(config_dir, component_configs),
+    ]
+    logger.info(f"Configs:\n{format_config_message(config_dir, 'inference', components)}")
 
     script_path = get_launcher_dir(config.output_dir) / INFERENCE_SBATCH
-    write_slurm_script(config, config_dir / ENGINE_CONFIG, log_dir, script_path)
+    write_slurm_script(config, component_config_path(config_dir, "engine"), log_dir, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 
     num_nodes = getattr(config.deployment, "num_nodes", 1)
@@ -149,26 +149,14 @@ def inference_local(config: InferenceConfig):
     setup_engine_process(engine)
 
     config_dir, _ = prepare_attempt_dirs(config.output_dir)
-    write_config(config_dir / ROUTER_CONFIG, router)
+    router_path = write_config(component_config_path(config_dir, "router"), router)
     logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    router_process = start_router(config_dir / ROUTER_CONFIG, engine.server.admin_token_var)
-    router_stopping = Event()
-
-    def watch_router():
-        router_process.wait()
-        if not router_stopping.is_set():
-            logger.error(f"Router exited with code {router_process.returncode} - shutting down")
-            os.kill(os.getpid(), signal.SIGTERM)
-
-    Thread(target=watch_router, daemon=True).start()
+    router_process = start_router(router_path, engine.server.admin_token_var)
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    try:
+    with companion(router_process, "Router"):
         server(engine)
-    finally:
-        router_stopping.set()
-        cleanup_processes([router_process])
 
 
 def inference(config: InferenceConfig):

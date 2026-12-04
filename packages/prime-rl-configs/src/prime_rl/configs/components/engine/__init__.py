@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.base import BaseConfig, ComponentConfig
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
-from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
+from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
 from prime_rl.configs.components.engine.kv_cache import (
     HiSparseConfig,
     KVCacheOffloadConfig,
@@ -104,17 +104,6 @@ class EngineSection(BaseConfig):
         set_engine_layout(self.vllm, engine_layout(self.vllm, gpus_per_node, nodes, pin_local))
 
     @property
-    def expert_parallel_default(self) -> bool:
-        """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
-        return False
-
-    @model_validator(mode="after")
-    def auto_setup_expert_parallel(self):
-        if self.vllm.enable_expert_parallel is None:
-            self.vllm.enable_expert_parallel = self.expert_parallel_default
-        return self
-
-    @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` when the config has no roles."""
         return {"all": self.kv_cache_offload}
@@ -134,6 +123,10 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
+
+    pd_sidecar: PDSidecarConfig | None = None
+    """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
+    disaggregated deployment behind llm-d."""
 
     @model_validator(mode="after")
     def auto_setup_layout(self):

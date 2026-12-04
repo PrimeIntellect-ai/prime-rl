@@ -1,8 +1,13 @@
+import signal
+import sys
+import threading
+import types
 from pathlib import Path
 
 import pytest
 
-from prime_rl.components.engine import apply_multi_node_dp_env
+import prime_rl.components.engine as engine_module
+from prime_rl.components.engine import apply_multi_node_dp_env, pd_sidecar_command
 from prime_rl.components.router import router_command
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.router import RouterConfig
@@ -167,3 +172,105 @@ def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
     single_node = EngineConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
     apply_multi_node_dp_env(single_node)
     assert not hasattr(single_node.to_namespace(), "data_parallel_start_rank")
+
+
+def test_llmd_decode_engines_start_a_pd_sidecar_on_the_sidecar_port():
+    def engines(router: str) -> dict:
+        config = InferenceConfig(router={"type": router}, deployment={"type": "disaggregated"}, slurm={})
+        return {role: config.engine_config(role=role) for role in ("prefill", "decode")}
+
+    llmd = engines("llm-d")
+    assert llmd["prefill"].pd_sidecar is None
+    decode = llmd["decode"]
+    assert decode.pd_sidecar.port_offset == 100
+    cmd = pd_sidecar_command(decode)
+    assert cmd[cmd.index("--port") + 1] == "8300"
+    assert cmd[cmd.index("--vllm-port") + 1] == "8200"
+    assert cmd[cmd.index("--data-parallel-size") + 1] == "1"
+    assert all(engine.pd_sidecar is None for engine in engines("vllm-router").values())
+
+
+def test_pd_sidecar_ports_must_not_overlap_the_decode_ranks():
+    with pytest.raises(ValueError, match="decode_sidecar_port"):
+        InferenceConfig(
+            router={"type": "llm-d", "decode_sidecar_port": 8207}, deployment={"type": "disaggregated"}, slurm={}
+        )
+
+
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
+    """vLLM rejects external-LB data parallel ranks for a dense model, so P/D ranks join one external-LB group only
+    when the user turns on expert parallelism. Otherwise each rank runs as an independent engine."""
+    vllm = {"enable_expert_parallel": True} if expert_parallel else {}
+    config = InferenceConfig(deployment={"type": "disaggregated"}, vllm=vllm, slurm={}, output_dir=tmp_path)
+    assert all(
+        engine.vllm.enable_expert_parallel is expert_parallel
+        for key, engine in config.components().items()
+        if key.startswith("engine")
+    )
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert f"EP={int(expert_parallel)}\n" in script
+    assert 'if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then' in script
+
+
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_rl_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
+    from prime_rl.configs.entrypoints.rl import RLConfig
+    from prime_rl.entrypoints.rl import write_slurm_script as write_rl_slurm_script
+
+    vllm = {"enable_expert_parallel": True} if expert_parallel else {}
+    config = RLConfig.model_validate(
+        {
+            "trainer": {},
+            "orchestrator": {},
+            "inference": {"deployment": {"type": "disaggregated"}, "vllm": vllm},
+            "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
+            "slurm": {},
+            "output_dir": tmp_path,
+        }
+    )
+    script_path = tmp_path / "rl.sbatch"
+    write_rl_slurm_script(config, tmp_path / "configs", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert f"export INFERENCE_ENABLE_EXPERT_PARALLEL={int(expert_parallel)}\n" in script
+    assert 'if [ "$INFERENCE_ENABLE_EXPERT_PARALLEL" -eq 1 ] && [ "$DP" -gt 1 ]; then' in script
+
+
+def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path):
+    config = InferenceConfig(
+        router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
+    )
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert "DECODE_SIDECAR_PORT" not in script
+    assert "pd-sidecar --" not in script
+
+
+@pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
+def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str], exit_code: int | None):
+    """A sidecar that exits stops the engine with a non-zero exit; the engine stops its sidecar when it shuts down."""
+    stopped = threading.Event()
+    sidecar_failed = exit_code is not None
+
+    def server(config):
+        signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+        if sidecar_failed:
+            assert stopped.wait(10)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=server))
+    monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
+    monkeypatch.setattr(engine_module, "pd_sidecar_command", lambda config: sidecar)
+    config = EngineConfig(pd_sidecar={"port_offset": 100})
+    try:
+        if sidecar_failed:
+            with pytest.raises(SystemExit) as exc:
+                engine_module.engine(config)
+            assert exc.value.code == exit_code
+        else:
+            engine_module.engine(config)
+    finally:
+        signal.signal(signal.SIGTERM, previous)

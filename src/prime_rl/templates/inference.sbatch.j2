@@ -28,13 +28,10 @@
 set -e
 
 # Configs
-export NUM_NODES={{ num_nodes }}
 export GPUS_PER_NODE={{ gpus_per_node }}
 {% if is_disaggregated -%}
 export NUM_PREFILL_NODES={{ num_prefill_nodes }}
 export NUM_DECODE_NODES={{ num_decode_nodes }}
-export NUM_PREFILL_REPLICAS={{ num_prefill_replicas }}
-export NUM_DECODE_REPLICAS={{ num_decode_replicas }}
 export NODES_PER_REPLICA=$((NUM_PREFILL_NODES + NUM_DECODE_NODES))
 export NODES_PER_PREFILL_REPLICA={{ prefill_nodes_per_replica }}
 export NODES_PER_DECODE_REPLICA={{ decode_nodes_per_replica }}
@@ -42,9 +39,6 @@ export PREFILL_PORT={{ prefill_port }}
 export DECODE_PORT={{ decode_port }}
 export ROUTER_PORT={{ router_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
-{%- if router.type == "llm-d" %}
-export DECODE_SIDECAR_PORT={{ router.decode_sidecar_port }}
-{%- endif %}
 {%- elif is_multi_node %}
 export ROUTER_PORT={{ router_port }}
 export BACKEND_PORT={{ backend_port }}
@@ -249,6 +243,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     DP_PER_NODE={{ dp_per_node }}
     TP=$((GPUS_PER_NODE / DP_PER_NODE))
+    EP={{ "1" if enable_expert_parallel else "0" }}
 
     # Determine outer replica (P/D pair) and role
     REPLICA_IDX=$((INFER_NODE_RANK / NODES_PER_REPLICA))
@@ -284,26 +279,6 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
         launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
-{%- if router.type == "llm-d" %}
-    # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
-    # + rank) -> vLLM decode (DECODE_PORT + rank) after orchestrating remote prefill.
-    # Every decode node fronts its own local ranks, so launch on each (not just the
-    # replica head), or decode nodes beyond the head get advertised but unserved endpoints.
-    if [ "$ROLE" = "decode" ]; then
-        SIDECAR_LOG="$LOG_DIR/inference/sidecar_${INFER_NODE_RANK}.log"
-        echo "Starting pd-sidecar on $LOCAL_IP:$DECODE_SIDECAR_PORT(+rank) -> vLLM $DECODE_PORT(+rank)" | tee $SIDECAR_LOG
-        export PATH="$PROJECT_DIR/third_party/llmd/bin:$PATH"
-        pd-sidecar \
-            --port $DECODE_SIDECAR_PORT \
-            --vllm-port $DECODE_PORT \
-            --kv-connector nixlv2 \
-            --secure-proxy=false \
-            --enable-ssrf-protection=false \
-            --inference-pool prime-rl \
-            --data-parallel-size {{ dp_per_node }} \
-            >> $SIDECAR_LOG 2>&1 &
-    fi
-{%- endif %}
 
     # External-LB: one vLLM API server per local DP rank (PORT + k), each pinned to its TP
     # slice of GPUs with a unique NIXL side-channel port. Each role is its own external-LB DP
@@ -313,14 +288,14 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     for k in $(seq 0 $((DP_PER_NODE - 1))); do
         GLOBAL_RANK=$((ROLE_RANK * DP_PER_NODE + k))
         RANK_GPUS=$(seq -s, $((k * TP)) $((k * TP + TP - 1)))
-        # A single-engine role (DP=1, e.g. one TP=8 engine per node) is not an external-LB DP rank: vLLM rejects
-        # data_parallel_rank/address there ("data_parallel_external_lb can only be set when data_parallel_size > 1").
-        if [ "$DP" -gt 1 ]; then
+        # Only an EP group needs its ranks in one external-LB DP group. vLLM rejects the external-LB args for a
+        # dense model and for DP=1, so those ranks run as independent engines that the router balances.
+        if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then
             RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK}"
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
         else
-            RANK_EXTRA=""
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" 1 "" "" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
         fi
-        launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
 {%- elif is_multi_node %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \

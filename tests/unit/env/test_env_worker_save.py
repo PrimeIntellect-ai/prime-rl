@@ -97,12 +97,13 @@ def test_save_writes_one_restore_point_per_episode_and_deletes_the_snapshots_of_
     ]
 
 
-def test_a_restore_point_of_an_older_checkpoint_still_reads(tmp_path, monkeypatch):
-    """A file and a reference written when a restore point continued a single trace."""
+def test_a_restore_point_of_an_older_checkpoint(tmp_path, monkeypatch):
+    """A file and a reference written when a restore point continued a single trace: the
+    reference still reads, the file (pickled then) does not, so its episode starts over."""
     monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
     path = tmp_path / "t1.restore"
     path.write_bytes(pickle.dumps({"episode_id": "e1", "trace": point("t1")}))
-    assert read_restore(str(path)) == ("e1", point("t1"))
+    assert read_restore(str(path)) is None
 
     ref = RestoreRef.__new__(RestoreRef)
     ref.__setstate__(
@@ -119,7 +120,7 @@ def test_a_restore_point_of_an_older_checkpoint_still_reads(tmp_path, monkeypatc
 def test_an_unreadable_restore_file_starts_the_rollout_over(tmp_path, monkeypatch):
     monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
     assert read_restore(str(tmp_path / "missing.restore")) is None
-    (tmp_path / "broken.restore").write_bytes(b"not a pickle")
+    (tmp_path / "broken.restore").write_bytes(b"\xc1 not msgpack")
     assert read_restore(str(tmp_path / "broken.restore")) is None
 
 
@@ -129,6 +130,43 @@ def test_a_restore_file_outside_the_run_directory_is_not_read(tmp_path, monkeypa
     worker.write_restores(tmp_path, [("e1", episode_point("e1", point("t1")))])
     assert read_restore(str(tmp_path / "e1.restore")) is None
     assert read_restore(str(tmp_path / "run" / ".." / "e1.restore")) is None
+
+
+def test_an_unencodable_restore_point_is_dropped_without_failing_other_episodes(tmp_path, monkeypatch):
+    discarded: list[str] = []
+
+    class Backend:
+        @staticmethod
+        async def discard(snapshots) -> list[str]:
+            discarded.extend(snapshot.id for snapshot in snapshots)
+            return [snapshot.id for snapshot in snapshots]
+
+    async def save_all(*, hold: bool, watchdog: bool, timeout: float | None) -> list[dict]:
+        return [point("t1"), point("t2")]
+
+    bad_point = episode_point("e2", point("t2"))
+    bad_point["unencodable"] = object()
+    points = {
+        "e1": (episode_point("e1", point("t1")), None),
+        "e2": (bad_point, None),
+    }
+    monkeypatch.setattr(worker, "save_all", save_all)
+    monkeypatch.setattr(worker, "episode_restore_point", lambda slot, saved: points[slot.id])
+    monkeypatch.setattr(worker, "arm_hold_watchdogs", lambda: None)
+    monkeypatch.setattr(worker, "PrimeBackend", Backend)
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    env_worker = EnvWorker.__new__(EnvWorker)
+    env_worker.taskset_id = "tasks"
+    env_worker._warned_skips = set()
+    env_worker._slots = {f"r{e[1:]}": RunSlot(task=None, id=e, traces=[SimpleNamespace(id="t")]) for e in points}
+
+    directory = tmp_path / "rollouts"
+    response = asyncio.run(env_worker._save(SaveRequest(dir=str(directory))))
+
+    assert set(response.restores) == {"r1"}
+    assert [file.name for file in directory.iterdir()] == ["e1.restore"]
+    assert discarded == ["s-t2"]
+    assert response.skipped == ["its restore file could not be written"]
 
 
 def test_a_restore_reference_from_before_snapshots_holds_its_one_snapshot():

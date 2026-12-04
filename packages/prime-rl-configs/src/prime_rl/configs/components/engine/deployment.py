@@ -61,6 +61,14 @@ class PDKVTransferConfig(BaseConfig):
     only."""
 
 
+class PDSidecarConfig(BaseConfig):
+    """The llm-d pd-sidecar in front of a decode engine. llm-d routes decode requests to the sidecar, which runs
+    the remote prefill and then forwards the request to its engine."""
+
+    port_offset: int
+    """The sidecar listens on ``server.port + port_offset``."""
+
+
 class BaseInferenceDeploymentConfig(BaseConfig):
     """Layout of the inference engines over nodes."""
 
