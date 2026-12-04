@@ -3,12 +3,12 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.components.modelexpress_server import launch_modelexpress_server
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
-from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
-from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.logger import setup_logger
@@ -283,7 +283,13 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
         modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
             logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
-            start_modelexpress(processes, modelexpress.port, log_dir, base_env)
+            launch_modelexpress_server(
+                processes,
+                component_config_path(config_dir, "modelexpress-server"),
+                modelexpress.port,
+                log_dir,
+                base_env,
+            )
 
         # Optionally, start the inference server for online evals
         if config.inference is not None:
