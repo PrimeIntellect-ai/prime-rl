@@ -1,3 +1,4 @@
+import socket
 import time
 from pathlib import Path
 
@@ -178,3 +179,31 @@ def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine()
 def test_the_router_of_an_inference_deployment_gets_its_env_vars():
     config = InferenceConfig(env_vars={"HTTPS_PROXY": "http://proxy"})
     assert config.components()["router"].env_vars == {"HTTPS_PROXY": "http://proxy"}
+
+
+def test_the_router_waits_for_the_name_of_an_engine_host_to_resolve(monkeypatch):
+    lookups = []
+
+    def getaddrinfo(host, port, family):
+        lookups.append(host)
+        if len(lookups) < 3:
+            raise socket.gaierror("Name or service not known")
+        return [(family, None, None, "", ("10.0.0.7", 0))]
+
+    monkeypatch.setattr(router_module.socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(router_module, "RESOLVE_INTERVAL_S", 0)
+    config = RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://engine-0.run:8100"])
+    assert [endpoint["address"] for endpoint in router_module.llmd_endpoints(config)] == ["10.0.0.7"]
+    assert lookups == ["engine-0.run"] * 3
+
+
+def test_the_router_fails_when_an_engine_host_never_resolves(monkeypatch):
+    def getaddrinfo(host, port, family):
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(router_module.socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(router_module, "RESOLVE_INTERVAL_S", 0)
+    monkeypatch.setattr(router_module, "RESOLVE_TIMEOUT_S", 0)
+    config = RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://engine-0.run:8100"])
+    with pytest.raises(ValueError, match="Cannot resolve the host of engine URL"):
+        router_module.llmd_endpoints(config)
