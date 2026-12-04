@@ -1145,6 +1145,11 @@ def test_rl_components_send_or_check_the_admin_token_by_their_config():
     assert uses["orchestrator"] == AdminTokenUse(sends=token, checks=token)
     assert uses["router"] == AdminTokenUse()
     assert json.loads(dump_launch(config)["launch.json"])["admin_token_vars"] == [token]
+    # An orchestrator that only sends the token still keeps it from the other processes of its run.
+    sends_only = rl_config(inference=None)
+    assert json.loads(dump_launch(sends_only)["launch.json"])["admin_token_vars"] == [token]
+    # A standalone server checks only a token that its own environment sets.
+    assert json.loads(dump_launch(InferenceConfig())["launch.json"])["admin_token_vars"] == []
 
 
 def test_sft_components_send_or_check_the_admin_token_by_their_config():

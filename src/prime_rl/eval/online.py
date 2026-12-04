@@ -1,6 +1,6 @@
 """Online evals: evaluate the trainer's weight broadcasts as they appear.
 
-Spawned by the ``sft`` launcher (``python -m prime_rl.eval.online @ online-eval.json``)
+Started as the ``online-eval`` component of an ``sft`` run (``prime_rl.components.online_eval``)
 next to the trainer. The process watches a broadcasts directory for offered weight broadcasts through a
 ``WeightReceiver`` (announced by their ``.sender_ready`` marker), moves the inference
 server onto each of them, and runs the due eval sources against the updated weights,
@@ -24,10 +24,8 @@ from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
 from prime_rl.orchestrator.clients import wire_inference_client
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
-from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
-from prime_rl.utils.startup import start_component
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
@@ -219,9 +217,8 @@ def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEv
     return copy_validated(config, client=dump_resolved_config(client), inference_metrics_roles=roles)
 
 
-def main():
-    config = cli(SFTOnlineEvalConfig)
-    start_component("OnlineEvals", config)
+def run(config: SFTOnlineEvalConfig) -> None:
+    """Run the online evals of ``config`` in a process that ``start_component`` has set up."""
     config = wire_online_eval(config, Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
@@ -230,7 +227,3 @@ def main():
     (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     asyncio.run(run_online_eval(config))
-
-
-if __name__ == "__main__":
-    main()
