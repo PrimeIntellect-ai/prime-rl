@@ -1,8 +1,6 @@
 import os
-import signal
 import subprocess
 from pathlib import Path
-from threading import Event, Thread
 
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
@@ -26,7 +24,7 @@ from prime_rl.utils.pathing import (
 from prime_rl.utils.process import (
     DEFAULT_COMMON_ENV_VARS,
     DEFAULT_INFERENCE_ENV_VARS,
-    cleanup_processes,
+    companion,
     set_proc_title,
 )
 
@@ -153,23 +151,11 @@ def inference_local(config: InferenceConfig):
     router_path = write_config(component_config_path(config_dir, "router"), router)
     logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
     router_process = start_router(router_path, engine.server.admin_token_var)
-    router_stopping = Event()
-
-    def watch_router():
-        router_process.wait()
-        if not router_stopping.is_set():
-            logger.error(f"Router exited with code {router_process.returncode} - shutting down")
-            os.kill(os.getpid(), signal.SIGTERM)
-
-    Thread(target=watch_router, daemon=True).start()
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    try:
+    with companion(router_process, "Router"):
         server(engine)
-    finally:
-        router_stopping.set()
-        cleanup_processes([router_process])
 
 
 def inference(config: InferenceConfig):
