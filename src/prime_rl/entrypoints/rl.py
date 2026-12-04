@@ -2,30 +2,24 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
 
-from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.env_worker_pool import ROLLOUT_STORE_DIR
-from prime_rl.configs.inference import VllmRouterConfig
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.shared import ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.inference import (
     mooncake_offloads,
-    prefill_uses_deepep_high_throughput,
-    vllm_overrides_fragment,
-    write_pd_configs,
 )
-from prime_rl.entrypoints.modelexpress_server import modelexpress_template_vars, start_modelexpress
-from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
+from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
-from prime_rl.utils.config import check_mode, cli, dump_resolved_config, dump_rl_components
+from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    component_config_entries,
+    component_config_path,
+    env_worker_pool_command,
+    env_worker_pool_names,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
@@ -34,7 +28,8 @@ from prime_rl.utils.pathing import (
     launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
-    write_env_worker_pool_config,
+    write_component_configs,
+    write_config,
     write_launch_artifacts,
 )
 from prime_rl.utils.process import (
@@ -50,45 +45,7 @@ from prime_rl.utils.process import (
 RL_CONFIG = "rl.json"
 RL_SBATCH = "rl.sbatch"
 
-TRAINER_CONFIG = "trainer.json"
-ORCHESTRATOR_CONFIG = "orchestrator.json"
-INFERENCE_CONFIG = "inference.json"
-
-ENVS_DIR = "envs"
-
-
-def env_worker_pools(config: RLConfig) -> list[tuple[str, EnvConfig]]:
-    """``(split, source)`` for every launcher-managed train/eval source. The launcher
-    runs one env worker pool per source; each binds an OS-assigned port and publishes it to
-    its address file, where the orchestrator picks it up. A source with ``serve.address``
-    set is externally managed — its pool runs elsewhere and only the orchestrator
-    connects to it — so the launcher neither writes its TOML nor starts a pool for it."""
-    return config.orchestrator.managed_env_sources
-
-
-def env_worker_pool_names(config: RLConfig, split: str) -> list[str]:
-    """Names of the launcher-managed env worker pools for one split."""
-    return [source.resolved_name for source_split, source in env_worker_pools(config) if source_split == split]
-
-
-def write_config(config: RLConfig, output_dir: Path, exclude: set[str] | dict[str, Any] | None = None) -> None:
-    """Write resolved config to disk, excluding launcher-only fields."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_dir / RL_CONFIG, "w") as f:
-        json.dump(dump_resolved_config(config, exclude=exclude), f, indent=2)
-
-
-def rl_config_components(config: RLConfig, config_dir: Path) -> list[tuple[str, Path | str]]:
-    """The resolved per-component configs ``write_subconfigs`` leaves in ``config_dir``."""
-    components: list[tuple[str, Path | str]] = [
-        ("Orchestrator", config_dir / ORCHESTRATOR_CONFIG),
-        ("Trainer", config_dir / TRAINER_CONFIG),
-    ]
-    if config.inference is not None:
-        components.append(("Inference", config_dir / INFERENCE_CONFIG))
-    if env_worker_pools(config):
-        components.append(("Envs", f"{config_dir}/{ENVS_DIR}/*/*.json"))
-    return components
+SPLITS = ("train", "eval")
 
 
 def admin_token_uses(config: RLConfig) -> AdminTokenUses:
@@ -106,29 +63,12 @@ def admin_token_uses(config: RLConfig) -> AdminTokenUses:
     )
 
 
-def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
-    """Write resolved subconfigs to disk as JSON files."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    filenames = {"trainer": TRAINER_CONFIG, "orchestrator": ORCHESTRATOR_CONFIG, "inference": INFERENCE_CONFIG}
-    for name, component in dump_rl_components(config).items():
-        if name == "inference" and config.deployment.type == "multi_node":
-            # SLURM runs per-rank bare engines from inference.json and launches the router itself.
-            component = {k: v for k, v in component.items() if k != "deployment"}
-            component["router"] = None
-        with open(output_dir / filenames[name], "w") as f:
-            json.dump(component, f, indent=2)
-    if config.inference is not None:
-        write_pd_configs(config.inference, output_dir)
-
-    # One EnvWorkerPoolConfig per launcher-managed source: `env-worker-pool @ <path>` binds an
-    # OS-assigned port and publishes it to the source's address file, where the
-    # orchestrator picks it up.
-    # Train pools of a retaining run keep their arrays on node-local disk, not in memory.
-    retain = config.rollout_transport is not None and config.rollout_transport.retain
-    save_dir = ckpt_output_dir(config.orchestrator.output_dir, config.orchestrator.ckpt)
-    for split, source in env_worker_pools(config):
-        store_dir = ROLLOUT_STORE_DIR if retain and split == "train" else None
-        write_env_worker_pool_config(output_dir, split, source, config.orchestrator.log, save_dir, store_dir)
+def write_configs(config: RLConfig, config_dir: Path) -> list[str]:
+    """Write the resolved RL config and the config of every component it launches. Return the component keys."""
+    write_config(config_dir / RL_CONFIG, config)
+    components = config.components()
+    write_component_configs(config_dir, components)
+    return list(components)
 
 
 def rl_local(config: RLConfig):
@@ -141,8 +81,9 @@ def rl_local(config: RLConfig):
 
     config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
     write_launch_artifacts(config_dir, "rl")
-    write_subconfigs(config, config_dir)
-    logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', rl_config_components(config, config_dir))}")
+    keys = write_configs(config, config_dir)
+    components = [("rl", config_dir / RL_CONFIG), *component_config_entries(config_dir, keys)]
+    logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
 
     if config.dry_run:
         logger.success("Dry run complete. To start an RL run locally, remove --dry-run from your command.")
@@ -154,7 +95,7 @@ def rl_local(config: RLConfig):
             trainer=True,
             orchestrator=True,
             inference=config.inference is not None,
-            env_names={split: env_worker_pool_names(config, split) for split in ("train", "eval")},
+            env_names={split: env_worker_pool_names(keys, split) for split in SPLITS},
         )
     )
     dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
@@ -177,84 +118,64 @@ def rl_local(config: RLConfig):
     attempt_env = launcher_attempt_env(config_dir, log_dir)
     base_env, admin_envs = admin_token_uses(config).split(os.environ)
 
-    # Validate client port matches inference server port
-    if config.inference is not None:
-        parsed = urlparse(config.orchestrator.model.client.base_url)
-        client_port = parsed.port
-        expected_port = config.inference.server.port
-        if client_port != expected_port:
-            raise ValueError(
-                f"orchestrator.model.client.base_url port ({client_port}) does not match "
-                f"inference.server.port ({expected_port}). "
-                f"Update the base_url to use port {expected_port} to match the inference server."
-            )
-
     with ProcessGroup() as processes:
-        if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
-            logger.info(f"Starting ModelExpress server on port {config.weight_broadcast.port}")
-            start_modelexpress(processes, config.weight_broadcast.port, log_dir, base_env)
+        modelexpress = config.modelexpress_server_config()
+        if modelexpress is not None:
+            logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
+            launch_modelexpress_server(
+                processes,
+                component_config_path(config_dir, "modelexpress-server"),
+                modelexpress.port,
+                log_dir,
+                base_env,
+            )
 
         if config.inference:
             logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
             processes.start(
                 "inference",
-                ["inference", "@", (config_dir / INFERENCE_CONFIG).as_posix(), "--server.require-admin-token"],
+                ["engine", "@", component_config_path(config_dir, "engine").as_posix()],
                 env={
                     **base_env,
                     **DEFAULT_COMMON_ENV_VARS,
                     **DEFAULT_INFERENCE_ENV_VARS,
                     **config.env_vars,
-                    **config.inference.env_vars,
+                    **config.resolved_inference().env_vars,
                     **admin_envs.get("inference", {}),
                     "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
                 },
                 log_path=log_dir / "inference.log",
             )
-        else:
-            logger.warning(
-                "No [inference] block configured - the policy inference server will not be started here. "
-                "Every algorithm requires a policy inference pool for evals + weight sync; "
-                "make sure one is running at orchestrator.model.client.base_url "
-                f"({config.orchestrator.model.client.base_url}), otherwise the orchestrator "
-                "will hang waiting for it."
-            )
-
-        frozen_endpoints: list[str] = []
-        for env in config.orchestrator.train.source:
-            ref = getattr(env.algo, "teacher", None)
-            if isinstance(ref, FrozenModelConfig):
-                frozen_endpoints.append(f"{ref.name} ({ref.base_url})")
-        if frozen_endpoints:
-            endpoints = ", ".join(dict.fromkeys(frozen_endpoints))
-            logger.info(
-                "Frozen model references are configured - the rl entrypoint does not start them. "
-                f"Make sure these endpoints are serving before the orchestrator starts: {endpoints}; "
-                "otherwise rollouts will hang."
+            processes.start(
+                "router",
+                ["router", "@", component_config_path(config_dir, "router").as_posix()],
+                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                log_path=log_dir / "router.log",
             )
 
         # Start one env worker pool per source. The orchestrator waits for each broker's
         # published address and polls until it answers, so the pools and the
         # orchestrator start in parallel.
-        for split, source in env_worker_pools(config):
-            name = source.resolved_name
-            logger.info(f"Starting {name} env worker pool")
-            processes.start(
-                f"{split} env worker pool {name}",
-                ["env-worker-pool", "@", (config_dir / ENVS_DIR / split / f"{name}.json").as_posix()],
-                env={
-                    **base_env,
-                    **DEFAULT_COMMON_ENV_VARS,
-                    **config.env_vars,
-                    **config.orchestrator.env_vars,
-                    **attempt_env,
-                },
-                log_path=log_dir / ENVS_DIR / split / f"{name}.log",
-            )
+        for split in SPLITS:
+            for name in env_worker_pool_names(keys, split):
+                logger.info(f"Starting {name} env worker pool")
+                processes.start(
+                    f"{split} env worker pool {name}",
+                    env_worker_pool_command(config_dir, split, name),
+                    env={
+                        **base_env,
+                        **DEFAULT_COMMON_ENV_VARS,
+                        **config.env_vars,
+                        **config.orchestrator.env_vars,
+                        **attempt_env,
+                    },
+                    log_path=log_dir / "envs" / split / f"{name}.log",
+                )
 
         logger.info("Starting orchestrator")
         processes.start(
             "orchestrator",
-            ["orchestrator", "@", (config_dir / ORCHESTRATOR_CONFIG).as_posix()],
+            ["orchestrator", "@", component_config_path(config_dir, "orchestrator").as_posix()],
             env={
                 **base_env,
                 **DEFAULT_COMMON_ENV_VARS,
@@ -276,7 +197,7 @@ def rl_local(config: RLConfig):
             "trainer",
             torchrun_cmd(
                 "prime_rl.trainer.rl.train",
-                config_dir / TRAINER_CONFIG,
+                component_config_path(config_dir, "trainer"),
                 len(trainer_gpu_ids),
                 log_dir,
                 config.trainer.log.ranks_filter,
@@ -300,7 +221,7 @@ def rl_local(config: RLConfig):
         )
 
         logger.success("Launcher complete")
-        links = run_links(config.run_dir, log_dir, config.orchestrator.monitors, lambda: bool(processes.error_queue))
+        links = run_links(config.run_dir, log_dir, config.monitors, lambda: bool(processes.error_queue))
         log_run_links(dashboard_url, links)
 
         # Trainer and orchestrator completion is the successful stop condition.
@@ -325,18 +246,24 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
     }
     orchestrator_env_vars = {**DEFAULT_COMMON_ENV_VARS, **config.env_vars, **config.orchestrator.env_vars}
     inference_env_vars = (
-        {**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars, **config.inference.env_vars}
+        {
+            **DEFAULT_COMMON_ENV_VARS,
+            **DEFAULT_INFERENCE_ENV_VARS,
+            **config.env_vars,
+            **config.resolved_inference().env_vars,
+        }
         if config.inference
         else {}
     )
 
     # Env worker pools launch on every inference node, one replica per launcher-managed train/eval source.
-    train_env_names = env_worker_pool_names(config, "train")
-    eval_env_names = env_worker_pool_names(config, "eval")
+    keys = list(config.components())
+    train_env_names = env_worker_pool_names(keys, "train")
+    eval_env_names = env_worker_pool_names(keys, "eval")
 
     modelexpress_vars = modelexpress_template_vars(config.weight_broadcast, config.slurm.launch_modelexpress)
 
-    ckpt_dir = get_ckpt_dir(config.trainer.ckpt.output_dir or config.run_dir) if config.trainer.ckpt else None
+    ckpt_dir = get_ckpt_dir(config.ckpt.output_dir or config.run_dir) if config.ckpt else None
 
     if config.deployment.type == "single_node":
         script = template.render(
@@ -371,25 +298,15 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             num_decode_nodes=infer_deploy.num_decode_nodes,
             prefill_nodes_per_replica=infer_deploy.prefill_nodes_per_replica,
             decode_nodes_per_replica=infer_deploy.decode_nodes_per_replica,
-            num_prefill_replicas=infer_deploy.num_prefill_replicas,
-            num_decode_replicas=infer_deploy.num_decode_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
-            router=config.inference.router,
             router_port=config.inference.server.port,
             prefill_port=infer_deploy.prefill_port,
             decode_port=infer_deploy.decode_port,
             inference_tp=config.inference.vllm.tensor_parallel_size,
             inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
-            use_deep_gemm=config.inference.use_deep_gemm,
-            prefill_env_vars=infer_deploy.prefill_env_vars,
-            decode_env_vars=infer_deploy.decode_env_vars,
             trainer_env_vars=trainer_env_vars,
             orchestrator_env_vars=orchestrator_env_vars,
             inference_env_vars=inference_env_vars,
-            prefill_vllm_extra_json=vllm_overrides_fragment(infer_deploy.prefill_vllm_overrides),
-            prefill_deepep_high_throughput=prefill_uses_deepep_high_throughput(infer_deploy.prefill_vllm_overrides),
-            decode_vllm_extra_json=vllm_overrides_fragment(infer_deploy.decode_vllm_overrides),
-            pd_bidirectional=infer_deploy.bidirectional_kv_transfer,
             nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
             dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
             **mooncake_vars,
@@ -417,9 +334,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             nodes_per_infer_replica=config.deployment.infer_nodes_per_replica,
             num_infer_replicas=config.deployment.num_infer_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
-            router=config.inference.router if config.inference else VllmRouterConfig(),
             router_port=config.inference.server.port if config.inference else 8000,
-            infer_nodes_per_replica=config.deployment.infer_nodes_per_replica,
             backend_port=config.inference.backend_port if config.inference else 8100,
             inference_tp=config.inference.vllm.tensor_parallel_size if config.inference else 1,
             inference_enable_expert_parallel=config.inference.vllm.enable_expert_parallel
@@ -460,29 +375,23 @@ def rl_slurm(config: RLConfig):
     write_launch_artifacts(config_dir, "rl")
 
     if config.deployment.type == "single_node":
-        write_config(config, config_dir, exclude={"slurm", "dry_run", "clean"})
-        logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', [('RL', config_dir / RL_CONFIG)])}")
-
-        train_env_names = env_worker_pool_names(config, "train")
-        eval_env_names = env_worker_pool_names(config, "eval")
+        # The job runs this config locally: `rl @ rl.json --slurm None`.
+        write_config(config_dir / RL_CONFIG, config)
+        logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', [('rl', config_dir / RL_CONFIG)])}")
+        keys = list(config.components())
 
         log_message = format_log_message(
             log_dir=log_dir,
             trainer=True,
             orchestrator=True,
             inference=True,
-            env_names={"train": train_env_names, "eval": eval_env_names},
+            env_names={split: env_worker_pool_names(keys, split) for split in SPLITS},
         )
     else:
-        # The job's run owner registers the Prime run with the whole config; nothing runs it.
-        # It keeps [slurm], which multi-node needs, so it drops the copy in [inference].
-        write_config(config, config_dir, exclude={"dry_run": True, "clean": True, "inference": {"slurm"}})
-        write_subconfigs(config, config_dir)
-        components = [("RL", config_dir / RL_CONFIG), *rl_config_components(config, config_dir)]
+        # The job's run owner registers the Prime run with rl.json; the processes run the component configs.
+        keys = write_configs(config, config_dir)
+        components = [("rl", config_dir / RL_CONFIG), *component_config_entries(config_dir, keys)]
         logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
-
-        train_env_names = env_worker_pool_names(config, "train")
-        eval_env_names = env_worker_pool_names(config, "eval")
 
         has_infer = config.deployment.infer_nodes_per_replica > 0
         log_message = format_log_message(
@@ -490,7 +399,7 @@ def rl_slurm(config: RLConfig):
             trainer=True,
             orchestrator=has_infer,
             inference=has_infer,
-            env_names={"train": train_env_names, "eval": eval_env_names},
+            env_names={split: env_worker_pool_names(keys, split) for split in SPLITS},
             num_train_nodes=config.deployment.num_train_nodes,
             num_infer_nodes=config.deployment.total_infer_nodes if has_infer else 0,
         )
@@ -523,7 +432,7 @@ def rl(config: RLConfig):
     ckpt_dir = get_ckpt_dir(ckpt_base)
     step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
     if config.resume is not None and config.resume.dir is None and config.resume.step is None:
-        validate_remote_resume(config.trainer.ckpt, step)
+        validate_remote_resume(config.trainer_config().ckpt, step)
     if step is not None:
         get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
     else:
@@ -542,11 +451,11 @@ def rl(config: RLConfig):
     if config.slurm is not None:
         rl_slurm(config)
         return
-    with launch_run(config, None if config.dry_run else config.orchestrator.monitors.prime):
+    with launch_run(config, None if config.dry_run else config.monitors.prime):
         rl_local(config)
 
 
-def validate_remote_resume(ckpt: CheckpointConfig | None, resume_step: int | None) -> None:
+def validate_remote_resume(ckpt: TrainerCheckpointConfig | None, resume_step: int | None) -> None:
     """The orchestrator checkpoint is only on disk, so a trainer resuming from a later step in its remote would
     wait for an orchestrator that started from the disk's step."""
     if ckpt is None or ckpt.remote is None:

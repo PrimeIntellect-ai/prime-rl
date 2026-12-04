@@ -22,7 +22,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput, ModelR
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.inference.patches import monkey_patch_nixl_bidirectional_single_pull
 
 BLOCK_SIZE = 16
@@ -32,7 +32,7 @@ EOS_TOKEN_ID = 50256
 def _prefill_kv_transfer_config() -> dict:
     """The prefill engine's kv_transfer_config as prime-rl builds it for bidirectional P/D (NIXL only)."""
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
-    return config.for_pd_role("prefill").build_kv_transfer_config()
+    return config.engine_config(role="prefill").build_kv_transfer_config()
 
 
 def _scheduler(kv_transfer: dict) -> Scheduler:
@@ -124,8 +124,8 @@ def single_pull_patch(monkeypatch):
 
 def test_prefill_role_recomputes_failed_loads():
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
-    prefill = config.for_pd_role("prefill").build_kv_transfer_config()
-    decode = config.for_pd_role("decode").build_kv_transfer_config()
+    prefill = config.engine_config(role="prefill").build_kv_transfer_config()
+    decode = config.engine_config(role="decode").build_kv_transfer_config()
     assert prefill["kv_load_failure_policy"] == "recompute"
     assert "kv_load_failure_policy" not in decode
     # With a second connector the policy sits on the top-level MultiConnector, where the scheduler reads it.
@@ -133,16 +133,16 @@ def test_prefill_role_recomputes_failed_loads():
     config = InferenceConfig(
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_cache_offload=mooncake
     )
-    prefill = config.for_pd_role("prefill").build_kv_transfer_config()
+    prefill = config.engine_config(role="prefill").build_kv_transfer_config()
     assert prefill["kv_connector"] == "MultiConnector" and prefill["kv_load_failure_policy"] == "recompute"
     assert KVTransferConfig(**prefill).kv_load_failure_policy == "recompute"
     # An explicit setting wins, and one-way P/D keeps vLLM's default.
     config = InferenceConfig(
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_load_failure_policy="fail"
     )
-    assert config.for_pd_role("prefill").build_kv_transfer_config()["kv_load_failure_policy"] == "fail"
+    assert config.engine_config(role="prefill").build_kv_transfer_config()["kv_load_failure_policy"] == "fail"
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
-    assert "kv_load_failure_policy" not in config.for_pd_role("prefill").build_kv_transfer_config()
+    assert "kv_load_failure_policy" not in config.engine_config(role="prefill").build_kv_transfer_config()
 
 
 def test_declined_decode_read_prefills_locally(single_pull_patch):

@@ -77,14 +77,16 @@ jobs:
           /tmp/slim/bin/python - <<'PY'
           import sys
 
-          from prime_rl.configs.rl import RLConfig
-          from prime_rl.configs.sft import SFTConfig
-          from prime_rl.configs.inference import InferenceConfig
-          from prime_rl.configs.orchestrator import OrchestratorConfig
-          from prime_rl.configs.trainer import TrainerConfig
-          from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig
-          from prime_rl.utils.config import BaseConfig, find_package_resource, rgetattr, rsetattr
-          from prime_rl.utils.validation import propagate_shared_fields
+          from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
+          from prime_rl.configs.components.orchestrator import OrchestratorConfig
+          from prime_rl.configs.components.router import RouterConfig
+          from prime_rl.configs.components.trainer import TrainerConfig
+          from prime_rl.configs.entrypoints.inference import InferenceConfig
+          from prime_rl.configs.entrypoints.rl import RLConfig
+          from prime_rl.configs.entrypoints.sft import SFTConfig
+          from prime_rl.configs.base import BaseConfig, default_output_dir, dump_resolved_config
+          from prime_rl.configs.entrypoints.rl import propagate_shared_fields
+          from prime_rl.utils.config import find_package_resource
 
           # `verifiers` (+ its `datasets` dep) is a declared slim dep: the v1 config types
           # (EnvConfig, Task, ...) extend verifiers.v1, which is pure-pydantic and pulls no
@@ -103,7 +105,7 @@ jobs:
         run: |
           /tmp/slim/bin/python - <<'PY'
           from pydantic_config import cli
-          from prime_rl.configs.sft import SFTConfig
+          from prime_rl.configs.entrypoints.sft import SFTConfig
           # The slim wheel intentionally excludes taskset packages, so validate a real
           # SFT config here. RL recipes are covered by the full config suite.
           for cfg_cls, args in [
@@ -136,15 +138,20 @@ jobs:
                 - '{pyproject.toml,uv.lock,.python-version,.gitmodules}'
                 - 'deps/**'
                 - 'packages/**/pyproject.toml'
-                - 'packages/prime-rl-configs/src/prime_rl/configs/{trainer,shared,__init__}.py'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{base,__init__}.py'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{blocks,components/trainer}/**'
+                - 'packages/prime-rl-configs/src/prime_rl/configs/{components,entrypoints}/__init__.py'
                 - 'packages/prime-rl-configs/src/prime_rl/utils/**'
                 - 'src/prime_rl/*.py'
                 - 'src/prime_rl/{trainer,multimodal,transports,utils}/**'
                 - 'tests/{__init__.py,conftest.py,utils.py}'
                 - 'tests/integration/{__init__.py,conftest.py}'
-              - 'packages/prime-rl-configs/src/prime_rl/configs/{eval,orchestrator,inference,env_worker_pool,algorithm,monitors}.py'
+              - 'packages/prime-rl-configs/src/prime_rl/configs/entrypoints/{eval,inference}.py'
+              - 'packages/prime-rl-configs/src/prime_rl/configs/components/{orchestrator,engine}/**'
+              - 'packages/prime-rl-configs/src/prime_rl/configs/components/{online_eval,env_worker_pool}.py'
               - 'src/prime_rl/{control,eval,orchestrator,monitors}/**'
-              - 'src/prime_rl/entrypoints/{eval,env_worker_pool}.py'
+              - 'src/prime_rl/entrypoints/eval.py'
+              - 'src/prime_rl/components/env_worker_pool.py'
               - 'tests/integration/test_gsm8k_eval.py'
               - 'tests/integration/configs/gsm8k-eval.toml'
 

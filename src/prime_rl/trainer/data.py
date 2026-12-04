@@ -10,7 +10,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.utils.data import IterableDataset, get_worker_info
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from prime_rl.configs.supervised import BaseDataConfig
+from prime_rl.configs.components.trainer.data import BaseDataConfig
 from prime_rl.utils.logger import get_logger
 
 

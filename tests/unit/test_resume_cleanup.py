@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from prime_rl.scripts.resume_cleanup import main, run_resume_cleanup
+from prime_rl.scripts.resume_cleanup import main, resolve_online_eval_resume_step, run_resume_cleanup
 from prime_rl.utils.pathing import get_batch_dir, get_broadcast_dir, get_ckpt_dir
 
 
@@ -78,3 +78,27 @@ def test_resume_cleanup_rl_flag_skips_step_missing_orchestrator_half(tmp_path: P
 def test_resume_cleanup_honors_explicit_step_via_cli(tmp_path: Path):
     run_dir = tmp_path / "run"
     assert main(["--run-dir", run_dir.as_posix(), "--resume-step", "42"]) == 42
+
+
+def test_online_eval_resumes_where_the_trainer_does(tmp_path: Path):
+    from prime_rl.configs.entrypoints.sft import SFTConfig
+
+    def online_eval(resume: dict | None, **overlay):
+        sft = SFTConfig.model_validate(
+            {
+                "eval": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]},
+                "inference": {},
+                "resume": resume,
+                "ckpt": {"output_dir": str(tmp_path / "ckpts")},
+                "output_dir": str(tmp_path),
+            }
+        )
+        return sft.online_eval_config().model_copy(update=overlay)
+
+    _touch_ckpt(tmp_path / "ckpts", 4, complete=True)
+    _touch_ckpt(tmp_path / "ckpts", 6, complete=False)
+    assert resolve_online_eval_resume_step(online_eval(None)) is None
+    assert resolve_online_eval_resume_step(online_eval({})) == 4
+    assert resolve_online_eval_resume_step(online_eval({"step": 2})) == 2
+    # An external launcher's resume_step (eval-resume.json) takes precedence.
+    assert resolve_online_eval_resume_step(online_eval({}, resume_step=3)) == 3

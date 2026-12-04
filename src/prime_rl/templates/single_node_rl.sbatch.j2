@@ -42,4 +42,4 @@ uv sync {{ sync_args }}
 {{ pre_run_command }}
 {% endif %}
 export PRL_RUN_ID=${PRL_RUN_ID:-$(python3 -c "import uuid; print(uuid.uuid4().hex)")}
-uv run rl @ {{ config_path }}
+uv run rl @ {{ config_path }} --slurm None --no-dry-run --no-clean

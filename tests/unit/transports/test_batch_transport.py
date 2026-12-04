@@ -2,7 +2,7 @@ import asyncio
 import time
 from pathlib import Path
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch import BatchReceiver, BatchSender
 from prime_rl.transports.batch.types import SampleRef, StepBatch
 from prime_rl.utils.utils import get_free_port

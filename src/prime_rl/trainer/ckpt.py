@@ -34,8 +34,9 @@ from torch.optim.optimizer import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 
-from prime_rl.configs.shared import ResumeConfig, ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
 from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.lora import has_lora_layers
@@ -137,7 +138,7 @@ def load_generation_config(model_name: str) -> GenerationConfig | None:
 
 
 def setup_model_files(
-    config: ModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
+    config: TrainerModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
@@ -556,7 +557,7 @@ class CheckpointManager:
     def __init__(
         self,
         output_dir: Path,
-        config: CheckpointConfig,
+        config: TrainerCheckpointConfig,
         model_files: ModelFiles,
         resume: ResumeConfig | None = None,
     ):
@@ -929,14 +930,14 @@ class CheckpointManager:
 
 def setup_ckpt_manager(
     output_dir: Path,
-    ckpt_config: CheckpointConfig | None,
+    ckpt_config: TrainerCheckpointConfig | None,
     model_files: ModelFiles,
     resume: ResumeConfig | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
     return CheckpointManager(
-        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or CheckpointConfig(), model_files, resume
+        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or TrainerCheckpointConfig(), model_files, resume
     )
 
 

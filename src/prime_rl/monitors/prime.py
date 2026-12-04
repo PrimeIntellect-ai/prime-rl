@@ -13,14 +13,15 @@ import orjson
 import prime_runs as pr
 from prime_runs.config import Config
 
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
-from prime_rl.configs.monitors import PrimeMonitorConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.supervised import SupervisedTrainerConfig
-from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import PrimeMonitorConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.entrypoints.eval import EvalConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.monitors.base import Kind, Monitor
-from prime_rl.utils.config import BaseConfig
 from prime_rl.utils.links import publish_link, register_links
 from prime_rl.utils.pathing import get_platform_run_path
 from prime_rl.utils.record import update_record
@@ -51,7 +52,7 @@ def _base_url() -> str | None:
 
 
 def register(
-    config: RLConfig | OrchestratorConfig | SupervisedTrainerConfig | None,
+    config: RLConfig | OrchestratorConfig | SupervisedTrainerSection | None,
     name: str | None,
     mode: str,
     id: str | None = None,
@@ -65,7 +66,7 @@ def register(
         # The RFT API requires a base model.
         init_kwargs = {"name": name, "model": "unknown"}
     else:
-        if isinstance(config, SupervisedTrainerConfig):
+        if isinstance(config, SupervisedTrainerSection):
             model = config.model.name
             # SFT and pretraining train on a dataset, not on environments, and have no rollouts.
             environments = []
@@ -80,13 +81,13 @@ def register(
             model = orchestrator.model.name
             environments = [env.env_id for env in orchestrator.train.source]
             training = pr.TrainingSpec(
-                max_steps=orchestrator.max_steps or 0,
+                max_steps=config.max_steps or 0,
                 batch_size=orchestrator.batch_size,
                 rollouts_per_example=max(
                     (source.group_size for source in orchestrator.train.source), default=orchestrator.train.group_size
                 ),
                 seq_len=orchestrator.seq_len,
-                wandb_project=orchestrator.monitors.wandb.project if orchestrator.monitors.wandb else None,
+                wandb_project=config.monitors.wandb.project if config.monitors.wandb else None,
             )
         init_kwargs = dict(
             name=name,
@@ -111,7 +112,7 @@ def register(
 
 
 @contextmanager
-def launch_run(config: RLConfig | SupervisedTrainerConfig, prime: PrimeMonitorConfig | None) -> Iterator[None]:
+def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Iterator[None]:
     """Register the launch's Prime run around starting its components, which attach to
     it: its id becomes ``$PRL_RUN_ID`` and ``$RUN_ID``. A launch that fails marks the
     run failed, and one that ends cleanly finishes it once every component exited - the
