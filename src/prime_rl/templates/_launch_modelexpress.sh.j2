@@ -6,7 +6,7 @@
 
     if [ "$SLURM_PROCID" -eq "$NUM_INFER_NODES" ]; then
         MX_LOG="$LOG_DIR/modelexpress-server.log"
-        uv run python -m prime_rl.components.modelexpress_server @ "$CONFIG_DIR/modelexpress-server.json" \
+        uv run python -m prime_rl.entrypoints.modelexpress_server @ "$CONFIG_DIR/modelexpress-server.json" \
             --log-dir "$LOG_DIR" > "$MX_LOG" 2>&1 &
         MODEL_EXPRESS_PID=$!
         trap 'kill -TERM "$MODEL_EXPRESS_PID" 2>/dev/null || true' EXIT

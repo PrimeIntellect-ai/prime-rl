@@ -6,8 +6,8 @@ import threading
 import time
 from pathlib import Path
 
-from prime_rl.components.modelexpress_server import serve_modelexpress
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
+from prime_rl.entrypoints.modelexpress_server import serve_modelexpress
 from prime_rl.utils.process import wait_for_port
 
 
@@ -26,7 +26,7 @@ def test_serve_modelexpress_exits_0_on_sigterm_and_1_on_child_exit(tmp_path: Pat
             "modelexpress", [sys.executable, "-c", "import time; time.sleep(60)"], base_env, log_dir / "m.log"
         )
 
-    monkeypatch.setattr("prime_rl.components.modelexpress_server.start_modelexpress", _fake_start)
+    monkeypatch.setattr("prime_rl.entrypoints.modelexpress_server.start_modelexpress", _fake_start)
     cfg = ModelExpressServerConfig(port=8001, log_dir=tmp_path / "term")
 
     def _send_term():
@@ -42,5 +42,5 @@ def test_serve_modelexpress_exits_0_on_sigterm_and_1_on_child_exit(tmp_path: Pat
         processes.start("valkey", [sys.executable, "-c", "import time; time.sleep(60)"], base_env, log_dir / "v.log")
         processes.start("modelexpress", [sys.executable, "-c", "import sys; sys.exit(0)"], base_env, log_dir / "m.log")
 
-    monkeypatch.setattr("prime_rl.components.modelexpress_server.start_modelexpress", _fake_crash)
+    monkeypatch.setattr("prime_rl.entrypoints.modelexpress_server.start_modelexpress", _fake_crash)
     assert serve_modelexpress(ModelExpressServerConfig(port=8001, log_dir=tmp_path / "crash")) == 1
