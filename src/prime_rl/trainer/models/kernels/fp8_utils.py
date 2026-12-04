@@ -10,6 +10,10 @@ FP8_MAX = tl.constexpr(448.0)
 FP8_MIN = tl.constexpr(-448.0)
 FP8_MAX_RECIPROCAL = tl.constexpr(1.0 / 448.0)
 GROUP_ALIGNMENT = 128
+# Floors of a cast's amax. Activations keep vLLM's 1e-10, so the forward casts match the rollouts' quantization;
+# gradients far below the loss's scale keep exact scales down to 1e-30 instead of flushing toward zero.
+ACTIVATION_AMAX_FLOOR = 1e-10
+GRAD_AMAX_FLOOR = 1e-30
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -111,6 +115,17 @@ def _build_grouped_layout_kernel(
 
 
 @triton.jit
+def _nan_max(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _amax(x, axis: tl.constexpr):
+    """``max |x|`` along ``axis``, NaN if any element is NaN."""
+    return tl.reduce(tl.abs(x), axis, _nan_max)
+
+
+@triton.jit
 def _per_token_fp8_kernel(
     x_ptr,
     out_ptr,
@@ -126,6 +141,7 @@ def _per_token_fp8_kernel(
     USE_UE8M0: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr = ACTIVATION_AMAX_FLOOR,
 ):
     pid_m = tl.program_id(axis=0)
     pid_k = tl.program_id(axis=1)
@@ -139,14 +155,14 @@ def _per_token_fp8_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
+    amax = _nan_max(_amax(x, 1), AMAX_FLOOR)
     scale = tl.math.div_rn(amax, FP8_MAX)
     if USE_UE8M0:
         scale = tl.exp2(tl.ceil(tl.log2(scale)))
-        y = tl.clamp(x * (1.0 / scale)[:, None], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * (1.0 / scale)[:, None], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     else:
         # vLLM's per-token-group quant multiplies by the exact reciprocal (vllm-project/vllm#61343)
-        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[:, None], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[:, None], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     tl.store(
         out_ptr + row_offsets_i64[:, None] * stride_ym + col_offsets_i64[None, :] * stride_yn,
         y.to(tl.float8e4nv),
@@ -175,6 +191,7 @@ def _grouped_per_token_fp8_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_BLOCK_M: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr,
 ):
     pid_blk = tl.program_id(axis=0)
     pid_sub = tl.program_id(axis=1)
@@ -197,14 +214,14 @@ def _grouped_per_token_fp8_kernel(
         mask=valid_rows[:, None] & valid_cols[None, :],
         other=0.0,
     ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
+    amax = _nan_max(_amax(x, 1), AMAX_FLOOR)
     scale = tl.math.div_rn(amax, FP8_MAX)
     if USE_UE8M0:
         scale = tl.exp2(tl.ceil(tl.log2(scale)))
-        y = tl.clamp(x * (1.0 / scale)[:, None], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * (1.0 / scale)[:, None], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     else:
         # vLLM's per-token-group quant multiplies by the exact reciprocal (vllm-project/vllm#61343)
-        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[:, None], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[:, None], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     tl.store(
         out_ptr + dst_rows_i64[:, None] * stride_ym + col_offsets_i64[None, :] * stride_yn,
         y.to(tl.float8e4nv),
@@ -232,6 +249,7 @@ def _grouped_per_channel_fp8_kernel(
     K_MAJOR: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr,
 ):
     pid_blk = tl.program_id(axis=0)
     pid_n = tl.program_id(axis=1)
@@ -253,14 +271,14 @@ def _grouped_per_channel_fp8_kernel(
         mask=valid_rows[:, None] & valid_cols[None, :],
         other=0.0,
     ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-10)
+    amax = _nan_max(_amax(x, 0), AMAX_FLOOR)
     scale = tl.math.div_rn(amax, FP8_MAX)
     if USE_UE8M0:
         scale = tl.exp2(tl.ceil(tl.log2(scale)))
-        y = tl.clamp(x * (1.0 / scale)[None, :], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * (1.0 / scale)[None, :], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     else:
         # vLLM's per-token-group quant multiplies by the exact reciprocal (vllm-project/vllm#61343)
-        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[None, :], FP8_MIN, FP8_MAX)
+        y = tl.clamp(x * tl.math.div_rn(1.0, scale)[None, :], FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
     flat_base = block_start.to(tl.int64) * BLOCK_K * cols
     if K_MAJOR:
         out_ptrs = out_ptr + flat_base + col_offsets_i64[:, None] * aligned_m + row_offsets_i64[None, :]
@@ -334,7 +352,7 @@ def _grouped_per_block_fp8_kernel(
 
 
 def per_token_cast_to_fp8_triton(
-    x: torch.Tensor, use_ue8m0: bool, gran_k: int = GROUP_ALIGNMENT
+    x: torch.Tensor, use_ue8m0: bool, gran_k: int = GROUP_ALIGNMENT, amax_floor: float = ACTIVATION_AMAX_FLOOR
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 2
     assert gran_k == GROUP_ALIGNMENT
@@ -357,6 +375,7 @@ def per_token_cast_to_fp8_triton(
         USE_UE8M0=use_ue8m0,
         BLOCK_M=32,
         BLOCK_K=gran_k,
+        AMAX_FLOOR=amax_floor,
         num_warps=4,
     )
     return out, sf
@@ -371,6 +390,7 @@ def grouped_per_token_cast_to_fp8_triton(
     block_starts_tensor: torch.Tensor,
     use_ue8m0: bool,
     gran_k: int = GROUP_ALIGNMENT,
+    amax_floor: float = ACTIVATION_AMAX_FLOOR,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 2
     assert gran_k == GROUP_ALIGNMENT
@@ -402,6 +422,7 @@ def grouped_per_token_cast_to_fp8_triton(
         BLOCK_M=32,
         BLOCK_K=gran_k,
         GROUP_BLOCK_M=GROUP_ALIGNMENT,
+        AMAX_FLOOR=amax_floor,
         num_warps=4,
     )
     return out, sf
@@ -417,6 +438,7 @@ def grouped_per_channel_cast_to_fp8_sm90_kmajor_triton(
     block_starts_tensor: torch.Tensor,
     use_ue8m0: bool,
     gran_k: int = GROUP_ALIGNMENT,
+    amax_floor: float = ACTIVATION_AMAX_FLOOR,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 2
     assert gran_k == GROUP_ALIGNMENT
@@ -445,6 +467,7 @@ def grouped_per_channel_cast_to_fp8_sm90_kmajor_triton(
         K_MAJOR=True,
         BLOCK_K=gran_k,
         BLOCK_N=block_n,
+        AMAX_FLOOR=amax_floor,
         num_warps=2,
     )
     return out, sf.T
@@ -460,6 +483,7 @@ def grouped_per_channel_cast_to_fp8_rowmajor_triton(
     block_starts_tensor: torch.Tensor,
     use_ue8m0: bool,
     gran_k: int = GROUP_ALIGNMENT,
+    amax_floor: float = ACTIVATION_AMAX_FLOOR,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 2
     assert gran_k == GROUP_ALIGNMENT
@@ -488,6 +512,7 @@ def grouped_per_channel_cast_to_fp8_rowmajor_triton(
         K_MAJOR=False,
         BLOCK_K=gran_k,
         BLOCK_N=block_n,
+        AMAX_FLOOR=amax_floor,
         num_warps=2,
     )
     return out, sf
@@ -580,7 +605,7 @@ def per_block_cast_to_fp8_tp_triton(
 
 
 def per_token_cast_to_fp8_tp_triton(
-    x: torch.Tensor, use_ue8m0: bool, gran_k: int = GROUP_ALIGNMENT
+    x: torch.Tensor, use_ue8m0: bool, gran_k: int = GROUP_ALIGNMENT, amax_floor: float = ACTIVATION_AMAX_FLOOR
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-token fp8 cast of ``x.T`` without materializing the transpose, with scales in DeepGEMM's MN-major TMA layout."""
     assert x.dim() == 2
@@ -608,6 +633,7 @@ def per_token_cast_to_fp8_tp_triton(
         USE_UE8M0=use_ue8m0,
         BLOCK_M=32,
         BLOCK_K=gran_k,
+        AMAX_FLOOR=amax_floor,
         num_warps=4,
     )
     return out, sf

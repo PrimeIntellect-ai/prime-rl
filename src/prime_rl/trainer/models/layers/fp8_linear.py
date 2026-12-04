@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
+    GRAD_AMAX_FLOOR,
     ceil_div,
     grouped_per_block_cast_to_fp8_triton,
     per_block_cast_to_fp8_tp_triton,
@@ -55,7 +56,7 @@ def _fp8_blockwise_mm_backward(
     grad_weight = weight.new_empty(weight.shape)
 
     if needs_grad_x:
-        grad_output_fp8 = per_token_cast_to_fp8_triton(grad_output_2d, use_ue8m0, block_size)
+        grad_output_fp8 = per_token_cast_to_fp8_triton(grad_output_2d, use_ue8m0, block_size, GRAD_AMAX_FLOOR)
         weight_dx_fp8 = per_block_cast_to_fp8_tp_triton(weight, use_ue8m0, block_size)
         grad_x_2d = torch.empty_like(x_2d)
         deep_gemm.fp8_gemm_nt(grad_output_fp8, weight_dx_fp8, grad_x_2d)
@@ -69,7 +70,7 @@ def _fp8_blockwise_mm_backward(
             pad_rows = padded_tokens - num_tokens
             grad_output_2d = torch.nn.functional.pad(grad_output_2d, (0, 0, 0, pad_rows))
             x_2d = torch.nn.functional.pad(x_2d, (0, 0, 0, pad_rows))
-        grad_output_t_fp8 = per_token_cast_to_fp8_tp_triton(grad_output_2d, use_ue8m0, block_size)
+        grad_output_t_fp8 = per_token_cast_to_fp8_tp_triton(grad_output_2d, use_ue8m0, block_size, GRAD_AMAX_FLOOR)
         x_t_fp8 = per_token_cast_to_fp8_tp_triton(x_2d, use_ue8m0, block_size)
         grad_weight_fp32 = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
         deep_gemm.fp8_gemm_nt(
@@ -182,7 +183,7 @@ def _fp8_blockwise_bmm_backward(
 
     if needs_grad_x:
         grad_output_fp8, grad_output_sf = per_token_cast_to_fp8_triton(
-            grad_output_2d.view(-1, out_features_per_group), use_ue8m0, block_size
+            grad_output_2d.view(-1, out_features_per_group), use_ue8m0, block_size, GRAD_AMAX_FLOOR
         )
         weight_t_fp8, weight_t_sf = grouped_per_block_cast_to_fp8_triton(
             weight.view(n_groups, out_features_per_group, in_features).transpose(1, 2), use_ue8m0, block_size
@@ -209,7 +210,9 @@ def _fp8_blockwise_bmm_backward(
             pad_rows = padded_tokens - num_tokens
             grad_output_2d = torch.nn.functional.pad(grad_output_2d, (0, 0, 0, pad_rows))
             x_2d = torch.nn.functional.pad(x_2d, (0, 0, 0, pad_rows))
-        grad_output_t_fp8, grad_output_t_sf = per_token_cast_to_fp8_tp_triton(grad_output_2d, use_ue8m0, block_size)
+        grad_output_t_fp8, grad_output_t_sf = per_token_cast_to_fp8_tp_triton(
+            grad_output_2d, use_ue8m0, block_size, GRAD_AMAX_FLOOR
+        )
         x_t_fp8, x_t_sf = per_token_cast_to_fp8_tp_triton(x_2d, use_ue8m0, block_size)
         grad_weight_fp32 = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
         for group in range(n_groups):
