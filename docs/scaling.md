@@ -54,7 +54,6 @@ CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 # shell 2, GPUs 2–3, port 8001
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
   --inference.server.port 8001 \
-  --orchestrator.model.client.base-url http://localhost:8001/v1 \
   --run.name exp2
 
 # watch both side by side

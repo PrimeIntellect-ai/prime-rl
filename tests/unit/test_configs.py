@@ -1086,15 +1086,23 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
 
-def test_single_node_orchestrator_must_send_to_the_inference_server_port():
-    with pytest.raises(ValidationError, match=r"base_url port \(8002\) does not match inference.server.port \(8001\)"):
-        rl_config(
-            inference={"server": {"port": 8001}},
-            orchestrator={"model": {"client": {"base_url": "http://localhost:8002/v1"}}},
-        )
-    rl_config(
-        inference={"server": {"port": 8001}}, orchestrator={"model": {"client": {"base_url": "http://x:8001/v1"}}}
-    )
+@pytest.mark.parametrize(
+    "client",
+    [
+        {"model": {"client": {"base_url": "http://localhost:8001/v1"}}},
+        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}},
+        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}, "inference_metrics_roles": ["decode"]},
+    ],
+)
+def test_a_run_that_starts_inference_rejects_hand_set_endpoints(client):
+    """The processes find the servers the run starts, so a hand-set URL can only disagree with them."""
+    with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
+        rl_config(inference={}, orchestrator=client)
+    eval_client = {"client": client["model"]["client"], **{k: v for k, v in client.items() if k != "model"}}
+    with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
+        SFTConfig.model_validate({"eval": {**SFT_ONLINE_EVAL, **eval_client}, "inference": {}})
+    # Without [inference] they point at a server that the run does not start.
+    rl_config(orchestrator={"model": {"client": {"base_url": "http://pool:8000/v1"}}})
 
 
 def test_rl_warns_about_servers_it_does_not_start():

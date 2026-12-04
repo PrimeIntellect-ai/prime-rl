@@ -1,6 +1,5 @@
 import warnings
 from typing import Annotated, TypeAlias
-from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
@@ -13,7 +12,7 @@ from prime_rl.configs.base import (
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
-from prime_rl.configs.blocks.client import has_default_base_url
+from prime_rl.configs.blocks.client import reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
@@ -357,12 +356,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"({self.model.name}). Remove inference.vllm.model to inherit it."
             )
 
-        client = self.eval.client
-        if not has_default_base_url(client) and urlparse(client.base_url).port != self.inference.server.port:
-            raise ValueError(
-                f"eval.client.base_url port ({urlparse(client.base_url).port}) does not match "
-                f"inference.server.port ({self.inference.server.port})."
-            )
+        reject_derived_endpoints(
+            self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
+        )
         return self
 
     ### Auto-setup and validate shared configs

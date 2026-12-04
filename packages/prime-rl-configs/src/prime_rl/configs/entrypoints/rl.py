@@ -2,7 +2,6 @@ import uuid
 import warnings
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeAlias
-from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
@@ -18,7 +17,7 @@ from prime_rl.configs.base import (
 )
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
-from prime_rl.configs.blocks.client import has_default_base_url
+from prime_rl.configs.blocks.client import reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
@@ -804,16 +803,15 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_client_port(self):
-        """An orchestrator client URL set by hand must reach the run's router."""
-        client = self.orchestrator.model.client
-        if self.inference is not None and not has_default_base_url(client):
-            port = urlparse(client.base_url).port
-            if port != self.inference.server.port:
-                raise ValueError(
-                    f"orchestrator.model.client.base_url port ({port}) does not match inference.server.port "
-                    f"({self.inference.server.port}). Remove the base_url to reach the run's router."
-                )
+    def validate_client_endpoints(self):
+        if self.inference is not None:
+            orchestrator = self.orchestrator
+            reject_derived_endpoints(
+                orchestrator.model.client,
+                orchestrator.inference_metrics_roles,
+                "orchestrator.model.client",
+                "orchestrator.inference_metrics_roles",
+            )
         return self
 
     @model_validator(mode="after")
