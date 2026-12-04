@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,17 @@ def test_pd_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeyp
     assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
 
 
+def test_an_engine_applies_its_node_env_under_its_config_env_vars(monkeypatch):
+    monkeypatch.setattr(engine_module, "start_component", lambda *args: None)
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.server", types.SimpleNamespace(setup_vllm_env=lambda c: None))
+    node = {"GLOO_SOCKET_IFNAME": "bond0", "UCX_NET_DEVICES": "mlx5_0:1"}
+    monkeypatch.setattr(engine_module, "node_env", lambda config, wiring, run_dir: node)
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "inherited")
+    monkeypatch.setenv("UCX_NET_DEVICES", "all")
+    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all"}))
+    assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("bond0", "all")
+
+
 def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
     deployment = {"type": "disaggregated", "decode_kv_cache_offload": {**MOONCAKE, "lease_ttl_s": 90}}
     config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE)
@@ -128,6 +140,28 @@ def test_an_engine_node_joins_the_store_and_runs_its_client_while_it_serves(monk
     finally:
         for process in masters + clients:
             process.kill()
+
+
+def test_an_engine_starts_its_per_rank_servers_as_rank_servers(monkeypatch):
+    commands = []
+
+    class Exited:
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            self.args = command
+
+        def poll(self):
+            return 0
+
+    config = EngineConfig()
+    server = engine_module.RankServer(config, [0], {})
+    monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
+    monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
+    assert engine_module.serve_per_rank(config) == 1
+    [command] = commands
+    assert command[1:4] == ["-m", "prime_rl.components.engine", engine_module.RANK_SERVER]
 
 
 def test_rank_servers_skip_the_node_setup_of_their_engine(monkeypatch):
