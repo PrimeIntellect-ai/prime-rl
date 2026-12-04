@@ -350,6 +350,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
                     "WANDB_SHARED_LABEL": "online-eval",
                 },
                 log_path=log_dir / "eval.log",
+                terminal=True,
             )
 
         gpus_suffix = f" on GPU(s) {' '.join(map(str, trainer_gpu_ids))}" if trainer_gpu_ids else ""
@@ -379,6 +380,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             ),
             env=trainer_env,
             log_path=log_dir / "trainer.log",
+            terminal=True,
         )
 
         logger.success("Launcher complete")
@@ -387,7 +389,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
 
         # Wait for the trainer (and the online-eval process, which drains its final evals
         # after the trainer's last checkpoint) while surfacing any process failure.
-        processes.wait("trainer", *(["online-eval"] if config.eval is not None else []))
+        processes.wait()
         logger.success("Training finished!")
 
 
