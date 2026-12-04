@@ -65,6 +65,11 @@ def apply_shared_vllm_patches():
 
     if fast_prefix_lookup_enabled():
         monkey_patch_fast_prefix_lookup()
+    from prime_rl.inference.vllm.fast_block_ids import fast_block_ids_enabled, monkey_patch_fast_block_ids
+
+    # Before the NIXL spill patch below, which wraps update_state_after_alloc again.
+    if fast_block_ids_enabled():
+        monkey_patch_fast_block_ids()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
