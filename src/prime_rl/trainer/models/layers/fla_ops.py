@@ -8,7 +8,8 @@ from fla.modules.norm.fused_norm_gate import layer_norm_gated_bwd, layer_norm_ga
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.gate import fused_beta_sigmoid_bwd, fused_beta_sigmoid_fwd
 from fla.ops.cp import FLACPContext, build_cp_context
-from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule_bwd, chunk_gated_delta_rule_fwd
+from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
+from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd
 from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.utils.index import prepare_chunk_indices as fla_prepare_chunk_indices
@@ -287,7 +288,7 @@ def _gdn_fwd(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
     q, q_rstd = l2norm_fwd(q)
     k, k_rstd = l2norm_fwd(k)
-    g_cumsum, o, A, _, h0, _ = chunk_gated_delta_rule_fwd(
+    g_cumsum, o, A, _, h0, *_ = chunk_gated_delta_rule_fwd(
         q=q,
         k=k,
         v=v,
