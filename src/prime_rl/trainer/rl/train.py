@@ -377,7 +377,11 @@ def train(config: TrainerConfig):
     max_peak_memory = 0.0
     controller = Controller(requires_step=False)
     control_server = ControlServer(
-        controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir, remote=ckpt_manager.remote
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
     )
     control_server.start()
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()

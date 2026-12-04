@@ -26,9 +26,12 @@ class ControlServer:
         ckpt_dir: Path | None = None,
         *,
         remote: ObjectStore | None = None,
+        remote_dir: str | None = None,
     ) -> None:
         self.server = (
-            _UvicornServer(_uvicorn_config(create_app(controller, ckpt_dir, remote=remote), config))
+            _UvicornServer(
+                _uvicorn_config(create_app(controller, ckpt_dir, remote=remote, remote_dir=remote_dir), config)
+            )
             if config is not None
             else None
         )

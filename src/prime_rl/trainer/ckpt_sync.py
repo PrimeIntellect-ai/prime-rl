@@ -19,6 +19,7 @@ exits it non-zero, which the trainer raises on its next command."""
 
 import argparse
 import asyncio
+import json
 import os
 import queue
 import re
@@ -35,6 +36,9 @@ from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_step_path, try_rmtree
 
 METADATA_FILE = ".metadata"
+PROGRESS_FILE = ".sync_progress.json"
+PROGRESS_WRITE_INTERVAL_SECONDS = 2.0
+PROGRESS_MAX_AGE_SECONDS = 60.0
 # R2 needs equal-size multipart parts. 64 MB parts with this many in flight reach the link rate
 TRANSFER_PART_BYTES = 64 << 20
 UPLOAD_PARTS_PER_FILE = 32
@@ -44,6 +48,65 @@ UPLOADS_POLL_SECONDS = 1
 UPLOADS_LOG_SECONDS = 60
 STEP_KEY = re.compile(r"step_(\d+)/")
 SHARD_RANK = re.compile(r"__(\d+)_\d+\.distcp")
+
+
+class _ProgressReporter:
+    """Atomically writes active transfer progress for node 0 so the control API can report live speed and ETA."""
+
+    def __init__(self, ckpt_dir: Path, step: int, direction: str, bytes_total: int, *, enabled: bool) -> None:
+        self.path = ckpt_dir / PROGRESS_FILE
+        self.step = step
+        self.direction = direction
+        self.bytes_total = max(0, bytes_total)
+        self.enabled = enabled
+        self.started_at = time.monotonic()
+        self.last_written = 0.0
+        self.bytes_transferred = 0
+
+    def update(self, bytes_transferred: int, *, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        self.bytes_transferred = max(
+            self.bytes_transferred, min(bytes_transferred, self.bytes_total or bytes_transferred)
+        )
+        now = time.monotonic()
+        if not force and now - self.last_written < PROGRESS_WRITE_INTERVAL_SECONDS:
+            return
+        self.last_written = now
+        elapsed = now - self.started_at
+        rate = int(self.bytes_transferred / elapsed) if elapsed > 0 and self.bytes_transferred > 0 else 0
+        remaining = max(0, self.bytes_total - self.bytes_transferred)
+        eta = int(remaining / rate) if rate > 0 and self.bytes_total > 0 else None
+        payload = {
+            "step": self.step,
+            "direction": self.direction,
+            "bytes_transferred": self.bytes_transferred,
+            "bytes_total": self.bytes_total,
+            "rate_bytes_per_sec": rate,
+            "eta_seconds": eta,
+            "updated_at": time.time(),
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.path.with_suffix(".json.tmp")
+        partial.write_text(json.dumps(payload))
+        partial.replace(self.path)
+
+    def clear(self) -> None:
+        if self.enabled:
+            self.path.unlink(missing_ok=True)
+
+
+def read_sync_progress(ckpt_dir: Path, *, max_age_seconds: float = PROGRESS_MAX_AGE_SECONDS) -> dict | None:
+    """Read live transfer progress written by node 0's sync process, or None when idle or stale."""
+    path = ckpt_dir / PROGRESS_FILE
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, (int, float)) or time.time() - updated_at > max_age_seconds:
+        return None
+    return data
 
 
 class CheckpointSync:
@@ -82,7 +145,13 @@ class CheckpointSync:
             key=lambda meta: meta["path"],
         )
         start_time = time.perf_counter()
-        asyncio.run(self._get(objects[self.node_rank :: self.num_nodes]))
+        total_bytes = sum(meta["size"] for meta in objects)
+        reporter = _ProgressReporter(self.ckpt_dir, step, "download", total_bytes, enabled=self.node_rank == 0)
+        reporter.update(0, force=True)
+        try:
+            asyncio.run(self._get(objects[self.node_rank :: self.num_nodes], reporter=reporter))
+        finally:
+            reporter.clear()
         self.logger.info(f"Pulled step {step} from the remote in {time.perf_counter() - start_time:.1f}s")
         return f"pulled {step}"
 
@@ -97,23 +166,39 @@ class CheckpointSync:
         remote."""
         path = self._get_path(step)
         start_time = time.perf_counter()
-        asyncio.run(self._put(_get_rank_files(path, self.ranks)))
+        rank_files = _get_rank_files(path, self.ranks)
         if self.node_rank != 0:
+            asyncio.run(self._put(rank_files))
             return
 
         model_files = [file for file in path.parent.iterdir() if file.is_file()]
-        asyncio.run(self._put([*model_files, *path.glob("mapping.json")]))
-        self._wait_for_uploads(step, _get_rank_files(path, self.world))
-        asyncio.run(self._put([path / METADATA_FILE]))
+        extra_files = [*model_files, *path.glob("mapping.json")]
+        world_files = _get_rank_files(path, self.world)
+        metadata_file = path / METADATA_FILE
+        total_bytes = sum(file.stat().st_size for file in [*world_files, *extra_files, metadata_file] if file.exists())
+        reporter = _ProgressReporter(self.ckpt_dir, step, "upload", total_bytes, enabled=True)
+        reporter.update(0, force=True)
+        try:
+            asyncio.run(self._put(rank_files, reporter=reporter, scale=self.num_nodes))
+            asyncio.run(self._put(extra_files, reporter=reporter))
+            self._wait_for_uploads(step, world_files, reporter=reporter)
+            asyncio.run(self._put([metadata_file], reporter=reporter))
+        finally:
+            reporter.clear()
         self.logger.info(f"Uploaded step {step} to the remote in {time.perf_counter() - start_time:.1f}s")
 
-    async def _get(self, objects: list[dict]) -> None:
+    async def _get(self, objects: list[dict], *, reporter: _ProgressReporter | None = None) -> None:
         in_flight = asyncio.Semaphore(DOWNLOAD_PARTS_IN_FLIGHT)
+        local_bytes = 0
 
         async def get_part(key: str, start: int, end: int, fd: int) -> None:
+            nonlocal local_bytes
             async with in_flight:
                 part = await obstore.get_range_async(self.remote, key, start=start, end=end)
             os.pwrite(fd, memoryview(part), start)
+            if reporter is not None:
+                local_bytes += end - start
+                reporter.update(local_bytes * self.num_nodes)
 
         async def get_object(meta: dict) -> None:
             file = self.ckpt_dir / meta["path"]
@@ -138,27 +223,36 @@ class CheckpointSync:
     def _get_key(self, file: Path) -> str:
         return file.relative_to(self.ckpt_dir).as_posix()
 
-    async def _put(self, files: list[Path]) -> None:
-        await asyncio.gather(
-            *[
-                obstore.put_async(
-                    self.remote,
-                    self._get_key(file),
-                    file,
-                    chunk_size=TRANSFER_PART_BYTES,
-                    max_concurrency=UPLOAD_PARTS_PER_FILE,
-                )
-                for file in files
-            ]
-        )
+    async def _put(self, files: list[Path], *, reporter: _ProgressReporter | None = None, scale: int = 1) -> None:
+        base = reporter.bytes_transferred if reporter is not None else 0
+        done = 0
 
-    def _wait_for_uploads(self, step: int, files: list[Path]) -> None:
+        async def put_one(file: Path) -> None:
+            nonlocal done
+            await obstore.put_async(
+                self.remote,
+                self._get_key(file),
+                file,
+                chunk_size=TRANSFER_PART_BYTES,
+                max_concurrency=UPLOAD_PARTS_PER_FILE,
+            )
+            if reporter is not None:
+                done += file.stat().st_size
+                reporter.update(base + done * scale)
+
+        await asyncio.gather(*[put_one(file) for file in files])
+
+    def _wait_for_uploads(self, step: int, files: list[Path], *, reporter: _ProgressReporter | None = None) -> None:
         """Wait until every rank's files are in the remote: the other nodes upload theirs."""
         expected = {self._get_key(file) for file in files}
         start_time = last_log_time = time.perf_counter()
-        while missing := expected - {
-            meta["path"] for meta in obstore.list(self.remote, prefix=f"step_{step}").collect()
-        }:
+        while True:
+            listed = obstore.list(self.remote, prefix=f"step_{step}").collect()
+            if reporter is not None:
+                reporter.update(sum(meta["size"] for meta in listed))
+            missing = expected - {meta["path"] for meta in listed}
+            if not missing:
+                return
             if time.perf_counter() - last_log_time >= UPLOADS_LOG_SECONDS:
                 last_log_time = time.perf_counter()
                 self.logger.warning(
