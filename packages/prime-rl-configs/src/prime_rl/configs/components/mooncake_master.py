@@ -19,6 +19,7 @@ class MooncakeMasterConfig(ComponentConfig):
     """Config of the Mooncake store master and HTTP metadata server. The engines of a run with Mooncake KV cache
     offload share it: each engine node joins its client to this one master."""
 
+    role = "mooncake_master"
     command = ["python", "-m", "prime_rl.components.mooncake_master"]
     kind = "service"
 

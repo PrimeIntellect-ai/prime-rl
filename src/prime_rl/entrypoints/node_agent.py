@@ -3,7 +3,8 @@
 The local and SLURM launchers start one node agent per node: the local launchers in-process, a SLURM job on each
 node through ``srun python -m prime_rl.entrypoints.node_agent <launch.json> --node <index> --hosts <host> ...``.
 The agent starts each process that the launch puts on its node as ``<command> @ <key>.json``, with the contract env
-(the wiring of ``prime_rl.utils.wiring``, ``PRL_RUN_ID`` and the admin token in ``PRL_ADMIN_TOKEN``) and its GPUs,
+(the wiring of ``prime_rl.utils.wiring``, ``PRL_RUN_ID`` and the admin token as its ``admin_token`` use asks) and
+its GPUs,
 and watches them:
 
 - A task (trainer, orchestrator, online evals) that exits 0 on its node rank 0 marks itself done in ``done_dir``.
@@ -26,45 +27,16 @@ import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
 
-from pydantic import BaseModel
-
-from prime_rl.configs.base import LAUNCH_FILE, LAUNCH_VERSION, Placement
-from prime_rl.utils.admin_token import digest_var
+from prime_rl.configs.base import LAUNCH_FILE, Launch, LaunchComponent
+from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import config_attempt
 from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
-from prime_rl.utils.startup import ADMIN_TOKEN_VAR
+from prime_rl.utils.startup import ADMIN_TOKEN_DIGEST_VAR, ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
 
 DONE_DIR = "done"
-
-
-class LaunchComponent(Placement):
-    command: list[str]
-    kind: Literal["task", "service"]
-
-
-class LaunchStep(BaseModel):
-    command: list[str]
-    config: str
-
-
-class Launch(BaseModel):
-    """``launch.json``: how and where to start each component of a run."""
-
-    version: int
-    admin_token_vars: list[str]
-    init: LaunchStep
-    components: dict[str, LaunchComponent]
-
-    @classmethod
-    def read(cls, path: Path) -> "Launch":
-        launch = cls.model_validate_json(path.read_text())
-        if launch.version != LAUNCH_VERSION:
-            raise ValueError(f"{path} has launch version {launch.version}; this prime-rl reads {LAUNCH_VERSION}")
-        return launch
 
 
 def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[str, list[int]]:
@@ -148,11 +120,10 @@ class NodeAgent:
         self.wiring = Wiring({**external, **own})
         self.ckpt_dir = ckpt_dir
         self.grace_period = grace_period
-        token = admin_token(self.launch, environ)
-        hidden = {ADMIN_TOKEN_VAR, *self.launch.admin_token_vars, *map(digest_var, self.launch.admin_token_vars)}
+        self.token = admin_token(self.launch, environ)
+        names = self.launch.admin_token_vars
+        hidden = {ADMIN_TOKEN_VAR, ADMIN_TOKEN_DIGEST_VAR, *names, *map(digest_var, names)}
         self.base_env = {key: value for key, value in environ.items() if key not in hidden}
-        if token is not None:
-            self.base_env[ADMIN_TOKEN_VAR] = token
         self.running: dict[tuple[str, int], subprocess.Popen] = {}
         self.exit_code: int | None = None
 
@@ -193,6 +164,11 @@ class NodeAgent:
 
     def env(self, key: str, rank: int, gpus: list[int] | None) -> dict[str, str]:
         env = {**self.base_env, **self.wiring.env(key, rank)}
+        use = self.launch.components[key].admin_token
+        if self.token is not None and use.sends is not None:
+            env[ADMIN_TOKEN_VAR] = self.token
+        elif self.token is not None and use.checks is not None:
+            env[ADMIN_TOKEN_DIGEST_VAR] = admin_token_digest(self.token)
         if gpus is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
         return env

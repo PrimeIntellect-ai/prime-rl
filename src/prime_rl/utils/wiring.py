@@ -10,6 +10,9 @@ A launcher sets three environment variables for each process it starts:
 Each process derives every peer address from these: the trainer's rendezvous, the orchestrator's rollout socket,
 the router's engine URLs, an engine's data parallel rank and head. A process started without them runs every
 component on ``localhost``.
+
+A launcher may also set ``PRL_OWN_IP``, the address that the other nodes reach the process at (a Kubernetes pod's
+``status.podIP``). Without it, the process finds the address itself.
 """
 
 import json
@@ -20,6 +23,7 @@ from dataclasses import dataclass
 HOSTS_VAR = "PRL_HOSTS"
 COMPONENT_VAR = "PRL_COMPONENT"
 NODE_RANK_VAR = "PRL_NODE_RANK"
+OWN_IP_VAR = "PRL_OWN_IP"
 LOCALHOST = "localhost"
 
 
@@ -97,7 +101,7 @@ class Wiring:
         """The IPv4 address that the other nodes reach this process at."""
         if self.is_local:
             return "127.0.0.1"
-        return local_ip()
+        return os.environ.get(OWN_IP_VAR) or local_ip()
 
 
 def interface_of(ip: str) -> str | None:

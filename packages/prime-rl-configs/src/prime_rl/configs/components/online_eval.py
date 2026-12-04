@@ -85,6 +85,7 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     and runs the due sources against the updated weights. The launcher fills the fields below
     from the resolved SFT config."""
 
+    role = "online_eval"
     command = ["python", "-m", "prime_rl.components.online_eval"]
     kind = "task"
 

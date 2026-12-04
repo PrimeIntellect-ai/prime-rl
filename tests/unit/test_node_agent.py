@@ -12,15 +12,20 @@ from pathlib import Path
 import pytest
 
 from prime_rl.components.torchrun import torchrun_command
-from prime_rl.configs.base import LAUNCH_FILE, AdminTokenUse, dump_launch
+from prime_rl.configs.base import LAUNCH_FILE, AdminTokenUse, Launch, LaunchComponent, dump_launch
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.entrypoints import node_agent as node_agent_module
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
-from prime_rl.entrypoints.node_agent import LaunchComponent, NodeAgent, local_agent, node_map
+from prime_rl.entrypoints.node_agent import NodeAgent, local_agent, node_map
 from prime_rl.utils.admin_token import admin_token_digest
-from prime_rl.utils.startup import pin_attempt, scope_admin_token
+from prime_rl.utils.startup import (
+    ADMIN_TOKEN_DIGEST_VAR,
+    ADMIN_TOKEN_VAR,
+    pin_attempt,
+    scope_admin_token,
+)
 from prime_rl.utils.wiring import Wiring
 
 REVERSE_TEXT = {"id": "reverse-text"}
@@ -31,18 +36,17 @@ WRITE_ENV = (
 )
 
 
-def python(code: str, kind: str = "task", **placement) -> dict:
-    return {"command": [sys.executable, "-c", code], "kind": kind, **placement}
+def python(code: str, kind: str = "task", role: str = "trainer", **fields) -> dict:
+    return {"role": role, "command": [sys.executable, "-c", code], "kind": kind, **fields}
 
 
-def launch(tmp_path: Path, components: dict[str, dict], admin_token_vars: list[str] | None = None) -> Path:
+def launch(tmp_path: Path, components: dict[str, dict]) -> Path:
     """Write a launch.json in attempt 1 of the run at ``tmp_path``, as prepare-attempt leaves it."""
     config_dir = tmp_path / "configs" / "attempt_1" / "resolved"
     config_dir.mkdir(parents=True)
     (tmp_path / "configs" / "latest").symlink_to("attempt_1")
     launch = {
         "version": 1,
-        "admin_token_vars": admin_token_vars or [],
         "init": {"command": ["true"], "config": "x.json"},
         "components": components,
     }
@@ -107,12 +111,18 @@ def test_a_run_waits_for_the_tasks_of_other_nodes(tmp_path):
 def test_each_process_gets_only_the_contract_env_and_its_gpus(tmp_path, monkeypatch):
     monkeypatch.setattr(node_agent_module, "get_physical_gpu_ids", lambda: [4, 5, 6, 7])
     components = {
-        "trainer": python(WRITE_ENV, gpus_per_node=2),
-        "engine": python(WRITE_ENV, kind="service", gpus_per_node=1),
+        "trainer": python(WRITE_ENV, gpus_per_node=2, admin_token={"sends": "TOKEN"}),
+        "engine": python(WRITE_ENV, kind="service", gpus_per_node=1, admin_token={"checks": "TOKEN"}),
         "router": python(WRITE_ENV, kind="service"),
     }
-    environ = {"PATH": os.environ["PATH"], "PRL_RUN_ID": "run-1", "TOKEN": "secret", "TOKEN_SHA256": "stale"}
-    config_dir = launch(tmp_path, components, admin_token_vars=["TOKEN"])
+    environ = {
+        "PATH": os.environ["PATH"],
+        "PRL_RUN_ID": "run-1",
+        "TOKEN": "secret",
+        "TOKEN_SHA256": "stale",
+        "PRL_ADMIN_TOKEN_SHA256": "stale",
+    }
+    config_dir = launch(tmp_path, components)
     with local_agent(config_dir, environ):
         deadline = time.monotonic() + 30
         while len(list(config_dir.glob("*.env"))) < 3 and time.monotonic() < deadline:
@@ -123,13 +133,18 @@ def test_each_process_gets_only_the_contract_env_and_its_gpus(tmp_path, monkeypa
     assert env["trainer"]["CUDA_VISIBLE_DEVICES"] == "5,6"
     assert "CUDA_VISIBLE_DEVICES" not in env["router"]
     for key, values in env.items():
-        # The token vars of the launcher's env reach no process; each moves PRL_ADMIN_TOKEN where it uses it.
+        # The token vars of the launcher's env reach no process; each gets the token only as far as it uses it.
         assert "TOKEN" not in values and "TOKEN_SHA256" not in values
         assert "OMP_NUM_THREADS" not in values
         assert values["PRL_RUN_ID"] == "run-1"
-        assert values["PRL_ADMIN_TOKEN"] == "secret"
         assert values["PRL_COMPONENT"] == key
         assert json.loads(values["PRL_HOSTS"])[key] == ["localhost"]
+    tokens = {key: (values.get(ADMIN_TOKEN_VAR), values.get(ADMIN_TOKEN_DIGEST_VAR)) for key, values in env.items()}
+    assert tokens == {
+        "trainer": ("secret", None),
+        "engine": (None, admin_token_digest("secret")),
+        "router": (None, None),
+    }
 
 
 def test_a_run_reaches_the_components_it_does_not_start_at_the_hosts_its_launcher_names(tmp_path):
@@ -140,8 +155,11 @@ def test_a_run_reaches_the_components_it_does_not_start_at_the_hosts_its_launche
 
 
 def test_a_run_whose_processes_check_the_token_gets_a_fresh_one(tmp_path):
-    agent = NodeAgent(launch(tmp_path, {"trainer": python("pass")}, ["TOKEN"]) / LAUNCH_FILE, 0, ["n0"], {})
-    assert len(agent.base_env["PRL_ADMIN_TOKEN"]) > 20
+    components = {"trainer": python("pass", admin_token={"checks": "TOKEN"}), "router": python("pass")}
+    agent = NodeAgent(launch(tmp_path, components) / LAUNCH_FILE, 0, ["n0"], {})
+    assert len(agent.token) > 20
+    assert ADMIN_TOKEN_DIGEST_VAR in agent.env("trainer", 0, None)
+    assert NodeAgent(launch(tmp_path / "none", {"router": python("pass")}) / LAUNCH_FILE, 0, ["n0"], {}).token is None
 
 
 def test_a_component_on_several_nodes_logs_per_node_and_links_its_first(tmp_path):
@@ -155,7 +173,7 @@ def test_a_component_on_several_nodes_logs_per_node_and_links_its_first(tmp_path
 
 def test_services_take_the_first_nodes_and_colocated_components_share_them():
     components = {
-        key: LaunchComponent.model_validate({"command": ["x"], **fields})
+        key: LaunchComponent.model_validate({"role": "trainer", "command": ["x"], **fields})
         for key, fields in {
             "trainer": {"kind": "task", "nodes": 2},
             "orchestrator": {"kind": "task", "colocate": ["engine"], "colocate_node": -1},
@@ -254,7 +272,8 @@ def test_every_component_launches_from_its_launch_files(config, nodes):
     assert list(launch["components"]) == list(config.components())
     assert {f"{key}.json" for key in launch["components"]} | {LAUNCH_FILE, f"{config.entrypoint}.json"} == set(files)
     assert launch["init"] == {"command": ["prepare-attempt", config.entrypoint], "config": f"{config.entrypoint}.json"}
-    components = {key: LaunchComponent.model_validate(value) for key, value in launch["components"].items()}
+    components = Launch.model_validate(launch).components
+    assert all(component.role == type(config.components()[key]).role for key, component in components.items())
     assert len({node for nodes_ in node_map(components, nodes).values() for node in nodes_}) == nodes
 
 
@@ -291,6 +310,51 @@ def test_rl_runs_an_env_pool_replica_on_every_engine_node_of_each_pd_role():
     assert nodes["envs/train/reverse-text"] == [0, 1]
 
 
+def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_hosts():
+    """``colocate`` only packs nodes: with each node of each component on a host of its own, as a k8s launcher may
+    run them, every peer address a process derives names that peer's host."""
+    from urllib.parse import urlsplit
+
+    from prime_rl.components.router import wire_router
+    from prime_rl.orchestrator.clients import wire_inference_client
+    from prime_rl.orchestrator.envs import env_worker_pool_addresses
+
+    config = rl_config(
+        inference={"deployment": {"type": "disaggregated"}},
+        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
+        slurm={},
+    )
+    components = config.components()
+    hosts = {
+        key: [f"{key.replace('/', '-')}-{index}" for index in range(where.replicas * where.nodes)]
+        for key, where in config.placement().items()
+    }
+    engine_hosts = {*hosts["engine-prefill"], *hosts["engine-decode"]}
+
+    def host_of(url: str) -> str:
+        return urlsplit(url).hostname
+
+    router = wire_router(components["router"], Wiring(hosts, "router", 0))
+    assert {host_of(url) for url in router.prefill_urls + router.decode_urls} == engine_hosts
+
+    orchestrator = components["orchestrator"]
+    client, _ = wire_inference_client(
+        orchestrator.model.client,
+        orchestrator.inference_metrics_roles,
+        orchestrator.inference,
+        Wiring(hosts, "orchestrator", 0),
+    )
+    assert host_of(client.base_url) == hosts["router"][0]
+    assert {host_of(url) for url in client.admin_base_url} == engine_hosts
+
+    addresses = env_worker_pool_addresses(
+        orchestrator.env_addresses, orchestrator.env_worker_pool_ports, Wiring(hosts, "orchestrator", 0)
+    )
+    assert {host_of(address) for address in addresses[("train", "reverse-text")]} == set(
+        hosts["envs/train/reverse-text"]
+    )
+
+
 def test_rl_components_carry_their_launch_settings():
     config = rl_config(
         env_vars={"RUN": "1"},
@@ -305,14 +369,21 @@ def test_rl_components_carry_their_launch_settings():
         "prime_rl.components.torchrun",
         "prime_rl.trainer.rl.train",
     ]
-    assert {key: component["kind"] for key, component in launch["components"].items()} == {
-        "trainer": "task",
-        "orchestrator": "task",
-        "engine": "service",
-        "router": "service",
-        "envs/train/reverse-text": "service",
+    assert {key: (component["role"], component["kind"]) for key, component in launch["components"].items()} == {
+        "trainer": ("trainer", "task"),
+        "orchestrator": ("orchestrator", "task"),
+        "engine": ("engine", "service"),
+        "router": ("router", "service"),
+        "envs/train/reverse-text": ("env_worker_pool", "service"),
     }
-    assert launch["admin_token_vars"] == ["PRIME_RL_ADMIN_TOKEN"]
+    token = "PRIME_RL_ADMIN_TOKEN"
+    assert {key: component["admin_token"] for key, component in launch["components"].items()} == {
+        "trainer": {"sends": None, "checks": None},
+        "orchestrator": {"sends": token, "checks": None},
+        "engine": {"sends": None, "checks": token},
+        "router": {"sends": None, "checks": None},
+        "envs/train/reverse-text": {"sends": None, "checks": None},
+    }
     # The pools run the environments, which the orchestrator's env vars configure.
     assert components["envs/train/reverse-text"].env_vars["ORCH"] == "1"
     assert all(component.env_vars["RUN"] == "1" for component in components.values())
@@ -345,6 +416,14 @@ def test_a_process_keeps_only_what_it_uses_of_the_admin_token():
         (AdminTokenUse(), {}),
     ):
         environ = {"PRL_ADMIN_TOKEN": "secret"}
+        scope_admin_token(use, environ)
+        assert environ == expected
+    # A process that only checks the token may get only its digest, and sends nothing with it.
+    for use, expected in (
+        (AdminTokenUse(checks="TOKEN"), {"TOKEN_SHA256": admin_token_digest("secret")}),
+        (AdminTokenUse(sends="TOKEN"), {}),
+    ):
+        environ = {"PRL_ADMIN_TOKEN_SHA256": admin_token_digest("secret")}
         scope_admin_token(use, environ)
         assert environ == expected
     # A raw token the process inherits under the name it checks does not survive either.
@@ -389,3 +468,10 @@ def test_an_agent_restores_the_sigterm_handler_of_its_launcher(tmp_path):
         assert signal.getsignal(signal.SIGTERM) is not before
         assert agent.wait() == 0
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_launch_reader_ignores_fields_it_does_not_know(tmp_path):
+    config_dir = launch(tmp_path, {"trainer": python("pass", future_field=1)})
+    data = json.loads((config_dir / LAUNCH_FILE).read_text())
+    (config_dir / LAUNCH_FILE).write_text(json.dumps({**data, "future": {}}))
+    assert list(Launch.read(config_dir / LAUNCH_FILE).components) == ["trainer"]

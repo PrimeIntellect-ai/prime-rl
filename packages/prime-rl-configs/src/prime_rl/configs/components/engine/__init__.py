@@ -109,6 +109,7 @@ class EngineSection(BaseConfig):
 class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
 
+    role = "engine"
     command = ["engine"]
     kind = "service"
 

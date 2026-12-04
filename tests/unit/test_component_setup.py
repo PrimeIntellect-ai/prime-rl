@@ -10,6 +10,7 @@ import pytest
 
 import prime_rl.components.engine as engine_module
 from prime_rl.components.mooncake_master import master_command
+from prime_rl.configs.base import LAUNCH_FILE, dump_launch
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, MooncakeMasterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
@@ -112,6 +113,7 @@ def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
     master = config.components()[MOONCAKE_MASTER]
     assert isinstance(master, MooncakeMasterConfig) and master.lease_ttl_s == 90
     assert config.placement()[MOONCAKE_MASTER].colocate == ["engine-prefill"]
+    assert json.loads(dump_launch(config)[LAUNCH_FILE])["components"][MOONCAKE_MASTER]["role"] == "mooncake_master"
     assert MOONCAKE_MASTER not in InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()
 
 
