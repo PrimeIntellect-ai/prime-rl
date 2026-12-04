@@ -160,7 +160,6 @@ class TrainSink(Reconfigurable):
         self,
         config: OrchestratorConfig,
         *,
-        tokenizer,
         train_envs: TrainEnvs,
         progress: Progress,
         batch_size: int,
@@ -173,7 +172,6 @@ class TrainSink(Reconfigurable):
         ``group_size`` returns the size a group was drawn with, or None if unknown; an
         unknown group takes its env's current group size."""
         self.config = config
-        self.tokenizer = tokenizer
         self.train_envs = train_envs
         self.progress = progress
         self.batch_size = batch_size

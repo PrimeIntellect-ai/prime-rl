@@ -11,7 +11,7 @@ from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
-from prime_rl.configs.blocks.model import BaseModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import BaseModelConfig
 from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -93,9 +93,6 @@ class OrchestratorSection(BaseConfig):
 
     train: TrainConfig = TrainConfig()
     """Training sources and the defaults they inherit (``[orchestrator.train]``)."""
-
-    tokenizer: TokenizerConfig = TokenizerConfig()
-    """Tokenizer. An unset ``name`` or ``trust_remote_code`` takes the value of ``model``."""
 
     renderer: RendererConfig = AutoRendererConfig()
     """Typed renderer config (``renderers.RendererConfig`` discriminated union), required —
@@ -182,14 +179,6 @@ class OrchestratorSection(BaseConfig):
         dynamo = self.model.client.dynamo
         if self.speculative_decoding is not None and dynamo is not None and dynamo.enabled:
             raise ValueError("Draft swaps use prime-rl's engine admin routes, which Dynamo deployments do not serve")
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_tokenizer(self):
-        if self.tokenizer.name is None:
-            self.tokenizer.name = self.model.name
-        if self.tokenizer.trust_remote_code is None:
-            self.tokenizer.trust_remote_code = self.model.trust_remote_code
         return self
 
     @model_validator(mode="after")
@@ -293,7 +282,7 @@ class OrchestratorSection(BaseConfig):
             return self
         from renderers.base import MODEL_RENDERER_MAP
 
-        model_id = self.tokenizer.name or self.model.name
+        model_id = self.model.name
         if model_id in MODEL_RENDERER_MAP:
             return self
         raise ValueError(
