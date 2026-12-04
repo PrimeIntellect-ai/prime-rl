@@ -46,6 +46,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, mooncake_master_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
@@ -537,7 +538,10 @@ class RLConfig(EntrypointConfig):
             components["orchestrator"] = orchestrator.model_copy(
                 update={"monitors": orchestrator.monitors.share_wandb("orchestrator", "orchestrator")}
             )
-            components.update(self.engine_configs())
+            engines = self.engine_configs()
+            components.update(engines)
+            if (master := mooncake_master_config(engines.values())) is not None:
+                components[MOONCAKE_MASTER] = master
             router = self.router_config()
             if router is not None:
                 components["router"] = router
@@ -573,6 +577,8 @@ class RLConfig(EntrypointConfig):
         else:
             placement["orchestrator"] = Placement(colocate=["trainer"])
         placement.update(engines)
+        if mooncake_master_config(self.engine_configs().values()) is not None:
+            placement[MOONCAKE_MASTER] = Placement(colocate=[first_engine])
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first_engine])
         for name in self.env_worker_pool_configs():
@@ -916,20 +922,6 @@ class RLConfig(EntrypointConfig):
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_mooncake_offload_requires_slurm(self):
-        if (
-            self.slurm is None
-            and self.inference is not None
-            and self.inference.kv_cache_offload is not None
-            and self.inference.kv_cache_offload.type == "mooncake"
-        ):
-            raise ValueError(
-                "Mooncake KV offload requires SLURM — the per-node store is launched by the sbatch "
-                "template. Use inference.kv_cache_offload.type='native' for local runs."
             )
         return self
 

@@ -54,7 +54,6 @@ def write_slurm_script(config: SupervisedConfig) -> tuple[Path, Path]:
             **node_agent_template_vars(
                 bundle,
                 config.deployment.num_train_nodes + num_infer_nodes,
-                config.inference if config.eval is not None else None,
                 ckpt_dir,
                 config.slurm.cleanup_grace_period,
             ),

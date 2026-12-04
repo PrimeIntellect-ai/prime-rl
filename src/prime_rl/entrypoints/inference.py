@@ -44,7 +44,7 @@ def write_slurm_script(config: InferenceConfig) -> Path:
     template = load_slurm_template(config.slurm)
     script = template.render(
         **config.slurm.template_vars,
-        **node_agent_template_vars(bundle, num_nodes, config),
+        **node_agent_template_vars(bundle, num_nodes),
         output_dir=config.output_dir,
         launcher_log_dir=get_launcher_log_dir(config.output_dir),
         gpus_per_node=config.deployment.gpus_per_node,

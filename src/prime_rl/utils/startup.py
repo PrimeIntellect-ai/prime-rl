@@ -14,6 +14,7 @@ from prime_rl.configs.base import AdminTokenUse, ComponentConfig
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.pathing import config_attempt, launcher_attempt_env
 from prime_rl.utils.process import set_proc_title
+from prime_rl.utils.rdma import infiniband_hcas
 
 ADMIN_TOKEN_VAR = "PRL_ADMIN_TOKEN"
 """The variable a launcher passes the run's raw admin token in. Each process moves it to the variables its config
@@ -29,6 +30,12 @@ def common_env() -> dict[str, str]:
         # Processes sharing ~/.triton on a shared FS hang or crash. Per-user because /tmp is shared by all users.
         "TRITON_CACHE_DIR": f"/tmp/triton-{os.getuid()}",
     }
+
+
+def host_env() -> dict[str, str]:
+    """Env defaults that depend on this node's hardware."""
+    hcas = infiniband_hcas()
+    return {"NCCL_IB_HCA": ",".join(hcas)} if hcas else {}
 
 
 def trainer_env() -> dict[str, str]:
@@ -64,10 +71,12 @@ def start_component(
     """Prepare this process to run the component of ``config``. Call it first, before torch or vLLM is imported.
 
     ``defaults`` are the env defaults of the component's kind (``trainer_env``, ``inference_env``), over
-    ``common_env``. ``config.env_vars`` overrides both; the inherited environment loses to all of them.
+    ``common_env``. ``config.env_vars`` overrides both; the inherited environment loses to all of them. ``host_env``
+    only fills what the inherited environment leaves unset, since the node's launcher may know its hardware better.
     """
     set_proc_title(title)
-    os.environ.update({**common_env(), **(defaults or {}), **config.env_vars})
+    detected = {key: value for key, value in host_env().items() if key not in os.environ}
+    os.environ.update({**common_env(), **detected, **(defaults or {}), **config.env_vars})
     scope_admin_token(config.admin_token_use())
     pin_attempt(argv)
     raise_limits()
