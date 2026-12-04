@@ -8,8 +8,8 @@ measurements and are never cancelled on load - a controller cut only blocks admi
 until the pool drains.
 
 Env worker pools belong to the launcher (``eval``, ``sft``), like the orchestrator's belong to
-``rl``: a source without an explicit ``serve.address`` is found through the address file
-its server publishes; one with an address is reached directly."""
+``rl``: a source without an explicit ``serve.address`` is reached at its pool's port on each
+host of the pool in ``PRL_HOSTS``; one with an address is reached directly."""
 
 from __future__ import annotations
 

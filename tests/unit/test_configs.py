@@ -1101,6 +1101,11 @@ def test_a_run_that_starts_inference_rejects_hand_set_endpoints(client):
     eval_client = {"client": client["model"]["client"], **{k: v for k, v in client.items() if k != "model"}}
     with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
         SFTConfig.model_validate({"eval": {**SFT_ONLINE_EVAL, **eval_client}, "inference": {}})
+    multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1}
+    with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
+        SFTConfig.model_validate(
+            {"eval": {**SFT_ONLINE_EVAL, **eval_client}, "inference": {}, "deployment": multi_node, "slurm": {}}
+        )
     # Without [inference] they point at a server that the run does not start.
     rl_config(orchestrator={"model": {"client": {"base_url": "http://pool:8000/v1"}}})
 

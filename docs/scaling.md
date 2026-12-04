@@ -45,15 +45,18 @@ uv run rl @ rl.toml \
 
 The launcher allocates GPUs in order from `CUDA_VISIBLE_DEVICES` (or all visible GPUs): inference first, trainer next. To target a specific physical subset, pin `CUDA_VISIBLE_DEVICES` before launching.
 
-For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and a separate inference port, and track both in one dashboard:
+For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and its own ports, and track both in one dashboard:
 
 ```bash
-# shell 1, GPUs 0–1, default port 8000
+# shell 1, GPUs 0–1, default ports
 CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 
-# shell 2, GPUs 2–3, port 8001
+# shell 2, GPUs 2–3, its own inference, env worker pool, rollout and weight broadcast ports
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
   --inference.server.port 8001 \
+  --env-worker-pool-port 7500 \
+  --rollout-transport.port 5556 \
+  --weight-broadcast.type nccl --weight-broadcast.port 29502 \
   --run.name exp2
 
 # watch both side by side

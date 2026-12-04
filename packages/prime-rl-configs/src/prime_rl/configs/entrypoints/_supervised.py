@@ -319,6 +319,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "Set weight_broadcast.type = 'filesystem'."
             )
 
+        if self.inference is not None:
+            reject_derived_endpoints(
+                self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
+            )
+
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,
             # env worker pools, and evals process.
@@ -372,10 +377,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "
                 f"({self.model.name}). Remove inference.vllm.model to inherit it."
             )
-
-        reject_derived_endpoints(
-            self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
-        )
         return self
 
     ### Auto-setup and validate shared configs
