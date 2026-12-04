@@ -729,8 +729,8 @@ class RLConfig(EntrypointConfig):
         """Default the W&B and Prime platform run names to ``run.name``.
 
         Explicit names always win: only unset names inherit, and an explicit W&B
-        name also names the platform run. The run identity itself is runtime-only
-        ($PRL_RUN_ID / $PRL_RUN_NAME, set by the ``rl`` entrypoint), never sub-config.
+        name also names the platform run. The run's id is runtime-only (``$PRL_RUN_ID``, which
+        the launcher or the platform sets), never sub-config.
         """
         self._resolve_run_name()
         wandb, prime = self.monitors.wandb, self.monitors.prime

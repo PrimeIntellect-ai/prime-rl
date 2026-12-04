@@ -78,7 +78,8 @@ def inference_local(config: InferenceConfig):
         return
     router = config.components()["router"]
     logger.info(format_log_message(log_dir=log_dir, inference=True))
-    logger.info(f"Serving on http://{router.host or 'localhost'}:{router.port}/v1")
+    host = "localhost" if router.host == "0.0.0.0" else router.host
+    logger.info(f"Serving on http://{host}:{router.port}/v1")
     with local_agent(config_dir) as agent:
         if code := agent.wait():
             raise SystemExit(code)

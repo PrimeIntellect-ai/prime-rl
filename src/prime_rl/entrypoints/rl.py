@@ -170,8 +170,7 @@ def rl(config: RLConfig):
 
     from prime_rl.monitors.prime import launch_run
 
-    # On SLURM the job registers the run: the in-job `rl` (single node) or the
-    # batch script's run owner (multi node), so that a live process owns its status.
+    # On SLURM the job's run owner registers the run, so that a live process owns its status.
     if config.slurm is not None:
         rl_slurm(config)
         return

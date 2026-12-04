@@ -12,9 +12,9 @@ from prime_rl.monitors.prime import launch_run
 
 def main() -> None:
     """``python -m prime_rl.entrypoints.run_owner {rl,sft,pretrain} <config> <command...>``: run a
-    multi-node SLURM job's step as the owner of its Prime run (``launch_run``). The step's
-    clean exit finishes the run; its non-zero exit, or SLURM's SIGTERM on cancel or time
-    limit, fails it."""
+    SLURM job's node agents (the node agent of a single-node job, or the job step on several nodes)
+    as the owner of its Prime run (``launch_run``). The command's clean exit finishes the run; its
+    non-zero exit, or SLURM's SIGTERM on cancel or time limit, fails it."""
     kind, path, *command = sys.argv[1:]
     config_cls = {"rl": RLConfig, "sft": SFTConfig, "pretrain": PretrainConfig}[kind]
     config = config_cls.model_validate_json(Path(path).read_text())
