@@ -133,6 +133,14 @@ A launcher runs a run in two steps, and adds no flag of its own:
 1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`. It allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
 2. On each node of each component: `<command> @ <run_dir>/configs/latest/resolved/<key>.json`. A component with `colocate` runs on the nodes of that component instead of nodes of its own.
 
+Every step shares one run dir, `<run_dir>` of the entrypoint config, on a shared file system:
+
+- Mount it read-write at the same path in the init step and in every process. A process finds its attempt from the path of its config: `configs/latest/resolved` resolves to `configs/attempt_<n>/resolved` and `logs/attempt_<n>` (`prime_rl.utils.pathing.config_attempt`).
+- Components write their state there: checkpoints, rollouts, weight broadcasts, logs. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
+- The node agent writes a task's done marker to `configs/attempt_<n>/done/<key>.done`. A launcher that tracks exits itself does not need them.
+
+`replicas`, `nodes` and `gpus_per_node` size each component. `colocate` packs a component onto the nodes of another one, to save nodes. A launcher that gives every component nodes of its own can ignore it: processes find each other through `PRL_HOSTS` either way.
+
 A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. Each process does its own startup (`prime_rl.utils.startup.start_component`): its env defaults and `env_vars`, its share of the admin token, its file limits. `prime_rl.entrypoints.node_agent` runs the steps for the local and SLURM launchers. The `version` of `launch.json` changes when its meaning changes.
 
 A launcher gives each process only these environment variables:
