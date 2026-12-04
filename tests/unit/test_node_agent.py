@@ -322,6 +322,10 @@ def test_a_process_keeps_only_what_it_uses_of_the_admin_token():
         environ = {"PRL_ADMIN_TOKEN": "secret"}
         scope_admin_token(use, environ)
         assert environ == expected
+    # A raw token the process inherits under the name it checks does not survive either.
+    environ = {"PRL_ADMIN_TOKEN": "secret", "TOKEN": "secret"}
+    scope_admin_token(AdminTokenUse(checks="TOKEN"), environ)
+    assert environ == {"TOKEN_SHA256": admin_token_digest("secret")}
 
 
 def test_a_process_pins_the_attempt_its_config_is_in(tmp_path):
