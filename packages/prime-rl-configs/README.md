@@ -120,6 +120,8 @@ Besides its JSON, a launcher gives each process three environment variables, and
 | `PRL_COMPONENT` | The process's own key. |
 | `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
 
+A launcher may also set `PRL_OWN_IP`: the address that the other nodes reach the process at (on Kubernetes, the pod's `status.podIP`). Without it, the process finds the address itself.
+
 Each process derives every peer address from them (`prime_rl.utils.wiring`): the router finds its engines, the orchestrator the router, every engine API server and every env worker pool replica, the trainer the orchestrator's rollout socket, and an engine its data parallel head. A process started without them runs every component on `localhost`. A `server_per_rank` engine starts one API server per data parallel rank of its node on `server.port + k`.
 
 A key is the stem of the JSON file that a launcher writes. A disaggregated deployment has `engine-prefill` and `engine-decode` in place of `engine`. SFT online evals add `online-eval`. A run with a `modelexpress` weight broadcast adds `modelexpress-server`, unless a SLURM job uses an external server (`slurm.launch_modelexpress = false`).

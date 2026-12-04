@@ -1,3 +1,4 @@
+import itertools
 import os
 import resource
 import signal
@@ -16,6 +17,7 @@ from prime_rl.configs.base import copy_validated
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
+from prime_rl.utils.logger import get_logger
 from prime_rl.utils.wiring import Wiring
 
 EPP_GRPC_PORT = 9002
@@ -23,6 +25,10 @@ EPP_GRPC_PORT = 9002
 EPP_GRPC_HEALTH_PORT = 9013
 EPP_METRICS_PORT = 9090
 ENVOY_ADMIN_PORT = 9901
+RESOLVE_TIMEOUT_S = 600.0
+"""How long the router waits for an engine host's name to resolve: the pods of a run start at once, so a peer's
+DNS record can appear after the router starts."""
+RESOLVE_INTERVAL_S = 2.0
 # Envoy's default circuit breakers (~1024) reset requests at high inflight concurrency.
 UNLIMITED_CIRCUIT_BREAKERS = {
     "thresholds": [
@@ -96,15 +102,25 @@ def router_command(config: RouterConfig) -> list[str]:
     return cmd
 
 
+def _resolve_ipv4(host: str, url: str) -> str:
+    deadline = time.monotonic() + RESOLVE_TIMEOUT_S
+    for attempt in itertools.count():
+        try:
+            # llm-d's file discovery takes IPv4 addresses only.
+            return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+        except socket.gaierror as e:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"Cannot resolve the host of engine URL {url!r} to an IPv4 address: {e}") from e
+            if attempt == 0:
+                get_logger().warning(f"Cannot resolve {host!r} yet ({e}), retrying for {RESOLVE_TIMEOUT_S:.0f} s")
+            time.sleep(RESOLVE_INTERVAL_S)
+
+
 def _endpoint(name: str, url: str, role: str | None = None, port_offset: int = 0) -> dict[str, Any]:
     parts = urlsplit(url)
     if parts.hostname is None or parts.port is None:
         raise ValueError(f"Engine URL {url!r} needs a host and a port.")
-    try:
-        # llm-d's file discovery takes IPv4 addresses only.
-        address = socket.getaddrinfo(parts.hostname, None, socket.AF_INET)[0][4][0]
-    except socket.gaierror as e:
-        raise ValueError(f"Cannot resolve the host of engine URL {url!r} to an IPv4 address: {e}") from e
+    address = _resolve_ipv4(parts.hostname, url)
     labels = {"llm-d.ai/pool": LLMD_POOL}
     if role is not None:
         labels["llm-d.ai/role"] = role

@@ -56,3 +56,11 @@ def test_a_local_launcher_puts_every_node_of_the_placement_on_localhost():
     wiring = Wiring.local({"trainer": Placement(), "envs/train/x": Placement(replicas=2)})
     assert wiring.hosts == {"trainer": ["localhost"], "envs/train/x": ["localhost", "localhost"]}
     assert wiring.is_local
+
+
+def test_a_process_on_several_nodes_takes_its_own_ip_from_its_launcher(monkeypatch):
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"engine": ["engine-0.run"], "router": ["router-0.run"]}))
+    monkeypatch.setenv("PRL_COMPONENT", "engine")
+    monkeypatch.setenv("PRL_NODE_RANK", "0")
+    monkeypatch.setenv("PRL_OWN_IP", "10.1.2.3")
+    assert Wiring.from_env().own_ip == "10.1.2.3"
