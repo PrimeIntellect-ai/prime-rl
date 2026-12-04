@@ -100,7 +100,7 @@ flowchart LR
   end
 ```
 
-The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worker-pool`) and modules (`prime_rl.trainer.sft.train`, `prime_rl.trainer.pretrain.train`, `prime_rl.eval.online`, `prime_rl.entrypoints.modelexpress_server`) each run one process from its component config. The local, SLURM and external launchers start the same processes.
+Each component config names the command that runs one process from it (`ComponentConfig.command`): a script such as `orchestrator`, `engine`, `router` or `env-worker-pool`, or a module such as `prime_rl.components.torchrun` (the trainers), `prime_rl.components.online_eval` or `prime_rl.entrypoints.modelexpress_server`. The local, SLURM and external launchers start the same processes.
 
 An entrypoint gives every component config through one API:
 

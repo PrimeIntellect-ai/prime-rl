@@ -4,20 +4,10 @@ from pydantic import AfterValidator, Field
 
 from prime_rl.configs.base import BaseConfig
 
-# Launcher-managed env vars that a component's `env_vars` must not set: GPU partitioning
-# and the single shared W&B run. The launcher always sets these last, so allowing them in
-# `env_vars` would be a silent no-op (or, on multi-node, a footgun) — reject them instead.
-PROTECTED_ENV_VARS = frozenset(
-    {
-        "CUDA_VISIBLE_DEVICES",
-        "PRL_RUN_ID",
-        "WANDB_RUN_ID",
-        "WANDB_SHARED_MODE",
-        "WANDB_SHARED_LABEL",
-        "WANDB_SHARED_PRIMARY",
-        "WANDB_SHARED_FINISHER",
-    }
-)
+# Launcher-managed env vars that a component's `env_vars` must not set: the process's GPUs and the
+# run's identity, which also names its W&B run. A process sets its `env_vars` over the env its
+# launcher gives it, so they would override the launcher's values — reject them instead.
+PROTECTED_ENV_VARS = frozenset({"CUDA_VISIBLE_DEVICES", "PRL_RUN_ID", "WANDB_RUN_ID"})
 
 
 def reject_protected_env_vars(env_vars: dict[str, str]) -> dict[str, str]:

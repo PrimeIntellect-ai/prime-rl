@@ -90,7 +90,7 @@ def test_a_failing_or_finished_service_fails_the_run_and_stops_every_process(
 
 def test_a_run_waits_for_the_tasks_of_other_nodes(tmp_path):
     """The engine (a service) takes node 0 and the trainer node 1. Node 0 ends once node 1's trainer marks itself
-    done in the shared attempt dir."""
+    done in the shared attempt dir, even if its engine exits after that."""
     path = launch(tmp_path, {"trainer": python("pass"), "engine": python(SLEEP, kind="service")}) / LAUNCH_FILE
     with NodeAgent(path, 0, ["n0", "n1"]) as engine_node:
         engine_node.start()
@@ -99,6 +99,9 @@ def test_a_run_waits_for_the_tasks_of_other_nodes(tmp_path):
         with NodeAgent(path, 1, ["n0", "n1"]) as trainer_node:
             trainer_node.start()
             assert trainer_node.wait() == 0
+        engine = engine_node.running[("engine", 0)]
+        engine.kill()
+        engine.wait()
         assert engine_node.wait() == 0
 
 

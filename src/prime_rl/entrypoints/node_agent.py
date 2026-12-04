@@ -111,8 +111,9 @@ def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
 
 
 def admin_token(launch: Launch, environ: Mapping[str, str], num_nodes: int) -> str | None:
-    """The run's admin token: the launcher's, else, for a run on one node, a fresh one when a process checks it.
-    The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass one."""
+    """The run's admin token: the launcher's, else, for a run on one node, a fresh one when a process sends or
+    checks it. The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass
+    one."""
     if not launch.admin_token_vars:
         return None
     for name in (ADMIN_TOKEN_VAR, *launch.admin_token_vars):
@@ -241,6 +242,10 @@ class NodeAgent:
                 # Killed by a signal: report it the way a shell does.
                 code = 128 - code
             del self.running[(key, rank)]
+            if (code != 0 or self.launch.components[key].kind == "service") and self.done():
+                # The run already succeeded: the agent of another node saw it first and stopped a peer of this
+                # process, such as an engine of the same data parallel group.
+                return 0
             if code != 0:
                 get_logger().error(f"{key} (node rank {rank}) exited with code {code}")
                 return code

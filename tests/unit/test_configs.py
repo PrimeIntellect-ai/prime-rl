@@ -1101,6 +1101,11 @@ def test_a_run_that_starts_inference_rejects_hand_set_endpoints(client):
     eval_client = {"client": client["model"]["client"], **{k: v for k, v in client.items() if k != "model"}}
     with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
         SFTConfig.model_validate({"eval": {**SFT_ONLINE_EVAL, **eval_client}, "inference": {}})
+    multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1}
+    with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
+        SFTConfig.model_validate(
+            {"eval": {**SFT_ONLINE_EVAL, **eval_client}, "inference": {}, "deployment": multi_node, "slurm": {}}
+        )
     # Without [inference] they point at a server that the run does not start.
     rl_config(orchestrator={"model": {"client": {"base_url": "http://pool:8000/v1"}}})
 
@@ -1140,6 +1145,11 @@ def test_rl_components_send_or_check_the_admin_token_by_their_config():
     assert uses["orchestrator"] == AdminTokenUse(sends=token, checks=token)
     assert uses["router"] == AdminTokenUse()
     assert json.loads(dump_launch(config)["launch.json"])["admin_token_vars"] == [token]
+    # An orchestrator that only sends the token still keeps it from the other processes of its run.
+    sends_only = rl_config(inference=None)
+    assert json.loads(dump_launch(sends_only)["launch.json"])["admin_token_vars"] == [token]
+    # A standalone server checks only a token that its own environment sets.
+    assert json.loads(dump_launch(InferenceConfig())["launch.json"])["admin_token_vars"] == []
 
 
 def test_sft_components_send_or_check_the_admin_token_by_their_config():
