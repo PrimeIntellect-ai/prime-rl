@@ -62,6 +62,7 @@ class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             f"activation {moe.activation}": moe.activation != MoEActivation.SILU,
             f"routing {moe.routing_method}": moe.routing_method != RoutingMethodType.RenormalizeNaive,
             f"top-{moe.experts_per_token} of {moe.num_experts}": moe.experts_per_token != 8 or moe.num_experts > 256,
+            f"router logits {moe.router_logits_dtype}": moe.router_logits_dtype not in (torch.bfloat16, torch.float32),
         }
         bad = [name for name, hit in unsupported.items() if hit]
         if bad:
