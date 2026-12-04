@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import pickle
 import tempfile
 import threading
 import time
@@ -25,7 +24,7 @@ from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
-from prime_rl.env.encoding import pack
+from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -191,17 +190,24 @@ def checkpoint_snapshots(trace: dict) -> list[dict]:
     return list(entry["snapshots"].values())
 
 
-def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path]:
+def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path | None]:
     """Write each `(episode id, restore point)` to `<directory>/<episode id>.restore`. A
-    reader never sees a partial file."""
+    reader never sees a partial file. An entry whose restore point cannot be encoded is
+    skipped (None) rather than aborting the rest."""
     directory.mkdir(parents=True, exist_ok=True)
-    paths = []
+    paths: list[Path | None] = []
     for episode_id, point in restores:
+        try:
+            data = pack({"episode_id": episode_id, "restore": point})
+        except Exception as e:  # noqa: BLE001 - drop only this episode so the rest still save
+            get_logger().warning(f"Failed to encode restore point for {episode_id} - {e!r}")
+            paths.append(None)
+            continue
         path = directory / f"{episode_id}.restore"
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                pickle.dump({"episode_id": episode_id, "restore": point}, f, protocol=5)
+                f.write(data)
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -211,13 +217,11 @@ def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Pa
 
 
 def read_restore(path: str) -> tuple[str, dict] | None:
-    """The episode id and restore point `write_restores` wrote to `path`, or the saved
-    trace of a file written before episodes were saved whole; None if the file cannot be
-    read or is outside the run directory."""
+    """The episode id and restore point `write_restores` wrote to `path`; None if the
+    file cannot be read or is outside the run directory."""
     try:
-        with open(confined(path), "rb") as f:
-            saved = pickle.load(f)
-        return saved["episode_id"], saved["restore"] if "restore" in saved else saved["trace"]
+        saved = unpack(confined(path).read_bytes())
+        return saved["episode_id"], saved["restore"]
     except Exception as e:  # noqa: BLE001 - the episode starts over instead
         get_logger().warning(f"Could not read restore file {path}, so its episode starts over - {e!r}")
         return None
@@ -401,6 +405,15 @@ class EnvWorker:
             get_logger().warning(f"Failed to write {len(saved)} restore files to {req.dir} - {e!r}")
             reasons["its restore file could not be written"] = len(saved)
             saved, paths = [], []
+        else:
+            dropped = sum(path is None for path in paths)
+            if dropped:
+                reasons["its restore file could not be written"] = (
+                    reasons.get("its restore file could not be written", 0) + dropped
+                )
+                kept = [(entry, path) for entry, path in zip(saved, paths) if path is not None]
+                saved = [entry for entry, _ in kept]
+                paths = [path for _, path in kept]
         used = {snapshot["id"] for _, _, point in saved for snapshot in point["snapshots"]}
         orphans = [snapshot for trace in traces for snapshot in checkpoint_snapshots(trace)]
         orphans = [snapshot for snapshot in orphans if snapshot["id"] not in used]

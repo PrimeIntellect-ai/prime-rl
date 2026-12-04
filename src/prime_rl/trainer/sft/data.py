@@ -19,6 +19,7 @@ from prime_rl.trainer.data import (
     StatefulIterableDataset,
     due,
     get_dataset_state,
+    load_dataloader_state,
     mixture_changed,
     with_workers,
 )
@@ -457,7 +458,7 @@ class SFTDataset(StatefulIterableDataset):
             path = directory / f"rank_{saved_rank}.pt"
             if not path.exists():
                 break
-            for key, worker in torch.load(path, weights_only=False)["_snapshot"]["_worker_snapshots"].items():
+            for key, worker in load_dataloader_state(path)["_snapshot"]["_worker_snapshots"].items():
                 state = worker["dataset_state"]
                 layout = state["dataset"].get("layout", [[saved_rank, key], None])
                 positions.append([layout, state["dataset"]["step"], "pending_sample" in state])
