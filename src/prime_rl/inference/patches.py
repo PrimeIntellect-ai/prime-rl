@@ -561,10 +561,10 @@ def monkey_patch_flashinfer_xqa_sub_sequences():
     """Split each sequence over at least ``XQA_SUB_SEQUENCES`` CTAs in FlashInfer's sm90 FP8-KV XQA decode.
 
     Its launcher splits a sequence into max(1, round(sm_count * 3 // (batch * kv_heads) * 0.25)) sub-sequences: one
-    from about 50 sequences with 2 KV heads, so each (sequence, KV head) runs on one CTA and the longest context sets
-    the decode time. The launcher takes the SM count from the call, so this passes the count that yields the split
-    (still capped at one tile of ``max_seq_len`` per sub-sequence), as long as the per-sub-sequence partials fit the
-    workspace. Splitting only changes where the softmax is merged.
+    from 34 sequences on an H100/H200 with 2 KV heads, so each (sequence, KV head) runs on one CTA and the longest
+    context sets the decode time. The launcher takes the SM count from the call, so this passes the count that yields
+    the split (still capped at one tile of ``max_seq_len`` per sub-sequence), as long as the per-sub-sequence partials
+    fit the workspace. Splitting only changes where the softmax is merged.
     """
     from functools import wraps
 
