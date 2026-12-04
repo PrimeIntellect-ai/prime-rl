@@ -16,8 +16,9 @@ from prime_rl.control.types import (
     InvalidActionError,
     InvalidConfigError,
     StepActionRequest,
+    TransferProgress,
 )
-from prime_rl.trainer.ckpt_sync import get_remote_steps
+from prime_rl.trainer.ckpt_sync import get_remote_steps, read_sync_progress
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
 
 
@@ -26,6 +27,7 @@ def create_app(
     ckpt_dir: Path | None = None,
     *,
     remote: ObjectStore | None = None,
+    remote_dir: str | None = None,
 ) -> FastAPI:
     """``ckpt_dir`` is the trainer's checkpoint dir; without one, ``GET /v1/checkpoints`` answers 404.
     When ``remote`` is set, a step counts as complete once its ``.metadata`` is committed in the remote."""
@@ -64,16 +66,58 @@ def create_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "This component has no checkpoints")
         if remote is not None:
             remote_steps, committed = await asyncio.to_thread(get_remote_steps, remote)
-            steps = sorted(set(get_all_ckpt_steps(ckpt_dir)) | remote_steps)
+            progress = read_sync_progress(ckpt_dir)
+            progress_step = progress["step"] if progress is not None else None
+            steps = sorted(
+                set(get_all_ckpt_steps(ckpt_dir))
+                | remote_steps
+                | ({progress_step} if isinstance(progress_step, int) else set())
+            )
             return CheckpointList(
-                checkpoints=[CheckpointStatus(step=step, complete=step in committed) for step in steps]
+                checkpoints=[
+                    _remote_checkpoint_status(ckpt_dir, step, committed, progress, remote_dir) for step in steps
+                ]
             )
         # A step that keep_last deletes mid-scan is reported incomplete rather than failing the request.
         return CheckpointList(
             checkpoints=[
-                CheckpointStatus(step=step, complete=(get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists())
+                CheckpointStatus(
+                    step=step,
+                    complete=(complete := (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists()),
+                    phase="on_disk" if complete else "saving",
+                )
                 for step in get_all_ckpt_steps(ckpt_dir)
             ]
         )
 
     return app
+
+
+def _remote_checkpoint_status(
+    ckpt_dir: Path,
+    step: int,
+    committed: set[int],
+    progress: dict | None,
+    remote_dir: str | None,
+) -> CheckpointStatus:
+    if step in committed:
+        url = f"{remote_dir.rstrip('/')}/step_{step}/" if remote_dir else None
+        return CheckpointStatus(step=step, complete=True, phase="ready", storage_url=url)
+    if progress is not None and progress.get("step") == step:
+        direction = progress.get("direction")
+        if direction in ("upload", "download"):
+            return CheckpointStatus(
+                step=step,
+                complete=False,
+                phase="uploading" if direction == "upload" else "downloading",
+                transfer=TransferProgress(
+                    direction=direction,
+                    bytes_transferred=int(progress.get("bytes_transferred", 0)),
+                    bytes_total=int(progress.get("bytes_total", 0)),
+                    rate_bytes_per_sec=int(progress.get("rate_bytes_per_sec", 0)),
+                    eta_seconds=progress.get("eta_seconds"),
+                ),
+            )
+    if (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists():
+        return CheckpointStatus(step=step, complete=False, phase="uploading")
+    return CheckpointStatus(step=step, complete=False, phase="saving")

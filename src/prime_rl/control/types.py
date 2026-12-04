@@ -50,10 +50,25 @@ class ConfigSnapshot(BaseModel):
     config: dict[str, Any]
 
 
+TransferDirection = Literal["upload", "download"]
+CheckpointPhase = Literal["saving", "on_disk", "uploading", "downloading", "ready", "failed"]
+
+
+class TransferProgress(BaseModel):
+    direction: TransferDirection
+    bytes_transferred: int
+    bytes_total: int = 0
+    rate_bytes_per_sec: int = 0
+    eta_seconds: int | None = None
+
+
 class CheckpointStatus(BaseModel):
     step: int
     complete: bool
     """Whether the trainer finished saving the step, which DCP marks by writing ``trainer/.metadata`` last."""
+    phase: CheckpointPhase | None = None
+    storage_url: str | None = None
+    transfer: TransferProgress | None = None
 
 
 class CheckpointList(BaseModel):
