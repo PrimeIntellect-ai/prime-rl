@@ -84,3 +84,36 @@ def patch_qwen38_weight_loading() -> None:
 
     load_weights._prime_rl_filters_ple_shards = True
     Qwen4ExpNGramEmbedding.load_weights = load_weights
+
+
+def patch_qwen38_hc_padding_shard() -> None:
+    """Stop the loader from expecting the HyperConnection padding rows from a checkpoint.
+
+    `GatedResidual` pads its merged down/block-inject linear to a multiple of 16 rows with a
+    third shard. No checkpoint carries it, so vLLM 0.34.0's loaded-shard check fails every
+    Qwen3.8-Flash-Next load with "Following weights were not initialized from checkpoint".
+    The forward pass discards the padding output, so the loaded weights and outputs are unchanged.
+
+    Remove when vLLM includes vllm-project/vllm#66461 (vllm-project/vllm#66784 for the AMD variant).
+    """
+    from vllm.platforms import current_platform
+
+    # The variant `vllm.models.qwen4_exp` serves on this platform.
+    if current_platform.is_rocm():
+        from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
+    else:
+        from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    original_init = GatedResidual.__init__
+    if getattr(original_init, "_prime_rl_drops_padding_shard", False):
+        return
+
+    @wraps(original_init)
+    def __init__(self, *args, **kwargs) -> None:
+        original_init(self, *args, **kwargs)
+        if self.pad_size:
+            # A vLLM with the fix already lists only these two.
+            self.input_mix_weight_down_block_inject.shard_ids = (0, 1)
+
+    __init__._prime_rl_drops_padding_shard = True
+    GatedResidual.__init__ = __init__
