@@ -190,17 +190,24 @@ def checkpoint_snapshots(trace: dict) -> list[dict]:
     return list(entry["snapshots"].values())
 
 
-def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path]:
+def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path | None]:
     """Write each `(episode id, restore point)` to `<directory>/<episode id>.restore`. A
-    reader never sees a partial file."""
+    reader never sees a partial file. An entry whose restore point cannot be encoded is
+    skipped (None) rather than aborting the rest."""
     directory.mkdir(parents=True, exist_ok=True)
-    paths = []
+    paths: list[Path | None] = []
     for episode_id, point in restores:
+        try:
+            data = pack({"episode_id": episode_id, "restore": point})
+        except Exception as e:  # noqa: BLE001 - drop only this episode so the rest still save
+            get_logger().warning(f"Failed to encode restore point for {episode_id} - {e!r}")
+            paths.append(None)
+            continue
         path = directory / f"{episode_id}.restore"
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                f.write(pack({"episode_id": episode_id, "restore": point}))
+                f.write(data)
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -398,6 +405,15 @@ class EnvWorker:
             get_logger().warning(f"Failed to write {len(saved)} restore files to {req.dir} - {e!r}")
             reasons["its restore file could not be written"] = len(saved)
             saved, paths = [], []
+        else:
+            dropped = sum(path is None for path in paths)
+            if dropped:
+                reasons["its restore file could not be written"] = (
+                    reasons.get("its restore file could not be written", 0) + dropped
+                )
+                kept = [(entry, path) for entry, path in zip(saved, paths) if path is not None]
+                saved = [entry for entry, _ in kept]
+                paths = [path for _, path in kept]
         used = {snapshot["id"] for _, _, point in saved for snapshot in point["snapshots"]}
         orphans = [snapshot for trace in traces for snapshot in checkpoint_snapshots(trace)]
         orphans = [snapshot for snapshot in orphans if snapshot["id"] not in used]

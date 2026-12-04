@@ -132,6 +132,43 @@ def test_a_restore_file_outside_the_run_directory_is_not_read(tmp_path, monkeypa
     assert read_restore(str(tmp_path / "run" / ".." / "e1.restore")) is None
 
 
+def test_an_unencodable_restore_point_is_dropped_without_failing_other_episodes(tmp_path, monkeypatch):
+    discarded: list[str] = []
+
+    class Backend:
+        @staticmethod
+        async def discard(snapshots) -> list[str]:
+            discarded.extend(snapshot.id for snapshot in snapshots)
+            return [snapshot.id for snapshot in snapshots]
+
+    async def save_all(*, hold: bool, watchdog: bool, timeout: float | None) -> list[dict]:
+        return [point("t1"), point("t2")]
+
+    bad_point = episode_point("e2", point("t2"))
+    bad_point["unencodable"] = object()
+    points = {
+        "e1": (episode_point("e1", point("t1")), None),
+        "e2": (bad_point, None),
+    }
+    monkeypatch.setattr(worker, "save_all", save_all)
+    monkeypatch.setattr(worker, "episode_restore_point", lambda slot, saved: points[slot.id])
+    monkeypatch.setattr(worker, "arm_hold_watchdogs", lambda: None)
+    monkeypatch.setattr(worker, "PrimeBackend", Backend)
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    env_worker = EnvWorker.__new__(EnvWorker)
+    env_worker.taskset_id = "tasks"
+    env_worker._warned_skips = set()
+    env_worker._slots = {f"r{e[1:]}": RunSlot(task=None, id=e, traces=[SimpleNamespace(id="t")]) for e in points}
+
+    directory = tmp_path / "rollouts"
+    response = asyncio.run(env_worker._save(SaveRequest(dir=str(directory))))
+
+    assert set(response.restores) == {"r1"}
+    assert [file.name for file in directory.iterdir()] == ["e1.restore"]
+    assert discarded == ["s-t2"]
+    assert response.skipped == ["its restore file could not be written"]
+
+
 def test_a_restore_reference_from_before_snapshots_holds_its_one_snapshot():
     ref = RestoreRef.model_validate({"trace_id": "t1", "path": "p", "snapshot": {"id": "s1"}})
     assert (ref.episode_id, ref.snapshots) == ("t1", [{"id": "s1"}])
