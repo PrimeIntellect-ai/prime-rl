@@ -76,9 +76,8 @@ from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import has_step_dir_name, is_checkpoint_step_dir
 from prime_rl.utils.weights import (
-    load_state_dict,
+    convert_checkpoint_by_layer,
     load_state_dict_keys,
-    save_state_dict,
 )
 
 DTYPE_MAP = {
@@ -770,13 +769,10 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
                 logger.warning(f"Removing incomplete PrimeRL conversion cache {snapshot_path} and converting again")
                 shutil.rmtree(snapshot_path)
             logger.debug(
-                f"Converting snapshot state dict to PrimeRL format and saving to {snapshot_path} on master rank. This is a one-time operation."
+                f"Converting snapshot state dict to PrimeRL format layer by layer and saving to {snapshot_path} on master rank. This is a one-time operation."
             )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_prime(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
+            convert_checkpoint_by_layer(source_path, snapshot_path, model.convert_to_prime)
             (snapshot_path / ".prime-v1").touch()
-            del snapshot_state_dict
 
     elif snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
         logger.warning(
@@ -785,12 +781,9 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         snapshot_path = convert_dir / "hf"
         if not snapshot_path.exists() and get_world().is_master:
             logger.debug(
-                f"Converting snapshot state dict to HF format and saving to {snapshot_path} on master rank. This is a one-time operation."
+                f"Converting snapshot state dict to HF format layer by layer and saving to {snapshot_path} on master rank. This is a one-time operation."
             )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_hf(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
-            del snapshot_state_dict
+            convert_checkpoint_by_layer(source_path, snapshot_path, model.convert_to_hf)
 
     # All ranks wait for master rank to finish conversion
     wait_for_master(f"model_conversion:{config.name}", timeout=CONVERSION_TIMEOUT_S)
