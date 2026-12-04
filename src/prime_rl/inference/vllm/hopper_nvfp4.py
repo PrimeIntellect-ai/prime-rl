@@ -40,8 +40,12 @@ def _quantize_moe_weight(weight: torch.Tensor, moe_tp_size: int) -> tuple[torch.
 
 
 def _block_m(num_tokens: int, top_k: int, num_experts: int) -> int:
+    """Rows per expert block: 8-32 stream NVFP4 activations (decode), 64 / 128 run WGMMA on FP16 activations."""
     rows_per_expert = num_tokens * top_k / num_experts
-    return 8 if rows_per_expert <= 4 else 16 if rows_per_expert <= 12 else 32
+    for block_m, max_rows in ((8, 4), (16, 12), (32, 24), (64, 96)):
+        if rows_per_expert <= max_rows:
+            return block_m
+    return 128
 
 
 class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
