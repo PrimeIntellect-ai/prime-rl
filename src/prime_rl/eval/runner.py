@@ -8,8 +8,8 @@ measurements and are never cancelled on load - a controller cut only blocks admi
 until the pool drains.
 
 Env worker pools belong to the launcher (``eval``, ``sft``), like the orchestrator's belong to
-``rl``: a source without an explicit ``serve.address`` is found through the address file
-its server publishes; one with an address is reached directly."""
+``rl``: a source without an explicit ``serve.address`` is reached at its pool's port on each
+host of the pool in ``PRL_HOSTS``; one with an address is reached directly."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_trace
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
-from prime_rl.orchestrator.envs import EvalEnvs, with_peer_addresses
+from prime_rl.orchestrator.envs import EvalEnvs, env_worker_pool_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
@@ -48,7 +48,7 @@ from prime_rl.orchestrator.utils import (
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import get_config_dir
+from prime_rl.utils.wiring import Wiring
 
 # How often ``run_epoch`` re-checks for a superseding checkpoint while it waits for episodes.
 POLL_INTERVAL_S = 2.0
@@ -105,7 +105,8 @@ class EvalRunner:
 
         get_logger().info("Loading eval environment(s)")
         self.eval_envs = EvalEnvs(
-            config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
+            config.source,
+            env_worker_pool_addresses(config.env_addresses, config.env_worker_pool_ports, Wiring.from_env()),
         )
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")

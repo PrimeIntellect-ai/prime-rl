@@ -7,14 +7,16 @@ from pathlib import Path
 import pytest
 
 import prime_rl.components.engine as engine_module
-from prime_rl.components.engine import apply_multi_node_dp_env, pd_sidecar_command
-from prime_rl.components.router import router_command
+from prime_rl.components.engine import pd_sidecar_command, rank_servers
+from prime_rl.components.router import router_command, wire_router
 from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import write_component_configs
+from prime_rl.utils.wiring import Wiring
 
 
 def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
@@ -32,7 +34,7 @@ def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Pat
     script_path = tmp_path / "inference.sbatch"
     write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
     script = script_path.read_text()
-    assert 'launch_inference_rank "$((BACKEND_PORT + d))"' in script
+    assert "uv run engine @ $CONFIG_DIR/$ENGINE.json" in script
     assert "uv run inference" not in script
 
 
@@ -96,7 +98,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         slurm={},
     )
     router_json = tmp_path / "router.json"
-    write_component_configs(tmp_path, {"router": inference.router_config()})
+    write_component_configs(tmp_path, {"router": inference.components()["router"]})
     parsed = cli(
         RouterConfig,
         args=[
@@ -141,37 +143,34 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         "450",
     ]
 
-    local = InferenceConfig(vllm={"data_parallel_size": 2}).router_config()
-    cmd = router_command(local)
+    local = InferenceConfig(vllm={"data_parallel_size": 2}).components()["router"]
+    cmd = router_command(wire_router(local, Wiring()))
     assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
     assert cmd[cmd.index("--policy") + 1] == "sticky_least_loaded"
     assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
 
     llmd = InferenceConfig(router={"type": "llm-d"}, deployment={"type": "multi_node"}, slurm={})
-    assert llmd.components()["router"] == llmd.router_config()
-    assert llmd.router_config().router.type == "llm-d"
+    assert llmd.components()["router"].router.type == "llm-d"
 
 
-def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):
-    monkeypatch.setenv("PRL_DP_BIND_HOST", "10.0.0.7")
-    monkeypatch.setenv("PRL_DP_HEAD_HOST", "run-decode-0-0.run.ns.svc.cluster.local")
+def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node():
+    """An expert parallel group over two nodes numbers its servers across them, and every server reaches the
+    group's first node. A dense engine runs independent single-rank servers on the same GPU slices."""
+    vllm = {"data_parallel_size": 16, "data_parallel_size_local": 8, "enable_expert_parallel": True}
+    config = EngineConfig(server_per_rank=True, vllm=vllm)
+    wiring = Wiring({"engine": ["node-0", "node-1"]}, "engine", 1)
+    servers = rank_servers(config, wiring, list(range(8)))
+    assert [server.config.server.port for server in servers] == [config.server.port + k for k in range(8)]
+    assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8, 16))
+    assert {server.config.vllm.data_parallel_address for server in servers} == {"node-0"}
+    assert {server.config.vllm.data_parallel_size for server in servers} == {16}
+    assert [server.env["CUDA_VISIBLE_DEVICES"] for server in servers] == [str(k) for k in range(8)]
+    assert not any(server.config.server_per_rank for server in servers)
 
-    monkeypatch.setenv("PRL_DP_NODE_RANK", "0")
-    head_cfg = EngineConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
-    apply_multi_node_dp_env(head_cfg)
-    assert head_cfg.to_namespace().data_parallel_start_rank == 0
-    assert head_cfg.to_namespace().data_parallel_address == "10.0.0.7"
-
-    monkeypatch.setenv("PRL_DP_NODE_RANK", "3")
-    peer_cfg = EngineConfig(vllm={"data_parallel_size": 32, "data_parallel_size_local": 8, "api_server_count": 8})
-    apply_multi_node_dp_env(peer_cfg)
-    assert peer_cfg.to_namespace().data_parallel_start_rank == 24
-    assert peer_cfg.to_namespace().data_parallel_address == "run-decode-0-0.run.ns.svc.cluster.local"
-
-    single_node = EngineConfig(vllm={"data_parallel_size": 8, "data_parallel_size_local": 8, "api_server_count": 8})
-    apply_multi_node_dp_env(single_node)
-    assert not hasattr(single_node.to_namespace(), "data_parallel_start_rank")
+    dense = EngineConfig(server_per_rank=True, vllm={"data_parallel_size": 8, "data_parallel_size_local": 8})
+    for server in rank_servers(dense, Wiring({"engine": ["node-0"]}, "engine", 0), list(range(8))):
+        assert (server.config.vllm.data_parallel_size, server.config.vllm.data_parallel_rank) == (1, None)
 
 
 def test_llmd_decode_engines_start_a_pd_sidecar_on_the_sidecar_port():
@@ -201,27 +200,11 @@ def test_pd_sidecar_ports_must_not_overlap_the_decode_ranks():
 def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
     """vLLM rejects external-LB data parallel ranks for a dense model, so P/D ranks join one external-LB group only
     when the user turns on expert parallelism. Otherwise each rank runs as an independent engine."""
-    vllm = {"enable_expert_parallel": True} if expert_parallel else {}
-    config = InferenceConfig(deployment={"type": "disaggregated"}, vllm=vllm, slurm={}, output_dir=tmp_path)
-    assert all(
-        engine.vllm.enable_expert_parallel is expert_parallel
-        for key, engine in config.components().items()
-        if key.startswith("engine")
-    )
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
-    script = script_path.read_text()
-    assert f"EP={int(expert_parallel)}\n" in script
-    assert 'if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then' in script
-
-
-@pytest.mark.parametrize("expert_parallel", [False, True])
-def test_rl_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
     from prime_rl.configs.entrypoints.rl import RLConfig
-    from prime_rl.entrypoints.rl import write_slurm_script as write_rl_slurm_script
 
     vllm = {"enable_expert_parallel": True} if expert_parallel else {}
-    config = RLConfig.model_validate(
+    inference = InferenceConfig(deployment={"type": "disaggregated"}, vllm=vllm, slurm={}, output_dir=tmp_path)
+    rl = RLConfig.model_validate(
         {
             "trainer": {},
             "orchestrator": {},
@@ -231,11 +214,14 @@ def test_rl_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_pa
             "output_dir": tmp_path,
         }
     )
-    script_path = tmp_path / "rl.sbatch"
-    write_rl_slurm_script(config, tmp_path / "configs", tmp_path / "logs", script_path)
-    script = script_path.read_text()
-    assert f"export INFERENCE_ENABLE_EXPERT_PARALLEL={int(expert_parallel)}\n" in script
-    assert 'if [ "$INFERENCE_ENABLE_EXPERT_PARALLEL" -eq 1 ] && [ "$DP" -gt 1 ]; then' in script
+    for components in (inference.components(), rl.components()):
+        for key in ("engine-prefill", "engine-decode"):
+            engine = components[key]
+            assert engine.vllm.enable_expert_parallel is expert_parallel
+            servers = rank_servers(engine, Wiring({key: ["node-0"]}, key, 0), list(range(8)))
+            sizes = {server.config.vllm.data_parallel_size for server in servers}
+            assert sizes == ({engine.vllm.data_parallel_size} if expert_parallel else {1})
+            assert engine.vllm.data_parallel_size > 1
 
 
 def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path):
@@ -274,3 +260,20 @@ def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str],
             engine_module.engine(config)
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_pd_servers_take_their_own_gpus_and_nixl_ports():
+    vllm = {
+        "data_parallel_size": 4,
+        "data_parallel_size_local": 2,
+        "tensor_parallel_size": 2,
+        "enable_expert_parallel": True,
+    }
+    config = EngineConfig(server_per_rank=True, pd_kv_transfer=PDKVTransferConfig(), vllm=vllm)
+    wiring = Wiring({"engine-prefill": ["node-0", "node-1"]}, "engine-prefill", 0)
+    servers = rank_servers(config, wiring, [0, 1, 2, 3])
+    assert [server.env["CUDA_VISIBLE_DEVICES"] for server in servers] == ["0,1", "2,3"]
+    assert [server.env["VLLM_NIXL_SIDE_CHANNEL_PORT"] for server in servers] == ["5600", "5601"]
+    assert [server.config.vllm.data_parallel_rank for server in servers] == [0, 1]
+    # The group's first node reaches itself by its own address.
+    assert {server.config.vllm.data_parallel_address for server in servers} == {wiring.own_ip}

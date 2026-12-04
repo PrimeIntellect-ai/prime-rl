@@ -53,8 +53,8 @@ class ServeConfig(BaseConfig):
     """Worker-pool sizing. `elastic` starts at one worker and scales up on
     demand; `static` pre-spawns a fixed `num_workers`."""
     address: str | None = None
-    """ZMQ address the pool's broker binds (and clients connect to). None binds an
-    OS-assigned loopback port and publishes it through the pool's address file."""
+    """ZMQ address the pool's broker binds (and clients connect to): a pool that the run does
+    not start. None starts the pool with the run."""
     max_concurrent: int | None = Field(None, ge=1)
     """Episodes in flight per worker (None = unbounded). How many agent runs one episode
     carries is the env's own (`--env.max-concurrent-agents`, one at a time by default)."""
@@ -64,8 +64,8 @@ class ServeConfig(BaseConfig):
 
 class EnvWorkerPoolConfig(ComponentConfig):
     """``uv run env-worker-pool``: one source's env and its broker/worker pool replica.
-    Launchers write one config per managed train/eval source. Each replica's broker
-    publishes its bound address to ``address_file``; its workers execute episodes."""
+    Launchers write one config per managed train/eval source. Each replica's broker binds
+    ``port`` on its host; its workers execute episodes."""
 
     env: SerializeAsAny[vf.EnvConfig] = vf.SingleAgentEnvConfig()
     """The environment — which env, its seed taskset, each agent, its knobs. Narrowed to the selected env's config class by the env id, else the taskset id."""
@@ -73,10 +73,10 @@ class EnvWorkerPoolConfig(ComponentConfig):
     serve: ServeConfig = ServeConfig()
     """How it's served: the worker pool, the bind address, each worker's episode bound."""
 
-    address_file: Path | None = None
-    """Publish the bound address to this file once serving. The launchers pass it at start
-    (``--address-file``) for the pools they spawn, so the address never has to be agreed on up
-    front (``serve.address`` unset binds an OS-assigned port)."""
+    port: int = Field(0, ge=0, le=65535)
+    """Port the broker binds on its host when ``serve.address`` is unset. 0 binds an OS-assigned port. The run's
+    launchers give each pool its own port, where the orchestrator finds the pool's replicas on the hosts in
+    ``PRL_HOSTS``."""
 
     store_dir: Path | None = None
     """Keep finished episodes' training arrays as files in a directory of this pool's
@@ -112,8 +112,12 @@ ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
 """Node-local directory a retaining run's train pools keep their arrays in."""
 
 
+ENV_WORKER_POOL_BASE_PORT = 7400
+"""Default port of a run's first env worker pool."""
+
+
 def env_worker_pool_config(
-    source: "EnvConfig", log: LogConfig, output_dir: Path, *, store_dir: Path | None = None
+    source: "EnvConfig", log: LogConfig, output_dir: Path, port: int, *, store_dir: Path | None = None
 ) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
@@ -123,6 +127,7 @@ def env_worker_pool_config(
         {
             "env": source_dict["env"],
             "serve": source_dict.get("serve") or {},
+            "port": port,
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
@@ -131,5 +136,10 @@ def env_worker_pool_config(
 
 
 def env_worker_pool_key(split: str, name: str) -> str:
-    """How a run names one of its env worker pools, in ``components()`` and ``PRL_ENV_ADDRESSES``."""
+    """How a run names one of its env worker pools in ``components()``, ``placement()`` and ``PRL_HOSTS``."""
     return f"envs/{split}/{name}"
+
+
+def env_worker_pool_ports(keys: list[str], base_port: int) -> dict[str, int]:
+    """The port of each of a run's env worker pools, keyed like ``components()``, from ``base_port`` on."""
+    return {key: base_port + index for index, key in enumerate(keys)}

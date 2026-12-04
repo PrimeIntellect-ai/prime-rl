@@ -28,7 +28,7 @@ def _zmq_receivers(output_dir: Path, transport: ZMQTransportConfig) -> list[Batc
 
 
 def _zmq(output_dir: Path, retain: bool = False) -> tuple[BatchSender, list[BatchReceiver], ZMQTransportConfig]:
-    transport = ZMQTransportConfig(host="127.0.0.1", port=get_free_port(), retain=retain)
+    transport = ZMQTransportConfig(port=get_free_port(), retain=retain)
     sender = BatchSender(output_dir, current_step=0, transport=transport)
     return sender, _zmq_receivers(output_dir, transport), transport
 
@@ -125,13 +125,3 @@ def test_restarted_ranks_get_the_retained_steps_until_a_checkpoint_covers_them(t
     assert sender.log.read(1) is not None
     for transport in [sender, *receivers, *restarted]:
         transport.close()
-
-
-def test_resolve_rollout_transport_host_prefers_env(monkeypatch):
-    from prime_rl.transports.batch.zmq import resolve_rollout_transport_host
-
-    monkeypatch.delenv("PRL_ROLLOUT_TRANSPORT_HOST", raising=False)
-    assert resolve_rollout_transport_host("localhost") == "localhost"
-
-    monkeypatch.setenv("PRL_ROLLOUT_TRANSPORT_HOST", "run-orchestrator-0-0.run.ns.svc.cluster.local")
-    assert resolve_rollout_transport_host("localhost") == "run-orchestrator-0-0.run.ns.svc.cluster.local"

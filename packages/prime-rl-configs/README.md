@@ -112,6 +112,16 @@ config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
 dump_components(config)  # the same keys -> the JSON each process reads
 ```
 
+Besides its JSON, a launcher gives each process three environment variables, and nothing else:
+
+| Variable | Value |
+| --- | --- |
+| `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. |
+| `PRL_COMPONENT` | The process's own key. |
+| `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
+
+Each process derives every peer address from them (`prime_rl.utils.wiring`): the router finds its engines, the orchestrator the router, every engine API server and every env worker pool replica, the trainer the orchestrator's rollout socket, and an engine its data parallel head. A process started without them runs every component on `localhost`. A `server_per_rank` engine starts one API server per data parallel rank of its node on `server.port + k`.
+
 A key is the stem of the JSON file that a launcher writes. A disaggregated deployment has `engine-prefill` and `engine-decode` in place of `engine`. SFT online evals add `online-eval`. A run with a `modelexpress` weight broadcast adds `modelexpress-server`, unless a SLURM job uses an external server (`slurm.launch_modelexpress = false`).
 
 Follow these rules when you add or move a field:
@@ -120,7 +130,7 @@ Follow these rules when you add or move a field:
 2. Define each field once. Put a block that one component uses with that component. Put a block that several modules use in `blocks/`.
 3. An entrypoint nests sections, never component configs. A section (`TrainerSection`, `SFTTrainerSection`, `PretrainTrainerSection`, `OrchestratorSection`, `InferenceSection`, `ServingSection`, `EngineSection`) holds the fields that a user can set. The component config adds the fields that a launcher fills: `TrainerConfig(TrainerSection, ComponentConfig)`. The component config inherits the section, so the two cannot drift.
 4. A field that a launcher always fills is not public. Do not keep it on the section and reject user values: put it on the component config.
-5. One builder makes each component config from its section and the filled fields (e.g. `RLConfig.trainer_config()`, `InferenceSection.engine_config(role=...)`, `SupervisedConfig.online_eval_config()`). `components()` calls the builders. Each entrypoint calls `components()` when it validates, so a config that resolves can always launch. A launcher dumps each component whole, with no excludes, and never rewrites it. A value that is known before the launcher has hosts goes into the component config. Only host-dependent wiring (an address, the engine URLs, the attempt directory) goes on the command line at process start.
+5. One builder makes each component config from its section and the filled fields (e.g. `RLConfig.trainer_config()`, `InferenceSection.engine_config(role=...)`, `SupervisedConfig.online_eval_config()`). `components()` calls the builders. Each entrypoint calls `components()` when it validates, so a config that resolves can always launch. A launcher dumps each component whole, with no excludes, and never rewrites it. A value that is known before the launcher has hosts goes into the component config. Host-dependent wiring (an address, the engine URLs) comes from `PRL_HOSTS` at process start, never from the command line.
 6. A run-level field that every component must agree on (`max_steps`, `[ckpt]`, `[monitors]`, `[resume]`, `[rollout_transport]`) exists only at the top level of the entrypoint. The builders pass it in. A setting in such a block that only one component reads goes in that component's section instead (`[trainer.ckpt] skip_optimizer`, `[orchestrator.ckpt] rollouts`, `[orchestrator.monitors.file] trace_sample`), so each field still has one place. A shared field that a component can override (e.g. `[model]`, `seq_len`, `[log]`) fills the component fields that the user leaves unset. A different explicit value on a component is an error.
 7. Configs reject unknown keys (`extra="forbid"`). `VllmConfig` passes unknown keys to vLLM. No process reads the JSON of another component.
 8. A renamed or removed field fails as an unknown key. Do not add aliases or import shims.

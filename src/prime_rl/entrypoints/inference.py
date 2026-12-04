@@ -5,7 +5,7 @@ from pathlib import Path
 from prime_rl.components.engine import setup_engine_process
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
-from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
+from prime_rl.entrypoints.slurm import ENGINE_KEYS, load_slurm_template, node_map, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
@@ -27,6 +27,7 @@ from prime_rl.utils.process import (
     companion,
     set_proc_title,
 )
+from prime_rl.utils.wiring import Wiring
 
 INFERENCE_CONFIG = "inference.json"
 INFERENCE_SBATCH = "inference.sbatch"
@@ -49,8 +50,6 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
     template = load_slurm_template(config.slurm)
 
     is_disaggregated = config.deployment.type == "disaggregated"
-    dp_per_node = config.deployment.gpus_per_node // config.vllm.tensor_parallel_size
-
     template_vars = dict(
         **config.slurm.template_vars,
         config_path=config_path,
@@ -59,36 +58,15 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         output_dir=config.output_dir,
         launcher_log_dir=get_launcher_log_dir(config.output_dir),
         gpus_per_node=config.deployment.gpus_per_node,
-        dp_per_node=dp_per_node,
         num_nodes=getattr(config.deployment, "num_nodes", 1),
         port=config.server.port,
-        router_port=config.server.port,
         is_disaggregated=is_disaggregated,
         mooncake_offloads=mooncake_offloads(config),
         inference_env_vars={**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars},
-        is_multi_node=config.deployment.type == "multi_node",
     )
-
-    is_multi_node = template_vars["is_multi_node"]
-
-    if is_disaggregated:
-        template_vars.update(
-            num_prefill_nodes=config.deployment.num_prefill_nodes,
-            num_decode_nodes=config.deployment.num_decode_nodes,
-            prefill_nodes_per_replica=config.deployment.prefill_nodes_per_replica,
-            decode_nodes_per_replica=config.deployment.decode_nodes_per_replica,
-            prefill_port=config.deployment.prefill_port,
-            decode_port=config.deployment.decode_port,
-            data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
-            nixl_nic_affinity=config.deployment.nixl_nic_affinity,
-            enable_expert_parallel=config.vllm.enable_expert_parallel,
-        )
-    elif is_multi_node:
-        template_vars.update(
-            backend_port=config.backend_port,
-            data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
-            enable_expert_parallel=config.vllm.enable_expert_parallel,
-        )
+    if config.deployment.type != "single_node":
+        placement = config.placement()
+        template_vars.update(node_map=node_map(placement), engine_keys=[key for key in ENGINE_KEYS if key in placement])
 
     script = template.render(**template_vars)
 
@@ -128,12 +106,12 @@ def inference_slurm(config: InferenceConfig):
     submit_sbatch(script_path, log_message)
 
 
-def start_router(config_path: Path, admin_token_var: str) -> subprocess.Popen:
+def start_router(config_path: Path, admin_token_var: str, wiring_env: dict[str, str]) -> subprocess.Popen:
     """Start the router of the config at ``config_path``."""
     # The router never calls the engine's admin routes.
     token_vars = (admin_token_var, digest_var(admin_token_var))
     env = {key: value for key, value in os.environ.items() if key not in token_vars}
-    return subprocess.Popen(["router", "@", config_path.as_posix()], env=env)
+    return subprocess.Popen(["router", "@", config_path.as_posix()], env={**env, **wiring_env})
 
 
 def inference_local(config: InferenceConfig):
@@ -144,14 +122,15 @@ def inference_local(config: InferenceConfig):
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
 
-    engine = config.engine_config(config.weight_broadcast.type)
-    router = config.router_config()
+    components = config.components()
+    engine, router = components["engine"], components["router"]
     setup_engine_process(engine)
 
     config_dir, _ = prepare_attempt_dirs(config.output_dir)
     router_path = write_config(component_config_path(config_dir, "router"), router)
     logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    router_process = start_router(router_path, engine.server.admin_token_var)
+    wiring = Wiring.local(config.placement())
+    router_process = start_router(router_path, engine.server.admin_token_var, wiring.env("router"))
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 

@@ -62,7 +62,7 @@ The single-node deployment is the default deployment shape. It runs the inferenc
 type = "single_node"
 ```
 
-The launcher starts a `vllm-router` on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL; admin operations (weight updates, health checks) bypass the router and hit the engine port directly — the RL entrypoint wires `orchestrator.model.client.admin_base_url` accordingly.
+The launcher starts a `vllm-router` on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL; admin operations (weight updates, health checks) bypass the router and hit the engine port directly. The orchestrator derives both URLs at start from the run's hosts (`PRL_HOSTS`). A run with `[inference]` rejects a hand-set `orchestrator.model.client.base_url`, `admin_base_url` or `inference_metrics_roles`; set them only for a server that the run does not start.
 
 This deployment shape runs the inference server on a single node, if configured with NVLink enabled, it allows you more freedom in terms of parallelism configurations.
 

@@ -1,6 +1,5 @@
 import warnings
 from typing import Annotated, TypeAlias
-from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 
@@ -13,8 +12,9 @@ from prime_rl.configs.base import (
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
-from prime_rl.configs.blocks.client import has_default_base_url
+from prime_rl.configs.blocks.client import reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
@@ -26,12 +26,18 @@ from prime_rl.configs.components.engine import (
     set_max_lora_rank,
     setup_dummy_load,
 )
-from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, env_worker_pool_config, env_worker_pool_key
+from prime_rl.configs.components.env_worker_pool import (
+    ENV_WORKER_POOL_BASE_PORT,
+    EnvWorkerPoolConfig,
+    env_worker_pool_config,
+    env_worker_pool_key,
+    env_worker_pool_ports,
+)
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
-from prime_rl.configs.entrypoints.inference import ServingSection
+from prime_rl.configs.entrypoints.inference import ServingSection, engine_endpoints
 from prime_rl.utils.config import find_package_resource
 
 
@@ -67,6 +73,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     clean: bool = False
     """Delete the run directory (``output_dir / run.name``) before starting training. Required to overwrite a run directory that contains artifacts from a previous run when not resuming."""
+
+    env_worker_pool_port: int = Field(ENV_WORKER_POOL_BASE_PORT, ge=1, le=65535)
+    """Port of the run's first env worker pool; its other pools take the next ports. Set another range to run two
+    runs with env worker pools on one host."""
 
     deployment: SupervisedDeploymentConfig = SupervisedSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and the online-eval inference."""
@@ -151,16 +161,18 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             set_max_lora_rank(inference.vllm, self.model.lora.rank)
         inference = copy_validated(inference)
         if self.deployment.type == "multi_node":
-            inference.fit_engines()
+            inference.fit_engines(self.deployment.gpus_per_node)
         else:
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
         return inference
 
-    def weight_broadcast_config(self, nccl_host: str = "localhost") -> dict | None:
+    def weight_broadcast_config(self) -> dict | None:
         """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
         if self.weight_broadcast is None:
             return None
-        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size, nccl_host)
+        return weight_broadcast_config(
+            self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
+        )
 
     def trainer_config(self) -> SupervisedTrainerSection:
         """The trainer process's config: the trainer fields at the top level."""
@@ -170,19 +182,18 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The online-eval process's config: ``[eval]`` plus the run fields it reads."""
         if self.eval is None:
             return None
-        online_eval = self.eval.model_copy(deep=True)
-        # A multi-node launcher passes the client URLs at runtime, once SLURM assigns the hosts.
-        if self.inference is not None and self.deployment.type == "single_node":
-            host = self.inference.server.host or "localhost"
-            client = online_eval.client
-            if has_default_base_url(client):
-                client.base_url = f"http://{host}:{self.inference.server.port}/v1"
-            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
-            if client.admin_base_url is None:
-                client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
+        inference = (
+            InferenceEndpoints(router_port=self.inference.server.port, engines=engine_endpoints(self.engine_configs()))
+            if self.inference is not None
+            else None
+        )
         return build_component_config(
             SFTOnlineEvalConfig,
-            online_eval,
+            self.eval,
+            inference=inference,
+            env_worker_pool_ports=env_worker_pool_ports(
+                list(self.env_worker_pool_configs()), self.env_worker_pool_port
+            ),
             model=self.model.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
@@ -199,24 +210,34 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return {}
-        # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
-        return {"engine": inference.engine_config(self.weight_broadcast.type, require_admin_token=True)}
+        # The launcher gives the engine the run's admin token, so it may not serve its admin routes open. Each node
+        # of a multi-node run starts its own engine, with a server per rank.
+        engine = inference.engine_config(
+            self.weight_broadcast.type,
+            require_admin_token=True,
+            server_per_rank=self.deployment.type == "multi_node",
+        )
+        return {"engine": engine}
 
     def router_config(self) -> RouterConfig | None:
-        """The router process's config. A multi-node launcher passes the engine URLs at start."""
+        """The router process's config."""
         inference = self.resolved_inference()
         if inference is None:
             return None
-        return inference.router_config(local=self.deployment.type == "single_node")
+        return inference.router_config(self.engine_configs())
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the online evals start, keyed ``envs/eval/<source name>``."""
         if self.eval is None:
             return {}
-        return {
-            env_worker_pool_key("eval", source.resolved_name): env_worker_pool_config(source, self.log, self.run_dir)
+        sources = {
+            env_worker_pool_key("eval", source.resolved_name): source
             for source in self.eval.source
             if source.serve.address is None
+        }
+        ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
+        return {
+            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
         }
 
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
@@ -288,6 +309,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "Set weight_broadcast.type = 'filesystem'."
             )
 
+        if self.inference is not None:
+            reject_derived_endpoints(
+                self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
+            )
+
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,
             # env worker pools, and evals process.
@@ -340,13 +366,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             raise ValueError(
                 f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "
                 f"({self.model.name}). Remove inference.vllm.model to inherit it."
-            )
-
-        client = self.eval.client
-        if not has_default_base_url(client) and urlparse(client.base_url).port != self.inference.server.port:
-            raise ValueError(
-                f"eval.client.base_url port ({urlparse(client.base_url).port}) does not match "
-                f"inference.server.port ({self.inference.server.port})."
             )
         return self
 

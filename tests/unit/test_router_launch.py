@@ -6,19 +6,21 @@ import yaml
 from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components import router as router_module
-from prime_rl.components.router import llmd_commands, router_command, run_llmd
+from prime_rl.components.router import llmd_commands, router_command, run_llmd, wire_router
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.utils.config import cli
+from prime_rl.utils.wiring import Wiring
 
 TEMPLATES = Path(__file__).parents[2] / "src" / "prime_rl" / "templates"
 
 
 def test_multi_node_launchers_start_the_router_from_its_config():
     env = Environment(loader=FileSystemLoader(TEMPLATES), keep_trailing_newline=True)
-    script = env.get_template("_launch_router.sh.j2").render()
-    assert 'uv run router @ "$CONFIG_DIR/router.json" $worker_args' in script
+    for name in ("multi_node_rl.sbatch.j2", "multi_node_sft.sbatch.j2", "inference.sbatch.j2"):
+        assert "uv run router @ $CONFIG_DIR/router.json" in (TEMPLATES / name).read_text()
+    assert env.get_template("_wiring.sh.j2")
 
 
 def test_llmd_router_runs_epp_and_envoy_from_its_config(tmp_path):
@@ -53,7 +55,7 @@ def test_llmd_pd_router_sends_decode_requests_to_the_sidecar(tmp_path):
     inference = InferenceConfig(
         router={"type": "llm-d", "decode_sidecar_port": 8300}, deployment={"type": "disaggregated"}, slurm={}
     )
-    config = inference.router_config().model_copy(
+    config = inference.components()["router"].model_copy(
         update={"prefill_urls": ["http://127.0.0.1:8100"], "decode_urls": ["http://127.0.0.1:8201"]}
     )
     llmd_commands(config, tmp_path)
@@ -105,19 +107,19 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
         }
     )
     path = tmp_path / "router.json"
-    path.write_text(config.router_config().model_dump_json())
-    flags = ["--prefill-urls", "http://p:8100", "http://p:8101", "--decode-urls", "http://d:8200"]
-    monkeypatch.setattr("sys.argv", ["router", "@", str(path), *flags])
-    command = router_command(cli(RouterConfig))
+    path.write_text(config.components()["router"].model_dump_json())
+    monkeypatch.setattr("sys.argv", ["router", "@", str(path)])
+    hosts = {"engine-prefill": ["p"], "engine-decode": ["d"], "router": ["p"]}
+    config = wire_router(cli(RouterConfig), Wiring(hosts, "router", 0))
+    command = router_command(config)
+    prefill_urls = [f"http://p:{8100 + k}" for k in range(8)]
+    decode_urls = [f"http://d:{8200 + k}" for k in range(8)]
+    assert command[command.index("--prefill") + 1] == prefill_urls[0]
 
     assert command[command.index("--vllm-pd-disaggregation") :] == [
         "--vllm-pd-disaggregation",
-        "--prefill",
-        "http://p:8100",
-        "--prefill",
-        "http://p:8101",
-        "--decode",
-        "http://d:8200",
+        *[arg for url in prefill_urls for arg in ("--prefill", url)],
+        *[arg for url in decode_urls for arg in ("--decode", url)],
         "--pd-turn-retries",
         "2",
         "--pd-bidirectional-kv",
@@ -152,7 +154,9 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
     monkeypatch.setattr(inference_module, "setup_engine_process", lambda config: None)
     started: list[subprocess.Popen] = []
     monkeypatch.setattr(
-        inference_module, "start_router", lambda path, token_var: started.append(subprocess.Popen(router)) or started[0]
+        inference_module,
+        "start_router",
+        lambda path, token_var, wiring_env: started.append(subprocess.Popen(router)) or started[0],
     )
     try:
         if router_failed:
@@ -164,3 +168,9 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
             assert started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine():
+    config = RouterConfig(host="127.0.0.1", worker_urls=["http://127.0.0.1:8100"])
+    assert wire_router(config, Wiring()).host == "127.0.0.1"
+    assert wire_router(config, Wiring({"router": ["n0"], "orchestrator": ["n1"]}, "router", 0)).host == "0.0.0.0"

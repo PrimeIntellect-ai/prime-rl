@@ -20,7 +20,7 @@ class FakeClient:
 
 def test_runs_go_to_the_least_loaded_replica():
     async def run():
-        env = Env(SimpleNamespace(resolved_name="env"), None, [])
+        env = Env(SimpleNamespace(resolved_name="env"), [])
         env._env_clients = [FakeClient(), FakeClient()]
         env._in_flight = [0, 0]
         client = None
@@ -60,7 +60,7 @@ def test_save_merges_the_replicas_that_answer_in_time(monkeypatch):
     monkeypatch.setattr(envs, "SAVE_REPLY_SECONDS", 0.0)
 
     async def run():
-        env = Env(SimpleNamespace(resolved_name="test"), None, [])
+        env = Env(SimpleNamespace(resolved_name="test"), [])
         fast, failing, slow = SaveClient("r1"), SaveClient("r2", fails=True), SaveClient("r3", waits=True)
         env._env_clients = [fast, failing, slow]
         restores = await env.save("/ckpt", timeout=0.05)

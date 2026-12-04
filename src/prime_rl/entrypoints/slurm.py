@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from prime_rl.configs.base import Placement
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.utils.config import find_package_resource
@@ -48,3 +49,44 @@ def modelexpress_template_vars(weight_broadcast: WeightBroadcastConfig | None, l
         "modelexpress_host": mx.host if mx is not None else "",
         "modelexpress_port": mx.port if mx is not None else 0,
     }
+
+
+ENGINE_KEYS = ("engine", "engine-prefill", "engine-decode")
+
+
+def node_map(
+    placement: dict[str, Placement], engine_replicas: int = 1, orchestrator_on_inference: bool = False
+) -> dict[str, list[int]]:
+    """The indices of each component's nodes in the allocation, in the order of ``PRL_HOSTS``.
+
+    The engines take the first nodes, deployment replica by deployment replica: each of the ``engine_replicas``
+    replicas runs its prefill nodes, then its decode nodes. The trainer takes the nodes after them. The router and
+    the online evals run on the first engine node; the orchestrator runs on the trainer's first node, or on the last
+    engine node with ``orchestrator_on_inference``; a job-scoped ModelExpress server runs on the trainer's first
+    node; each env worker pool runs its replicas on the first engine nodes.
+    """
+    engines = [key for key in ENGINE_KEYS if key in placement]
+    nodes: dict[str, list[int]] = {key: [] for key in engines}
+    next_node = 0
+    for _ in range(engine_replicas):
+        for key in engines:
+            where = placement[key]
+            count = where.replicas // engine_replicas * where.nodes
+            nodes[key] += range(next_node, next_node + count)
+            next_node += count
+    num_engine_nodes = next_node
+    if "trainer" in placement:
+        nodes["trainer"] = list(range(num_engine_nodes, num_engine_nodes + placement["trainer"].nodes))
+    trainer_head = num_engine_nodes
+    for key, where in placement.items():
+        if key in nodes:
+            continue
+        if key in ("router", "online-eval"):
+            nodes[key] = [0]
+        elif key == "orchestrator":
+            nodes[key] = [num_engine_nodes - 1 if orchestrator_on_inference and num_engine_nodes else trainer_head]
+        elif key == "modelexpress-server":
+            nodes[key] = [trainer_head]
+        else:
+            nodes[key] = list(range(where.replicas * where.nodes))
+    return nodes

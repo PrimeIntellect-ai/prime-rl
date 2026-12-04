@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
@@ -10,7 +11,13 @@ from prime_rl.entrypoints.inference import (
     mooncake_offloads,
 )
 from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
-from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
+from prime_rl.entrypoints.slurm import (
+    ENGINE_KEYS,
+    load_slurm_template,
+    modelexpress_template_vars,
+    node_map,
+    submit_sbatch,
+)
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli
@@ -41,6 +48,7 @@ from prime_rl.utils.process import (
     set_proc_title,
     torchrun_cmd,
 )
+from prime_rl.utils.wiring import Wiring
 
 RL_CONFIG = "rl.json"
 RL_SBATCH = "rl.sbatch"
@@ -118,6 +126,8 @@ def rl_local(config: RLConfig):
     attempt_env = launcher_attempt_env(config_dir, log_dir)
     base_env, admin_envs = admin_token_uses(config).split(os.environ)
 
+    wiring = Wiring.local(config.placement())
+
     with ProcessGroup() as processes:
         modelexpress = config.modelexpress_server_config()
         if modelexpress is not None:
@@ -142,6 +152,7 @@ def rl_local(config: RLConfig):
                     **config.env_vars,
                     **config.resolved_inference().env_vars,
                     **admin_envs.get("inference", {}),
+                    **wiring.env("engine"),
                     "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
                 },
                 log_path=log_dir / "inference.log",
@@ -149,13 +160,12 @@ def rl_local(config: RLConfig):
             processes.start(
                 "router",
                 ["router", "@", component_config_path(config_dir, "router").as_posix()],
-                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **wiring.env("router")},
                 log_path=log_dir / "router.log",
             )
 
-        # Start one env worker pool per source. The orchestrator waits for each broker's
-        # published address and polls until it answers, so the pools and the
-        # orchestrator start in parallel.
+        # Start one env worker pool per source. The orchestrator polls each pool until it answers, so the pools and
+        # the orchestrator start in parallel.
         for split in SPLITS:
             for name in env_worker_pool_names(keys, split):
                 logger.info(f"Starting {name} env worker pool")
@@ -168,6 +178,7 @@ def rl_local(config: RLConfig):
                         **config.env_vars,
                         **config.orchestrator.env_vars,
                         **attempt_env,
+                        **wiring.env(env_worker_pool_key(split, name)),
                     },
                     log_path=log_dir / "envs" / split / f"{name}.log",
                 )
@@ -187,6 +198,7 @@ def rl_local(config: RLConfig):
                 **admin_envs.get("orchestrator", {}),
                 **wandb_shared_env,
                 **attempt_env,
+                **wiring.env("orchestrator"),
                 "WANDB_SHARED_LABEL": "orchestrator",
             },
             log_path=log_dir / "orchestrator.log",
@@ -214,6 +226,7 @@ def rl_local(config: RLConfig):
                 **admin_envs.get("trainer", {}),
                 **wandb_shared_env,
                 **attempt_env,
+                **wiring.env("trainer"),
                 "WANDB_SHARED_LABEL": "trainer",
                 "CUDA_VISIBLE_DEVICES": ",".join(map(str, trainer_gpu_ids)),
             },
@@ -256,11 +269,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
         else {}
     )
 
-    # Env worker pools launch on every inference node, one replica per launcher-managed train/eval source.
     keys = list(config.components())
-    train_env_names = env_worker_pool_names(keys, "train")
-    eval_env_names = env_worker_pool_names(keys, "eval")
-
     modelexpress_vars = modelexpress_template_vars(config.weight_broadcast, config.slurm.launch_modelexpress)
 
     ckpt_dir = get_ckpt_dir(config.ckpt.output_dir or config.run_dir) if config.ckpt else None
@@ -277,12 +286,22 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             launcher_log_dir=get_launcher_log_dir(config.run_dir),
             gpus_per_node=config.deployment.gpus_per_node,
         )
-    elif config.inference is not None and config.inference.deployment.type == "disaggregated":
-        infer_deploy = config.inference.deployment
-
+    else:
+        placement = config.placement()
+        inference = config.inference
+        is_disaggregated = inference is not None and inference.deployment.type == "disaggregated"
         script = template.render(
             **config.slurm.template_vars,
-            is_disaggregated=True,
+            node_map=node_map(
+                placement, config.deployment.num_infer_replicas, config.deployment.orchestrator_on_inference
+            ),
+            engine_keys=[key for key in ENGINE_KEYS if key in placement],
+            env_worker_pools=[
+                (env_worker_pool_key(split, name), split, name)
+                for split in SPLITS
+                for name in env_worker_pool_names(keys, split)
+            ],
+            is_disaggregated=is_disaggregated,
             run_name=config.run.name,
             config_dir=config_dir,
             log_dir=log_dir,
@@ -291,71 +310,13 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             launcher_dir=get_launcher_dir(config.run_dir),
             launcher_log_dir=get_launcher_log_dir(config.run_dir),
             num_train_nodes=config.deployment.num_train_nodes,
-            num_infer_nodes=infer_deploy.num_nodes * config.deployment.num_infer_replicas,
-            nodes_per_infer_replica=infer_deploy.num_nodes,
-            num_infer_replicas=config.deployment.num_infer_replicas,
-            num_prefill_nodes=infer_deploy.num_prefill_nodes,
-            num_decode_nodes=infer_deploy.num_decode_nodes,
-            prefill_nodes_per_replica=infer_deploy.prefill_nodes_per_replica,
-            decode_nodes_per_replica=infer_deploy.decode_nodes_per_replica,
-            gpus_per_node=config.deployment.gpus_per_node,
-            router_port=config.inference.server.port,
-            prefill_port=infer_deploy.prefill_port,
-            decode_port=infer_deploy.decode_port,
-            inference_tp=config.inference.vllm.tensor_parallel_size,
-            inference_enable_expert_parallel=config.inference.vllm.enable_expert_parallel,
-            inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
-            trainer_env_vars=trainer_env_vars,
-            orchestrator_env_vars=orchestrator_env_vars,
-            inference_env_vars=inference_env_vars,
-            nixl_nic_affinity=infer_deploy.nixl_nic_affinity,
-            dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
-            **mooncake_vars,
-            use_nccl_broadcast=config.weight_broadcast is not None and config.weight_broadcast.type == "nccl",
-            ranks_filter=",".join(map(str, config.trainer.log.ranks_filter)),
-            orchestrator_on_inference=config.deployment.orchestrator_on_inference,
-            train_env_names=train_env_names,
-            eval_env_names=eval_env_names,
-            admin_token=admin_token_uses(config),
-            **modelexpress_vars,
-        )
-    else:
-        script = template.render(
-            **config.slurm.template_vars,
-            is_disaggregated=False,
-            run_name=config.run.name,
-            config_dir=config_dir,  # TODO: should prob have each subconfig path separately
-            log_dir=log_dir,
-            output_dir=config.run_dir,
-            ckpt_dir=ckpt_dir,
-            launcher_dir=get_launcher_dir(config.run_dir),
-            launcher_log_dir=get_launcher_log_dir(config.run_dir),
-            num_train_nodes=config.deployment.num_train_nodes,
             num_infer_nodes=config.deployment.total_infer_nodes,
-            nodes_per_infer_replica=config.deployment.infer_nodes_per_replica,
-            num_infer_replicas=config.deployment.num_infer_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
-            router_port=config.inference.server.port if config.inference else 8000,
-            backend_port=config.inference.backend_port if config.inference else 8100,
-            inference_tp=config.inference.vllm.tensor_parallel_size if config.inference else 1,
-            inference_enable_expert_parallel=config.inference.vllm.enable_expert_parallel
-            if config.inference
-            else False,
-            inference_data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port
-            if config.inference
-            else 29600,
-            dp_per_node=(config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size)
-            if config.inference
-            else 1,
             **mooncake_vars,
-            use_nccl_broadcast=config.weight_broadcast is not None and config.weight_broadcast.type == "nccl",
             ranks_filter=",".join(map(str, config.trainer.log.ranks_filter)),
-            orchestrator_on_inference=config.deployment.orchestrator_on_inference,
             trainer_env_vars=trainer_env_vars,
             orchestrator_env_vars=orchestrator_env_vars,
             inference_env_vars=inference_env_vars,
-            train_env_names=train_env_names,
-            eval_env_names=eval_env_names,
             admin_token=admin_token_uses(config),
             **modelexpress_vars,
         )

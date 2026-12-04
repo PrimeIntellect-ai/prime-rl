@@ -1,9 +1,9 @@
 """Clients for each source's env worker pool replicas.
 
-Each source has its own env configuration and one or more pool replicas
-(``OrchestratorConfig.env_worker_pool_replicas``; one per inference node on multi-node
-runs). The orchestrator routes to the least-loaded replica; its broker dispatches to
-the least-busy worker. A source's ``serve.address`` instead names one external pool.
+Each source has its own env configuration and one or more pool replicas, one per host of
+the pool in ``PRL_HOSTS`` (one per inference node on multi-node runs). The orchestrator
+routes to the least-loaded replica; its broker dispatches to the least-busy worker. A
+source's ``serve.address`` instead names one external pool.
 
 The orchestrator owns task selection and loads the dataset once. Requests carry
 ``task_data``; each worker validates it into the taskset's declared ``TaskData`` type
@@ -16,12 +16,9 @@ its workers keep the episode itself and its training samples.
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from pathlib import Path
 from typing import Generic, TypeVar
 
 import verifiers.v1 as vf
@@ -37,7 +34,7 @@ from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import env_address_file
+from prime_rl.utils.wiring import Wiring
 
 # Pool replicas start concurrently with the orchestrator. Health checks reach the
 # broker; a reply does not establish worker readiness.
@@ -50,31 +47,14 @@ budget loses all its restore points, so the budget is generous. It delays a save
 only when a replica hangs."""
 
 
-async def wait_for_address(path: Path, timeout: float) -> str:
-    """The address a launcher-managed env worker pool published, polling for the file the
-    broker writes once it has bound (it starts concurrently with this process)."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            if address := path.read_text().strip():
-                return address
-        except FileNotFoundError:
-            pass
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"env worker pool never published its address to {path} within {timeout}s")
-        await asyncio.sleep(0.5)
-
-
 class Env:
     """Client onto a v1 env worker pool. The orchestrator owns the taskset (loaded once,
     client-side); the pool's workers own agent/harness execution."""
 
-    def __init__(self, config: EnvConfig, address: str | None, address_files: list[Path]):
+    def __init__(self, config: EnvConfig, addresses: list[str]):
         self.config = config
-        self.address = address
-        self.address_files = address_files
-        """Where the replicas of a launcher-managed pool publish their addresses; read
-        when ``address`` is None."""
+        self.addresses = addresses
+        """The address of each replica of the source's env worker pool."""
         self.sampling = vf.SamplingConfig()
         self.num_tasks: int | None = 0
         """Task count; ``None`` means the selected tasks never end."""
@@ -107,15 +87,9 @@ class Env:
     async def start(self) -> None:
         """Connect to the env worker pool's replicas and load the taskset client-side."""
         t0 = time.perf_counter()
-        if self.address is not None:
-            addresses = [self.address]
-        else:
-            addresses = await asyncio.gather(
-                *(wait_for_address(path, timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for path in self.address_files)
-            )
-        get_logger().debug(f"Connecting {self.name} to env worker pools {addresses}")
-        self._env_clients = [EnvClient(address=address) for address in addresses]
-        self._in_flight = [0] * len(addresses)
+        get_logger().debug(f"Connecting {self.name} to env worker pools {self.addresses}")
+        self._env_clients = [EnvClient(address=address) for address in self.addresses]
+        self._in_flight = [0] * len(self.addresses)
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
         await asyncio.gather(
@@ -243,13 +217,12 @@ class TrainEnv(Env):
     def __init__(
         self,
         config: TrainSourceConfig,
-        address: str | None,
-        address_files: list[Path],
+        addresses: list[str],
         clients: InferenceClient,
         renderer_config: RendererConfig | None,
         algorithm: Algorithm,
     ):
-        super().__init__(config, address, address_files)
+        super().__init__(config, addresses)
         # Train rollouts are generated from `clients`: the policy, or the frozen
         # `algo.rollout_model` connected in setup() with the renderer (token-in/out) client.
         self.clients = clients
@@ -307,8 +280,8 @@ class TrainEnv(Env):
 class EvalEnv(Env):
     config: EvalSourceConfig
 
-    def __init__(self, config: EvalSourceConfig, address: str | None, address_files: list[Path]):
-        super().__init__(config, address, address_files)
+    def __init__(self, config: EvalSourceConfig, addresses: list[str]):
+        super().__init__(config, addresses)
         self.sampling = config.sampling
         self.examples: list[vf.Task] = []
 
@@ -323,27 +296,21 @@ class EvalEnv(Env):
 EnvT = TypeVar("EnvT", bound=Env)
 
 
-def with_peer_addresses(addresses: dict[tuple[str, str], str | None]) -> dict[tuple[str, str], str | None]:
-    """``addresses`` with the pools an external orchestrator runs: ``PRL_ENV_ADDRESSES``, a JSON
-    object of ``env_worker_pool_key`` to the address its pool listens on. A source's own
-    ``serve.address`` wins; a source with neither waits on its address file as before."""
-    raw = os.environ.get("PRL_ENV_ADDRESSES")
-    if not raw:
-        return addresses
-    peers = json.loads(raw)
-    keys = {env_worker_pool_key(split, name): (split, name) for split, name in addresses}
-    if unknown := sorted(set(peers) - set(keys)):
-        raise ValueError(f"PRL_ENV_ADDRESSES names no source of this run: {unknown}")
-    return {
-        key: address if address is not None else peers.get(env_worker_pool_key(*key))
-        for key, address in addresses.items()
-    }
-
-
-def replica_address_files(config_dir: Path, split: str, name: str, replicas: int | None) -> list[Path]:
-    if replicas is None:
-        return [env_address_file(config_dir, split, name)]
-    return [env_address_file(config_dir, split, name, replica) for replica in range(replicas)]
+def env_worker_pool_addresses(
+    sources: dict[tuple[str, str], str | None], ports: dict[str, int], wiring: Wiring
+) -> dict[tuple[str, str], list[str]]:
+    """The address of every replica of each source's env worker pool, keyed by ``(split, resolved_name)``: the
+    source's own ``serve.address``, else the pool's port on each of its hosts."""
+    addresses: dict[tuple[str, str], list[str]] = {}
+    for (split, name), address in sources.items():
+        if address is not None:
+            addresses[(split, name)] = [address]
+            continue
+        key = env_worker_pool_key(split, name)
+        if key not in ports:
+            raise ValueError(f"The {split} source {name} sets no serve.address, and the run starts no pool {key}")
+        addresses[(split, name)] = [f"tcp://{host}:{ports[key]}" for host in wiring.nodes(key)]
+    return addresses
 
 
 class Envs(Generic[EnvT]):
@@ -388,12 +355,10 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
     def __init__(
         self,
         configs: Sequence[TrainSourceConfig],
-        addresses: dict[tuple[str, str], str | None],
-        config_dir: Path,
+        addresses: dict[tuple[str, str], list[str]],
         *,
         clients,
         renderer_config=None,
-        replicas: int | None = None,
     ):
         self._envs: dict[str, TrainEnv] = {}
         for config in configs:
@@ -401,7 +366,6 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
             env = TrainEnv(
                 config,
                 addresses[("train", config.resolved_name)],
-                replica_address_files(config_dir, "train", config.resolved_name, replicas),
                 clients,
                 renderer_config,
                 build_algorithm(config.algo, clients),
@@ -420,13 +384,9 @@ class EvalEnvs(Envs[EvalEnv]):
     def __init__(
         self,
         configs: Sequence[EvalSourceConfig],
-        addresses: dict[tuple[str, str], str | None],
-        config_dir: Path,
-        replicas: int | None = None,
+        addresses: dict[tuple[str, str], list[str]],
     ):
         self._envs: dict[str, EvalEnv] = {}
         for config in configs:
-            name = config.resolved_name
-            files = replica_address_files(config_dir, "eval", name, replicas)
-            env = EvalEnv(config, addresses[("eval", name)], files)
+            env = EvalEnv(config, addresses[("eval", config.resolved_name)])
             self._envs[env.name] = env

@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
@@ -121,12 +122,27 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_sidecar: PDSidecarConfig | None = None
     """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
     disaggregated deployment behind llm-d."""
+    server_per_rank: bool = False
+    """Run one API server process per local data parallel rank, each on its own ``tensor_parallel_size`` GPUs and
+    on ``server.port + k``, behind the router. The process of each node starts its node's servers and finds the
+    other nodes of the engine in ``PRL_HOSTS``. False runs one API server process for all of the node's ranks."""
+
+    def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
+        """The API servers that the engine ``component`` runs on each of its nodes."""
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        return EngineEndpoints(component=component, role=role, port=self.server.port, servers_per_node=servers)
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
         """The launchers size each engine's data parallelism; an engine config written by hand runs the sizes it
         gives."""
         set_engine_layout(self.vllm, engine_layout(self.vllm))
+        return self
+
+    @model_validator(mode="after")
+    def validate_server_per_rank(self):
+        if self.server_per_rank and self.vllm.data_parallel_size_local is None:
+            raise ValueError("server_per_rank needs vllm.data_parallel_size_local: the ranks, and servers, per node.")
         return self
 
     @model_validator(mode="after")
@@ -220,7 +236,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             "speculative_config",
             "quantization_config",
             "moe_backend",
-            "data_parallel_start_rank",
+            "data_parallel_rank",
             "data_parallel_address",
         }
     )

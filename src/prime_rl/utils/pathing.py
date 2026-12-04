@@ -229,16 +229,6 @@ def write_launch_artifacts(config_dir: Path, name: str) -> None:
     write_launch_toml(config_dir, name)
 
 
-def env_address_file(config_dir: Path, split: str, name: str, replica: int | None = None) -> Path:
-    """Where a launcher-managed env worker pool publishes the address it bound
-    (``envs/<split>/<name>.address``, next to its config, or ``<name>.<replica>.address``
-    for one of several replicas). The pool's broker binds an OS-assigned port, so two runs on one
-    host never race for the same one; a client waits for this file instead of assuming a
-    port."""
-    stem = name if replica is None else f"{name}.{replica}"
-    return config_dir / "envs" / split / f"{stem}.address"
-
-
 def write_config(path: Path, config: BaseModel) -> Path:
     """Write a resolved config as JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,15 +268,8 @@ def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tupl
 
 
 def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
-    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``. The pool
-    publishes the OS-assigned port it binds to the address file next to its config."""
-    return [
-        "env-worker-pool",
-        "@",
-        component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix(),
-        "--address-file",
-        env_address_file(config_dir, split, name).as_posix(),
-    ]
+    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``."""
+    return ["env-worker-pool", "@", component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix()]
 
 
 def get_launcher_dir(output_dir: Path) -> Path:

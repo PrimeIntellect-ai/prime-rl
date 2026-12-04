@@ -143,13 +143,13 @@ class VllmConfig(BaseConfig):
     headless: bool = False
     """Run the engine's workers without an API server."""
 
-    data_parallel_start_rank: int | None = None
-    """First data parallel rank on this node. The engine sets it from ``PRL_DP_NODE_RANK`` when a data parallel
-    group spans nodes."""
+    data_parallel_rank: int | None = None
+    """Data parallel rank of this API server in its group. A ``server_per_rank`` engine sets it on each server of a
+    group that spans servers."""
 
     data_parallel_address: str | None = None
-    """Address of the data parallel head node. The engine sets it from ``PRL_DP_BIND_HOST`` or ``PRL_DP_HEAD_HOST``
-    when a data parallel group spans nodes."""
+    """Address of the data parallel group's head node. A ``server_per_rank`` engine sets it on each server of a
+    group that spans servers."""
 
     @model_validator(mode="before")
     @classmethod
