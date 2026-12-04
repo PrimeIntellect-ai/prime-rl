@@ -12,10 +12,10 @@ import wandb
 from wandb.errors import CommError, UsageError
 from wandb.sdk.mailbox.mailbox_handle import ServerResponseError
 
-from prime_rl.configs.monitors import WandbMonitorConfig
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import WandbMonitorConfig
 from prime_rl.monitors.base import Monitor
 from prime_rl.monitors.wandb.overview import ensure_overview_view
-from prime_rl.utils.config import BaseConfig
 from prime_rl.utils.links import publish_link, register_links
 from prime_rl.utils.logger import format_time
 

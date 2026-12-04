@@ -5,7 +5,7 @@ import pytest
 import torch
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from prime_rl.configs.trainer import IcePopLossConfig
+from prime_rl.configs.components.trainer.loss import IcePopLossConfig
 from prime_rl.trainer.models import cast_float_and_contiguous
 from prime_rl.trainer.models.layers.lm_head import (
     FusedOutputLinear,

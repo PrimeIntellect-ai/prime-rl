@@ -32,7 +32,7 @@ from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import CACHE_DIR
 
 if TYPE_CHECKING:
-    from prime_rl.configs.monitors import MonitorsConfig
+    from prime_rl.configs.blocks.monitors import MonitorsConfig
 
 STATE_DIR = CACHE_DIR / "dashboard"
 DAEMON_FILE = STATE_DIR / "daemon.json"

@@ -49,14 +49,18 @@ checkpointing and activation offloading.
 | [Qwen3.8 27B](qwen3.8-27b/rl.toml) | 1 | 8.7k tok/s | 1,084 tok/s | 73.2 GiB (reserved) | |
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
-| [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | | | | not tested in this layout |
-| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | | | | not tested in this layout; FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
+| [GLM-5.3](glm-5.3/rl.toml) | 6 | 29.0k tok/s | 604 tok/s | 83.0 GiB allocated | `gpu/rl/h200_10nodes.toml`: fake 128k samples, FP8 dense layers and experts, full offload, no activation offloading, Sign-SGD; with real weights and 4 micro batches per rank 38.0k tok/s, 83.8 GiB |
+| [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | 25.9k tok/s | 3,240 tok/s | 65.4 GiB allocated | cp 4, as set in this model's overlay |
+| [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | 56.7k tok/s | 1,772 tok/s | 109.1 GiB allocated | FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
+| [DeepSeek-V4.1-Flash](deepseek-v4.1-flash/rl.toml) | 7 | 59.8k tok/s | 1,068 tok/s | 130.8 GiB allocated | FP8 routed experts, bf16 dense layers, Sign-SGD, cp 8, frozen Engram tables; 139.9 GiB reserved, so little headroom |
 | [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
 | [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
+| [Inkling 2 Mini](inkling-2-mini/rl.toml) | 1 | 7.0k tok/s | 873 tok/s | 59.8 GiB allocated | real weights, AdamW, no activation offloading |
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
 live tensors (`perf/peak_allocated_memory`). Both include memory outside the allocator (NCCL, CUDA
-context). The inference configs are not fitted yet, and no recipe has run on real weights and data yet.
+context). The inference configs are not fitted yet. [ScaleSWE RL](#scaleswe-rl) lists the recipes that
+ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
 
@@ -71,9 +75,11 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | Model | SFT H100 | SFT H200 | SFT B200 | SFT B300 | RL H100 | RL H200 | RL B200 | RL B300 | Inference H100 | Inference H200 | Inference B200 | Inference B300 |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
+| `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-mini` |  | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -83,6 +89,10 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+
+GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16
+trainer, 16 inference), and `gpu/rl/h200_10nodes.toml` is the measured 10-node layout (6 trainer, 4
+inference). Until full offload runs Muon (#4834), the 10-node overlay trains with Sign-SGD.
 
 ## Design rules
 
@@ -95,19 +105,20 @@ Every recipe follows these rules:
    inference replicas. An SFT overlay uses the fewest nodes that fit.
 2. **One model per family and size.** When a newer model of a family arrives at the same size (for
    example Qwen3.6-35B-A3B after Qwen3-30B-A3B), add its recipe and remove the older recipe in the
-   same PR. Also remove the older model from the recipes table in the top-level `README.md`.
+   same PR. Also remove the older model from the Models & Recipes table in the top-level `README.md`.
 3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
    tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
    known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
    base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
-   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT) only saves memory; replace it when an overlay fits
-   without it.
+   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT and the GLM-5.3 10-node RL overlay) only saves
+   memory; replace it when an overlay fits without it.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
    shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
    (GLM-5.3: 128k). Compute overlays do not change the context length.
 5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
    (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
-   the [coverage grid](#coverage) when you add one.
+   the [coverage grid](#coverage) when you add one. GLM-5.3 is an exception for now (see the note
+   under the grid).
 
 ## Inference pre-flights
 
@@ -131,14 +142,21 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 |---|---|---|---|---|---|---|
 | Muse Glimmer 30B | 1 (cp 4) + 1 (TP2 × DP4) | 12-14 min | ~65% | 13.5k tok/s | 48 GiB | 0.0003 |
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
-| GLM-5.3 Flash | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
+| GLM-5.3 Flash (previous overlay, before P/D) | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
+| GLM-5.3 | 6 (cp 8) + 4 (P/D: 2 prefill + 2 decode nodes), 64 episodes in flight | 1-1.6 h | 91-95% | 0.8-1k tok/s per decode node | 85 GiB | 0.0032-0.0035 (run with router replay) |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
+| Inkling 2 Mini | 1 (cp 8, no AC offload) + 1 (DP8) | 4.5-6 min | 64-80% | 3.5k tok/s | 67 GiB | 0.0005 (run with router replay) |
 
 The hybrid linear-attention and Mamba models decode several times slower per inference node than
 Muse, so their trainers wait for rollouts most of each step; they need more inference nodes per
 trainer node. GLM-5.3 Flash needs a cap on episodes in flight (600 here): at 1,536 its small KV cache
 (0.9M tokens per DP rank) filled, preempted ~17k requests and doubled the step time.
+GLM-5.3 (`gpu/rl/h200_10nodes.toml`) is bound by inference too: its 4 inference nodes finish about 2
+episodes a minute (43-60 turns and 43-70k tokens each), so a second P/D replica should roughly halve the
+step time. Its mismatch KL was 0.0137 without router replay and 0.0051 with it; keeping the attention
+projections that one side cannot run in FP8 in BF16 on both sides brought it to 0.0032-0.0035. The recipe
+leaves router replay off; pass `--trainer.enable-router-replay` to turn it on.
 
 ## Inference layout
 
@@ -163,6 +181,46 @@ Inkling 2 Small (TP8 + EP, online FP8 experts, 32k window, one node, synthetic a
 | 32 / 2,048 / 0.72 (source config) | 242k tokens | 1.4k tok/s, 23 s | – |
 | 256 / 8,192 / 0.85 | 97k tokens | 2.4k tok/s, 10 s | collapses (1.0k at 256) |
 | **128 / 4,096 / 0.85** | 201k tokens | 2.5k tok/s, 10 s | 2.5k tok/s, 16 s |
+
+Inkling 2 Mini (bf16 experts, 270k window, 128 seqs / 4,096 batched tokens / 0.85, routed experts
+returned as for router replay, one node, synthetic agentic load):
+
+| Layout | KV cache per node | 256 sessions | 512 sessions |
+|---|---|---|---|
+| **DP8 (8 engines of 1 GPU)** | 9.2M tokens | 5.8k tok/s, 8 s | 4.3k tok/s, 20 s |
+| TP2 × DP4 | 9.0M tokens | 5.3k tok/s, 9 s | 4.7k tok/s, 18 s |
+| DEP8 | 14.4M tokens | 3.5k tok/s, 15 s | 5.0k tok/s, 22 s |
+
+At 512 sessions the DP8 and TP2 caches fill: prefix-cache hits fall and the engines re-prefill whole
+contexts. TP2 holds about as much KV per node as DP8, since its short-convolution pages outgrow the
+attention pages. Loading Mini at TP above 1 needs the fused `qkvr` alignment-shard fix (#4819, merged).
+
+GLM-5.3 (online FP8 from the BF16 weights, 128k window, synthetic multi-turn agentic load with sessions up to
+128k tokens), decode throughput per replica:
+
+| Layout | Nodes | KV cache per rank | 32 sessions | 64 sessions |
+|---|---|---|---|---|
+| DEP16 | 2 | 335k tokens | 564 tok/s, 2.0 turns/s | 507 tok/s, 1.8 turns/s |
+| **P/D: prefill DEP16 + decode DEP16** | 2 + 2 | 328k (prefill), 349k (decode) | 908 tok/s, 3.2 turns/s | 1,189 tok/s, 4.5 turns/s |
+
+In DEP16 every prefill stalls the decode of all 16 ranks. P/D decodes about as much per node with 2-4x lower
+inter-token latency. Both collapse once the KV cache or the prefill prefix cache overflows: DEP16 fell to 173 tok/s at
+128 sessions, and P/D degrades above ~80 sessions, so `gpu/rl/h200_10nodes.toml` caps episodes in flight at 64.
+
+GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
+tool waits), per GPU with prefill GPUs included:
+
+| Layout | Router replay | Sessions per GPU | Turns/s | Decode tok/s | Turn p50 / p90 | ITL |
+|---|---|---|---|---|---|---|
+| DEP8 per node, 0.85 (previous overlay) | on | 12.5 | 0.33 | 155 | 28 / 64 s | 71 ms |
+| DEP8 per node, 0.90 | off | 20 | 0.46 | 222 | 31 / 76 s | 81 ms |
+| **P/D, 1 prefill + 2 decode nodes, 0.90, bidirectional KV** | off | 25 | **1.14** | 560 | 14 / 33 s | 34 ms |
+| P/D, 1 prefill + 2 decode nodes, 0.90, bidirectional KV | off | 30 | 1.26 | 625 | 16 / 37 s | 36 ms |
+
+DEP8 runs out of KV cache above ~13 sessions per GPU, because sessions waiting on tools keep their
+prefix caches. With P/D, prefill reads each session's previous turn back from decode instead of
+recomputing it, and decode KV becomes the limit. Those reads don't work with router replay, so the
+P/D overlay runs without it.
 
 ## SFT
 

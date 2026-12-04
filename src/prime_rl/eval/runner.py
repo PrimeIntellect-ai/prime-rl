@@ -23,7 +23,8 @@ from pathlib import Path
 import verifiers.v1 as vf
 
 from prime_rl import monitors
-from prime_rl.configs.eval import EvalConfig, SFTOnlineEvalConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
 from prime_rl.eval.control import create_app
@@ -32,7 +33,7 @@ from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_trace
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
-from prime_rl.orchestrator.envs import EvalEnvs
+from prime_rl.orchestrator.envs import EvalEnvs, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
@@ -103,7 +104,9 @@ class EvalRunner:
         self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
 
         get_logger().info("Loading eval environment(s)")
-        self.eval_envs = EvalEnvs(config.source, config.env_addresses, get_config_dir(self.run_dir))
+        self.eval_envs = EvalEnvs(
+            config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
+        )
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 
@@ -215,8 +218,15 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        for episode in restored:
-            await self.land(restored_head(episode), pending)
+        if isinstance(restored, list):
+            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
+            restored.reverse()
+            while restored:
+                await self.land(restored_head(restored.pop()), pending)
+        else:
+            for episode in restored:
+                await self.land(restored_head(episode), pending)
+        del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
 

@@ -36,6 +36,7 @@ The trainer only runs `prime-rl`'s own model implementations, selected from the 
 | GLM-4 / GLM-4.5 / INTELLECT-3 | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | ✅ | ✅ |
 | GPT-OSS | `unsloth/gpt-oss-20b-BF16`, … | ✅ | ✅ |
 | DeepSeek V4 | `deepseek-ai/DeepSeek-V4-Flash-0731` | ✅ | ✅ |
+| DeepSeek V4.1 (`deepseek_v41`) | `deepseek-ai/DeepSeek-V4.1-Flash` (text model) | ✅ | ✅ |
 | Inkling 2 (text only) | `thinkingmachines/Inkling-2-Small`, `thinkingmachines/Inkling-2-Mini` | ✅ | ✅ |
 
 GPT-OSS uses FlashAttention 4 with learned attention sinks. Training requires SM90 or SM100/SM110 GPUs
@@ -55,8 +56,7 @@ trainer.
 Inkling 2 Mini (`inkling2_loop`) runs layers 6 to 17 three times with shared weights, so a token goes through
 48 layer visits and is routed 48 times: router replay carries one slot per layer visit. `debug.num_layers` must
 keep the whole loop (18 layers or more), and so must a truncated vLLM model
-(`inference.vllm.hf_overrides = { text_config = { num_hidden_layers = 18 } }`). See
-`examples/advanced/inkling2/` for RL configs.
+(`inference.vllm.hf_overrides = { text_config = { num_hidden_layers = 18 } }`).
 
 ### Low-precision training
 

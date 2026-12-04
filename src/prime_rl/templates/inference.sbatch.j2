@@ -28,13 +28,10 @@
 set -e
 
 # Configs
-export NUM_NODES={{ num_nodes }}
 export GPUS_PER_NODE={{ gpus_per_node }}
 {% if is_disaggregated -%}
 export NUM_PREFILL_NODES={{ num_prefill_nodes }}
 export NUM_DECODE_NODES={{ num_decode_nodes }}
-export NUM_PREFILL_REPLICAS={{ num_prefill_replicas }}
-export NUM_DECODE_REPLICAS={{ num_decode_replicas }}
 export NODES_PER_REPLICA=$((NUM_PREFILL_NODES + NUM_DECODE_NODES))
 export NODES_PER_PREFILL_REPLICA={{ prefill_nodes_per_replica }}
 export NODES_PER_DECODE_REPLICA={{ decode_nodes_per_replica }}
@@ -42,10 +39,7 @@ export PREFILL_PORT={{ prefill_port }}
 export DECODE_PORT={{ decode_port }}
 export ROUTER_PORT={{ router_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
-{%- if router.type == "llm-d" %}
-export DECODE_SIDECAR_PORT={{ router.decode_sidecar_port }}
-{%- endif %}
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 export ROUTER_PORT={{ router_port }}
 export BACKEND_PORT={{ backend_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
@@ -89,23 +83,25 @@ export HOSTNAMES_STR="${HOSTNAMES[*]}"
 {% if is_disaggregated -%}
 # Single global router on node 0 fronts every per-rank endpoint.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
-ROUTER_ARGS=""
-# External-LB: one --prefill/--decode endpoint per DP rank (PORT + k) on each node.
+PREFILL_URLS=""
+DECODE_URLS=""
+# External-LB: one prefill/decode endpoint per DP rank (PORT + k) on each node.
 for ((p=0; p<NUM_PREFILL_NODES; p++)); do
     host="${HOSTNAMES[$p]}"
     for ((k=0; k<{{ dp_per_node }}; k++)); do
-        ROUTER_ARGS="$ROUTER_ARGS --prefill http://${host}:$((PREFILL_PORT + k))"
+        PREFILL_URLS="$PREFILL_URLS http://${host}:$((PREFILL_PORT + k))"
     done
 done
 for ((d=0; d<NUM_DECODE_NODES; d++)); do
     host="${HOSTNAMES[$((NUM_PREFILL_NODES + d))]}"
     for ((k=0; k<{{ dp_per_node }}; k++)); do
-        ROUTER_ARGS="$ROUTER_ARGS --decode http://${host}:$((DECODE_PORT + k))"
+        DECODE_URLS="$DECODE_URLS http://${host}:$((DECODE_PORT + k))"
     done
 done
+ROUTER_ARGS="--prefill-urls$PREFILL_URLS --decode-urls$DECODE_URLS"
 export INFER_URLS
 export ROUTER_ARGS
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
 # External LB: one router on node 0; one endpoint per DP rank (BACKEND_PORT + dp_local) on every node.
 INFER_URLS="http://${HOSTNAMES[0]}:${ROUTER_PORT}/v1"
 DP_PER_NODE={{ dp_per_node }}
@@ -115,6 +111,7 @@ for host in ${HOSTNAMES[@]}; do
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + d))"
     done
 done
+ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 export INFER_URLS
 export ROUTER_ARGS
 {%- else %}
@@ -240,13 +237,13 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
     export NIXL_NIC_AFFINITY={{ 1 if nixl_nic_affinity else 0 }}
 
-    # InferenceConfig.to_namespace() builds the kv_transfer_config (NIXL transfer + any KV
-    # offload connector) from the per-node config.
+    # EngineConfig.to_namespace() builds the kv_transfer_config (NIXL transfer + any KV
+    # offload connector) from the role's engine config.
 
-    DECODE_COMPILE_CFG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
 
     DP_PER_NODE={{ dp_per_node }}
     TP=$((GPUS_PER_NODE / DP_PER_NODE))
+    EP={{ "1" if enable_expert_parallel else "0" }}
 
     # Determine outer replica (P/D pair) and role
     REPLICA_IDX=$((INFER_NODE_RANK / NODES_PER_REPLICA))
@@ -262,17 +259,6 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         PORT=$PREFILL_PORT
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + SUB_REPLICA * NODES_PER_PREFILL_REPLICA))]}"
 
-{% if prefill_deepep_high_throughput %}
-        # vLLM >= 0.29 auto-enables breakable CUDA graphs; capturing the DeepEP
-        # high-throughput internode dispatch then fails ("timeout (dispatch CPU)").
-        # Only for that backend: without breakable graphs vLLM captures decode-only
-        # graphs, and every prefill step runs the model eagerly.
-        export VLLM_USE_BREAKABLE_CUDAGRAPH=0
-{% endif %}
-{% for key, value in prefill_env_vars.items() %}
-        export {{ key }}="{{ value }}"
-{% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_high_throughput\"{{ prefill_vllm_extra_json }}"
     else
         # ── Decode node ──
         ROLE="decode"
@@ -283,59 +269,35 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         PORT=$DECODE_PORT
         HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + NUM_PREFILL_NODES + SUB_REPLICA * NODES_PER_DECODE_REPLICA))]}"
 
-{% for key, value in decode_env_vars.items() %}
-        export {{ key }}="{{ value }}"
-{% endfor %}
-        ROLE_EXTRA="\"all2all_backend\": \"deepep_low_latency\", \"compilation_config\": $DECODE_COMPILE_CFG{{ decode_vllm_extra_json }}"
     fi
 
-    CONFIG_PATH="$CONFIG_DIR/inference-$ROLE.json"
+    CONFIG_PATH="$CONFIG_DIR/engine-$ROLE.json"
     echo "NODE_RANK=$INFER_NODE_RANK ROLE=$ROLE REPLICA=$REPLICA_IDX SUB_REPLICA=$SUB_REPLICA ROLE_RANK=$ROLE_RANK DP=$DP PORT=$PORT LOCAL_IP=$LOCAL_IP" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
     # Start the single global router on node 0 (external LB across all per-rank endpoints)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router pd "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
-{%- if router.type == "llm-d" %}
-    # pd-sidecar on each decode node: EPP routes decode -> sidecar (DECODE_SIDECAR_PORT
-    # + rank) -> vLLM decode (DECODE_PORT + rank) after orchestrating remote prefill.
-    # Every decode node fronts its own local ranks, so launch on each (not just the
-    # replica head), or decode nodes beyond the head get advertised but unserved endpoints.
-    if [ "$ROLE" = "decode" ]; then
-        SIDECAR_LOG="$LOG_DIR/inference/sidecar_${INFER_NODE_RANK}.log"
-        echo "Starting pd-sidecar on $LOCAL_IP:$DECODE_SIDECAR_PORT(+rank) -> vLLM $DECODE_PORT(+rank)" | tee $SIDECAR_LOG
-        export PATH="$PROJECT_DIR/third_party/llmd/bin:$PATH"
-        pd-sidecar \
-            --port $DECODE_SIDECAR_PORT \
-            --vllm-port $DECODE_PORT \
-            --kv-connector nixlv2 \
-            --secure-proxy=false \
-            --enable-ssrf-protection=false \
-            --inference-pool prime-rl \
-            --data-parallel-size {{ dp_per_node }} \
-            >> $SIDECAR_LOG 2>&1 &
-    fi
-{%- endif %}
 
     # External-LB: one vLLM API server per local DP rank (PORT + k), each pinned to its TP
     # slice of GPUs with a unique NIXL side-channel port. Each role is its own external-LB DP
     # group rooted on the role-replica head (HEAD_HOST); the router balances across the per-rank
-    # endpoints. The kv_transfer_config is built in InferenceConfig.to_namespace() from the config.
+    # endpoints. The kv_transfer_config is built in EngineConfig.to_namespace() from the config.
     if [ "$ROLE_RANK" -eq 0 ]; then DP_ADDR=$LOCAL_IP; else DP_ADDR=$HEAD_HOST; fi
     for k in $(seq 0 $((DP_PER_NODE - 1))); do
         GLOBAL_RANK=$((ROLE_RANK * DP_PER_NODE + k))
         RANK_GPUS=$(seq -s, $((k * TP)) $((k * TP + TP - 1)))
-        # A single-engine role (DP=1, e.g. one TP=8 engine per node) is not an external-LB DP rank: vLLM rejects
-        # data_parallel_rank/address there ("data_parallel_external_lb can only be set when data_parallel_size > 1").
-        if [ "$DP" -gt 1 ]; then
-            RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK, $ROLE_EXTRA}"
+        # Only an EP group needs its ranks in one external-LB DP group. vLLM rejects the external-LB args for a
+        # dense model and for DP=1, so those ranks run as independent engines that the router balances.
+        if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then
+            RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK}"
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
         else
-            RANK_EXTRA="{$ROLE_EXTRA}"
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" 1 "" "" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
         fi
-        launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
     done
-{%- elif num_nodes > 1 %}
+{%- elif is_multi_node %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \
         | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
@@ -345,7 +307,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 
     # Start the single global router on node 0 (balances across per-rank endpoints — no intra-node DP header)
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
     fi
 
     # External-LB: one vLLM API server per DP rank on this node (BACKEND_PORT + dp_local),
@@ -368,8 +330,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 {%- else %}
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
 
+    # One node runs the router and its engine like a local launch.
     uv run inference \
-        @ $CONFIG_PATH \
+        @ $CONFIG_DIR/inference.json --slurm None --no-dry-run \
         2>&1 | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log &
 {%- endif %}
 

@@ -27,7 +27,7 @@ import numpy as np
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.env_worker_pool import ScoringConfig
+from prime_rl.configs.components.env_worker_pool import ScoringConfig
 from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.types import BaseResponse, SampleToScore, ScoreRequest
 from prime_rl.transports.batch.types import SampleBody
@@ -64,7 +64,7 @@ class SampleServer:
     def algorithm(self, request: ScoreRequest) -> Algorithm:
         from pydantic import TypeAdapter
 
-        from prime_rl.configs.algorithm import AlgoConfig
+        from prime_rl.configs.blocks.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
         key = json.dumps([request.train.algo, request.client.model_dump(mode="json"), request.model], sort_keys=True)
@@ -88,20 +88,24 @@ class SampleServer:
 
     async def score_sample(self, algorithm: Algorithm, sample: SampleToScore) -> None:
         """Score one kept sample and keep its scores in its body."""
-        blob = await asyncio.to_thread(self.store.get, sample.key)
-        if blob is None:
-            raise KeyError(f"The replica keeps no sample {sample.key}")
-        body = _decoder.decode(blob)
-        token_ids = np.frombuffer(body.token_ids, np.int32)
-        sampled = np.frombuffer(body.sampled, np.bool_)
         for attempt in range(1, self.scoring.attempts + 1):
             try:
                 async with self.gate if self.gate is not None else contextlib.nullcontext():
+                    blob = await asyncio.to_thread(self.store.get, sample.key)
+                    if blob is None:
+                        raise KeyError(f"The replica keeps no sample {sample.key}")
+                    body = _decoder.decode(blob)
+                    del blob
+                    token_ids = np.frombuffer(body.token_ids, np.int32)
+                    sampled = np.frombuffer(body.sampled, np.bool_)
                     ref_logprobs = await algorithm.score_sample(token_ids, sampled, sample.context)
                 break
+            except KeyError:
+                raise
             except Exception as error:
                 if attempt == self.scoring.attempts:
                     raise
+                body = token_ids = sampled = None
                 delay = min(2.0**attempt, MAX_RETRY_DELAY_S)
                 get_logger().warning(
                     f"Scoring sample {sample.key} failed (attempt {attempt}/{self.scoring.attempts}), "

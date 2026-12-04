@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.orchestrator import ConcurrencyConfig
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.orchestrator import concurrency
 from prime_rl.orchestrator.concurrency import (
     DWELL_SECONDS,

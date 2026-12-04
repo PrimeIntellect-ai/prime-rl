@@ -17,8 +17,8 @@ from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from prime_rl.configs.inference import InferenceConfig
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
@@ -123,7 +123,7 @@ async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: R
     prime-rl reloads a fixed-name adapter with fresh weights every step (the path
     changes per policy version; the name is constant — the model name every client
     sends. vLLM rejects an adapter named like a served base model, so with LoRA on
-    the base model is served as ``<model>-base``; see ``InferenceConfig.to_namespace``.)
+    the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.)
     vLLM's native loader rejects a same-name reload unless ``load_inplace=True``, so
     we force it here — that makes the worker re-read the new weights during
     ``add_lora``, reusing the existing ``lora_int_id``. vLLM resets the stored
@@ -154,17 +154,9 @@ async def liveness(raw_request: Request):
 
 @admin_router.post("/init_broadcaster")
 async def init_broadcaster(request: Request):
-    data = await request.json()
-    host = data.get("host")
-    port = data.get("port")
-    timeout = data.get("timeout")
-    rank_offset = data.get("rank_offset")
-    inference_world_size = data.get("inference_world_size")
-    session_id = data.get("session_id", "default")
-    args = (host, port, rank_offset, inference_world_size, timeout, session_id)
-    if "staging_buffer_bytes" in data:
-        args += (data["staging_buffer_bytes"], data["staging_buffers_count"])
-    await engine_client(request).collective_rpc("init_broadcaster", args=args)
+    # The body holds the keyword arguments of the loaded worker extension's `init_broadcaster`; each weight transport
+    # takes its own.
+    await engine_client(request).collective_rpc("init_broadcaster", kwargs=await request.json())
     return {"status": "ok"}
 
 
@@ -264,7 +256,7 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 # Adapted from vllm/entrypoints/cli/serve.py
 # Only difference we do some config translation (i.e. pass populated namespace
 # to `parse_args`) and additional arg validation
-def server(config: InferenceConfig):
+def server(config: EngineConfig):
     from vllm.entrypoints.cli.serve import run_headless, run_multi_api_server
     from vllm.entrypoints.launchers.api_server.entry import run_server
 

@@ -53,7 +53,7 @@ import msgspec
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import ActionLossType
+from prime_rl.configs.blocks.algorithm import ActionLossType
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import stamp_loss_routing
 from prime_rl.orchestrator.trajectories import BranchSample, trace_to_samples
@@ -86,6 +86,10 @@ from prime_rl.utils.pathing import confined, is_file_name
 
 _encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(SampleBody)
+
+ARRAYS_DIR = "arrays"
+"""The only directory name `PayloadServer.persist` writes into: a checkpoint's training
+arrays, so persisted blobs never replace the checkpoint's other files."""
 
 
 def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExperts | None:
@@ -274,9 +278,11 @@ class PayloadServer:
     def persist(self, directory: str, keys: list[str]) -> list[str]:
         """Write the blobs `keys` name to `<directory>/<key>` and return the keys
         written. A blob an earlier call persisted is linked from that file while it
-        exists. `directory` lies in the run directory (`confined`) and only plain file
-        names are written, so nothing lands outside it."""
+        exists. `directory` lies in the run directory (`confined`), is named `ARRAYS_DIR`,
+        and only plain file names are written, so nothing lands outside it."""
         target = confined(directory)
+        if target.name != ARRAYS_DIR:
+            raise ValueError(f"{directory!r} is not an {ARRAYS_DIR!r} directory")
         target.mkdir(parents=True, exist_ok=True)
         return [
             key for key in keys if isinstance(key, str) and is_file_name(key) and self.persist_blob(key, target / key)
@@ -538,11 +544,19 @@ class PayloadHook:
             raise
 
     def discard(self, episode: vf.Episode) -> None:
+        self.discard_keys(
+            [
+                reference["id"]
+                for trace in episode.traces
+                for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values()
+            ]
+        )
+
+    def discard_keys(self, keys: Iterable[str]) -> None:
         if self._server is None:
             return
-        for trace in episode.traces:
-            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values():
-                self.server.delete(reference["id"])
+        for key in keys:
+            self.server.delete(key)
 
 
 def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
@@ -858,16 +872,29 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
     that could not be fetched: every data rank must reach the step's next collective."""
     urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
     bodies = dict(zip(urls, pool.map(_fetch, urls)))
-    built = [
+    built: list[list[TrainingSample | None]] = [
         [
             build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
             for ref in plan.samples
         ]
         for plan in plans
     ]
-    donors = [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
+    # Release raw SampleBody dicts now that each sample holds only its sliced views/refs.
+    bodies.clear()
+    has_missing_mm = any(
+        ref.images and sample is None
+        for plan, samples in zip(plans, built, strict=True)
+        for ref, sample in zip(plan.samples, samples, strict=True)
+    )
+    donors = (
+        [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
+        if has_missing_mm
+        else []
+    )
     result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
-    for index, (plan, samples) in enumerate(zip(plans, built, strict=True)):
+    for index, plan in enumerate(plans):
+        samples = built[index]
+        built[index] = []
         if any(sample is None for sample in samples):
             result.failed.append(index)
             token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])

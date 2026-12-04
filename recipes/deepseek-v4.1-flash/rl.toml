@@ -1,0 +1,47 @@
+# DeepSeek-V4.1-Flash (text model: 384-expert MoE, shared sparse attention over compressed KV, engram
+# n-gram tables) RL at 256k context. Model settings only: compose it with a compute overlay from
+# `gpu/rl/` and a data config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/deepseek-v4.1-flash/rl.toml @ recipes/deepseek-v4.1-flash/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/deepseek-v4.1-flash/rl.toml @ recipes/deepseek-v4.1-flash/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#
+# vLLM serves PrimeIntellect/DeepSeek-V4.1-Flash-bf16, a bf16 re-export of deepseek-ai/DeepSeek-V4.1-Flash
+# with the engram tables kept in fp8, and quantizes its experts online (see the overlays). The trainer
+# loads a PrimeRL-format copy of it, written once by
+# `uv run python tools/convert_deepseek_v41_to_prime.py`: point `--trainer.model.name` at that copy.
+
+seq_len = 262144
+
+[slurm]
+
+[orchestrator.model]
+name = "PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
+
+[trainer.model]
+name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
+# The two engram tables hold ~197B of the ~748B parameters. V4.1 trains only with them frozen: they
+# keep no gradient or optimizer state, stay out of FSDP and are not broadcast to inference.
+freeze_engram_tables = true
+
+# Full fp32 matmuls in vLLM, so its fp32 hyper-connections compute what the trainer's do.
+[inference.env_vars]
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
+
+[trainer.optim]
+type = "sign_sgd"
+lr = 1e-7
+
+[orchestrator.renderer]
+# The bf16 re-export is not in the renderer map, so name the renderer explicitly.
+name = "deepseek-v4.1"
+
+[inference.vllm]
+model = "PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
+dtype = "bfloat16"
+max_model_len = 262144
+# Required: V4.1 attention uses the fp8_ds_mla KV layout, which asserts against `auto`.
+kv_cache_dtype = "fp8"
+block_size = 64
+# Auto-detection only matches the `deepseek-ai` repo ids, not the bf16 re-export.
+tool_call_parser = "deepseek_v41"
+reasoning_parser = "deepseek_v41"

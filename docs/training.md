@@ -44,6 +44,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
 | `uv run sft` | Supervised fine-tuning on a HF dataset. | Launches torchrun internally; never call torchrun directly. |
 | `uv run pretrain` | Pretraining from scratch on tokenized shards. | Launches torchrun internally; see [Pretraining](#pretraining). |
 | `uv run inference` | vLLM server. | Always use this entrypoint over `vllm serve` — it adds `/update_weights`, `/load_lora_adapter`, and `/init_broadcaster`. |
+| `uv run engine` | One vLLM engine without a router. | Launchers start these for multi-node and P/D ranks, from the engine part of the inference config. |
 | `uv run orchestrator` | Standalone orchestrator process. | Pair with a separately-launched inference server and one `env-worker-pool` per source. |
 | `uv run eval` | Multi-env evals against a live inference server. | One epoch per source, pinned (or adaptive) concurrency, cursor checkpoints + `--resume`, dashboard + optional platform upload; see [Eval](eval.md). |
 | `uv run env-worker-pool` | One source's worker pool replica: a broker and its env workers. | Launchers start these automatically. Use this command for standalone pools, including sources whose `serve.address` points to an externally managed pool. |
@@ -82,6 +83,14 @@ Orchestrator
         └── PRL::EnvWorker
 ```
 
+An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
+launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
+pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
+where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
+`PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
+source's own `serve.address` still wins, and a source with neither waits on its address file
+as under the launcher. One address per source: replicas are the launcher's.
+
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
 The orchestrator loads the dataset and sends task data with each request. Even a one-worker
@@ -109,7 +118,7 @@ multiple replicas). Broker and worker logs share the source's log file.
 The minimal RL run trains an SFT-warmed `Qwen3-0.6B` on the `reverse-text` task — the env is bundled with the [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) submodule, so nothing else needs to be installed:
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml
+uv run rl @ dev/examples/reverse-text/rl.toml
 ```
 
 ### Useful Knobs
@@ -298,7 +307,7 @@ The same config selects the renderer for RL under `[orchestrator.renderer]`. The
 
 **Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8.
 
-**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, and Qwen3.8 Flash Next (`qwen4_exp`, text and images). See the [multimodal examples](../examples/extra/vlm/README.md) for SFT and multi-node image RL configurations.
+**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, and Qwen3.8 Flash Next (`qwen4_exp`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
 
 See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectories) for the full picture.
 
@@ -307,7 +316,7 @@ See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectorie
 The minimal SFT run trains `Qwen3-0.6B` on the `reverse-text` SFT dataset:
 
 ```bash
-uv run sft @ examples/basic/reverse-text/sft.toml --monitors.wandb
+uv run sft @ dev/examples/reverse-text/sft.toml --monitors.wandb
 ```
 
 Multi-GPU and multi-node use torchrun under the hood (the `sft` entrypoint manages this for you — see [Scaling § SFT and Torchrun](scaling.md#sft-and-torchrun) for non-default layouts; multi-node SFT goes through [SLURM](scaling.md#slurm)).
@@ -485,7 +494,7 @@ Checkpointing is split across processes because the orchestrator and trainer can
 | Process | What's saved | Where |
 |---|---|---|
 | Trainer | FSDP-sharded model (DCP), optimizer, progress | `<run_dir>/checkpoints/step_{n}/trainer/` |
-| Orchestrator | Progress, per-env data state, and with `ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
+| Orchestrator | Progress, per-env data state, and with `orchestrator.ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
 | Inference | _nothing_ — re-pushed from the latest checkpoint on restart | n/a |
 | Trainer, orchestrator, inference | The model's `config.json` and `generation_config.json`, the tokenizer files and a VLM's processor files | `<run_dir>/checkpoints/step_{n}/` |
 
@@ -502,10 +511,10 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `--ckpt.async-save` (`--trainer.ckpt.async-save` also works for `rl`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 2 --ckpt.async-save
+uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
 uv run sft @ sft.toml --ckpt.interval 2 --ckpt.async-save
 ```
 
@@ -523,13 +532,13 @@ Some things to know:
 
 #### Remote Checkpoints
 
-`[ckpt.remote]` mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own (`[trainer.ckpt.remote]` also works for `rl`):
+`[ckpt.remote]` (`[trainer.ckpt.remote]` in `rl`) mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
 
 ```toml
 [ckpt]
 keep_last = 2              # disk
 
-[ckpt.remote]
+[ckpt.remote]              # [trainer.ckpt.remote] in rl
 dir = "s3://bucket/run/checkpoints"
 keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
@@ -578,10 +587,10 @@ To start a fresh schedule at a resume, set `scheduler.start_step` to the resume 
 
 #### Checkpointing rollouts
 
-By default a resumed run starts with an empty pipeline. Set `--ckpt.rollouts` to also checkpoint the train rollouts:
+By default a resumed run starts with an empty pipeline. Set `--orchestrator.ckpt.rollouts` to also checkpoint the train rollouts:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
+uv run rl @ rl.toml --ckpt.interval 25 --orchestrator.ckpt.rollouts
 ```
 
 The orchestrator then saves step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
@@ -590,18 +599,22 @@ A resume restores:
 
 - The finished episodes that did not ship: the episodes in the result queue, the groups that still collect episodes, the traces queued for a batch, and a batch that the trainer did not take yet. Their training arrays are in `step_{n}/orchestrator/rollouts/arrays/`.
 - The open train groups, with the number of episodes that each group still owes. A resume does not re-run them whole.
-- The running rollouts. Each env worker takes a memory checkpoint of the sandbox of each running rollout and writes a restore file to `step_{n}/orchestrator/rollouts/`. The resumed run continues each rollout in a new sandbox, before it starts new work. An env worker pool reads and writes these files only in its `--output-dir`. The launchers set it to the run directory. If you start a pool yourself, set it to the run directory too.
+- The running episodes. Each env worker takes a memory checkpoint of the sandbox of each running rollout and writes one restore file per episode to `step_{n}/orchestrator/rollouts/`. The resumed run continues each episode before it starts new work: it runs the env's program again, and each agent run of the episode replays. An agent run that had finished returns its saved trace without running again. A running one continues in a new sandbox from its memory checkpoint. One that had not started runs fresh. An env worker pool reads and writes these files only in its `--output-dir`. The launchers set it to the run directory. If you start a pool yourself, set it to the run directory too.
+- The tool servers of the running rollouts that run on Prime VMs of their own (a toolset `runtime` of type `prime`). Each such VM takes a memory checkpoint in the same stop as its sandbox. The resumed run continues the VM beside the new sandbox, so the server keeps its memory and files. The checkpoint first waits until no tool call between the sandbox and its tool server VMs is open, for at most 60 seconds.
 - The in-flight limit of the concurrency controller.
 
 These start over:
 
-- A running rollout that cannot take a memory checkpoint. The resumed run runs its task from the start, in the same group. Restore points cover single-agent episodes with one harness on Prime sandboxes. These rollouts take none:
+- A running episode with a rollout that cannot take a memory checkpoint. The resumed run runs the episode's task from the start, in the same group. A rollout that has not made its first turn does not count: it runs fresh in the continued episode. These rollouts take no memory checkpoint:
   - A rollout on a runtime without memory snapshots, for example the subprocess runtime.
   - A rollout of a harness that cannot continue from a memory snapshot. The null, bash and ACP harnesses (for example rlm) can.
-  - A rollout of an episode with more than one agent run.
-  - A rollout whose task has tool servers, shared tools or services of its own.
-  - A rollout that has not booted its sandbox yet, or that is in setup or scoring.
-- A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
+  - A rollout of an interaction (`agent.interaction()`), for example in a user-simulation env.
+  - A rollout whose task has services, shared tools, or tool servers that do not run on Prime VMs of their own. A tool server on the env worker host (the default) cannot take a memory checkpoint.
+  - A rollout that has not booted its sandbox yet, or that is in setup.
+  - A rollout in scoring, unless a rollout of its scoring is running. For example, an agentic judge runs inside the solver's scoring, in the solver's box (shared scoring) or in the grading box (isolated scoring). The judge's memory checkpoint of that box continues both: the solver scores again from the restored box, and the judge continues in it. A solver with tool server VMs has no restore point in scoring, because the judge's checkpoint holds only the box.
+  - A rollout with tool server VMs that had a tool call open for the whole of the 60 seconds that its checkpoint waits.
+- A continued episode whose env program asks an agent for another task than at the save. It starts over without using a retry.
+- A running rollout that did not take its memory checkpoint within `orchestrator.ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
 - All eval rollouts. Eval epochs are not checkpointed.
@@ -610,7 +623,7 @@ The orchestrator logs one line per checkpoint with the episode counts, the time 
 
 The memory checkpoints are sandbox snapshots, and the run that takes them owns them. The file `checkpoints/rollout_snapshots.json` records the snapshots of each checkpoint step. After each checkpoint and at a clean shutdown, the orchestrator deletes the snapshots of the steps whose directory is gone (`keep_last` and `keep_interval` remove whole step directories). At a clean shutdown it also deletes the snapshots of the steps that `keep_last` and `keep_interval` remove once the trainer has written its last checkpoint. The snapshots of a checkpoint that stays on disk stay too. If you delete a run directory by hand, delete its snapshots on the sandbox provider as well. A run that forks another run's checkpoint with `--resume.dir` never deletes the snapshots of that run.
 
-A checkpoint that has rollouts resumes without them when `ckpt.rollouts` is off: the open groups re-run whole.
+A checkpoint that has rollouts resumes without them when `orchestrator.ckpt.rollouts` is off: the open groups re-run whole.
 
 #### Changing sources on resume
 
@@ -668,7 +681,7 @@ curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/
 
 Once paused, both keep serving the API until the run is stopped, so its owner can read the committed step first.
 
-With `ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
+With `orchestrator.ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
 
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 
@@ -712,7 +725,7 @@ Only these fields are live; every other field is frozen:
 | `eval.source[*].interval` | Changes eval cadence from the next policy update. |
 | `train.source[*].algo.length_penalty` | Changes a GRPO source's length penalty: its weights, its type, or turning it on (a config) or off (`null`). It applies to every group scored from the next step on, including groups already running, since a group is scored when its last rollout finishes. Set it per source: the group-level `train.algo` is only a default for the sources and is frozen. |
 
-Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.configs.diff`); every other field is frozen.
+Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
 
 ### Exporting Checkpoints
 
@@ -784,7 +797,7 @@ Monitors receive the run's metrics and episodes. The file monitor is on by defau
 
 The file monitor writes the run's metrics (`metrics.jsonl`) and trace stream under `<run_dir>/monitors/file/`, and feeds the local [dashboard](#dashboard). Turn it off with `--no-monitors.file`.
 
-On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
+On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` (`--orchestrator.monitors.file.trace-sample 0.1` in `rl`, where only the orchestrator logs episodes) keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` (`--no-orchestrator.monitors.file.live` in `rl`) stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
 
 ### Weights & Biases
 
@@ -795,7 +808,7 @@ uv run rl @ rl.toml --monitors.wandb                      # default project, ran
 uv run rl @ rl.toml --monitors.wandb.project my-proj --monitors.wandb.name run-42
 ```
 
-The trainer and orchestrator log into a **single shared W&B run**, so all metrics from both processes land in one place. Shared mode requires the W&B SDK ≥ 0.19.9 and is incompatible with `monitors.wandb.offline = true`.
+The trainer and orchestrator log into a **single shared W&B run**, so all metrics from both processes land in one place. Shared mode requires the W&B SDK ≥ 0.19.9 and a connection to the W&B server, so `rl` rejects `monitors.wandb.offline = true`.
 
 prime-rl deliberately logs a **large number of metrics** for maximum observability: every rollout metric is emitted per subset (`all`/`effective`), per statistic (`mean`/`max`/`min`/`p10`/`p90`), and per environment alongside a cross-env aggregate, so a multi-env run can emit thousands of series. To keep that navigable, every training run (RL and SFT) gets an **auto-created `overview` saved view** curating the handful of metrics that matter into `train`, `eval`, `stability`, and `performance` sections (with per-env breakdowns). The view is created once per project and adapts to the run's environments; if a later run uses a different set of environments, a new versioned view (`overview-v2`, …) is created instead of overwriting the first.
 
@@ -821,7 +834,7 @@ The platform run needs `PRIME_API_KEY` (`prime login` or the env var) and a team
 
 ## Rules of Thumb
 
-- **Start small.** Run `examples/basic/reverse-text/rl.toml` end-to-end on 2 GPUs before scaling. If the smoke run finishes cleanly, your install is good.
+- **Start small.** Run `dev/examples/reverse-text/rl.toml` end-to-end on 2 GPUs before scaling. If the smoke run finishes cleanly, your install is good.
 - **Batch size ≥ 64.** Smaller batches give noisy gradient estimates and the trainer's overhead-per-step dominates throughput. 64 is the practical floor; 128–512 is the range for quick ablations; production RL often runs at 1024+.
 - **Group size ≥ 8.** Bigger groups (`orchestrator.train.group_size`) make it more likely that a task produces a mix of high- and low-reward rollouts, which is what gives the trainer a usable signal — if all rollouts in a group succeed or all fail, the within-group advantage collapses to zero and the trainer learns nothing from that task. Bigger groups also tighten advantage normalization. 8 is the floor; 16–32 is common.
 - **Runs never share a directory.** Every launch writes to its own run directory `<output_dir>/<run_name>`, auto-named `<envs>--<model>--<short-id>` by default. Name runs you want to find again or resume with `--run.name <name>`; re-using a name blocks unless you resume or pass `--clean`.

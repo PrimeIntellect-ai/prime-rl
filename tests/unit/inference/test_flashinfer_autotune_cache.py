@@ -4,7 +4,7 @@ from flashinfer.autotuner import autotuner
 from flashinfer.autotuner.autotuner import AutoTuner
 from vllm.model_executor.warmup import flashinfer_autotune_cache
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.inference.patches import monkey_patch_flashinfer_autotune_cache_per_environment
 
@@ -54,7 +54,7 @@ def test_autotune_files_are_kept_per_environment(tmp_path, monkeypatch):
 def test_slurm_inference_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path):
     config = InferenceConfig(slurm={}, output_dir=tmp_path)
     script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
     [line] = [line for line in script_path.read_text().splitlines() if "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=" in line]
 
     def cache_dir(env: dict[str, str]) -> str:

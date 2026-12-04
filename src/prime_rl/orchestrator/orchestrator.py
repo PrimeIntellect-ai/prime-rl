@@ -28,6 +28,7 @@ import os
 import time
 import uuid
 from collections import Counter, deque
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,14 +37,12 @@ from pydantic import ValidationError
 from verifiers.v1.runtimes import set_base_sandbox_labels
 
 if TYPE_CHECKING:
-    from transformers.tokenization_utils import PreTrainedTokenizer
-
     from prime_rl.env.types import RestoreRef
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
-from prime_rl.configs.diff import ConfigChange, diff_config, merge_resumed_config
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
@@ -68,7 +67,7 @@ from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_adm
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
-from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
+from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
@@ -98,11 +97,10 @@ from prime_rl.orchestrator.utils import (
     trim_process_memory,
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
-from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import BatchSender, StepBatch
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
-from prime_rl.utils.config import dump_resolved_config
+from prime_rl.utils.diff import ConfigChange, diff_config, merge_resumed_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (
@@ -144,7 +142,6 @@ class Orchestrator:
     component_tasks: list[asyncio.Task]
 
     # Always set by ``setup()``
-    tokenizer: PreTrainedTokenizer
     clients: InferenceClient | None
     admin_plane: AdminPlane | None
     sender: BatchSender | None
@@ -207,6 +204,7 @@ class Orchestrator:
         # complete (None until its writer is forked).
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
+        self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
@@ -248,11 +246,6 @@ class Orchestrator:
         construct the pipeline components."""
         config = self.config
         set_default_executor()
-
-        get_logger().info(f"Initializing tokenizer ({config.tokenizer})")
-        t0 = time.perf_counter()
-        self.tokenizer = setup_tokenizer(config.tokenizer, config.model.name)
-        get_logger().debug(f"Initialized tokenizer in {format_time(time.perf_counter() - t0)}")
 
         # The one model prime-rl hosts: the live policy. Frozen model
         # references are external endpoints — each env's Algorithm builds its
@@ -297,10 +290,12 @@ class Orchestrator:
 
         config_dir = get_config_dir(config.output_dir)
         if config.resume is not None and config.resume.dir is None:
-            await reap_previous_sandbox_pools(config_dir)
+            # In the background: the reap only touches earlier attempts' pools, nothing below
+            # waits on it, and after a crash with many rollouts in flight it can take minutes.
+            self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
         self.train_envs = TrainEnvs(
             config.train.source,
-            config.env_addresses,
+            with_peer_addresses(config.env_addresses),
             config_dir,
             clients=self.clients,
             renderer_config=config.renderer,
@@ -308,7 +303,10 @@ class Orchestrator:
         )
         if config.eval is not None:
             self.eval_envs = EvalEnvs(
-                config.eval.source, config.env_addresses, config_dir, replicas=config.env_worker_pool_replicas
+                config.eval.source,
+                with_peer_addresses(config.env_addresses),
+                config_dir,
+                replicas=config.env_worker_pool_replicas,
             )
 
         # Resume below may bump ``policy.version`` and the LoRA model name
@@ -396,7 +394,6 @@ class Orchestrator:
 
         self.train_sink = TrainSink(
             config,
-            tokenizer=self.tokenizer,
             train_envs=self.train_envs,
             progress=self.progress,
             batch_size=config.batch_size,
@@ -1220,7 +1217,7 @@ class Orchestrator:
             # In the ledger from the moment this run owns them: if the orchestrator dies
             # before the writer finishes, this step has no progress.pt, and a resume
             # deletes its snapshots.
-            self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
+            self.ckpt_manager.snapshots.record(step, self.own_snapshots(restores.values()))
             seconds = {"save": time.perf_counter() - start}
             recorded = asyncio.get_running_loop().create_future()
             self.ckpt_task = asyncio.create_task(
@@ -1274,6 +1271,11 @@ class Orchestrator:
         seconds |= {"snapshot": snapshotted - locked, "persist": forked - snapshotted}
         # What is left in ``restores`` continues no episode in flight: those finished meanwhile.
         await self.finish_rollout_ckpt(step, pid, work, list(restores.values()), seconds)
+
+    def own_snapshots(self, restores: Iterable[RestoreRef]) -> list[dict]:
+        """The snapshots of ``restores`` that this run owns: not those a restore point
+        carried over from another run's checkpoint."""
+        return [s for restore in restores for s in restore.snapshots if s["id"] not in self.dispatcher.foreign]
 
     async def save_inflight(self, directory: Path) -> dict[str, RestoreRef]:
         """Have the env workers of every train env take a memory checkpoint of their
@@ -1382,7 +1384,7 @@ class Orchestrator:
         await self.sweep_snapshots()
 
     async def sweep_snapshots(self, final: bool = False) -> None:
-        """Delete the box snapshots this run owns that nothing restores from anymore
+        """Delete the snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
         in the ledger for the next sweep. ``final`` is the sweep of a run that ends: no
         later sweep sees the step directories the trainer removes after its last
@@ -1398,7 +1400,7 @@ class Orchestrator:
 
         for env in self.train_envs:
             late, env.late_restores = env.late_restores, []
-            ledger.orphan([*env.orphan_snapshots, *(restore.snapshot for restore in late)])
+            ledger.orphan([*env.orphan_snapshots, *self.own_snapshots(late)])
             env.orphan_snapshots.clear()
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
@@ -1574,6 +1576,10 @@ class Orchestrator:
             if self.lag_task is not None:
                 await safe_cancel(self.lag_task)
                 self.lag_task = None
+            if self.reap_task is not None:
+                # Unreaped markers stay, so the next resume reaps them.
+                await safe_cancel(self.reap_task)
+                self.reap_task = None
             for task in self.component_tasks:
                 await safe_cancel(task)
             self.component_tasks.clear()

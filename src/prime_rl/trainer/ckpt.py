@@ -4,6 +4,7 @@ import gc
 import json
 import math
 import queue
+import re
 import subprocess
 import sys
 import time
@@ -34,10 +35,11 @@ from torch.optim.optimizer import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 
-from prime_rl.configs.shared import ResumeConfig
-from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
-from prime_rl.trainer.data import with_workers
+from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -52,7 +54,6 @@ from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import (
-    ckpt_output_dir,
     get_all_ckpt_steps,
     get_ckpt_dir,
     get_step_path,
@@ -91,6 +92,31 @@ class ModelFiles:
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
+MODEL_STATE_PREFIX = "app.model."
+_LAYER_INDEX = re.compile(r"\.(?:layers|blocks)\.(\d+)\.")
+
+
+def _model_item_sort_key(item: WriteItem) -> tuple[int, int, str]:
+    """Order model weights as embed -> decoder layers 0..N -> tail (norm/lm_head), matching ferry's layerwise load."""
+    fqn = item.index.fqn
+    if match := _LAYER_INDEX.search(fqn):
+        return (1, int(match.group(1)), fqn)
+    if "embed" in fqn:
+        return (0, 0, fqn)
+    return (2, 0, fqn)
+
+
+def _chunk_write_items(items: list[WriteItem], max_file_bytes: int) -> list[list[WriteItem]]:
+    files: list[list[WriteItem]] = []
+    file_bytes = 0
+    for item in items:
+        item_bytes = _write_item_bytes(item)
+        if not files or (files[-1] and file_bytes + item_bytes > max_file_bytes):
+            files.append([])
+            file_bytes = 0
+        files[-1].append(item)
+        file_bytes += item_bytes
+    return files
 
 
 class CheckpointWriter(FileSystemWriter):
@@ -100,22 +126,24 @@ class CheckpointWriter(FileSystemWriter):
     is done. A CPU tensor that is a view into a larger storage is copied before it is written: full offload's masters
     are views into one slab per rank, and fused parameters (``gate_up_proj``) split into strided views. One file per
     rank therefore holds a second copy of the rank's shard in host memory until the save ends, about 400 GiB more on a
-    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread."""
+    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread.
+
+    Model weights (``app.model.*``) are placed in their own layer-ordered files ahead of optimizer/progress tensors so
+    ``ckpt_sync`` can upload and commit inference weights first without uploading optimizer state."""
 
     def __init__(self, path: Path, max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES, **kwargs: Any):
         super().__init__(path, **kwargs)
         self.max_file_bytes = max_file_bytes
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future:
-        files: list[list[WriteItem]] = []
-        file_bytes = 0
-        for item in plan.items:
-            item_bytes = _write_item_bytes(item)
-            if not files or (files[-1] and file_bytes + item_bytes > self.max_file_bytes):
-                files.append([])
-                file_bytes = 0
-            files[-1].append(item)
-            file_bytes += item_bytes
+        model_items = sorted(
+            (item for item in plan.items if item.index.fqn.startswith(MODEL_STATE_PREFIX)),
+            key=_model_item_sort_key,
+        )
+        other_items = [item for item in plan.items if not item.index.fqn.startswith(MODEL_STATE_PREFIX)]
+        files = _chunk_write_items(model_items, self.max_file_bytes) + _chunk_write_items(
+            other_items, self.max_file_bytes
+        )
         file_queue: queue.Queue = queue.Queue()
         for index, items in enumerate(files):
             file_name = f"{plan.storage_data.prefix}{index}{DEFAULT_SUFFIX}"
@@ -138,7 +166,7 @@ def load_generation_config(model_name: str) -> GenerationConfig | None:
 
 
 def setup_model_files(
-    config: ModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
+    config: TrainerModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
@@ -557,7 +585,7 @@ class CheckpointManager:
     def __init__(
         self,
         output_dir: Path,
-        config: CheckpointConfig,
+        config: TrainerCheckpointConfig,
         model_files: ModelFiles,
         resume: ResumeConfig | None = None,
     ):
@@ -606,6 +634,15 @@ class CheckpointManager:
             self.stale_remote_steps = {step for step in steps if max_step is not None and step > max_step}
             if self.world.local_rank == 0:
                 self.sync = self._start_sync()
+
+    def flush(self) -> None:
+        """Wait for any pending local write and for queued remote sync commands to finish."""
+        self.wait()
+        if self.remote is None:
+            return
+        self._send("flush")
+        self._receive("flushed")
+        torch.distributed.barrier(group=get_dcp_group())
 
     def close(self) -> None:
         """Wait for the pending save, then for the sync process to run its queued commands and exit."""
@@ -760,7 +797,7 @@ class CheckpointManager:
                     raise RuntimeError(
                         f"Couldn't fallback to using the master rank's dataloader checkpoint, because dataloder checkpoint was not found at path {dataloader_path}. Cannot resume training."
                     )
-            state = torch.load(dataloader_path, weights_only=False)
+            state = load_dataloader_state(dataloader_path)
             dataloader.load_state_dict(with_workers(state, dataloader.num_workers))
 
         self.logger.debug(f"Loaded training checkpoint in {format_time(time.perf_counter() - start_time)}")
@@ -930,14 +967,14 @@ class CheckpointManager:
 
 def setup_ckpt_manager(
     output_dir: Path,
-    ckpt_config: CheckpointConfig | None,
+    ckpt_config: TrainerCheckpointConfig | None,
     model_files: ModelFiles,
     resume: ResumeConfig | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
     return CheckpointManager(
-        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or CheckpointConfig(), model_files, resume
+        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or TrainerCheckpointConfig(), model_files, resume
     )
 
 

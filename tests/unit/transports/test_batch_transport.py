@@ -2,7 +2,7 @@ import asyncio
 import time
 from pathlib import Path
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch import BatchReceiver, BatchSender
 from prime_rl.transports.batch.types import SampleRef, StepBatch
 from prime_rl.utils.utils import get_free_port
@@ -125,3 +125,13 @@ def test_restarted_ranks_get_the_retained_steps_until_a_checkpoint_covers_them(t
     assert sender.log.read(1) is not None
     for transport in [sender, *receivers, *restarted]:
         transport.close()
+
+
+def test_resolve_rollout_transport_host_prefers_env(monkeypatch):
+    from prime_rl.transports.batch.zmq import resolve_rollout_transport_host
+
+    monkeypatch.delenv("PRL_ROLLOUT_TRANSPORT_HOST", raising=False)
+    assert resolve_rollout_transport_host("localhost") == "localhost"
+
+    monkeypatch.setenv("PRL_ROLLOUT_TRANSPORT_HOST", "run-orchestrator-0-0.run.ns.svc.cluster.local")
+    assert resolve_rollout_transport_host("localhost") == "run-orchestrator-0-0.run.ns.svc.cluster.local"

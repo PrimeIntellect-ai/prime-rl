@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import pickle
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -18,13 +18,13 @@ from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.delta import DeltaStreamer
 from verifiers.v1.env import RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
-from verifiers.v1.restore import arm_hold_watchdogs, release_all, restore_entry, save_all
+from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
-from prime_rl.env.encoding import pack
+from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -49,7 +49,7 @@ from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
 
 if TYPE_CHECKING:
-    from prime_rl.configs.algorithm import ActionLossType
+    from prime_rl.configs.blocks.algorithm import ActionLossType
     from prime_rl.orchestrator.algo import Algorithm
 
 
@@ -135,6 +135,19 @@ def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, 
             episode.ok = False
 
 
+def _discard_handle(hook: EpisodeHook, episode: Episode) -> Callable[[], None]:
+    """Build a lightweight discard closure without pinning the Episode or its DeltaStreamer."""
+    discard_keys = getattr(hook, "discard_keys", None)
+    if callable(discard_keys):
+        keys = [
+            reference["id"]
+            for trace in episode.traces
+            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values()
+        ]
+        return lambda: discard_keys(keys)
+    return lambda: hook.discard(episode)
+
+
 class _Keeping:
     """One episode's `keep`, run off the event loop. A failed or abandoned `keep` hands
     the episode to `discard` exactly once, and only after `keep` has returned: in the
@@ -167,17 +180,34 @@ class _Keeping:
             self.hook.discard(self.episode)
 
 
-def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path]:
-    """Write each `(episode id, saved trace)` to `<directory>/<trace id>.restore`. A
-    reader never sees a partial file."""
+def checkpoint_snapshots(trace: dict) -> list[dict]:
+    """The snapshots the checkpoint a saved trace continues from holds: the box's and
+    those of the VMs stopped with it."""
+    entry = restore_entry(trace)
+    # TODO: remove the fallback once verifiers without `Checkpoint.snapshots` is gone.
+    if "snapshots" not in entry:
+        return [entry["snapshot"]]
+    return list(entry["snapshots"].values())
+
+
+def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Path | None]:
+    """Write each `(episode id, restore point)` to `<directory>/<episode id>.restore`. A
+    reader never sees a partial file. An entry whose restore point cannot be encoded is
+    skipped (None) rather than aborting the rest."""
     directory.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for episode_id, trace in restores:
-        path = directory / f"{trace['id']}.restore"
+    paths: list[Path | None] = []
+    for episode_id, point in restores:
+        try:
+            data = pack({"episode_id": episode_id, "restore": point})
+        except Exception as e:  # noqa: BLE001 - drop only this episode so the rest still save
+            get_logger().warning(f"Failed to encode restore point for {episode_id} - {e!r}")
+            paths.append(None)
+            continue
+        path = directory / f"{episode_id}.restore"
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
-                pickle.dump({"episode_id": episode_id, "trace": trace}, f, protocol=5)
+                f.write(data)
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -187,14 +217,13 @@ def write_restores(directory: Path, restores: list[tuple[str, dict]]) -> list[Pa
 
 
 def read_restore(path: str) -> tuple[str, dict] | None:
-    """The episode id and saved trace `write_restores` wrote to `path`; None if the
+    """The episode id and restore point `write_restores` wrote to `path`; None if the
     file cannot be read or is outside the run directory."""
     try:
-        with open(confined(path), "rb") as f:
-            saved = pickle.load(f)
-        return saved["episode_id"], saved["trace"]
-    except Exception as e:  # noqa: BLE001 - the rollout starts over instead
-        get_logger().warning(f"Could not read restore file {path}, so its rollout starts over - {e!r}")
+        saved = unpack(confined(path).read_bytes())
+        return saved["episode_id"], saved["restore"]
+    except Exception as e:  # noqa: BLE001 - the episode starts over instead
+        get_logger().warning(f"Could not read restore file {path}, so its episode starts over - {e!r}")
         return None
 
 
@@ -229,13 +258,13 @@ class EnvWorker:
         # The slot of each run in flight by wire request_id, so a `save` can tell which
         # run a restore point continues.
         self._slots: dict[str, RunSlot] = {}
-        # Episodes the hook kept, by run request, until their reply is sent.
-        self._kept: dict[bytes, tuple[EpisodeHook, Episode]] = {}
+        # Discard callbacks for episodes the hook kept, by run request, until their reply is sent.
+        self._kept: dict[bytes, Callable[[], None]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
         self._algorithms: dict[str, Algorithm] = {}
         self._scorer = ScoreClient(_sample_server) if _sample_server is not None else None
-        self._delivered: dict[str, tuple[float, EpisodeHook, Episode]] = {}
-        """Recently delivered kept episodes, oldest first, for a cancel that arrives late."""
+        self._delivered: dict[str, tuple[float, Callable[[], None]]] = {}
+        """Recently delivered kept episodes' discard callbacks, oldest first, for a cancel that arrives late."""
         self.ctx = zmq.asyncio.Context()
         self.frontend = self.ctx.socket(zmq.ROUTER)
         self.frontend.setsockopt(zmq.ROUTER_MANDATORY, 1)
@@ -260,7 +289,7 @@ class EnvWorker:
         """The train source's algorithm, built once per config."""
         from pydantic import TypeAdapter
 
-        from prime_rl.configs.algorithm import AlgoConfig
+        from prime_rl.configs.blocks.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
         key = json.dumps(req.train.algo, sort_keys=True)
@@ -292,8 +321,8 @@ class EnvWorker:
         task = self._build_task(req.task_data)
         restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
         if restored is not None:
-            episode_id, trace = restored
-            slot = RunSlot(task, id=episode_id, restore=trace)
+            episode_id, point = restored
+            slot = RunSlot(task, id=episode_id, restore=point)
         else:
             (slot,) = self.env.slots(task)
 
@@ -323,7 +352,7 @@ class EnvWorker:
                         keeping.abandon()
                         raise
                     # From here, a failed or cancelled run discards what the hook kept.
-                    self._kept[request_id] = (hook, episode)
+                    self._kept[request_id] = _discard_handle(hook, episode)
                     if algorithm.scores_samples:
                         await self._score(req, algorithm, episode)
         finally:
@@ -351,35 +380,43 @@ class EnvWorker:
 
     async def _save_and_write(self, req: SaveRequest) -> SaveResponse:
         """Take a memory checkpoint of every running rollout and write the restore point
-        of each run with a single trace. Every other snapshot taken is deleted here: a
-        multi-trace episode cannot continue from one trace, and a run that ended while
-        the checkpoints were taken has nothing left to continue."""
+        of each running episode (`episode_restore_point`). Every snapshot no restore
+        point uses is deleted here: one of an episode that cannot be continued, or of a
+        rollout that ended while the checkpoints were taken."""
         reasons: dict[str, int] = {}
         # Held at their restore points until the client's `release`: a saved rollout
         # must still run when the client records what is in flight.
-        traces = await save_all(reasons, hold=True, watchdog=False, timeout=req.timeout)
-        slots = {
-            slot.traces[0].id: (request_id, slot) for request_id, slot in self._slots.items() if len(slot.traces) == 1
-        }
-        saved: list[dict] = []
-        orphans: list[dict] = []
-        for trace in traces:
-            if trace["id"] in slots and is_file_name(trace["id"]):
-                saved.append(trace)
-            else:
-                orphans.append(restore_entry(trace)["snapshot"])
-                reason = "its episode has more than one trace, or it ended during the save"
+        traces = await save_all(hold=True, watchdog=False, timeout=req.timeout)
+        saved: list[tuple[str, RunSlot, dict]] = []
+        for request_id, slot in self._slots.items():
+            point, why = episode_restore_point(slot, traces)
+            if point is None:
+                # The reason without the call it names, so the warnings add up.
+                reason = (why or "it has not started").split(": ", 1)[-1]
                 reasons[reason] = reasons.get(reason, 0) + 1
+            elif point["calls"] and is_file_name(slot.id):
+                saved.append((request_id, slot, point))
         try:
             paths = await asyncio.to_thread(
-                write_restores, confined(req.dir), [(slots[trace["id"]][1].id, trace) for trace in saved]
+                write_restores, confined(req.dir), [(slot.id, point) for _, slot, point in saved]
             )
         except (OSError, ValueError) as e:
-            # Without their files nothing restores these rollouts: they start over.
+            # Without their files nothing restores these episodes: they start over.
             get_logger().warning(f"Failed to write {len(saved)} restore files to {req.dir} - {e!r}")
-            orphans += [restore_entry(trace)["snapshot"] for trace in saved]
             reasons["its restore file could not be written"] = len(saved)
             saved, paths = [], []
+        else:
+            dropped = sum(path is None for path in paths)
+            if dropped:
+                reasons["its restore file could not be written"] = (
+                    reasons.get("its restore file could not be written", 0) + dropped
+                )
+                kept = [(entry, path) for entry, path in zip(saved, paths) if path is not None]
+                saved = [entry for entry, _ in kept]
+                paths = [path for _, path in kept]
+        used = {snapshot["id"] for _, _, point in saved for snapshot in point["snapshots"]}
+        orphans = [snapshot for trace in traces for snapshot in checkpoint_snapshots(trace)]
+        orphans = [snapshot for snapshot in orphans if snapshot["id"] not in used]
         if orphans:
             try:
                 deleted = set(await PrimeBackend.discard([Snapshot.model_validate(snapshot) for snapshot in orphans]))
@@ -391,17 +428,15 @@ class EnvWorker:
             if reason not in self._warned_skips:
                 self._warned_skips.add(reason)
                 get_logger().warning(
-                    f"{count} running rollout(s) of {self.taskset_id} took no restore point and start over on "
+                    f"{count} running episode(s) of {self.taskset_id} took no restore point and start over on "
                     f"resume: {reason}"
                 )
         return SaveResponse(
             orphans=orphans,
             skipped=[reason for reason, count in reasons.items() for _ in range(count)],
             restores={
-                slots[trace["id"]][0]: RestoreRef(
-                    trace_id=trace["id"], path=str(path), snapshot=restore_entry(trace)["snapshot"]
-                )
-                for trace, path in zip(saved, paths)
+                request_id: RestoreRef(episode_id=slot.id, path=str(path), snapshots=point["snapshots"])
+                for (request_id, slot, point), path in zip(saved, paths)
             },
         )
 
@@ -425,12 +460,11 @@ class EnvWorker:
                     get_logger().info(f"Cancelled run on client request request_id={target}")
                 # The client dropped the reply, or will: nothing will take the arrays.
                 self._expire_delivered()
-                kept = self._kept.pop(target.encode(), None)
-                if kept is None and (late := self._delivered.pop(target, None)):
-                    kept = late[1:]
-                if kept is not None:
-                    hook, episode = kept
-                    hook.discard(episode)
+                discard = self._kept.pop(target.encode(), None)
+                if discard is None and (late := self._delivered.pop(target, None)):
+                    discard = late[1]
+                if discard is not None:
+                    discard()
                 response = CancelResponse(cancelled=running is not None)
             elif route == "save":
                 response = await self._save(SaveRequest.model_validate(raw))
@@ -467,21 +501,20 @@ class EnvWorker:
             get_logger().warning(f"Failed to send response - {type(e).__name__}: {e}")
         finally:
             # Also on a cancel (shutdown) while the reply is sending.
-            kept = self._kept.pop(request_id, None)
-            if kept is not None:
-                hook, episode = kept
+            discard = self._kept.pop(request_id, None)
+            if discard is not None:
                 if delivered:
-                    self._remember_delivered(request_id.decode(), hook, episode)
+                    self._remember_delivered(request_id.decode(), discard)
                 else:
-                    hook.discard(episode)
+                    discard()
 
-    def _remember_delivered(self, request_id: str, hook: EpisodeHook, episode: Episode) -> None:
-        self._delivered[request_id] = (time.monotonic(), hook, episode)
+    def _remember_delivered(self, request_id: str, discard: Callable[[], None]) -> None:
+        self._delivered[request_id] = (time.monotonic(), discard)
         asyncio.get_running_loop().call_later(LATE_CANCEL_SECONDS, self._expire_delivered)
 
     def _expire_delivered(self) -> None:
         now = time.monotonic()
-        for request_id, (delivered_at, _, _) in list(self._delivered.items()):
+        for request_id, (delivered_at, _) in list(self._delivered.items()):
             if now - delivered_at < LATE_CANCEL_SECONDS:
                 break
             del self._delivered[request_id]

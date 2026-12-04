@@ -10,8 +10,8 @@ from verifiers.v1.graph import MessageNode
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import AssistantMessage, Tool, ToolMessage, Usage, UserMessage, WeightVersionSpan
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
@@ -127,7 +127,6 @@ def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_siz
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env),
         progress=Progress(),
         batch_size=batch_size,

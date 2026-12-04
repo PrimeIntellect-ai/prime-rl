@@ -22,7 +22,8 @@ from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
 from transformers import PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import load_generation_config
 from prime_rl.trainer.model import get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
@@ -47,7 +48,7 @@ def resolve_dcp_dir(ckpt_dir: Path) -> Path:
     raise FileNotFoundError(f"No DCP checkpoint found at {ckpt_dir}")
 
 
-def resolve_run_configs(step_dir: Path) -> tuple[ModelConfig, TokenizerConfig]:
+def resolve_run_configs(step_dir: Path) -> tuple[TrainerModelConfig, TokenizerConfig]:
     logger = get_logger()
     config_dir = get_config_dir(step_dir.parent.parent)
     for name in RUN_CONFIG_NAMES:
@@ -67,11 +68,11 @@ def resolve_run_configs(step_dir: Path) -> tuple[ModelConfig, TokenizerConfig]:
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
-            return ModelConfig(**model), TokenizerConfig(**tokenizer)
+            return TrainerModelConfig(**model), TokenizerConfig(**tokenizer)
     raise FileNotFoundError(f"No resolved run config ({' or '.join(RUN_CONFIG_NAMES)}) found under {config_dir}")
 
 
-def check_not_lora(model_config: ModelConfig, metadata: Metadata) -> None:
+def check_not_lora(model_config: TrainerModelConfig, metadata: Metadata) -> None:
     if model_config.lora is not None:
         raise ValueError("LoRA checkpoints are not supported - CPU export supports full fine-tunes only")
     lora_keys = [
@@ -86,7 +87,7 @@ class Checkpoint:
     dcp_dir: Path
     metadata: Metadata
     model: nn.Module
-    model_config: ModelConfig
+    model_config: TrainerModelConfig
     tokenizer_config: TokenizerConfig
 
 
@@ -264,7 +265,7 @@ def _export_config(config: PretrainedConfig) -> None:
 
 
 def save_model_assets(
-    model: nn.Module, model_config: ModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
+    model: nn.Module, model_config: TrainerModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
 ) -> None:
     """Save model config, generation config, processor and tokenizer next to the weights."""
     _export_config(model.config)

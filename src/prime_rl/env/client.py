@@ -305,7 +305,7 @@ class EnvClient:
         await self._request(ReleaseRequest(), BaseResponse, timeout=timeout)
 
     async def discard(self, snapshots: list[dict], timeout: float | None = 120.0) -> list[str]:
-        """Delete box snapshots; returns the ids of the deleted."""
+        """Delete snapshots; returns the ids of the deleted."""
         response = await self._request(DiscardRequest(snapshots=snapshots), DiscardResponse, timeout=timeout)
         return response.deleted
 
