@@ -77,12 +77,16 @@ def test_pd_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeyp
 def test_an_engine_applies_its_node_env_under_its_config_env_vars(monkeypatch):
     monkeypatch.setattr(engine_module, "start_component", lambda *args: None)
     monkeypatch.setitem(sys.modules, "prime_rl.inference.server", types.SimpleNamespace(setup_vllm_env=lambda c: None))
-    node = {"GLOO_SOCKET_IFNAME": "bond0", "UCX_NET_DEVICES": "mlx5_0:1"}
+    autotune = engine_module.AUTOTUNE_CACHE_VAR
+    node = {"GLOO_SOCKET_IFNAME": "bond0", "UCX_NET_DEVICES": "mlx5_0:1", autotune: "/shared/engine/node_1"}
     monkeypatch.setattr(engine_module, "node_env", lambda config, wiring, run_dir: node)
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "inherited")
     monkeypatch.setenv("UCX_NET_DEVICES", "all")
-    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all"}))
+    monkeypatch.setenv(autotune, "/shared")
+    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all", autotune: "/shared"}))
     assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("bond0", "all")
+    # The base that env_vars set still gets a dir per node, so each autotune file keeps a single writer.
+    assert os.environ[autotune] == "/shared/engine/node_1"
 
 
 def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():

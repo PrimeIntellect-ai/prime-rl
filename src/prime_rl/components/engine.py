@@ -177,7 +177,10 @@ def setup_engine_process(config: EngineConfig) -> None:
     start_component("Engine", config, inference_env())
     run_dir = attempt_run_dir()
     node = node_env(config, Wiring.from_env(), run_dir)
-    os.environ.update({key: value for key, value in node.items() if key not in config.env_vars})
+    # env_vars win over the detected NICs. An autotune dir that env_vars set is only the base of the node's dir.
+    os.environ.update(
+        {key: value for key, value in node.items() if key == AUTOTUNE_CACHE_VAR or key not in config.env_vars}
+    )
     if config.pd_kv_transfer is not None and run_dir is not None:
         link_nvshmem(run_dir)
     setup_vllm_env(config)
