@@ -472,7 +472,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
     max_peak_memory = 0.0
     controller = Controller(requires_step=False)
-    control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
+    control_server = ControlServer(
+        controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir, remote=ckpt_manager.remote
+    )
     control_server.start()
     while True:
         # Reset peak memory stats
@@ -595,8 +597,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
             if step_action == "checkpoint":
-                # The action commits once the checkpoint is on storage
-                ckpt_manager.wait()
+                # The action commits once the checkpoint is on storage, including the remote.
+                ckpt_manager.flush()
                 controller.mark_saved(progress.step)
             save_ckpt_time += time.perf_counter() - save_ckpt_start_time
 
@@ -741,11 +743,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
         ckpt_manager.wait()
-        if step_action is not None:
-            controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
         ckpt_manager.close()
+        if step_action is not None:
+            controller.mark_saved(progress.step)
 
     # Broadcast the final weights so the evals process can run its forced final epoch. A paused
     # run has no final epoch.
