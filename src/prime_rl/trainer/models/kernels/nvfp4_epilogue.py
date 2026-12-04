@@ -1,5 +1,5 @@
 """The NVFP4 expert GEMMs' epilogue in one pass: scale an expert group's FP32 GEMM result per token and per expert,
-then store it in BF16, or after GEMM1 store the BF16 gate/up and their SwiGLU."""
+then store it in BF16, or after GEMM1 store the BF16 pre-activation (gate/up, or up) and its SwiGLU or ReLU²."""
 
 import torch
 import triton
@@ -23,6 +23,7 @@ def _epilogue_kernel(
     limit,
     GATED: tl.constexpr,
     CLAMP: tl.constexpr,
+    RELU2: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
@@ -43,6 +44,10 @@ def _epilogue_kernel(
             up = tl.minimum(tl.maximum(up, -limit), limit)
         # torch's F.silu: x / (1 + exp(-x)) in IEEE FP32
         first = tl.math.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
+    if RELU2:
+        tl.store(gate_up_ptr + r[:, None] * cols + c[None, :], first.to(tl.bfloat16), mask=mask)
+        first = tl.maximum(first, 0.0)
+        first = first * first
     tl.store(out_ptr + r[:, None] * cols + c[None, :], first.to(tl.bfloat16), mask=mask)
 
 
@@ -54,10 +59,12 @@ def nvfp4_epilogue(
     out: torch.Tensor,
     gate_up: torch.Tensor | None = None,
     limit: float | None = None,
+    relu2: bool = False,
 ) -> None:
     """``result`` ``[rows, N]`` FP32 times ``token_scales[rows] * expert_scales[expert]`` into BF16 ``out``. With
     ``gate_up``, ``result`` holds gate and up halves: they are stored there in BF16, and ``out`` gets
-    ``silu(gate) * up``, with gate clamped to ``max=limit`` and up to ``[-limit, limit]`` when ``limit`` is set."""
+    ``silu(gate) * up``, with gate clamped to ``max=limit`` and up to ``[-limit, limit]`` when ``limit`` is set; or
+    with ``relu2``, ``result`` holds up alone: it is stored in ``gate_up`` in BF16, and ``out`` gets ``relu(up)²``."""
     rows, cols = out.shape
     grid = (triton.cdiv(rows, _BLOCK_ROWS), triton.cdiv(cols, _BLOCK_COLS))
     _epilogue_kernel[grid](
@@ -70,8 +77,9 @@ def nvfp4_epilogue(
         rows,
         cols,
         limit if limit is not None else 0.0,
-        GATED=gate_up is not None,
+        GATED=gate_up is not None and not relu2,
         CLAMP=limit is not None,
+        RELU2=relu2,
         BLOCK_ROWS=_BLOCK_ROWS,
         BLOCK_COLS=_BLOCK_COLS,
     )
@@ -130,3 +138,8 @@ def swiglu_backward(gate_up: torch.Tensor, grad_hidden: torch.Tensor, limit: flo
         BLOCK_COLS=_BLOCK_COLS,
     )
     return out
+
+
+def relu2_backward(up: torch.Tensor, grad_hidden: torch.Tensor) -> torch.Tensor:
+    """Gradient of ``relu(up)²`` with respect to the BF16 ``up``, given the BF16 output gradient."""
+    return (2.0 * up.float().clamp_min(0.0) * grad_hidden.float()).bfloat16()
