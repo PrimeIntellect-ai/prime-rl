@@ -216,7 +216,7 @@ def patch_hopper_nvfp4() -> None:
 
     if not (current_platform.is_cuda() and current_platform.is_device_capability_family(90)):
         return
-    if not prime_kernels.is_available("hopper_nvfp4"):
+    if "hopper_nvfp4" not in prime_kernels.KERNELS or not prime_kernels.is_available("hopper_nvfp4"):
         return
     base._ONLINE_MOE_METHODS[kNvfp4Static] = HopperNvfp4OnlineMoEMethod
     base._ONLINE_LINEAR_METHODS[kMxfp8Static] = HopperMxfp8OnlineLinearMethod
