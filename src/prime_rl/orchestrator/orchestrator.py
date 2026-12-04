@@ -1629,7 +1629,6 @@ def resume_path(config: OrchestratorConfig) -> Path | None:
     return config.resume.dir / "orchestrator"
 
 
-@clean_exit
 def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> OrchestratorConfig:
     """``config`` with the policy client pointed at the run's inference on the hosts of ``wiring``."""
     client, roles = wire_inference_client(config.model.client, config.inference_metrics_roles, config.inference, wiring)
@@ -1637,6 +1636,7 @@ def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> Orchestrato
     return copy_validated(config, model=model, inference_metrics_roles=roles)
 
 
+@clean_exit
 async def run_orchestrator(config: OrchestratorConfig) -> None:
     """Top-level entrypoint. Wrapped in ``@clean_exit`` so wandb is flushed
     on exit (success or crash); keeps that out of the class.

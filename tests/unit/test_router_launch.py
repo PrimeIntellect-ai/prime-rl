@@ -6,7 +6,7 @@ import yaml
 from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components import router as router_module
-from prime_rl.components.router import llmd_commands, router_command, run_llmd, with_engine_urls
+from prime_rl.components.router import llmd_commands, router_command, run_llmd, wire_router
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -110,7 +110,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     path.write_text(config.components()["router"].model_dump_json())
     monkeypatch.setattr("sys.argv", ["router", "@", str(path)])
     hosts = {"engine-prefill": ["p"], "engine-decode": ["d"], "router": ["p"]}
-    config = with_engine_urls(cli(RouterConfig), Wiring(hosts, "router", 0))
+    config = wire_router(cli(RouterConfig), Wiring(hosts, "router", 0))
     command = router_command(config)
     prefill_urls = [f"http://p:{8100 + k}" for k in range(8)]
     decode_urls = [f"http://d:{8200 + k}" for k in range(8)]
@@ -168,3 +168,9 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
             assert started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine():
+    config = RouterConfig(host="127.0.0.1", worker_urls=["http://127.0.0.1:8100"])
+    assert wire_router(config, Wiring()).host == "127.0.0.1"
+    assert wire_router(config, Wiring({"router": ["n0"], "orchestrator": ["n1"]}, "router", 0)).host == "0.0.0.0"

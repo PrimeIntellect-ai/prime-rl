@@ -8,7 +8,7 @@ import pytest
 
 import prime_rl.components.engine as engine_module
 from prime_rl.components.engine import pd_sidecar_command, rank_servers
-from prime_rl.components.router import router_command, with_engine_urls
+from prime_rl.components.router import router_command, wire_router
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.router import RouterConfig
@@ -144,7 +144,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
     ]
 
     local = InferenceConfig(vllm={"data_parallel_size": 2}).components()["router"]
-    cmd = router_command(with_engine_urls(local, Wiring()))
+    cmd = router_command(wire_router(local, Wiring()))
     assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
     assert cmd[cmd.index("--policy") + 1] == "sticky_least_loaded"

@@ -331,18 +331,20 @@ def run_llmd(config: RouterConfig) -> int:
         return exited.returncode or 1
 
 
-def with_engine_urls(config: RouterConfig, wiring: Wiring) -> RouterConfig:
-    """``config`` with the URL of every API server of its ``engines``, unless it lists URLs itself."""
-    if config.worker_urls or config.prefill_urls or config.decode_urls:
-        return config
-    urls: dict[str | None, list[str]] = {None: [], "prefill": [], "decode": []}
-    for engine in config.engines:
-        urls[engine.role] += engine.urls(wiring.nodes(engine.component))
-    return copy_validated(config, worker_urls=urls[None], prefill_urls=urls["prefill"], decode_urls=urls["decode"])
+def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
+    """``config`` with the URL of every API server of its ``engines``, unless it lists URLs itself. A router of a
+    run on several machines binds every interface, because its clients dial its host from ``PRL_HOSTS``."""
+    update = {} if wiring.is_local else {"host": "0.0.0.0"}
+    if not (config.worker_urls or config.prefill_urls or config.decode_urls):
+        urls: dict[str | None, list[str]] = {None: [], "prefill": [], "decode": []}
+        for engine in config.engines:
+            urls[engine.role] += engine.urls(wiring.nodes(engine.component))
+        update |= {"worker_urls": urls[None], "prefill_urls": urls["prefill"], "decode_urls": urls["decode"]}
+    return copy_validated(config, **update) if update else config
 
 
 def main() -> None:
-    config = with_engine_urls(cli(RouterConfig), Wiring.from_env())
+    config = wire_router(cli(RouterConfig), Wiring.from_env())
     # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
     _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
