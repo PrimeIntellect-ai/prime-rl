@@ -12,7 +12,6 @@ from prime_rl.configs.base import (
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
-from prime_rl.configs.blocks.process import Process, component_process
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
 from prime_rl.configs.components.engine.deployment import (
@@ -284,6 +283,8 @@ class InferenceSection(ServingSection):
 class InferenceConfig(InferenceSection, EntrypointConfig):
     """Serve a model: a router fronting one engine locally, or a multi-node or P/D deployment on SLURM."""
 
+    entrypoint = "inference"
+
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Weight transport the engines accept updates over."""
 
@@ -340,8 +341,4 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             placement = self.engine_placement(1, 1, gpus)
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
-        return {**placement, "router": Placement()}
-
-    def processes(self) -> dict[str, Process]:
-        # The engine configs already hold this config's env_vars.
-        return {key: component_process(key, component, {}) for key, component in self.components().items()}
+        return {**placement, "router": Placement(colocate=next(iter(placement)))}

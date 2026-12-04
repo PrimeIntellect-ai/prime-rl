@@ -2,7 +2,7 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -64,6 +64,12 @@ class TrainerSection(BaseTrainerConfig):
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
     run-level settings of ``rl`` and the wiring to the other components."""
+
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
 
     ckpt: TrainerCheckpointConfig | None = None
     """Checkpointing. If None, the run saves no checkpoints."""

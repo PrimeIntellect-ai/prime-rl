@@ -27,7 +27,7 @@ from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
-from prime_rl.utils.process import set_proc_title
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
@@ -220,8 +220,9 @@ def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEv
 
 
 def main():
-    set_proc_title("OnlineEvals")
-    config = wire_online_eval(cli(SFTOnlineEvalConfig), Wiring.from_env())
+    config = cli(SFTOnlineEvalConfig)
+    start_component("OnlineEvals", config)
+    config = wire_online_eval(config, Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)

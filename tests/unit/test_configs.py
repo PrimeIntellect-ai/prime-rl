@@ -172,7 +172,7 @@ def test_config_layout():
     """Each public script parses an entrypoint config and each component script a component config, each kept in
     its own package."""
     scripts = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]
-    assert scripts.keys() - SCRIPT_CONFIGS.keys() == {"launch", "dashboard"}
+    assert scripts.keys() - SCRIPT_CONFIGS.keys() == {"launch", "dashboard", "prepare-attempt"}
     for script, config_cls in SCRIPT_CONFIGS.items():
         module = scripts[script].split(":")[0]
         kind = "entrypoints" if issubclass(config_cls, EntrypointConfig) else "components"
@@ -1123,9 +1123,8 @@ def test_rl_warns_about_servers_it_does_not_start():
         )
 
 
-def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
-    from prime_rl.entrypoints.node_agent import admin_token_uses
-    from prime_rl.utils.admin_token import admin_token_digest
+def test_rl_components_send_or_check_the_admin_token_by_their_config():
+    from prime_rl.configs.base import AdminTokenUse, dump_launch
 
     config = RLConfig.model_validate(
         {
@@ -1135,26 +1134,16 @@ def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
-    uses = admin_token_uses(config.processes())
-
-    base, envs = uses.split({"HOME": "/home/user", "PRIME_RL_ADMIN_TOKEN_SHA256": "stale"})
-    token = envs["orchestrator"]["PRIME_RL_ADMIN_TOKEN"]
-    digest = admin_token_digest(token)
-    assert len(token) >= 32
-    assert base == {"HOME": "/home/user"}
-    assert envs["engine"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": digest}
-    assert envs["orchestrator"] == {"PRIME_RL_ADMIN_TOKEN": token, "PRIME_RL_ADMIN_TOKEN_SHA256": digest}
-    assert envs["router"] == {}
-
-    base, envs = uses.split({"HOME": "/home/user", "PRIME_RL_ADMIN_TOKEN": "from-operator"})
-    assert base == {"HOME": "/home/user"}
-    assert envs["orchestrator"]["PRIME_RL_ADMIN_TOKEN"] == "from-operator"
-    assert envs["engine"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest("from-operator")}
+    uses = {key: component.admin_token_use() for key, component in config.components().items()}
+    token = "PRIME_RL_ADMIN_TOKEN"
+    assert uses["engine"] == uses["trainer"] == AdminTokenUse(checks=token)
+    assert uses["orchestrator"] == AdminTokenUse(sends=token, checks=token)
+    assert uses["router"] == AdminTokenUse()
+    assert json.loads(dump_launch(config)["launch.json"])["admin_token_vars"] == [token]
 
 
-def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_checkers():
-    from prime_rl.entrypoints.node_agent import admin_token_uses
-    from prime_rl.utils.admin_token import admin_token_digest
+def test_sft_components_send_or_check_the_admin_token_by_their_config():
+    from prime_rl.configs.base import AdminTokenUse
 
     config = SFTConfig.model_validate(
         {
@@ -1164,12 +1153,10 @@ def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_ch
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
         }
     )
-
-    base, envs = admin_token_uses(config.processes()).split({"HOME": "/home/user"})
-    token = envs["online-eval"]["PRIME_RL_ADMIN_TOKEN"]
-    assert base == {"HOME": "/home/user"}
-    assert envs["online-eval"] == {"PRIME_RL_ADMIN_TOKEN": token}
-    assert envs["engine"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest(token)}
+    uses = {key: component.admin_token_use() for key, component in config.components().items()}
+    token = "PRIME_RL_ADMIN_TOKEN"
+    assert uses["online-eval"].sends == token
+    assert uses["engine"] == uses["trainer"] == AdminTokenUse(checks=token)
 
 
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
@@ -1221,8 +1208,9 @@ def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills(weight_b
 
 
 @pytest.mark.parametrize("launch", [True, False])
-def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, launch):
+def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, monkeypatch, launch):
     from prime_rl.entrypoints.launcher import write_slurm_script
+    from prime_rl.entrypoints.node_agent import LaunchComponent, node_map
 
     config = SFTConfig.model_validate(
         {
@@ -1235,16 +1223,18 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
             "output_dir": tmp_path,
         }
     )
-    script_path = tmp_path / "sft.sbatch"
-    config_path = tmp_path / "sft.json"
-    write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", "sft")
-    script = script_path.read_text()
+    monkeypatch.setenv("PRL_RUN_ID", "run-id")
+    script = write_slurm_script(config)[0].read_text()
 
-    # A job-scoped server is a process of the plan, on the trainer's first node (after the engine node).
-    plan = json.loads((tmp_path / "plan.json").read_text())
-    assert ("modelexpress-server" in plan["processes"]) == launch
+    # A job-scoped server is a component of the launch, on the trainer's first node (after the engine node).
+    launch_path = config.run_dir / "launcher" / "bundle" / "resolved" / "launch.json"
+    components = {
+        key: LaunchComponent.model_validate(value)
+        for key, value in json.loads(launch_path.read_text())["components"].items()
+    }
+    assert ("modelexpress-server" in components) == launch
     if launch:
-        assert plan["node_map"]["modelexpress-server"] == [1]
+        assert node_map(components, 2)["modelexpress-server"] == [1]
     # The trainer and the online evals find a job-scoped server in PRL_HOSTS, and an external one in their config.
     assert "--weight-broadcast.host" not in script
     components = config.components()
@@ -2338,7 +2328,7 @@ def test_trace_options_reach_only_the_orchestrator():
 
 
 def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
-    from prime_rl.entrypoints.rl import write_configs
+    from prime_rl.entrypoints.attempt import write_bundle
 
     ckpt_dir = tmp_path / "external_ckpts"
     config = RLConfig.model_validate(
@@ -2353,8 +2343,7 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
             },
         }
     )
-    cfg_dir = tmp_path / "configs"
-    write_configs(config, cfg_dir)
+    cfg_dir = write_bundle(config, config.run_dir)
     pool_configs = list((cfg_dir / "envs" / "train").glob("*.json"))
     assert pool_configs
     data = json.loads(pool_configs[0].read_text())
@@ -2387,12 +2376,12 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
 
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
-    from prime_rl.entrypoints.rl import write_configs
+    from prime_rl.entrypoints.attempt import write_bundle
     from prime_rl.utils.pathing import env_worker_pool_command, env_worker_pool_names
 
     config = _rl_config_with_env_sources(tmp_path)
-    cfg_dir = tmp_path / "configs"
-    keys = write_configs(config, cfg_dir)
+    cfg_dir = write_bundle(config, config.run_dir)
+    keys = list(config.components())
 
     components = dump_components(config)
     assert keys == list(components)
@@ -2415,17 +2404,17 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
 
 def test_sft_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
-    from prime_rl.entrypoints.launcher import write_configs
+    from prime_rl.entrypoints.attempt import write_bundle
 
     config = SFTConfig.model_validate(
         {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
     )
-    write_configs(config, tmp_path / "configs", "sft")
+    cfg_dir = write_bundle(config, config.run_dir)
 
     components = dump_components(config)
     assert {"trainer", "online-eval", "engine"} <= components.keys()
     for name, component in components.items():
-        assert json.loads((tmp_path / "configs" / f"{name}.json").read_text()) == component
+        assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
     assert components["online-eval"]["resume"] == {"step": 5, "dir": None}
     assert components["engine"]["server"]["require_admin_token"]
 

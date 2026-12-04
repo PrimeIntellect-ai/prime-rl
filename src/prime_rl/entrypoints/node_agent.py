@@ -1,18 +1,22 @@
-"""Run the processes of one node of a run, from the run's node plan.
+"""Run the processes of one node of a run, from the run's ``launch.json`` (``prime_rl.configs.base.dump_launch``).
 
-Every launcher starts one node agent per node: the local launchers in-process, a SLURM job on each node through
-``srun python -m prime_rl.entrypoints.node_agent <plan.json> --node <index> --hosts <host> ...``. The agent starts
-each process that the plan puts on its node, with the process's env, wiring (``prime_rl.utils.wiring``), GPUs and
-admin token, and watches them:
+The local and SLURM launchers start one node agent per node: the local launchers in-process, a SLURM job on each
+node through ``srun python -m prime_rl.entrypoints.node_agent <launch.json> --node <index> --hosts <host> ...``.
+The agent starts each process that the launch puts on its node as ``<command> @ <key>.json``, with the contract env
+(the wiring of ``prime_rl.utils.wiring``, ``PRL_RUN_ID`` and the admin token in ``PRL_ADMIN_TOKEN``) and its GPUs,
+and watches them:
 
 - A task (trainer, orchestrator, online evals) that exits 0 on its node rank 0 marks itself done in ``done_dir``.
 - The run succeeds when every task is done. Each node's agent then stops its processes and exits 0.
 - The run fails when a process exits non-zero, or a service exits before the run succeeds. The agent then waits
   for an in-flight trainer checkpoint, stops its processes and exits non-zero.
+
+Each process does its own startup (``prime_rl.utils.startup``), so the agent sets no other env.
 """
 
 import argparse
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -21,54 +25,82 @@ import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
-from prime_rl.configs.base import Placement
-from prime_rl.configs.blocks.process import ENGINE_KEYS, Process
-from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
+from prime_rl.configs.base import LAUNCH_FILE, LAUNCH_VERSION, Placement
+from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import launcher_attempt_env
+from prime_rl.utils.pathing import config_attempt
 from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
+from prime_rl.utils.startup import ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import LOCALHOST, Wiring
 
-PLAN_FILE = "plan.json"
 DONE_DIR = "done"
 
 
-class NodePlan(BaseModel):
-    """What every node of a run starts. A launcher writes it next to the component configs."""
+class LaunchComponent(Placement):
+    command: list[str]
+    kind: Literal["task", "service"]
 
-    config_dir: Path
-    """Directory of the component configs: the process of component ``key`` runs ``<config_dir>/<key>.json``."""
 
-    log_dir: Path
-    done_dir: Path
-    """Where a task marks itself done (``<key>.done``). Shared by every node; empty when the run starts."""
+class LaunchStep(BaseModel):
+    command: list[str]
+    config: str
 
-    processes: dict[str, Process]
-    placement: dict[str, Placement]
 
-    node_map: dict[str, list[int]]
-    """The node index of each node of each component, replica-major, as ``PRL_HOSTS`` lists their hosts."""
+class Launch(BaseModel):
+    """``launch.json``: how and where to start each component of a run."""
 
-    ckpt_dir: Path | None = None
-    """The trainer's checkpoint directory, whose in-flight checkpoint a failing run waits for."""
-
-    grace_period: int = 0
-    """Seconds a failing run waits for an in-flight trainer checkpoint."""
+    version: int
+    admin_token_vars: list[str]
+    init: LaunchStep
+    components: dict[str, LaunchComponent]
 
     @classmethod
-    def local(cls, placement: dict[str, Placement], **fields) -> "NodePlan":
-        """Every component on one node, as a local launcher runs them."""
-        node_map = {key: [0] * (where.replicas * where.nodes) for key, where in placement.items()}
-        return cls(placement=placement, node_map=node_map, **fields)
+    def read(cls, path: Path) -> "Launch":
+        launch = cls.model_validate_json(path.read_text())
+        if launch.version != LAUNCH_VERSION:
+            raise ValueError(f"{path} has launch version {launch.version}; this prime-rl reads {LAUNCH_VERSION}")
+        return launch
 
 
-def admin_token_uses(processes: Mapping[str, Process]) -> AdminTokenUses:
-    return AdminTokenUses(
-        {key: TokenUse(process.admin_token_sends, process.admin_token_checks) for key, process in processes.items()}
+def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[str, list[int]]:
+    """The node index of each node of each component, replica-major, as ``PRL_HOSTS`` lists their hosts.
+
+    On one node every component runs there. Otherwise the services take the first nodes, then the tasks, each
+    component with nodes of its own in the order of ``components``; a component that ``colocate``s runs on the
+    nodes of the other one."""
+    if num_nodes == 1:
+        return {key: [0] * (where.replicas * where.nodes) for key, where in components.items()}
+    own = sorted(
+        (key for key, where in components.items() if where.colocate is None),
+        key=lambda key: components[key].kind != "service",
     )
+    nodes: dict[str, list[int]] = {}
+    next_node = 0
+    for key in own:
+        count = components[key].replicas * components[key].nodes
+        nodes[key] = list(range(next_node, next_node + count))
+        next_node += count
+    if next_node != num_nodes:
+        raise ValueError(f"The run needs {next_node} nodes, but has {num_nodes}")
+    for key, where in components.items():
+        if where.colocate is not None:
+            target = nodes[where.colocate]
+            count = where.replicas * where.nodes
+            nodes[key] = [target[(where.colocate_node + index) % len(target)] for index in range(count)]
+    return nodes
+
+
+def log_name(key: str) -> str:
+    """The log of a component, relative to the attempt's log dir and without suffix."""
+    if key == "engine":
+        return "inference"
+    if key.startswith("engine-"):
+        return f"inference/{key.removeprefix('engine-')}"
+    return {"online-eval": "eval", "modelexpress-server": "modelexpress"}.get(key, key)
 
 
 def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
@@ -77,38 +109,64 @@ def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
     return bool(steps) and not (steps[-1] / ".metadata").exists()
 
 
-class NodeAgent:
-    """The processes of node ``node`` of ``plan``, whose nodes run on ``hosts``. Use it as a context manager, so
-    that every exit stops them."""
+def admin_token(launch: Launch, environ: Mapping[str, str]) -> str | None:
+    """The run's admin token: the launcher's, else a fresh one when a process checks it."""
+    if not launch.admin_token_vars:
+        return None
+    for name in (ADMIN_TOKEN_VAR, *launch.admin_token_vars):
+        if environ.get(name):
+            return environ[name]
+    return secrets.token_urlsafe(32)
 
-    def __init__(self, plan: NodePlan, node: int, hosts: list[str], environ: Mapping[str, str] = os.environ):
-        self.plan = plan
+
+class NodeAgent:
+    """The processes of node ``node`` of the run of ``launch_path``, whose nodes run on ``hosts``. Use it as a
+    context manager, so that every exit stops them."""
+
+    def __init__(
+        self,
+        launch_path: Path,
+        node: int,
+        hosts: list[str],
+        environ: Mapping[str, str] = os.environ,
+        ckpt_dir: Path | None = None,
+        grace_period: int = 0,
+    ):
+        self.launch = Launch.read(launch_path)
+        attempt = config_attempt(launch_path)
+        if attempt is None:
+            raise ValueError(f"{launch_path} is not in a run's configs/<attempt>/resolved: run prepare-attempt first")
+        self.config_dir, self.log_dir = attempt
+        self.done_dir = self.config_dir.parent / DONE_DIR
         self.node = node
-        self.wiring = Wiring({key: [hosts[index] for index in nodes] for key, nodes in plan.node_map.items()})
-        self.base_env, self.admin_envs = admin_token_uses(plan.processes).split(environ)
+        self.node_map = node_map(self.launch.components, len(hosts))
+        self.wiring = Wiring({key: [hosts[index] for index in nodes] for key, nodes in self.node_map.items()})
+        self.ckpt_dir = ckpt_dir
+        self.grace_period = grace_period
+        token = admin_token(self.launch, environ)
+        hidden = {ADMIN_TOKEN_VAR, *self.launch.admin_token_vars, *map(digest_var, self.launch.admin_token_vars)}
+        self.base_env = {key: value for key, value in environ.items() if key not in hidden}
+        if token is not None:
+            self.base_env[ADMIN_TOKEN_VAR] = token
         self.running: dict[tuple[str, int], subprocess.Popen] = {}
         self.exit_code: int | None = None
 
     def slots(self) -> list[tuple[str, int]]:
         """``(component, node rank)`` of every process on this node: the services first, so the tasks find them."""
         slots = [
-            (key, rank)
-            for key, nodes in self.plan.node_map.items()
-            for rank, node in enumerate(nodes)
-            if node == self.node
+            (key, rank) for key, nodes in self.node_map.items() for rank, node in enumerate(nodes) if node == self.node
         ]
-        return sorted(slots, key=lambda slot: self.plan.processes[slot[0]].kind != "service")
+        return sorted(slots, key=lambda slot: self.launch.components[slot[0]].kind != "service")
 
     def gpus(self, slots: list[tuple[str, int]]) -> dict[tuple[str, int], list[int]]:
-        """The physical GPUs of each slot: the engines take the first ones."""
-        wanted = [slot for slot in slots if self.plan.placement[slot[0]].gpus_per_node > 0]
+        """The physical GPUs of each slot: the services (the engines) take the first ones."""
+        wanted = [slot for slot in slots if self.launch.components[slot[0]].gpus_per_node > 0]
         if not wanted:
             return {}
-        wanted.sort(key=lambda slot: slot[0] not in ENGINE_KEYS)
         free = get_physical_gpu_ids()
         assigned = {}
         for key, rank in wanted:
-            count = self.plan.placement[key].gpus_per_node
+            count = self.launch.components[key].gpus_per_node
             if count > len(free):
                 raise ValueError(f"Node {self.node} has too few GPUs for {key} ({count}): {get_physical_gpu_ids()}")
             assigned[(key, rank)], free = free[:count], free[count:]
@@ -117,30 +175,21 @@ class NodeAgent:
     def log_path(self, key: str, rank: int) -> Path:
         """``<log>.log``, or ``<log>/node_<rank>.log`` for a component on several nodes, with ``<log>.log`` linking
         to its node 0."""
-        log = self.plan.processes[key].log
-        if len(self.plan.node_map[key]) == 1:
-            return self.plan.log_dir / f"{log}.log"
-        path = self.plan.log_dir / log / f"node_{rank}.log"
+        log = log_name(key)
+        if len(self.node_map[key]) == 1:
+            return self.log_dir / f"{log}.log"
+        path = self.log_dir / log / f"node_{rank}.log"
         if rank == 0:
-            link = self.plan.log_dir / f"{log}.log"
+            link = self.log_dir / f"{log}.log"
             link.parent.mkdir(parents=True, exist_ok=True)
             link.unlink(missing_ok=True)
             link.symlink_to(path.relative_to(link.parent))
         return path
 
     def env(self, key: str, rank: int, gpus: list[int] | None) -> dict[str, str]:
-        process = self.plan.processes[key]
-        env = {
-            **self.base_env,
-            **launcher_attempt_env(self.plan.config_dir, self.plan.log_dir),
-            **process.env,
-            **self.admin_envs.get(key, {}),
-            **self.wiring.env(key, rank),
-        }
+        env = {**self.base_env, **self.wiring.env(key, rank)}
         if gpus is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
-        if env.get("WANDB_SHARED_MODE") == "1" and "PRL_RUN_ID" in env:
-            env["WANDB_RUN_ID"] = env["PRL_RUN_ID"]
         return env
 
     def start(self) -> None:
@@ -148,8 +197,7 @@ class NodeAgent:
         slots = self.slots()
         gpus = self.gpus(slots)
         for key, rank in slots:
-            process = self.plan.processes[key]
-            command = [*process.command, "@", str(self.plan.config_dir / f"{key}.json")]
+            command = [*self.launch.components[key].command, "@", str(self.config_dir / f"{key}.json")]
             log_path = self.log_path(key, rank)
             log_path.parent.mkdir(parents=True, exist_ok=True)
             on_gpus = f" on GPU(s) {','.join(map(str, gpus[(key, rank)]))}" if (key, rank) in gpus else ""
@@ -172,8 +220,8 @@ class NodeAgent:
         return any(process.poll() not in (None, 0) for process in self.running.values())
 
     def done(self) -> bool:
-        tasks = [key for key, process in self.plan.processes.items() if process.kind == "task"]
-        return bool(tasks) and all((self.plan.done_dir / f"{key}.done").exists() for key in tasks)
+        tasks = [key for key, component in self.launch.components.items() if component.kind == "task"]
+        return bool(tasks) and all((self.done_dir / f"{key}.done").exists() for key in tasks)
 
     def poll(self) -> int | None:
         """Check every process once. Return the run's exit code once it is decided on this node."""
@@ -188,13 +236,13 @@ class NodeAgent:
             if code != 0:
                 get_logger().error(f"{key} (node rank {rank}) exited with code {code}")
                 return code
-            if self.plan.processes[key].kind == "service":
+            if self.launch.components[key].kind == "service":
                 get_logger().error(f"{key} (node rank {rank}) exited before the run finished")
                 return 1
             get_logger().info(f"{key} (node rank {rank}) finished")
             if rank == 0:
-                self.plan.done_dir.mkdir(parents=True, exist_ok=True)
-                (self.plan.done_dir / f"{key}.done").touch()
+                self.done_dir.mkdir(parents=True, exist_ok=True)
+                (self.done_dir / f"{key}.done").touch()
         if self.done():
             return 0
         return None
@@ -207,11 +255,11 @@ class NodeAgent:
         return code
 
     def stop(self) -> None:
-        if self.exit_code not in (None, 0) and self.plan.ckpt_dir is not None and self.plan.grace_period > 0:
-            deadline = time.monotonic() + self.plan.grace_period
-            if latest_checkpoint_in_flight(self.plan.ckpt_dir):
-                get_logger().warning(f"Waiting up to {self.plan.grace_period}s for the trainer checkpoint to finish")
-            while time.monotonic() < deadline and latest_checkpoint_in_flight(self.plan.ckpt_dir):
+        if self.exit_code not in (None, 0) and self.ckpt_dir is not None and self.grace_period > 0:
+            deadline = time.monotonic() + self.grace_period
+            if latest_checkpoint_in_flight(self.ckpt_dir):
+                get_logger().warning(f"Waiting up to {self.grace_period}s for the trainer checkpoint to finish")
+            while time.monotonic() < deadline and latest_checkpoint_in_flight(self.ckpt_dir):
                 time.sleep(10)
         stop_process_groups(list(self.running.values()))
         self.running.clear()
@@ -230,18 +278,13 @@ class NodeAgent:
         self.stop()
 
 
-def write_plan(plan: NodePlan) -> Path:
-    path = plan.config_dir / PLAN_FILE
-    path.write_text(plan.model_dump_json(indent=2))
-    return path
-
-
 @contextmanager
-def local_agent(plan: NodePlan, environ: Mapping[str, str] = os.environ) -> Iterator[NodeAgent]:
-    """Start every process of the single-node ``plan`` on this machine; stop them when the block exits."""
-    shutil.rmtree(plan.done_dir, ignore_errors=True)
-    write_plan(plan)
-    with NodeAgent(plan, 0, [LOCALHOST], environ) as agent:
+def local_agent(config_dir: Path, environ: Mapping[str, str] = os.environ) -> Iterator[NodeAgent]:
+    """Start every process of the run whose launch files are in ``config_dir`` on this machine; stop them when the
+    block exits."""
+    agent = NodeAgent(config_dir / LAUNCH_FILE, 0, [LOCALHOST], environ)
+    shutil.rmtree(agent.done_dir, ignore_errors=True)
+    with agent:
         agent.start()
         yield agent
 
@@ -249,13 +292,18 @@ def local_agent(plan: NodePlan, environ: Mapping[str, str] = os.environ) -> Iter
 def main() -> None:
     set_proc_title("NodeAgent")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("plan", type=Path)
+    parser.add_argument("launch", type=Path, help="The run's launch.json, in configs/latest/resolved.")
     parser.add_argument("--node", type=int, required=True, help="This node's index in --hosts.")
     parser.add_argument("--hosts", nargs="+", required=True, help="The host of every node, by index.")
+    parser.add_argument(
+        "--ckpt-dir",
+        type=Path,
+        help="The trainer's checkpoint dir, whose in-flight checkpoint a failing run waits for.",
+    )
+    parser.add_argument("--grace-period", type=int, default=0, help="Seconds a failing run waits for that checkpoint.")
     args = parser.parse_args()
     setup_logger(os.environ.get("PRIME_LOG_LEVEL", "info"))
-    plan = NodePlan.model_validate_json(args.plan.read_text())
-    with NodeAgent(plan, args.node, args.hosts) as agent:
+    with NodeAgent(args.launch, args.node, args.hosts, ckpt_dir=args.ckpt_dir, grace_period=args.grace_period) as agent:
         agent.start()
         code = agent.wait()
     get_logger().info(f"Node {args.node} done (exit code {code})")

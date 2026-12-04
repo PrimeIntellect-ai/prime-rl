@@ -1,7 +1,7 @@
 {#- The body of the srun step of a multi-node job, on every node: node-local setup, then the node agent
-    (prime_rl.entrypoints.node_agent), which starts this node's processes from the run's plan. Included inside a
-    quoted heredoc, so it needs no escaping. Requires jinja vars: plan_path, node_map, engine_keys, mooncake_offloads,
-    is_disaggregated. -#}
+    (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Included
+    inside a quoted heredoc, so it needs no escaping. Requires jinja vars: node_map, engine_keys, mooncake_offloads,
+    is_disaggregated, ckpt_dir, grace_period. -#}
 {%- macro node_rank(var, nodes) -%}
 {{ var }}=""; case "$SLURM_PROCID" in{% for node in nodes %} {{ node }}) {{ var }}={{ loop.index0 }} ;;{% endfor %} esac
 {%- endmacro %}
@@ -60,5 +60,6 @@
 {%- endif %}
 
     # A non-zero exit of the agent on any node ends the step on every node (srun --kill-on-bad-exit=1).
-    exec python -m prime_rl.entrypoints.node_agent {{ plan_path }} --node $SLURM_PROCID \
-        --hosts $(scontrol show hostnames "$SLURM_JOB_NODELIST")
+    exec python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node $SLURM_PROCID \
+        --hosts $(scontrol show hostnames "$SLURM_JOB_NODELIST"){% if ckpt_dir %} \
+        --ckpt-dir {{ ckpt_dir }} --grace-period {{ grace_period }}{% endif %}

@@ -1,5 +1,4 @@
 import os
-import resource
 import signal
 import subprocess
 import sys
@@ -9,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from prime_rl.configs.base import dump_resolved_config
-from prime_rl.configs.blocks.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
@@ -17,9 +15,9 @@ from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.process import (
     companion,
     get_physical_gpu_ids,
-    set_proc_title,
     stop_process_groups,
 )
+from prime_rl.utils.startup import inference_env, start_component
 from prime_rl.utils.wiring import Wiring
 
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
@@ -134,14 +132,8 @@ def setup_engine_process(config: EngineConfig) -> None:
     """Prepare this process to serve an engine. Call it before vLLM is imported and before a router starts."""
     from prime_rl.inference.server import setup_vllm_env
 
-    # The launchers inject the same env into a server subprocess. config.env_vars wins over the defaults; the
-    # existing os.environ loses.
-    os.environ.update({**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars})
+    start_component("Engine", config, inference_env())
     setup_vllm_env(config)
-
-    # The router and the engine hold a socket per in-flight request; a 1024 soft limit runs out at ~500.
-    _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
 
 
 def pd_sidecar_command(config: EngineConfig) -> list[str]:
@@ -184,7 +176,6 @@ def engine(config: EngineConfig) -> None:
 
 
 def main():
-    set_proc_title("Engine")
     engine(cli(EngineConfig))
 
 

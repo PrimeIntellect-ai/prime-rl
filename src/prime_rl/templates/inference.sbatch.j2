@@ -29,10 +29,9 @@ set -e
 
 # Paths
 export PROJECT_DIR={{ project_dir }}
-export CONFIG_DIR={{ config_dir }}
 export OUTPUT_DIR={{ output_dir }}
-export LOG_DIR={{ log_dir }}
-mkdir -p $LOG_DIR
+# The attempt that prepare-attempt (below) allocates for this job.
+export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
 echo "INFER_URLS=http://$(scontrol show hostnames $SLURM_JOB_NODELIST | head -1):{{ port }}/v1"
 
 
@@ -64,9 +63,13 @@ export UV_NO_SYNC=1
 {% if admin_token_var %}
 # The run's admin token, which guards the engines' admin routes and the control APIs.
 # Generated here unless the submitting environment or .env provides one, so it is
-# never written to this script. Each node agent hands it only to the processes that use it.
-export {{ admin_token_var }}=${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}
+# never written to this script. Each process keeps only what it uses of it.
+export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}}
 {% endif %}
+
+# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
+# dir for it.
+{{ init_command }}
 
 # Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
 # processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
@@ -102,7 +105,7 @@ srun bash -s <<'CLEANUP_SH'
 CLEANUP_SH
 
 # Run inference until the job ends or a process fails: one node agent per node starts
-# that node's processes from {{ plan_path }}. --kill-on-bad-exit=1 propagates a
+# that node's processes from $CONFIG_DIR/launch.json. --kill-on-bad-exit=1 propagates a
 # non-zero exit on any node to all other tasks.
 srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}

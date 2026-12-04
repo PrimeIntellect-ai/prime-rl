@@ -2,7 +2,7 @@ from typing import Annotated, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.components.trainer.data import PretrainDataConfig, ValConfig
@@ -87,6 +87,12 @@ class PretrainTrainerSection(SupervisedTrainerSection):
 class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
     """Config of the pretraining trainer process. The ``pretrain`` launcher builds it from the top-level trainer
     fields."""
+
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.pretrain.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
 
     weight_broadcast: WeightBroadcastConfig | None = None
     """Weight transport for online evals. None without online evals."""

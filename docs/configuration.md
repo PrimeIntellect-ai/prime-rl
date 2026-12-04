@@ -237,12 +237,14 @@ VLLM_USE_DEEP_GEMM = "1"
 PRIME_LOG_LEVEL = "debug"
 ```
 
-The `rl` launcher applies these the same way in both single-node and multi-node (SLURM) runs. Precedence, low to high:
+Each process sets these itself when it starts, the same way on every launcher (local, SLURM, Kubernetes). Precedence, low to high:
 
-1. The launcher's own defaults — **your `env_vars` override these**.
-2. Your top-level `[env_vars]`.
-3. Your `[component.env_vars]`.
-4. Orchestration-critical vars the launcher always sets last — `CUDA_VISIBLE_DEVICES` (GPU partitioning) and `WANDB_SHARED_*` (the single shared W&B run) — **these cannot be overridden** from `env_vars`.
+1. The environment the process inherits.
+2. The process's own defaults — **your `env_vars` override these**.
+3. Your top-level `[env_vars]`.
+4. Your `[component.env_vars]`.
+
+`env_vars` cannot set the variables that the launcher owns: `CUDA_VISIBLE_DEVICES` (GPU partitioning), `PRL_RUN_ID`, `PRL_RUN_NAME`, `WANDB_RUN_ID` and `WANDB_SHARED_*`.
 
 For standalone `sft` and `inference` configs, `[env_vars]` applies to that entrypoint's process(es). For disaggregated P/D inference, the role-specific [`deployment.{prefill,decode}_env_vars`](inference.md) layer on top of any shared inference env vars.
 

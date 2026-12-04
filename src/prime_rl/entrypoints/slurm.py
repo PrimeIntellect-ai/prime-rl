@@ -1,14 +1,14 @@
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from prime_rl.configs.base import Placement
-from prime_rl.configs.blocks.process import ENGINE_KEYS
+from prime_rl.configs.base import LAUNCH_FILE
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.entrypoints.inference import ServingSection
-from prime_rl.entrypoints.node_agent import NodePlan, admin_token_uses, write_plan
+from prime_rl.entrypoints.node_agent import Launch, node_map
 from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.logger import get_logger
 
@@ -41,44 +41,6 @@ def submit_sbatch(script_path: Path, log_message: str) -> None:
     logger.success(f"{result.stdout.strip()}\n\n{log_message}")
 
 
-def node_map(
-    placement: dict[str, Placement], engine_replicas: int = 1, orchestrator_on_inference: bool = False
-) -> dict[str, list[int]]:
-    """The indices of each component's nodes in the allocation, in the order of ``PRL_HOSTS``.
-
-    The engines take the first nodes, deployment replica by deployment replica: each of the ``engine_replicas``
-    replicas runs its prefill nodes, then its decode nodes. The trainer takes the nodes after them. The router and
-    the online evals run on the first engine node; the orchestrator runs on the trainer's first node, or on the last
-    engine node with ``orchestrator_on_inference``; a job-scoped ModelExpress server runs on the trainer's first
-    node; each env worker pool runs its replicas on the first engine nodes.
-    """
-    engines = [key for key in ENGINE_KEYS if key in placement]
-    nodes: dict[str, list[int]] = {key: [] for key in engines}
-    next_node = 0
-    for _ in range(engine_replicas):
-        for key in engines:
-            where = placement[key]
-            count = where.replicas // engine_replicas * where.nodes
-            nodes[key] += range(next_node, next_node + count)
-            next_node += count
-    num_engine_nodes = next_node
-    if "trainer" in placement:
-        nodes["trainer"] = list(range(num_engine_nodes, num_engine_nodes + placement["trainer"].nodes))
-    trainer_head = num_engine_nodes
-    for key, where in placement.items():
-        if key in nodes:
-            continue
-        if key in ("router", "online-eval"):
-            nodes[key] = [0]
-        elif key == "orchestrator":
-            nodes[key] = [num_engine_nodes - 1 if orchestrator_on_inference and num_engine_nodes else trainer_head]
-        elif key == "modelexpress-server":
-            nodes[key] = [trainer_head]
-        else:
-            nodes[key] = list(range(where.replicas * where.nodes))
-    return nodes
-
-
 def mooncake_offloads(config: ServingSection | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
     """Mooncake offload per role (``prefill``/``decode``, or ``all``), for the shared store that a job's engine
     nodes start."""
@@ -91,16 +53,21 @@ def mooncake_offloads(config: ServingSection | None) -> dict[str, MooncakeKVCach
     }
 
 
-def node_agent_template_vars(plan: NodePlan, inference: ServingSection | None) -> dict[str, Any]:
-    """The variables of a multi-node template's run step (``_node_agent.sh.j2``), with ``plan`` written next to
-    the component configs. ``inference`` is the run's inference section, if it serves any."""
-    uses = admin_token_uses(plan.processes)
+def node_agent_template_vars(
+    bundle: Path, num_nodes: int, inference: ServingSection | None, ckpt_dir: Path | None = None, grace_period: int = 0
+) -> dict[str, Any]:
+    """The variables of a multi-node template's init and run steps (``_node_agent.sh.j2``), for the launch files in
+    ``bundle`` on ``num_nodes`` nodes. ``inference`` is the run's inference section, if it serves any."""
+    launch = Launch.read(bundle / LAUNCH_FILE)
+    nodes = node_map(launch.components, num_nodes)
+    engines = [key for key, component in launch.components.items() if component.command == ["engine"]]
     return {
-        "plan_path": write_plan(plan),
-        "done_dir": plan.done_dir,
-        "node_map": plan.node_map,
-        "engine_keys": [key for key in ENGINE_KEYS if key in plan.node_map],
-        "admin_token_var": uses.names[0] if uses.guards else None,
+        "init_command": shlex.join([*launch.init.command, "@", str(bundle / launch.init.config)]),
+        "node_map": nodes,
+        "engine_keys": engines,
+        "admin_token_var": launch.admin_token_vars[0] if launch.admin_token_vars else None,
         "mooncake_offloads": mooncake_offloads(inference),
-        "is_disaggregated": "prefill" in plan.node_map,
+        "is_disaggregated": "engine-prefill" in nodes,
+        "ckpt_dir": ckpt_dir,
+        "grace_period": grace_period,
     }

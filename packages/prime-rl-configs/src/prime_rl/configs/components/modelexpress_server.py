@@ -9,6 +9,9 @@ from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcast
 class ModelExpressServerConfig(ComponentConfig):
     """Config of the run-scoped ModelExpress server process and its Valkey metadata store."""
 
+    command = ["python", "-m", "prime_rl.entrypoints.modelexpress_server"]
+    kind = "service"
+
     port: int = Field(ge=1, le=65535)
     """Port the server listens on: the port of the run's ``modelexpress`` weight broadcast."""
 

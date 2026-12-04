@@ -105,23 +105,45 @@ The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worke
 An entrypoint gives every component config through one API:
 
 ```python
-from prime_rl.configs.base import dump_components
+from prime_rl.configs.base import dump_launch
 
 config.components()  # {"trainer": TrainerConfig, "orchestrator": ..., "engine": EngineConfig, "router": RouterConfig, "envs/train/<source>": EnvWorkerPoolConfig, ...}
-config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
-config.processes()  # the same keys -> Process(command, env, kind, log, admin token use)
-dump_components(config)  # the same keys -> the JSON each process reads
+config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node, colocate, colocate_node)
+dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.json": ...}: every file a launcher needs
 ```
 
-A launcher starts `[*process.command, "@", "<key>.json"]` with `process.env` on each node of the key, and adds no flag of its own. A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. `admin_token_sends` names the env var with the admin token that the process needs; `admin_token_checks` names the var whose SHA-256 digest it needs. `prime_rl.entrypoints.node_agent` does this for the local and SLURM launchers.
+`launch.json` tells a launcher how to start the run:
 
-Besides its JSON and `process.env`, a launcher gives each process three environment variables:
+```json
+{
+  "version": 1,
+  "admin_token_vars": ["PRIME_RL_ADMIN_TOKEN"],
+  "init": {"command": ["prepare-attempt", "rl"], "config": "rl.json"},
+  "components": {
+    "trainer": {"command": ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"],
+                "kind": "task", "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": null, "colocate_node": 0},
+    "engine": {"command": ["engine"], "kind": "service", "replicas": 1, "nodes": 1, "gpus_per_node": 8, ...},
+    "router": {"command": ["router"], "kind": "service", "colocate": "engine", ...}
+  }
+}
+```
+
+A launcher runs a run in two steps, and adds no flag of its own:
+
+1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`. It allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
+2. On each node of each component: `<command> @ <run_dir>/configs/latest/resolved/<key>.json`. A component with `colocate` runs on the nodes of that component instead of nodes of its own.
+
+A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. Each process does its own startup (`prime_rl.utils.startup.start_component`): its env defaults and `env_vars`, its share of the admin token, its file limits. `prime_rl.entrypoints.node_agent` runs the steps for the local and SLURM launchers. The `version` of `launch.json` changes when its meaning changes.
+
+A launcher gives each process only these environment variables:
 
 | Variable | Value |
 | --- | --- |
 | `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. |
 | `PRL_COMPONENT` | The process's own key. |
 | `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
+| `PRL_RUN_ID` | The run's ID, the same for every process and every attempt of the run. |
+| `PRL_ADMIN_TOKEN` | The run's admin token, when `admin_token_vars` is not empty. Each process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. |
 
 Each process derives every peer address from them (`prime_rl.utils.wiring`): the router finds its engines, the orchestrator the router, every engine API server and every env worker pool replica, the trainer the orchestrator's rollout socket, and an engine its data parallel head. A process started without them runs every component on `localhost`. A `server_per_rank` engine starts one API server per data parallel rank of its node on `server.port + k`.
 

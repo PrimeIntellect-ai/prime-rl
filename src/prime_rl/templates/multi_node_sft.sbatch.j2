@@ -29,12 +29,9 @@ set -e
 
 # Paths
 export PROJECT_DIR={{ project_dir }}
-export CONFIG_DIR={{ config_dir }}
 export OUTPUT_DIR={{ output_dir }}
-export LOG_DIR={{ log_dir }}
-mkdir -p $LOG_DIR
-# A task marks its success here; every node's agent stops once every task has.
-rm -rf {{ done_dir }}
+# The attempt that prepare-attempt (below) allocates for this job.
+export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
 
 export PRL_RUN_ID={{ prl_run_id }}
 export PRL_RUN_NAME={{ run_name }}
@@ -67,9 +64,13 @@ export UV_NO_SYNC=1
 {% if admin_token_var %}
 # The run's admin token, which guards the engines' admin routes and the control APIs.
 # Generated here unless the submitting environment or .env provides one, so it is
-# never written to this script. Each node agent hands it only to the processes that use it.
-export {{ admin_token_var }}=${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}
+# never written to this script. Each process keeps only what it uses of it.
+export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}}
 {% endif %}
+
+# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
+# dir for it.
+{{ init_command }}
 
 # Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
 # processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
@@ -109,9 +110,9 @@ srun bash -s <<'CLEANUP_SH'
 CLEANUP_SH
 
 # Run the trainer and its online evals: one node agent per node starts that node's
-# processes from {{ plan_path }}. --kill-on-bad-exit=1 propagates a non-zero exit on
+# processes from $CONFIG_DIR/launch.json. --kill-on-bad-exit=1 propagates a non-zero exit on
 # any node to all other tasks. The run owner registers the Prime run around the step
 # and fails it when the step fails.
-python -m prime_rl.entrypoints.run_owner {{ entrypoint }} {{ run_config_path }} srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
+python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

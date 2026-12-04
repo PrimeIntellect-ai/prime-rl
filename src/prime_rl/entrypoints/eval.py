@@ -16,7 +16,6 @@ from pathlib import Path
 from subprocess import Popen
 from typing import Any
 
-from prime_rl.configs.blocks.process import DEFAULT_COMMON_ENV_VARS
 from prime_rl.configs.blocks.run import ControlConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
@@ -160,7 +159,7 @@ def main():
     # neither the token nor its digest, under any name the eval could read them through.
     control = config.control or ControlConfig()
     token_use = TokenUse(sends=config.client.admin_token_var, checks=control.admin_token_var)
-    pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
+    pool_env = AdminTokenUses({"eval": token_use}).strip(os.environ)
     wiring = Wiring.local(config.placement())
     processes: list[Popen] = []
     for name in env_names:

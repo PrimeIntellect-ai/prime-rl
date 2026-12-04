@@ -19,7 +19,7 @@ def test_multi_node_launchers_start_the_router_from_its_config():
     """Every multi-node template hands its nodes to the node agent, which runs ``router @ router.json``."""
     for name in ("multi_node_rl.sbatch.j2", "multi_node_sft.sbatch.j2", "inference.sbatch.j2"):
         assert '{% include "_node_agent.sh.j2" %}' in (TEMPLATES / name).read_text()
-    assert InferenceConfig(slurm={}).processes()["router"].command == ["router"]
+    assert type(InferenceConfig(slurm={}).components()["router"]).command == ["router"]
 
 
 def test_llmd_router_runs_epp_and_envoy_from_its_config(tmp_path):

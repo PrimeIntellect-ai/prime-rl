@@ -12,7 +12,7 @@ class SFTConfig(SFTTrainerSection, SupervisedConfig):
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run sft`` accepts only
     "sft" (or no mode)."""
 
-    trainer_module = "prime_rl.trainer.sft.train"
+    entrypoint = "sft"
 
     def trainer_config(self) -> SFTTrainerConfig:
         return build_component_config(SFTTrainerConfig, self, weight_broadcast=self.weight_broadcast_config())

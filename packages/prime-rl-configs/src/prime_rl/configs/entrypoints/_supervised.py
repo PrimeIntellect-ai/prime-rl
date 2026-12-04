@@ -1,5 +1,5 @@
 import warnings
-from typing import Annotated, ClassVar, TypeAlias
+from typing import Annotated, TypeAlias
 
 from pydantic import Field, model_validator
 
@@ -10,12 +10,12 @@ from prime_rl.configs.base import (
     build_component_config,
     copy_validated,
     dump_resolved_config,
+    with_run_env,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.blocks.client import reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
-from prime_rl.configs.blocks.process import Process, component_process
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
@@ -248,11 +248,19 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
 
     def components(self) -> dict[str, ComponentConfig]:
-        components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        trainer = self.trainer_config()
         online_eval = self.online_eval_config()
         if online_eval is None:
-            return components
-        components["online-eval"] = online_eval
+            return with_run_env({"trainer": trainer}, self.env_vars)
+        # The trainer opens the shared W&B run; the online evals, which drain after it exits, finish it.
+        components: dict[str, ComponentConfig] = {
+            "trainer": trainer.model_copy(
+                update={"monitors": trainer.monitors.share_wandb("trainer", "trainer", "online-eval")}
+            ),
+            "online-eval": online_eval.model_copy(
+                update={"monitors": online_eval.monitors.share_wandb("online-eval", "trainer", "online-eval")}
+            ),
+        }
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
@@ -261,7 +269,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if router is not None:
             components["router"] = router
         components.update(self.env_worker_pool_configs())
-        return components
+        return with_run_env(components, self.env_vars)
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment
@@ -273,35 +281,17 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             engine = Placement(nodes=max(deployment.num_infer_nodes, 1), gpus_per_node=deployment.gpus_per_node)
         if self.eval is None:
             return placement
-        placement["online-eval"] = Placement()
+        first = "engine" if self.inference is not None else "trainer"
+        placement["online-eval"] = Placement(colocate=first)
         if self.modelexpress_server_config() is not None:
-            placement["modelexpress-server"] = Placement()
+            placement["modelexpress-server"] = Placement(colocate="trainer")
         if self.inference is not None:
             placement["engine"] = engine
         if self.router_config() is not None:
-            placement["router"] = Placement()
+            placement["router"] = Placement(colocate=first)
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement()
+            placement[name] = Placement(colocate=first)
         return placement
-
-    trainer_module: ClassVar[str]
-    """The module torchrun runs for the trainer."""
-
-    def processes(self) -> dict[str, Process]:
-        components = self.components()
-        processes = {
-            key: component_process(key, c, self.env_vars, self.trainer_module) for key, c in components.items()
-        }
-        if "online-eval" in processes:
-            # The trainer opens the shared W&B run; the online evals, which drain after it exits, finish it.
-            for key in ("trainer", "online-eval"):
-                processes[key].env |= {
-                    "WANDB_SHARED_MODE": "1",
-                    "WANDB_SHARED_LABEL": key,
-                    "WANDB_SHARED_PRIMARY": "trainer",
-                    "WANDB_SHARED_FINISHER": "online-eval",
-                }
-        return processes
 
     @model_validator(mode="after")
     def auto_setup_online_eval(self):

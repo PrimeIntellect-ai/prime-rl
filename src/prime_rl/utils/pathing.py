@@ -75,6 +75,16 @@ def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     return resolved_config_dir, attempt_log_dir
 
 
+def config_attempt(path: Path) -> tuple[Path, Path] | None:
+    """The config and log dir of the attempt that holds the config at ``path``, when it is in a run's
+    ``configs/<attempt>/resolved``. A ``latest`` attempt resolves to the one it points at now."""
+    for resolved in path.absolute().parents:
+        if resolved.name == "resolved" and resolved.parent.parent.name == "configs":
+            attempt = resolved.parent.resolve()
+            return attempt / "resolved", get_log_dir(attempt.parent.parent) / attempt.name
+    return None
+
+
 def launcher_attempt_env(config_dir: Path, log_dir: Path) -> dict[str, str]:
     """Env that pins a launcher's child processes to its attempt (see ``prepare_attempt_dirs``)."""
     return {"PRL_ATTEMPT_CONFIG_DIR": str(config_dir), "PRL_ATTEMPT_LOG_DIR": str(log_dir)}

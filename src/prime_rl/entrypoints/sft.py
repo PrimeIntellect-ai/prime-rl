@@ -7,7 +7,7 @@ from prime_rl.utils.process import set_proc_title
 def main():
     set_proc_title("SFT")
     check_mode("sft")
-    launch(cli(SFTConfig), "sft")
+    launch(cli(SFTConfig))
 
 
 if __name__ == "__main__":

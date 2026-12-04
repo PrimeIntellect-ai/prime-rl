@@ -10,6 +10,7 @@ from threading import Event
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.process import ProcessGroup, wait_for_port
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.utils import get_free_port
 
 MODELEXPRESS_READY_TIMEOUT_S = 120
@@ -115,7 +116,9 @@ def serve_modelexpress(config: ModelExpressServerConfig) -> int:
 
 
 def main() -> None:
-    sys.exit(serve_modelexpress(cli(ModelExpressServerConfig)))
+    config = cli(ModelExpressServerConfig)
+    start_component("ModelExpressServer", config)
+    sys.exit(serve_modelexpress(config))
 
 
 if __name__ == "__main__":

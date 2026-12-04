@@ -1,5 +1,4 @@
 import os
-import resource
 import signal
 import socket
 import subprocess
@@ -16,6 +15,7 @@ from prime_rl.configs.base import copy_validated
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.wiring import Wiring
 
 EPP_GRPC_PORT = 9002
@@ -344,10 +344,9 @@ def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
 
 
 def main() -> None:
-    config = wire_router(cli(RouterConfig), Wiring.from_env())
-    # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
-    _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+    config = cli(RouterConfig)
+    start_component("Router", config)
+    config = wire_router(config, Wiring.from_env())
     if isinstance(config.router, LlmdRouterConfig):
         sys.exit(run_llmd(config))
     cmd = router_command(config)

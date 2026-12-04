@@ -22,21 +22,17 @@ from prime_rl.utils.wiring import Wiring
 def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     deployment = {"type": "disaggregated", "prefill_vllm_overrides": prefill_vllm_overrides}
     config = InferenceConfig(deployment=deployment, slurm={}, output_dir=tmp_path)
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path, tmp_path / "logs", script_path)
-    return script_path.read_text()
+    return write_slurm_script(config).read_text()
 
 
 def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Path):
     """A multi-node deployment runs ``engine @ engine.json`` on every node, also the only one, which serves it
     per rank."""
     config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 1}, slurm={}, output_dir=tmp_path)
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path, tmp_path / "logs", script_path)
-    script = script_path.read_text()
+    script = write_slurm_script(config).read_text()
     assert "python -m prime_rl.entrypoints.node_agent" in script
     assert "uv run inference" not in script
-    assert config.processes()["engine"].command == ["engine"]
+    assert type(config.components()["engine"]).command == ["engine"]
 
 
 def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput():
@@ -229,9 +225,7 @@ def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path)
     config = InferenceConfig(
         router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
     )
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path, tmp_path / "logs", script_path)
-    script = script_path.read_text()
+    script = write_slurm_script(config).read_text()
     assert "DECODE_SIDECAR_PORT" not in script
     assert "pd-sidecar --" not in script
 
