@@ -1,10 +1,10 @@
 {# Shared ModelExpress launch helper, included once per multi-node template inside the
-   srun step. Trainer rank 0's node (SLURM_PROCID == NUM_INFER_NODES) starts the job-scoped
+   srun step. The modelexpress-server node of node_map starts the job-scoped
    server of modelexpress-server.json; every node then waits until the server is reachable. #}
 {% if uses_modelexpress_server -%}
 {% if launch_modelexpress %}
 
-    if [ "$SLURM_PROCID" -eq "$NUM_INFER_NODES" ]; then
+    if [ "$SLURM_PROCID" -eq {{ node_map['modelexpress-server'][0] }} ]; then
         MX_LOG="$LOG_DIR/modelexpress-server.log"
         uv run python -m prime_rl.entrypoints.modelexpress_server @ "$CONFIG_DIR/modelexpress-server.json" \
             --log-dir "$LOG_DIR" > "$MX_LOG" 2>&1 &

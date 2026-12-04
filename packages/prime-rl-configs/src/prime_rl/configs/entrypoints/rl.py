@@ -20,6 +20,7 @@ from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.client import has_default_base_url
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
 from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
@@ -41,6 +42,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
+    env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
@@ -51,7 +53,7 @@ from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection
+from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 from prime_rl.utils.config import find_package_resource
 
 
@@ -318,11 +320,11 @@ class RLConfig(EntrypointConfig):
         return self.output_dir / self.run.dir
 
     @property
-    def env_worker_pool_replicas(self) -> int | None:
+    def env_worker_pool_replicas(self) -> int:
         """Multi-node runs start one replica of each env worker pool per inference node."""
         if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
             return self.deployment.total_infer_nodes
-        return None
+        return 1
 
     @property
     def inference_world_size(self) -> int:
@@ -419,17 +421,20 @@ class RLConfig(EntrypointConfig):
             monitors["file"] |= dump_resolved_config(self.orchestrator.monitors.file)
         return monitors
 
+    def _weight_broadcast_config(self) -> dict[str, Any]:
+        return weight_broadcast_config(
+            self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
+        )
+
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
-        # Inference servers on other nodes connect to the trainer's rendezvous.
-        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
         return build_component_config(
             TrainerConfig,
             self.trainer,
             **self._run_fields(),
             ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
-            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
+            weight_broadcast=self._weight_broadcast_config(),
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
@@ -444,36 +449,21 @@ class RLConfig(EntrypointConfig):
                     sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
                 )
             )
-        inference = self.inference
-        if inference is not None:
-            client = orchestrator.model.client
-            host = inference.server.host or "localhost"
-            # Policy-sourced algorithms keep the client default, which is the router at inference.server.port = 8000.
-            if not orchestrator.any_policy_sourced and has_default_base_url(client):
-                client.base_url = f"http://{host}:{inference.server.port}/v1"
-            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
-            # ADMIN_URLS from the sbatch.
-            if self.deployment.type == "single_node" and client.admin_base_url is None:
-                client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
-            pd = inference.deployment
-            if (
-                self.deployment.type == "multi_node"
-                and pd.type == "disaggregated"
-                and orchestrator.inference_metrics_roles is None
-            ):
-                # External-LB: one admin client per DP rank, so roles expand per rank (stride = dp_local =
-                # gpus_per_node / tp). ADMIN_URLS lists all prefill ranks, then all decode ranks, per replica.
-                stride = self.deployment.gpus_per_node // inference.vllm.tensor_parallel_size
-                roles = ["prefill"] * (pd.num_prefill_nodes * stride) + ["decode"] * (pd.num_decode_nodes * stride)
-                orchestrator.inference_metrics_roles = roles * self.deployment.num_infer_replicas
+        engines = self.engine_configs()
+        inference = (
+            InferenceEndpoints(router_port=self.inference.server.port, engines=engine_endpoints(engines))
+            if self.inference is not None
+            else None
+        )
         return build_component_config(
             OrchestratorConfig,
             orchestrator,
             **(self._run_fields() | {"monitors": self._orchestrator_monitors()}),
             ckpt=self._component_ckpt(OrchestratorCheckpointConfig, self.orchestrator.ckpt),
             output_dir=self.run_dir,
-            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
-            env_worker_pool_replicas=self.env_worker_pool_replicas,
+            weight_broadcast=self._weight_broadcast_config(),
+            inference=inference,
+            env_worker_pool_ports=env_worker_pool_ports(list(self.env_worker_pool_configs())),
         )
 
     def engine_configs(self) -> dict[str, EngineConfig]:
@@ -481,28 +471,37 @@ class RLConfig(EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return {}
-        # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-        return inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
+        # The launcher gives every engine the run's admin token, so none may serve its admin routes open. Each node
+        # of a multi-node run starts its own engine, with a server per rank.
+        return inference.engine_configs(
+            self.weight_broadcast.type, require_admin_token=True, server_per_rank=self.deployment.type == "multi_node"
+        )
 
     def router_config(self) -> RouterConfig | None:
-        """The router process's config. A multi-node launcher passes the engine URLs at start."""
+        """The router process's config."""
         inference = self.resolved_inference()
         if inference is None:
             return None
-        return inference.router_config(local=self.deployment.type == "single_node")
+        return inference.router_config(self.engine_configs())
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
         retain = self.rollout_transport.retain
         save_dir = ckpt_output_dir(self.run_dir, self.ckpt)
+        sources = {
+            env_worker_pool_key(split, source.resolved_name): (split, source)
+            for split, source in self.orchestrator.managed_env_sources
+        }
+        ports = env_worker_pool_ports(list(sources))
         return {
-            env_worker_pool_key(split, source.resolved_name): env_worker_pool_config(
+            key: env_worker_pool_config(
                 source,
                 self.orchestrator.log,
                 save_dir,
+                ports[key],
                 store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
             )
-            for split, source in self.orchestrator.managed_env_sources
+            for key, (split, source) in sources.items()
         }
 
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
@@ -554,7 +553,7 @@ class RLConfig(EntrypointConfig):
         if self.router_config() is not None:
             placement["router"] = Placement()
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(replicas=self.env_worker_pool_replicas or 1)
+            placement[name] = Placement(replicas=self.env_worker_pool_replicas)
         return placement
 
     def _resolve_run_name(self) -> None:
@@ -805,6 +804,19 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_client_port(self):
+        """An orchestrator client URL set by hand must reach the run's router."""
+        client = self.orchestrator.model.client
+        if self.inference is not None and not has_default_base_url(client):
+            port = urlparse(client.base_url).port
+            if port != self.inference.server.port:
+                raise ValueError(
+                    f"orchestrator.model.client.base_url port ({port}) does not match inference.server.port "
+                    f"({self.inference.server.port}). Remove the base_url to reach the run's router."
+                )
+        return self
+
+    @model_validator(mode="after")
     def validate_eplb(self):
         if self.inference is not None and self.inference.vllm.enable_eplb:
             raise ValueError("inference.vllm.enable_eplb is not supported with RL weight updates.")
@@ -937,15 +949,6 @@ class RLConfig(EntrypointConfig):
         compute = self.trainer.model.moe.compute
         if isinstance(compute, NVFP4MoEComputeConfig):
             validate_nvfp4_engines(compute, engines)
-        if self.deployment.type == "single_node" and self.inference is not None:
-            # The local launch serves the policy on inference.server.port; the orchestrator must send there.
-            assert isinstance(orchestrator, OrchestratorConfig)
-            client_port = urlparse(orchestrator.model.client.base_url).port
-            if client_port != self.inference.server.port:
-                raise ValueError(
-                    f"orchestrator.model.client.base_url port ({client_port}) does not match inference.server.port "
-                    f"({self.inference.server.port}). Update the base_url to use port {self.inference.server.port}."
-                )
         if isinstance(orchestrator, OrchestratorConfig) and any(e.speculative_configs for e in engines.values()):
             # Speculative verification captures replayed supports, not untruncated sampler rows.
             if any(not s.truncates_distribution() and s.logprobs for s in orchestrator.policy_samplings):

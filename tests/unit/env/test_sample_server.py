@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -17,6 +19,7 @@ from prime_rl.env.sample_server import SampleServer
 from prime_rl.env.types import SampleToScore
 from prime_rl.transports.batch.types import SampleBody
 from prime_rl.transports.payload import PayloadServer, RolloutStore, StoreWriter
+from prime_rl.utils.utils import get_free_port
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["in-memory", "rollout-store"])
@@ -74,22 +77,23 @@ def test_a_stuck_sample_server_does_not_outlive_its_pool():
             process.kill()
 
 
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 @pytest.mark.slow
 def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
-    address_file = tmp_path / "pool.address"
+    port = get_free_port()
     args = ["--env.taskset.id", "reverse-text", "--env.agent.harness.id", "null"]
-    args += [
-        "--env.agent.runtime.type",
-        "subprocess",
-        "--address-file",
-        str(address_file),
-        "--output-dir",
-        str(tmp_path),
-    ]
+    args += ["--env.agent.runtime.type", "subprocess", "--port", str(port), "--output-dir", str(tmp_path)]
     pool = subprocess.Popen([sys.executable, "-m", "prime_rl.components.env_worker_pool", *args])
     try:
         deadline = time.monotonic() + 120
-        while not address_file.exists():
+        while not port_open(port):
             assert pool.poll() is None and time.monotonic() < deadline, "the pool did not start"
             time.sleep(0.5)
         (sample_server,) = [
@@ -106,23 +110,23 @@ def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
 BUILTIN_ENV = {"taskset": {"id": "harbor"}}
 
 
-def test_the_pool_binds_its_own_address_else_the_pods(monkeypatch):
-    monkeypatch.delenv("PRL_ENV_BIND_ADDRESS", raising=False)
-    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV)) is None
-
-    monkeypatch.setenv("PRL_ENV_BIND_ADDRESS", "tcp://0.0.0.0:5000")
-    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV)) == "tcp://0.0.0.0:5000"
+def test_the_pool_binds_its_own_address_else_its_port(monkeypatch):
+    monkeypatch.delenv("PRL_HOSTS", raising=False)
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == "tcp://127.0.0.1:7400"
     assert (
         bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, serve={"address": "tcp://127.0.0.1:6000"}))
         == "tcp://127.0.0.1:6000"
     )
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0", "node-1"]}))
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == "tcp://0.0.0.0:7400"
 
 
 def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_them(monkeypatch):
-    # A pool an external orchestrator runs has no serve.address: its sample server must
-    # not fall back to loopback, which trainer ranks on other hosts can't reach.
-    monkeypatch.setenv("PRL_ENV_BIND_ADDRESS", "tcp://0.0.0.0:5000")
-    process, death_pipe, store_url, _ = start_sample_server(EnvWorkerPoolConfig(env=BUILTIN_ENV), None)
+    # A pool on a multi-node run must not serve its samples on loopback, which trainer ranks on other hosts can't
+    # reach.
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0"]}))
+    config = EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)
+    process, death_pipe, store_url, _ = start_sample_server(config, None)
     try:
         assert "127.0.0.1" not in store_url
     finally:

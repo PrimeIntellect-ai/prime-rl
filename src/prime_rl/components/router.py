@@ -12,9 +12,11 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from prime_rl.configs.base import copy_validated
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
+from prime_rl.utils.wiring import Wiring
 
 EPP_GRPC_PORT = 9002
 # Not 9003: mooncake_master serves its metrics there and can share the router's node.
@@ -329,8 +331,18 @@ def run_llmd(config: RouterConfig) -> int:
         return exited.returncode or 1
 
 
+def with_engine_urls(config: RouterConfig, wiring: Wiring) -> RouterConfig:
+    """``config`` with the URL of every API server of its ``engines``, unless it lists URLs itself."""
+    if config.worker_urls or config.prefill_urls or config.decode_urls:
+        return config
+    urls: dict[str | None, list[str]] = {None: [], "prefill": [], "decode": []}
+    for engine in config.engines:
+        urls[engine.role] += engine.urls(wiring.nodes(engine.component))
+    return copy_validated(config, worker_urls=urls[None], prefill_urls=urls["prefill"], decode_urls=urls["decode"])
+
+
 def main() -> None:
-    config = cli(RouterConfig)
+    config = with_engine_urls(cli(RouterConfig), Wiring.from_env())
     # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
     _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))

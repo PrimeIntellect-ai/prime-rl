@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 import httpx
 import verifiers.v1 as vf
@@ -33,10 +33,36 @@ from verifiers.v1.configs.client import (
     resolve_headers,
 )
 
+from prime_rl.configs.base import copy_validated
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
-from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig, has_default_base_url
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.orchestrator.inference_metrics import resolve_client_roles
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.wiring import Wiring
+
+ClientT = TypeVar("ClientT", bound=ClientConfig)
+
+
+def wire_inference_client(
+    client: ClientT, roles: list[str | None] | None, inference: InferenceEndpoints | None, wiring: Wiring
+) -> tuple[ClientT, list[str | None] | None]:
+    """``client`` and its admin URLs' P/D ``roles`` for the run's ``inference`` on the hosts of ``wiring``: a
+    default ``base_url`` points at the router, and unset admin URLs at every engine API server, which admin
+    requests reach without the router."""
+    if inference is None:
+        return client, roles
+    update: dict = {}
+    if has_default_base_url(client):
+        update["base_url"] = f"http://{wiring.host('router')}:{inference.router_port}/v1"
+    if client.admin_base_url is None:
+        servers = [
+            (url, engine.role) for engine in inference.engines for url in engine.urls(wiring.nodes(engine.component))
+        ]
+        update["admin_base_url"] = [f"{url}/v1" for url, _ in servers]
+        if roles is None and any(role is not None for _, role in servers):
+            roles = [role for _, role in servers]
+    return copy_validated(client, **update), roles
 
 
 class PrefillScorer:

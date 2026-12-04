@@ -10,7 +10,11 @@ from prime_rl.configs.blocks.client import ClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import RunConfig
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_config, env_worker_pool_key
+from prime_rl.configs.components.env_worker_pool import (
+    env_worker_pool_config,
+    env_worker_pool_key,
+    env_worker_pool_ports,
+)
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 
@@ -101,11 +105,20 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     def components(self) -> dict[str, ComponentConfig]:
         """The env worker pool of every source without ``serve.address``, keyed ``envs/eval/<source name>``. The
         eval itself runs in the entrypoint process."""
-        return {
-            env_worker_pool_key("eval", source.resolved_name): env_worker_pool_config(source, self.log, self.run_dir)
+        sources = {
+            env_worker_pool_key("eval", source.resolved_name): source
             for source in self.source
             if source.serve.address is None
+        }
+        ports = env_worker_pool_ports(list(sources))
+        return {
+            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
         }
 
     def placement(self) -> dict[str, Placement]:
         return {name: Placement() for name in self.components()}
+
+    @property
+    def env_worker_pool_ports(self) -> dict[str, int]:
+        """Port of each env worker pool that the eval starts, keyed like ``components()``."""
+        return {key: pool.port for key, pool in self.components().items()}

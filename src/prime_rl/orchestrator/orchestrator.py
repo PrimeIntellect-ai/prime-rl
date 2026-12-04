@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
-from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
@@ -65,11 +65,11 @@ from prime_rl.orchestrator.ckpt import (
     setup_ckpt_manager,
     wait_for_writer,
 )
-from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane
+from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
-from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, with_peer_addresses
+from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, env_worker_pool_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
@@ -116,6 +116,7 @@ from prime_rl.utils.pathing import (
 )
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 from prime_rl.utils.utils import clean_exit
+from prime_rl.utils.wiring import Wiring
 
 # Wall-clock budget for post-training cleanup; force-exit if graceful
 # shutdown wedges (env-worker-pool ZMQ recv, vLLM admin aclose, etc)
@@ -302,21 +303,12 @@ class Orchestrator:
             # In the background: the reap only touches earlier attempts' pools, nothing below
             # waits on it, and after a crash with many rollouts in flight it can take minutes.
             self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
+        addresses = env_worker_pool_addresses(config.env_addresses, config.env_worker_pool_ports, Wiring.from_env())
         self.train_envs = TrainEnvs(
-            config.train.source,
-            with_peer_addresses(config.env_addresses),
-            config_dir,
-            clients=self.clients,
-            renderer_config=config.renderer,
-            replicas=config.env_worker_pool_replicas,
+            config.train.source, addresses, clients=self.clients, renderer_config=config.renderer
         )
         if config.eval is not None:
-            self.eval_envs = EvalEnvs(
-                config.eval.source,
-                with_peer_addresses(config.env_addresses),
-                config_dir,
-                replicas=config.env_worker_pool_replicas,
-            )
+            self.eval_envs = EvalEnvs(config.eval.source, addresses)
 
         # Resume below may bump ``policy.version`` and the LoRA model name
         self.policy.model_name = self.clients.model_name
@@ -1638,11 +1630,18 @@ def resume_path(config: OrchestratorConfig) -> Path | None:
 
 
 @clean_exit
+def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> OrchestratorConfig:
+    """``config`` with the policy client pointed at the run's inference on the hosts of ``wiring``."""
+    client, roles = wire_inference_client(config.model.client, config.inference_metrics_roles, config.inference, wiring)
+    model = dump_resolved_config(config.model) | {"client": dump_resolved_config(client)}
+    return copy_validated(config, model=model, inference_metrics_roles=roles)
+
+
 async def run_orchestrator(config: OrchestratorConfig) -> None:
     """Top-level entrypoint. Wrapped in ``@clean_exit`` so wandb is flushed
     on exit (success or crash); keeps that out of the class.
     """
-    await Orchestrator(config).start()
+    await Orchestrator(wire_orchestrator(config, Wiring.from_env())).start()
 
 
 def main() -> None:

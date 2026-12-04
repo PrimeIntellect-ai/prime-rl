@@ -85,11 +85,10 @@ Orchestrator
 
 An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
 launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
-pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
-where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
-`PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
-source's own `serve.address` still wins, and a source with neither waits on its address file
-as under the launcher. One address per source: replicas are the launcher's.
+pool the run would start, keyed `envs/<split>/<source name>`, and `config.placement()` its
+replicas. Run `env-worker-pool @ <config>` for each replica with the wiring env of the
+[configs package](../packages/prime-rl-configs/README.md). Each pool listens on its config's
+`port`, and the orchestrator connects to that port on every host of the pool.
 
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
@@ -107,9 +106,8 @@ the replica. `[serve.scoring]` bounds those calls in flight per replica (`max_co
 and how often each is tried before its rollout fails (`attempts`).
 
 `[serve]` configures the pool's address, static/elastic worker count and per-worker episode
-concurrency. Each broker publishes its bound address under
-`configs/attempt_N/resolved/envs/<split>/<name>.address` (or `<name>.<replica>.address` for
-multiple replicas). Broker and worker logs share the source's log file.
+concurrency. Each pool listens on a fixed port of its config (7400 for the first pool, then
+counting up). Broker and worker logs share the source's log file.
 
 ## RL Trainer
 

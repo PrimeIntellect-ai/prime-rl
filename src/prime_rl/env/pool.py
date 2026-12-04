@@ -405,11 +405,9 @@ def run_env_worker_pool(
     address: str,
     config_data: dict,
     max_concurrent: int | None,
-    address_queue=None,
     worker_setup: Callable[[], None] | None = None,
 ) -> None:
-    """Run one source's pool replica: a ZMQ broker over env worker processes. Reports
-    the bound address on `address_queue` (for a spawner that passed an OS-assigned `:0`).
+    """Run one source's pool replica: a ZMQ broker over env worker processes.
 
     `config_data` is the env config as plain data (`model_dump(mode="json")`), since a
     dynamically-narrowed config type can't be pickled into spawned workers.
@@ -424,8 +422,6 @@ def run_env_worker_pool(
         worker_setup()
     try:
         broker = EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
-        if address_queue is not None:
-            address_queue.put(broker.address)
         asyncio.run(broker.run())
     except KeyboardInterrupt:
         pass

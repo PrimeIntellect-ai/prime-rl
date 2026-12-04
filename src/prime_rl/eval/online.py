@@ -17,10 +17,11 @@ import json
 import os
 
 from prime_rl import monitors
-from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
+from prime_rl.orchestrator.clients import wire_inference_client
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.config import cli
@@ -28,6 +29,7 @@ from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.utils import clean_exit
+from prime_rl.utils.wiring import Wiring
 
 # Budget for the trainer's startup broadcast: it is always coming, but only
 # after the trainer has finished loading the model.
@@ -211,9 +213,15 @@ async def run_online_eval(config: SFTOnlineEvalConfig) -> None:
         await evaluation.runner.stop()
 
 
+def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEvalConfig:
+    """``config`` with its client pointed at the run's inference on the hosts of ``wiring``."""
+    client, roles = wire_inference_client(config.client, config.inference_metrics_roles, config.inference, wiring)
+    return copy_validated(config, client=dump_resolved_config(client), inference_metrics_roles=roles)
+
+
 def main():
     set_proc_title("OnlineEvals")
-    config = cli(SFTOnlineEvalConfig)
+    config = wire_online_eval(cli(SFTOnlineEvalConfig), Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
     config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
     os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)

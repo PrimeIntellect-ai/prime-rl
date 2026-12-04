@@ -3,6 +3,7 @@ from typing import Annotated, Literal, TypeAlias
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.blocks.endpoints import EngineEndpoints
 
 # Known llm-d EPP scorer plugins (used to guard the ``scorers`` map against typos).
 KNOWN_SCORERS = frozenset(
@@ -98,14 +99,18 @@ class RouterConfig(ComponentConfig):
     port: int = Field(8000, ge=1, le=65535)
     """Client-facing port."""
 
+    engines: list[EngineEndpoints] = []
+    """The engines behind the router. The router finds their hosts in ``PRL_HOSTS`` when it starts, unless the
+    URLs below are set."""
+
     worker_urls: list[str] = []
-    """Engine URLs of a colocated deployment. A multi-node launcher passes them at start (``--worker-urls``)."""
+    """Engine URLs of a colocated deployment. Empty takes them from ``engines``."""
 
     prefill_urls: list[str] = []
-    """Prefill engine URLs of a disaggregated deployment. The launcher passes them at start (``--prefill-urls``)."""
+    """Prefill engine URLs of a disaggregated deployment. Empty takes them from ``engines``."""
 
     decode_urls: list[str] = []
-    """Decode engine URLs of a disaggregated deployment. The launcher passes them at start (``--decode-urls``)."""
+    """Decode engine URLs of a disaggregated deployment. Empty takes them from ``engines``."""
 
     intra_node_data_parallel_size: int = Field(1, ge=1)
     """Data-parallel ranks behind each URL. Only vllm-router addresses the ranks; llm-d sends to the URL."""

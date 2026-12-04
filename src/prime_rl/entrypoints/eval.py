@@ -114,6 +114,7 @@ def main():
     config = cli(EvalConfig)
     sys.argv = [sys.argv[0], *argv]
 
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
     from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
@@ -128,6 +129,7 @@ def main():
         write_config,
         write_launch_artifacts,
     )
+    from prime_rl.utils.wiring import Wiring
 
     # The run identity is stamped on every episode and inherited by the env worker pools.
     prepare_run(config)
@@ -140,9 +142,7 @@ def main():
 
     write_launch_artifacts(config_dir, "eval")
     write_config(config_dir / "eval.json", config)
-    # One env worker pool per source without an explicit `serve.address`, like the rl launcher's:
-    # `env-worker-pool @ <path>` binds an OS-assigned port and publishes it to the source's
-    # address file, where the eval picks it up.
+    # One env worker pool per source without an explicit `serve.address`, like the rl launcher's.
     component_configs = config.components()
     write_component_configs(config_dir, component_configs)
     components = [("eval", config_dir / "eval.json"), *component_config_entries(config_dir, component_configs)]
@@ -160,6 +160,7 @@ def main():
     control = config.control or ControlConfig()
     token_use = TokenUse(sends=config.client.admin_token_var, checks=control.admin_token_var)
     pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
+    wiring = Wiring.local(config.placement())
     processes: list[Popen] = []
     for name in env_names:
         logger.info(f"Starting {name} env worker pool")
@@ -169,7 +170,7 @@ def main():
             processes.append(
                 Popen(
                     env_worker_pool_command(config_dir, "eval", name),
-                    env=pool_env,
+                    env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
                     stdout=log_file_handle,
                     stderr=log_file_handle,
                 )

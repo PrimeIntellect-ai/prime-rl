@@ -4,12 +4,11 @@
     DRAM/SSD segment to that single pool; a role with cpu.num_bytes = 0 only connects to it. Any
     node can reuse prefixes cached by any other. Included by the SLURM templates inside the
     per-node body, so NO single quotes / apostrophes.
-    Requires shell vars: LOCAL_IP, INFER_NODE_RANK, OUTPUT_DIR, NUM_PREFILL_NODES and
-    NUM_DECODE_NODES under P/D (and SLURM env).
+    Requires shell vars: LOCAL_IP, INFER_NODE_RANK, OUTPUT_DIR, ENGINE (and SLURM env).
     Requires jinja vars: mooncake_offloads (role -> Mooncake offload config; role is prefill/decode
     under P/D, else all).
-    Exports PYTHONHASHSEED + MOONCAKE_CONFIG_PATH for the vLLM process. (VLLM_RPC_BASE_PATH,
-    used by the mooncake-store lookup ipc socket, is set per-rank in _launch_rank.sh.j2.) -#}
+    Exports PYTHONHASHSEED + MOONCAKE_CONFIG_PATH for the vLLM process. (The engine sets VLLM_RPC_BASE_PATH,
+    used by the mooncake-store lookup ipc socket, per API server.) -#}
 {%- set mc_disk_paths = mooncake_offloads.values() | selectattr("disk") | map(attribute="disk.path") | list %}
 {%- set mc_lease_ttl_ms = ((mooncake_offloads.values() | map(attribute="lease_ttl_s") | max) * 1000) | int %}
     # ---- Mooncake distributed store (shared pool across inference nodes) ----
@@ -30,7 +29,7 @@
 {%- endif %}
     fi
 {%- if is_disaggregated %}
-    if (( INFER_NODE_RANK % (NUM_PREFILL_NODES + NUM_DECODE_NODES) < NUM_PREFILL_NODES )); then MC_ROLE=prefill; else MC_ROLE=decode; fi
+    MC_ROLE=${ENGINE#engine-}
 {%- else %}
     MC_ROLE=all
 {%- endif %}

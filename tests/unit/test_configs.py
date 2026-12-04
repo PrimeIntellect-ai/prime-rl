@@ -45,7 +45,9 @@ from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSec
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
+from prime_rl.orchestrator.clients import wire_inference_client
 from prime_rl.utils.config import MODES, check_mode, cli
+from prime_rl.utils.wiring import Wiring
 
 # All config config classes
 CONFIG_CLASSES = [
@@ -1078,7 +1080,10 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
-    assert config.orchestrator_config().model.client.admin_base_url == ["http://localhost:8101/v1"]
+    client, _ = wire_inference_client(
+        config.orchestrator_config().model.client, None, config.orchestrator_config().inference, Wiring()
+    )
+    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
 
 def test_single_node_orchestrator_must_send_to_the_inference_server_port():
@@ -1226,13 +1231,16 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
     write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", False, "sft")
     script = script_path.read_text()
 
-    host = "$MASTER_ADDR" if launch else "mx-host"
+    host = "${HOSTNAMES[1]}" if launch else "mx-host"
     assert f'export WEIGHT_BROADCAST_HOST="{host}"' in script
     # The job starts the server from the config the launcher writes, only when it launches one.
     assert ('@ "$CONFIG_DIR/modelexpress-server.json"' in script) == launch
-    assert ("modelexpress-server" in config.components()) == launch
-    # The trainer and the online evals both reach the server through its host.
-    assert script.count("--weight-broadcast.host $WEIGHT_BROADCAST_HOST") == 2
+    # The trainer and the online evals find a job-scoped server in PRL_HOSTS, and an external one in their config.
+    assert "--weight-broadcast.host" not in script
+    components = config.components()
+    assert ("modelexpress-server" in components) == launch
+    hosts = {components["trainer"].weight_broadcast.host, components["online-eval"].weight_broadcast.host}
+    assert hosts == {None if launch else "mx-host"}
 
 
 def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
@@ -1320,7 +1328,9 @@ def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 16
-    assert config.orchestrator_config().inference_metrics_roles == ["prefill"] * 8 + ["decode"] * 8
+    orchestrator = config.orchestrator_config()
+    _, roles = wire_inference_client(orchestrator.model.client, None, orchestrator.inference, Wiring())
+    assert roles == ["prefill"] * 8 + ["decode"] * 8
 
 
 def test_ac_none_disables_ac_offloading():
@@ -1908,7 +1918,8 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
     assert components["router"]["router"]["policy"] == "consistent_hash"
     assert components["router"]["router"]["request_timeout_secs"] == 600
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
-    assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None}
+    assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None, "nic_affinity": True}
+    assert components["engine-prefill"]["server_per_rank"] and components["engine-decode"]["server_per_rank"]
     # The launcher hands each engine the run's admin token, so none may serve its admin routes open.
     assert components["engine-prefill"]["server"]["require_admin_token"]
     assert components["engine-decode"]["server"]["require_admin_token"]
@@ -2367,7 +2378,7 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs
-    from prime_rl.utils.pathing import component_config_entries, env_worker_pool_command, env_worker_pool_names
+    from prime_rl.utils.pathing import env_worker_pool_command, env_worker_pool_names
 
     config = _rl_config_with_env_sources(tmp_path)
     cfg_dir = tmp_path / "configs"
@@ -2380,15 +2391,15 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
     assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
-    # The configs listing points at every written file: one entry per component, the pools under one glob.
-    entries = component_config_entries(cfg_dir, keys)
-    assert ("envs", f"{cfg_dir}/envs/*/*.json") in entries
-    files = [path.relative_to(cfg_dir).as_posix() for _, path in entries if isinstance(path, Path)]
-    assert sorted(files) == sorted(f"{key}.json" for key in components)
-    # The pool publishes its address next to its config, which the orchestrator reads from the same attempt.
-    assert env_worker_pool_command(cfg_dir, "train", "harbor")[-2:] == [
-        "--address-file",
-        (cfg_dir / "envs" / "train" / "harbor.address").as_posix(),
+    # Each pool listens on a fixed port, which the orchestrator connects to on each of the pool's hosts.
+    assert components["envs/train/harbor"]["port"] != components["envs/eval/harbor"]["port"]
+    assert components["orchestrator"]["env_worker_pool_ports"] == {
+        key: components[key]["port"] for key in ("envs/train/harbor", "envs/eval/harbor")
+    }
+    assert env_worker_pool_command(cfg_dir, "train", "harbor") == [
+        "env-worker-pool",
+        "@",
+        (cfg_dir / "envs" / "train" / "harbor.json").as_posix(),
     ]
 
 
@@ -2415,11 +2426,13 @@ def test_env_worker_pool_config_keeps_paths_as_given_and_adds_only_what_is_set(t
     config = _rl_config_with_env_sources(tmp_path)
     source = config.orchestrator.train.source[0]
 
-    bare = env_worker_pool_config(source, config.orchestrator.log, Path("outputs/run"))
-    stored = env_worker_pool_config(source, config.orchestrator.log, Path("outputs/run"), store_dir=Path("/tmp/store"))
+    bare = env_worker_pool_config(source, config.orchestrator.log, Path("outputs/run"), 7400)
+    stored = env_worker_pool_config(
+        source, config.orchestrator.log, Path("outputs/run"), 7400, store_dir=Path("/tmp/store")
+    )
 
     assert bare.output_dir == Path("outputs/run")
-    assert bare.address_file is None and bare.store_dir is None
+    assert bare.port == 7400 and bare.store_dir is None
     assert stored.store_dir == Path("/tmp/store")
 
 
@@ -2488,7 +2501,7 @@ def test_rl_sections_keep_the_values_the_user_wrote():
     assert engine.vllm.enable_lora and engine.vllm.enable_return_routed_experts and engine.enable_return_sampling_mask
     assert (engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (8, 2)
     orchestrator = config.orchestrator_config()
-    assert orchestrator.policy_samplings[0].logprobs and orchestrator.model.client.admin_base_url
+    assert orchestrator.policy_samplings[0].logprobs and orchestrator.inference is not None
 
     reloaded = RLConfig.model_validate_json(config.model_dump_json())
     assert dump_components(reloaded) == dump_components(config)
@@ -2506,7 +2519,8 @@ def test_sft_sections_keep_the_values_the_user_wrote():
     assert not config.inference.vllm.enable_lora and config.eval.client.admin_base_url is None
     engine = config.engine_configs()["engine"]
     assert (engine.vllm.enable_lora, engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (True, 8, 2)
-    client = config.online_eval_config().client
+    online_eval = config.online_eval_config()
+    client, _ = wire_inference_client(online_eval.client, None, online_eval.inference, Wiring())
     assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
     scratch = SFTConfig.model_validate(
@@ -2653,7 +2667,7 @@ TYPED_VLLM_ARGS = {
     "moe_backend": "flashinfer_trtllm",
     "pipeline_parallel_size": 2,
     "headless": True,
-    "data_parallel_start_rank": 4,
+    "data_parallel_rank": 4,
     "data_parallel_address": "10.0.0.1",
 }
 
@@ -2712,14 +2726,14 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar"},
+            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar", "server_per_rank"},
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
         (
             OrchestratorConfig,
             OrchestratorSection,
-            {"env_worker_pool_replicas", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
+            {"inference", "env_worker_pool_ports", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
         ),
         (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),
@@ -2752,15 +2766,15 @@ def test_entrypoints_nest_no_component_configs(entrypoint):
                 todo.append(nested)
 
 
-def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
+def test_rl_nccl_rendezvous_takes_its_host_from_the_wiring():
     config = rl_config(
         deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
         inference={},
         slurm={},
         weight_broadcast={"type": "nccl"},
     )
-    assert config.trainer_config().weight_broadcast.host == "0.0.0.0"
-    assert config.orchestrator_config().weight_broadcast.host == "localhost"
+    assert "host" not in dump_resolved_config(config.trainer_config().weight_broadcast)
+    assert "host" not in dump_resolved_config(config.orchestrator_config().weight_broadcast)
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
 
 
@@ -2773,9 +2787,9 @@ def test_sft_inference_takes_its_deployment_from_the_run():
     )
     assert config.placement()["engine"].nodes == 2
     assert config.components()["router"].router.type == "llm-d"
-    assert config.components()["router"].worker_urls == []
+    assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
     local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
-    assert local.components()["router"].worker_urls == ["http://localhost:8100"]
+    assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
 
 
 def test_rl_validates_the_component_configs_it_builds():
@@ -2783,19 +2797,23 @@ def test_rl_validates_the_component_configs_it_builds():
         rl_config(rollout_transport={"retain": True})
 
 
-def test_rl_fills_env_worker_pool_replicas_per_inference_node():
-    assert rl_config().orchestrator_config().env_worker_pool_replicas is None
+def test_rl_places_an_env_worker_pool_replica_per_inference_node():
+    sources = {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}}
+    local = rl_config(orchestrator=sources, inference={})
+    assert {where.replicas for key, where in local.placement().items() if key.startswith("envs/")} == {1}
     config = rl_config(
+        orchestrator=sources,
         deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
         inference={},
         slurm={},
     )
-    assert config.orchestrator_config().env_worker_pool_replicas == 2
+    pools = {key: where for key, where in config.placement().items() if key.startswith("envs/")}
+    assert pools and {where.replicas for where in pools.values()} == {2}
 
     from prime_rl.configs.base import dump_components
 
     components = dump_components(config)
-    assert components["orchestrator"]["env_worker_pool_replicas"] == 2
+    assert components["orchestrator"]["env_worker_pool_ports"] == {key: components[key]["port"] for key in pools}
     assert components["engine"]["weight_broadcast"]["type"] == config.weight_broadcast.type
 
 
@@ -2942,8 +2960,9 @@ def test_sft_in_memory_weight_broadcast_requires_inference(transport):
 def test_every_engine_runs_behind_a_router_on_the_backend_port():
     config = InferenceConfig(server={"port": 9000})
     assert config.engine_config().server.port == 9100
-    assert config.router_config().port == 9000
-    assert config.router_config().worker_urls == ["http://localhost:9100"]
+    router = config.components()["router"]
+    assert router.port == 9000
+    assert [engine.urls(["localhost"]) for engine in router.engines] == [["http://localhost:9100"]]
     with pytest.raises(ValidationError, match="router"):
         InferenceConfig(router=None)
 

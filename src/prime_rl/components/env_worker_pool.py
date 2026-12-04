@@ -1,6 +1,5 @@
 import multiprocessing as mp
 import os
-import queue
 import shutil
 import signal
 import socket
@@ -26,6 +25,7 @@ from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import set_save_root
 from prime_rl.utils.utils import clean_exit
+from prime_rl.utils.wiring import Wiring
 
 SAMPLE_SERVER_STARTUP_TIMEOUT_S = 120
 
@@ -52,11 +52,13 @@ def setup_sample_server(log_level: str, json_logging: bool, output_dir: Path) ->
     set_save_root(output_dir)
 
 
-def bind_address(config: EnvWorkerPoolConfig) -> str | None:
-    """Where the pool listens: ``serve.address``, else ``PRL_ENV_BIND_ADDRESS``, which a pod
-    an external orchestrator runs sets so its peers can reach it; None binds loopback. The
-    broker and the sample server both bind here, so trainer ranks reach the samples too."""
-    return config.serve.address or os.environ.get("PRL_ENV_BIND_ADDRESS")
+def bind_address(config: EnvWorkerPoolConfig) -> str:
+    """Where the pool listens: ``serve.address``, else ``port`` on loopback when the whole run is on this machine
+    and on every interface otherwise. The broker and the sample server both bind there, so trainer ranks reach the
+    samples too."""
+    if config.serve.address:
+        return config.serve.address
+    return f"tcp://{'127.0.0.1' if Wiring.from_env().is_local else '0.0.0.0'}:{config.port}"
 
 
 def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> tuple[mp.Process, Connection, str, str]:
@@ -128,28 +130,15 @@ def remove_dead_stores(store_dir: Path) -> None:
             shutil.rmtree(path, ignore_errors=True)
 
 
-def publish_address(addresses: queue.SimpleQueue, path: Path) -> None:
-    """Publish the broker's bound address atomically for waiting clients."""
-    address = addresses.get()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".address.tmp")
-    tmp.write_text(address)
-    tmp.replace(path)
-
-
 @clean_exit
 def run_pool(config: EnvWorkerPoolConfig):
     run_name = os.environ.get("PRL_RUN_NAME")
     sandbox_labels = [run_name] if run_name else []
-    addresses: queue.SimpleQueue | None = None
-    if config.address_file is not None:
-        addresses = queue.SimpleQueue()
-        threading.Thread(target=publish_address, args=(addresses, config.address_file), daemon=True).start()
     with ExitStack() as stack:
         attempt_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
         if (
             attempt_dir
-            and config.address_file
+            and Wiring.from_env().component is not None
             and any(agent.runtime.type == "prime" for agent in agent_config_fields(config.env).values())
         ):
             sandbox_labels.append(stack.enter_context(register_sandbox_pool(Path(attempt_dir))))
@@ -173,8 +162,7 @@ def run_pool(config: EnvWorkerPoolConfig):
         # the broker and every env worker.
         run_env_worker_pool(
             pool=config.serve.pool,
-            address=bind_address(config) or "tcp://127.0.0.1:0",
-            address_queue=addresses,
+            address=bind_address(config),
             worker_setup=partial(
                 setup_worker,
                 config.log.level,

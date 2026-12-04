@@ -28,7 +28,7 @@ from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
     marker_exists,
-    resolve_weight_broadcast_host,
+    modelexpress_host,
 )
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.pathing import wait_for_path
@@ -53,7 +53,7 @@ class ModelExpressWeightSender(WeightSender):
         tensors.update(model.state_dict())
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
-        host = resolve_weight_broadcast_host(self.config.host)
+        host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
         wait_for_port(host, self.config.port)
@@ -158,7 +158,7 @@ class ModelExpressWeightSender(WeightSender):
 
 class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
-        host = resolve_weight_broadcast_host(self.config.host)
+        host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
         self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
         atexit.register(self._control.close)
