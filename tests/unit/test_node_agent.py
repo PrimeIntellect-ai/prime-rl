@@ -19,9 +19,8 @@ from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.entrypoints import node_agent as node_agent_module
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.node_agent import LaunchComponent, NodeAgent, local_agent, node_map
-from prime_rl.utils import startup
 from prime_rl.utils.admin_token import admin_token_digest
-from prime_rl.utils.startup import common_env, pin_attempt, scope_admin_token, start_component
+from prime_rl.utils.startup import pin_attempt, scope_admin_token
 from prime_rl.utils.wiring import Wiring
 
 REVERSE_TEXT = {"id": "reverse-text"}
@@ -366,21 +365,6 @@ def test_a_process_pins_the_attempt_its_config_is_in(tmp_path):
     environ = {}
     pin_attempt(["x", "@", str(tmp_path / "rl.toml")], environ)
     assert environ == {}
-
-
-def test_a_process_sets_its_env_defaults_under_its_config_env_vars(monkeypatch):
-    monkeypatch.setenv("OMP_NUM_THREADS", "8")
-    monkeypatch.setenv("NCCL_IB_HCA", "inherited")
-    monkeypatch.setattr(sys, "argv", ["engine"])
-    monkeypatch.delenv("NCCL_IB_GID_INDEX", raising=False)
-    host = {"NCCL_IB_HCA": "mlx5_0", "NCCL_IB_GID_INDEX": "3", "VLLM_X": "host"}
-    monkeypatch.setattr(startup, "host_env", lambda: host)
-    config = rl_config().components()["engine"].model_copy(update={"env_vars": {"UCX_TLS": "rc"}})
-    start_component("Engine", config, {"UCX_TLS": "all", "VLLM_X": "1"})
-    assert os.environ["OMP_NUM_THREADS"] == common_env()["OMP_NUM_THREADS"]
-    assert (os.environ["UCX_TLS"], os.environ["VLLM_X"]) == ("rc", "1")
-    # The node's own setting wins over what the process detects.
-    assert (os.environ["NCCL_IB_HCA"], os.environ["NCCL_IB_GID_INDEX"]) == ("inherited", "3")
 
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):

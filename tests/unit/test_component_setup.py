@@ -14,7 +14,7 @@ from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, MooncakeMasterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
-from prime_rl.utils import rdma
+from prime_rl.utils import rdma, startup
 from prime_rl.utils.startup import host_env
 from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
@@ -74,19 +74,36 @@ def test_pd_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeyp
     assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
 
 
-def test_an_engine_applies_its_node_env_under_its_config_env_vars(monkeypatch):
+def test_a_process_takes_its_env_from_its_config_then_its_launcher_then_the_defaults(monkeypatch):
+    monkeypatch.setattr(os, "environ", {"OMP_NUM_THREADS": "8", "UCX_TLS": "rc", "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": "5"})
+    monkeypatch.setattr(startup, "set_proc_title", lambda title: None)
+    monkeypatch.setattr(startup, "host_env", lambda: {"NCCL_IB_HCA": "mlx5_0", "VLLM_X": "host"})
+    config = EngineConfig(env_vars={"VLLM_HTTP_TIMEOUT_KEEP_ALIVE": "20"})
+    startup.start_component("Engine", config, {"UCX_TLS": "all", "VLLM_X": "1"}, argv=["engine"])
+    assert os.environ["OMP_NUM_THREADS"] == "8"
+    assert os.environ["UCX_TLS"] == "rc"
+    assert os.environ["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"] == "20"
+    assert (os.environ["PYTHONUNBUFFERED"], os.environ["NCCL_IB_HCA"], os.environ["VLLM_X"]) == ("1", "mlx5_0", "1")
+
+
+def test_an_engine_sets_its_node_env_where_neither_its_launcher_nor_its_env_vars_do(monkeypatch):
     monkeypatch.setattr(engine_module, "start_component", lambda *args: None)
     monkeypatch.setitem(sys.modules, "prime_rl.inference.server", types.SimpleNamespace(setup_vllm_env=lambda c: None))
     autotune = engine_module.AUTOTUNE_CACHE_VAR
     node = {"GLOO_SOCKET_IFNAME": "bond0", "UCX_NET_DEVICES": "mlx5_0:1", autotune: "/shared/engine/node_1"}
-    monkeypatch.setattr(engine_module, "node_env", lambda config, wiring, run_dir: node)
-    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "inherited")
+    monkeypatch.setattr(engine_module, "node_env", lambda config, wiring, run_dir: dict(node))
+    monkeypatch.setattr(startup, "_launcher_keys", frozenset({"GLOO_SOCKET_IFNAME", autotune}))
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth9")
     monkeypatch.setenv("UCX_NET_DEVICES", "all")
     monkeypatch.setenv(autotune, "/shared")
-    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all", autotune: "/shared"}))
-    assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("bond0", "all")
-    # The base that env_vars set still gets a dir per node, so each autotune file keeps a single writer.
+    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all"}))
+    assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("eth9", "all")
+    # The base that the launcher set still gets a dir per node, so each autotune file keeps a single writer.
     assert os.environ[autotune] == "/shared/engine/node_1"
+
+    monkeypatch.setattr(startup, "_launcher_keys", frozenset())
+    engine_module.setup_engine_process(EngineConfig())
+    assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("bond0", "mlx5_0:1")
 
 
 def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
@@ -187,7 +204,18 @@ def test_the_slurm_job_leaves_node_setup_to_the_processes(tmp_path: Path):
         assert setup not in script
 
 
-def test_a_rank_server_keeps_the_nic_its_config_sets(monkeypatch):
+@pytest.mark.parametrize(
+    ("launcher_keys", "env_vars", "nic"),
+    [
+        (set(), {}, "mlx5_0:1"),
+        ({"UCX_NET_DEVICES"}, {}, "set"),
+        (set(), {"UCX_NET_DEVICES": "set"}, "set"),
+    ],
+    ids=["detected", "launcher", "env_vars"],
+)
+def test_a_rank_server_takes_its_nearest_nic_unless_its_launcher_or_config_sets_one(
+    monkeypatch, launcher_keys: set[str], env_vars: dict[str, str], nic: str
+):
     envs = []
 
     class Exited:
@@ -199,7 +227,9 @@ def test_a_rank_server_keeps_the_nic_its_config_sets(monkeypatch):
             return 0
 
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-prefill"]
-    config = config.model_copy(update={"env_vars": {"UCX_NET_DEVICES": "mlx5_7:1"}})
+    config = config.model_copy(update={"env_vars": env_vars})
+    monkeypatch.setattr(startup, "_launcher_keys", frozenset(launcher_keys))
+    monkeypatch.setenv("UCX_NET_DEVICES", "set")
     server = engine_module.RankServer(config, [0], {})
     monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
     monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
@@ -208,7 +238,7 @@ def test_a_rank_server_keeps_the_nic_its_config_sets(monkeypatch):
     monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
     engine_module.serve_per_rank(config)
     [env] = envs
-    assert env.get("UCX_NET_DEVICES") != "mlx5_0:1"
+    assert env["UCX_NET_DEVICES"] == nic
     assert env["UCX_MAX_RMA_RAILS"] == "1"
 
 

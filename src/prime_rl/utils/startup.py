@@ -7,7 +7,7 @@ A launcher (the node agent, a Kubernetes operator) gives each process only the c
 import os
 import resource
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig
@@ -19,6 +19,9 @@ from prime_rl.utils.rdma import infiniband_hcas
 ADMIN_TOKEN_VAR = "PRL_ADMIN_TOKEN"
 """The variable a launcher passes the run's raw admin token in. Each process moves it to the variables its config
 names, and drops it."""
+
+_launcher_keys: frozenset[str] = frozenset()
+"""The env vars this process got from its launcher, recorded by ``start_component``."""
 
 
 def common_env() -> dict[str, str]:
@@ -70,16 +73,23 @@ def start_component(
 ) -> None:
     """Prepare this process to run the component of ``config``. Call it first, before torch or vLLM is imported.
 
-    ``defaults`` are the env defaults of the component's kind (``trainer_env``, ``inference_env``), over
-    ``common_env``. ``config.env_vars`` overrides both; the inherited environment loses to all of them. ``host_env``
-    only fills what the inherited environment leaves unset, since the node's launcher may know its hardware better.
+    The env takes, from weakest to strongest: prime-rl's defaults (``common_env``, ``host_env``, then ``defaults``,
+    those of the component's kind such as ``trainer_env``), the env of the launcher, and ``config.env_vars``. A
+    launcher may know the node better than prime-rl's detection, e.g. which RDMA ports a pod may use.
     """
+    global _launcher_keys
     set_proc_title(title)
-    detected = {key: value for key, value in host_env().items() if key not in os.environ}
-    os.environ.update({**common_env(), **detected, **(defaults or {}), **config.env_vars})
+    _launcher_keys = frozenset(os.environ)
+    os.environ.update(unset_defaults({**common_env(), **host_env(), **(defaults or {})}, config))
+    os.environ.update(config.env_vars)
     scope_admin_token(config.admin_token_use())
     pin_attempt(argv)
     raise_limits()
+
+
+def unset_defaults(values: Mapping[str, str], config: ComponentConfig) -> dict[str, str]:
+    """The env defaults in ``values`` that neither the launcher nor ``config.env_vars`` set."""
+    return {key: value for key, value in values.items() if key not in _launcher_keys and key not in config.env_vars}
 
 
 def scope_admin_token(use: AdminTokenUse, environ: MutableMapping[str, str] = os.environ) -> None:
