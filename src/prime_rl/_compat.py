@@ -74,7 +74,8 @@ if "TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT" not in os.environ:
 # ---------------------------------------------------------------------------
 import triton.knobs
 
-if "TRITON_PTXAS_PATH" not in os.environ:
+# Non-NVIDIA Triton builds (e.g. XPU Triton 3.9.0) have no ptxas_blackwell knob.
+if "TRITON_PTXAS_PATH" not in os.environ and hasattr(triton.knobs.nvidia, "ptxas_blackwell"):
     os.environ["TRITON_PTXAS_PATH"] = triton.knobs.nvidia.ptxas_blackwell.path
 
 # ---------------------------------------------------------------------------

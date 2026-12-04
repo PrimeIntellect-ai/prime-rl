@@ -7,7 +7,8 @@ import uvicorn
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ControlConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
+from prime_rl.configs.blocks.run import ControlConfig
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest

@@ -5,7 +5,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from prime_rl.configs.shared import ResumeConfig
+from prime_rl.configs.blocks.ckpt import ResumeConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.utils.pathing import clean_future_steps, get_ckpt_dir, resolve_latest_ckpt_step
 
 ResumeTarget = int | Literal["latest"] | None
@@ -24,6 +25,14 @@ def resolve_resume_step(
     if resume.step is not None:
         return resume.step
     return resolve_latest_ckpt_step(ckpt_dir, orchestrator_ckpt_dir)
+
+
+def resolve_online_eval_resume_step(config: SFTOnlineEvalConfig) -> int | None:
+    """The trainer step the process resumes at: ``resume_step``, else the step the trainer resumes from. The
+    trainer blocks in its startup broadcast until this process receives it, so it cannot add a checkpoint first."""
+    if config.resume_step is not None:
+        return config.resume_step
+    return resolve_resume_step(config.resume, get_ckpt_dir(config.ckpt_output_dir or config.output_dir))
 
 
 def prune_incomplete_checkpoints(ckpt_dir: Path) -> None:

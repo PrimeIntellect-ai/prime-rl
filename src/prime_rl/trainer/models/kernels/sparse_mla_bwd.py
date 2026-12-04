@@ -19,7 +19,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 
 
 @tilelang.jit(out_idx=[-1])

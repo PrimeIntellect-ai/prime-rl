@@ -44,6 +44,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
 | `uv run sft` | Supervised fine-tuning on a HF dataset. | Launches torchrun internally; never call torchrun directly. |
 | `uv run pretrain` | Pretraining from scratch on tokenized shards. | Launches torchrun internally; see [Pretraining](#pretraining). |
 | `uv run inference` | vLLM server. | Always use this entrypoint over `vllm serve` — it adds `/update_weights`, `/load_lora_adapter`, and `/init_broadcaster`. |
+| `uv run engine` | One vLLM engine without a router. | Launchers start these for multi-node and P/D ranks, from the engine part of the inference config. |
 | `uv run orchestrator` | Standalone orchestrator process. | Pair with a separately-launched inference server and one `env-worker-pool` per source. |
 | `uv run eval` | Multi-env evals against a live inference server. | One epoch per source, pinned (or adaptive) concurrency, cursor checkpoints + `--resume`, dashboard + optional platform upload; see [Eval](eval.md). |
 | `uv run env-worker-pool` | One source's worker pool replica: a broker and its env workers. | Launchers start these automatically. Use this command for standalone pools, including sources whose `serve.address` points to an externally managed pool. |
@@ -83,9 +84,8 @@ Orchestrator
 ```
 
 An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
-launcher. `dump_env_worker_pool_components(config)` (in `prime-rl-configs`) gives the
-`EnvWorkerPoolConfig` of each pool the run would start, keyed `<split>/<source name>`, without
-writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
+launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
+pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
 where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
 `PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
 source's own `serve.address` still wins, and a source with neither waits on its address file
@@ -494,7 +494,7 @@ Checkpointing is split across processes because the orchestrator and trainer can
 | Process | What's saved | Where |
 |---|---|---|
 | Trainer | FSDP-sharded model (DCP), optimizer, progress | `<run_dir>/checkpoints/step_{n}/trainer/` |
-| Orchestrator | Progress, per-env data state, and with `ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
+| Orchestrator | Progress, per-env data state, and with `orchestrator.ckpt.rollouts` the rollouts | `<run_dir>/checkpoints/step_{n}/orchestrator/` |
 | Inference | _nothing_ — re-pushed from the latest checkpoint on restart | n/a |
 | Trainer, orchestrator, inference | The model's `config.json` and `generation_config.json`, the tokenizer files and a VLM's processor files | `<run_dir>/checkpoints/step_{n}/` |
 
@@ -511,10 +511,10 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `--ckpt.async-save` (`--trainer.ckpt.async-save` also works for `rl`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 2 --ckpt.async-save
+uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
 uv run sft @ sft.toml --ckpt.interval 2 --ckpt.async-save
 ```
 
@@ -532,13 +532,13 @@ Some things to know:
 
 #### Remote Checkpoints
 
-`[ckpt.remote]` mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own (`[trainer.ckpt.remote]` also works for `rl`):
+`[ckpt.remote]` (`[trainer.ckpt.remote]` in `rl`) mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
 
 ```toml
 [ckpt]
 keep_last = 2              # disk
 
-[ckpt.remote]
+[ckpt.remote]              # [trainer.ckpt.remote] in rl
 dir = "s3://bucket/run/checkpoints"
 keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
@@ -587,10 +587,10 @@ To start a fresh schedule at a resume, set `scheduler.start_step` to the resume 
 
 #### Checkpointing rollouts
 
-By default a resumed run starts with an empty pipeline. Set `--ckpt.rollouts` to also checkpoint the train rollouts:
+By default a resumed run starts with an empty pipeline. Set `--orchestrator.ckpt.rollouts` to also checkpoint the train rollouts:
 
 ```bash
-uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
+uv run rl @ rl.toml --ckpt.interval 25 --orchestrator.ckpt.rollouts
 ```
 
 The orchestrator then saves step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
@@ -614,7 +614,7 @@ These start over:
   - A rollout in scoring, unless a rollout of its scoring is running. For example, an agentic judge runs inside the solver's scoring, in the solver's box (shared scoring) or in the grading box (isolated scoring). The judge's memory checkpoint of that box continues both: the solver scores again from the restored box, and the judge continues in it. A solver with tool server VMs has no restore point in scoring, because the judge's checkpoint holds only the box.
   - A rollout with tool server VMs that had a tool call open for the whole of the 60 seconds that its checkpoint waits.
 - A continued episode whose env program asks an agent for another task than at the save. It starts over without using a retry.
-- A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
+- A running rollout that did not take its memory checkpoint within `orchestrator.ckpt.rollouts_save_timeout` seconds (120 by default). The trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause at each checkpoint for fewer rollouts that start over. A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
 - All eval rollouts. Eval epochs are not checkpointed.
@@ -623,7 +623,7 @@ The orchestrator logs one line per checkpoint with the episode counts, the time 
 
 The memory checkpoints are sandbox snapshots, and the run that takes them owns them. The file `checkpoints/rollout_snapshots.json` records the snapshots of each checkpoint step. After each checkpoint and at a clean shutdown, the orchestrator deletes the snapshots of the steps whose directory is gone (`keep_last` and `keep_interval` remove whole step directories). At a clean shutdown it also deletes the snapshots of the steps that `keep_last` and `keep_interval` remove once the trainer has written its last checkpoint. The snapshots of a checkpoint that stays on disk stay too. If you delete a run directory by hand, delete its snapshots on the sandbox provider as well. A run that forks another run's checkpoint with `--resume.dir` never deletes the snapshots of that run.
 
-A checkpoint that has rollouts resumes without them when `ckpt.rollouts` is off: the open groups re-run whole.
+A checkpoint that has rollouts resumes without them when `orchestrator.ckpt.rollouts` is off: the open groups re-run whole.
 
 #### Changing sources on resume
 
@@ -681,7 +681,7 @@ curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/
 
 Once paused, both keep serving the API until the run is stopped, so its owner can read the committed step first.
 
-With `ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
+With `orchestrator.ckpt.rollouts`, the orchestrator saves N with its rollouts when the trainer publishes the weights of N. Send the orchestrator its request before that moment. A later request saves the state as of shipping N, without rollouts.
 
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 
@@ -725,7 +725,7 @@ Only these fields are live; every other field is frozen:
 | `eval.source[*].interval` | Changes eval cadence from the next policy update. |
 | `train.source[*].algo.length_penalty` | Changes a GRPO source's length penalty: its weights, its type, or turning it on (a config) or off (`null`). It applies to every group scored from the next step on, including groups already running, since a group is scored when its last rollout finishes. Set it per source: the group-level `train.algo` is only a default for the sources and is frozen. |
 
-Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.configs.diff`); every other field is frozen.
+Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
 
 ### Exporting Checkpoints
 
@@ -797,7 +797,7 @@ Monitors receive the run's metrics and episodes. The file monitor is on by defau
 
 The file monitor writes the run's metrics (`metrics.jsonl`) and trace stream under `<run_dir>/monitors/file/`, and feeds the local [dashboard](#dashboard). Turn it off with `--no-monitors.file`.
 
-On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
+On a large run the traces dominate what the monitor writes. `--monitors.file.trace-sample 0.1` (`--orchestrator.monitors.file.trace-sample 0.1` in `rl`, where only the orchestrator logs episodes) keeps the traces (episodes, live traces, and the orchestrator's annotations) of one train group in ten, chosen by group id so each written group is complete; metrics and eval episodes are always written. `--no-monitors.file.live` (`--no-orchestrator.monitors.file.live` in `rl`) stops the live traces: one file per in-flight trace under `traces/live/`, appended on every turn, which feed the dashboard's live view. Episodes are then written once, when they finish, and the env worker pools stream only each rollout's progress to the orchestrator, not its messages.
 
 ### Weights & Biases
 
@@ -808,7 +808,7 @@ uv run rl @ rl.toml --monitors.wandb                      # default project, ran
 uv run rl @ rl.toml --monitors.wandb.project my-proj --monitors.wandb.name run-42
 ```
 
-The trainer and orchestrator log into a **single shared W&B run**, so all metrics from both processes land in one place. Shared mode requires the W&B SDK ≥ 0.19.9 and is incompatible with `monitors.wandb.offline = true`.
+The trainer and orchestrator log into a **single shared W&B run**, so all metrics from both processes land in one place. Shared mode requires the W&B SDK ≥ 0.19.9 and a connection to the W&B server, so `rl` rejects `monitors.wandb.offline = true`.
 
 prime-rl deliberately logs a **large number of metrics** for maximum observability: every rollout metric is emitted per subset (`all`/`effective`), per statistic (`mean`/`max`/`min`/`p10`/`p90`), and per environment alongside a cross-env aggregate, so a multi-env run can emit thousands of series. To keep that navigable, every training run (RL and SFT) gets an **auto-created `overview` saved view** curating the handful of metrics that matter into `train`, `eval`, `stability`, and `performance` sections (with per-env breakdowns). The view is created once per project and adapts to the run's environments; if a later run uses a different set of environments, a new versioned view (`overview-v2`, …) is created instead of overwriting the first.
 

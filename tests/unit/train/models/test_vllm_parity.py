@@ -31,7 +31,7 @@ from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
 from vllm.plugins import load_general_plugins
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.inference.vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from prime_rl.inference.vllm.worker.weight_transfer import get_weight_model, load_weights_checkpoint_layerwise
 from prime_rl.trainer.model import forward, get_model, resolve_auto_attn
@@ -105,7 +105,7 @@ class Case:
     mismatch_kl: float
     """Mean per-token mismatch KL allowed (the trainer's `mismatch_kl` metric), at least 2x the largest measured."""
     model: dict = field(default_factory=dict)
-    """ModelConfig fields on top of the trainer defaults."""
+    """TrainerModelConfig fields on top of the trainer defaults."""
     engine: dict = field(default_factory=dict)
     """vLLM engine arguments on top of ENGINE_ARGS."""
     post_init: Callable[[torch.nn.Module], None] | None = None
@@ -344,7 +344,6 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33 never loads Laguna's mlp.experts.e_score_correction_bias, so it routes without it",
     ),
     Case(
         "minimax_m2",
@@ -362,7 +361,6 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33's layerwise reload reads __name__ of MiniMax-M2's functools.partial QK-norm weight loaders",
     ),
     Case(
         "deepseek_v4",
@@ -632,7 +630,7 @@ def randomize(model: torch.nn.Module) -> None:
 
 def build_trainer_model(model_dir: Path, case: Case) -> torch.nn.Module:
     """The trainer's model, unsharded on one GPU, with fp32 master weights."""
-    config = ModelConfig(name=model_dir.as_posix(), compile=None, ac=None, **case.model)
+    config = TrainerModelConfig(name=model_dir.as_posix(), compile=None, ac=None, **case.model)
     resolve_auto_attn(config)
     model = get_model(config, dtype=torch.float32)
     apply_model_fusions(model, config.fusions.enabled)

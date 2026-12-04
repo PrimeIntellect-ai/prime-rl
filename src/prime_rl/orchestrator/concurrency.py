@@ -59,7 +59,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from prime_rl.configs.orchestrator import ConcurrencyConfig
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.trainer_capacity import TrainerCapacity
 from prime_rl.utils.logger import get_logger

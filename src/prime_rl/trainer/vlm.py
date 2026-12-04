@@ -7,7 +7,7 @@ from io import BytesIO
 import torch.nn as nn
 from PIL import Image
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.utils.logger import get_logger
 
 
@@ -32,7 +32,7 @@ def load_image(data_url: str) -> Image.Image:
         return image.convert("RGB")
 
 
-def setup_processor(config: ModelConfig):
+def setup_processor(config: TrainerModelConfig):
     """Load an ``AutoProcessor`` for VLM models. Returns ``None`` for text-only models."""
     from transformers import AutoProcessor
 

@@ -7,7 +7,7 @@ import verifiers.v1 as vf
 from pydantic import ValidationError
 from verifiers.v1.utils.eval import plan_rollouts
 
-from prime_rl.configs.eval import EvalConfig
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.eval import resume
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import ChunkedJsonl

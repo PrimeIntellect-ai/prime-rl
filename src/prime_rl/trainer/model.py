@@ -30,14 +30,14 @@ from torch.distributed.tensor import DTensor, Shard
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import (
     MODULE_TARGET_SEPARATOR,
     ActivationCheckpointConfig,
     CompileConfig,
     FP8Config,
-    ModelConfig,
     MXFP8Config,
-    TokenizerConfig,
+    TrainerModelConfig,
 )
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
@@ -330,7 +330,7 @@ def get_expert_load_stats(tokens_per_expert: Tensor, group: dist.ProcessGroup) -
     return {name: value.item() for name, value in compute_expert_load_stats(tokens_per_expert).items()}
 
 
-def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
+def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     logger = get_logger()
     logger.debug(
         f"Loading model config (name={config.name}, attn={config.attn}, trust_remote_code={config.trust_remote_code})"
@@ -443,7 +443,7 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
     return model
 
 
-def use_resumed_model_files(model: ModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
+def use_resumed_model_files(model: TrainerModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
     """A run started from a checkpoint step directory resumes with the config.json and tokenizer of the step directory
     it resumes, which holds copies (``ModelFiles``), so the source may be gone by then. The source is recognized by its
     name, since it may no longer exist."""
@@ -454,7 +454,7 @@ def use_resumed_model_files(model: ModelConfig, tokenizer: TokenizerConfig, step
     model.name = str(step_dir)
 
 
-def check_ckpt_dir(config: ModelConfig) -> None:
+def check_ckpt_dir(config: TrainerModelConfig) -> None:
     """A checkpoint step directory supplies the architecture with its config.json."""
     if is_checkpoint_step_dir(config.name) and not (Path(config.name) / "config.json").exists():
         raise FileNotFoundError(
@@ -503,7 +503,7 @@ def _expert_shard_placement_fn(
     return placement_fn
 
 
-def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims):
     mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.reduce_dtype])
     offload_policy: OffloadPolicy = OffloadPolicy()
 
@@ -727,7 +727,7 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
         )
 
 
-def load_dcp_from_hf(model: nn.Module, config: ModelConfig):
+def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     device = "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -952,7 +952,7 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     )
 
 
-def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
+def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
     """Swap dense linear modules to the configured low-precision path.
 
     Routed-expert compute is configured independently by ``model.moe.compute``.
@@ -981,7 +981,7 @@ def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
-def configure_trainable_parameters(model: nn.Module, config: ModelConfig) -> nn.Module | None:
+def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
     """Apply LoRA and identify any vision encoder that must remain frozen."""
     frozen_vision_encoder = None
     if config.vlm is not None and config.vlm.freeze_vision_encoder:
@@ -1033,7 +1033,7 @@ def _validate_flash_attn_4_installed() -> None:
         )
 
 
-def resolve_auto_attn(config: ModelConfig) -> None:
+def resolve_auto_attn(config: TrainerModelConfig) -> None:
     """Resolve ``attn='auto'`` to a concrete flash attention implementation based on GPU architecture.
 
     FA4 on datacenter Blackwell (SM10x/SM11x, e.g. B200, B300), FA3 on Hopper (SM90), FA2
@@ -1055,7 +1055,7 @@ def resolve_auto_attn(config: ModelConfig) -> None:
 
 
 def setup_model(
-    config: ModelConfig,
+    config: TrainerModelConfig,
     parallel_dims: ParallelDims,
     loading_from_checkpoint_later: bool = False,
 ) -> nn.Module:

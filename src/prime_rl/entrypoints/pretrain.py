@@ -1,4 +1,4 @@
-from prime_rl.configs.pretrain import PretrainConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig
 from prime_rl.entrypoints.launcher import launch
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.process import set_proc_title

@@ -1,7 +1,7 @@
 import pytest
 from transformers import Qwen3Config
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
 
 
@@ -14,15 +14,15 @@ def step_dir(tmp_path):
 
 
 def test_a_checkpoint_step_dir_starts_inference_from_placeholder_weights(step_dir):
-    config = InferenceConfig(vllm={"model": str(step_dir)})
+    config = EngineConfig(vllm={"model": str(step_dir)})
     setup_model_source(config)
     assert config.vllm.load_format == "dummy"
 
-    explicit = InferenceConfig(vllm={"model": str(step_dir), "load_format": "auto"})
+    explicit = EngineConfig(vllm={"model": str(step_dir), "load_format": "auto"})
     setup_model_source(explicit)
     assert explicit.vllm.load_format == "auto"
 
-    hf = InferenceConfig(vllm={"model": "Qwen/Qwen3-0.6B"})
+    hf = EngineConfig(vllm={"model": "Qwen/Qwen3-0.6B"})
     setup_model_source(hf)
     assert getattr(hf.vllm, "load_format", None) is None
 
@@ -36,4 +36,4 @@ def test_a_checkpoint_step_dir_starts_inference_from_placeholder_weights(step_di
 )
 def test_a_checkpoint_step_dir_rejects_what_needs_hf_weights(step_dir, vllm: dict, match: str):
     with pytest.raises(ValueError, match=match):
-        setup_model_source(InferenceConfig(vllm={"model": str(step_dir), **vllm}))
+        setup_model_source(EngineConfig(vllm={"model": str(step_dir), **vllm}))

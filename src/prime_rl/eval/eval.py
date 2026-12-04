@@ -11,10 +11,10 @@ from __future__ import annotations
 import verifiers.v1 as vf
 
 from prime_rl import monitors
-from prime_rl.configs.eval import EvalConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.eval import resume
 from prime_rl.eval.runner import EvalRunner
-from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.utils import clean_exit
 

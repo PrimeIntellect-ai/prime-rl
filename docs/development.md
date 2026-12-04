@@ -114,6 +114,8 @@ To re-verify the roundtrip after a modeling-code change without re-creating the 
 uv run python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe --verify-only
 ```
 
+Architectures without an HF class (`minimax_m2`, `laguna`) run the model's code from the Hub, so they need `--trust-remote-code`.
+
 Warm up the random-weight mini model with SFT on reverse-text so KL divergence becomes meaningful in the RL phase. Loss drops from ~12 to ~2.5 — the output won't be coherent, but the distribution is non-trivial. A pre-built SFT'd checkpoint lives at [samsja/mini-glm-moe](https://huggingface.co/samsja/mini-glm-moe) if you want to skip this step:
 
 ```bash

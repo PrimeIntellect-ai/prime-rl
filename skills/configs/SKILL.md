@@ -92,6 +92,6 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Key files
 
-- `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
+- `packages/prime-rl-configs/src/prime_rl/configs/` — `entrypoints/` holds the public configs users write (`RLConfig`, `SFTConfig`, ...); `components/` holds the configs each process reads (`TrainerConfig`, `OrchestratorConfig`, `RouterConfig`, ...); `blocks/` holds the blocks that several modules use; `base.py` holds `BaseConfig` and the entrypoint/component contract. Find a field by its TOML path (`[trainer.optim]` → `components/trainer/optim.py`); the layout rules are in the package README. `utils/config.py` re-exports `cli`
 - `dev/` — debug configs and small environment runs (e.g. `examples/reverse-text/`)
 - `recipes/` — frontier-model configs, one folder per model
