@@ -607,6 +607,15 @@ class CheckpointManager:
             if self.world.local_rank == 0:
                 self.sync = self._start_sync()
 
+    def flush(self) -> None:
+        """Wait for any pending local write and for queued remote sync commands to finish."""
+        self.wait()
+        if self.remote is None:
+            return
+        self._send("flush")
+        self._receive("flushed")
+        torch.distributed.barrier(group=get_dcp_group())
+
     def close(self) -> None:
         """Wait for the pending save, then for the sync process to run its queued commands and exit."""
         self.wait()
