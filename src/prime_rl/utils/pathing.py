@@ -62,10 +62,15 @@ def create_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
 
 def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     """Reuse a launcher-pinned attempt or allocate a new one."""
+    return pinned_attempt_dirs() or create_attempt_dirs(run_dir)
+
+
+def pinned_attempt_dirs() -> tuple[Path, Path] | None:
+    """The config and log dir of the attempt this process is pinned to, if it is pinned."""
     config_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
     log_dir = os.environ.get("PRL_ATTEMPT_LOG_DIR")
     if config_dir is None and log_dir is None:
-        return create_attempt_dirs(run_dir)
+        return None
     if config_dir is None or log_dir is None:
         raise RuntimeError("PRL_ATTEMPT_CONFIG_DIR and PRL_ATTEMPT_LOG_DIR must be set together")
     resolved_config_dir = Path(config_dir)

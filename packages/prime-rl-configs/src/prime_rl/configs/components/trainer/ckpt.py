@@ -31,9 +31,10 @@ class TrainerCheckpointSection(BaseConfig):
     groups, so it has no hyperparameters to compare and logs no mismatch warning."""
 
     stop_grace_s: int = Field(3600, ge=30)
-    """Seconds the trainer may take to stop after SIGTERM. It first finishes the checkpoint it is writing, so a
-    failing or cancelled run keeps its newest checkpoint. Launchers kill it after this time; a Kubernetes launcher
-    sets ``terminationGracePeriodSeconds`` from it."""
+    """Seconds the trainer may take to stop after SIGTERM. It first finishes the checkpoint it is writing and its
+    uploads to ``remote``, so a failing or cancelled run keeps its newest checkpoint: with a remote, allow for an
+    upload. Launchers kill it after this time; a Kubernetes launcher sets ``terminationGracePeriodSeconds`` from
+    it."""
 
     async_save: bool = False
     """Write checkpoints in the background. A save copies this rank's model and optimizer state into pinned host

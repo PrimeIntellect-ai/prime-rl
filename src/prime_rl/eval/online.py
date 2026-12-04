@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
@@ -25,7 +24,7 @@ from prime_rl.orchestrator.clients import wire_inference_client
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
+from prime_rl.utils.pathing import get_all_ckpt_steps, pinned_attempt_dirs
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
@@ -221,9 +220,12 @@ def run(config: SFTOnlineEvalConfig) -> None:
     """Run the online evals of ``config`` in a process that ``start_component`` has set up."""
     config = wire_online_eval(config, Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
-    config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
-    os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)
-    os.environ["PRL_ATTEMPT_LOG_DIR"] = str(log_dir)
+    if (attempt := pinned_attempt_dirs()) is None:
+        raise RuntimeError(
+            "The online evals run in the attempt of the run they evaluate: start them from their config in the run's "
+            "configs/<attempt>/resolved, as launch.json does"
+        )
+    config_dir, _ = attempt
     (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     asyncio.run(run_online_eval(config))

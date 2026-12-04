@@ -804,8 +804,8 @@ class CheckpointManager:
             )
 
     def finish_on_sigterm(self) -> None:
-        """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write), then exit with
-        143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
+        """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write) and its uploads to
+        ``ckpt.remote``, then exit with 143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
         signal.signal(signal.SIGTERM, self._on_stop_signal)
 
     def _on_stop_signal(self, signum: int, frame: Any) -> None:
@@ -818,7 +818,12 @@ class CheckpointManager:
     def _stop(self, signum: int) -> None:
         if self.pending is not None:
             self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
-            self.wait()
+        if self.sync is not None:
+            self.logger.warning("Stopping: finishing the checkpoint uploads first")
+        try:
+            self.close()
+        except Exception as error:
+            self.logger.error(f"Stopping without a finished checkpoint: {error}")
         self.logger.warning(f"Stopping on signal {signum}")
         raise SystemExit(128 + signum)
 
