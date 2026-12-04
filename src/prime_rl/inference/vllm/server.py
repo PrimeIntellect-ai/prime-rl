@@ -108,7 +108,7 @@ async def weight_version(request: Request, uid: bool = False):
         label = await engine_client(request).get_weight_version()
     except RuntimeError:
         return {"version": None}
-    return {"version": int(label) if label.isdigit() else None}
+    return {"version": int(label) if label is not None and label.isdigit() else None}
 
 
 # A pulling DP group's first rank moves every rank of the group through these routes

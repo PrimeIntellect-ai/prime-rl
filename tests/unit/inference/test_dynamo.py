@@ -309,8 +309,8 @@ class FakeEngine:
         self.client_id = None
 
     async def post(self, path, *, json=None, **kwargs):
-        call = path if json is None else json["method"]
-        self.log.append((self.base_url.port, call, json["args"] if json else None))
+        call = json["method"] if json and "method" in json else path
+        self.log.append((self.base_url.port, call, json.get("args") if json else None))
         request = httpx.Request("POST", self.base_url.join(path))
         if call == "init_broadcaster" and self.client_id != json["args"][3]:
             self.client_id = json["args"][3]
@@ -436,14 +436,24 @@ class FakePullingEngine(FakeEngine):
         super().__init__(url, log, world_size, fail_install)
         self.installed: str | None = None
         self.mesh: str | None = None
+        self.label = "default"
 
     def restart(self):
         super().restart()
         self.installed = self.mesh = None
+        self.label = "default"
+
+    async def get(self, path, **kwargs):
+        assert path == "/weight_info"
+        return httpx.Response(
+            200, request=httpx.Request("GET", self.base_url.join(path)), json={"weight_version": self.label}
+        )
 
     async def post(self, path, *, json=None, **kwargs):
+        if path == "/update_weight_version":
+            self.label = json["new_version"]
         response = await super().post(path, json=json, **kwargs)
-        method, args = (json["method"], json["args"]) if json else (None, None)
+        method, args = (json["method"], json["args"]) if json and "method" in json else (None, None)
         results = {
             "modelexpress_can_stage_live": lambda: str(args[0] == self.mesh),
             "modelexpress_stage_status": lambda: "staged",
@@ -496,6 +506,8 @@ def test_dynamo_workers_pull_through_pullers_in_the_orchestrator():
         # Each worker installed v0 cold, in a pause of its own, with the run's model name
         assert [args[6] for _, call, args in log if call == "init_broadcaster"] == ["m@run", "m@run"]
         assert {engine.installed for engine in engines.values()} == {"uid-0"}
+        # Each worker labels the tokens it samples from then on with the step it installed
+        assert {engine.label for engine in engines.values()} == {"0"}
 
         # A worker leaves: its puller goes with it
         discovered[:] = [worker(2)]

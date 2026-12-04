@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 import uuid
@@ -183,6 +184,13 @@ async def collective_rpc(client: httpx.AsyncClient, method: str, timeout: int | 
     return results
 
 
+async def _stopped(task: asyncio.Task) -> None:
+    """Cancel a worker's puller and wait until it has stopped; how it ended no longer matters."""
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 class DynamoWorkerEngine:
     """One Dynamo worker as the ``Engines`` a weight puller moves (``prime_rl.inference.vllm.weight_pull``). Dynamo
     workers run their own API server, not prime-rl's, so the orchestrator runs their pullers: the ModelExpress worker
@@ -231,13 +239,22 @@ class DynamoWorkerEngine:
 
     async def apply(self, version_uid: str, mesh: str, step: int) -> None:
         await self._rpc("modelexpress_apply", version_uid, mesh, timeout=UPDATE_WEIGHTS_TIMEOUT_S)
+        # Label the tokens sampled from now on with the step, as an engine that pulls in process does
+        response = await self.client.post(
+            "/update_weight_version", json={"new_version": str(step)}, timeout=ADMIN_TIMEOUT_S
+        )
+        response.raise_for_status()
 
     async def resume(self) -> None:
         await _resume_engines([self.client])
 
     async def served(self) -> tuple[int | None, str | None]:
+        response = await self.client.get("/weight_info", timeout=ADMIN_TIMEOUT_S)
+        response.raise_for_status()
+        label = response.json().get("weight_version")
         uids = set(await self._rpc("modelexpress_served"))
-        return None, uids.pop() if len(uids) == 1 else None
+        version = int(label) if isinstance(label, str) and label.isdigit() else None
+        return version, uids.pop() if len(uids) == 1 else None
 
     async def draft_states(self) -> list[dict]:
         return []
@@ -657,23 +674,28 @@ class DynamoAdminPlane(AdminPlane):
                 for fingerprint in list(self._pullers):
                     puller, task = self._pullers[fingerprint]
                     if fingerprint not in bound:
-                        task.cancel()
+                        # Stop a departed worker's puller before anything else can drive the same engine
                         del self._pullers[fingerprint]
+                        await _stopped(task)
                     elif task.done():
                         task.result()
-                    elif puller.served is not None and not puller.lock.locked():
-                        _, uid = await puller.engines.served()
-                        if uid is None:
-                            get_logger().warning(f"Dynamo worker {fingerprint} serves no policy version: reinstalling")
-                            puller.served, puller.reconnect = None, True
+                    elif puller.served is not None:
+                        # Under the switch lock: an install in progress clears the version the workers report
+                        async with puller.lock:
+                            _, uid = await puller.engines.served()
+                            if uid is None:
+                                get_logger().warning(
+                                    f"Dynamo worker {fingerprint} serves no policy version: reinstalling"
+                                )
+                                puller.served, puller.reconnect = None, True
                 for fingerprint, client in bound.items():
                     if fingerprint not in self._pullers:
                         puller = WeightPuller(DynamoWorkerEngine(client), config, stop=fail)
                         self._pullers[fingerprint] = (puller, asyncio.create_task(puller.run()))
                 await asyncio.sleep(interval)
         finally:
-            for _, task in self._pullers.values():
-                task.cancel()
+            pullers, self._pullers = self._pullers, {}
+            await asyncio.gather(*(_stopped(task) for _, task in pullers.values()))
 
     async def served_versions(self) -> list[int | None]:
         """With pullers, the policy version each bound worker's puller installed last."""

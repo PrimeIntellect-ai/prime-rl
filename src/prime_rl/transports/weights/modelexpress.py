@@ -368,13 +368,15 @@ class ModelExpressPullWeightReceiver(WeightReceiver):
         """The trainer keeps its last version available until it is marked installed (``close``). Broadcast cleaning
         may have dropped the step's dir, which leaves nothing to mark."""
         step_dir = self.step_dir(step)
-        if not step_dir.exists():
-            return
         installed = step_dir / INSTALLED_MARKER
         version_marker = step_dir / VERSION_MARKER
         pending = installed.with_suffix(".pending")
-        pending.write_text(version_marker.read_text() if version_marker.exists() else "")
-        pending.replace(installed)
+        try:
+            pending.write_text(version_marker.read_text() if version_marker.exists() else "")
+            pending.replace(installed)
+        except FileNotFoundError:
+            # The trainer publishes without waiting, so its cleaning may remove the dir at any moment
+            return
 
     hold_s = 120.0
     """How long a hold lasts unless renewed: engines leave a held version on their own once its holder is gone."""
