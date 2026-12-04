@@ -133,7 +133,7 @@ A launcher runs a run in two steps, and adds no flag of its own:
 1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`. It allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
 2. On each node of each component: `<command> @ <run_dir>/configs/latest/resolved/<key>.json`. A component with `colocate` runs on the nodes of those components instead of nodes of its own.
 
-Every step shares one run dir, `<run_dir>` of the entrypoint config, on a shared file system:
+**Core assumption: one shared file system.** Every step shares one run dir, `<run_dir>` of the entrypoint config, on a file system that every node mounts. prime-rl keeps the run's state only there (configs, checkpoints, logs, markers), so every launcher must mount it on every node:
 
 - Mount it read-write at the same path in the init step and in every process. A process finds its attempt from the path of its config: `configs/latest/resolved` resolves to `configs/attempt_<n>/resolved` and `logs/attempt_<n>` (`prime_rl.utils.pathing.config_attempt`).
 - Components write their state there: checkpoints, rollouts, weight broadcasts, logs. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
