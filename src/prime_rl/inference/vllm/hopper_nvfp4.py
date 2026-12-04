@@ -29,12 +29,19 @@ def _kernels():
 
 
 def _quantize_moe_weight(weight: torch.Tensor, moe_tp_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """vLLM's ``_quantize_moe_weight_to_nvfp4`` with the sm90 quantizer: per-expert global scale 448 * 6 / amax."""
+    """vLLM's ``_quantize_moe_weight_to_nvfp4`` with the sm90 quantizer (per-expert global scale 448 * 6 / amax),
+    repacked into the expert GEMM's operand layout."""
     amax = weight_amax(weight.flatten(1), dim=-1).to(torch.float32)
     amax = amax_for_moe_weight_quant(amax, moe_tp_size).clamp_min(1e-8)
     global_scale = (6.0 * 448.0) / amax
-    packed, block_scale = _kernels().quantize_weight(weight.contiguous(), global_scale)
-    return packed, block_scale, (1.0 / global_scale).to(torch.float32)
+    kernels = _kernels()
+    codes, block_scale = kernels.repack_weight(*kernels.quantize_weight(weight.contiguous(), global_scale))
+    return codes, block_scale, (1.0 / global_scale).to(torch.float32)
+
+
+def _block_m(num_tokens: int, top_k: int, num_experts: int) -> int:
+    rows_per_expert = num_tokens * top_k / num_experts
+    return 8 if rows_per_expert <= 4 else 16 if rows_per_expert <= 12 else 32
 
 
 class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
@@ -68,8 +75,8 @@ class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             return
         w13, w2 = self.get_weights_for_quantization(layer)
         for name, weight in (("w13", w13), ("w2", w2)):
-            packed, block_scale, decode_scale = _quantize_moe_weight(weight, self.moe.tp_size)
-            replace_parameter(layer, f"{name}_weight", packed)
+            codes, block_scale, decode_scale = _quantize_moe_weight(weight, self.moe.tp_size)
+            replace_parameter(layer, f"{name}_weight", codes)
             replace_parameter(layer, f"{name}_weight_scale", block_scale)
             replace_parameter(layer, f"{name}_weight_scale_2", decode_scale)
         self.release_requantization_source_weights(layer)
@@ -86,17 +93,16 @@ class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         num_tokens, hidden = x.shape
         top_k = self.moe.experts_per_token
         topk_ids, topk_weights = kernels.route(router_logits.contiguous(), top_k)
-        rows_per_expert = num_tokens * top_k / layer.local_num_experts
-        block_m = 16 if rows_per_expert <= 16 else 32 if rows_per_expert <= 48 else 64
+        block_m = _block_m(num_tokens, top_k, layer.local_num_experts)
         sorted_ids, expert_ids, num_padded = moe_align_block_size(topk_ids, block_m, layer.local_num_experts)
         w13 = (layer.w13_weight, layer.w13_weight_scale, layer.w13_weight_scale_2)
         w2 = (layer.w2_weight, layer.w2_weight_scale, layer.w2_weight_scale_2)
         routing = (sorted_ids, expert_ids, num_padded, top_k)
 
-        intermediate = x.new_empty(num_tokens * top_k, layer.w2_weight.shape[2] * 2)
-        kernels.nvfp4_moe_gemm(kernels.quantize_act(x.contiguous()), w13, intermediate, *routing, True, True, block_m)
+        intermediate = x.new_empty(num_tokens * top_k, layer.w13_weight.shape[1] * 8)
+        kernels.moe_gemm(kernels.quantize_act(x.contiguous()), w13, intermediate, *routing, True, True, block_m)
         expert_out = x.new_empty(num_tokens * top_k, hidden)
-        kernels.nvfp4_moe_gemm(kernels.quantize_act(intermediate), w2, expert_out, *routing, False, False, block_m)
+        kernels.moe_gemm(kernels.quantize_act(intermediate), w2, expert_out, *routing, False, False, block_m)
         return kernels.moe_finalize(expert_out, topk_weights, x.new_empty(num_tokens, hidden))
 
 
