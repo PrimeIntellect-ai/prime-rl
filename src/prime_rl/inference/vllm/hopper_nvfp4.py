@@ -110,10 +110,51 @@ class HopperNvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         return kernels.moe_finalize(expert_out, topk_weights, x.new_empty(num_tokens, hidden))
 
 
+_E4M3_GEMM_MAX_ROWS = 32
+
+
+def _linear_block_m(num_rows: int, k: int) -> int:
+    """Input rows per CTA of ``mxfp8_linear`` (tuned on the Qwen3.6 dense shapes)."""
+    if num_rows <= 8 or k >= 4096:
+        return 8
+    if k <= 1024 or num_rows > 24:
+        return 16
+    return 16 if num_rows <= 16 else 24
+
+
+def _e4m3_gemm_supported(n: int, k: int) -> bool:
+    chunks = k // 64
+    return (
+        k % 64 == 0
+        and n % 16 == 0
+        and (chunks % 16 == 0 or 16 % chunks == 0)
+        and (n // 16) % (16 // min(chunks, 16)) == 0
+    )
+
+
+@torch.library.custom_op("prime_rl::hopper_mxfp8_linear", mutates_args=())
+def hopper_mxfp8_linear(
+    x: torch.Tensor, weight: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """``mxfp8(x) @ mxfp8(W)^T``: decode-sized inputs run the E4M3 GEMM on the repacked weight, larger ones the BF16
+    GEMM on the quantize-dequantized operands."""
+    kernels = _kernels()
+    if x.shape[0] <= _E4M3_GEMM_MAX_ROWS and codes.numel() > 0:
+        out = x.new_empty(x.shape[0], weight.shape[0])
+        kernels.mxfp8_linear(x, (codes, scales), out, _linear_block_m(x.shape[0], x.shape[1]))
+        return out
+    return F.linear(kernels.mxfp8_fake_quant(x), weight)
+
+
+@hopper_mxfp8_linear.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    return x.new_empty(x.shape[0], weight.shape[0])
+
+
 class HopperMxfp8OnlineLinearMethod(OnlineLinearBase):
-    """``Mxfp8OnlineLinearMethod`` on sm90: the weight is replaced by its exact MXFP8 dequantization and the input by
-    its MXFP8 quantize-dequantize, then a BF16 GEMM with FP32 accumulation. Layers FlashInfer's MXFP8 GEMM rejects on
-    Blackwell (N or K < 128) run there as Marlin W8A16, so their input stays BF16 here too."""
+    """``Mxfp8OnlineLinearMethod`` on sm90: MXFP8 x MXFP8 with exact products and FP32 accumulation. The weight is
+    kept as repacked E4M3 for decode and as its exact BF16 dequantization for larger inputs. Layers FlashInfer's MXFP8
+    GEMM rejects on Blackwell (N or K < 128) run there as Marlin W8A16, so their input stays BF16 here too."""
 
     activation_quant_key = None
 
@@ -143,16 +184,28 @@ class HopperMxfp8OnlineLinearMethod(OnlineLinearBase):
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        kernels = _kernels()
         weight = self.get_weight_for_quantization(layer).contiguous()
         layer.input_scale = None
-        replace_parameter(layer, "weight", _kernels().mxfp8_fake_quant(weight))
+        n, k = weight.shape
+        if self.quantize_input and _e4m3_gemm_supported(n, k):
+            codes, scales = kernels.repack_mxfp8_weight(*kernels.quantize_mxfp8(weight))
+        else:
+            codes, scales = weight.new_empty(0, dtype=torch.uint8), weight.new_empty(0, dtype=torch.uint8)
+        replace_parameter(layer, "weight_codes", codes)
+        replace_parameter(layer, "weight_scale", scales)
+        replace_parameter(layer, "weight", kernels.mxfp8_fake_quant(weight))
         self.release_requantization_source_weights(layer)
         layer._already_called_process_weights_after_loading = True
 
     def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        if self.quantize_input:
-            x = _kernels().mxfp8_fake_quant(x.contiguous())
-        return F.linear(x, layer.weight, bias)
+        if not self.quantize_input:
+            return F.linear(x, layer.weight, bias)
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        out = hopper_mxfp8_linear(x2, layer.weight, layer.weight_codes, layer.weight_scale)
+        if bias is not None:
+            out = out + bias
+        return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 def patch_hopper_nvfp4() -> None:
