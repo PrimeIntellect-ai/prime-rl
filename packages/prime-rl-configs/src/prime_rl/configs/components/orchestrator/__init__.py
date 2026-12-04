@@ -372,6 +372,7 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``:
     the run-level settings of ``rl`` and the wiring to the other components."""
 
+    role = "orchestrator"
     command = ["orchestrator"]
     kind = "task"
 

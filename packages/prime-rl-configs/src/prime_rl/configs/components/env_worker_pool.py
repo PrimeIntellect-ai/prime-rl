@@ -67,6 +67,7 @@ class EnvWorkerPoolConfig(ComponentConfig):
     Launchers write one config per managed train/eval source. Each replica's broker binds
     ``port`` on its host; its workers execute episodes."""
 
+    role = "env_worker_pool"
     command = ["env-worker-pool"]
     kind = "service"
 

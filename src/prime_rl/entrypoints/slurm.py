@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from prime_rl.configs.base import LAUNCH_FILE
+from prime_rl.configs.base import LAUNCH_FILE, Launch
 from prime_rl.configs.blocks.slurm import SlurmConfig
-from prime_rl.entrypoints.node_agent import Launch, node_map
+from prime_rl.entrypoints.node_agent import node_map
 from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.logger import get_logger
 

@@ -64,9 +64,15 @@ def test_a_run_on_several_nodes_needs_its_token_from_the_launcher():
     launch = Launch.model_validate(
         {
             "version": 1,
-            "admin_token_vars": ["TOKEN"],
             "init": {"command": ["true"], "config": "rl.json"},
-            "components": {},
+            "components": {
+                "engine": {
+                    "role": "engine",
+                    "command": ["engine"],
+                    "kind": "service",
+                    "admin_token": {"checks": "TOKEN"},
+                }
+            },
         }
     )
     assert admin_token(launch, {"TOKEN": "secret"}, 2) == "secret"

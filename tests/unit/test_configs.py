@@ -1129,7 +1129,10 @@ def test_rl_warns_about_servers_it_does_not_start():
 
 
 def test_rl_components_send_or_check_the_admin_token_by_their_config():
-    from prime_rl.configs.base import AdminTokenUse, dump_launch
+    from prime_rl.configs.base import AdminTokenUse, Launch, dump_launch
+
+    def launch(config) -> Launch:
+        return Launch.model_validate_json(dump_launch(config)["launch.json"])
 
     config = RLConfig.model_validate(
         {
@@ -1144,12 +1147,12 @@ def test_rl_components_send_or_check_the_admin_token_by_their_config():
     assert uses["engine"] == uses["trainer"] == AdminTokenUse(checks=token)
     assert uses["orchestrator"] == AdminTokenUse(sends=token, checks=token)
     assert uses["router"] == AdminTokenUse()
-    assert json.loads(dump_launch(config)["launch.json"])["admin_token_vars"] == [token]
+    assert {key: component.admin_token for key, component in launch(config).components.items()} == uses
     # An orchestrator that only sends the token still keeps it from the other processes of its run.
     sends_only = rl_config(inference=None)
-    assert json.loads(dump_launch(sends_only)["launch.json"])["admin_token_vars"] == [token]
+    assert launch(sends_only).admin_token_vars == [token]
     # A standalone server checks only a token that its own environment sets.
-    assert json.loads(dump_launch(InferenceConfig())["launch.json"])["admin_token_vars"] == []
+    assert launch(InferenceConfig()).admin_token_vars == []
 
 
 def test_sft_components_send_or_check_the_admin_token_by_their_config():

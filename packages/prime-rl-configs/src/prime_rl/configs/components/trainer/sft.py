@@ -56,6 +56,7 @@ class SFTTrainerSection(SupervisedTrainerSection):
 class SFTTrainerConfig(SFTTrainerSection, ComponentConfig):
     """Config of the SFT trainer process. The ``sft`` launcher builds it from the top-level trainer fields."""
 
+    role = "trainer"
     command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.sft.train"]
     kind = "task"
 

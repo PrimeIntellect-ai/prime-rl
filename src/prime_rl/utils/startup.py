@@ -1,13 +1,14 @@
 """The startup every component process does for itself, so a launcher only runs ``<command> @ <config JSON>``.
 
 A launcher (the node agent, a Kubernetes operator) gives each process only the contract env: the wiring
-(``prime_rl.utils.wiring``), ``PRL_RUN_ID`` and, when the run has one, the raw admin token in ``PRL_ADMIN_TOKEN``.
+(``prime_rl.utils.wiring``), ``PRL_RUN_ID`` and, when the run has one, the admin token: raw in ``PRL_ADMIN_TOKEN`` to a
+process that sends it, else its digest in ``PRL_ADMIN_TOKEN_SHA256`` to one that checks it.
 """
 
 import os
 import resource
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig
@@ -17,8 +18,14 @@ from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.rdma import infiniband_hcas
 
 ADMIN_TOKEN_VAR = "PRL_ADMIN_TOKEN"
-"""The variable a launcher passes the run's raw admin token in. Each process moves it to the variables its config
-names, and drops it."""
+"""The variable a launcher passes the run's raw admin token in, to a process that sends it. Each process moves it to
+the variables its config names, and drops it."""
+
+ADMIN_TOKEN_DIGEST_VAR = "PRL_ADMIN_TOKEN_SHA256"
+"""The variable a launcher passes the SHA-256 digest of the run's admin token in, to a process that only checks it."""
+
+_launcher_keys: frozenset[str] = frozenset()
+"""The env vars this process got from its launcher, recorded by ``start_component``."""
 
 
 def common_env() -> dict[str, str]:
@@ -70,28 +77,39 @@ def start_component(
 ) -> None:
     """Prepare this process to run the component of ``config``. Call it first, before torch or vLLM is imported.
 
-    ``defaults`` are the env defaults of the component's kind (``trainer_env``, ``inference_env``), over
-    ``common_env``. ``config.env_vars`` overrides both; the inherited environment loses to all of them. ``host_env``
-    only fills what the inherited environment leaves unset, since the node's launcher may know its hardware better.
+    The env takes, from weakest to strongest: prime-rl's defaults (``common_env``, ``host_env``, then ``defaults``,
+    those of the component's kind such as ``trainer_env``), the env of the launcher, and ``config.env_vars``. A
+    launcher may know the node better than prime-rl's detection, e.g. which RDMA ports a pod may use.
     """
+    global _launcher_keys
     set_proc_title(title)
-    detected = {key: value for key, value in host_env().items() if key not in os.environ}
-    os.environ.update({**common_env(), **detected, **(defaults or {}), **config.env_vars})
+    _launcher_keys = frozenset(os.environ)
+    os.environ.update(unset_defaults({**common_env(), **host_env(), **(defaults or {})}, config))
+    os.environ.update(config.env_vars)
     scope_admin_token(config.admin_token_use())
     pin_attempt(argv)
     raise_limits()
 
 
+def unset_defaults(values: Mapping[str, str], config: ComponentConfig) -> dict[str, str]:
+    """The env defaults in ``values`` that neither the launcher nor ``config.env_vars`` set."""
+    return {key: value for key, value in values.items() if key not in _launcher_keys and key not in config.env_vars}
+
+
 def scope_admin_token(use: AdminTokenUse, environ: MutableMapping[str, str] = os.environ) -> None:
-    """Move the raw token from ``PRL_ADMIN_TOKEN`` to where ``use`` reads it: the token where the process sends it,
-    its SHA-256 digest where the process checks it, so holding what it checks against does not let it make calls."""
+    """Move the token from ``PRL_ADMIN_TOKEN``, or its digest from ``PRL_ADMIN_TOKEN_SHA256``, to where ``use`` reads
+    it: the token where the process sends it, the digest where it checks it, so holding what it checks against does
+    not let it make calls."""
     token = environ.pop(ADMIN_TOKEN_VAR, None)
-    if token is None:
+    digest = environ.pop(ADMIN_TOKEN_DIGEST_VAR, None)
+    if token is not None:
+        digest = admin_token_digest(token)
+    if digest is None:
         return
     if use.checks is not None:
-        environ[digest_var(use.checks)] = admin_token_digest(token)
+        environ[digest_var(use.checks)] = digest
         environ.pop(use.checks, None)
-    if use.sends is not None:
+    if use.sends is not None and token is not None:
         environ[use.sends] = token
 
 

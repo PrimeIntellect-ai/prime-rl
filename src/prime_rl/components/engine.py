@@ -26,7 +26,7 @@ from prime_rl.utils.process import (
     wait_for_port,
 )
 from prime_rl.utils.rdma import rdma_net_devices
-from prime_rl.utils.startup import inference_env, start_component
+from prime_rl.utils.startup import inference_env, start_component, unset_defaults
 from prime_rl.utils.wiring import Wiring, interface_of
 
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
@@ -126,7 +126,7 @@ def serve_per_rank(config: EngineConfig) -> int:
             config_path.write_text(server.config.model_dump_json())
             env = {**os.environ, **server.env, "VLLM_RPC_BASE_PATH": str(rpc_dir)}
             if config.pd_kv_transfer is not None and config.pd_kv_transfer.nic_affinity and len(server.gpus) == 1:
-                env |= {key: value for key, value in nic_env(server.gpus[0]).items() if key not in config.env_vars}
+                env |= unset_defaults(nic_env(server.gpus[0]), config)
             logger.info(f"Starting server on port {server.config.server.port} with GPUs {server.gpus}")
             cmd = [sys.executable, "-m", "prime_rl.components.engine", RANK_SERVER, "@", str(config_path)]
             # Its own process group, so a teardown also reaches the engine cores of a server that died first.
@@ -177,10 +177,11 @@ def setup_engine_process(config: EngineConfig) -> None:
     start_component("Engine", config, inference_env())
     run_dir = attempt_run_dir()
     node = node_env(config, Wiring.from_env(), run_dir)
-    # env_vars win over the detected NICs. An autotune dir that env_vars set is only the base of the node's dir.
-    os.environ.update(
-        {key: value for key, value in node.items() if key == AUTOTUNE_CACHE_VAR or key not in config.env_vars}
-    )
+    # An autotune dir that the launcher or env_vars set is only the base of the node's dir.
+    autotune = node.pop(AUTOTUNE_CACHE_VAR, None)
+    os.environ.update(unset_defaults(node, config))
+    if autotune is not None:
+        os.environ[AUTOTUNE_CACHE_VAR] = autotune
     if config.pd_kv_transfer is not None and run_dir is not None:
         link_nvshmem(run_dir)
     setup_vllm_env(config)

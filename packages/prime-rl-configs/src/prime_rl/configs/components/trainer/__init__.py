@@ -65,6 +65,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
     run-level settings of ``rl`` and the wiring to the other components."""
 
+    role = "trainer"
     command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"]
     kind = "task"
 
