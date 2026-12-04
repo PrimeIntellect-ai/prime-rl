@@ -74,6 +74,8 @@ class ServingSection(EngineSection):
         line once it knows the hosts."""
         host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
         worker_host = "localhost" if host == "0.0.0.0" else host
+        if ":" in worker_host and not worker_host.startswith("["):
+            worker_host = f"[{worker_host}]"
         return RouterConfig(
             router=self.router,
             host=host,
