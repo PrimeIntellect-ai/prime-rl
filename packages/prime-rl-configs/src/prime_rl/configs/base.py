@@ -65,9 +65,9 @@ class Placement(BaseConfig):
     gpus_per_node: int = Field(0, ge=0)
     """GPUs per node. 0 runs the component on CPU only."""
 
-    colocate: str | None = None
-    """Run on the nodes of this component instead of nodes of its own. Its node ``i`` (replica-major) is node
-    ``colocate_node + i`` of the other component, wrapping around."""
+    colocate: list[str] = []
+    """Run on the nodes of these components, in this order, instead of nodes of its own. Its node ``i``
+    (replica-major) is node ``colocate_node + i`` of theirs, wrapping around."""
 
     colocate_node: int = 0
     """The node of ``colocate`` that the component's first node shares. Negative counts from its last node."""

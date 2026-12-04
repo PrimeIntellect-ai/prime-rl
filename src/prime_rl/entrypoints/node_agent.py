@@ -15,6 +15,7 @@ Each process does its own startup (``prime_rl.utils.startup``), so the agent set
 """
 
 import argparse
+import json
 import os
 import secrets
 import shutil
@@ -35,7 +36,7 @@ from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import config_attempt
 from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
 from prime_rl.utils.startup import ADMIN_TOKEN_VAR
-from prime_rl.utils.wiring import LOCALHOST, Wiring
+from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
 
 DONE_DIR = "done"
 
@@ -75,7 +76,7 @@ def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[
     if num_nodes == 1:
         return {key: [0] * (where.replicas * where.nodes) for key, where in components.items()}
     own = sorted(
-        (key for key, where in components.items() if where.colocate is None),
+        (key for key, where in components.items() if not where.colocate),
         key=lambda key: components[key].kind != "service",
     )
     nodes: dict[str, list[int]] = {}
@@ -87,8 +88,8 @@ def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[
     if next_node != num_nodes:
         raise ValueError(f"The run needs {next_node} nodes, but has {num_nodes}")
     for key, where in components.items():
-        if where.colocate is not None:
-            target = nodes[where.colocate]
+        if where.colocate:
+            target = [node for other in where.colocate for node in nodes[other]]
             count = where.replicas * where.nodes
             nodes[key] = [target[(where.colocate_node + index) % len(target)] for index in range(count)]
     return nodes
@@ -140,7 +141,11 @@ class NodeAgent:
         self.done_dir = self.config_dir.parent / DONE_DIR
         self.node = node
         self.node_map = node_map(self.launch.components, len(hosts))
-        self.wiring = Wiring({key: [hosts[index] for index in nodes] for key, nodes in self.node_map.items()})
+        # The launcher's PRL_HOSTS may name components that the run talks to but does not start: an external
+        # orchestrator of a trainer-only run.
+        external = json.loads(environ.get(HOSTS_VAR) or "{}")
+        own = {key: [hosts[index] for index in nodes] for key, nodes in self.node_map.items()}
+        self.wiring = Wiring({**external, **own})
         self.ckpt_dir = ckpt_dir
         self.grace_period = grace_period
         token = admin_token(self.launch, environ)
@@ -268,14 +273,17 @@ class NodeAgent:
         def on_signal(signum, frame):
             raise SystemExit(128 + signum)
 
-        signal.signal(signal.SIGTERM, on_signal)
+        self.previous_handler = signal.signal(signal.SIGTERM, on_signal)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None and self.exit_code is None:
             self.exit_code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
             get_logger().warning(f"Stopping every process ({exc_type.__name__})")
-        self.stop()
+        try:
+            self.stop()
+        finally:
+            signal.signal(signal.SIGTERM, self.previous_handler)
 
 
 @contextmanager

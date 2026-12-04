@@ -129,6 +129,13 @@ def test_each_process_gets_only_the_contract_env_and_its_gpus(tmp_path, monkeypa
         assert json.loads(values["PRL_HOSTS"])[key] == ["localhost"]
 
 
+def test_a_run_reaches_the_components_it_does_not_start_at_the_hosts_its_launcher_names(tmp_path):
+    path = launch(tmp_path, {"trainer": python("pass")}) / LAUNCH_FILE
+    environ = {"PRL_HOSTS": json.dumps({"orchestrator": ["orch"], "trainer": ["stale"]})}
+    agent = NodeAgent(path, 0, ["n0"], environ)
+    assert agent.wiring.hosts == {"orchestrator": ["orch"], "trainer": ["n0"]}
+
+
 def test_a_run_whose_processes_check_the_token_gets_a_fresh_one(tmp_path):
     agent = NodeAgent(launch(tmp_path, {"trainer": python("pass")}, ["TOKEN"]) / LAUNCH_FILE, 0, ["n0"], {})
     assert len(agent.base_env["PRL_ADMIN_TOKEN"]) > 20
@@ -148,10 +155,10 @@ def test_services_take_the_first_nodes_and_colocated_components_share_them():
         key: LaunchComponent.model_validate({"command": ["x"], **fields})
         for key, fields in {
             "trainer": {"kind": "task", "nodes": 2},
-            "orchestrator": {"kind": "task", "colocate": "engine", "colocate_node": -1},
+            "orchestrator": {"kind": "task", "colocate": ["engine"], "colocate_node": -1},
             "engine": {"kind": "service", "replicas": 3},
-            "router": {"kind": "service", "colocate": "engine"},
-            "envs/train/x": {"kind": "service", "replicas": 4, "colocate": "engine"},
+            "router": {"kind": "service", "colocate": ["engine"]},
+            "envs/train/x": {"kind": "service", "replicas": 4, "colocate": ["engine"]},
         }.items()
     }
     assert node_map(components, 5) == {
@@ -266,6 +273,21 @@ def test_rl_puts_the_orchestrator_on_the_last_engine_node_on_request():
     assert (nodes["engine"], nodes["trainer"], nodes["orchestrator"], nodes["router"]) == ([0, 1], [2], [1], [0])
 
 
+def test_rl_runs_an_env_pool_replica_on_every_engine_node_of_each_pd_role():
+    config = rl_config(
+        inference={"deployment": {"type": "disaggregated"}},
+        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
+        slurm={},
+    )
+    components = {
+        key: LaunchComponent.model_validate(value)
+        for key, value in json.loads(dump_launch(config)[LAUNCH_FILE])["components"].items()
+    }
+    nodes = node_map(components, 3)
+    assert (nodes["engine-prefill"], nodes["engine-decode"]) == ([0], [1])
+    assert nodes["envs/train/reverse-text"] == [0, 1]
+
+
 def test_rl_components_carry_their_launch_settings():
     config = rl_config(
         env_vars={"RUN": "1"},
@@ -363,3 +385,13 @@ def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwi
     multi = torchrun_command("m", args, [0, 8], wiring, 8, tmp_path)
     assert {"--nnodes=2", "--node-rank=1", "--rdzv-endpoint=n2:29500", "--rdzv-id=run-1"} <= set(multi)
     assert "--local-ranks-filter=0,8" in multi
+
+
+def test_an_agent_restores_the_sigterm_handler_of_its_launcher(tmp_path):
+    import signal
+
+    before = signal.getsignal(signal.SIGTERM)
+    with local_agent(launch(tmp_path, {"trainer": python("pass")}), {"PATH": os.environ["PATH"]}) as agent:
+        assert signal.getsignal(signal.SIGTERM) is not before
+        assert agent.wait() == 0
+    assert signal.getsignal(signal.SIGTERM) is before

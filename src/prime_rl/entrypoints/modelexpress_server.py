@@ -70,28 +70,6 @@ def start_modelexpress(processes: ProcessGroup, port: int, log_dir: Path, base_e
     wait_for_port("127.0.0.1", port, processes, "modelexpress", MODELEXPRESS_READY_TIMEOUT_S)
 
 
-def launch_modelexpress_server(
-    processes: ProcessGroup, config_path: Path, port: int, log_dir: Path, env: dict[str, str]
-) -> None:
-    """Start the ModelExpress server of ``config_path`` as its own process, with its state under ``log_dir``, and
-    wait until it listens on ``port``."""
-    processes.start(
-        "modelexpress-server",
-        [
-            sys.executable,
-            "-m",
-            "prime_rl.entrypoints.modelexpress_server",
-            "@",
-            config_path.as_posix(),
-            "--log-dir",
-            log_dir.as_posix(),
-        ],
-        env=env,
-        log_path=log_dir / "modelexpress-server.log",
-    )
-    wait_for_port("127.0.0.1", port, processes, "modelexpress-server", MODELEXPRESS_READY_TIMEOUT_S)
-
-
 def serve_modelexpress(config: ModelExpressServerConfig) -> int:
     """Run Valkey + modelexpress-server in the foreground; exit 0 on SIGTERM, 1 if either dies."""
     shutdown = Event()

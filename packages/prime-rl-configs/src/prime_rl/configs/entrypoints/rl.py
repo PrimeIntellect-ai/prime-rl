@@ -556,7 +556,7 @@ class RLConfig(EntrypointConfig):
         else:
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
         if self.modelexpress_server_config() is not None:
-            placement["modelexpress-server"] = Placement(colocate="trainer")
+            placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if deployment.type == "multi_node" and deployment.infer_nodes_per_replica == 0:
             return placement
         if self.inference is None:
@@ -569,14 +569,16 @@ class RLConfig(EntrypointConfig):
             )
         first_engine = next(iter(engines), "trainer")
         if engines and getattr(deployment, "orchestrator_on_inference", False):
-            placement["orchestrator"] = Placement(colocate=list(engines)[-1], colocate_node=-1)
+            placement["orchestrator"] = Placement(colocate=[list(engines)[-1]], colocate_node=-1)
         else:
-            placement["orchestrator"] = Placement(colocate="trainer")
+            placement["orchestrator"] = Placement(colocate=["trainer"])
         placement.update(engines)
         if self.router_config() is not None:
-            placement["router"] = Placement(colocate=first_engine)
+            placement["router"] = Placement(colocate=[first_engine])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(replicas=self.env_worker_pool_replicas, colocate=first_engine)
+            placement[name] = Placement(
+                replicas=self.env_worker_pool_replicas, colocate=list(engines) or [first_engine]
+            )
         return placement
 
     def _resolve_run_name(self) -> None:

@@ -282,15 +282,15 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.eval is None:
             return placement
         first = "engine" if self.inference is not None else "trainer"
-        placement["online-eval"] = Placement(colocate=first)
+        placement["online-eval"] = Placement(colocate=[first])
         if self.modelexpress_server_config() is not None:
-            placement["modelexpress-server"] = Placement(colocate="trainer")
+            placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if self.inference is not None:
             placement["engine"] = engine
         if self.router_config() is not None:
-            placement["router"] = Placement(colocate=first)
+            placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(colocate=first)
+            placement[name] = Placement(colocate=[first])
         return placement
 
     @model_validator(mode="after")

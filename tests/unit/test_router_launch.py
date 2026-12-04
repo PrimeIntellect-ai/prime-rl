@@ -173,3 +173,8 @@ def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine()
     config = RouterConfig(host="127.0.0.1", worker_urls=["http://127.0.0.1:8100"])
     assert wire_router(config, Wiring()).host == "127.0.0.1"
     assert wire_router(config, Wiring({"router": ["n0"], "orchestrator": ["n1"]}, "router", 0)).host == "0.0.0.0"
+
+
+def test_the_router_of_an_inference_deployment_gets_its_env_vars():
+    config = InferenceConfig(env_vars={"HTTPS_PROXY": "http://proxy"})
+    assert config.components()["router"].env_vars == {"HTTPS_PROXY": "http://proxy"}
