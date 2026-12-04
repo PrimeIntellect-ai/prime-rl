@@ -51,6 +51,7 @@ trainer = "prime_rl.components.trainer:main"
 orchestrator = "prime_rl.components.orchestrator:main"
 eval = "prime_rl.entrypoints.eval:main"
 env-worker-pool = "prime_rl.components.env_worker_pool:main"
+prepare-attempt = "prime_rl.entrypoints.attempt:main"
 dashboard = "prime_rl.entrypoints.dashboard:main"
 
 [project.entry-points."vllm.general_plugins"]

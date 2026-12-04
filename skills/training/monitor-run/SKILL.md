@@ -86,12 +86,13 @@ Verify liveness with `curl -sf <url>/api/runs` and hand the researcher the `url`
 ├── orchestrator.log           # orchestrator stdout
 ├── eval.log                   # SFT online-eval process (also the `uv run eval` process — see the `eval` skill)
 ├── inference.log              # vLLM stdout
+├── router.log                 # the router in front of the engines
 ├── trainer/
 │   ├── node_*.log             # per-node (multi-node only)
 │   └── torchrun/              # per-rank stdout/stderr
 ├── inference/
 │   ├── node_*.log             # per-node (multi-node only)
-│   └── router.log             # the single global router (multi-node only; single-node logs it in inference.log)
+│   └── {prefill,decode}.log   # per-role engines (disaggregated only)
 └── envs/{train,eval}/{env_name}.log    # one log file per env
 ```
 

@@ -1,6 +1,7 @@
+import json
 import os
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, ClassVar, Literal, NamedTuple, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_config import BaseConfig
@@ -23,9 +24,32 @@ def dump_resolved_config(config: BaseModel) -> dict:
     return config.model_dump(mode="json")
 
 
+class AdminTokenUse(NamedTuple):
+    """How a component uses the run's admin token, by the variable it reads the token through."""
+
+    sends: str | None = None
+    """It calls guarded routes with the token in ``$<sends>``."""
+
+    checks: str | None = None
+    """It checks requests against the token in ``$<checks>``."""
+
+
 class ComponentConfig(BaseConfig):
     """Config of a component process (trainer, orchestrator, router, ...): resolved by an entrypoint, or by an
     external launcher such as a Kubernetes operator, and read by one process."""
+
+    command: ClassVar[list[str]]
+    """How a launcher starts the component: ``<command> @ <path of its JSON>``."""
+
+    kind: ClassVar[Literal["task", "service"]]
+    """A task ends the run: the run succeeds when every task exits 0 on its first node. A service serves the
+    tasks: the launcher stops it when the run ends, and a service that exits before then fails the run."""
+
+    env_vars: dict[str, str] = {}
+    """Environment variables the process sets for itself at startup, over its defaults."""
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse()
 
 
 class Placement(BaseConfig):
@@ -41,9 +65,19 @@ class Placement(BaseConfig):
     gpus_per_node: int = Field(0, ge=0)
     """GPUs per node. 0 runs the component on CPU only."""
 
+    colocate: list[str] = []
+    """Run on the nodes of these components, in this order, instead of nodes of its own. Its node ``i``
+    (replica-major) is node ``colocate_node + i`` of theirs, wrapping around."""
+
+    colocate_node: int = 0
+    """The node of ``colocate`` that the component's first node shares. Negative counts from its last node."""
+
 
 class EntrypointConfig(BaseConfig):
     """Config of a public entrypoint (``uv run rl``, ``sft``, ...): written by users in TOML and on the CLI."""
+
+    entrypoint: ClassVar[str]
+    """The entrypoint's command (``rl``, ``sft``, ...)."""
 
     def components(self) -> dict[str, ComponentConfig]:
         """The config of every component process the entrypoint launches, keyed by the stem of the JSON file
@@ -53,6 +87,14 @@ class EntrypointConfig(BaseConfig):
     def placement(self) -> dict[str, Placement]:
         """Where each component of ``components()`` runs, under the same keys."""
         return {}
+
+
+def with_run_env(components: dict[str, ComponentConfig], env_vars: dict[str, str]) -> dict[str, ComponentConfig]:
+    """``components`` with ``env_vars`` under each one's own ``env_vars``."""
+    return {
+        key: component.model_copy(update={"env_vars": {**env_vars, **component.env_vars}})
+        for key, component in components.items()
+    }
 
 
 def copy_validated(config: ModelT, **update: Any) -> ModelT:
@@ -91,3 +133,40 @@ def dump_components(config: "EntrypointConfig") -> dict[str, dict]:
     distribution, like the local launchers.
     """
     return {name: dump_resolved_config(component) for name, component in config.components().items()}
+
+
+LAUNCH_VERSION = 1
+LAUNCH_FILE = "launch.json"
+
+
+def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
+    """Every file a launcher needs to start the run of ``config``, by path.
+
+    - ``launch.json``: how to start each component (see ``ComponentConfig.command`` and ``kind``) and where
+      (``Placement``), the admin-token variables, and the init step to run once before them.
+    - ``<key>.json``: the config of each component of ``config.components()``.
+    - ``<entrypoint>.json``: the resolved entrypoint config, which the init step reads.
+
+    Pure: an external launcher calls it from the CPU-only configs distribution and ships the files as they are.
+    """
+    name = config.entrypoint
+    components = config.components()
+    placement = config.placement()
+    uses = [component.admin_token_use() for component in components.values()]
+    token_vars = dict.fromkeys(var for use in uses for var in use if var is not None)
+    launch = {
+        "version": LAUNCH_VERSION,
+        "admin_token_vars": list(token_vars),
+        "init": {"command": ["prepare-attempt", name], "config": f"{name}.json"},
+        "components": {
+            key: {"command": type(component).command, "kind": type(component).kind, **placement[key].model_dump()}
+            for key, component in components.items()
+        },
+    }
+    files = {LAUNCH_FILE: json.dumps(launch, indent=2), f"{name}.json": _dump_json(config)}
+    files.update({f"{key}.json": _dump_json(component) for key, component in components.items()})
+    return files
+
+
+def _dump_json(config: BaseModel) -> str:
+    return json.dumps(dump_resolved_config(config), indent=2)

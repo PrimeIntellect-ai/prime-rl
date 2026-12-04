@@ -67,6 +67,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     Launchers write one config per managed train/eval source. Each replica's broker binds
     ``port`` on its host; its workers execute episodes."""
 
+    command = ["env-worker-pool"]
+    kind = "service"
+
     env: SerializeAsAny[vf.EnvConfig] = vf.SingleAgentEnvConfig()
     """The environment — which env, its seed taskset, each agent, its knobs. Narrowed to the selected env's config class by the env id, else the taskset id."""
 

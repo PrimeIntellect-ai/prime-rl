@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig, resolve_client_roles
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
@@ -84,6 +84,14 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     process watches the broadcasts directory, moves the inference server onto each broadcast,
     and runs the due sources against the updated weights. The launcher fills the fields below
     from the resolved SFT config."""
+
+    command = ["python", "-m", "prime_rl.components.online_eval"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(
+            sends=self.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
+        )
 
     model: str | None = None
     """Name the inference server serves the model under. The name stays fixed across

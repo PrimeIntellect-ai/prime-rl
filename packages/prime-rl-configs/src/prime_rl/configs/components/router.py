@@ -90,6 +90,9 @@ RouterBackendConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, 
 class RouterConfig(ComponentConfig):
     """Config of the router process: a vllm-router, or an llm-d EPP and Envoy, fronting the engines."""
 
+    command = ["router"]
+    kind = "service"
+
     router: RouterBackendConfig = VllmRouterConfig()
     """Router backend and its settings."""
 

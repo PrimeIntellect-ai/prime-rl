@@ -48,20 +48,13 @@ class WandbMonitor(Monitor):
 
         # WANDB_MODE=disabled/offline takes precedence over shared mode — shared mode
         # requires a server connection and can't work offline.
-        shared_mode = os.environ.get("WANDB_SHARED_MODE") == "1" and os.environ.get("WANDB_MODE") not in (
-            "disabled",
-            "offline",
-        )
+        shared = self.config.shared
+        shared_mode = shared is not None and os.environ.get("WANDB_MODE") not in ("disabled", "offline")
         if shared_mode:
-            # W&B's native run-id var, set by the launcher to $PRL_RUN_ID.
-            run_id = os.environ.get("WANDB_RUN_ID")
-            label = os.environ.get("WANDB_SHARED_LABEL")
-            primary_label = os.environ.get("WANDB_SHARED_PRIMARY", "orchestrator")
-            primary = label == primary_label
-            # The primary creates the run; the finisher writes its final state. They can
-            # differ when the run's creator is not its last-alive writer (e.g. the SFT
-            # trainer creates the run, the evals process outlives it and finalizes).
-            finisher = label == os.environ.get("WANDB_SHARED_FINISHER", primary_label)
+            run_id = os.environ.get("PRL_RUN_ID")
+            label = shared.label
+            primary = label == shared.primary
+            finisher = label == shared.finisher
             settings = wandb.Settings(
                 mode="shared",
                 x_label=label,

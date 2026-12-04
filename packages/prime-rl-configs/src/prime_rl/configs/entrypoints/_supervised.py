@@ -10,6 +10,7 @@ from prime_rl.configs.base import (
     build_component_config,
     copy_validated,
     dump_resolved_config,
+    with_run_env,
 )
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.blocks.client import reject_derived_endpoints
@@ -247,11 +248,19 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
 
     def components(self) -> dict[str, ComponentConfig]:
-        components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        trainer = self.trainer_config()
         online_eval = self.online_eval_config()
         if online_eval is None:
-            return components
-        components["online-eval"] = online_eval
+            return with_run_env({"trainer": trainer}, self.env_vars)
+        # The trainer opens the shared W&B run; the online evals, which drain after it exits, finish it.
+        components: dict[str, ComponentConfig] = {
+            "trainer": trainer.model_copy(
+                update={"monitors": trainer.monitors.share_wandb("trainer", "trainer", "online-eval")}
+            ),
+            "online-eval": online_eval.model_copy(
+                update={"monitors": online_eval.monitors.share_wandb("online-eval", "trainer", "online-eval")}
+            ),
+        }
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
@@ -260,7 +269,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if router is not None:
             components["router"] = router
         components.update(self.env_worker_pool_configs())
-        return components
+        return with_run_env(components, self.env_vars)
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment
@@ -272,15 +281,16 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             engine = Placement(nodes=max(deployment.num_infer_nodes, 1), gpus_per_node=deployment.gpus_per_node)
         if self.eval is None:
             return placement
-        placement["online-eval"] = Placement()
+        first = "engine" if self.inference is not None else "trainer"
+        placement["online-eval"] = Placement(colocate=[first])
         if self.modelexpress_server_config() is not None:
-            placement["modelexpress-server"] = Placement()
+            placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if self.inference is not None:
             placement["engine"] = engine
         if self.router_config() is not None:
-            placement["router"] = Placement()
+            placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement()
+            placement[name] = Placement(colocate=[first])
         return placement
 
     @model_validator(mode="after")

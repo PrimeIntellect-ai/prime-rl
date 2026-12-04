@@ -754,7 +754,7 @@ Each launch writes its command, input TOML, and resolved JSON files to
 
 ### Log Files
 
-The launcher tees every process's stdout/stderr into `<run_dir>/logs/attempt_<n>/` — every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. The full layout (single-node runs skip the `node_*.log` and `router.log` files — there the router logs into `inference.log`):
+The launcher writes every process's stdout/stderr into `<run_dir>/logs/attempt_<n>/`. Every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. A component that runs on several nodes logs to `<name>/node_<rank>.log`, and `<name>.log` links to its node 0. The full layout:
 
 ```
 <run_dir>/logs/latest/     # symlink -> attempt_<n>, one per launch
@@ -762,12 +762,14 @@ The launcher tees every process's stdout/stderr into `<run_dir>/logs/attempt_<n>
 ├── orchestrator.log             # single instance, single file
 ├── eval.log                     # `uv run eval` process, or the SFT online-eval process
 ├── inference.log                # symlink → inference/node_0.log on multi-node
+├── router.log                   # the router in front of the engines
+├── modelexpress.log             # the job's ModelExpress server, if the run starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
 ├── inference/
 │   ├── node_*.log               # per-node inference stdout (multi-node only)
-│   └── router.log               # the single global router (multi-node only)
+│   └── {prefill,decode}.log     # per-role engines of a disaggregated deployment
 └── envs/{train,eval}/<env_name>.log # source's worker pool (broker + worker processes)
 ```
 
@@ -776,9 +778,8 @@ Env logs are the first place to look for env-side errors (most user code lives t
 Live tailing from a single point (works on the head node for multi-node runs over a shared filesystem):
 
 ```bash
-tail -F <run_dir>/logs/latest/{trainer,orchestrator,eval,inference}.log
+tail -F <run_dir>/logs/latest/{trainer,orchestrator,eval,inference,router}.log
 tail -F <run_dir>/logs/latest/trainer/node_*.log   # multi-node only
-tail -F <run_dir>/logs/latest/inference/router.log # multi-node only
 ```
 
 ### Dashboard

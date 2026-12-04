@@ -1,0 +1,108 @@
+"""The startup every component process does for itself, so a launcher only runs ``<command> @ <config JSON>``.
+
+A launcher (the node agent, a Kubernetes operator) gives each process only the contract env: the wiring
+(``prime_rl.utils.wiring``), ``PRL_RUN_ID`` and, when the run has one, the raw admin token in ``PRL_ADMIN_TOKEN``.
+"""
+
+import os
+import resource
+import sys
+from collections.abc import MutableMapping
+from pathlib import Path
+
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig
+from prime_rl.utils.admin_token import admin_token_digest, digest_var
+from prime_rl.utils.pathing import config_attempt, launcher_attempt_env
+from prime_rl.utils.process import set_proc_title
+
+ADMIN_TOKEN_VAR = "PRL_ADMIN_TOKEN"
+"""The variable a launcher passes the run's raw admin token in. Each process moves it to the variables its config
+names, and drops it."""
+
+
+def common_env() -> dict[str, str]:
+    return {
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "PYTHONUNBUFFERED": "1",
+        "OMP_NUM_THREADS": "1",
+        "GIT_LFS_SKIP_SMUDGE": "1",
+        # Processes sharing ~/.triton on a shared FS hang or crash. Per-user because /tmp is shared by all users.
+        "TRITON_CACHE_DIR": f"/tmp/triton-{os.getuid()}",
+    }
+
+
+def trainer_env() -> dict[str, str]:
+    return {
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        # NCCL flight recorder: on a collective timeout every rank dumps its last 2000 collectives
+        # to /tmp/nccl_trace_<uid>_rank_<rank> (read with `torchfrtrace`), showing which rank hung where.
+        "TORCH_FR_BUFFER_SIZE": "2000",
+        "TORCH_NCCL_DUMP_ON_TIMEOUT": "1",
+        "TORCH_FR_DUMP_TEMP_FILE": f"/tmp/nccl_trace_{os.getuid()}_rank_",
+    }
+
+
+def inference_env() -> dict[str, str]:
+    return {
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+        "VLLM_ENGINE_READY_TIMEOUT_S": "4200",
+        "UCX_TLS": "all",
+        # vLLM's AOT compile cache and FlashInfer's JIT cache default to $HOME; a partial cache shared across
+        # nodes makes TP ranks load different compiled artifacts and hang.
+        "VLLM_CACHE_ROOT": f"/tmp/.vllm-cache-{os.getuid()}",
+        "FLASHINFER_WORKSPACE_BASE": f"/tmp/.flashinfer-cache-{os.getuid()}",
+        # vLLM's API server closes idle connections after 5 s, but the router keeps them pooled far longer and
+        # reuses ones the server is closing, failing requests with "error sending request".
+        "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": "3600",
+    }
+
+
+def start_component(
+    title: str, config: ComponentConfig, defaults: dict[str, str] | None = None, argv: list[str] = sys.argv
+) -> None:
+    """Prepare this process to run the component of ``config``. Call it first, before torch or vLLM is imported.
+
+    ``defaults`` are the env defaults of the component's kind (``trainer_env``, ``inference_env``), over
+    ``common_env``. ``config.env_vars`` overrides both; the inherited environment loses to all of them.
+    """
+    set_proc_title(title)
+    os.environ.update({**common_env(), **(defaults or {}), **config.env_vars})
+    scope_admin_token(config.admin_token_use())
+    pin_attempt(argv)
+    raise_limits()
+
+
+def scope_admin_token(use: AdminTokenUse, environ: MutableMapping[str, str] = os.environ) -> None:
+    """Move the raw token from ``PRL_ADMIN_TOKEN`` to where ``use`` reads it: the token where the process sends it,
+    its SHA-256 digest where the process checks it, so holding what it checks against does not let it make calls."""
+    token = environ.pop(ADMIN_TOKEN_VAR, None)
+    if token is None:
+        return
+    if use.checks is not None:
+        environ[digest_var(use.checks)] = admin_token_digest(token)
+        environ.pop(use.checks, None)
+    if use.sends is not None:
+        environ[use.sends] = token
+
+
+def pin_attempt(argv: list[str], environ: MutableMapping[str, str] = os.environ) -> None:
+    """Pin the process to the launch attempt its config is in, when the config is in a run's
+    ``configs/<attempt>/resolved``: set ``PRL_ATTEMPT_CONFIG_DIR`` and ``PRL_ATTEMPT_LOG_DIR`` (see
+    ``prime_rl.utils.pathing.prepare_attempt_dirs``). A launcher passes ``configs/latest``, which this resolves once,
+    so a later attempt does not move a running process."""
+    if "@" not in argv[:-1] or "PRL_ATTEMPT_CONFIG_DIR" in environ:
+        return
+    if attempt := config_attempt(Path(argv[argv.index("@") + 1])):
+        environ.update(launcher_attempt_env(*attempt))
+
+
+def raise_limits() -> None:
+    """Raise the soft open-file and locked-memory limits to the hard ones: the router and the engines hold a socket
+    per in-flight request (a 1024 soft limit runs out at ~500), and NIXL/RDMA pins host memory."""
+    for limit in (resource.RLIMIT_NOFILE, resource.RLIMIT_MEMLOCK):
+        _, hard = resource.getrlimit(limit)
+        try:
+            resource.setrlimit(limit, (hard, hard))
+        except (ValueError, OSError):
+            pass
