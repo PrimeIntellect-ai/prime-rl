@@ -306,7 +306,11 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     def components(self) -> dict[str, ComponentConfig]:
-        return {**self.engine_configs(self.weight_broadcast), "router": self.router_config()}
+        # On several nodes each DP rank is its own server: the launcher has the first rank of each DP group pull for
+        # its group, and every other server serves what that rank installs
+        single_node = self.deployment.type == "single_node"
+        weight_broadcast = self.weight_broadcast.model_copy(update={"pull": self.weight_broadcast.pull and single_node})
+        return {**self.engine_configs(weight_broadcast), "router": self.router_config()}
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment

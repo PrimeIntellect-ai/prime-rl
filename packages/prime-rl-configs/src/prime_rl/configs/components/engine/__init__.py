@@ -7,6 +7,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.base import BaseConfig, ComponentConfig
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
+from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastSection, WeightBroadcastSection
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
 from prime_rl.configs.components.engine.kv_cache import (
     HiSparseConfig,
@@ -61,6 +62,26 @@ class EngineWeightBroadcastConfig(BaseConfig):
                 "Engines pull their weights only from ModelExpress (weight_broadcast.type = 'modelexpress')"
             )
         return self
+
+
+def engine_weight_broadcast(section: WeightBroadcastSection | None, single_node: bool) -> EngineWeightBroadcastConfig:
+    """The weight transport every engine of a launch receives. Engines that pull also get the ModelExpress server, the
+    name the trainer publishes under and the staging settings. On several nodes the launcher marks the first rank of
+    each DP group as the one that pulls, with the ModelExpress host it resolves at runtime."""
+    if section is None:
+        return EngineWeightBroadcastConfig()
+    if not isinstance(section, ModelExpressWeightBroadcastSection) or not section.pull:
+        return EngineWeightBroadcastConfig(type=section.type)
+    return EngineWeightBroadcastConfig(
+        type="modelexpress",
+        pull=single_node,
+        model_name=section.model_name,
+        host=section.host,
+        port=section.port,
+        staging_buffer_bytes=section.staging_buffer_bytes,
+        staging_buffers_count=section.staging_buffers_count,
+        timeout=section.timeout,
+    )
 
 
 class EngineSection(BaseConfig):

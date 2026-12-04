@@ -816,6 +816,9 @@ def train(config: TrainerConfig):
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
+        # So must engines that read the published version from the live weights
+        if weight_sender is not None:
+            weight_sender.before_weights_change()
 
         # Update the model parameters
         optimizer.step()

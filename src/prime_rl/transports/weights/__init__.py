@@ -41,6 +41,8 @@ def setup_weight_sender(
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.modelexpress import ModelExpressWeightSender
 
+        # Engines that pull follow the versions of a run-scoped name (``weight_broadcast.model_name``)
+        model_name = config.model_name or model_name
         if model_name is None:
             raise ValueError("modelexpress requires model_name")
         return ModelExpressWeightSender(output_dir, config, model_name=model_name)

@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -26,6 +26,9 @@ from prime_rl.orchestrator.clients import (
     setup_admin_clients,
 )
 from prime_rl.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from prime_rl.inference.vllm.weight_pull import PullConfig, WeightPuller
 
 
 class DynamoWorker(BaseModel):
@@ -162,6 +165,87 @@ async def discover_dynamo_workers(
     return parse_dynamo_workers(payload, model_name, expected_admin_host=base_url.host)
 
 
+async def collective_rpc(client: httpx.AsyncClient, method: str, timeout: int | float, args: list[object]) -> list:
+    """Call a worker-extension method on every rank a Dynamo worker reaches (vLLM's ``/collective_rpc``): one result
+    per rank."""
+    operation_timeout = max(1.0, float(timeout))
+    async with asyncio.timeout(operation_timeout + 15.0):
+        response = await client.post(
+            "/collective_rpc",
+            timeout=httpx.Timeout(connect=10.0, read=operation_timeout, write=10.0, pool=10.0),
+            json={"method": method, "timeout": operation_timeout, "args": args, "kwargs": {}},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list) or not results:
+        raise ValueError(f"Dynamo worker returned an invalid collective RPC response to {method}")
+    return results
+
+
+class DynamoWorkerEngine:
+    """One Dynamo worker as the ``Engines`` a weight puller moves (``prime_rl.inference.vllm.weight_pull``). Dynamo
+    workers run their own API server, not prime-rl's, so the orchestrator runs their pullers: the ModelExpress worker
+    extension is reached through ``/collective_rpc``, and the engine through ``/pause`` and ``/resume``."""
+
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+
+    async def _rpc(self, method: str, *args, timeout: float = ADMIN_TIMEOUT_S) -> list:
+        return await collective_rpc(self.client, method, timeout, list(args))
+
+    async def ready(self) -> None:
+        pass
+
+    async def init(self, payload: dict) -> None:
+        await self._rpc(
+            "init_broadcaster",
+            payload["host"],
+            payload["port"],
+            payload["timeout"],
+            payload["session_id"],
+            payload["staging_buffer_bytes"],
+            payload["staging_buffers_count"],
+            payload["model_name"],
+            timeout=max(ADMIN_TIMEOUT_S, payload["timeout"]),
+        )
+
+    async def can_stage_live(self, mesh: str) -> bool:
+        # vLLM's Python route passes results on as strings
+        return all(result in (True, "True") for result in await self._rpc("modelexpress_can_stage_live", mesh))
+
+    async def stage(self, version_uid: str, live: bool) -> None:
+        await self._rpc("modelexpress_stage", version_uid, live, timeout=UPDATE_WEIGHTS_TIMEOUT_S)
+        if not live:
+            return
+        while "staging" in (statuses := await self._rpc("modelexpress_stage_status")):
+            await asyncio.sleep(0.05)
+        if failed := [status for status in statuses if status != "staged"]:
+            raise RuntimeError(f"{len(failed)} of {len(statuses)} workers did not stage {version_uid}: {failed[0]}")
+
+    async def discard(self) -> None:
+        await self._rpc("modelexpress_discard", timeout=UPDATE_WEIGHTS_TIMEOUT_S)
+
+    async def pause(self) -> None:
+        await _pause_engines([self.client], step=0)
+
+    async def apply(self, version_uid: str, mesh: str, step: int) -> None:
+        await self._rpc("modelexpress_apply", version_uid, mesh, timeout=UPDATE_WEIGHTS_TIMEOUT_S)
+
+    async def resume(self) -> None:
+        await _resume_engines([self.client])
+
+    async def served(self) -> tuple[int | None, str | None]:
+        uids = set(await self._rpc("modelexpress_served"))
+        return None, uids.pop() if len(uids) == 1 else None
+
+    async def draft_states(self) -> list[dict]:
+        return []
+
+    async def load_draft(self, weight_dir: str) -> None:
+        raise RuntimeError("Dynamo workers do not take draft swaps")
+
+
 @dataclass(frozen=True)
 class _ModelExpressSession:
     host: str
@@ -212,6 +296,8 @@ class DynamoAdminPlane(AdminPlane):
         self._nccl_initialization_state: Literal["uninitialized", "initializing", "ready", "terminal"] = "uninitialized"
         self._modelexpress: _ModelExpressSession | None = None
         self._mutation_lock = asyncio.Lock()
+        # With engines that pull their weights, each bound worker's puller and its task (``run_pullers``)
+        self._pullers: dict[tuple[int, str], tuple[WeightPuller, asyncio.Task]] = {}
 
     def _require_uninitialized_nccl(self) -> None:
         if self._nccl_initialization_state != "uninitialized":
@@ -367,18 +453,8 @@ class DynamoAdminPlane(AdminPlane):
         timeout: int | float,
         args: list[object],
     ) -> None:
-        operation_timeout = max(1.0, float(timeout))
-        async with asyncio.timeout(operation_timeout + 15.0):
-            response = await client.post(
-                "/collective_rpc",
-                timeout=httpx.Timeout(connect=10.0, read=operation_timeout, write=10.0, pool=10.0),
-                json={"method": method, "timeout": operation_timeout, "args": args, "kwargs": {}},
-            )
-            response.raise_for_status()
-            payload = response.json()
-        # One result per rank the worker reached.
-        results = payload.get("results") if isinstance(payload, dict) else None
-        if not isinstance(results, list) or not results or any(result is not None for result in results):
+        results = await collective_rpc(client, method, timeout, args)
+        if any(result is not None for result in results):
             raise ValueError("Dynamo worker returned an invalid collective RPC response")
 
     async def update_weights(
@@ -561,6 +637,53 @@ class DynamoAdminPlane(AdminPlane):
             resume_times = await _resume_engines(clients)
             self.update_times = {"pause": pause_times, "transfer": results, "resume": resume_times}
         get_logger().info(f"Installed policy v{step} on {len(clients)} Dynamo worker(s) through ModelExpress")
+
+    async def run_pullers(self, config: PullConfig, interval: float = 5.0) -> None:
+        """Engines that pull their weights: run a weight puller for every worker Dynamo reports, through its admin
+        routes, since Dynamo workers do not run prime-rl's server. Workers that join get one, those that leave
+        lose theirs, and one whose engine restarted (it serves no installed version) installs the newest version
+        afresh. A puller that fails for good fails this task, and with it the run."""
+        from prime_rl.inference.vllm.weight_pull import WeightPuller
+
+        async def fail(reason: str) -> None:
+            raise RuntimeError(reason)
+
+        try:
+            while True:
+                async with self._mutation_lock:
+                    deadline = time.monotonic() + self._timeout
+                    await self._bind(await self._discover_until(deadline), deadline)
+                    bound = dict(zip(map(worker_fingerprint, self._workers), self.clients, strict=True))
+                for fingerprint in list(self._pullers):
+                    puller, task = self._pullers[fingerprint]
+                    if fingerprint not in bound:
+                        task.cancel()
+                        del self._pullers[fingerprint]
+                    elif task.done():
+                        task.result()
+                    elif puller.served is not None and not puller.lock.locked():
+                        _, uid = await puller.engines.served()
+                        if uid is None:
+                            get_logger().warning(f"Dynamo worker {fingerprint} serves no policy version: reinstalling")
+                            puller.served, puller.reconnect = None, True
+                for fingerprint, client in bound.items():
+                    if fingerprint not in self._pullers:
+                        puller = WeightPuller(DynamoWorkerEngine(client), config, stop=fail)
+                        self._pullers[fingerprint] = (puller, asyncio.create_task(puller.run()))
+                await asyncio.sleep(interval)
+        finally:
+            for _, task in self._pullers.values():
+                task.cancel()
+
+    async def served_versions(self) -> list[int | None]:
+        """With pullers, the policy version each bound worker's puller installed last."""
+        if not self._pullers:
+            return await super().served_versions()
+        served = []
+        for worker in self._workers:
+            puller = self._pullers.get(worker_fingerprint(worker), (None, None))[0]
+            served.append(puller.served.version_number if puller is not None and puller.served is not None else None)
+        return served
 
     async def aclose(self) -> None:
         unique_clients = {id(client): client for client in [*self._frontend_clients, *self.clients]}

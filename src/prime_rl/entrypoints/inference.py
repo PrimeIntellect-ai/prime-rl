@@ -67,6 +67,7 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
         mooncake_offloads=mooncake_offloads(config),
         inference_env_vars={**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars},
         is_multi_node=config.deployment.type == "multi_node",
+        weight_pull=config.weight_broadcast.pull,
     )
 
     is_multi_node = template_vars["is_multi_node"]

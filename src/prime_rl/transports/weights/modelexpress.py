@@ -32,7 +32,7 @@ from prime_rl.transports.weights.base import (
     resolve_weight_broadcast_host,
 )
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
-from prime_rl.utils.pathing import wait_for_path
+from prime_rl.utils.pathing import get_all_ckpt_steps, wait_for_path
 from prime_rl.utils.process import wait_for_port
 from prime_rl.utils.weights import get_chunked_conversion_ops
 
@@ -174,6 +174,14 @@ class ModelExpressWeightSender(WeightSender):
         self._tensors.clear()
         dist.barrier()
 
+    def before_weights_change(self) -> None:
+        """With ``IN_PLACE`` staging, engines read the version straight from the live weights, so it must not be
+        readable once the optimizer step starts changing them: retire it, waiting only for reads still in flight.
+        Engines that have not started reading it take the next version."""
+        if self.config.pull and self.config.staging_mode == "IN_PLACE" and self._published is not None:
+            self._retire(self._published[1])
+            self._published = None
+
     def _publish_for_pull(self, step: int, step_dir: Path) -> None:
         """Retire the version published last, waiting only for reads of it still in flight, then publish v{step}
         from the host copy it frees. No engine install is awaited."""
@@ -295,6 +303,25 @@ class ModelExpressPullWeightReceiver(WeightReceiver):
 
     engines_pull = True
     poll_interval = 0.1
+    _pullers: asyncio.Task | None = None
+    """Dynamo workers run no prime-rl server: their pullers run here (``DynamoAdminPlane.run_pullers``)."""
+
+    async def initialize(self) -> None:
+        from prime_rl.inference.dynamo import DynamoAdminPlane
+
+        if not isinstance(self.admin_plane, DynamoAdminPlane):
+            return
+        from prime_rl.inference.vllm.weight_pull import PullConfig
+
+        config = PullConfig(
+            host=resolve_weight_broadcast_host(self.config.host),
+            port=self.config.port,
+            model_name=self.config.model_name or self.model_name,
+            staging_buffer_bytes=self.config.staging_buffer_bytes,
+            staging_buffers_count=self.config.staging_buffers_count,
+            timeout=self.config.timeout,
+        )
+        self._pullers = asyncio.create_task(self.admin_plane.run_pullers(config), name="dynamo-weight-pullers")
 
     def serves(self, version: int | None, step: int) -> bool:
         """Whether an engine serving ``version`` serves v{step} or a newer version of this trainer. A trainer that
@@ -304,11 +331,29 @@ class ModelExpressPullWeightReceiver(WeightReceiver):
             return False
         return version == step or marker_exists(self.step_dir(version) / FINISHED_MARKER)
 
+    async def sync_startup(self, step: int, timeout: float) -> None:
+        """Rendezvous with the trainer's startup broadcast of v{step}. The trainer does not wait for a consumer of
+        it, so a consumer that starts late, such as SFT's online evals, may find a newer version published, and
+        broadcast cleaning may have dropped v{step}: any version from v{step} on will do."""
+
+        async def published() -> None:
+            while not any(
+                candidate >= step and self.is_published(candidate)
+                for candidate in get_all_ckpt_steps(self.broadcast_dir)
+            ):
+                await asyncio.sleep(self.poll_interval)
+
+        await asyncio.wait_for(published(), timeout=timeout)
+        await self.receive(step)
+
     async def receive(self, step: int) -> None:
         start = last_log = time.monotonic()
         while True:
+            if self._pullers is not None and self._pullers.done():
+                # A puller that failed for good fails the run
+                self._pullers.result()
             served = await self.admin_plane.served_versions()
-            if all(self.serves(version, step) for version in served):
+            if served and all(self.serves(version, step) for version in served):
                 break
             now = time.monotonic()
             if now - start > self.config.timeout:
@@ -317,9 +362,46 @@ class ModelExpressPullWeightReceiver(WeightReceiver):
                 self.logger.warning(f"Still waiting for the engines to pull policy v{step}; they serve {served}")
                 last_log = now
             await asyncio.sleep(self.poll_interval)
-        # The trainer keeps its last version available until it is marked installed (``close``)
-        installed = self.step_dir(step) / INSTALLED_MARKER
-        version_marker = self.step_dir(step) / VERSION_MARKER
+        self.mark_installed(step)
+
+    def mark_installed(self, step: int) -> None:
+        """The trainer keeps its last version available until it is marked installed (``close``). Broadcast cleaning
+        may have dropped the step's dir, which leaves nothing to mark."""
+        step_dir = self.step_dir(step)
+        if not step_dir.exists():
+            return
+        installed = step_dir / INSTALLED_MARKER
+        version_marker = step_dir / VERSION_MARKER
         pending = installed.with_suffix(".pending")
         pending.write_text(version_marker.read_text() if version_marker.exists() else "")
         pending.replace(installed)
+
+    hold_s = 120.0
+    """How long a hold lasts unless renewed: engines leave a held version on their own once its holder is gone."""
+
+    async def hold(self, step: int) -> bool:
+        """Hold every engine on v{step} (online evals): True once they all serve it and none can switch until
+        ``release``, False when they serve a newer version of this trainer, which superseded v{step} before it could
+        be held. Waits up to ``timeout`` for the engines to install v{step}."""
+        start = time.monotonic()
+        while True:
+            served = await self.admin_plane.hold_weights(self.hold_s)
+            if {version for version, _ in served} == {step} and len({uid for _, uid in served} - {None}) == 1:
+                return True
+            await self.admin_plane.release_weights()
+            if all(version is not None and version > step and self.serves(version, step) for version, _ in served):
+                return False
+            if time.monotonic() - start > self.config.timeout:
+                raise TimeoutError(f"The engines did not pull policy v{step} within {self.config.timeout}s: {served}")
+            await asyncio.sleep(self.poll_interval)
+
+    async def renew(self, step: int) -> None:
+        """Keep the hold on v{step} until cancelled."""
+        while True:
+            await asyncio.sleep(self.hold_s / 4)
+            served = await self.admin_plane.hold_weights(self.hold_s)
+            if {version for version, _ in served} != {step}:
+                self.logger.error(f"Held engines left policy v{step}: they serve {served}")
+
+    async def release(self) -> None:
+        await self.admin_plane.release_weights()

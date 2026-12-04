@@ -401,9 +401,13 @@ def test_integer_parameters_keep_their_values_through_a_layerwise_reload():
     assert experts.hash_indices_table is gate.tid2eid
 
 
-def test_modelexpress_pull_sender_retires_each_version_before_refilling_its_host_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("staging_mode", ["COPY_TO_HOST", "IN_PLACE"])
+def test_modelexpress_pull_sender_retires_each_version_before_refilling_its_host_copy(
+    tmp_path, monkeypatch, staging_mode
+):
     """Under pull the trainer holds one version: before publishing the next, it stops new reads of the previous one
-    and waits for those in flight. It never waits for an engine to install, except for the last version at close."""
+    and waits for those in flight. With ``IN_PLACE`` the engines read the live weights, so it does so before the
+    optimizer step changes them. It never waits for an engine to install, except for the last version at close."""
     import torch
     from torch import nn
 
@@ -465,26 +469,35 @@ def test_modelexpress_pull_sender_retires_each_version_before_refilling_its_host
     monkeypatch.delenv("MX_METADATA_PORT", raising=False)
 
     sender = sender_module.ModelExpressWeightSender(
-        tmp_path, ModelExpressWeightBroadcastConfig(timeout=5, pull=True), model_name="model-a"
+        tmp_path,
+        ModelExpressWeightBroadcastConfig(timeout=5, pull=True, staging_mode=staging_mode),
+        model_name="model-a",
     )
     assert not sender.acknowledged
     sender.world = SimpleNamespace(is_master=True, local_rank=0)
     model = nn.Linear(2, 2)
     for step in (0, 1, 2):
+        if step:
+            # The training step between two publishes, as the trainer runs it
+            sender.before_weights_change()
+            calls.append(("optimizer step",))
         sender.step_dir(step).mkdir(parents=True)
         sender._broadcast(model, step, sender.step_dir(step))
         assert sender._tensors == {}
     (sender.step_dir(2) / ".installed").write_text("version-2")
     sender.close()
+    retire = {
+        0: [("retire", "version-0"), ("release refused", "version-0"), ("release", "version-0")],
+        1: [("retire", "version-1"), ("release", "version-1")],
+    }
+    if staging_mode == "IN_PLACE":
+        steps = [*retire[0], ("optimizer step",), ("publish", "version-1"), *retire[1], ("optimizer step",)]
+    else:
+        steps = [("optimizer step",), *retire[0], ("publish", "version-1"), ("optimizer step",), *retire[1]]
     assert calls == [
         ("retire", "dead"),
         ("publish", "version-0"),
-        ("retire", "version-0"),
-        ("release refused", "version-0"),
-        ("release", "version-0"),
-        ("publish", "version-1"),
-        ("retire", "version-1"),
-        ("release", "version-1"),
+        *steps,
         ("publish", "version-2"),
         ("retire", "version-2"),
         ("release", "version-2"),
@@ -518,3 +531,62 @@ def test_modelexpress_pull_receiver_waits_until_every_engine_serves_a_version_of
     asyncio.run(receiver.receive(3))
     assert served == []
     assert (receiver.step_dir(3) / ".installed").read_text() == "version-3"
+
+
+def test_modelexpress_pull_receiver_holds_the_engines_on_a_version_or_reports_it_superseded(tmp_path):
+    """Online evals under pull hold every engine on the version they evaluate."""
+    import asyncio
+
+    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.transports.weights import setup_weight_receiver
+    from prime_rl.transports.weights.base import FINISHED_MARKER
+
+    answers = [
+        [(2, "u2"), (None, None)],  # one engine is switching
+        [(3, "u3"), (3, "u3")],
+        [(4, "u4"), (4, "u4")],
+    ]
+    calls = []
+
+    class AdminPlane:
+        async def hold_weights(self, seconds):
+            calls.append("hold")
+            return answers.pop(0)
+
+        async def release_weights(self):
+            calls.append("release")
+
+    receiver = setup_weight_receiver(
+        tmp_path, ModelExpressWeightBroadcastConfig(timeout=5, pull=True), AdminPlane(), "model-a"
+    )
+    receiver.poll_interval = 0
+    receiver.step_dir(4).mkdir(parents=True)
+    (receiver.step_dir(4) / FINISHED_MARKER).touch()
+    assert asyncio.run(receiver.hold(3))
+    assert calls == ["hold", "release", "hold"]
+    # The engines moved on to v4 before v3 could be held
+    assert not asyncio.run(receiver.hold(3))
+    assert calls[-2:] == ["hold", "release"]
+
+
+def test_modelexpress_pull_receiver_starts_on_a_newer_version_than_the_startup_broadcast(tmp_path):
+    """Under pull the trainer does not wait for a consumer: one that starts late (SFT's online evals) finds the
+    startup broadcast cleaned up and a newer version published, which the engines serve."""
+    import asyncio
+
+    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.transports.weights import setup_weight_receiver
+    from prime_rl.transports.weights.base import FINISHED_MARKER, SENDER_READY_MARKER
+
+    class AdminPlane:
+        async def served_versions(self):
+            return [30]
+
+    receiver = setup_weight_receiver(
+        tmp_path, ModelExpressWeightBroadcastConfig(timeout=5, pull=True), AdminPlane(), "model-a"
+    )
+    receiver.poll_interval = 0
+    receiver.step_dir(30).mkdir(parents=True)
+    (receiver.step_dir(30) / SENDER_READY_MARKER).touch()
+    (receiver.step_dir(30) / FINISHED_MARKER).touch()
+    asyncio.run(receiver.sync_startup(0, timeout=5))

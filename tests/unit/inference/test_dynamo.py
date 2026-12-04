@@ -427,3 +427,98 @@ def test_dynamo_modelexpress_install_failure_keeps_workers_paused():
 
     assert "/resume" not in [call for _, call, _ in log]
     asyncio.run(admin.aclose())
+
+
+class FakePullingEngine(FakeEngine):
+    """A Dynamo worker whose ModelExpress worker extension a puller in the orchestrator drives."""
+
+    def __init__(self, url: str, log: list, world_size: int = 1, fail_install: bool = False):
+        super().__init__(url, log, world_size, fail_install)
+        self.installed: str | None = None
+        self.mesh: str | None = None
+
+    def restart(self):
+        super().restart()
+        self.installed = self.mesh = None
+
+    async def post(self, path, *, json=None, **kwargs):
+        response = await super().post(path, json=json, **kwargs)
+        method, args = (json["method"], json["args"]) if json else (None, None)
+        results = {
+            "modelexpress_can_stage_live": lambda: str(args[0] == self.mesh),
+            "modelexpress_stage_status": lambda: "staged",
+            "modelexpress_served": lambda: self.installed,
+        }
+        if method == "modelexpress_apply":
+            assert self.client_id is not None, "installs need an initialized client"
+            self.installed, self.mesh = args
+        if method in results:
+            return httpx.Response(200, request=response.request, json={"results": [results[method]()]})
+        return response
+
+
+def test_dynamo_workers_pull_through_pullers_in_the_orchestrator():
+    from types import SimpleNamespace
+
+    from modelexpress_rl import WeightVersionState
+
+    from prime_rl.inference.vllm.weight_pull import PullConfig
+
+    log = []
+    admin, discovered, engines = modelexpress_admin(log)
+    engines.update({port: FakePullingEngine(f"http://worker:{port}", log) for port in (8201, 8202)})
+    discovered[:] = [worker(1), worker(2)]
+    v0 = SimpleNamespace(
+        version_id="uid-0",
+        version_number=0,
+        created_at_unix_ms=10,
+        state=WeightVersionState.READY,
+        trainer_mesh_id="mesh",
+        trainer_mesh_generation=1,
+    )
+    control = SimpleNamespace(list_weight_versions=lambda model_name: [v0])
+    config = PullConfig(
+        host="mx", port=8001, model_name="m@run", staging_buffer_bytes=None, staging_buffers_count=1, timeout=60
+    )
+
+    async def until(condition, timeout=10.0):
+        async with asyncio.timeout(timeout):
+            while not await condition():
+                await asyncio.sleep(0.01)
+
+    async def scenario():
+        pullers = asyncio.create_task(admin.run_pullers(config, interval=0.01))
+
+        async def all_serve_v0():
+            return await admin.served_versions() == [0, 0]
+
+        await until(all_serve_v0)
+        # Each worker installed v0 cold, in a pause of its own, with the run's model name
+        assert [args[6] for _, call, args in log if call == "init_broadcaster"] == ["m@run", "m@run"]
+        assert {engine.installed for engine in engines.values()} == {"uid-0"}
+
+        # A worker leaves: its puller goes with it
+        discovered[:] = [worker(2)]
+
+        async def one_left():
+            return len(admin._pullers) == 1
+
+        await until(one_left)
+        assert await admin.served_versions() == [0]
+
+        # The other worker's engine restarts behind the same identity: it installs v0 afresh
+        engines[8202].restart()
+
+        async def reinstalled():
+            return engines[8202].installed == "uid-0"
+
+        await until(reinstalled)
+        assert engines[8202].inits == 2
+        pullers.cancel()
+
+    with (
+        patch("prime_rl.inference.dynamo.check_health", new=AsyncMock()),
+        patch("prime_rl.inference.vllm.weight_pull.ModelExpressControlClient.connect", return_value=control),
+    ):
+        asyncio.run(scenario())
+    asyncio.run(admin.aclose())

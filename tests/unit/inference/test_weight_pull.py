@@ -36,12 +36,16 @@ class FakeEngines:
         self.label = None
         self.fail_stage = fail_stage
         self.fail_apply = fail_apply
+        self.drafts: list[dict] = []
+        self.broken_drafts: set[str] = set()
 
     async def ready(self):
         self.calls.append("ready")
 
     async def init(self, payload):
+        # A new session's workers have no record of any trainer's layout
         self.calls.append("init")
+        self.meshes.clear()
 
     async def can_stage_live(self, mesh):
         return mesh in self.meshes
@@ -72,6 +76,19 @@ class FakeEngines:
     async def resume(self):
         self.paused = False
         self.calls.append("resume")
+
+    async def draft_states(self):
+        return [dict(state) for state in self.drafts]
+
+    async def load_draft(self, weight_dir):
+        assert self.paused, "a draft loads only while paused"
+        self.calls.append(("load_draft", weight_dir))
+        if weight_dir in self.broken_drafts:
+            for state in self.drafts:
+                state["rejected"], state["served"] = weight_dir, None
+            raise RuntimeError("draft load failed")
+        for state in self.drafts:
+            state["served"] = weight_dir
 
 
 def puller(engines, versions):
@@ -117,6 +134,118 @@ def test_the_puller_follows_a_restarted_trainer_back_to_a_lower_step():
     pull = puller(FakeEngines(), [version(7, created=70, mesh="old"), version(4, created=80, mesh="new")])
     newest = run(pull.newest(after=version(7, created=70, mesh="old")))
     assert newest.version_number == 4 and newest.trainer_mesh_id == "new"
+
+
+def test_the_engines_read_a_new_trainer_in_a_new_session():
+    """A worker that read from a trainer that has since gone fails to read from its successor."""
+    engines = FakeEngines()
+    old, new, newer = (
+        version(7, created=70, mesh="old"),
+        version(4, created=80, mesh="new"),
+        version(5, created=90, mesh="new"),
+    )
+    pull = puller(engines, [old, new, newer])
+    run(pull.switch(old))
+    engines.calls.clear()
+    run(pull.switch(new))
+    assert engines.calls == ["init", "pause", ("stage", "uid-4-80", False), ("apply", "uid-4-80"), "resume"]
+    engines.calls.clear()
+    run(pull.switch(newer))
+    assert engines.calls == [("stage", "uid-5-90", True), "pause", ("apply", "uid-5-90"), "resume"]
+
+
+@pytest.mark.parametrize("fail", ["stage", "apply"])
+def test_an_error_that_every_retry_repeats_stops_the_server(monkeypatch, fail):
+    stopped = []
+
+    async def stop_server(reason):
+        stopped.append(reason)
+        raise SystemExit
+
+    monkeypatch.setattr(weight_pull, "stop_server", stop_server)
+    engines = FakeEngines()
+
+    async def fail_with_incomplete_refit(*args, **kwargs):
+        raise RuntimeError("Call to collective_rpc method failed: IncompleteRefit: recorded source write requires more")
+
+    monkeypatch.setattr(engines, fail, fail_with_incomplete_refit)
+    monkeypatch.setattr(
+        weight_pull.ModelExpressControlClient,
+        "connect",
+        lambda server_url: SimpleNamespace(list_weight_versions=lambda model_name: [version(0, created=10)]),
+    )
+    with pytest.raises(SystemExit):
+        run(WeightPuller(engines, CONFIG).run())
+    assert len(stopped) == 1 and "IncompleteRefit" in stopped[0]
+    # A failed install stays paused until the server is gone
+    assert engines.paused == (fail == "apply")
+
+
+def test_failures_that_last_past_the_timeout_stop_the_server(monkeypatch):
+    stopped = []
+
+    async def stop_server(reason):
+        stopped.append(reason)
+        raise SystemExit
+
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(weight_pull, "stop_server", stop_server)
+    monkeypatch.setattr(weight_pull.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(
+        weight_pull.ModelExpressControlClient,
+        "connect",
+        lambda server_url: SimpleNamespace(list_weight_versions=lambda model_name: [version(0, created=10)]),
+    )
+    engines = FakeEngines(fail_stage=1_000)
+    config = PullConfig(
+        host="mx", port=1, model_name="m", staging_buffer_bytes=None, staging_buffers_count=1, timeout=0
+    )
+    with pytest.raises(SystemExit):
+        run(WeightPuller(engines, config).run())
+    assert len(stopped) == 1 and "stage failed" in stopped[0]
+    # Each failed attempt resumed the engines it paused
+    assert engines.calls.count("pause") == engines.calls.count("resume") >= 1 and not engines.paused
+
+
+def test_a_requested_draft_loads_after_the_target_and_a_failed_one_restores_the_served_draft():
+    engines = FakeEngines()
+    engines.drafts = [{"desired": "d2", "served": "d1", "rejected": None} for _ in range(2)]
+    pull = puller(engines, [version(0, created=10), version(1, created=20)])
+    run(pull.switch(version(0, created=10)))
+    assert engines.calls[-3:] == [("apply", "uid-0-10"), ("load_draft", "d2"), "resume"]
+
+    engines.calls.clear()
+    engines.broken_drafts.add("d3")
+    for state in engines.drafts:
+        state["desired"] = "d3"
+    run(pull.switch(version(1, created=20)))
+    assert engines.calls[-4:] == [("apply", "uid-1-20"), ("load_draft", "d3"), ("load_draft", "d2"), "resume"]
+    assert all(state["served"] == "d2" and state["rejected"] == "d3" for state in engines.drafts)
+    # A rejected draft is not tried again
+    engines.calls.clear()
+    run(pull.sync_draft())
+    assert engines.calls == []
+
+
+def test_a_held_server_keeps_its_version_until_released(tmp_path, monkeypatch):
+    """Online evals hold the engines on the version they evaluate (``/weight_pull/hold``)."""
+    monkeypatch.setattr(weight_pull.tempfile, "gettempdir", lambda: str(tmp_path))
+    gate = weight_pull.SwitchGate(port=8100)
+    engines = FakeEngines()
+    pull = WeightPuller(engines, CONFIG, gate)
+
+    async def hold(seconds):
+        async with gate.locked() as fd:
+            gate.hold(fd, seconds)
+
+    run(hold(60))
+    run(pull.switch(version(0, created=10)))
+    assert engines.calls == [] and pull.served is None
+    run(hold(0))
+    run(pull.switch(version(0, created=10)))
+    assert pull.served.version_number == 0
 
 
 def test_a_failed_live_stage_discards_and_never_pauses():

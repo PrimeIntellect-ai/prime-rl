@@ -315,6 +315,40 @@ class AdminPlane:
             retry_errors=False,
         )
 
+    async def hold_weights(self, seconds: float) -> list[tuple[int | None, str | None]]:
+        """Keep engines that pull their weights on the version they serve for ``seconds``, and return the version
+        (step and ModelExpress uid) each serves."""
+
+        async def hold(client: AsyncClient) -> tuple[int | None, str | None]:
+            response = await client.post("/weight_pull/hold", json={"seconds": seconds}, timeout=ADMIN_TIMEOUT_S)
+            response.raise_for_status()
+            return response.json()["version"], response.json()["uid"]
+
+        return list(await asyncio.gather(*map(hold, self.clients)))
+
+    async def release_weights(self) -> None:
+        await _post_all(self.clients, "/weight_pull/release", timeout_s=ADMIN_TIMEOUT_S)
+
+    async def request_pulled_draft(self, weight_dir: Path) -> None:
+        """Ask engines that pull their weights for a draft, which each loads at its next switch."""
+        await _post_all(
+            self.clients,
+            "/weight_pull/draft",
+            json={"weight_dir": weight_dir.as_posix()},
+            timeout_s=ADMIN_TIMEOUT_S,
+            retry_errors=False,
+        )
+
+    async def pulled_draft_states(self) -> list[dict]:
+        """Every inference worker's draft: the one it was asked for, the one it serves and the last it rejected."""
+
+        async def fetch(client: AsyncClient) -> list[dict]:
+            response = await client.get("/weight_pull/draft", timeout=ADMIN_TIMEOUT_S)
+            response.raise_for_status()
+            return response.json()["workers"]
+
+        return [state for states in await asyncio.gather(*map(fetch, self.clients)) for state in states]
+
     async def draft_digests(self) -> list[str]:
         """One digest of the draft-owned tensors per inference worker."""
 

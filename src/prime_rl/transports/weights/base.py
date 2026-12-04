@@ -135,6 +135,9 @@ class WeightSender(ABC):
         """Move v{step}'s weights to the consumer. All ranks enter only after
         the master finished the handshake."""
 
+    def before_weights_change(self) -> None:
+        """Called right before the optimizer step changes the model's weights."""
+
     def close(self) -> None:
         """Called once training ends, after the last broadcast."""
 

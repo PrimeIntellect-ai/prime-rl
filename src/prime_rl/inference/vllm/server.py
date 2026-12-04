@@ -1,7 +1,9 @@
 import asyncio
 import gc
 import os
+import sys
 from argparse import Namespace
+from pathlib import Path
 from typing import Literal
 
 import uvloop
@@ -149,11 +151,8 @@ async def modelexpress_apply(request: Request):
     return {"status": "ok"}
 
 
-@admin_router.post("/update_draft_weights")
-async def update_draft_weights(request: Request):
-    """Load a draft checkpoint from disk on every engine. Cached draft KV stays; the target verifies every token."""
-    weight_dir = (await request.json())["weight_dir"]
-    client = engine_client(request)
+def checked_draft_dir(client: EngineClient, weight_dir: str) -> Path:
+    """The local directory of draft ``weight_dir``, which must fit the draft the engine launched with."""
     speculative_config = client.vllm_config.speculative_config
     if speculative_config is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "This server runs without speculative decoding")
@@ -162,8 +161,62 @@ async def update_draft_weights(request: Request):
         check_draft_swap(local_draft_dir(speculative_config.model, speculative_config.revision), draft)
     except (OSError, ValueError) as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(error)) from error
-    await client.collective_rpc("update_draft_weights", args=(str(draft),))
+    return draft
+
+
+@admin_router.post("/update_draft_weights")
+async def update_draft_weights(request: Request):
+    """Load a draft checkpoint from disk on every engine. Cached draft KV stays; the target verifies every token."""
+    weight_dir = (await request.json())["weight_dir"]
+    client = engine_client(request)
+    draft = checked_draft_dir(client, weight_dir)
+    await client.collective_rpc("update_draft_weights", args=(str(draft), weight_dir))
     return {"status": "ok"}
+
+
+@admin_router.post("/weight_pull/draft")
+async def request_pulled_draft(request: Request):
+    """Ask engines that pull their weights for a draft: they load it at their next switch, in its pause, after the
+    target (``prime_rl.inference.vllm.weight_pull``)."""
+    from prime_rl.inference.vllm.weight_pull import on_every_worker
+
+    weight_dir = (await request.json())["weight_dir"]
+    client = engine_client(request)
+    checked_draft_dir(client, weight_dir)
+    await on_every_worker(client, "set_desired_draft", weight_dir)
+    return {"status": "ok"}
+
+
+@admin_router.post("/weight_pull/hold")
+async def hold_weights(request: Request):
+    """Keep the engines on the version they serve for ``seconds``: a switch in progress finishes first, and no other
+    starts until the hold runs out or is released. Returns the version they serve, as ``/weight_version?uid=true``.
+    A hold on a server that does not pull holds nothing: its group's first rank moves it."""
+    from prime_rl.inference.vllm.weight_pull import LocalEngine
+
+    gate = getattr(request.app.state, "weight_pull_gate", None)
+    if gate is not None:
+        async with gate.locked() as fd:
+            gate.hold(fd, float((await request.json())["seconds"]))
+    version, version_uid = await LocalEngine(engine_client(request)).served()
+    return {"version": version, "uid": version_uid}
+
+
+@admin_router.post("/weight_pull/release")
+async def release_weights(request: Request):
+    gate = getattr(request.app.state, "weight_pull_gate", None)
+    if gate is not None:
+        async with gate.locked() as fd:
+            gate.hold(fd, 0)
+    return {"status": "ok"}
+
+
+@admin_router.get("/weight_pull/draft")
+async def pulled_draft(request: Request):
+    """Every worker's draft: the one it was asked for, the one it loaded last and the last it failed to load."""
+    from prime_rl.inference.vllm.weight_pull import LocalEngine
+
+    return {"workers": await LocalEngine(engine_client(request)).draft_states()}
 
 
 @admin_router.get("/weight_fingerprint/{target}")
@@ -257,12 +310,16 @@ async def custom_init_app_state(
 
     # Engines that pull their weights: one API server process moves the shared engines, or, on the first rank of a
     # multi-node DP group, every rank of the group.
+    if args.weight_pull is not None:
+        from prime_rl.inference.vllm.weight_pull import SwitchGate
+
+        state.weight_pull_gate = SwitchGate(args.port)
     if args.weight_pull is not None and API_SERVER_INDEX == 0:
         from prime_rl.inference.vllm.weight_pull import EngineGroup, LocalEngine, PullConfig, WeightPuller
 
         group = args.weight_broadcast_group
         engines = LocalEngine(engine_client) if group is None else EngineGroup(group, args.admin_token_var)
-        state.weight_puller = WeightPuller(engines, PullConfig(**args.weight_pull))
+        state.weight_puller = WeightPuller(engines, PullConfig(**args.weight_pull), state.weight_pull_gate)
         state.weight_pull_task = asyncio.create_task(state.weight_puller.run())
         state.weight_pull_task.add_done_callback(_weight_pull_done)
 
@@ -328,6 +385,15 @@ def custom_run_api_server_worker_proc(listen_address, sock, args, client_config=
 
     server_module.API_SERVER_INDEX = (client_config or {}).get("client_index", 0)
     _original_run_api_server_worker_proc(listen_address, sock, args, client_config, **uvicorn_kwargs)
+    exit_if_the_weight_puller_stopped_the_server()
+
+
+def exit_if_the_weight_puller_stopped_the_server() -> None:
+    """A server that its weight puller stopped exits in error once it has shut down, so that the launcher running it
+    fails the run instead of taking a clean exit."""
+    weight_pull = sys.modules.get("prime_rl.inference.vllm.weight_pull")
+    if weight_pull is not None and weight_pull.stop_reason is not None:
+        sys.exit(f"The inference server stopped: {weight_pull.stop_reason}")
 
 
 vllm.entrypoints.launchers.api_server.entry.init_app_state = custom_init_app_state
@@ -371,6 +437,7 @@ def server(config: EngineConfig):
             "staging_buffer_bytes": broadcast.staging_buffer_bytes,
             "staging_buffers_count": broadcast.staging_buffers_count,
             "timeout": broadcast.timeout,
+            "launch_draft": (config.vllm.speculative_config or {}).get("model"),
         }
         if broadcast.pull
         else None
@@ -385,3 +452,4 @@ def server(config: EngineConfig):
         else:
             # Single API server (this process).
             uvloop.run(run_server(args))
+            exit_if_the_weight_puller_stopped_the_server()

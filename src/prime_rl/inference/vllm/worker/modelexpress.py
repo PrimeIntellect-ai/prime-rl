@@ -205,6 +205,9 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         self._mx_served = None
         try:
             self._generator.apply_weight(staged.handle)
+        except Exception as error:
+            # vLLM passes a worker's error on by its message only: keep its type name in it, as a failed stage does
+            raise RuntimeError(f"{type(error).__name__}: {error}") from error
         finally:
             staged.handle.release()
         self._mx_mesh = mesh

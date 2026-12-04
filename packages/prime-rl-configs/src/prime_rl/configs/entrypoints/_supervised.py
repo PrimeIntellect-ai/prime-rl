@@ -23,7 +23,7 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
-    EngineWeightBroadcastConfig,
+    engine_weight_broadcast,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -202,7 +202,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if inference is None:
             return {}
         # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
-        weight_broadcast = EngineWeightBroadcastConfig(type=self.weight_broadcast.type)
+        weight_broadcast = engine_weight_broadcast(self.weight_broadcast, self.deployment.type == "single_node")
         return {"engine": inference.engine_config(weight_broadcast, require_admin_token=True)}
 
     def router_config(self) -> RouterConfig | None:
@@ -293,7 +293,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         if self.weight_broadcast.type == "modelexpress" and self.weight_broadcast.pull:
-            raise ValueError("weight_broadcast.pull is supported only by rl; SFT online evals push every version")
+            # Engines that pull follow every version published under their name: name the versions after the run
+            if self.weight_broadcast.model_name is None:
+                self.weight_broadcast.model_name = f"{self.model.name}@{self.run.name}"
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,
