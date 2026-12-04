@@ -3,7 +3,7 @@
 On Blackwell vLLM runs these with FlashInfer: trtllm-gen NVFP4 MoE (per-token 4/6 activation quantization) and
 cute-dsl MXFP8 GEMMs. vLLM refuses NVFP4 MoE below sm100 and runs MXFP8 linears there as W8A16. These methods
 reproduce the Blackwell quantized operands, routing and finalize bit for bit with prime-kernels' ``hopper_nvfp4``
-and multiply the exactly dequantized operands on BF16 tensor cores; only the FP32 accumulation order differs.
+and multiply the exactly dequantized operands on tensor cores; only the FP32 accumulation order differs.
 """
 
 import prime_kernels
