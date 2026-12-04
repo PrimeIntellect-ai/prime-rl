@@ -104,6 +104,64 @@ def test_delete_commands_remove_a_step_from_remote_or_disk(tmp_path: Path, remot
     assert (get_remote_steps(remote), [p.name for p in (tmp_path / "run").iterdir()]) == (({2}, {2}), ["step_1"])
 
 
+def test_weights_first_upload_commits_weights_metadata_before_optimizer_shards(
+    tmp_path: Path, remote: LocalStore
+) -> None:
+    from unittest.mock import patch
+
+    step_dir = get_step_path(tmp_path / "run", 5)
+    trainer_dir = step_dir / "trainer"
+    trainer_dir.mkdir(parents=True)
+    (step_dir / "config.json").write_bytes(b"{}")
+    (trainer_dir / "mapping.json").write_bytes(b'{"prefix":"app.model.","tensors":{}}')
+    (trainer_dir / "__0_0.distcp").write_bytes(b"model-shard-0")
+    (trainer_dir / "__1_0.distcp").write_bytes(b"model-shard-1")
+    (trainer_dir / "__0_1.distcp").write_bytes(b"optim-shard-0")
+    (trainer_dir / "__1_1.distcp").write_bytes(b"optim-shard-1")
+    meta = pickle.dumps(
+        Metadata(
+            state_dict_metadata={},
+            storage_data={
+                MetadataIndex("app.model.layers.0.weight"): _StorageInfo("__0_0.distcp", 0, 13),
+                MetadataIndex("app.model.layers.1.weight"): _StorageInfo("__1_0.distcp", 0, 13),
+                MetadataIndex("app.optimizer.state.0"): _StorageInfo("__0_1.distcp", 0, 13),
+                MetadataIndex("app.optimizer.state.1"): _StorageInfo("__1_1.distcp", 0, 13),
+            },
+        )
+    )
+    (trainer_dir / ".metadata").write_bytes(meta)
+
+    seen_events: list[str] = []
+    orig_put_async = obstore.put_async
+    orig_put = obstore.put
+
+    async def tracked_put_async(store, path, file, **kwargs):
+        seen_events.append(path)
+        return await orig_put_async(store, path, file, **kwargs)
+
+    def tracked_put(store, path, file, **kwargs):
+        seen_events.append(path)
+        return orig_put(store, path, file, **kwargs)
+
+    sync = CheckpointSync(remote, tmp_path / "run", node_rank=0, num_nodes=1, ranks_per_node=2)
+    with (
+        patch.object(obstore, "put_async", side_effect=tracked_put_async),
+        patch.object(obstore, "put", side_effect=tracked_put),
+    ):
+        sync.upload(5)
+
+    assert seen_events.index("step_5/trainer/.metadata.uploading") < seen_events.index("step_5/trainer/__0_0.distcp")
+    assert seen_events.index("step_5/trainer/__0_0.distcp") < seen_events.index("step_5/trainer/weights.metadata")
+    assert seen_events.index("step_5/trainer/__1_0.distcp") < seen_events.index("step_5/trainer/weights.metadata")
+    assert seen_events.index("step_5/trainer/weights.metadata") < seen_events.index("step_5/trainer/__0_1.distcp")
+    assert seen_events.index("step_5/trainer/__1_1.distcp") < seen_events.index("step_5/trainer/.metadata")
+
+    final_keys = {m["path"] for m in obstore.list(remote, prefix="step_5/").collect()}
+    assert "step_5/trainer/.metadata" in final_keys
+    assert "step_5/trainer/weights.metadata" not in final_keys
+    assert "step_5/trainer/.metadata.uploading" not in final_keys
+
+
 def test_remote_steps_ignore_keys_outside_step_dirs(tmp_path: Path, remote: LocalStore) -> None:
     write_step(tmp_path / "run", 3)
     make_sync(remote, tmp_path / "run").upload(3)

@@ -4,6 +4,7 @@ import gc
 import json
 import math
 import queue
+import re
 import subprocess
 import sys
 import time
@@ -91,6 +92,31 @@ class ModelFiles:
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
+MODEL_STATE_PREFIX = "app.model."
+_LAYER_INDEX = re.compile(r"\.(?:layers|blocks)\.(\d+)\.")
+
+
+def _model_item_sort_key(item: WriteItem) -> tuple[int, int, str]:
+    """Order model weights as embed -> decoder layers 0..N -> tail (norm/lm_head), matching ferry's layerwise load."""
+    fqn = item.index.fqn
+    if match := _LAYER_INDEX.search(fqn):
+        return (1, int(match.group(1)), fqn)
+    if "embed" in fqn:
+        return (0, 0, fqn)
+    return (2, 0, fqn)
+
+
+def _chunk_write_items(items: list[WriteItem], max_file_bytes: int) -> list[list[WriteItem]]:
+    files: list[list[WriteItem]] = []
+    file_bytes = 0
+    for item in items:
+        item_bytes = _write_item_bytes(item)
+        if not files or (files[-1] and file_bytes + item_bytes > max_file_bytes):
+            files.append([])
+            file_bytes = 0
+        files[-1].append(item)
+        file_bytes += item_bytes
+    return files
 
 
 class CheckpointWriter(FileSystemWriter):
@@ -100,22 +126,24 @@ class CheckpointWriter(FileSystemWriter):
     is done. A CPU tensor that is a view into a larger storage is copied before it is written: full offload's masters
     are views into one slab per rank, and fused parameters (``gate_up_proj``) split into strided views. One file per
     rank therefore holds a second copy of the rank's shard in host memory until the save ends, about 400 GiB more on a
-    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread."""
+    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread.
+
+    Model weights (``app.model.*``) are placed in their own layer-ordered files ahead of optimizer/progress tensors so
+    ``ckpt_sync`` can upload and commit inference weights first without uploading optimizer state."""
 
     def __init__(self, path: Path, max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES, **kwargs: Any):
         super().__init__(path, **kwargs)
         self.max_file_bytes = max_file_bytes
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future:
-        files: list[list[WriteItem]] = []
-        file_bytes = 0
-        for item in plan.items:
-            item_bytes = _write_item_bytes(item)
-            if not files or (files[-1] and file_bytes + item_bytes > self.max_file_bytes):
-                files.append([])
-                file_bytes = 0
-            files[-1].append(item)
-            file_bytes += item_bytes
+        model_items = sorted(
+            (item for item in plan.items if item.index.fqn.startswith(MODEL_STATE_PREFIX)),
+            key=_model_item_sort_key,
+        )
+        other_items = [item for item in plan.items if not item.index.fqn.startswith(MODEL_STATE_PREFIX)]
+        files = _chunk_write_items(model_items, self.max_file_bytes) + _chunk_write_items(
+            other_items, self.max_file_bytes
+        )
         file_queue: queue.Queue = queue.Queue()
         for index, items in enumerate(files):
             file_name = f"{plan.storage_data.prefix}{index}{DEFAULT_SUFFIX}"
