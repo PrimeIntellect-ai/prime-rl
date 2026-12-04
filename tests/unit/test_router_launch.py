@@ -127,3 +127,40 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     for flag, value in [("--host", "0.0.0.0"), ("--port", "8000"), ("--policy", "consistent_hash")]:
         assert command[command.index(flag) + 1] == value
     assert command[command.index("--prometheus-port") + 1] == "29000"
+
+
+@pytest.mark.parametrize(("router", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
+def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: list[str], exit_code: int | None):
+    """``uv run inference`` exits non-zero when its router exits first, and stops the router when it shuts down."""
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import types
+
+    from prime_rl.entrypoints import inference as inference_module
+
+    stopped = threading.Event()
+    router_failed = exit_code is not None
+
+    def server(config):
+        if router_failed:
+            assert stopped.wait(10)
+
+    previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=server))
+    monkeypatch.setattr(inference_module, "setup_engine_process", lambda config: None)
+    started: list[subprocess.Popen] = []
+    monkeypatch.setattr(
+        inference_module, "start_router", lambda path, token_var: started.append(subprocess.Popen(router)) or started[0]
+    )
+    try:
+        if router_failed:
+            with pytest.raises(SystemExit) as exc:
+                inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
+            assert exc.value.code == exit_code
+        else:
+            inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
+            assert started[0].poll() is not None
+    finally:
+        signal.signal(signal.SIGTERM, previous)

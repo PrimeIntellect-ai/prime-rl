@@ -147,6 +147,30 @@ def cleanup_processes(processes: list[Popen]):
         get_logger().debug(f"Cleaned up process {process.pid}")
 
 
+@contextlib.contextmanager
+def companion(process: Popen, name: str):
+    """Serve in the ``with`` block while ``process`` runs next to this process. If ``process`` exits first, this
+    process gets SIGTERM, so its server shuts down, and the block ends with exit code 1. On leaving the block,
+    ``process`` is stopped."""
+    stopping, failed = Event(), Event()
+
+    def watch():
+        process.wait()
+        if not stopping.is_set():
+            get_logger().error(f"{name} exited with code {process.returncode} - shutting down")
+            failed.set()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    Thread(target=watch, daemon=True).start()
+    try:
+        yield
+    finally:
+        stopping.set()
+        cleanup_processes([process])
+    if failed.is_set():
+        sys.exit(1)
+
+
 def monitor_process(process: Popen, stop_event: Event, error_queue: list, process_name: str):
     """Monitor a subprocess and signal errors via shared queue."""
     process.wait()
