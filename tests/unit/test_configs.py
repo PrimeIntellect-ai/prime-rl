@@ -2746,7 +2746,11 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),
         (PretrainTrainerConfig, PretrainTrainerSection, set()),
-        (SFTConfig, SFTTrainerSection, {"inference", "deployment", "slurm", "dashboard", "dry_run", "clean", "mode"}),
+        (
+            SFTConfig,
+            SFTTrainerSection,
+            {"inference", "deployment", "slurm", "dashboard", "dry_run", "clean", "mode", "env_worker_pool_port"},
+        ),
     ],
 )
 def test_component_configs_extend_their_public_sections(config_cls, section_cls, added):
@@ -3050,3 +3054,11 @@ def test_pd_role_overrides_pass_the_vllm_validators():
     prefill = config.engine_configs()["engine-prefill"]
     assert prefill.vllm.max_lora_rank == 32
     assert prefill.vllm.api_server_count == 1
+
+
+def test_a_run_takes_its_env_worker_pool_ports_from_its_base_port():
+    sources = [{"name": name, "env": {"taskset": {"id": "reverse-text"}}} for name in ("a", "b")]
+    eval_config = EvalConfig.model_validate({"source": sources, "env_worker_pool_port": 7500})
+    assert eval_config.env_worker_pool_ports == {"envs/eval/a": 7500, "envs/eval/b": 7501}
+    rl = rl_config(env_worker_pool_port=7600, orchestrator={"train": {"source": sources}})
+    assert rl.orchestrator_config().env_worker_pool_ports == {"envs/train/a": 7600, "envs/train/b": 7601}

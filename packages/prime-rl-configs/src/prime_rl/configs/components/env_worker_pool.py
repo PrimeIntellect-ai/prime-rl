@@ -113,7 +113,7 @@ ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"
 
 
 ENV_WORKER_POOL_BASE_PORT = 7400
-"""Port of a run's first env worker pool. The run's other pools take the next ports."""
+"""Default port of a run's first env worker pool."""
 
 
 def env_worker_pool_config(
@@ -140,6 +140,6 @@ def env_worker_pool_key(split: str, name: str) -> str:
     return f"envs/{split}/{name}"
 
 
-def env_worker_pool_ports(keys: list[str]) -> dict[str, int]:
-    """The port of each of a run's env worker pools, keyed like ``components()``."""
-    return {key: ENV_WORKER_POOL_BASE_PORT + index for index, key in enumerate(keys)}
+def env_worker_pool_ports(keys: list[str], base_port: int) -> dict[str, int]:
+    """The port of each of a run's env worker pools, keyed like ``components()``, from ``base_port`` on."""
+    return {key: base_port + index for index, key in enumerate(keys)}

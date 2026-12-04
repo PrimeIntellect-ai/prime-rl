@@ -27,6 +27,7 @@ from prime_rl.configs.components.engine import (
     setup_dummy_load,
 )
 from prime_rl.configs.components.env_worker_pool import (
+    ENV_WORKER_POOL_BASE_PORT,
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
@@ -72,6 +73,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     clean: bool = False
     """Delete the run directory (``output_dir / run.name``) before starting training. Required to overwrite a run directory that contains artifacts from a previous run when not resuming."""
+
+    env_worker_pool_port: int = Field(ENV_WORKER_POOL_BASE_PORT, ge=1, le=65535)
+    """Port of the run's first env worker pool; its other pools take the next ports. Set another range to run two
+    runs with env worker pools on one host."""
 
     deployment: SupervisedDeploymentConfig = SupervisedSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and the online-eval inference."""
@@ -186,7 +191,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             SFTOnlineEvalConfig,
             self.eval,
             inference=inference,
-            env_worker_pool_ports=env_worker_pool_ports(list(self.env_worker_pool_configs())),
+            env_worker_pool_ports=env_worker_pool_ports(
+                list(self.env_worker_pool_configs()), self.env_worker_pool_port
+            ),
             model=self.model.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
@@ -228,7 +235,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             for source in self.eval.source
             if source.serve.address is None
         }
-        ports = env_worker_pool_ports(list(sources))
+        ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         return {
             key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
         }

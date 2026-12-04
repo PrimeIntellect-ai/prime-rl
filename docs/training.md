@@ -106,8 +106,8 @@ the replica. `[serve.scoring]` bounds those calls in flight per replica (`max_co
 and how often each is tried before its rollout fails (`attempts`).
 
 `[serve]` configures the pool's address, static/elastic worker count and per-worker episode
-concurrency. Each pool listens on a fixed port of its config (7400 for the first pool, then
-counting up). Broker and worker logs share the source's log file.
+concurrency. Each pool listens on a fixed port of its config (`env_worker_pool_port`, 7400, for
+the first pool, then counting up). Set another `env_worker_pool_port` to run two runs on one host. Broker and worker logs share the source's log file.
 
 ## RL Trainer
 

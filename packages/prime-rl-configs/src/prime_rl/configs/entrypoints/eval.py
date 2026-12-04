@@ -11,6 +11,7 @@ from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import RunConfig
 from prime_rl.configs.components.env_worker_pool import (
+    ENV_WORKER_POOL_BASE_PORT,
     env_worker_pool_config,
     env_worker_pool_key,
     env_worker_pool_ports,
@@ -68,6 +69,10 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     dry_run: bool = False
     """Resolve and write the config, then exit without evaluating."""
 
+    env_worker_pool_port: int = Field(ENV_WORKER_POOL_BASE_PORT, ge=1, le=65535)
+    """Port of the run's first env worker pool; its other pools take the next ports. Set another range to run two
+    runs with env worker pools on one host."""
+
     dashboard: bool = True
     """Start (or reuse) the local dashboard daemon and print its URL."""
 
@@ -110,7 +115,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
             for source in self.source
             if source.serve.address is None
         }
-        ports = env_worker_pool_ports(list(sources))
+        ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         return {
             key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
         }
