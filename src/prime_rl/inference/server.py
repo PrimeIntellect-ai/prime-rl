@@ -26,6 +26,8 @@ def setup_vllm_env(config: InferenceConfig):
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
     os.environ["PRIME_SAMPLING_SUPPORT_CAPACITY"] = str(config.sampling_support_capacity)
+    # Read by the vLLM plugin (`apply_shared_vllm_patches`) in every vLLM process.
+    os.environ["PRIME_ROUTED_EXPERTS_IN_KV_CACHE"] = "1" if config.routed_experts_in_kv_cache else "0"
 
     # vLLM 0.24.0 flipped VLLM_ENFORCE_STRICT_TOOL_CALLING's default to True, which
     # grammar-constrains generation (xgrammar structural tags) for tool_choice
