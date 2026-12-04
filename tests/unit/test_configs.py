@@ -1227,7 +1227,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
     script = write_slurm_script(config)[0].read_text()
 
     # A job-scoped server is a component of the launch, on the trainer's first node (after the engine node).
-    launch_path = config.run_dir / "launcher" / "bundle" / "resolved" / "launch.json"
+    launch_path = config.run_dir / "launcher" / "bundles" / "run-id" / "resolved" / "launch.json"
     components = {
         key: LaunchComponent.model_validate(value)
         for key, value in json.loads(launch_path.read_text())["components"].items()
@@ -2732,7 +2732,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             OrchestratorConfig,
             OrchestratorSection,
-            {"inference", "env_worker_pool_ports", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
+            {"inference", "env_worker_pool_ports", "output_dir", "run_name", "weight_broadcast", *RL_RUN_FIELDS},
         ),
         (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),

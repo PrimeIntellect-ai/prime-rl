@@ -1,30 +1,22 @@
-import os
-import subprocess
 from pathlib import Path
 
-from prime_rl.components.engine import setup_engine_process
 from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.entrypoints.attempt import write_bundle
+from prime_rl.entrypoints.attempt import start_attempt, write_bundle
+from prime_rl.entrypoints.node_agent import local_agent
 from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_vars, submit_sbatch
-from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
     component_config_entries,
-    component_config_path,
     format_config_message,
     format_log_message,
     get_launcher_dir,
     get_launcher_log_dir,
     get_log_dir,
-    prepare_attempt_dirs,
-    write_config,
 )
 from prime_rl.utils.process import (
-    companion,
     set_proc_title,
 )
-from prime_rl.utils.wiring import Wiring
 
 INFERENCE_CONFIG = "inference.json"
 INFERENCE_SBATCH = "inference.sbatch"
@@ -77,36 +69,19 @@ def inference_slurm(config: InferenceConfig):
     submit_sbatch(script_path, log_message)
 
 
-def start_router(config_path: Path, admin_token_var: str, wiring_env: dict[str, str]) -> subprocess.Popen:
-    """Start the router of the config at ``config_path``."""
-    # The router never calls the engine's admin routes.
-    token_vars = (admin_token_var, digest_var(admin_token_var))
-    env = {key: value for key, value in os.environ.items() if key not in token_vars}
-    return subprocess.Popen(["router", "@", config_path.as_posix()], env={**env, **wiring_env})
-
-
 def inference_local(config: InferenceConfig):
-    """Run inference locally: a router on ``server.port`` fronting the engine on ``backend_port``."""
+    """Serve locally: the engine and its router, started by the node agent like every other run."""
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
-
+    config_dir, log_dir = start_attempt(config, write_bundle(config, config.output_dir), not config.dry_run)
     if config.dry_run:
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
-
-    components = config.components()
-    engine, router = components["engine"], components["router"]
-    setup_engine_process(engine)
-
-    config_dir, _ = prepare_attempt_dirs(config.output_dir)
-    router_path = write_config(component_config_path(config_dir, "router"), router)
-    logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    wiring = Wiring.local(config.placement())
-    router_process = start_router(router_path, engine.server.admin_token_var, wiring.env("router"))
-
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
-
-    with companion(router_process, "Router"):
-        server(engine)
+    router = config.components()["router"]
+    logger.info(format_log_message(log_dir=log_dir, inference=True))
+    logger.info(f"Serving on http://{router.host or 'localhost'}:{router.port}/v1")
+    with local_agent(config_dir) as agent:
+        if code := agent.wait():
+            raise SystemExit(code)
 
 
 def inference(config: InferenceConfig):

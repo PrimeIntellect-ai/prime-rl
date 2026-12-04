@@ -383,6 +383,9 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
     ckpt: OrchestratorCheckpointConfig | None = None
     """Checkpoint configuration."""
 

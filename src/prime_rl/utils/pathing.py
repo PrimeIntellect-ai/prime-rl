@@ -473,13 +473,15 @@ def validate_run_dir(
         if not run_dir.resolve().is_relative_to(output_dir.resolve()):
             raise ValueError(f"clean requires the run directory ({run_dir}) to remain under output_dir ({output_dir})")
         logger = get_logger()
-        dirs_to_clean = [run_dir]
-        if ckpt_output_dir is not None and ckpt_output_dir != run_dir:
-            dirs_to_clean.append(ckpt_output_dir)
-        for d in dirs_to_clean:
-            if d.exists():
-                logger.warning(f"Cleaning existing directory: {d}")
-                shutil.rmtree(d)
+        # The launcher dir holds the files of the launch that is cleaning: its launch files, script and job logs.
+        if run_dir.exists():
+            logger.warning(f"Cleaning existing directory: {run_dir}")
+            for entry in run_dir.iterdir():
+                if entry.name != get_launcher_dir(run_dir).name:
+                    shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+        if ckpt_output_dir is not None and ckpt_output_dir != run_dir and ckpt_output_dir.exists():
+            logger.warning(f"Cleaning existing directory: {ckpt_output_dir}")
+            shutil.rmtree(ckpt_output_dir)
         return
     blocked = None
     if has_run_artifacts(run_dir):
@@ -495,27 +497,58 @@ def validate_run_dir(
         )
 
 
-def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
-    """Set the run identity and prepare the run directory of a launcher's ``config`` (``run``, ``run_dir``,
-    ``output_dir``, ``clean``, ``resume``): validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, delete it
-    first) and create it and ``ckpt_output_dir``.
+RUN_ID_FILE = "run_id"
+"""The file in the launcher dir with the ``$PRL_RUN_ID`` of the submission that last prepared the run dir."""
 
-    The run identity is runtime-only, never sub-config: ``$PRL_RUN_ID`` / ``$PRL_RUN_NAME`` carry it between
-    processes, and every spawned process inherits them. Components launched standalone have no run identity."""
-    os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
-    assert config.run.name is not None  # resolved at construction
-    os.environ["PRL_RUN_NAME"] = config.run.name
-    clean = config.clean and not os.environ.get("NEVER_CLEAN")
+
+def ensure_run_id() -> str:
+    """The run's ID, ``$PRL_RUN_ID``: the one this process inherited (from the platform or the launcher that
+    submitted the run), else a new one that every process this one spawns inherits."""
+    return os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
+
+
+def _clean_requested(config: BaseConfig) -> bool:
+    return bool(config.clean) and not os.environ.get("NEVER_CLEAN")
+
+
+def check_run_dir(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+    """Fail at submit if ``prepare_run`` would refuse the run dir of ``config``, so a queued job does not wait to
+    fail. Changes nothing."""
+    if _clean_requested(config):
+        return
     validate_run_dir(
         config.run_dir,
         output_dir=config.output_dir,
         resuming=config.resume is not None,
-        clean=clean,
+        clean=False,
+        ckpt_output_dir=ckpt_output_dir,
+    )
+
+
+def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+    """Prepare the run dir of ``config`` (``run_dir``, ``output_dir``, ``clean``, ``resume``) for a submission of
+    the run: validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, empty it first) and create it and
+    ``ckpt_output_dir``.
+
+    The init step calls it for every attempt, and it acts on the first attempt of each submission only: a restarted
+    attempt finds its own ``$PRL_RUN_ID`` in the run dir's ``launcher/run_id``."""
+    marker = get_launcher_dir(config.run_dir) / RUN_ID_FILE
+    run_id = os.environ.get("PRL_RUN_ID")
+    if run_id is not None and marker.is_file() and marker.read_text() == run_id:
+        return
+    validate_run_dir(
+        config.run_dir,
+        output_dir=config.output_dir,
+        resuming=config.resume is not None,
+        clean=_clean_requested(config),
         ckpt_output_dir=ckpt_output_dir,
     )
     config.run_dir.mkdir(parents=True, exist_ok=True)
     if ckpt_output_dir is not None:
         ckpt_output_dir.mkdir(parents=True, exist_ok=True)
+    if run_id is not None:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(run_id)
 
 
 def clean_future_steps(output_dir: Path, resume_step: int) -> None:

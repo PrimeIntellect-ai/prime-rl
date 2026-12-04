@@ -469,6 +469,7 @@ class RLConfig(EntrypointConfig):
             **(self._run_fields() | {"monitors": self._orchestrator_monitors()}),
             ckpt=self._component_ckpt(OrchestratorCheckpointConfig, self.orchestrator.ckpt),
             output_dir=self.run_dir,
+            run_name=self.run.name,
             weight_broadcast=self._weight_broadcast_config(),
             inference=inference,
             env_worker_pool_ports=env_worker_pool_ports(
@@ -509,6 +510,7 @@ class RLConfig(EntrypointConfig):
                 self.orchestrator.log,
                 save_dir,
                 ports[key],
+                run_name=self.run.name,
                 store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
             )
             for key, (split, source) in sources.items()

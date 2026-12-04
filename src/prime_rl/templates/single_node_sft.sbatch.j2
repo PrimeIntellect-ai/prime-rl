@@ -28,8 +28,10 @@
 set -e
 
 export PROJECT_DIR={{ project_dir }}
-export PRL_ATTEMPT_CONFIG_DIR={{ config_dir }}
-export PRL_ATTEMPT_LOG_DIR={{ log_dir }}
+export OUTPUT_DIR={{ output_dir }}
+# The attempt that prepare-attempt (below) allocates for this job.
+export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
+export PRL_RUN_ID={{ prl_run_id }}
 
 # Setup environment
 cd $PROJECT_DIR
@@ -41,4 +43,12 @@ uv sync {{ sync_args }}
 # Pre-run command
 {{ pre_run_command }}
 {% endif %}
-uv run {{ entrypoint }} @ {{ config_path }} --slurm None --no-dry-run --no-clean
+# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
+# dir for it.
+{{ init_command }}
+
+# The run owner registers the Prime run around the node agent and fails it when the agent fails; every component
+# attaches through the $PRL_RUN_ID it exports.
+exec python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json \
+    python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node 0 --hosts localhost{% if ckpt_dir %} \
+    --ckpt-dir {{ ckpt_dir }} --grace-period {{ grace_period }}{% endif %}

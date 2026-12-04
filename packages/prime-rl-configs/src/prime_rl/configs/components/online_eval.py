@@ -93,6 +93,9 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
             sends=self.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
         )
 
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
     model: str | None = None
     """Name the inference server serves the model under. The name stays fixed across
     weight updates (weights are swapped in place), so per-step results are told apart by

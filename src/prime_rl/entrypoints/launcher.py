@@ -13,7 +13,9 @@ from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    check_run_dir,
     component_config_entries,
+    ensure_run_id,
     env_worker_pool_names,
     format_config_message,
     format_log_message,
@@ -21,10 +23,6 @@ from prime_rl.utils.pathing import (
     get_launcher_dir,
     get_launcher_log_dir,
     get_log_dir,
-    prepare_attempt_dirs,
-    prepare_run,
-    write_config,
-    write_launch_artifacts,
 )
 
 
@@ -41,42 +39,23 @@ def write_slurm_script(config: SupervisedConfig) -> tuple[Path, Path]:
         gpus_per_node=config.deployment.gpus_per_node,
         entrypoint=entrypoint,
     )
+    # The job allocates its attempt from the launch files (prepare-attempt), so a requeued job gets a new one.
+    bundle = write_bundle(config, config.run_dir)
+    keys = list(config.components())
+    components = [(entrypoint, bundle / f"{entrypoint}.json"), *component_config_entries(bundle, keys)]
+    logger.info(f"Launch files:\n{format_config_message(bundle, entrypoint, components)}")
+    nodes: dict[str, int] = {}
     if config.deployment.type == "multi_node":
-        # The job allocates its attempt from the launch files (prepare-attempt), so a requeued job gets a new one.
-        bundle = write_bundle(config, config.run_dir)
-        keys = list(config.components())
-        components = [(entrypoint, bundle / f"{entrypoint}.json"), *component_config_entries(bundle, keys)]
-        logger.info(f"Launch files:\n{format_config_message(bundle, entrypoint, components)}")
         num_infer_nodes = config.deployment.num_infer_nodes if config.eval is not None else 0
-        ckpt_dir = get_ckpt_dir(ckpt_output_dir(config.run_dir, config.ckpt)) if config.ckpt else None
-        script = template.render(
-            **common,
-            **node_agent_template_vars(
-                bundle,
-                config.deployment.num_train_nodes + num_infer_nodes,
-                ckpt_dir,
-                config.slurm.cleanup_grace_period,
-            ),
-            num_train_nodes=config.deployment.num_train_nodes,
-            num_infer_nodes=num_infer_nodes,
-            prl_run_id=os.environ["PRL_RUN_ID"],
-            run_name=config.run.name,
-        )
-        log_dir = get_log_dir(config.run_dir) / "latest"
-    else:
-        # The job runs this config locally, in the attempt allocated here: `<entrypoint> @ <entrypoint>.json
-        # --slurm None`.
-        config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
-        write_launch_artifacts(config_dir, entrypoint)
-        config_path = write_config(config_dir / f"{entrypoint}.json", config)
-        logger.info(f"Configs:\n{format_config_message(config_dir, entrypoint, [(entrypoint, config_path)])}")
-        script = template.render(
-            **common,
-            config_path=config_path,
-            config_dir=config_dir,
-            log_dir=log_dir,
-            launcher_dir=get_launcher_dir(config.run_dir),
-        )
+        nodes = dict(num_train_nodes=config.deployment.num_train_nodes, num_infer_nodes=num_infer_nodes)
+    ckpt_dir = get_ckpt_dir(ckpt_output_dir(config.run_dir, config.ckpt)) if config.ckpt else None
+    script = template.render(
+        **common,
+        **node_agent_template_vars(bundle, sum(nodes.values()) or 1, ckpt_dir, config.slurm.cleanup_grace_period),
+        **nodes,
+        prl_run_id=os.environ["PRL_RUN_ID"],
+    )
+    log_dir = get_log_dir(config.run_dir) / "latest"
 
     script_path = get_launcher_dir(config.run_dir) / f"{entrypoint}.sbatch"
     script_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +160,8 @@ def prepare_attempt(config: SupervisedConfig) -> None:
 
 
 def launch(config: SupervisedConfig):
-    prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
+    ensure_run_id()
+    check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
 
     from prime_rl.monitors.prime import launch_run
 

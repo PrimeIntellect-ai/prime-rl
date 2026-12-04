@@ -11,7 +11,6 @@ PROTECTED_ENV_VARS = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
         "PRL_RUN_ID",
-        "PRL_RUN_NAME",
         "WANDB_RUN_ID",
         "WANDB_SHARED_MODE",
         "WANDB_SHARED_LABEL",

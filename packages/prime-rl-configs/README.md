@@ -130,7 +130,7 @@ dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.jso
 
 A launcher runs a run in two steps, and adds no flag of its own:
 
-1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`. It allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
+1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`, with `PRL_RUN_ID` set. On the first attempt of a submission (a `PRL_RUN_ID` that the run dir has not seen) it prepares the run dir: it refuses a used run dir unless the run resumes, and with `clean` it empties it. It then allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
 2. On each node of each component: `<command> @ <run_dir>/configs/latest/resolved/<key>.json`. A component with `colocate` runs on the nodes of those components instead of nodes of its own.
 
 Every step shares one run dir, `<run_dir>` of the entrypoint config, on a shared file system:
@@ -150,8 +150,8 @@ A launcher gives each process only these environment variables:
 | `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. It can also name a component that the run talks to but does not start, such as the orchestrator of a trainer-only run. |
 | `PRL_COMPONENT` | The process's own key. |
 | `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
-| `PRL_RUN_ID` | The run's ID, the same for every process and every attempt of the run. |
-| `PRL_ADMIN_TOKEN` | The run's admin token, when `admin_token_vars` is not empty. Each process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. |
+| `PRL_RUN_ID` | The run's ID, the same for the init step, every process and every attempt of one submission. The launcher creates it, or takes the ID of the platform that registered the run. |
+| `PRL_ADMIN_TOKEN` | The run's admin token, when `admin_token_vars` is not empty. A run on several nodes needs it from its launcher; the node agent creates one only for a run on one node. Each process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. |
 
 Each process derives every peer address from them (`prime_rl.utils.wiring`): the router finds its engines, the orchestrator the router, every engine API server and every env worker pool replica, the trainer the orchestrator's rollout socket, and an engine its data parallel head. A process started without them runs every component on `localhost`. A `server_per_rank` engine starts one API server per data parallel rank of its node on `server.port + k`.
 

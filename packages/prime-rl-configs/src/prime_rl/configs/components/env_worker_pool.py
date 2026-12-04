@@ -70,6 +70,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     command = ["env-worker-pool"]
     kind = "service"
 
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
     env: SerializeAsAny[vf.EnvConfig] = vf.SingleAgentEnvConfig()
     """The environment — which env, its seed taskset, each agent, its knobs. Narrowed to the selected env's config class by the env id, else the taskset id."""
 
@@ -120,7 +123,13 @@ ENV_WORKER_POOL_BASE_PORT = 7400
 
 
 def env_worker_pool_config(
-    source: "EnvConfig", log: LogConfig, output_dir: Path, port: int, *, store_dir: Path | None = None
+    source: "EnvConfig",
+    log: LogConfig,
+    output_dir: Path,
+    port: int,
+    *,
+    run_name: str | None = None,
+    store_dir: Path | None = None,
 ) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
@@ -133,6 +142,7 @@ def env_worker_pool_config(
             "port": port,
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
+            "run_name": run_name,
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
         }
     )
