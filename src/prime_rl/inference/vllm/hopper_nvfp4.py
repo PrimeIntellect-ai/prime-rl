@@ -6,6 +6,7 @@ reproduce the Blackwell quantized operands, routing and finalize bit for bit wit
 and multiply the exactly dequantized operands on BF16 tensor cores; only the FP32 accumulation order differs.
 """
 
+import prime_kernels
 import torch
 import torch.nn.functional as F
 from torch.nn import Module
@@ -21,8 +22,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     weight_amax,
 )
 from vllm.model_executor.utils import replace_parameter
-
-import prime_kernels
 
 
 def _kernels():
