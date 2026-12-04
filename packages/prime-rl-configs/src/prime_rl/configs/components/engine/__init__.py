@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.base import BaseConfig, ComponentConfig
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
-from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
+from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
 from prime_rl.configs.components.engine.kv_cache import (
     HiSparseConfig,
     KVCacheOffloadConfig,
@@ -125,6 +125,10 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
+
+    pd_sidecar: PDSidecarConfig | None = None
+    """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
+    disaggregated deployment behind llm-d."""
 
     @model_validator(mode="after")
     def auto_setup_layout(self):

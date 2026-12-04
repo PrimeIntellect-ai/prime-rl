@@ -6,7 +6,6 @@ from urllib.parse import urlparse
 
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig
-from prime_rl.configs.components.router import VllmRouterConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
@@ -359,7 +358,6 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             num_prefill_replicas=infer_deploy.num_prefill_replicas,
             num_decode_replicas=infer_deploy.num_decode_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
-            router=config.inference.router,
             router_port=config.inference.server.port,
             prefill_port=infer_deploy.prefill_port,
             decode_port=infer_deploy.decode_port,
@@ -396,7 +394,6 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             nodes_per_infer_replica=config.deployment.infer_nodes_per_replica,
             num_infer_replicas=config.deployment.num_infer_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
-            router=config.inference.router if config.inference else VllmRouterConfig(),
             router_port=config.inference.server.port if config.inference else 8000,
             infer_nodes_per_replica=config.deployment.infer_nodes_per_replica,
             backend_port=config.inference.backend_port if config.inference else 8100,
