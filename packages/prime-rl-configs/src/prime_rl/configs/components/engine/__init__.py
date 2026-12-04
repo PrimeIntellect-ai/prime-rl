@@ -276,7 +276,8 @@ class EngineConfig(EngineSection, ComponentConfig):
             namespace.enable_scale_out = True
 
         # vLLM's DeepseekV2-family (and transformers-backend MoE) gates read
-        # `moe_router_dtype` off the HF config to pick the router logits dtype.
+        # `moe_router_dtype` off the HF config to pick the router logits dtype;
+        # prime-rl patches Qwen3-Next/Qwen3.5 to do the same.
         if self.enable_fp32_router_logits:
             hf_overrides = getattr(namespace, "hf_overrides", None) or {}
             hf_overrides.setdefault("moe_router_dtype", "float32")

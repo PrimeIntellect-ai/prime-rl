@@ -36,6 +36,7 @@ def apply_shared_vllm_patches():
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
     monkey_patch_moe_runner_loads_score_correction_bias()
+    monkey_patch_qwen3_next_router_dtype()
     monkey_patch_packed_sampling_masks()
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
@@ -1543,6 +1544,41 @@ def monkey_patch_minimax_m2_named_norm_loaders():
 
     __init__._prime_named_loader = True
     MiniMaxText01RMSNormTP.__init__ = __init__
+
+
+def monkey_patch_qwen3_next_router_dtype():
+    """Build vLLM's Qwen3-Next MoE block (also used by Qwen3.5/3.6) with the router logits dtype from
+    ``moe_router_dtype``, as vLLM's DeepSeek-V2 family does. vLLM constructs its gate without ``out_dtype``, so
+    ``enable_fp32_router_logits`` had no effect and router logits stayed BF16 while the trainer computes them in FP32.
+    The dtype also has to reach the fused MoE at construction, where it selects the kernel.
+    """
+    from functools import partial
+
+    from vllm.model_executor.models import qwen3_next
+
+    block = qwen3_next.Qwen3NextSparseMoeBlock
+    if getattr(block.__init__, "_prime_router_dtype", False):
+        return
+    original_init = block.__init__
+
+    def __init__(self, vllm_config, *args, **kwargs):
+        model_config = vllm_config.model_config
+        router_dtype = getattr(model_config.hf_text_config, "moe_router_dtype", None) or getattr(
+            model_config.hf_config, "moe_router_dtype", None
+        )
+        if router_dtype != "float32":
+            original_init(self, vllm_config, *args, **kwargs)
+            return
+        gate_linear, fused_moe_factory = qwen3_next.GateLinear, qwen3_next.FusedMoEFactory
+        qwen3_next.GateLinear = partial(gate_linear, out_dtype=torch.float32)
+        qwen3_next.FusedMoEFactory = partial(fused_moe_factory, router_logits_dtype=torch.float32)
+        try:
+            original_init(self, vllm_config, *args, **kwargs)
+        finally:
+            qwen3_next.GateLinear, qwen3_next.FusedMoEFactory = gate_linear, fused_moe_factory
+
+    __init__._prime_router_dtype = True
+    block.__init__ = __init__
 
 
 def monkey_patch_moe_runner_loads_score_correction_bias():
