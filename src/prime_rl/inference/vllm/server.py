@@ -8,6 +8,7 @@ import uvloop
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from starlette.datastructures import State
+from vllm.config import ProfilerConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
 from vllm.entrypoints.launchers.api_server.app_state import init_app_state
@@ -276,6 +277,9 @@ def server(config: EngineConfig):
     parser = make_arg_parser(parser)
     args = parser.parse_args(args=[], namespace=namespace)
     assert args is not None
+    # A pre-populated namespace skips argparse's type conversion; vLLM's API server requires the dataclass.
+    if isinstance(args.profiler_config, dict):
+        args.profiler_config = ProfilerConfig(**args.profiler_config)
     validate_parsed_serve_args(args)
 
     # Set the worker extension class based on the broadcast backend
