@@ -156,7 +156,7 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     token_vars = dict.fromkeys(var for use in uses for var in use if var is not None)
     launch = {
         "version": LAUNCH_VERSION,
-        "admin_token_vars": list(token_vars) if any(use.checks for use in uses) else [],
+        "admin_token_vars": list(token_vars),
         "init": {"command": ["prepare-attempt", name], "config": f"{name}.json"},
         "components": {
             key: {"command": type(component).command, "kind": type(component).kind, **placement[key].model_dump()}

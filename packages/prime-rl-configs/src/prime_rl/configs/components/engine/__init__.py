@@ -113,7 +113,9 @@ class EngineConfig(EngineSection, ComponentConfig):
     kind = "service"
 
     def admin_token_use(self) -> AdminTokenUse:
-        return AdminTokenUse(checks=self.server.admin_token_var)
+        # An engine that does not require the run's token checks only one that its own environment sets, so a
+        # launcher must not make one that no client of a standalone server knows.
+        return AdminTokenUse(checks=self.server.admin_token_var if self.server.require_admin_token else None)
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Transport the engine receives updated weights over. It selects the vLLM worker extension."""

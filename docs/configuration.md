@@ -244,7 +244,7 @@ Each process sets these itself when it starts, the same way on every launcher (l
 3. Your top-level `[env_vars]`.
 4. Your `[component.env_vars]`.
 
-`env_vars` cannot set the variables that the launcher owns: `CUDA_VISIBLE_DEVICES` (GPU partitioning), `PRL_RUN_ID`, `PRL_RUN_NAME`, `WANDB_RUN_ID` and `WANDB_SHARED_*`.
+`env_vars` cannot set the variables that the launcher owns: `CUDA_VISIBLE_DEVICES` (GPU partitioning), `PRL_RUN_ID`, `PRL_RUN_NAME` and `WANDB_RUN_ID`.
 
 For standalone `sft` and `inference` configs, `[env_vars]` applies to that entrypoint's process(es). For disaggregated P/D inference, the role-specific [`deployment.{prefill,decode}_env_vars`](inference.md) layer on top of any shared inference env vars.
 

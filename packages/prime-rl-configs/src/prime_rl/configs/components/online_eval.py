@@ -85,7 +85,7 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     and runs the due sources against the updated weights. The launcher fills the fields below
     from the resolved SFT config."""
 
-    command = ["python", "-m", "prime_rl.eval.online"]
+    command = ["python", "-m", "prime_rl.components.online_eval"]
     kind = "task"
 
     def admin_token_use(self) -> AdminTokenUse:
