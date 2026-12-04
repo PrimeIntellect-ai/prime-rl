@@ -12,5 +12,7 @@ class PretrainConfig(PretrainTrainerSection, SupervisedConfig):
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run pretrain`` accepts only
     "pretrain" (or no mode)."""
 
+    trainer_module = "prime_rl.trainer.pretrain.train"
+
     def trainer_config(self) -> PretrainTrainerConfig:
         return build_component_config(PretrainTrainerConfig, self, weight_broadcast=self.weight_broadcast_config())

@@ -27,258 +27,91 @@
 # allocation instead of leaving zombie processes holding nodes.
 set -e
 
-{% from "_wiring.sh.j2" import node_rank %}
-# Configs
-export NUM_TRAIN_NODES={{ num_train_nodes }}
-export GPUS_PER_NODE={{ gpus_per_node }}
-
 # Paths
 export PROJECT_DIR={{ project_dir }}
 export CONFIG_DIR={{ config_dir }}
-export TRAIN_CONFIG_PATH={{ config_path }}
 export OUTPUT_DIR={{ output_dir }}
-export LAUNCHER_DIR={{ launcher_dir }}
 export LOG_DIR={{ log_dir }}
-export PRL_ATTEMPT_CONFIG_DIR=$CONFIG_DIR
-export PRL_ATTEMPT_LOG_DIR=$LOG_DIR
-mkdir -p $LOG_DIR/trainer
-ln -sfn trainer/node_0.log $LOG_DIR/trainer.log
-{% if online_eval -%}
-mkdir -p $LOG_DIR/inference
-ln -sfn inference/node_0.log $LOG_DIR/inference.log
-{% endif %}
-# Clean exits do not trigger srun --kill-on-bad-exit. Each terminal role
-# publishes its successful exit so every node uses the same completion condition.
-export TRAINER_DONE=$LAUNCHER_DIR/.sft_trainer_done_$SLURM_JOB_ID
-{% if online_eval -%}
-export EVAL_DONE=$LAUNCHER_DIR/.sft_eval_done_$SLURM_JOB_ID
-{%- endif %}
-mkdir -p "$LAUNCHER_DIR"
-rm -f "$TRAINER_DONE"{% if online_eval %} "$EVAL_DONE"{% endif %}
+mkdir -p $LOG_DIR
+# A task marks its success here; every node's agent stops once every task has.
+rm -rf {{ done_dir }}
 
 export PRL_RUN_ID={{ prl_run_id }}
 export PRL_RUN_NAME={{ run_name }}
-{% if wandb_shared %}
-# Trainer and online-eval log to one shared W&B run. The trainer creates the run,
-# and the online-eval process finalizes it after the final epoch.
-export WANDB_SHARED_MODE=1
-export WANDB_SHARED_PRIMARY=trainer
-export WANDB_SHARED_FINISHER=online-eval
-export WANDB_PROGRAM="uv run {{ entrypoint }}"
-{% endif %}
 
-# Networking
-{% include "_wiring.sh.j2" %}
-HOSTNAMES=( $(scontrol show hostnames $SLURM_JOB_NODELIST) )
-export ALL_HOSTNAMES_STR="${HOSTNAMES[*]}"
-export MASTER_ADDR="${HOSTNAMES[{{ node_map.trainer[0] }}]}"
-export MASTER_PORT=29500
-echo "MASTER_ADDR=${MASTER_ADDR}"
-echo "MASTER_PORT=${MASTER_PORT}"
-{% if uses_modelexpress_server -%}
-{% if launch_modelexpress -%}
-export WEIGHT_BROADCAST_HOST="${HOSTNAMES[{{ node_map['modelexpress-server'][0] }}]}"
-{% else -%}
-export WEIGHT_BROADCAST_HOST="{{ modelexpress_host }}"
-{% endif -%}
-export MODEL_EXPRESS_PORT={{ modelexpress_port }}
-echo "WEIGHT_BROADCAST_HOST=${WEIGHT_BROADCAST_HOST}"
-echo "MODEL_EXPRESS_PORT=${MODEL_EXPRESS_PORT}"
-{% endif %}
-
-# Install environment
+# Setup environment
 cd $PROJECT_DIR
 [ -f .env ] && source .env
 source .venv/bin/activate
 {% if not shared_fs %}
-# Node-local venv (e.g. UV_PROJECT_ENVIRONMENT on /tmp): run the sync once on
-# every node. Re-source .env because unexported vars do not cross srun.
+# Node-local venv (e.g. UV_PROJECT_ENVIRONMENT on /tmp): a bare `uv sync` would only
+# build the batch node, so srun runs it on every node (one task each) and blocks until
+# all finish. `set -e` above aborts the job if any node's sync fails. Re-source .env
+# inside the task because unexported vars in .env don't cross srun even with normal
+# SLURM env propagation; otherwise uv would silently fall back to the shared .venv.
 srun --ntasks-per-node=1 bash -s <<'SYNC_SH'
+set -e
 cd $PROJECT_DIR && { [ -f .env ] && source .env || true; } && uv sync {{ sync_args }}
 SYNC_SH
 {% else %}
-# Shared venv: one sync on the batch node populates it for all nodes.
+# Shared (NFS) venv: one sync on the batch node populates it for all nodes.
 uv sync {{ sync_args }}
 {% endif %}
+# The environment is synced above. Every later `uv run` would sync it again, and the per-process syncs race.
+export UV_NO_SYNC=1
 
 {% if pre_run_command %}
 # Pre-run command
 {{ pre_run_command }}
 {% endif %}
+{% if admin_token_var %}
+# The run's admin token, which guards the engines' admin routes and the control APIs.
+# Generated here unless the submitting environment or .env provides one, so it is
+# never written to this script. Each node agent hands it only to the processes that use it.
+export {{ admin_token_var }}=${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}
+{% endif %}
 
-# Cleanup stale node-local state from prior jobs. Orphan python, torchrun, and
-# vLLM processes can otherwise retain GPUs or IPC files after SLURM termination.
+# Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
+# processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
+# termination and cause the next launch to hang (e.g. decode engines stuck at
+# "Waiting for READY message from DP Coordinator"). Harmless on clean nodes.
+#
+# `bash -s` with a heredoc on stdin keeps the script body out of every bash
+# / srun argv — otherwise `pkill -f "[v]llm"` self-matches the cleanup procs
+# because the surviving literal `vllm` strings below appear in the cmdline.
 srun bash -s <<'CLEANUP_SH'
     pkill -9 -f "[p]ython.*prime_rl" 2>/dev/null
     pkill -9 -f "[t]orchrun" 2>/dev/null
     pkill -9 -f "[v]llm-router" 2>/dev/null
+    # llm-d router procs (EPP + Envoy + decode pd-sidecar) left over from a prior run.
+    pkill -9 -f "[e]pp.*pool-name" 2>/dev/null
+    pkill -9 -f "[e]nvoy.*envoy.yaml" 2>/dev/null
+    pkill -9 -f "[p]d-sidecar" 2>/dev/null
     pkill -9 -f "[v]llm" 2>/dev/null
     pkill -9 -f "[p]rime_rl" 2>/dev/null
+    # Also match prctl-set process names (kernel comm) like "vllm::router"
+    # which pkill -f does not see because -f only matches the cmdline.
     pkill -9 "vllm" 2>/dev/null
     pkill -9 "vllm::.*" 2>/dev/null
-{%- if launch_modelexpress %}
+    # Mooncake store (master + client) left over from a prior offload run. -x matches
+    # the exact process name, so it never hits the worktree path (e.g. mooncake-baby).
+    pkill -9 -x mooncake_master 2>/dev/null
+    pkill -9 -x mooncake_client 2>/dev/null
+{% if 'modelexpress-server' in node_map %}
     pkill -9 -f "[m]odelexpress-server" 2>/dev/null
     pkill -9 -x valkey-server 2>/dev/null
-{%- endif %}
+{% endif %}
     sleep 2
     rm -rf /dev/shm/vllm-* /dev/shm/vllm_* /tmp/vllm-* /tmp/vllm_* /tmp/torch-* /tmp/torchelastic_* 2>/dev/null
-    procs=$(ps -eo comm,args | grep -E "python|torchrun|vllm|vllm::" | grep -v grep | wc -l)
+    procs=$(ps -eo comm,args | grep -E "python|torchrun|vllm|vllm::|mooncake_|[e]pp |envoy|pd-sidecar" | grep -v grep | wc -l)
     gpu=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk "{s+=\$1} END {print s}")
     echo "[node-cleanup] $(hostname) procs=$procs gpu_mem=${gpu}MiB"
 CLEANUP_SH
 
-# Run trainer and online-eval roles in one SLURM step. A non-zero exit on any
-# node terminates the other roles. Clean trainer exits let the final eval drain.
-# The run owner registers the Prime run around the step and fails it when the
-# step fails; every role attaches through the $RUN_ID it exports.
-{% if admin_token.guards %}
-# The run's admin token, which guards the engines' admin routes and the control APIs.
-# Generated here unless the submitting environment or .env provides one, so it is
-# never written to this script.
-export PRL_ADMIN_TOKEN=${{ '{' }}{{ admin_token.names[0] }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}
-{% endif %}
+# Run the trainer and its online evals: one node agent per node starts that node's
+# processes from {{ plan_path }}. --kill-on-bad-exit=1 propagates a non-zero exit on
+# any node to all other tasks. The run owner registers the Prime run around the step
+# and fails it when the step fails.
 python -m prime_rl.entrypoints.run_owner {{ entrypoint }} {{ run_config_path }} srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
-    set -o pipefail
-{%- if wandb_shared %}
-    # The run owner set $PRL_RUN_ID to the Prime run's id.
-    export WANDB_RUN_ID=$PRL_RUN_ID
-{%- endif %}
-
-    cd $PROJECT_DIR
-    [ -f .env ] && source .env
-    source $PROJECT_DIR/.venv/bin/activate
-{%- if admin_token.guards %}
-    # Keep the admin token out of the environment: only the online evals, which call the
-    # engines' admin routes, are started with it. The engines and the trainer's control
-    # API only check it, so they get its SHA-256 digest; the env worker pools and the
-    # router get neither.
-    ADMIN_TOKEN=$PRL_ADMIN_TOKEN
-    ADMIN_TOKEN_DIGEST=$(printf '%s' "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)
-    unset PRL_ADMIN_TOKEN{% for name in admin_token.names %} {{ name }} {{ name }}_SHA256{% endfor %}
-{%- endif %}
-    ulimit -n 65536
-
-    IB_HCA=$(ibv_devinfo 2>/dev/null | sed -n -e "/hca_id/p" -e "/link_layer:/p" | grep -B1 InfiniBand | grep hca_id | sed -e "s/^hca_id://g" | tr -d "[[:blank:]]" | paste -sd,)
-    [ -n "$IB_HCA" ] && export NCCL_IB_HCA=$IB_HCA
-
-{% include '_launch_modelexpress.sh.j2' %}
-{%- if online_eval %}
-
-    {{ node_rank("ENGINE_NODE_RANK", node_map.engine) }}
-    if [ -n "$ENGINE_NODE_RANK" ]; then
-        INFER_NODE_RANK=$SLURM_PROCID
-        (
-            # Inference env vars: launcher defaults + [env_vars] + [inference.env_vars]
-{%- for key, value in inference_env_vars.items() %}
-            export {{ key }}="{{ value }}"
-{%- endfor %}
-            # FlashInfer autotune results on shared storage, so a restart reuses them on any host. One directory per
-            # node gives each file a single writer: a rank of this node's engine.
-            export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
-            echo "INFER_NODE_RANK=${INFER_NODE_RANK}" | tee $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
-            # The engine starts one API server per data parallel rank of this node.
-            {% if admin_token.guards and admin_token.by_process.inference.checks %}{{ admin_token.by_process.inference.checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_COMPONENT=engine PRL_NODE_RANK=$ENGINE_NODE_RANK uv run engine @ $CONFIG_DIR/engine.json \
-                2>&1 | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log
-        ) &
-        ENGINE_PID=$!
-    fi
-
-    {{ node_rank("ROUTER_NODE_RANK", node_map.router) }}
-    if [ -n "$ROUTER_NODE_RANK" ]; then
-        PRL_COMPONENT=router PRL_NODE_RANK=$ROUTER_NODE_RANK uv run router @ $CONFIG_DIR/router.json \
-            > $LOG_DIR/inference/router.log 2>&1 &
-    fi
-{%- for key, split, name in env_worker_pools %}
-
-    {{ node_rank("POOL_NODE_RANK", node_map[key]) }}
-    if [ -n "$POOL_NODE_RANK" ]; then
-        mkdir -p $LOG_DIR/envs/{{ split }}
-        PRL_COMPONENT={{ key }} PRL_NODE_RANK=$POOL_NODE_RANK uv run env-worker-pool @ $CONFIG_DIR/{{ key }}.json \
-            > $LOG_DIR/envs/{{ split }}/{{ name }}.log 2>&1 &
-    fi
-{%- endfor %}
-
-    {{ node_rank("EVAL_NODE_RANK", node_map["online-eval"]) }}
-    if [ -n "$EVAL_NODE_RANK" ]; then
-        (
-            # Online evals drive inference through the router and send admin operations directly to each engine.
-{%- for key, value in online_eval_env_vars.items() %}
-            export {{ key }}="{{ value }}"
-{%- endfor %}
-            {% if admin_token.guards and admin_token.by_process['online-eval'].sends %}{{ admin_token.by_process['online-eval'].sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process['online-eval'].checks %}{{ admin_token.by_process['online-eval'].checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_COMPONENT=online-eval PRL_NODE_RANK=$EVAL_NODE_RANK PRL_LOG_DIR=$LOG_DIR WANDB_SHARED_LABEL=online-eval uv run python -m prime_rl.eval.online \
-                @ $CONFIG_DIR/online-eval.json \
-                2>&1 | tee $LOG_DIR/eval.log
-            COMPONENT_CODE=$?
-            if [ "$COMPONENT_CODE" -eq 0 ]; then
-                touch "$EVAL_DONE" || exit $?
-            fi
-            exit "$COMPONENT_CODE"
-        ) &
-    fi
-{%- endif %}
-
-    {{ node_rank("TRAIN_NODE_RANK", node_map.trainer) }}
-    if [ -n "$TRAIN_NODE_RANK" ]; then
-        (
-            # Trainer env vars: launcher defaults + [env_vars]
-{%- for key, value in trainer_env_vars.items() %}
-            export {{ key }}="{{ value }}"
-{%- endfor %}
-            echo $ALL_HOSTNAMES_STR | tee $LOG_DIR/trainer/node_${TRAIN_NODE_RANK}.log
-            {% if admin_token.guards and admin_token.by_process.trainer.checks %}{{ admin_token.by_process.trainer.checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_COMPONENT=trainer PRL_NODE_RANK=$TRAIN_NODE_RANK WANDB_SHARED_LABEL=trainer uv run torchrun \
-                --role=trainer \
-                --nnodes=$NUM_TRAIN_NODES \
-                --nproc-per-node=$GPUS_PER_NODE \
-                --node-rank=$TRAIN_NODE_RANK \
-                --rdzv-endpoint=$MASTER_ADDR:$MASTER_PORT \
-                --rdzv-id=job_$SLURM_JOB_ID \
-                --log-dir=$LOG_DIR/trainer/torchrun \
-                --tee=3 \
-                --redirects=3 \
-                --local-ranks-filter={{ ranks_filter }} \
-                -m prime_rl.trainer.{{ entrypoint }}.train \
-                @ $TRAIN_CONFIG_PATH \
-                2>&1 | sed -u 's/^\[[a-zA-Z]*[0-9]*\]://' | tee -a $LOG_DIR/trainer/node_${TRAIN_NODE_RANK}.log
-            COMPONENT_CODE=$?
-            if [ "$COMPONENT_CODE" -eq 0 ] && [ "$TRAIN_NODE_RANK" -eq 0 ]; then
-                touch "$TRAINER_DONE" || exit $?
-            fi
-            exit "$COMPONENT_CODE"
-        ) &
-    fi
-
-# Every node stays in the shared srun step until all terminal roles finish.
-{% if online_eval -%}
-( until [ -f "$TRAINER_DONE" ] && [ -f "$EVAL_DONE" ]; do sleep 10; done ) &
-{% else -%}
-( until [ -f "$TRAINER_DONE" ]; do sleep 10; done ) &
-{% endif -%}
-COMPLETION_PID=$!
-
-# Ignore clean component exits until the shared completion condition is met.
-# Propagate failures through --kill-on-bad-exit=1.
-{%- if online_eval %}
-# Inference servers must outlive the run, so a clean server exit is a failure.
-{%- endif %}
-while true; do
-    wait -n -p FINISHED_PID
-    EXIT_CODE=$?
-    if [ "$EXIT_CODE" -ne 0 ] || [ "${FINISHED_PID:-}" = "$COMPLETION_PID" ]; then
-        break
-    fi
-{%- if online_eval %}
-    if [ "$FINISHED_PID" = "${ENGINE_PID:-}" ]; then
-        echo "[$(hostname)] engine exited with code 0 before the run completed"
-        EXIT_CODE=1
-        break
-    fi
-{%- endif %}
-done
-
-REMAINING_PIDS=$(jobs -p)
-echo "[$(hostname)] completion condition met with code $EXIT_CODE - terminating remaining processes"
-for pid in $REMAINING_PIDS; do
-    kill -TERM $pid 2>/dev/null || true
-done
-exit $EXIT_CODE
+{% include "_node_agent.sh.j2" %}
 LAUNCH_SH

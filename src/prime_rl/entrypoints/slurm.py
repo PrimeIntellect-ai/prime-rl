@@ -4,8 +4,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from prime_rl.configs.base import Placement
+from prime_rl.configs.blocks.process import ENGINE_KEYS
 from prime_rl.configs.blocks.slurm import SlurmConfig
-from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
+from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
+from prime_rl.configs.entrypoints.inference import ServingSection
+from prime_rl.entrypoints.node_agent import NodePlan, admin_token_uses, write_plan
 from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.logger import get_logger
 
@@ -36,22 +39,6 @@ def submit_sbatch(script_path: Path, log_message: str) -> None:
         logger.error(f"sbatch failed: {result.stderr.strip()}")
         sys.exit(1)
     logger.success(f"{result.stdout.strip()}\n\n{log_message}")
-
-
-def modelexpress_template_vars(weight_broadcast: WeightBroadcastConfig | None, launch: bool) -> dict[str, Any]:
-    """Variables of the multi-node sbatch templates' ModelExpress server (``_launch_modelexpress.sh.j2``).
-    ``launch`` starts a job-scoped server from ``modelexpress-server.json``; otherwise the job uses the one at
-    ``weight_broadcast.host``."""
-    mx = weight_broadcast if weight_broadcast is not None and weight_broadcast.type == "modelexpress" else None
-    return {
-        "uses_modelexpress_server": mx is not None,
-        "launch_modelexpress": mx is not None and launch,
-        "modelexpress_host": mx.host if mx is not None else "",
-        "modelexpress_port": mx.port if mx is not None else 0,
-    }
-
-
-ENGINE_KEYS = ("engine", "engine-prefill", "engine-decode")
 
 
 def node_map(
@@ -90,3 +77,30 @@ def node_map(
         else:
             nodes[key] = list(range(where.replicas * where.nodes))
     return nodes
+
+
+def mooncake_offloads(config: ServingSection | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
+    """Mooncake offload per role (``prefill``/``decode``, or ``all``), for the shared store that a job's engine
+    nodes start."""
+    if config is None:
+        return {}
+    return {
+        role: offload
+        for role, offload in config.kv_cache_offload_by_role.items()
+        if offload is not None and offload.type == "mooncake"
+    }
+
+
+def node_agent_template_vars(plan: NodePlan, inference: ServingSection | None) -> dict[str, Any]:
+    """The variables of a multi-node template's run step (``_node_agent.sh.j2``), with ``plan`` written next to
+    the component configs. ``inference`` is the run's inference section, if it serves any."""
+    uses = admin_token_uses(plan.processes)
+    return {
+        "plan_path": write_plan(plan),
+        "done_dir": plan.done_dir,
+        "node_map": plan.node_map,
+        "engine_keys": [key for key in ENGINE_KEYS if key in plan.node_map],
+        "admin_token_var": uses.names[0] if uses.guards else None,
+        "mooncake_offloads": mooncake_offloads(inference),
+        "is_disaggregated": "prefill" in plan.node_map,
+    }

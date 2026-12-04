@@ -4,57 +4,28 @@ import sys
 from pathlib import Path
 
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
-from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
-from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, node_map, submit_sbatch
+from prime_rl.entrypoints.node_agent import DONE_DIR, NodePlan, local_agent
+from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_vars, node_map, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
-from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
     component_config_entries,
     component_config_path,
-    env_worker_pool_command,
     env_worker_pool_names,
     format_config_message,
     format_log_message,
     get_ckpt_dir,
     get_launcher_dir,
     get_launcher_log_dir,
-    launcher_attempt_env,
     prepare_attempt_dirs,
     prepare_run,
     write_component_configs,
     write_config,
     write_launch_artifacts,
 )
-from prime_rl.utils.process import (
-    DEFAULT_COMMON_ENV_VARS,
-    DEFAULT_INFERENCE_ENV_VARS,
-    DEFAULT_TRAINER_ENV_VARS,
-    ProcessGroup,
-    partition_gpus,
-    torchrun_cmd,
-)
-from prime_rl.utils.wiring import Wiring
-
-
-def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
-    """The online evals call the engines' admin routes, so they get the token; the inference
-    server and the control APIs only check it, so they get its digest."""
-    online_eval = config.eval
-    return AdminTokenUses(
-        {
-            "inference": TokenUse(checks=config.inference.server.admin_token_var if config.inference else None),
-            "online-eval": TokenUse(
-                sends=online_eval.client.admin_token_var if online_eval else None,
-                checks=online_eval.control.admin_token_var if online_eval and online_eval.control else None,
-            ),
-            "trainer": TokenUse(checks=config.control.admin_token_var if config.control else None),
-        }
-    )
 
 
 def write_configs(config: SupervisedConfig, config_dir: Path, entrypoint: str) -> list[str]:
@@ -73,19 +44,13 @@ def write_slurm_script(
     log_dir: Path,
     script_path: Path,
     prl_run_id: str,
-    wandb_shared: bool,
     entrypoint: str,
 ) -> None:
-    """Write the SLURM script to disk. The trainer runs ``config_path``; a multi-node
-    job's run owner registers the Prime run from ``run_config_path``."""
+    """Write the SLURM script to disk. A single-node job runs ``config_path``; a multi-node
+    job's processes run the component configs next to it, and its run owner registers the
+    Prime run from ``run_config_path``."""
     assert config.slurm is not None
     template = load_slurm_template(config.slurm)
-
-    trainer_env_vars = {
-        **DEFAULT_COMMON_ENV_VARS,
-        **DEFAULT_TRAINER_ENV_VARS,
-        **config.env_vars,
-    }
 
     if config.deployment.type == "single_node":
         script = template.render(
@@ -100,55 +65,31 @@ def write_slurm_script(
             entrypoint=entrypoint,
         )
     else:
-        online_eval = config.eval is not None
-        modelexpress_vars = modelexpress_template_vars(
-            config.weight_broadcast if online_eval else None, config.slurm.launch_modelexpress
+        placement = config.placement()
+        plan = NodePlan(
+            config_dir=config_path.parent,
+            log_dir=log_dir,
+            done_dir=get_launcher_dir(config.run_dir) / DONE_DIR,
+            processes=config.processes(),
+            placement=placement,
+            node_map=node_map(placement),
+            ckpt_dir=get_ckpt_dir(ckpt_output_dir(config.run_dir, config.ckpt)) if config.ckpt else None,
+            grace_period=config.slurm.cleanup_grace_period,
         )
-        eval_vars = {}
-        if online_eval:
-            assert config.inference is not None
-            inference_env_vars = {
-                **DEFAULT_COMMON_ENV_VARS,
-                **DEFAULT_INFERENCE_ENV_VARS,
-                **config.env_vars,
-                **config.inference.env_vars,
-            }
-            eval_vars = {
-                "inference_env_vars": inference_env_vars,
-                "online_eval_env_vars": {
-                    **DEFAULT_COMMON_ENV_VARS,
-                    "LOGURU_FORCE_COLORS": "1",
-                    **config.env_vars,
-                },
-                "env_worker_pools": [
-                    (env_worker_pool_key("eval", name), "eval", name)
-                    for name in env_worker_pool_names(config.components(), "eval")
-                ],
-            }
         script = template.render(
             **config.slurm.template_vars,
-            config_path=config_path,
+            **node_agent_template_vars(plan, config.inference if config.eval is not None else None),
             run_config_path=run_config_path,
             config_dir=config_path.parent,
             log_dir=log_dir,
             output_dir=config.run_dir,
-            launcher_dir=get_launcher_dir(config.run_dir),
             launcher_log_dir=get_launcher_log_dir(config.run_dir),
-            trainer_env_vars=trainer_env_vars,
-            num_nodes=config.deployment.num_train_nodes,
             num_train_nodes=config.deployment.num_train_nodes,
-            num_infer_nodes=config.deployment.num_infer_nodes if online_eval else 0,
+            num_infer_nodes=config.deployment.num_infer_nodes if config.eval is not None else 0,
             gpus_per_node=config.deployment.gpus_per_node,
-            ranks_filter=",".join(map(str, config.log.ranks_filter)),
             prl_run_id=prl_run_id,
-            wandb_shared=wandb_shared,
             run_name=config.run.name,
-            online_eval=online_eval,
-            admin_token=admin_token_uses(config),
-            node_map=node_map(config.placement()),
             entrypoint=entrypoint,
-            **eval_vars,
-            **modelexpress_vars,
         )
 
     script_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,9 +122,6 @@ def launch_slurm(config: SupervisedConfig, entrypoint: str):
         keys = list(config.components())
         components = [(entrypoint, config_path)]
 
-    # Trainer and online-eval processes log to a single shared W&B run.
-    wandb_shared = online_eval and config.monitors.wandb is not None
-
     launcher_dir = get_launcher_dir(config.run_dir)
     logger.info(f"Configs:\n{format_config_message(config_dir, entrypoint, components)}")
     script_path = launcher_dir / f"{entrypoint}.sbatch"
@@ -194,7 +132,6 @@ def launch_slurm(config: SupervisedConfig, entrypoint: str):
         log_dir,
         script_path,
         os.environ["PRL_RUN_ID"],
-        wandb_shared,
         entrypoint,
     )
     logger.info(f"Wrote SLURM script to {script_path}")
@@ -248,150 +185,20 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
     )
     dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
 
-    # Partition GPUs (inference first, then the trainer) only when the launcher must split
-    # them between processes; plain SFT leaves them to torchrun.
-    infer_gpu_ids: list[int] = []
-    trainer_gpu_ids: list[int] = []
-    if config.inference is not None:
-        infer_gpu_ids, trainer_gpu_ids = partition_gpus(
-            config.deployment.num_infer_gpus, config.deployment.num_train_gpus
-        )
-
-    # Trainer and online-eval log to a single shared W&B run whose id ($WANDB_RUN_ID)
-    # equals $PRL_RUN_ID, one label per process.
-    wandb_shared_env: dict[str, str] = {}
-    if config.eval is not None:
-        # The trainer creates the run; the online-eval process (which drains its final
-        # evals after the trainer exits) finalizes it.
-        wandb_shared_env = {
-            "WANDB_SHARED_MODE": "1",
-            "WANDB_RUN_ID": os.environ["PRL_RUN_ID"],
-            "WANDB_SHARED_PRIMARY": "trainer",
-            "WANDB_SHARED_FINISHER": "online-eval",
-            "WANDB_PROGRAM": f"uv run {entrypoint}",
-            "WANDB_ARGS": json.dumps(sys.argv),
-        }
-
-    base_env, admin_envs = admin_token_uses(config).split(os.environ)
-    wiring = Wiring.local(config.placement())
-
-    with ProcessGroup() as processes:
-        modelexpress = config.modelexpress_server_config()
-        if modelexpress is not None:
-            logger.info(f"Starting ModelExpress server on port {modelexpress.port}")
-            launch_modelexpress_server(
-                processes,
-                component_config_path(config_dir, "modelexpress-server"),
-                modelexpress.port,
-                log_dir,
-                base_env,
-            )
-
-        # Optionally, start the inference server for online evals
-        if config.inference is not None:
-            logger.info(f"Starting inference on GPU(s) {' '.join(map(str, infer_gpu_ids))}")
-            processes.start(
-                "router",
-                ["router", "@", component_config_path(config_dir, "router").as_posix()],
-                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **wiring.env("router")},
-                log_path=log_dir / "router.log",
-            )
-            processes.start(
-                "inference",
-                ["engine", "@", component_config_path(config_dir, "engine").as_posix()],
-                env={
-                    **base_env,
-                    **DEFAULT_COMMON_ENV_VARS,
-                    **DEFAULT_INFERENCE_ENV_VARS,
-                    **config.env_vars,
-                    **config.inference.env_vars,
-                    **admin_envs.get("inference", {}),
-                    **wiring.env("engine"),
-                    "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
-                },
-                log_path=log_dir / "inference.log",
-            )
-
-        # Start one env worker pool per eval source. The online-eval process polls each pool until it answers.
-        for name in env_worker_pool_names(keys, "eval"):
-            logger.info(f"Starting {name} env worker pool")
-            processes.start(
-                f"env/eval/{name}",
-                env_worker_pool_command(config_dir, "eval", name),
-                env={
-                    **base_env,
-                    **DEFAULT_COMMON_ENV_VARS,
-                    **config.env_vars,
-                    **wiring.env(env_worker_pool_key("eval", name)),
-                },
-                log_path=log_dir / "envs" / "eval" / f"{name}.log",
-            )
-
-        if config.eval is not None:
-            logger.info("Starting online evals")
-            processes.start(
-                "online-eval",
-                [
-                    sys.executable,
-                    "-m",
-                    "prime_rl.eval.online",
-                    "@",
-                    component_config_path(config_dir, "online-eval").as_posix(),
-                ],
-                env={
-                    **base_env,
-                    **DEFAULT_COMMON_ENV_VARS,
-                    "LOGURU_FORCE_COLORS": "1",
-                    **config.env_vars,
-                    **admin_envs.get("online-eval", {}),
-                    "PRL_ATTEMPT_CONFIG_DIR": str(config_dir),
-                    "PRL_ATTEMPT_LOG_DIR": str(log_dir),
-                    "PRL_LOG_DIR": str(log_dir),
-                    **wandb_shared_env,
-                    **wiring.env("online-eval"),
-                    "WANDB_SHARED_LABEL": "online-eval",
-                },
-                log_path=log_dir / "eval.log",
-            )
-
-        gpus_suffix = f" on GPU(s) {' '.join(map(str, trainer_gpu_ids))}" if trainer_gpu_ids else ""
-        logger.info(f"Starting {entrypoint} trainer with {config.deployment.num_train_gpus} GPU(s){gpus_suffix}")
-        trainer_env = {
-            **base_env,
-            **DEFAULT_COMMON_ENV_VARS,
-            **DEFAULT_TRAINER_ENV_VARS,
-            **config.env_vars,
-            **admin_envs.get("trainer", {}),
-            **wandb_shared_env,
-            **launcher_attempt_env(config_dir, log_dir),
-            **wiring.env("trainer"),
-        }
-        if config.eval is not None:
-            trainer_env["LOGURU_FORCE_COLORS"] = "1"
-            trainer_env["WANDB_SHARED_LABEL"] = "trainer"
-        if trainer_gpu_ids:
-            trainer_env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, trainer_gpu_ids))
-        processes.start(
-            "trainer",
-            torchrun_cmd(
-                f"prime_rl.trainer.{entrypoint}.train",
-                component_config_path(config_dir, "trainer"),
-                config.deployment.num_train_gpus,
-                log_dir,
-                config.log.ranks_filter,
-            ),
-            env=trainer_env,
-            log_path=log_dir / "trainer.log",
-        )
-
+    plan = NodePlan.local(
+        config.placement(),
+        config_dir=config_dir,
+        log_dir=log_dir,
+        done_dir=get_launcher_dir(config.run_dir) / DONE_DIR,
+        processes=config.processes(),
+    )
+    environ = {**os.environ, "WANDB_PROGRAM": f"uv run {entrypoint}", "WANDB_ARGS": json.dumps(sys.argv)}
+    with local_agent(plan, environ) as agent:
         logger.success("Launcher complete")
-        links = run_links(config.run_dir, log_dir, config.monitors, lambda: bool(processes.error_queue))
-        log_run_links(dashboard_url, links)
-
-        # Wait for the trainer (and the online-eval process, which drains its final evals
-        # after the trainer's last checkpoint) while surfacing any process failure.
-        processes.wait("trainer", *(["online-eval"] if config.eval is not None else []))
-        logger.success("Training finished!")
+        log_run_links(dashboard_url, run_links(config.run_dir, log_dir, config.monitors, agent.failed))
+        if code := agent.wait():
+            raise SystemExit(code)
+    logger.success("Training finished!")
 
 
 def clean_stale_eval_artifacts(config: SupervisedConfig) -> None:

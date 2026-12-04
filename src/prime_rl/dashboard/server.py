@@ -387,6 +387,7 @@ def log_component(rel: Path) -> tuple[str, str]:
             "trainer.log": ("trainer", "trainer"),
             "orchestrator.log": ("orch", "orchestrator"),
             "inference.log": ("infer", "inference"),
+            "router.log": ("infer", "router"),
             "eval.log": ("eval", "eval"),
         }.get(parts[0], ("other", parts[0]))
     if parts[0] == "trainer":

@@ -1124,7 +1124,7 @@ def test_rl_warns_about_servers_it_does_not_start():
 
 
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
-    from prime_rl.entrypoints.rl import admin_token_uses
+    from prime_rl.entrypoints.node_agent import admin_token_uses
     from prime_rl.utils.admin_token import admin_token_digest
 
     config = RLConfig.model_validate(
@@ -1135,24 +1135,25 @@ def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
-    uses = admin_token_uses(config)
+    uses = admin_token_uses(config.processes())
 
     base, envs = uses.split({"HOME": "/home/user", "PRIME_RL_ADMIN_TOKEN_SHA256": "stale"})
     token = envs["orchestrator"]["PRIME_RL_ADMIN_TOKEN"]
     digest = admin_token_digest(token)
     assert len(token) >= 32
     assert base == {"HOME": "/home/user"}
-    assert envs["inference"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": digest}
+    assert envs["engine"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": digest}
     assert envs["orchestrator"] == {"PRIME_RL_ADMIN_TOKEN": token, "PRIME_RL_ADMIN_TOKEN_SHA256": digest}
+    assert envs["router"] == {}
 
     base, envs = uses.split({"HOME": "/home/user", "PRIME_RL_ADMIN_TOKEN": "from-operator"})
     assert base == {"HOME": "/home/user"}
     assert envs["orchestrator"]["PRIME_RL_ADMIN_TOKEN"] == "from-operator"
-    assert envs["inference"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest("from-operator")}
+    assert envs["engine"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest("from-operator")}
 
 
 def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_checkers():
-    from prime_rl.entrypoints.launcher import admin_token_uses
+    from prime_rl.entrypoints.node_agent import admin_token_uses
     from prime_rl.utils.admin_token import admin_token_digest
 
     config = SFTConfig.model_validate(
@@ -1164,11 +1165,11 @@ def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_ch
         }
     )
 
-    base, envs = admin_token_uses(config).split({"HOME": "/home/user"})
+    base, envs = admin_token_uses(config.processes()).split({"HOME": "/home/user"})
     token = envs["online-eval"]["PRIME_RL_ADMIN_TOKEN"]
     assert base == {"HOME": "/home/user"}
     assert envs["online-eval"] == {"PRIME_RL_ADMIN_TOKEN": token}
-    assert envs["inference"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest(token)}
+    assert envs["engine"] == envs["trainer"] == {"PRIME_RL_ADMIN_TOKEN_SHA256": admin_token_digest(token)}
 
 
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
@@ -1236,13 +1237,14 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
     )
     script_path = tmp_path / "sft.sbatch"
     config_path = tmp_path / "sft.json"
-    write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", False, "sft")
+    write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", "sft")
     script = script_path.read_text()
 
-    host = "${HOSTNAMES[1]}" if launch else "mx-host"
-    assert f'export WEIGHT_BROADCAST_HOST="{host}"' in script
-    # The job starts the server from the config the launcher writes, only when it launches one.
-    assert ('@ "$CONFIG_DIR/modelexpress-server.json"' in script) == launch
+    # A job-scoped server is a process of the plan, on the trainer's first node (after the engine node).
+    plan = json.loads((tmp_path / "plan.json").read_text())
+    assert ("modelexpress-server" in plan["processes"]) == launch
+    if launch:
+        assert plan["node_map"]["modelexpress-server"] == [1]
     # The trainer and the online evals find a job-scoped server in PRL_HOSTS, and an external one in their config.
     assert "--weight-broadcast.host" not in script
     components = config.components()

@@ -109,10 +109,13 @@ from prime_rl.configs.base import dump_components
 
 config.components()  # {"trainer": TrainerConfig, "orchestrator": ..., "engine": EngineConfig, "router": RouterConfig, "envs/train/<source>": EnvWorkerPoolConfig, ...}
 config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
+config.processes()  # the same keys -> Process(command, env, kind, log, admin token use)
 dump_components(config)  # the same keys -> the JSON each process reads
 ```
 
-Besides its JSON, a launcher gives each process three environment variables, and nothing else:
+A launcher starts `[*process.command, "@", "<key>.json"]` with `process.env` on each node of the key, and adds no flag of its own. A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. `admin_token_sends` names the env var with the admin token that the process needs; `admin_token_checks` names the var whose SHA-256 digest it needs. `prime_rl.entrypoints.node_agent` does this for the local and SLURM launchers.
+
+Besides its JSON and `process.env`, a launcher gives each process three environment variables:
 
 | Variable | Value |
 | --- | --- |

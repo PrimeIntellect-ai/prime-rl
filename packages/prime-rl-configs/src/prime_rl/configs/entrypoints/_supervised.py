@@ -1,5 +1,5 @@
 import warnings
-from typing import Annotated, TypeAlias
+from typing import Annotated, ClassVar, TypeAlias
 
 from pydantic import Field, model_validator
 
@@ -15,6 +15,7 @@ from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.blocks.client import reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
+from prime_rl.configs.blocks.process import Process, component_process
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
@@ -282,6 +283,25 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         for name in self.env_worker_pool_configs():
             placement[name] = Placement()
         return placement
+
+    trainer_module: ClassVar[str]
+    """The module torchrun runs for the trainer."""
+
+    def processes(self) -> dict[str, Process]:
+        components = self.components()
+        processes = {
+            key: component_process(key, c, self.env_vars, self.trainer_module) for key, c in components.items()
+        }
+        if "online-eval" in processes:
+            # The trainer opens the shared W&B run; the online evals, which drain after it exits, finish it.
+            for key in ("trainer", "online-eval"):
+                processes[key].env |= {
+                    "WANDB_SHARED_MODE": "1",
+                    "WANDB_SHARED_LABEL": key,
+                    "WANDB_SHARED_PRIMARY": "trainer",
+                    "WANDB_SHARED_FINISHER": "online-eval",
+                }
+        return processes
 
     @model_validator(mode="after")
     def auto_setup_online_eval(self):

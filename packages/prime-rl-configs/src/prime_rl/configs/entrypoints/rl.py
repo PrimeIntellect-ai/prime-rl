@@ -22,6 +22,7 @@ from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, Ba
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
 from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
+from prime_rl.configs.blocks.process import Process, component_process
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -561,6 +562,17 @@ class RLConfig(EntrypointConfig):
         for name in self.env_worker_pool_configs():
             placement[name] = Placement(replicas=self.env_worker_pool_replicas)
         return placement
+
+    def processes(self) -> dict[str, Process]:
+        processes = {}
+        for key, component in self.components().items():
+            # The env worker pools run the environments that the orchestrator's env_vars configure.
+            run_env = {**self.env_vars, **self.orchestrator.env_vars} if key.startswith("envs/") else self.env_vars
+            process = component_process(key, component, run_env, "prime_rl.trainer.rl.train")
+            if key in ("trainer", "orchestrator"):
+                process.env |= {"WANDB_SHARED_MODE": "1", "WANDB_SHARED_LABEL": key}
+            processes[key] = process
+        return processes
 
     def _resolve_run_name(self) -> None:
         """Fill the auto-generated run name and directory. Every validator that reads them calls it first, so the

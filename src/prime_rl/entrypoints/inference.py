@@ -3,9 +3,9 @@ import subprocess
 from pathlib import Path
 
 from prime_rl.components.engine import setup_engine_process
-from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
-from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
-from prime_rl.entrypoints.slurm import ENGINE_KEYS, load_slurm_template, node_map, submit_sbatch
+from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.entrypoints.node_agent import DONE_DIR, NodePlan
+from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_vars, node_map, submit_sbatch
 from prime_rl.utils.admin_token import digest_var
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import setup_logger
@@ -22,8 +22,6 @@ from prime_rl.utils.pathing import (
     write_launch_artifacts,
 )
 from prime_rl.utils.process import (
-    DEFAULT_COMMON_ENV_VARS,
-    DEFAULT_INFERENCE_ENV_VARS,
     companion,
     set_proc_title,
 )
@@ -33,42 +31,30 @@ INFERENCE_CONFIG = "inference.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
-def mooncake_offloads(config: InferenceSection | None) -> dict[str, MooncakeKVCacheOffloadConfig]:
-    """Mooncake offload per role (``prefill``/``decode``, or ``all``), for the shared-store launch in the SLURM templates."""
-    if config is None:
-        return {}
-    return {
-        role: offload
-        for role, offload in config.kv_cache_offload_by_role.items()
-        if offload is not None and offload.type == "mooncake"
-    }
-
-
-def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path, script_path: Path) -> None:
+def write_slurm_script(config: InferenceConfig, config_dir: Path, log_dir: Path, script_path: Path) -> None:
     """Write the SLURM script to disk."""
     assert config.slurm is not None
     template = load_slurm_template(config.slurm)
-
-    is_disaggregated = config.deployment.type == "disaggregated"
-    template_vars = dict(
+    placement = config.placement()
+    plan = NodePlan(
+        config_dir=config_dir,
+        log_dir=log_dir,
+        done_dir=get_launcher_dir(config.output_dir) / DONE_DIR,
+        processes=config.processes(),
+        placement=placement,
+        node_map=node_map(placement),
+    )
+    script = template.render(
         **config.slurm.template_vars,
-        config_path=config_path,
-        config_dir=config_path.parent,
+        **node_agent_template_vars(plan, config),
+        config_dir=config_dir,
         log_dir=log_dir,
         output_dir=config.output_dir,
         launcher_log_dir=get_launcher_log_dir(config.output_dir),
         gpus_per_node=config.deployment.gpus_per_node,
         num_nodes=getattr(config.deployment, "num_nodes", 1),
         port=config.server.port,
-        is_disaggregated=is_disaggregated,
-        mooncake_offloads=mooncake_offloads(config),
-        inference_env_vars={**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars},
     )
-    if config.deployment.type != "single_node":
-        placement = config.placement()
-        template_vars.update(node_map=node_map(placement), engine_keys=[key for key in ENGINE_KEYS if key in placement])
-
-    script = template.render(**template_vars)
 
     script_path.parent.mkdir(parents=True, exist_ok=True)
     get_launcher_log_dir(config.output_dir).mkdir(parents=True, exist_ok=True)
@@ -93,7 +79,7 @@ def inference_slurm(config: InferenceConfig):
     logger.info(f"Configs:\n{format_config_message(config_dir, 'inference', components)}")
 
     script_path = get_launcher_dir(config.output_dir) / INFERENCE_SBATCH
-    write_slurm_script(config, component_config_path(config_dir, "engine"), log_dir, script_path)
+    write_slurm_script(config, config_dir, log_dir, script_path)
     logger.info(f"Wrote SLURM script to {script_path}")
 
     num_nodes = getattr(config.deployment, "num_nodes", 1)

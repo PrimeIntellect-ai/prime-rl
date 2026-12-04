@@ -1,4 +1,3 @@
-import contextlib
 import os
 import resource
 import signal
@@ -10,16 +9,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.blocks.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.process import (
-    DEFAULT_COMMON_ENV_VARS,
-    DEFAULT_INFERENCE_ENV_VARS,
     companion,
     get_physical_gpu_ids,
     set_proc_title,
+    stop_process_groups,
 )
 from prime_rl.utils.wiring import Wiring
 
@@ -103,7 +102,7 @@ def serve_per_rank(config: EngineConfig) -> int:
     processes: list[subprocess.Popen] = []
 
     def stop(signum, frame):
-        stop_servers(processes)
+        stop_process_groups(processes)
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGTERM, stop)
@@ -128,29 +127,7 @@ def serve_per_rank(config: EngineConfig) -> int:
                     return code or 1
             time.sleep(1)
     finally:
-        stop_servers(processes)
-
-
-def stop_servers(processes: list[subprocess.Popen], timeout: float = 60) -> None:
-    """Stop every process group of ``processes``: SIGTERM, then SIGKILL what is left after ``timeout``."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for process in processes:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, sig)
-        deadline = time.monotonic() + timeout
-        for process in processes:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=max(deadline - time.monotonic(), 0))
-        if not any(group_alive(process.pid) for process in processes):
-            return
-
-
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+        stop_process_groups(processes)
 
 
 def setup_engine_process(config: EngineConfig) -> None:

@@ -16,11 +16,12 @@ from pathlib import Path
 from subprocess import Popen
 from typing import Any
 
+from prime_rl.configs.blocks.process import DEFAULT_COMMON_ENV_VARS
 from prime_rl.configs.blocks.run import ControlConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, config_files
-from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, cleanup_processes, set_proc_title
+from prime_rl.utils.process import cleanup_processes, set_proc_title
 
 USAGE = """\
 usage: uv run eval [<taskset-id>] [--env.<field> <value> ...] [-n N] [-s] [-r N] [-c N] [-m MODEL] [options]

@@ -12,6 +12,7 @@ from prime_rl.configs.base import (
     dump_resolved_config,
 )
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
+from prime_rl.configs.blocks.process import Process, component_process
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
 from prime_rl.configs.components.engine.deployment import (
@@ -340,3 +341,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
         return {**placement, "router": Placement()}
+
+    def processes(self) -> dict[str, Process]:
+        # The engine configs already hold this config's env_vars.
+        return {key: component_process(key, component, {}) for key, component in self.components().items()}
