@@ -33,8 +33,7 @@ export OUTPUT_DIR={{ output_dir }}
 # The attempt that prepare-attempt (below) allocates for this job.
 export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
 
-export PRL_RUN_ID=${PRL_RUN_ID:-$(python3 -c "import uuid; print(uuid.uuid4().hex)")}
-export PRL_RUN_NAME={{ run_name }}
+export PRL_RUN_ID={{ prl_run_id }}
 
 # Setup environment
 cd $PROJECT_DIR

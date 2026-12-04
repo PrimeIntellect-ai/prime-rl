@@ -289,9 +289,8 @@ class Orchestrator:
         # The launcher-set $PRL_RUN_ID is the run identity; a hosted launch sets only the
         # platform's $RUN_ID, and standalone runs mint a local one.
         self.run_id = os.environ.get("PRL_RUN_ID") or os.environ.get("RUN_ID") or uuid.uuid4().hex
-        # Base labels for sandboxes created in this process; env-worker-pool processes read
-        # the same launcher-set env var themselves.
-        self.run_name = os.environ.get("PRL_RUN_NAME")
+        # Base labels for sandboxes created in this process; env worker pools label theirs from their own config.
+        self.run_name = config.run_name
         if self.run_name:
             set_base_sandbox_labels([self.run_name])
 

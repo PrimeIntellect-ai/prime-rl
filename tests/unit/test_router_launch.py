@@ -1,3 +1,4 @@
+import json
 import time
 from pathlib import Path
 
@@ -130,43 +131,32 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     assert command[command.index("--prometheus-port") + 1] == "29000"
 
 
-@pytest.mark.parametrize(("router", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
-def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: list[str], exit_code: int | None):
-    """``uv run inference`` exits non-zero when its router exits first, and stops the router when it shuts down."""
-    import signal
-    import subprocess
-    import sys
-    import threading
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_local_inference_runs_its_launch_through_the_node_agent(monkeypatch, tmp_path, exit_code):
+    """``uv run inference`` starts the engine and router from its launch files and exits with the run."""
+    import contextlib
     import types
 
     from prime_rl.entrypoints import inference as inference_module
 
-    stopped = threading.Event()
-    router_failed = exit_code is not None
+    started = []
 
-    def server(config):
-        if router_failed:
-            assert stopped.wait(10)
+    @contextlib.contextmanager
+    def local_agent(config_dir):
+        started.append(config_dir)
+        yield types.SimpleNamespace(wait=lambda: exit_code)
 
-    previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=server))
-    monkeypatch.setattr(inference_module, "setup_engine_process", lambda config: None)
-    started: list[subprocess.Popen] = []
-    monkeypatch.setattr(
-        inference_module,
-        "start_router",
-        lambda path, token_var, wiring_env: started.append(subprocess.Popen(router)) or started[0],
-    )
-    try:
-        if router_failed:
-            with pytest.raises(SystemExit) as exc:
-                inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
-            assert exc.value.code == exit_code
-        else:
-            inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
-            assert started[0].poll() is not None
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+    monkeypatch.setattr(inference_module, "local_agent", local_agent)
+    config = InferenceConfig(output_dir=tmp_path)
+    if exit_code:
+        with pytest.raises(SystemExit) as exc:
+            inference_module.inference_local(config)
+        assert exc.value.code == exit_code
+    else:
+        inference_module.inference_local(config)
+    launch = json.loads((started[0] / "launch.json").read_text())
+    assert set(launch["components"]) == {"engine", "router"}
+    assert started[0].resolve().parent.name == "attempt_1"
 
 
 def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine():

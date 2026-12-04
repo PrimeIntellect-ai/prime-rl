@@ -119,7 +119,8 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
         }
         ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         return {
-            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
+            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key], run_name=self.run.name)
+            for key, source in sources.items()
         }
 
     def placement(self) -> dict[str, Placement]:

@@ -133,8 +133,7 @@ def remove_dead_stores(store_dir: Path) -> None:
 
 @clean_exit
 def run_pool(config: EnvWorkerPoolConfig):
-    run_name = os.environ.get("PRL_RUN_NAME")
-    sandbox_labels = [run_name] if run_name else []
+    sandbox_labels = [config.run_name] if config.run_name else []
     with ExitStack() as stack:
         attempt_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
         if (

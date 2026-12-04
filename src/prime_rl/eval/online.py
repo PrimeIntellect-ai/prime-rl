@@ -38,7 +38,7 @@ class OnlineEval:
     def __init__(self, config: SFTOnlineEvalConfig) -> None:
         assert config.model is not None, "the sft launcher fills eval.model"
         self.config = config
-        self.runner = EvalRunner(config, run_dir=config.output_dir)
+        self.runner = EvalRunner(config, run_dir=config.output_dir, run_name=config.run_name)
         # The last weight-broadcast step already handled (evaluated or skipped).
         self.last_step = config.resume_step or 0
         self.receiver: WeightReceiver | None = None

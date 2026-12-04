@@ -75,10 +75,12 @@ def test_dir_with_checkpoints_cleaned_when_flag_set(tmp_path):
     (run_dir / "checkpoints").mkdir()
     (run_dir / "checkpoints" / "step_0").mkdir()
     (run_dir / "logs").mkdir()
+    (run_dir / "launcher").mkdir()
 
     validate_run_dir(run_dir, output_dir=tmp_path, resuming=False, clean=True)
 
-    assert not run_dir.exists()
+    # The launch that cleans keeps its own files in launcher/.
+    assert [entry.name for entry in run_dir.iterdir()] == ["launcher"]
 
 
 def test_clean_on_nonexistent_dir_is_noop(tmp_path):

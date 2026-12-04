@@ -110,13 +110,17 @@ def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
     return bool(steps) and not (steps[-1] / ".metadata").exists()
 
 
-def admin_token(launch: Launch, environ: Mapping[str, str]) -> str | None:
-    """The run's admin token: the launcher's, else a fresh one when a process sends or checks it."""
+def admin_token(launch: Launch, environ: Mapping[str, str], num_nodes: int) -> str | None:
+    """The run's admin token: the launcher's, else, for a run on one node, a fresh one when a process sends or
+    checks it. The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass
+    one."""
     if not launch.admin_token_vars:
         return None
     for name in (ADMIN_TOKEN_VAR, *launch.admin_token_vars):
         if environ.get(name):
             return environ[name]
+    if num_nodes > 1:
+        raise ValueError(f"A run on {num_nodes} nodes needs its admin token in {ADMIN_TOKEN_VAR}")
     return secrets.token_urlsafe(32)
 
 
@@ -148,7 +152,7 @@ class NodeAgent:
         self.wiring = Wiring({**external, **own})
         self.ckpt_dir = ckpt_dir
         self.grace_period = grace_period
-        token = admin_token(self.launch, environ)
+        token = admin_token(self.launch, environ, len(hosts))
         hidden = {ADMIN_TOKEN_VAR, *self.launch.admin_token_vars, *map(digest_var, self.launch.admin_token_vars)}
         self.base_env = {key: value for key, value in environ.items() if key not in hidden}
         if token is not None:
