@@ -37,8 +37,6 @@ from pydantic import ValidationError
 from verifiers.v1.runtimes import set_base_sandbox_labels
 
 if TYPE_CHECKING:
-    from transformers.tokenization_utils import PreTrainedTokenizer
-
     from prime_rl.env.types import RestoreRef
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
@@ -99,7 +97,6 @@ from prime_rl.orchestrator.utils import (
     trim_process_memory,
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
-from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import BatchSender, StepBatch
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
@@ -145,7 +142,6 @@ class Orchestrator:
     component_tasks: list[asyncio.Task]
 
     # Always set by ``setup()``
-    tokenizer: PreTrainedTokenizer
     clients: InferenceClient | None
     admin_plane: AdminPlane | None
     sender: BatchSender | None
@@ -250,11 +246,6 @@ class Orchestrator:
         construct the pipeline components."""
         config = self.config
         set_default_executor()
-
-        get_logger().info(f"Initializing tokenizer ({config.tokenizer})")
-        t0 = time.perf_counter()
-        self.tokenizer = setup_tokenizer(config.tokenizer, config.model.name)
-        get_logger().debug(f"Initialized tokenizer in {format_time(time.perf_counter() - t0)}")
 
         # The one model prime-rl hosts: the live policy. Frozen model
         # references are external endpoints — each env's Algorithm builds its
@@ -403,7 +394,6 @@ class Orchestrator:
 
         self.train_sink = TrainSink(
             config,
-            tokenizer=self.tokenizer,
             train_envs=self.train_envs,
             progress=self.progress,
             batch_size=config.batch_size,

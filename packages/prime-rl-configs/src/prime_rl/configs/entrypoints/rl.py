@@ -134,16 +134,11 @@ def propagate_shared_fields(data: Any) -> Any:
     # [tokenizer]. ``name`` also flows to ``inference.vllm`` (vLLM's ``--tokenizer``, which also picks its "auto"
     # parsers) and ``chat_template`` too (vLLM's ``--chat-template``); ``trust_remote_code`` can legitimately differ
     # between sub-configs (auto-derived from model names, which may differ for FP8-quantized inference variants).
-    propagate("tokenizer.name", "trainer.tokenizer.name", "orchestrator.tokenizer.name", "inference.vllm.tokenizer")
-    propagate(
-        "tokenizer.trust_remote_code",
-        "trainer.tokenizer.trust_remote_code",
-        "orchestrator.tokenizer.trust_remote_code",
-    )
+    propagate("tokenizer.name", "trainer.tokenizer.name", "inference.vllm.tokenizer")
+    propagate("tokenizer.trust_remote_code", "trainer.tokenizer.trust_remote_code")
     propagate(
         "tokenizer.chat_template",
         "trainer.tokenizer.chat_template",
-        "orchestrator.tokenizer.chat_template",
         "inference.vllm.chat_template",
     )
 
@@ -156,7 +151,7 @@ def propagate_shared_fields(data: Any) -> Any:
     # Cascade trainer.tokenizer.chat_template → inference.vllm.chat_template
     # (vLLM ``--chat-template``). Read trainer's value *after* the shared
     # propagation above so we cover both:
-    #   - shared ``[tokenizer] chat_template`` (already filled all three above,
+    #   - shared ``[tokenizer] chat_template`` (already filled both above,
     #     this re-fill is a no-op via fill-if-absent), and
     #   - ``[trainer.tokenizer] chat_template`` set directly without shared
     #     (only path that reaches inference; ``RLConfig.validate_shared_configs``
@@ -753,7 +748,6 @@ class RLConfig(EntrypointConfig):
         # ``tokenizer.name`` / ``trust_remote_code`` may differ (e.g. FP8-quantized inference variants).
         chat_templates = {
             "trainer.tokenizer.chat_template": trainer.tokenizer.chat_template,
-            "orchestrator.tokenizer.chat_template": orchestrator.tokenizer.chat_template,
         }
         if inference is not None:
             chat_templates["inference.vllm.chat_template"] = inference.vllm.chat_template

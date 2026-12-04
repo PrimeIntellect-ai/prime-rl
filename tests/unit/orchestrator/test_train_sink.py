@@ -127,7 +127,6 @@ def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_siz
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env),
         progress=Progress(),
         batch_size=batch_size,
