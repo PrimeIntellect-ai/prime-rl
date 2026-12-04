@@ -90,7 +90,7 @@ def synthetic_micro_batch(
         ref_kl_weights=None,
         staleness=None,
     )
-    if config.loss.type == "icepop" and config.loss.score_centering:
+    if getattr(config.loss, "captures_sampler_head", False):
         k = config.loss.score_centering_topk
         first = torch.randint(0, vocab_size, (num_tokens, 1), generator=generator, dtype=torch.int32)
         micro_batch["support_ids"] = ((first + torch.arange(k, dtype=torch.int32)) % vocab_size).flatten()

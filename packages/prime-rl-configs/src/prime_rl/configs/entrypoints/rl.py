@@ -331,20 +331,21 @@ class RLConfig(EntrypointConfig):
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
     @property
-    def score_centering(self) -> bool:
-        loss = self.trainer.loss
-        return loss.type == "icepop" and loss.score_centering
+    def captures_sampler_head(self) -> bool:
+        """Whether the trainer reads the sampler's probabilities, for score centering or the exact sampler KL."""
+        return getattr(self.trainer.loss, "captures_sampler_head", False)
 
     def score_centering_logprobs(self, sampling: TrainSamplingConfig) -> int:
-        """The sampler logprobs that score centering reads. A replayed support comes back whole with its sampler
-        logprobs, whatever the count."""
+        """The sampler logprobs that score centering and the exact sampler KL read. A replayed support comes back
+        whole with its sampler logprobs, whatever the count."""
         return 1 if sampling.truncates_distribution() else self.trainer.loss.score_centering_topk
 
     @property
     def captures_sampling_masks(self) -> bool:
         """Truncated train sampling needs the engines to return the sampling masks that the trainer replays.
-        Recorded sampler logprobs, which score centering requests, are captured next to them."""
-        return self.score_centering or any(
+        Recorded sampler logprobs, which score centering and the exact sampler KL request, are captured next to
+        them."""
+        return self.captures_sampler_head or any(
             sampling.truncates_distribution() or sampling.logprobs for sampling in self.orchestrator.policy_samplings
         )
 
@@ -433,12 +434,16 @@ class RLConfig(EntrypointConfig):
         orchestrator = self.orchestrator.model_copy(deep=True)
         if self.launch_draft is not None and orchestrator.speculative_decoding is None:
             orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=self.launch_draft)
-        if self.score_centering:
+        if self.captures_sampler_head:
             orchestrator.update_policy_samplings(
                 lambda sampling: copy_validated(
                     sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
                 )
             )
+        if orchestrator.prune_zero_advantages is None:
+            # Zero-advantage tokens still carry the gradient of a sampler KL that can be nonzero.
+            kl = getattr(self.trainer.loss, "sampler_kl", None)
+            orchestrator.prune_zero_advantages = kl is None or (kl.coef == 0 and kl.adaptive is None)
         inference = self.inference
         if inference is not None:
             client = orchestrator.model.client
@@ -856,7 +861,7 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def validate_score_centering(self):
-        if not self.score_centering:
+        if not self.captures_sampler_head:
             return self
         if not self.orchestrator.policy_samplings:
             raise ValueError("Score centering requires a policy-sampled training source")
