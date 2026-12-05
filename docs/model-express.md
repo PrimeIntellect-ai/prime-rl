@@ -56,7 +56,7 @@ pull = true
 - Rollout checkpoints: nothing waits at a publish, so a step's rollouts are saved once the step ships, and the next batch ships once the pipeline is recorded. No saved token is newer than the step's policy, which the trainer resuming from it holds.
 - SFT online evals: the trainer never waits for the evals. The evals process holds every engine on the version it evaluates (`/weight_pull/hold`) for the epoch, so no epoch mixes versions; a version the engines left before its evals could start is skipped.
 - Dynamo: Dynamo workers do not run prime-rl's server, so the orchestrator runs a puller for each worker it discovers, through the worker's admin routes. Workers that join get one, and a worker whose engine restarted installs the newest version afresh.
-- A standalone `inference` deployment pulls too. On several nodes its launcher has the first rank of each DP group (an expert-parallel group, or a P/D role) pull for the group, from the ModelExpress server of `weight_broadcast.host`.
+- A standalone `inference` deployment pulls too. On several nodes its launcher has the first rank of each expert-parallel DP group (in a P/D role or not) pull for the group, from the ModelExpress server of `weight_broadcast.host`.
 
 ## Limitations
 
