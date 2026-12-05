@@ -42,6 +42,7 @@ def make_rollout(
     reward: float = 0.0,
     advantage: float | None = None,
     sampled: bool = True,
+    dropped: str | None = None,
 ) -> list[EpisodeHead]:
     """One rollout as the orchestrator receives it, credited with ``advantage``."""
     nodes = (
@@ -66,8 +67,9 @@ def make_rollout(
         ),
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         nodes=nodes,
-        rewards={"reward": vf.Reward(score=reward)},
+        rewards={} if dropped else {"reward": vf.Reward(score=reward)},
         ok=True,
+        dropped=dropped,
     )
     episode = vf.Episode(
         env=vf.EnvInfo(id=env_name, name=env_name),
@@ -339,6 +341,16 @@ def test_difficulty_pool_sampler_drops_rewards_of_removed_tasks() -> None:
 
     assert restored.sampler.task_rewards == {tasks[0].key: 0.5, tasks[2].key: 0.5}
     assert restored.metrics()["sampler/pool/unseen"] == 1.0
+
+
+def test_difficulty_pool_sampler_skips_dropped_traces() -> None:
+    task = make_task(0)
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(), [task])
+    group = make_rollout(task, reward=1.0) + make_rollout(task, dropped="no reward signal")
+    sampler.observe(group)
+
+    # A dropped trace has no reward signal, so it must not pull the task's mean down.
+    assert sampler.task_rewards == {task.key: 1.0}
 
 
 def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
