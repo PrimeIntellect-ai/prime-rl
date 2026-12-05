@@ -204,6 +204,9 @@ class Orchestrator:
         # complete (None until its writer is forked).
         self.ckpt_step: int | None = None
         self.ckpt_task: asyncio.Task | None = None
+        # With engines that pull their weights, the rollout checkpoint of the step shipped last, which records the
+        # pipeline before the next batch ships (``checkpoint_rollouts``).
+        self.pull_ckpt: asyncio.Task | None = None
         self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
@@ -463,7 +466,12 @@ class Orchestrator:
         if self.eval_source is not None:
             self.watcher.on_update(self.trigger_eval)
         self.watcher.on_update(self.on_policy_update)
-        self.watcher.on_pending(self.checkpoint_rollouts)
+        if not self.receiver.engines_pull:
+            # With engines that pull, a step's rollouts are saved once it ships (``ship``)
+            self.watcher.on_pending(self.checkpoint_rollouts)
+        if self.draft_loader is not None and self.receiver.engines_pull:
+            # Engines that pull their weights load a draft at their own switch: nothing calls ``after_transfer``
+            self.watcher.on_update(self.draft_loader.sync_pulled)
         # Single periodic logger for the whole pipeline. It's the only
         # consumer of ``dispatcher.metrics.drained()`` (which clears on read)
         self.lag_monitor = EventLoopLagMonitor()
@@ -818,6 +826,10 @@ class Orchestrator:
         # the orchestrator spent waiting on the trainer for the next policy. The trainer requests
         # it only after the orchestrator applied the previous policy, so a rollout checkpoint
         # written before that finds the batch here, unshipped.
+        if self.pull_ckpt is not None:
+            # The previous step's rollout checkpoint records the pipeline before this batch ships
+            pull_ckpt, self.pull_ckpt = self.pull_ckpt, None
+            await pull_ckpt
         send_start_time = time.perf_counter()
         send_batch_time = await self.sender.send(step_batch)
         shipped_at = time.perf_counter()
@@ -912,6 +924,12 @@ class Orchestrator:
 
             if not final:
                 await self.take_queued_batch()
+
+        if self.saves_rollouts and self.receiver.engines_pull:
+            # Engines that pull switch on their own, and the trainer does not wait for them: the step just shipped
+            # is the barrier instead of its weights' publish. Batches up to ``step`` shipped, and the trainer cannot
+            # publish v{step + 1} before the next batch ships, so no token is newer than v{step}.
+            self.pull_ckpt = asyncio.create_task(self.checkpoint_rollouts(step), name="pull_rollout_ckpt")
 
     async def finish(self) -> None:
         """``FINISHING``: wait for inference to apply the policy the trainer trains on the
@@ -1195,7 +1213,12 @@ class Orchestrator:
         ``ckpt_task`` then writes the other training arrays of the open work. It keeps
         the sink locked meanwhile, so the sink deletes none of them. Last, it forks a
         writer that gets the rest to disk. The checkpoint is complete when
-        ``ckpt_task`` ends."""
+        ``ckpt_task`` ends.
+
+        With engines that pull their weights, nothing waits at a publish: the hook runs
+        once ``step`` shipped (``ship``), and the next batch ships once the pipeline is
+        recorded. Batches up to ``step`` shipped then, so no token is newer than
+        v{step}, which the trainer resuming from ``step`` holds."""
         if not self.saves_rollouts:
             return
         if self.controller is not None:
@@ -1242,8 +1265,11 @@ class Orchestrator:
         try:
             async with self.sink_lock:
                 locked = time.perf_counter()
-                work = self.open_work(restores)
-                state = build_state(self.progress, self.train_source, self.config_state())
+                # With a scheduling call in progress, an episode may be counted but not in flight yet. Engines that
+                # pull their weights keep the dispatcher scheduling during the checkpoint.
+                async with self.dispatcher.scheduling_lock:
+                    work = self.open_work(restores)
+                    state = build_state(self.progress, self.train_source, self.config_state())
                 snapshotted = time.perf_counter()
                 # The saved rollouts wait at their restore points until here: each one
                 # is either in the open work with its restore point, or finished before.
@@ -1548,6 +1574,12 @@ class Orchestrator:
         training artifacts are already persisted before this is reached."""
 
         async def finish_ckpt() -> None:
+            if self.pull_ckpt is not None:
+                try:
+                    await self.pull_ckpt
+                except Exception as error:  # noqa: BLE001 - the teardown goes on without that checkpoint
+                    get_logger().error(f"The rollout checkpoint of step {self.ckpt_step} failed: {error!r}")
+                self.pull_ckpt = None
             if self.ckpt_task is not None:
                 try:
                     await self.ckpt_task

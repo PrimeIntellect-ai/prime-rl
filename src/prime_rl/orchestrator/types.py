@@ -177,8 +177,13 @@ class VersionObserver(Protocol):
 
     ``on_version_pending`` fires *before* the inference engines are paused for
     the weight update; ``on_new_version`` fires *after* the new weights are live
-    and ``Policy`` has been mutated."""
+    and ``Policy`` has been mutated. Engines that pull their weights pause
+    themselves, so ``on_version_published`` fires instead of
+    ``on_version_pending``, once the trainer has published the version, and
+    nothing waits for it."""
 
     async def on_version_pending(self, step: int) -> None: ...
+
+    async def on_version_published(self, step: int) -> None: ...
 
     async def on_new_version(self, step: int) -> None: ...

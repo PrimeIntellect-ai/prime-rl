@@ -24,7 +24,8 @@
   naturally on either side of an eval boundary.
 - By default staleness never cancels a rollout: tokens past ``max_staleness``
   are masked by the sink's queue sweep. With ``strict_staleness``,
-  ``on_version_pending`` drops the train groups whose dispatch version can no
+  ``on_version_pending`` (``on_version_published`` when the engines pull their
+  weights) drops the train groups whose dispatch version can no
   longer train (``min_version``). Eval episodes are measurements for the
   policy version they started with. Online evals may explicitly cancel them
   when a newer checkpoint is ready.
@@ -487,6 +488,12 @@ class Dispatcher:
         # No rollout can cross the inference weight swap after this barrier.
         async with self.scheduling_lock:
             pass
+        await self.drop_stale_groups()
+
+    async def on_version_published(self, step: int) -> None:
+        """Engines that pull their weights switch on their own and keep the
+        running requests, so scheduling goes on: only drop the train groups that
+        can no longer train (``drop_stale_groups``)."""
         await self.drop_stale_groups()
 
     async def drop_stale_groups(self) -> None:

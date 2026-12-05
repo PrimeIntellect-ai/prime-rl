@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
@@ -51,6 +51,27 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
 
     staging_buffers_count: int = Field(1, ge=1)
     """Number of receiver buffers. Two overlap the next read with installation."""
+
+    model_name: str | None = None
+    """With ``pull``, the name the trainer publishes versions under in ModelExpress and the engines follow. ``rl``
+    sets ``<model>@<run name>``: the engines follow only this run's trainer (a trainer resumed under the run's name
+    included), a new trainer retires only this run's versions, and runs that share a ModelExpress server stay apart.
+    Without ``pull`` versions go under the model's name."""
+
+    pull: bool = False
+    """The engines pull every version themselves instead of the orchestrator pausing them and pushing each update.
+    Each server (on several nodes, the first rank of each expert-parallel DP group, for all its ranks) watches
+    ModelExpress for new versions, stages the newest one while it keeps serving, then pauses, installs it, labels
+    the tokens sampled from then on with it and resumes. The orchestrator only reads the version each engine
+    serves. The trainer publishes without waiting for the engines; before publishing the next version it waits
+    only for reads of the previous one still in flight (with ``staging_mode = "IN_PLACE"``, before each optimizer
+    step)."""
+
+    @model_validator(mode="after")
+    def validate_model_name(self):
+        if self.model_name is not None and not self.pull:
+            raise ValueError("weight_broadcast.model_name names the versions engines pull: set it only with pull")
+        return self
 
 
 WeightBroadcastSection: TypeAlias = Annotated[

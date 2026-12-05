@@ -55,6 +55,15 @@ class EvalSource(Reconfigurable):
         """New intervals apply from the next policy update; an epoch already queued runs out."""
         self.intervals = dict(update.config.eval.intervals)
 
+    def due(self, step: int, *, force: bool = False) -> bool:
+        """Whether ``trigger`` would fire an env for ``step``."""
+        if self.first_trigger and self.skip_first_step:
+            return False
+        return any(
+            (self.first_trigger or force or step % interval == 0) and self.tasks_by_env[name]
+            for name, interval in self.intervals.items()
+        )
+
     def trigger(
         self, step: int, *, force: bool = False, completed: Iterable[vf.WireEpisode] = ()
     ) -> tuple[list[str], list[vf.WireEpisode]]:

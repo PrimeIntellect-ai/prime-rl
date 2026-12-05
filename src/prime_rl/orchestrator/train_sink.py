@@ -31,7 +31,7 @@ from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Prog
 from prime_rl.orchestrator.utils import (
     episode_env_name,
     episode_group_id,
-    min_fresh_version,
+    fresh_versions,
     train_work,
 )
 from prime_rl.transports.batch.materialize import mm_cut
@@ -62,28 +62,28 @@ class QueuedSample:
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
 
-    def is_fresh(self, version: int, min_version: int | None) -> bool:
-        """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
-        ``min_version`` (None: no version is too old)."""
-        if min_version is None or version == UNVERSIONED or self.ref.policy_start is None:
+    def is_fresh(self, version: int, fresh: range | None) -> bool:
+        """Whether this sample's tokens of ``version`` train in a batch that takes the policy
+        versions in ``fresh`` (None: every version does)."""
+        if fresh is None or version == UNVERSIONED or self.ref.policy_start is None:
             return True
-        return (self.ref.policy_start if version == UNLABELED else version) >= min_version
+        return (self.ref.policy_start if version == UNLABELED else version) in fresh
 
-    def has_loss(self, min_version: int | None) -> bool:
-        """Whether any of its tokens still trains once tokens older than ``min_version`` are out."""
+    def has_loss(self, fresh: range | None) -> bool:
+        """Whether any of its tokens still trains once tokens outside ``fresh`` are out."""
         for component, counts in self.loss.items():
             if component == "rl":
                 if self.pruned and self.zero_advantage:
                     continue
                 if self.ref.rl_weight is not None:
                     counts = self.trainable
-            if any(count and self.is_fresh(version, min_version) for version, count in counts.items()):
+            if any(count and self.is_fresh(version, fresh) for version, count in counts.items()):
                 return True
         return False
 
-    def stale_tokens(self, min_version: int) -> int:
-        """Trainable tokens older than ``min_version``."""
-        return sum(count for version, count in self.trainable.items() if not self.is_fresh(version, min_version))
+    def stale_tokens(self, fresh: range) -> int:
+        """Trainable tokens outside ``fresh``."""
+        return sum(count for version, count in self.trainable.items() if not self.is_fresh(version, fresh))
 
     @property
     def num_trainable(self) -> int:
@@ -316,11 +316,12 @@ class TrainSink(Reconfigurable):
         is ``progress.step`` and trains policy v{step-1}, so a token sampled by
         v{k} would ship at staleness ``(step-1) - k``. Tokens without a policy
         label take their episode's dispatch version, which no token of the
-        episode predates. Queued tokens only age when ``progress.step``
-        advances, so the full sweep runs once per step; ``trace_ids`` scopes
-        the check to a freshly inserted group. Frozen-sourced episodes (no
-        policy span) never go stale. The trainer masks the same tokens when it
-        builds the batch.
+        episode predates. A token newer than v{step-1} is masked too: the
+        trainer cannot have published it (``fresh_versions``). Queued tokens
+        only age when ``progress.step`` advances, so the full sweep runs once
+        per step; ``trace_ids`` scopes the check to a freshly inserted group.
+        Frozen-sourced episodes (no policy span) never go stale. The trainer
+        masks the same tokens when it builds the batch.
 
         With ``strict_staleness`` a trace counts as old as its dispatch
         version, which its earliest KVs come from: a trace dispatched before
@@ -333,20 +334,19 @@ class TrainSink(Reconfigurable):
                 return
             self._swept_step = self.progress.step
             trace_ids = list(self.pending_batch)
-        min_version = min_fresh_version(self.progress.step, self.config.max_staleness)
-        if min_version <= 0:
-            return
+        fresh = fresh_versions(self.progress.step, self.config.max_staleness)
         dropped = 0
         dropped_groups: set[str] = set()
         for trace_id in trace_ids:
             episode = self.episode_by_trace[trace_id]
             policy = train_work(episode).policy
-            if policy is None or policy.start >= min_version:
+            if policy is None:
                 continue
+            dispatched_stale = policy.start < fresh.start
             samples = self.pending_batch[trace_id]
             trainable = [
-                not self.config.strict_staleness
-                and (not sample.stale_tokens(min_version) or sample.has_loss(min_version))
+                not (self.config.strict_staleness and dispatched_stale)
+                and (not sample.stale_tokens(fresh) or sample.has_loss(fresh))
                 for sample in samples
             ]
             self.release_samples(sample.ref for sample, keep in zip(samples, trainable) if not keep)
@@ -362,8 +362,8 @@ class TrainSink(Reconfigurable):
             self.rollout_window.metrics.count("staleness/rollout/dropped", float(dropped))
             what = "dispatched" if self.config.strict_staleness else "with every token"
             get_logger().warning(
-                f"Dropped {dropped} queued traces {what} past "
-                f"max_staleness={self.config.max_staleness}. Consider increasing it to avoid this."
+                f"Dropped {dropped} queued traces {what} past max_staleness={self.config.max_staleness} "
+                "or sampled by a policy newer than the trainer's. Consider increasing max_staleness if the former."
             )
 
     async def process_group(self, group_id: str) -> None:
@@ -580,12 +580,12 @@ class TrainSink(Reconfigurable):
         )
 
     @staticmethod
-    def _prune(samples: list[QueuedSample], min_version: int | None = None) -> list[QueuedSample]:
+    def _prune(samples: list[QueuedSample], fresh: range | None = None) -> list[QueuedSample]:
         """Take zero-advantage tokens out of the samples' rl component, and the samples left
-        with nothing to train (tokens older than ``min_version`` already out) out of the queue."""
+        with nothing to train (tokens outside ``fresh`` already out) out of the queue."""
         for sample in samples:
             sample.pruned = True
-        return [sample for sample in samples if sample.has_loss(min_version)]
+        return [sample for sample in samples if sample.has_loss(fresh)]
 
     async def process_batch(self) -> TrainBatch:
         selected = list(self.pending_batch.items())[: self.batch_size]
@@ -595,9 +595,9 @@ class TrainSink(Reconfigurable):
         for trace_id in selected_ids:
             del self.pending_batch[trace_id]
 
-        min_version = min_fresh_version(self.progress.step, self.config.max_staleness)
+        fresh = fresh_versions(self.progress.step, self.config.max_staleness)
         if not self.config.constant_trainer_batch_size:
-            pruned = {trace_id: self._prune(samples, min_version) for trace_id, samples in selected}
+            pruned = {trace_id: self._prune(samples, fresh) for trace_id, samples in selected}
             selected_by_trace = {trace_id: samples for trace_id, samples in pruned.items() if samples}
         samples = [sample for trace_samples in selected_by_trace.values() for sample in trace_samples]
         shipped = set(sample_payload_urls(sample.ref for sample in samples))
@@ -609,7 +609,7 @@ class TrainSink(Reconfigurable):
         )
 
         # Shared fork prefixes train only in their first branch, so each trainable token counts once.
-        masked = sum(sample.stale_tokens(min_version) for sample in samples)
+        masked = sum(sample.stale_tokens(fresh) for sample in samples)
         kept = sum(sample.num_trainable for sample in samples) - masked
         self.rollout_window.metrics.rate("staleness/token/masked", {"": float(masked)}, kept + masked)
 
