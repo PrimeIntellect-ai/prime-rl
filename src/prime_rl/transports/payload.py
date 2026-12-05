@@ -296,7 +296,7 @@ class PayloadServer:
 
     def persist(self, directory: str, keys: list[str], pin: str | None = None) -> list[str]:
         """Write the blobs `keys` name to `<directory>/<key>` and return the keys
-        written: as the pin `pin` keeps them, else as they are. A blob an earlier call
+        written. A named pin supplies only the blobs it captured. A blob an earlier call
         persisted is linked from that file while it exists. `directory` lies in the run
         directory (`confined`), is named `ARRAYS_DIR`, and only plain file names are written."""
         target = confined(directory)
@@ -312,10 +312,9 @@ class PayloadServer:
     def persist_blob(self, key: str, path: Path, pin: str | None = None) -> bool:
         """Make `path` hold the blob `key`; False if this server does not hold it."""
         with self.lock:
-            pinned = self.pins.get(pin, {}).get(key) if pin is not None else None
-            blob, previous = self.blobs.get(key), self.persisted.get(key)
-        if pinned is not None and pinned is not blob:
-            blob, previous = pinned, None
+            live = self.blobs.get(key)
+            blob = live if pin is None else self.pins.get(pin, {}).get(key)
+            previous = self.persisted.get(key) if blob is live else None
         if blob is None:
             return False
         if previous is None or not link_or_copy(previous, path):
@@ -370,7 +369,7 @@ _trained_decoder = msgspec.msgpack.Decoder(Trained)
 
 @contextmanager
 def _lock_rollout_store(directory: Path) -> Iterator[None]:
-    """Serialize sample replacement, deletion and moves across pool processes."""
+    """Serialize pins with sample publication, replacement, deletion and moves across pool processes."""
     with (directory / ".files.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -405,10 +404,11 @@ class RolloutStore(PayloadServer):
             return None
 
     def put(self, key: str, blob: bytes) -> None:
-        path = self.path(key)
-        tmp = path.with_name(f".{key}.tmp")
+        self.path(key)  # Validates the key.
+        tmp = self.live / f".{key}.{uuid.uuid4().hex}.tmp"
         tmp.write_bytes(blob)
-        tmp.rename(path)
+        with _lock_rollout_store(self.directory):
+            tmp.rename(self.path(key))
 
     def replace(self, key: str, blob: bytes) -> bool:
         """Rewrite a kept blob as a new file; one freed meanwhile stays freed. Never in
@@ -432,9 +432,11 @@ class RolloutStore(PayloadServer):
                 path.unlink(missing_ok=True)
 
     def persist_blob(self, key: str, path: Path, pin: str | None = None) -> bool:
-        if pin is not None and link_or_copy(self.pin_dir(pin) / key, path):
-            return True
-        return link_or_copy(self.path(key), path)
+        if pin is not None:
+            # Pin files are immutable, so even a copy to another filesystem needs no store lock.
+            return link_or_copy(self.pin_dir(pin) / key, path)
+        with _lock_rollout_store(self.directory):
+            return link_or_copy(self.path(key), path)
 
     def pin_dir(self, name: str) -> Path:
         if not is_file_name(name):
@@ -445,36 +447,37 @@ class RolloutStore(PayloadServer):
         """Link the files of `keys` under `pinned/<name>`, where a delete, a move to a
         trained step and that step's cleanup leave them."""
         target = self.pin_dir(name)
-        target.mkdir(parents=True, exist_ok=True)
-        pinned = [key for key in keys if is_file_name(key) and link_or_copy(self.path(key), target / key)]
+        with _lock_rollout_store(self.directory):
+            target.mkdir(parents=True, exist_ok=True)
+            pinned = [key for key in keys if is_file_name(key) and link_or_copy(self.path(key), target / key)]
         _expire_pin(self, name, ttl)
         return pinned
 
     def unpin(self, name: str) -> None:
-        shutil.rmtree(self.pin_dir(name), ignore_errors=True)
+        with _lock_rollout_store(self.directory):
+            shutil.rmtree(self.pin_dir(name), ignore_errors=True)
 
     def trained(self, trained: Trained) -> bool:
-        if trained.ids:
-            step_dir = self.directory / f"step_{trained.step}"
-            step_dir.mkdir(exist_ok=True)
-            for key in trained.ids:
-                path = self.path(key)
-                if path.parent != self.live:
-                    continue
-                # Another data rank may mark the same blob, and a step trained again after a
-                # trainer restart has its blobs there already.
-                with _lock_rollout_store(self.directory):
+        with _lock_rollout_store(self.directory):
+            if trained.ids:
+                step_dir = self.directory / f"step_{trained.step}"
+                step_dir.mkdir(exist_ok=True)
+                for key in trained.ids:
+                    path = self.path(key)
+                    # Multiple trainer ranks can mark the same blob.
+                    if path.parent != self.live:
+                        continue
                     try:
                         path.rename(step_dir / key)
                     except FileNotFoundError:
                         continue
                     with self.lock:
                         self.steps[key] = trained.step
-        for step_dir in self.directory.glob("step_*"):
-            if int(step_dir.name.removeprefix("step_")) <= trained.committed:
-                shutil.rmtree(step_dir, ignore_errors=True)
-        with self.lock:
-            self.steps = {key: step for key, step in self.steps.items() if step > trained.committed}
+            for step_dir in self.directory.glob("step_*"):
+                if int(step_dir.name.removeprefix("step_")) <= trained.committed:
+                    shutil.rmtree(step_dir, ignore_errors=True)
+            with self.lock:
+                self.steps = {key: step for key, step in self.steps.items() if step > trained.committed}
         return True
 
 
@@ -501,9 +504,10 @@ class StoreWriter:
         self.url = url
 
     def put(self, key: str, blob: bytes) -> None:
-        tmp = self.live / f".{key}.tmp"
+        tmp = self.live / f".{key}.{uuid.uuid4().hex}.tmp"
         tmp.write_bytes(blob)
-        tmp.rename(self.live / key)
+        with _lock_rollout_store(self.live.parent):
+            tmp.rename(self.live / key)
 
     def delete(self, key: str) -> None:
         with _lock_rollout_store(self.live.parent):
@@ -676,7 +680,7 @@ def pin_payloads(url: str, name: str, keys: list[str], ttl: float = PIN_SECONDS,
         return list(keys)
     try:
         return _post_json(f"{url}/pin", {"name": name, "ids": keys, "ttl": ttl}, timeout=timeout)["pinned"]
-    except Exception as error:  # noqa: BLE001 - the arrays are then persisted as long as they are kept
+    except Exception as error:  # noqa: BLE001 - the checkpoint can resume with the arrays it pinned
         get_logger().warning(f"Env worker {url} did not pin its training arrays: {error!r}")
         return []
 

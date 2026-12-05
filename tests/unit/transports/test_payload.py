@@ -599,6 +599,49 @@ def test_crediting_a_stored_blob_leaves_its_pinned_and_persisted_files_alone(tmp
     assert list((tmp_path / "store" / "live").iterdir()) == []
 
 
+def test_a_rollout_store_pins_a_batch_before_a_concurrent_credit(tmp_path, monkeypatch):
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    store.put("first", b"first-cut")
+    store.put("second", b"second-cut")
+    credit_started = Event()
+    credit_finished = Event()
+    link_or_copy = payload.link_or_copy
+
+    def credit():
+        credit_started.set()
+        assert store.replace("second", b"credited")
+        credit_finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def link_while_crediting(source, target):
+            linked = link_or_copy(source, target)
+            if source.name == "first":
+                executor.submit(credit)
+                assert credit_started.wait(2)
+                credit_finished.wait(0.1)
+            return linked
+
+        monkeypatch.setattr(payload, "link_or_copy", link_while_crediting)
+        assert store.pin("cut", ["first", "second"], ttl=60) == ["first", "second"]
+
+    assert credit_finished.is_set()
+    assert (store.pin_dir("cut") / "second").read_bytes() == b"second-cut"
+    assert store.get("second") == b"credited"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_persisting_a_pin_does_not_read_a_later_live_blob(tmp_path, monkeypatch, file_backed):
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1") if file_backed else PayloadServer("127.0.0.1")
+    store.put("existing", b"kept")
+    assert store.pin("cut", ["existing", "late"], ttl=60) == ["existing"]
+    store.put("late", b"new")
+    directory = tmp_path / "ckpt" / "arrays"
+    assert store.persist(str(directory), ["existing", "late"], pin="cut") == ["existing"]
+    assert not (directory / "late").exists()
+
+
 def test_a_worker_delete_during_replacement_leaves_the_blob_deleted(tmp_path, monkeypatch):
     store = RolloutStore(tmp_path / "store", "127.0.0.1")
     writer = StoreWriter(store.directory, store.url)
