@@ -45,6 +45,7 @@ from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
 from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaConfig
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
+from prime_rl.trainer.models.kimi_linear import KimiLinearConfig
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
@@ -566,6 +567,40 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
+    ),
+    Case(
+        "kimi_linear",
+        # Kimi Linear: layer 0 is Kimi Delta Attention (unbounded gate) with a dense MLP, layer 1 MLA without RoPE and
+        # MoE. Kernels fix the KDA head_dim 128 and MLA's kv_lora_rank 512 with a 64-wide shared key part.
+        KimiLinearConfig(
+            vocab_size=151936,
+            hidden_size=256,
+            intermediate_size=512,
+            moe_intermediate_size=128,
+            num_hidden_layers=2,
+            linear_attn_config={
+                "kda_layers": [1],
+                "full_attn_layers": [2],
+                "num_heads": 2,
+                "head_dim": 128,
+                "short_conv_kernel_size": 4,
+            },
+            num_attention_heads=64,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            num_experts=8,
+            num_experts_per_token=2,
+            num_shared_experts=1,
+            first_k_dense_replace=1,
+            pad_token_id=None,
+            bos_token_id=None,
+            eos_token_id=None,
+            architectures=["KimiLinearForCausalLM"],
+        ),
+        max_abs=0.03,
+        mismatch_kl=1e-5,
     ),
     Case(
         "qwen3_8_flash_next",

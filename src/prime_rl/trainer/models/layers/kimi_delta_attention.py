@@ -5,30 +5,36 @@ from fla.modules import FusedRMSNormGated
 from torch import nn
 
 from prime_rl.trainer.models.layers import fla_ops
+from prime_rl.trainer.models.layers.attn import delta_rule_flops
 from prime_rl.utils.cp import CPContext
 
 
 class KimiDeltaAttentionDecay(nn.Module):
     """The forget gate's decay parameters, which the checkpoint stores and vLLM computes in FP32."""
 
-    def __init__(self, num_heads: int, projection_size: int) -> None:
+    def __init__(self, num_heads: int, projection_size: int, gate_lower_bound: float | None) -> None:
         super().__init__()
+        self.gate_lower_bound = gate_lower_bound
         self.A_log = nn.Parameter(torch.empty(num_heads))
         self.dt_bias = nn.Parameter(torch.empty(projection_size))
         self.reset_parameters()
 
     @torch.no_grad()
     def reset_parameters(self) -> None:
-        # fla's KimiDeltaAttention init with a gate lower bound: dt is log-uniform in [1e-3, 0.1] and dt_bias is
-        # its inverse softplus, computed in float32 and rounded to the parameter's dtype once.
-        nn.init.zeros_(self.A_log)
+        # fla's KimiDeltaAttention init: A_log is zero for the lower-bounded (safe) gate and log-uniform in [1, 16]
+        # otherwise. dt is log-uniform in [1e-3, 0.1] and dt_bias is its inverse softplus, computed in float32 and
+        # rounded to the parameter's dtype once.
+        if self.gate_lower_bound is None:
+            self.A_log.copy_(torch.empty_like(self.A_log, dtype=torch.float32).uniform_(1, 16).log_())
+        else:
+            nn.init.zeros_(self.A_log)
         dt = torch.empty_like(self.dt_bias, dtype=torch.float32)
         dt.uniform_(math.log(1e-3), math.log(0.1)).exp_().clamp_(min=1e-4)
         self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
 
 class KimiDeltaAttention(nn.Module):
-    """Kimi Delta Attention with GLM-5.3's safe (lower-bounded) forget gate.
+    """Kimi Delta Attention, with Kimi Linear's forget gate or, given `gate_lower_bound`, GLM-5.3's safe one.
 
     The checkpoint keeps one depthwise convolution per projection; they run as a single
     convolution over the concatenated q/k/v channels, which is the same computation.
@@ -41,7 +47,7 @@ class KimiDeltaAttention(nn.Module):
         num_heads: int,
         head_dim: int,
         conv_kernel_size: int,
-        gate_lower_bound: float,
+        gate_lower_bound: float | None,
         norm_eps: float,
     ) -> None:
         super().__init__()
@@ -60,7 +66,7 @@ class KimiDeltaAttention(nn.Module):
 
         self.f_a_proj = nn.Linear(hidden_size, head_dim, bias=False)
         self.f_b_proj = nn.Linear(head_dim, self.projection_size, bias=False)
-        self.decay = KimiDeltaAttentionDecay(num_heads, self.projection_size)
+        self.decay = KimiDeltaAttentionDecay(num_heads, self.projection_size, gate_lower_bound)
         self.b_proj = nn.Linear(hidden_size, num_heads, bias=False)
 
         self.g_a_proj = nn.Linear(hidden_size, head_dim, bias=False)
@@ -78,6 +84,11 @@ class KimiDeltaAttention(nn.Module):
             groups=self.projection_size,
             padding=self.conv_kernel_size - 1,
             bias=False,
+        )
+
+    def attention_flops(self, seq_len: int) -> int:
+        return delta_rule_flops(
+            num_heads=self.num_heads, key_head_dim=self.head_dim, v_head_dim=self.head_dim, seq_len=seq_len
         )
 
     def forward(self, hidden_states: torch.Tensor, fla_varlen: fla_ops.FlaVarlen) -> torch.Tensor:

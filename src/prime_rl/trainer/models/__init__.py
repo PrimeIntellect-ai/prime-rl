@@ -22,6 +22,7 @@ from prime_rl.trainer.models.inkling2 import (
     Inkling2LoopTextConfig,
     Inkling2TextConfig,
 )
+from prime_rl.trainer.models.kimi_linear import KimiLinearConfig, KimiLinearForCausalLM
 from prime_rl.trainer.models.laguna import LagunaConfig, LagunaForCausalLM
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, cast_float_and_contiguous
 from prime_rl.trainer.models.llama import LlamaForCausalLM
@@ -58,6 +59,7 @@ AutoConfig.register("inkling2", Inkling2Config, exist_ok=True)
 AutoConfig.register("inkling2_text", Inkling2TextConfig, exist_ok=True)
 AutoConfig.register("inkling2_loop", Inkling2LoopConfig, exist_ok=True)
 AutoConfig.register("inkling2_loop_text", Inkling2LoopTextConfig, exist_ok=True)
+AutoConfig.register("kimi_linear", KimiLinearConfig, exist_ok=True)
 AutoConfig.register("laguna", LagunaConfig, exist_ok=True)
 AutoConfig.register("minimax_m2", MiniMaxM2Config, exist_ok=True)
 AutoConfig.register("muse_glimmer", MuseGlimmerConfig, exist_ok=True)
@@ -87,6 +89,7 @@ _CUSTOM_CAUSAL_LM_MODELS: tuple[
     (Glm5NextTextConfig, Glm5NextForCausalLM),
     (Glm5NextConfig, Glm5NextForCausalLM),
     (GlmMoeDsaConfig, GlmMoeDsaForCausalLM),
+    (KimiLinearConfig, KimiLinearForCausalLM),
     (LagunaConfig, LagunaForCausalLM),
     (MiniMaxM2Config, MiniMaxM2ForCausalLM),
     (MuseGlimmerTextConfig, MuseGlimmerForCausalLM),
