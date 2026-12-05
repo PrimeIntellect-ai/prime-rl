@@ -30,14 +30,14 @@ from torch.distributed.tensor import DTensor, Shard
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import (
     MODULE_TARGET_SEPARATOR,
     ActivationCheckpointConfig,
     CompileConfig,
     FP8Config,
-    ModelConfig,
     MXFP8Config,
-    TokenizerConfig,
+    TrainerModelConfig,
 )
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
@@ -55,6 +55,7 @@ from prime_rl.trainer.models import (
     supports_custom_impl,
 )
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Indexer
+from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
@@ -157,13 +158,25 @@ def freeze_sparse_indexer(model: nn.Module) -> None:
     num_frozen = 0
 
     for module in model.modules():
-        if isinstance(module, (Indexer, DeepseekV4Indexer, SparseAttentionIndexer)):
+        if isinstance(module, (Indexer, DeepseekV4Indexer, DeepseekV41Indexer, SparseAttentionIndexer)):
             for param in module.parameters():
                 param.requires_grad = False
                 num_frozen += 1
 
     if num_frozen > 0:
         logger.info(f"Froze {num_frozen} sparse indexer parameters")
+
+
+def freeze_engram_tables(model: nn.Module) -> None:
+    """Freeze the n-gram tables (DeepSeek-V4.1's engram tables), keeping their consumers trainable.
+
+    A frozen table needs no fp32 master, so it is kept in bf16, the dtype its rows are looked up in.
+    """
+    tables = [module for module in model.modules() if isinstance(module, NGramTable)]
+    for table in tables:
+        table.weight = nn.Parameter(table.weight.to(torch.bfloat16), requires_grad=False)
+    if tables:
+        get_logger().info(f"Froze {len(tables)} n-gram tables")
 
 
 def apply_force_balanced_routing(model: nn.Module) -> None:
@@ -331,7 +344,7 @@ def get_expert_load_stats(tokens_per_expert: Tensor, group: dist.ProcessGroup) -
     return {name: value.item() for name, value in compute_expert_load_stats(tokens_per_expert).items()}
 
 
-def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
+def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     logger = get_logger()
     logger.debug(
         f"Loading model config (name={config.name}, attn={config.attn}, trust_remote_code={config.trust_remote_code})"
@@ -356,6 +369,10 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
     if model_config.model_type == "deepseek_v4":
         model_config.kv_precision = config.dsv4_kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
+    if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
+        text_config = model_config.get_text_config()
+        text_config.kv_precision = config.dsv4_kv_precision
+        text_config.dsa_backend = config.dsa_backend
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)
@@ -416,9 +433,14 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
         )
 
     # Queried here so a misconfigured job dies at setup rather than at the first forward.
+    model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
+    if model_cls.requires_frozen_engram_tables and not config.freeze_engram_tables:
+        raise ValueError(
+            f"{model_config.model_type!r} trains only with frozen n-gram tables: set model.freeze_engram_tables = true. "
+            "Its weight transfer has no chunked conversion for a trainable table, and vLLM serves the tables in fp8."
+        )
     if config.cp > 1:
-        cp_model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
-        cp_blocker = cp_model_cls.cp_blocker(model_config, config.cp)
+        cp_blocker = model_cls.cp_blocker(model_config, config.cp)
         if cp_blocker is not None:
             raise ValueError(f"{model_config.model_type!r} cannot train with context parallelism: {cp_blocker}")
 
@@ -444,7 +466,7 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
     return model
 
 
-def use_resumed_model_files(model: ModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
+def use_resumed_model_files(model: TrainerModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
     """A run started from a checkpoint step directory resumes with the config.json and tokenizer of the step directory
     it resumes, which holds copies (``ModelFiles``), so the source may be gone by then. The source is recognized by its
     name, since it may no longer exist."""
@@ -455,7 +477,7 @@ def use_resumed_model_files(model: ModelConfig, tokenizer: TokenizerConfig, step
     model.name = str(step_dir)
 
 
-def check_ckpt_dir(config: ModelConfig) -> None:
+def check_ckpt_dir(config: TrainerModelConfig) -> None:
     """A checkpoint step directory supplies the architecture with its config.json."""
     if is_checkpoint_step_dir(config.name) and not (Path(config.name) / "config.json").exists():
         raise FileNotFoundError(
@@ -504,7 +526,7 @@ def _expert_shard_placement_fn(
     return placement_fn
 
 
-def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims):
     mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.reduce_dtype])
     offload_policy: OffloadPolicy = OffloadPolicy()
 
@@ -544,7 +566,13 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
         get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
 
+    ignored_params = set()
     for table in [module for module in model.modules() if isinstance(module, NGramTable)]:
+        if config.freeze_engram_tables:
+            # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step. Keyed on
+            # the flag, not `requires_grad`: LoRA also freezes the tables, which then keep FSDP's bf16 cast.
+            ignored_params.add(table.weight)
+            continue
         if isinstance(table.weight, DTensor):
             table_mesh = (
                 parallel_dims.world_mesh["dp_replicate", "dp_shard_mod_head"]
@@ -641,6 +669,7 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         offload_policy=offload_policy,
         reshard_after_forward=config.reshard_after_forward,
         shard_placement_fn=shard_placement_fn,
+        ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
 
@@ -728,7 +757,7 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
         )
 
 
-def load_dcp_from_hf(model: nn.Module, config: ModelConfig):
+def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     device = "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -883,6 +912,13 @@ DYNAMIC_TENSOR_ARG_DIMS = (
     ("position_embeddings", 1),
     # Qwen3.8: per-layer n-gram embedding, (batch, seq, ngram_dim).
     ("ngram_embedding", 1),
+    # DeepSeek V4.1: the collapse gate (batch, seq, hc_mult), the engram rows (batch, seq, engram_dim), and the shared
+    # attention state's compressed entries (1, 1, entries, head_dim) and index keys (entries, index_head_dim), whose
+    # entry count follows the row length.
+    ("pre_mix", 1),
+    ("engram_rows", 1),
+    ("compressed_kv", 2),
+    ("index_k", 0),
     # GLM5-next: PoolLayout tensors, one entry per pool slot or per local query, so they follow the row length too.
     ("pool_start_tokens", 0),
     ("query_tokens", 0),
@@ -953,7 +989,7 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     )
 
 
-def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
+def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
     """Swap dense linear modules to the configured low-precision path.
 
     Routed-expert compute is configured independently by ``model.moe.compute``.
@@ -979,7 +1015,7 @@ def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
-def configure_trainable_parameters(model: nn.Module, config: ModelConfig) -> nn.Module | None:
+def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
     """Apply LoRA and identify any vision encoder that must remain frozen."""
     frozen_vision_encoder = None
     if config.vlm is not None and config.vlm.freeze_vision_encoder:
@@ -1031,7 +1067,7 @@ def _validate_flash_attn_4_installed() -> None:
         )
 
 
-def resolve_auto_attn(config: ModelConfig) -> None:
+def resolve_auto_attn(config: TrainerModelConfig) -> None:
     """Resolve ``attn='auto'`` to a concrete flash attention implementation based on GPU architecture.
 
     FA4 on datacenter Blackwell (SM10x/SM11x, e.g. B200, B300), FA3 on Hopper (SM90), FA2
@@ -1053,7 +1089,7 @@ def resolve_auto_attn(config: ModelConfig) -> None:
 
 
 def setup_model(
-    config: ModelConfig,
+    config: TrainerModelConfig,
     parallel_dims: ParallelDims,
     loading_from_checkpoint_later: bool = False,
 ) -> nn.Module:
@@ -1090,6 +1126,9 @@ def setup_model(
 
     if config.freeze_moe_router:
         freeze_moe_router(model)
+
+    if config.freeze_engram_tables:
+        freeze_engram_tables(model)
 
     # A sparse-attention indexer runs its forward under torch.no_grad(), so it is never
     # trainable. Freeze it so optimizer state stays symmetric across checkpoint save/resume.

@@ -79,6 +79,8 @@ def routed_experts_row_size(routed_experts: RoutedExperts) -> int:
 
 
 def slice_routed_experts(routed_experts: RoutedExperts, num_tokens: int) -> RoutedExperts:
+    if routed_experts.shape[0] == num_tokens:
+        return routed_experts
     row_size = routed_experts_row_size(routed_experts)
     return RoutedExperts(
         data=routed_experts.data[: num_tokens * row_size],
@@ -88,6 +90,8 @@ def slice_routed_experts(routed_experts: RoutedExperts, num_tokens: int) -> Rout
 
 
 def slice_sampler_support(support: SamplerSupport, num_tokens: int) -> SamplerSupport:
+    if len(support.replayed) == num_tokens:
+        return support
     counts = np.frombuffer(support.counts, dtype=np.int32)[:num_tokens]
     size = int(counts.sum()) * 4
     return SamplerSupport(
@@ -114,9 +118,11 @@ def _empty_sampler_support(num_tokens: int) -> SamplerSupport:
 
 def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
     routed = [sample.routed_experts for sample in samples if sample.routed_experts is not None]
-    if not routed:
+    if len(routed) != len(samples):
+        # Routing replays per micro batch, so one sample without it (e.g. a rollout restored from a
+        # checkpoint taken before router replay was on) drops it for the whole micro batch: the
+        # trainer then routes those tokens with its own gate.
         return None
-    assert len(routed) == len(samples), "routing must be on every sample of a micro batch or none"
     assert all(r.dtype == routed[0].dtype and r.shape[1:] == routed[0].shape[1:] for r in routed)
     return RoutedExperts(
         data=b"".join(r.data for r in routed),

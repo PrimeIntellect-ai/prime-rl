@@ -10,8 +10,8 @@ from verifiers.v1.graph import MessageNode
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import AssistantMessage, Tool, ToolMessage, Usage, UserMessage, WeightVersionSpan
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
@@ -114,8 +114,10 @@ def trained(batch: TrainBatch, step: int, max_staleness: int = 1) -> list[Traini
     return [build_sample(payload._fetch(sample_url(ref)), ref, plan) for ref in batch.samples]
 
 
-def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_size=None):
-    config = OrchestratorConfig(batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1)
+def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_size=None, strict=False):
+    config = OrchestratorConfig(
+        batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
+    )
     env = SimpleNamespace(
         config=SimpleNamespace(group_size=1),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
@@ -125,7 +127,6 @@ def sink(*, constant=True, admitted=True, batch_size=100, closed=None, group_siz
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env),
         progress=Progress(),
         batch_size=batch_size,
@@ -224,6 +225,22 @@ def test_partially_stale_trace_ships_fresh_tokens():
         # Batch 4 trains on v3: the unlabelled token took dispatch version v1.
         assert sample.staleness.tolist() == [-1, -1, 2, 0]
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
+
+    asyncio.run(run())
+
+
+def test_strict_staleness_drops_trace_dispatched_past_bound():
+    async def run():
+        closed = []
+        s = sink(batch_size=1, strict=True, closed=closed)
+        s.progress.step = 4
+        t = trace()
+        t.nodes[2].weight_versions = [WeightVersionSpan(version="3", start=0, end=2)]
+        # Every token is fresh, but the prompt KVs come from dispatch version v1.
+        assert await s.add(episode([t], version=1)) is None
+        assert not s.pending_batch and closed == ["g"]
+        assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/rollout/dropped"] == 1
+        assert await s.add(episode([trace()], group="fresh", version=2)) is not None
 
     asyncio.run(run())
 

@@ -5,19 +5,20 @@ and the train rollouts in flight. Layout under ``<output_dir>/checkpoints``::
     step_N/orchestrator/progress.pt                 progress, train source, configs; written last
     step_N/orchestrator/rollouts/open_work.pkl      the unshipped episodes and the open groups
     step_N/orchestrator/rollouts/restores.pkl       the restore points taken after the cut, by run
-    step_N/orchestrator/rollouts/<trace id>.restore an in-flight rollout's restore point (env workers write it)
+    step_N/orchestrator/rollouts/<episode id>.restore an in-flight episode's restore point (env workers write it)
     step_N/orchestrator/rollouts/arrays/<blob id>   the training arrays of the unshipped episodes
-    rollout_snapshots.json                          the box snapshots each step's restore points hold
+    rollout_snapshots.json                          the snapshots each step's restore points hold
     resumed/<blob id>                               the arrays of the checkpoint this run resumed from
-    resumed/<trace id>.restore                      its restore points
+    resumed/<episode id>.restore                    its restore points
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import dataclasses
+import datetime
+import enum
 import gc
 import json
 import os
@@ -27,6 +28,7 @@ import signal
 import tempfile
 import time
 import traceback
+import uuid
 import warnings
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -35,22 +37,33 @@ from pathlib import Path
 from typing import Any
 
 import msgspec
+import numpy as np
 import torch
+import verifiers.v1 as vf
+from pydantic import BaseModel
 
-from prime_rl.configs.orchestrator import CheckpointConfig
-from prime_rl.env.heads import EpisodeHead
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
+from prime_rl.env.heads import EpisodeHead, EpisodeRecord
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
 from prime_rl.orchestrator.train_source import TrainSource
-from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, GroupCancellation, Progress, TrainBatch
+from prime_rl.orchestrator.types import (
+    DispatchFailure,
+    DispatchResult,
+    GroupCancellation,
+    GroupState,
+    OpenEpisode,
+    Progress,
+    TrainBatch,
+)
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
-from prime_rl.transports.payload import link_or_copy, persist_payloads, pin_payloads, unpin_payloads
+from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads, pin_payloads, unpin_payloads
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import ckpt_output_dir, get_ckpt_dir, get_step_path
+from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
 
 ROLLOUTS_DIR = "rollouts"
-ARRAYS_DIR = "arrays"
 OPEN_WORK_FILE = "open_work.pkl"
 RESTORES_FILE = "restores.pkl"
 RESUMED_DIR = "resumed"
@@ -62,7 +75,7 @@ WRITER_TIMEOUT_SECONDS = 1800.0
 
 
 class CheckpointManager:
-    def __init__(self, output_dir: Path, config: CheckpointConfig) -> None:
+    def __init__(self, output_dir: Path, config: OrchestratorCheckpointConfig) -> None:
         self.config = config
         self.ckpt_dir = get_ckpt_dir(output_dir)
         self.snapshots = SnapshotLedger(self.ckpt_dir / SNAPSHOTS_FILE)
@@ -124,10 +137,10 @@ class CheckpointManager:
                 os._exit(code)
         return pid
 
-    def complete(self, state: dict, restores: dict[str, RestoreRef], step: int) -> None:
+    def complete(self, state: dict, restores: dict[str, tuple[RestoreRef, frozenset[str]]], step: int) -> None:
         """Complete ``step``'s rollout checkpoint, once its writer wrote the open work:
-        write the restore points taken after its cut (``restores``, by the
-        ``dispatch_id`` of the episode each continues), then its state."""
+        write the restore points and their foreign snapshot ids by ``dispatch_id``,
+        then write the progress state."""
         ckpt_path = self.get_ckpt_path(step)
         if restores:
             write_pickle(restores, ckpt_path / ROLLOUTS_DIR / RESTORES_FILE)
@@ -141,8 +154,8 @@ class CheckpointManager:
         if not state_file.exists():
             raise FileNotFoundError(f"Orchestrator checkpoint not found at {state_file}")
         get_logger().debug(f"Loading checkpoint from {state_file}")
-        with open(state_file, "rb") as f:
-            return torch.load(f, weights_only=False)
+        with open(state_file, "rb") as f, torch.serialization.safe_globals([Progress]):
+            return torch.load(f, weights_only=True)
 
     def read_config_state(self, step: int, path: Path | None = None) -> dict | None:
         """The checkpoint's ``{base, applied, revision}`` configs, None for checkpoints
@@ -193,10 +206,13 @@ class CheckpointManager:
                 gc.enable()
         if (rollouts / RESTORES_FILE).exists():
             with open(rollouts / RESTORES_FILE, "rb") as f:
-                restores: dict[str, RestoreRef] = pickle.load(f)
+                restores = OpenWorkUnpickler(f).load()
             for episode in work["episodes"]:
-                if episode.dispatch_id in restores:
-                    episode.restore = restores[episode.dispatch_id]
+                saved = restores.get(episode.dispatch_id)
+                if isinstance(saved, RestoreRef):
+                    episode.restore = saved
+                elif saved is not None:
+                    episode.restore, episode.foreign = saved
         for episode in work["episodes"]:
             episode.owned = episode.owned and owned
             if episode.restore is not None:
@@ -247,7 +263,13 @@ def build_state(progress: Progress, train_source: TrainSource, config_state: dic
     """A snapshot of the orchestrator's checkpointed state, independent of later changes.
     ``config_state`` holds the launch config (``base``), the config that applies from the
     resume step on (``applied``) and its ``revision``, all dumped to JSON-ready dicts."""
-    return copy.deepcopy({"progress": progress, "train_source": train_source.state_dict(), "config": config_state})
+    # `train_source.state_dict()` and `config_state` already return fresh containers; avoid
+    # deep-copying O(taskset) sampler count dicts on the event loop.
+    return {
+        "progress": dataclasses.replace(progress),
+        "train_source": train_source.state_dict(),
+        "config": dict(config_state),
+    }
 
 
 async def wait_for_writer(pid: int, timeout: float = WRITER_TIMEOUT_SECONDS) -> float:
@@ -295,8 +317,14 @@ def count_open_work(work: dict) -> dict[str, int]:
 
 
 def owned_snapshots(work: dict) -> list[dict]:
-    """The box snapshots the checkpoint of ``work`` restores from and this run deletes."""
-    return [e.restore.snapshot for e in work["episodes"] if e.restore is not None and e.owned]
+    """The snapshots (boxes and tool server VMs) the checkpoint of ``work`` restores from and this run deletes."""
+    return [
+        s
+        for e in work["episodes"]
+        if e.restore is not None and e.owned
+        for s in e.restore.snapshots
+        if s["id"] not in e.foreign
+    ]
 
 
 def payload_refs(work: dict) -> dict[str, set[str]]:
@@ -428,11 +456,44 @@ def write_open_work(work: dict, directory: Path) -> None:
     write_pickle(dumped, directory / OPEN_WORK_FILE)
 
 
+class OpenWorkUnpickler(pickle.Unpickler):
+    """Reads ``open_work.pkl``, building only the types an open work holds: the
+    pipeline's records, tasks, pydantic models and msgspec structs (heads, references),
+    numpy arrays and plain values."""
+
+    GLOBALS = {
+        EpisodeRecord,
+        QueuedSample,
+        DispatchFailure,
+        GroupCancellation,
+        GroupState,
+        OpenEpisode,
+        uuid.UUID,
+        datetime.datetime,
+        datetime.date,
+        datetime.timedelta,
+        datetime.timezone,
+        np.dtype,
+        np.ndarray,
+        np._core.numeric._frombuffer,
+        np._core.multiarray._reconstruct,
+        np._core.multiarray.scalar,
+    }
+
+    def find_class(self, module: str, name: str) -> Any:
+        found = super().find_class(module, name)
+        if found in self.GLOBALS or (
+            isinstance(found, type) and issubclass(found, (BaseModel, msgspec.Struct, enum.Enum, vf.Task))
+        ):
+            return found
+        raise pickle.UnpicklingError(f"{OPEN_WORK_FILE} holds {module}.{name}, which no open work holds")
+
+
 def read_open_work(directory: Path, arrays_url: str) -> dict:
     """The open work ``write_open_work`` wrote to ``directory``, with its training
     arrays read from ``arrays_url``."""
     with open(directory / OPEN_WORK_FILE, "rb") as f:
-        dumped = pickle.load(f)
+        dumped = OpenWorkUnpickler(f).load()
 
     def load_batch(batch: dict) -> TrainBatch:
         episodes = [_load_episode(episode, arrays_url) for episode in batch["episodes"]]
@@ -454,7 +515,7 @@ def directory_size(directory: Path) -> int:
 
 
 class SnapshotLedger:
-    """The box snapshots this run owns: those its rollout checkpoints restore from, by
+    """The snapshots this run owns (box and tool server VMs): those its rollout checkpoints restore from, by
     checkpoint step, and ``orphans`` that nothing restores from. It lives in a file
     under ``checkpoints/``, so a resumed run goes on deleting them. A run only ever
     records snapshots its own env workers took, so it never deletes those of a run it
@@ -520,7 +581,7 @@ class SnapshotLedger:
         tmp.replace(self.path)
 
 
-def setup_ckpt_manager(output_dir: Path, config: CheckpointConfig | None) -> CheckpointManager:
+def setup_ckpt_manager(output_dir: Path, config: OrchestratorCheckpointConfig | None) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
-    return CheckpointManager(ckpt_output_dir(output_dir, config), config or CheckpointConfig())
+    return CheckpointManager(ckpt_output_dir(output_dir, config), config or OrchestratorCheckpointConfig())

@@ -21,7 +21,7 @@ launch_inference_rank() {
     # rank on the node. Node-local /tmp also avoids inheriting an absent submit-node TMPDIR.
     local rpcbase="/tmp/vllm-rpc-$USER-$SLURM_JOB_ID-$port"
     mkdir -p "$rpcbase"
-    local -a cmd=(uv run inference @ "$CONFIG_PATH"
+    local -a cmd=(uv run engine @ "$CONFIG_PATH"
         --server.host 0.0.0.0 --server.port "$port"
         --vllm.data-parallel-size "$dp" --vllm.data-parallel-size-local 1 --vllm.api-server-count 1)
     [ -n "$rpc" ] && cmd+=(--vllm.data-parallel-rpc-port "$rpc")
@@ -51,7 +51,6 @@ launch_inference_rank() {
     fi
     if [ -n "${ADMIN_TOKEN_ENV:-}" ]; then
         rank_env+=("$ADMIN_TOKEN_ENV")
-        cmd+=(--server.require-admin-token)
     fi
     env "${rank_env[@]}" "${cmd[@]}" 2>&1 | tee -a "$log" &
     INFERENCE_PORT_BY_PID[$!]="$port"

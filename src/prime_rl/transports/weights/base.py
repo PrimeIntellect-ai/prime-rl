@@ -9,7 +9,7 @@ from typing import final
 
 import torch.nn as nn
 
-from prime_rl.configs.shared import WeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.utils.logger import get_logger
@@ -25,6 +25,11 @@ SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"
 FINISHED_MARKER = ".finished"
+
+
+def resolve_weight_broadcast_host(host: str) -> str:
+    """Allow an external orchestrator to wire the weight broadcast peer host via env."""
+    return os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or host
 
 
 def marker_exists(marker: Path) -> bool:

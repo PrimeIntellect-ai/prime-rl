@@ -209,14 +209,16 @@ class Qwen3_8FlashNextTextModel(Qwen3_8FlashNextPreTrainedModel):
             cu_seqlens, inputs_embeds.shape[1] * self.cp_context.cp_world_size
         )
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
-        ngram_ids = self.ngram.hash(input_ids, cu_seqlens)
+        ngram_rows = self.ngram.start(self.ngram.hash(input_ids, cu_seqlens))
 
         hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
         for layer_index, decoder_layer in enumerate(self.layers):
-            layer_routed_experts = routed_experts[:, :, layer_index] if routed_experts is not None else None
+            layer_routed_experts = (
+                routed_experts[:, :, layer_index].contiguous() if routed_experts is not None else None
+            )
             hidden_states = decoder_layer(
                 hidden_states=hidden_states,
-                ngram_embedding=self.ngram.embed(ngram_ids, layer_index),
+                ngram_embedding=ngram_rows.embed(layer_index),
                 position_embeddings=position_embeddings,
                 fla_varlen=fla_varlen,
                 document_starts=document_starts,

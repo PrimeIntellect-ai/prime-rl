@@ -28,6 +28,7 @@ import os
 import time
 import uuid
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,20 +37,18 @@ from pydantic import ValidationError
 from verifiers.v1.runtimes import set_base_sandbox_labels
 
 if TYPE_CHECKING:
-    from transformers.tokenization_utils import PreTrainedTokenizer
-
     from prime_rl.env.types import RestoreRef
     from prime_rl.orchestrator.ckpt import CheckpointManager
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
-from prime_rl.configs.diff import ConfigChange, diff_config, merge_resumed_config
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
+from prime_rl.orchestrator.annotations import log_arrival, stamp_batch, stamp_effective_traces
 from prime_rl.orchestrator.ckpt import (
     ROLLOUTS_DIR,
     build_state,
@@ -70,12 +69,12 @@ from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_adm
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
-from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
+from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
-from prime_rl.orchestrator.metrics import TrainEpisodes, dispatch_failure_metrics
+from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -91,7 +90,6 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.orchestrator.utils import (
-    eval_work,
     intercept_vf_logging,
     max_rollout_staleness,
     min_fresh_version,
@@ -101,11 +99,10 @@ from prime_rl.orchestrator.utils import (
     trim_process_memory,
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
-from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import BatchSender, StepBatch
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
-from prime_rl.utils.config import dump_resolved_config
+from prime_rl.utils.diff import ConfigChange, diff_config, merge_resumed_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (
@@ -147,7 +144,6 @@ class Orchestrator:
     component_tasks: list[asyncio.Task]
 
     # Always set by ``setup()``
-    tokenizer: PreTrainedTokenizer
     clients: InferenceClient | None
     admin_plane: AdminPlane | None
     sender: BatchSender | None
@@ -218,6 +214,7 @@ class Orchestrator:
         self.closing_tasks: set[asyncio.Task] = set()
         # Set once teardown starts: a save starting then closes at once.
         self.stopping = False
+        self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
@@ -259,11 +256,6 @@ class Orchestrator:
         construct the pipeline components."""
         config = self.config
         set_default_executor()
-
-        get_logger().info(f"Initializing tokenizer ({config.tokenizer})")
-        t0 = time.perf_counter()
-        self.tokenizer = setup_tokenizer(config.tokenizer, config.model.name)
-        get_logger().debug(f"Initialized tokenizer in {format_time(time.perf_counter() - t0)}")
 
         # The one model prime-rl hosts: the live policy. Frozen model
         # references are external endpoints — each env's Algorithm builds its
@@ -308,10 +300,12 @@ class Orchestrator:
 
         config_dir = get_config_dir(config.output_dir)
         if config.resume is not None and config.resume.dir is None:
-            await reap_previous_sandbox_pools(config_dir)
+            # In the background: the reap only touches earlier attempts' pools, nothing below
+            # waits on it, and after a crash with many rollouts in flight it can take minutes.
+            self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
         self.train_envs = TrainEnvs(
             config.train.source,
-            config.env_addresses,
+            with_peer_addresses(config.env_addresses),
             config_dir,
             clients=self.clients,
             renderer_config=config.renderer,
@@ -319,7 +313,10 @@ class Orchestrator:
         )
         if config.eval is not None:
             self.eval_envs = EvalEnvs(
-                config.eval.source, config.env_addresses, config_dir, replicas=config.env_worker_pool_replicas
+                config.eval.source,
+                with_peer_addresses(config.env_addresses),
+                config_dir,
+                replicas=config.env_worker_pool_replicas,
             )
 
         # Resume below may bump ``policy.version`` and the LoRA model name
@@ -407,7 +404,6 @@ class Orchestrator:
 
         self.train_sink = TrainSink(
             config,
-            tokenizer=self.tokenizer,
             train_envs=self.train_envs,
             progress=self.progress,
             batch_size=config.batch_size,
@@ -438,6 +434,11 @@ class Orchestrator:
             unconsumed_train_rollouts=lambda: self.train_sink.batchable_rollouts() + self.step_loop.unshipped_rollouts,
             batch_size=lambda: self.train_sink.batch_size,
             trainer_rate=lambda: self.trainer_rate,
+            min_version=lambda: (
+                min_fresh_version(self.progress.step, self.config.max_staleness)
+                if self.config.strict_staleness
+                else None
+            ),
         )
         self.concurrency.bind(
             set_limit=self.dispatcher.set_limit,
@@ -1089,40 +1090,21 @@ class Orchestrator:
         get_logger().success("\n\t\t ".join(lines))
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
-        """Persist + log one completed eval epoch through the monitors. Aggregating an epoch
-        walks every trace's node graph, which takes seconds for a large epoch, so it runs in
+        """Persist + log one completed eval epoch through the monitors. Aggregation runs in
         worker threads."""
-        if not batch.episodes and not batch.failures:
+        acc = batch.accumulator
+        if acc.num_episodes == 0 and acc.num_failures == 0:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
             return
 
-        # The non-errored subset is logged on epoch completion (multiple eval envs share the
-        # step's trace file — each epoch appends its cohort once, and every record carries
-        # ``env_name``); the full returned cohort already streamed into ``all`` on arrival.
-        episodes = batch.episodes
-        effective = episodes.effective
-        effective_episodes = await asyncio.to_thread(lambda: effective.trimmed_episodes)
-        if effective_episodes:
-            await monitors.log_annotations(stamp_batch(effective_episodes, batch.step))
-        policy_spans = [eval_work(episode).policy for episode in episodes]
-        if any(span is None for span in policy_spans):
+        if acc.effective_trace_ids:
+            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
+        if acc.missing_policy:
             raise ValueError(f"Eval {batch.env_name} step {batch.step} is missing policy provenance")
-        policy_versions = {span.start for span in policy_spans if span is not None}
-        policy_versions.update(failure.policy_version for failure in batch.failures)
-        policy_version = min(policy_versions)
+        policy_version = min(acc.policy_versions)
 
         def epoch_metrics() -> dict[str, float]:
-            # Episode metrics over {all,effective} (eval batches are per-env, so no `agg` axis).
-            # ``effective`` = non-errored; pass@k / pass^k only over the effective set.
-            metrics: dict[str, float] = {}
-            for subset, pool in (("all", episodes), ("effective", effective)):
-                metrics |= pool.metrics.to_wandb(prefix=f"eval/{batch.env_name}", subset=subset)
-            total_attempts = len(episodes) + len(batch.failures)
-            metrics |= dispatch_failure_metrics(
-                batch.failures,
-                prefix=f"eval/{batch.env_name}/all",
-                total_attempts=total_attempts,
-            )
+            metrics = acc.to_wandb()
             metrics[f"eval/{batch.env_name}/policy_version"] = float(policy_version)
             metrics["step"] = float(batch.step)
             return metrics
@@ -1132,17 +1114,18 @@ class Orchestrator:
         triggered_at = self.eval_triggered_at.pop((batch.env_name, batch.step), None)
         elapsed = (time.perf_counter() - triggered_at) if triggered_at is not None else 0.0
         await asyncio.to_thread(self.log_eval_batch, batch, policy_version=policy_version, elapsed=elapsed)
+        await asyncio.to_thread(trim_process_memory)
 
     def log_eval_batch(self, batch: EvalBatch, *, policy_version: int, elapsed: float) -> None:
         """Success line — quality metrics over the effective set, error rate over the full returned
-        cohort. ``Stat.mean()`` is 0.0 for an empty set."""
-        eff, full = batch.episodes.effective.metrics, batch.episodes.metrics
+        cohort."""
+        s = batch.accumulator.summary_means()
         get_logger().success(
             f"Evaluated {batch.env_name} | "
-            f"Policy v{policy_version} | {format_time(elapsed):>7} | Reward {eff.reward.mean():.4f} | "
-            f"Turns {eff.num_turns.mean():.1f} | Branches {eff.num_branches.mean():.1f} | "
-            f"Error {full.has_error.mean():.1%} | Truncation {eff.is_truncated.mean():.1%} | "
-            f"Timeout {full.is_timeout.mean():.1%}"
+            f"Policy v{policy_version} | {format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
+            f"Turns {s['turns']:.1f} | Branches {s['branches']:.1f} | "
+            f"Error {s['error']:.1%} | Truncation {s['truncation']:.1%} | "
+            f"Timeout {s['timeout']:.1%}"
         )
 
     async def maybe_save_ckpt(self, step: int) -> float:
@@ -1225,8 +1208,8 @@ class Orchestrator:
         The hook cuts the open work at one instant and pins the training arrays it
         references, so that neither the trainer nor the sink frees them before they are
         written (``write_rollout_ckpt``). Then it returns, and the broadcast completes.
-        Each rollout in flight at the cut takes its memory checkpoint afterwards, held
-        only while it is taken. The next barrier waits up to ``rollouts_save_timeout``
+        Each episode in flight at the cut takes its restore point afterwards, holding
+        its rollouts during capture. The next barrier waits up to ``rollouts_save_timeout``
         for the checkpoint to finish, then closes any open save before inference
         receives its weights. Every token a restore point holds used v{step} or older,
         the policy a resumed run serves.
@@ -1263,7 +1246,7 @@ class Orchestrator:
                 # In the ledger from the moment this run owns them: if the orchestrator
                 # dies before the checkpoint is complete, this step has no progress.pt,
                 # and a resume deletes its snapshots.
-                self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
+                self.ckpt_manager.snapshots.record(step, self.own_snapshots(restores.values()))
             cut, returned = asyncio.get_running_loop().create_future(), asyncio.get_running_loop().create_future()
             self.ckpt_task = asyncio.create_task(
                 self.write_rollout_ckpt(step, rollouts, restores, held, start, seconds, cut, returned),
@@ -1343,10 +1326,12 @@ class Orchestrator:
                 f"{needed - persisted} of {needed} training arrays of the unshipped episodes were not written "
                 f"to the checkpoint of step {step}; their samples are left out of the loss after a resume"
             )
-        attached: dict[str, RestoreRef] = {}
+        attached: dict[str, tuple[RestoreRef, frozenset[str]]] = {}
         for episode in work["episodes"]:
             if episode.dispatch_id is not None and (restore := saved.pop(episode.dispatch_id, None)) is not None:
-                episode.restore = attached[episode.dispatch_id] = restore
+                episode.restore = restore
+                episode.foreign = frozenset(s["id"] for s in restore.snapshots if s["id"] in self.dispatcher.foreign)
+                attached[episode.dispatch_id] = (restore, episode.foreign)
         await asyncio.to_thread(self.ckpt_manager.complete, state, attached, step)
         # What is left continues no episode in flight: those finished meanwhile.
         unused = [*restores.values(), *saved.values()]
@@ -1372,6 +1357,11 @@ class Orchestrator:
         finally:
             await asyncio.shield(unpin_arrays(refs, pin))
         return sum(map(len, refs.values())), persisted, time.perf_counter() - start
+
+    def own_snapshots(self, restores: Iterable[RestoreRef]) -> list[dict]:
+        """The snapshots of ``restores`` that this run owns: not those a restore point
+        carried over from another run's checkpoint."""
+        return [s for restore in restores for s in restore.snapshots if s["id"] not in self.dispatcher.foreign]
 
     async def save_inflight(self, directory: Path) -> dict[str, RestoreRef]:
         """Have the env workers of every train env take a memory checkpoint of their
@@ -1433,7 +1423,7 @@ class Orchestrator:
                 restores |= await env.finish_save()
         finally:
             self.save_closed = self.save_closing = None
-        self.ckpt_manager.snapshots.record(step, [restore.snapshot for restore in restores.values()])
+        self.ckpt_manager.snapshots.record(step, self.own_snapshots(restores.values()))
         for env in envs:
             self.ckpt_manager.snapshots.orphan(env.orphan_snapshots)
             env.orphan_snapshots.clear()
@@ -1540,7 +1530,7 @@ class Orchestrator:
         if coverage:
             missed = {name.removeprefix("missed/"): int(count) for name, count in coverage.items() if "/" in name}
             get_logger().info(
-                f"Restore points of step {step}: {int(coverage['restored'])} of {int(coverage['listed'])} rollouts "
+                f"Restore points of step {step}: {int(coverage['restored'])} of {int(coverage['listed'])} episodes "
                 f"in flight at the cut, in a save open for {format_time(window or 0.0)}; missed "
                 + (", ".join(f"{name}={count}" for name, count in missed.items() if count) or "none")
             )
@@ -1556,7 +1546,7 @@ class Orchestrator:
         await self.sweep_snapshots()
 
     async def sweep_snapshots(self, final: bool = False) -> None:
-        """Delete the box snapshots this run owns that nothing restores from anymore
+        """Delete the snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
         in the ledger for the next sweep. ``final`` is the sweep of a run that ends: no
         later sweep sees the step directories the trainer removes after its last
@@ -1572,7 +1562,7 @@ class Orchestrator:
 
         for env in self.train_envs:
             late, env.late_restores = env.late_restores, []
-            ledger.orphan([*env.orphan_snapshots, *(restore.snapshot for restore in late)])
+            ledger.orphan([*env.orphan_snapshots, *self.own_snapshots(late)])
             env.orphan_snapshots.clear()
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
@@ -1751,6 +1741,10 @@ class Orchestrator:
             if self.lag_task is not None:
                 await safe_cancel(self.lag_task)
                 self.lag_task = None
+            if self.reap_task is not None:
+                # Unreaped markers stay, so the next resume reaps them.
+                await safe_cancel(self.reap_task)
+                self.reap_task = None
             for task in self.component_tasks:
                 await safe_cancel(task)
             self.component_tasks.clear()

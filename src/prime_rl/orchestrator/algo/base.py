@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
+from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 
 if TYPE_CHECKING:
@@ -83,8 +83,9 @@ class Algorithm:
         finalized episode, in the env worker that ran it."""
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        """Credit a finalized cohort: one advantage (``assign_advantage``) and optionally one rl
-        weight (``assign_rl_weight``) per trace."""
+        """Credit a finalized cohort: one advantage (``assign_reward_advantage`` for a shaped reward
+        minus a baseline, else ``assign_advantage``) and optionally one rl weight
+        (``assign_rl_weight``) per trace."""
 
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""

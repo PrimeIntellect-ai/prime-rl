@@ -11,10 +11,10 @@ from __future__ import annotations
 import verifiers.v1 as vf
 
 from prime_rl import monitors
-from prime_rl.configs.eval import EvalConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.eval import resume
 from prime_rl.eval.runner import EvalRunner
-from prime_rl.utils.config import dump_resolved_config
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.utils import clean_exit
 
@@ -44,6 +44,7 @@ class Eval:
         resume.stamp_config(config.run_dir, dump_resolved_config(config))
         await self.runner.setup()
         fired, restored = self.runner.eval_source.trigger(0, completed=landed)
+        del landed
         if config.resume:
             get_logger().info(
                 f"Resuming from the trace stream: {len(restored)} episodes restored, "

@@ -1,0 +1,108 @@
+# H200 overlay for rl.toml: 6 trainer nodes and 4 inference nodes, one P/D replica (prefill on 2 nodes, decode on 2).
+# The measured 10-node layout, next to gpu/rl/h200.toml (16 trainer + 16 inference nodes). Full offload runs only AdamW
+# and Sign-SGD until #4834, so this overlay trains with Sign-SGD instead of rl.toml's Muon.
+# Trainer fit on fake 128k samples: 6 nodes, ep 8, cp 8, full offload, Sign-SGD: 29.0k tok/s (604 per GPU), 83.0 GiB
+# peak allocated. With real weights and 4 micro batches per data-parallel rank: 38.0k tok/s (791 per GPU), 83.8 GiB.
+# Inference under a synthetic multi-turn load at the 128k window: 1,189 decode tok/s and 4.5 turns/s at 64 sessions
+# (908 tok/s and 3.2 turns/s at 32). ScaleSWE RL: steps of 1-1.6 h, the trainer waits over 90% of each step (more
+# inference replicas would help), mismatch KL 0.0032-0.0035 with router replay (see rl.toml), 85 GiB peak allocated.
+#
+# On nodes with ~1.5 TB of host RAM this needs #4831: without it, the trainer's HF-to-PrimeRL conversion loads the
+# whole 1.5 TB checkpoint on one node. Until it lands, convert once from that branch (layer by layer, ~37 GiB of host
+# RAM); it writes <model dir>/prime, which the trainer on main loads without converting.
+#
+#   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200_10nodes.toml @ recipes/data/rl/swe.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 6
+num_infer_replicas = 1
+# Trainer nodes hold up to 1.14 TB of FP32 masters and gradients in host RAM; keep the orchestrator off them.
+orchestrator_on_inference = true
+
+[trainer]
+# The first step compiles for several minutes.
+dist_timeout_seconds = 1800
+
+[trainer.model]
+# 16k tokens per rank. At 64k context, 16k tokens per rank (cp 4) trained twice as fast as 8k (cp 8: 16.3k tok/s), and
+# 32k (cp 2) peaked at 108 GiB allocated (132 GiB reserved), too close to the limit for uneven routing.
+cp = 8
+ep = 8
+# FP32 masters, gradients and the Sign-SGD step in host RAM: 1.10-1.14 TB of 1.57 TB on 5 of the 6 nodes (each EP
+# rank's 32 experts shard 6/6/6/6/6/2 over the nodes). With the optimizer offload, the FP32 masters and gradients
+# alone would need 129 GiB per GPU.
+offload = "full"
+# Activation offloading cost 17% throughput at cp 8 and ~100 GiB of host RAM per node.
+ac_offloading = "None"
+
+# Blockwise FP8 on the dense linears and the routed experts, as vLLM's online fp8_per_block computes them. Attention
+# projections that one side cannot run in FP8 stay BF16 on both: q_a (fused with kv_a in vLLM, whose 576 rows the
+# trainer's FP8 kernel cannot tile), kv_b (the absorbed sparse MLA reads its weight directly) and the indexer's wk
+# (BF16 in vLLM).
+[trainer.model.quantization]
+type = "fp8"
+extra_ignore_patterns = ['q_a_proj', 'indexer\.wk$']
+
+[trainer.model.moe.compute]
+type = "deepgemm_fp8"
+
+# Sign-SGD keeps no optimizer state. With full offload, AdamW's two FP32 moments would add ~1 TB of host RAM per node.
+# Its step moves every weight by lr, as AdamW's first step does, so it takes AdamW's RL lr (1e-6), not an SFT lr (5e-5).
+[trainer.optim]
+type = "sign_sgd"
+lr = 1e-6
+
+[inference]
+use_deep_gemm = true
+
+[inference.env_vars]
+# vLLM defaults to power-of-two (UE8M0) scales; the trainer uses exact fp32 scales on SM90.
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+# FlashInfer's small-batch FP8 block-scale GEMM JIT-compiles a TensorRT-LLM kernel with $CUDA_HOME/bin/nvcc: point it
+# at a CUDA toolkit, and keep the JIT cache off the shared filesystem (its default under $HOME hits rename errors).
+CUDA_HOME = "/usr/local/cuda"
+TRTLLM_DG_CACHE_DIR = "/tmp/trtllm-dg-cache"
+# Compile DeepGEMM kernels on first use instead of at startup.
+VLLM_DEEP_GEMM_WARMUP = "skip"
+
+# One replica: prefill and decode each run DEP16 (attention data parallel, experts split 16 ways) on 2 nodes, with the
+# KV cache sent over NIXL. One DEP16 replica on 2 nodes that prefills and decodes decoded about as much per node, but
+# its prefills stall every rank's decode: inter-token latency was 2-4x higher.
+[inference.deployment]
+type = "disaggregated"
+prefill_nodes_per_replica = 2
+decode_nodes_per_replica = 2
+
+# NIXL's UCX transport segfaults at random without it.
+[inference.deployment.prefill_env_vars]
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+
+[inference.deployment.decode_env_vars]
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+
+# Prefill runs DeepEP high throughput without CUDA graphs. enable_dbo (set in gpu/rl/h200.toml) kills the prefill engine
+# on vLLM 0.34: the DSA indexer's DeepGEMM kernel asserts under its SM split.
+[inference.deployment.prefill_vllm_overrides]
+max_num_batched_tokens = 8192
+max_num_seqs = 64
+
+# Decode runs DeepEP low latency with decode-only CUDA graphs. From 512 batched tokens up, DeepEP low latency also needs
+# NVSHMEM_QP_DEPTH >= 2 * (max_num_batched_tokens + 1); 256 held 18% more KV than 512 and doubled multi-turn throughput.
+[inference.deployment.decode_vllm_overrides]
+max_num_batched_tokens = 256
+max_num_seqs = 128
+
+[inference.vllm]
+enable_expert_parallel = true
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+# BF16 q_a + kv_a (fused) and kv_b, as the trainer computes them.
+quantization_config = { ignore = ["re:.*fused_qkv_a_proj$", "re:.*kv_b_proj$"] }
+# KV per rank: 328k tokens on prefill, 349k on decode (2.5 full-length requests). 0.75 as in gpu/rl/h200.toml, for
+# headroom at the weight update.
+gpu_memory_utilization = 0.75
+
+# Above ~80 synthetic sessions the prefill ranks' prefix cache overflowed and throughput collapsed.
+[orchestrator.concurrency]
+max_inflight = 64

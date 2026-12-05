@@ -303,8 +303,9 @@ class EnvClient:
         meanwhile would be both in a trained batch and in the checkpoint as in flight,
         and a resume would train on it twice.
 
-        With `request_ids`, only those runs are saved, each rollout held only while its
-        own memory checkpoint is taken, until `close_save(save_id)`."""
+        With `request_ids`, only those episodes are saved. Their rollouts are held until
+        each episode's restore point is assembled, with new captures admitted until
+        `close_save(save_id)`."""
         response = await self._request(
             SaveRequest(dir=directory, timeout=timeout, save_id=save_id, request_ids=request_ids),
             SaveResponse,
@@ -326,7 +327,7 @@ class EnvClient:
         await self._request(ReleaseRequest(), BaseResponse, timeout=timeout)
 
     async def discard(self, snapshots: list[dict], timeout: float | None = 120.0) -> list[str]:
-        """Delete box snapshots; returns the ids of the deleted."""
+        """Delete snapshots; returns the ids of the deleted."""
         response = await self._request(DiscardRequest(snapshots=snapshots), DiscardResponse, timeout=timeout)
         return response.deleted
 

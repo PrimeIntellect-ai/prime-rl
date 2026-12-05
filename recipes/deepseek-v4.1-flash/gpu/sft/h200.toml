@@ -1,0 +1,19 @@
+# H200 overlay for sft.toml: 7 trainer nodes, ep 8, cp 8, the RL overlay's trainer.
+#
+#   uv run sft @ recipes/deepseek-v4.1-flash/sft.toml @ recipes/deepseek-v4.1-flash/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+ep = 8
+cp = 8
+
+[model.moe.compute]
+type = "deepgemm_fp8"
+
+[data]
+# batch_size * cp must divide by world_size * micro_batch_size: 7 * 8 by 56.
+batch_size = 7
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 7

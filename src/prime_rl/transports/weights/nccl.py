@@ -9,11 +9,11 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
-from prime_rl.configs.shared import NCCLWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import NCCLWeightBroadcastConfig
 from prime_rl.trainer.models import PreTrainedModelPrimeRL
 from prime_rl.trainer.utils import get_world
 from prime_rl.trainer.vlm import get_layer_prefix
-from prime_rl.transports.weights.base import WeightReceiver, WeightSender
+from prime_rl.transports.weights.base import WeightReceiver, WeightSender, resolve_weight_broadcast_host
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.nccl import (
     create_nccl_communicator,
@@ -21,7 +21,11 @@ from prime_rl.utils.nccl import (
     encode_tensor_metadata,
     iter_tensor_buckets,
 )
-from prime_rl.utils.weights import get_chunked_conversion_ops, resolve_wire_dtype
+from prime_rl.utils.weights import (
+    drop_frozen_ngram_tables,
+    get_chunked_conversion_ops,
+    resolve_wire_dtype,
+)
 
 
 def _gather_row_chunk_to_master(value: Tensor, start: int, stop: int, dtype: torch.dtype) -> Tensor | None:
@@ -184,7 +188,7 @@ class NCCLBroadcaster:
     @torch.no_grad()
     def send(self, model: nn.Module) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL."""
-        state_dict = model.state_dict()
+        state_dict = drop_frozen_ngram_tables(model, model.state_dict())
         layer_prefix = get_layer_prefix(model)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         chunked_ops = get_chunked_conversion_ops(model, state_dict)
@@ -224,7 +228,7 @@ class NCCLWeightSender(WeightSender):
     ):
         super().__init__(output_dir, config.timeout)
         self.nccl_broadcast_sender = NCCLBroadcaster(
-            config.host,
+            resolve_weight_broadcast_host(config.host),
             config.port,
             0,
             config.inference_world_size + 1,
@@ -245,7 +249,7 @@ class NCCLWeightReceiver(WeightReceiver):
 
     async def initialize(self) -> None:
         await self.admin_plane.initialize_nccl(
-            host=self.config.host,
+            host=resolve_weight_broadcast_host(self.config.host),
             port=self.config.port,
             timeout=self.config.timeout,
             inference_world_size=self.config.inference_world_size,

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     import verifiers.v1 as vf
 
     from prime_rl.env.types import RestoreRef
-    from prime_rl.orchestrator.metrics import EvalEpisodes, TrainEpisodes
+    from prime_rl.orchestrator.metrics import EvalAccumulator, TrainEpisodes
 
 
 @dataclass
@@ -37,7 +37,7 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale"]
 
 
 @dataclass
@@ -45,7 +45,7 @@ class GroupCancellation:
     """Terminal marker for a dropped group: one message covering every episode
     the group still owed the sink (in-flight and never-dispatched), so
     count-to-``group_size`` finalization still fires. ``reason`` distinguishes
-    pipeline decisions (overload cut, superseded eval, shutdown) from episode errors."""
+    pipeline decisions (overload cut, superseded eval, shutdown, stale) from episode errors."""
 
     kind: WorkKind
     env_name: str
@@ -132,8 +132,11 @@ class OpenEpisode:
     restore: RestoreRef | None = None
     """The restore point the episode continues from; None starts it over."""
     owned: bool = True
-    """Whether this run deletes the restore point's snapshot. False for one taken over
+    """Whether this run deletes the restore point's snapshots. False for one taken over
     from another run's checkpoint (``resume.dir``), which that run still owns."""
+    foreign: frozenset[str] = frozenset()
+    """Ids of the restore point's snapshots that another run owns: a point taken in this
+    run can still continue a call from a snapshot of the checkpoint it resumed from."""
     dispatch_id: str | None = None
     """The run's wire ``request_id`` when the checkpoint was cut: a restore point taken
     after the cut finds its episode by it. None for an episode not dispatched then."""
@@ -165,17 +168,11 @@ class TrainBatch:
 
 @dataclass
 class EvalBatch:
-    """One env's eval epoch.
-
-    ``episodes`` is the full returned cohort (errored included), while
-    ``failures`` accounts for requests that returned no verifier artifact.
-    """
+    """One env's completed eval epoch as numeric aggregates, without retained episode heads."""
 
     env_name: str
     step: int
-    episodes: EvalEpisodes
-    failures: list[DispatchFailure]
-    cancelled: int = 0
+    accumulator: EvalAccumulator
 
 
 class VersionObserver(Protocol):

@@ -3,7 +3,8 @@
 ``add()`` takes one completed episode, ``fail()`` a request that produced no
 episode, and ``cancel()`` a dropped group's ``GroupCancellation``. Before every
 readiness check the sink sweeps ``pending_batch`` for traces past
-``max_staleness`` — this sweep is what guarantees no stale token trains. Completed groups become numeric
+``max_staleness`` — this sweep is what guarantees no stale token trains (with ``strict_staleness``, no
+token that attends to a stale KV). Completed groups become numeric
 observations; only queued traces retain verifier objects. The consumer drains
 ``take_rollout_window(force=True)`` before shipping a batch.
 
@@ -20,7 +21,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
@@ -159,7 +160,6 @@ class TrainSink(Reconfigurable):
         self,
         config: OrchestratorConfig,
         *,
-        tokenizer,
         train_envs: TrainEnvs,
         progress: Progress,
         batch_size: int,
@@ -172,7 +172,6 @@ class TrainSink(Reconfigurable):
         ``group_size`` returns the size a group was drawn with, or None if unknown; an
         unknown group takes its env's current group size."""
         self.config = config
-        self.tokenizer = tokenizer
         self.train_envs = train_envs
         self.progress = progress
         self.batch_size = batch_size
@@ -323,6 +322,10 @@ class TrainSink(Reconfigurable):
         policy span) never go stale. The trainer masks the same tokens when it
         builds the batch.
 
+        With ``strict_staleness`` a trace counts as old as its dispatch
+        version, which its earliest KVs come from: a trace dispatched before
+        the oldest fresh version drops whole.
+
         Queue outcomes are counted separately from completed groups; observing
         the episode again here would double-count rollout statistics."""
         if trace_ids is None:
@@ -341,7 +344,11 @@ class TrainSink(Reconfigurable):
             if policy is None or policy.start >= min_version:
                 continue
             samples = self.pending_batch[trace_id]
-            trainable = [not sample.stale_tokens(min_version) or sample.has_loss(min_version) for sample in samples]
+            trainable = [
+                not self.config.strict_staleness
+                and (not sample.stale_tokens(min_version) or sample.has_loss(min_version))
+                for sample in samples
+            ]
             self.release_samples(sample.ref for sample, keep in zip(samples, trainable) if not keep)
             if samples := [sample for sample, keep in zip(samples, trainable) if keep]:
                 self.pending_batch[trace_id] = samples
@@ -353,8 +360,9 @@ class TrainSink(Reconfigurable):
         self._close_unqueued(dropped_groups)
         if dropped:
             self.rollout_window.metrics.count("staleness/rollout/dropped", float(dropped))
+            what = "dispatched" if self.config.strict_staleness else "with every token"
             get_logger().warning(
-                f"Dropped {dropped} queued traces with every token past "
+                f"Dropped {dropped} queued traces {what} past "
                 f"max_staleness={self.config.max_staleness}. Consider increasing it to avoid this."
             )
 
@@ -387,10 +395,14 @@ class TrainSink(Reconfigurable):
             + len(failures)
         )
         n_owed = len(group) + len(failures) + (cancellation.count if cancellation is not None else 0)
-        # A shutdown drop voids the whole group and bypasses the curriculum —
-        # a pipeline decision is not a task result. The group stays open, so a
-        # resume re-runs it.
-        if cancellation is not None and cancellation.reason == "shutdown":
+        # A shutdown or stale drop voids the whole group and bypasses the
+        # curriculum — a pipeline decision is not a task result. A shutdown
+        # group stays open, so a resume re-runs it. A stale group's arrived
+        # episodes share its dispatch version, so they are as stale as the
+        # cancelled tail.
+        if cancellation is not None and cancellation.reason in ("shutdown", "stale"):
+            if cancellation.reason == "stale":
+                self._close([group_id])
             self._record_group(group, failures, cancellation, env_name, admitted=False, cancelled=group)
             self._record_zero_output(group, [], n_owed, reason="cancelled")
             get_logger().debug(
