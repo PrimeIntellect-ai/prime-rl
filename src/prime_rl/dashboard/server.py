@@ -45,7 +45,7 @@ except ModuleNotFoundError as error:  # the dashboard ships as an extra
     raise SystemExit("the dashboard needs the 'dashboard' extra - install with `uv sync --extra dashboard`") from error
 
 STATIC_DIR = Path(__file__).parent / "static"
-MASTER_LOGS = {"trainer.log", "orchestrator.log", "inference.log", "eval.log"}
+MASTER_LOGS = {"trainer.log", "orchestrator.log", "engine.log", "eval.log", "online-eval.log"}
 MAX_LOG_CHUNK = 2_000_000
 
 app = FastAPI()
@@ -383,19 +383,21 @@ def log_component(rel: Path) -> tuple[str, str]:
     """Map a path relative to the attempt dir to (component, label)."""
     parts = rel.parts
     if len(parts) == 1:
+        if rel.stem.startswith("engine"):  # engine.log, or engine-<role>.log under P/D
+            return "infer", rel.stem
         return {
             "trainer.log": ("trainer", "trainer"),
             "orchestrator.log": ("orch", "orchestrator"),
-            "inference.log": ("infer", "inference"),
             "router.log": ("infer", "router"),
             "eval.log": ("eval", "eval"),
+            "online-eval.log": ("eval", "online-eval"),
         }.get(parts[0], ("other", parts[0]))
     if parts[0] == "trainer":
         if parts[1] == "torchrun":  # trainer/torchrun/<rdzv>/attempt_0/<rank>/std{out,err}.log
             return "trainer", f"rank{parts[-2]}/{rel.stem}"
         return "trainer", rel.stem
-    if parts[0] == "inference":
-        return "infer", rel.stem
+    if parts[0].startswith("engine"):  # engine/node_<rank>.log
+        return "infer", f"{parts[0]}/{rel.stem}"
     if parts[0] == "envs" and len(parts) == 3:  # envs/<split>/<env>.log
         return f"env:{rel.stem}", f"{rel.stem} ({parts[1]})"
     return "other", str(rel.with_suffix(""))

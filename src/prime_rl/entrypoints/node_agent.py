@@ -31,7 +31,7 @@ from pathlib import Path
 from prime_rl.configs.base import LAUNCH_FILE, Launch, LaunchComponent
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import config_attempt
+from prime_rl.utils.pathing import component_log_path, config_attempt
 from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
 from prime_rl.utils.startup import ADMIN_TOKEN_DIGEST_VAR, ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
@@ -65,15 +65,6 @@ def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[
             count = where.replicas * where.nodes
             nodes[key] = [target[(where.colocate_node + index) % len(target)] for index in range(count)]
     return nodes
-
-
-def log_name(key: str) -> str:
-    """The log of a component, relative to the attempt's log dir and without suffix."""
-    if key == "engine":
-        return "inference"
-    if key.startswith("engine-"):
-        return f"inference/{key.removeprefix('engine-')}"
-    return {"online-eval": "eval", "modelexpress-server": "modelexpress"}.get(key, key)
 
 
 def latest_checkpoint_in_flight(ckpt_dir: Path) -> bool:
@@ -148,20 +139,6 @@ class NodeAgent:
             assigned[(key, rank)], free = free[:count], free[count:]
         return assigned
 
-    def log_path(self, key: str, rank: int) -> Path:
-        """``<log>.log``, or ``<log>/node_<rank>.log`` for a component on several nodes, with ``<log>.log`` linking
-        to its node 0."""
-        log = log_name(key)
-        if len(self.node_map[key]) == 1:
-            return self.log_dir / f"{log}.log"
-        path = self.log_dir / log / f"node_{rank}.log"
-        if rank == 0:
-            link = self.log_dir / f"{log}.log"
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.unlink(missing_ok=True)
-            link.symlink_to(path.relative_to(link.parent))
-        return path
-
     def env(self, key: str, rank: int, gpus: list[int] | None) -> dict[str, str]:
         env = {**self.base_env, **self.wiring.env(key, rank)}
         use = self.launch.components[key].admin_token
@@ -179,20 +156,19 @@ class NodeAgent:
         gpus = self.gpus(slots)
         for key, rank in slots:
             command = [*self.launch.components[key].command, "@", str(self.config_dir / f"{key}.json")]
-            log_path = self.log_path(key, rank)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path = component_log_path(self.log_dir, key, rank, len(self.node_map[key]))
             on_gpus = f" on GPU(s) {','.join(map(str, gpus[(key, rank)]))}" if (key, rank) in gpus else ""
             logger.info(f"Starting {key} (node rank {rank}){on_gpus}, logging to {log_path}")
             logger.debug(f"{key} command: {' '.join(command)}")
-            with open(log_path, "w") as log_file:
-                # Its own process group, so a stop also reaches what it spawned (engine cores, torchrun ranks).
-                self.running[(key, rank)] = subprocess.Popen(
-                    command,
-                    env=self.env(key, rank, gpus.get((key, rank))),
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+            # The process writes its own log (``start_component``). Its stderr stays the agent's, so an error before
+            # that (a bad config, an import error) still shows. Its own process group, so a stop also reaches what
+            # it spawned (engine cores, torchrun ranks).
+            self.running[(key, rank)] = subprocess.Popen(
+                command,
+                env=self.env(key, rank, gpus.get((key, rank))),
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
     def failed(self) -> bool:
         """Whether the run failed, or a process of this node already exited non-zero."""

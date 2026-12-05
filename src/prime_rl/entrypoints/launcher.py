@@ -102,7 +102,7 @@ def launch_slurm(config: SupervisedConfig):
         log_dir=log_dir,
         trainer=True,
         num_train_nodes=num_nodes,
-        eval=online_eval,
+        online_eval=online_eval,
         inference=online_eval,
         env_names={"eval": env_worker_pool_names(keys, "eval")} if online_eval else None,
         num_infer_nodes=config.deployment.num_infer_nodes if online_eval else 0,
@@ -137,7 +137,7 @@ def launch_local(config: SupervisedConfig):
         format_log_message(
             log_dir=log_dir,
             trainer=True,
-            eval=config.eval is not None,
+            online_eval=config.eval is not None,
             inference=config.inference is not None,
             env_names={"eval": env_worker_pool_names(keys, "eval")},
         )

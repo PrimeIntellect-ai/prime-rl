@@ -2688,7 +2688,7 @@ function paneSelectedIds(pane) {
   if (pane.merged) return paneFiles(pane).map((f) => f.id);
   const id = state.logs.paneFile[pane.comp];
   if (pane.comp === "infer" && id === "__router__") {
-    // virtual selection: router lines live inside the single-node inference.log
+    // virtual selection: router lines live inside the single-node engine.log
     const master = paneFiles(pane).find((f) => f.master);
     return master ? [master.id] : [];
   }
@@ -2787,12 +2787,12 @@ function renderLogPanes() {
 }
 
 /* filtered lines for one component, honoring its file selection and the
-   engine/router split of the single-node inference.log */
+   engine/router split of the single-node engine.log */
 function paneLines(pane, minRank, filter) {
   const ids = paneSelectedIds(pane);
   const selected = state.logs.paneFile[pane.comp];
   const routerOnly = pane.comp === "infer" && selected === "__router__";
-  const engineOnly = pane.comp === "infer" && !routerOnly && /(^|\/)inference\.log$/.test(selected ?? "");
+  const engineOnly = pane.comp === "infer" && !routerOnly && /(^|\/)engine(-\w+)?\.log$/.test(selected ?? "");
   const lines = [];
   for (const id of ids) {
     const buffer = state.logs.buffers.get(id);

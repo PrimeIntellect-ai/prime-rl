@@ -84,21 +84,20 @@ Verify liveness with `curl -sf <url>/api/runs` and hand the researcher the `url`
 {run_dir}/logs/latest/
 ├── trainer.log                # rank 0 stdout
 ├── orchestrator.log           # orchestrator stdout
-├── eval.log                   # SFT online-eval process (also the `uv run eval` process — see the `eval` skill)
-├── inference.log              # vLLM stdout
+├── online-eval.log            # SFT online-eval process (`uv run eval` writes eval.log — see the `eval` skill)
+├── engine.log                 # vLLM stdout
+├── engine-{prefill,decode}.log # per-role engines (disaggregated only)
 ├── router.log                 # the router in front of the engines
 ├── trainer/
 │   ├── node_*.log             # per-node (multi-node only)
 │   └── torchrun/              # per-rank stdout/stderr
-├── inference/
-│   ├── node_*.log             # per-node (multi-node only)
-│   └── {prefill,decode}.log   # per-role engines (disaggregated only)
+├── engine/node_*.log           # per-node (multi-node only)
 └── envs/{train,eval}/{env_name}.log    # one log file per env
 ```
 
 SLURM batch logs are under `{run_dir}/launcher/logs/*job_*.log`.
 
-Usually tailing `trainer.log`, `orchestrator.log`, and `inference.log` is enough. Drop into per-node or per-rank logs only when debugging. All logs are loguru with `HH:mm:ss  LEVEL  message`; levels: `DEBUG`, `INFO`, `SUCCESS`, `WARNING`, `ERROR`.
+Usually tailing `trainer.log`, `orchestrator.log`, and `engine.log` is enough. Each file is named after its component key. Drop into per-node or per-rank logs only when debugging. All logs are loguru with `HH:mm:ss  LEVEL  message`; levels: `DEBUG`, `INFO`, `SUCCESS`, `WARNING`, `ERROR`.
 
 Scan for problems:
 
