@@ -51,6 +51,13 @@ def apply_shared_vllm_patches():
 
     if frontend_block_hashes_enabled():
         monkey_patch_frontend_block_hashes()
+    from prime_rl.inference.vllm.fast_prefix_lookup import (
+        fast_prefix_lookup_enabled,
+        monkey_patch_fast_prefix_lookup,
+    )
+
+    if fast_prefix_lookup_enabled():
+        monkey_patch_fast_prefix_lookup()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
