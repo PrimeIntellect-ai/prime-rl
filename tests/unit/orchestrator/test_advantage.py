@@ -1,20 +1,27 @@
 import asyncio
 
+import numpy as np
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import (
-    CostLengthPenaltyConfig,
+from prime_rl.configs.blocks.algorithm import (
+    DebugAlgoConfig,
     GRPOAlgoConfig,
+    HierarchicalGRPOAlgoConfig,
+    MaxRLAlgoConfig,
+    RAEAlgoConfig,
+)
+from prime_rl.configs.blocks.length_penalty import (
+    CostLengthPenaltyConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
-    MaxRLAlgoConfig,
 )
-from prime_rl.env.heads import episode_head
+from prime_rl.env.heads import EpisodeHead, episode_head
+from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
-from prime_rl.orchestrator.credit import trace_advantage
+from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -160,22 +167,31 @@ def _length_penalty_tokens(trace: vf.Trace, subagent_token_weight: float) -> tup
     return output + subagent_token_weight * subagent_output, input + subagent_token_weight * subagent_input
 
 
-def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[float]:
-    """Drive ``GRPOAlgorithm.score_group`` over the group's heads and read back each per-rollout scalar."""
-    algo = GRPOAlgorithm(
-        GRPOAlgoConfig(length_penalty=length_penalty, length_weighted_baseline=length_weighted_baseline), clients=None
-    )
+def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
+    """Drive ``algo.score_group`` over the group's heads."""
     heads = [episode_head(episode) for episode in group]
     asyncio.run(algo.score_group(heads))
-    return [_scalar(head) for head in heads]
+    return heads
+
+
+def _grpo_heads(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[EpisodeHead]:
+    config = GRPOAlgoConfig(length_penalty=length_penalty, length_weighted_baseline=length_weighted_baseline)
+    return _score(GRPOAlgorithm(config, clients=None), group)
+
+
+def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[float]:
+    """Drive ``GRPOAlgorithm.score_group`` over the group's heads and read back each per-rollout scalar."""
+    return [_scalar(head) for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
 
 
 def _max_rl(group: list[vf.Episode]) -> list[float]:
     """Drive ``MaxRLAlgorithm.score_group`` over the group's heads and read back each per-rollout scalar."""
-    algo = MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None)
-    heads = [episode_head(episode) for episode in group]
-    asyncio.run(algo.score_group(heads))
-    return [_scalar(head) for head in heads]
+    return [_scalar(head) for head in _score(MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), group)]
+
+
+def _shaped(heads: list[EpisodeHead]) -> list[float | None]:
+    """The shaped reward recorded on each rollout's trace."""
+    return [trace_shaped_reward(head.traces[0]) for head in heads]
 
 
 # --------------------------------------------------------------------------
@@ -280,7 +296,9 @@ def test_cost_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, e
     if exempt:
         shaped[1] = -1.0
     expected = [s - sum(shaped) / 2 for s in shaped]
-    assert _grpo(group, length_penalty=cfg) == pytest.approx(expected, abs=1e-6)
+    heads = _grpo_heads(group, length_penalty=cfg)
+    assert [_scalar(head) for head in heads] == pytest.approx(expected, abs=1e-6)
+    assert _shaped(heads) == pytest.approx(shaped)
 
 
 def test_max_rl_mean_normalized():
@@ -512,6 +530,83 @@ def test_length_penalty_ignores_discarded_compactions(penalty_type, term):
     kwargs[term] = 0.25
     penalty = penalty_type(**kwargs)
     assert _grpo([episode, peer], length_penalty=penalty) == pytest.approx([0.0, 0.0], abs=1e-6)
+
+
+# --------------------------------------------------------------------------
+# Shaped reward: the reward each advantage derives from, recorded with it.
+# --------------------------------------------------------------------------
+
+OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+
+
+@pytest.mark.parametrize(
+    "length_penalty,rewards,expected",
+    [
+        (None, [1.0, 0.0], [1.0, 0.0]),
+        # pass_rate * 0.5 * output / max output, with outputs [10, 40]
+        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
+        (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
+        # weight * output, whatever the rest of the group
+        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
+        # a group where every rollout failed is not charged
+        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
+        (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),
+    ],
+)
+def test_grpo_shaped_reward(length_penalty, rewards, expected):
+    heads = _grpo_heads(_make_group(rewards, completion_lengths=[10, 40]), length_penalty=length_penalty)
+    assert _shaped(heads) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("length_weighted_baseline", [False, True])
+@pytest.mark.parametrize(
+    "length_penalty",
+    [
+        None,
+        LinearLengthPenaltyConfig(),
+        LinearSubagentLengthPenaltyConfig(subagent_token_weight=0.5),
+        CostLengthPenaltyConfig(weight=5e-3, num_input_tokens_weight=0.25),
+    ],
+)
+def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_weighted_baseline):
+    """The logged shaped reward is the one trained on: every advantage is its shaped reward minus
+    the group's (plain or token-weighted) mean shaped reward."""
+    for rewards in ([1.0, 0.0, 0.5, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]):
+        group = _make_group(rewards, completion_lengths=[10, 40, 25, 5], num_turns=[1, 3, 2, 1])
+        traces = [head.traces[0] for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
+        shaped = np.array([trace_shaped_reward(trace) for trace in traces])
+        if length_penalty is not None and any(rewards):
+            assert not np.allclose(shaped, rewards)
+        weights = np.array([trace.trainable_tokens if length_weighted_baseline else 1 for trace in traces])
+        baseline = (weights * shaped).sum() / weights.sum()
+        assert [trace_advantage(trace) for trace in traces] == pytest.approx(shaped - baseline, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "algo,shaped,advantages",
+    [
+        (GRPOAlgorithm(GRPOAlgoConfig(), clients=None), [1.0, 0.0], [0.5, -0.5]),
+        (
+            HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=None),
+            [1.0, 0.0],
+            [0.5, -0.5],
+        ),
+        # baseline: the agent's reward EMA from 0, updated after each trace
+        (RAEAlgorithm(RAEAlgoConfig(decay=0.9), clients=None), [1.0, 0.0], [1.0, -0.1]),
+        # advantages that are not a reward minus a baseline record no shaped reward
+        (MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), [None, None], [1.0, -1.0]),
+        (DebugAlgorithm(DebugAlgoConfig(), clients=None), [None, None], [1.0, 1.0]),
+    ],
+)
+def test_shaped_reward_by_algorithm(algo, shaped, advantages):
+    """Without shaping the shaped reward is the raw reward; errored and dropped rollouts are not
+    scored, so they get neither an advantage nor a shaped reward."""
+    group = _make_group(rewards=[1.0, 0.0, 1.0, 0.0])
+    group[2].traces[0].ok = False
+    group[3].traces[0].drop("judge: outcome=task_defect")
+    traces = [head.traces[0] for head in _score(algo, group)]
+    assert [trace_shaped_reward(trace) for trace in traces] == [*shaped, None, None]
+    assert [trace_advantage(trace) for trace in traces] == pytest.approx([*advantages, None, None])
 
 
 # --------------------------------------------------------------------------

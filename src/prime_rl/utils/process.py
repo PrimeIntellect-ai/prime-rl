@@ -1,8 +1,10 @@
 import contextlib
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from subprocess import Popen
@@ -145,6 +147,30 @@ def cleanup_processes(processes: list[Popen]):
         get_logger().debug(f"Cleaned up process {process.pid}")
 
 
+@contextlib.contextmanager
+def companion(process: Popen, name: str):
+    """Serve in the ``with`` block while ``process`` runs next to this process. If ``process`` exits first, this
+    process gets SIGTERM, so its server shuts down, and the block ends with exit code 1. On leaving the block,
+    ``process`` is stopped."""
+    stopping, failed = Event(), Event()
+
+    def watch():
+        process.wait()
+        if not stopping.is_set():
+            get_logger().error(f"{name} exited with code {process.returncode} - shutting down")
+            failed.set()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    Thread(target=watch, daemon=True).start()
+    try:
+        yield
+    finally:
+        stopping.set()
+        cleanup_processes([process])
+    if failed.is_set():
+        sys.exit(1)
+
+
 def monitor_process(process: Popen, stop_event: Event, error_queue: list, process_name: str):
     """Monitor a subprocess and signal errors via shared queue."""
     process.wait()
@@ -189,8 +215,8 @@ class ProcessGroup:
         sys.exit(1)
 
     def cleanup(self) -> None:
-        cleanup_threads(self.monitor_threads)
         cleanup_processes(self.processes)
+        cleanup_threads(self.monitor_threads)
 
     def start(self, name: str, cmd: list[str], env: dict[str, str], log_path: Path) -> None:
         get_logger().debug(f"{name[:1].upper() + name[1:]} command: {' '.join(cmd)}")
@@ -217,3 +243,26 @@ class ProcessGroup:
             if not pending:
                 return
             pending[0].wait(timeout=1)
+
+
+def wait_for_port(
+    host: str,
+    port: int,
+    processes: ProcessGroup | None = None,
+    name: str | None = None,
+    timeout: float = 120,
+) -> None:
+    """Block until ``host:port`` accepts TCP connections; fail early if ``name`` exits."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return
+        except OSError:
+            pass
+        if processes is not None and name is not None and processes.stop_events[name].is_set():
+            raise RuntimeError(f"{name} exited before listening on {host}:{port}")
+        if time.monotonic() >= deadline:
+            target = f"{name} did not listen on {host}:{port}" if name else f"Timed out waiting for {host}:{port}"
+            raise TimeoutError(f"{target} within {timeout}s")
+        time.sleep(0.5)

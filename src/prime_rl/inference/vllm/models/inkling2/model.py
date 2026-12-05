@@ -691,7 +691,10 @@ class Inkling2ForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, Inkling2Attention) and len(module.split_sizes) > 6:
                 weight = module.qkvr.weight
-                padding = weight.new_zeros(module.split_sizes[6] * tp_size, weight.shape[1])
+                # The weight is on the meta device during a layerwise reload, so allocate the padding on the host
+                padding = torch.zeros(
+                    module.split_sizes[6] * tp_size, weight.shape[1], dtype=weight.dtype, device="cpu"
+                )
                 weight.weight_loader(weight, padding, 6)
         num_shards = Counter(new for new, _ in self._shards.values())
         for name, count in Counter(name for name, _ in loaded_shards).items():

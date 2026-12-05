@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from collections.abc import Collection
 from pathlib import Path
@@ -7,7 +8,7 @@ import msgspec
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.batch.types import StepBatch
 from prime_rl.utils.logger import get_logger
@@ -19,6 +20,11 @@ LOG_POLL_INTERVAL_MS = 1000
 OFFER, STEP = b"offer", b"step"
 """Message kinds to a rank: a step's bytes ahead of its request, and the step handed over (empty
 for a rank that holds the offer)."""
+
+
+def resolve_rollout_transport_host(host: str) -> str:
+    """Allow an external orchestrator to wire the rollout transport host via env."""
+    return os.environ.get("PRL_ROLLOUT_TRANSPORT_HOST") or host
 
 
 class BatchRequest(msgspec.Struct):
@@ -74,8 +80,9 @@ class BatchSender:
         self.socket: zmq.asyncio.Socket = self.context.socket(zmq.ROUTER)
         # Replying to a rank that went away raises instead of dropping silently
         self.socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        self.socket.bind(f"tcp://{transport.host}:{transport.port}")
-        self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{transport.host}:{transport.port})")
+        host = resolve_rollout_transport_host(transport.host)
+        self.socket.bind(f"tcp://{host}:{transport.port}")
+        self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{host}:{transport.port})")
 
     async def send(self, batch: StepBatch) -> float:
         """Offer a step's samples to the trainer, and hand them over once every trainer rank
@@ -217,8 +224,9 @@ class BatchReceiver:
         self._log_checked: int | None = None
         self.context = zmq.Context.instance()
         self.socket: zmq.Socket = self.context.socket(zmq.DEALER)
-        self.socket.connect(f"tcp://{transport.host}:{transport.port}")
-        self.logger.debug(f"Initialized ZMQ step receiver (endpoint=tcp://{transport.host}:{transport.port})")
+        host = resolve_rollout_transport_host(transport.host)
+        self.socket.connect(f"tcp://{host}:{transport.port}")
+        self.logger.debug(f"Initialized ZMQ step receiver (endpoint=tcp://{host}:{transport.port})")
 
     def request(self) -> BatchRequest:
         return BatchRequest(

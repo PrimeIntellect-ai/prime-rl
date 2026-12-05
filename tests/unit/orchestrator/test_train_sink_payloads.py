@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.algo.base import Algorithm
 from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -39,7 +39,6 @@ def payload_sink(*, constant=True, batch_size=100) -> TrainSink:
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env),
         progress=Progress(),
         batch_size=batch_size,

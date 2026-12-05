@@ -1,32 +1,18 @@
-"""Run-scoped ModelExpress server for the ``rl`` and ``sft`` launchers."""
+"""The run-scoped ModelExpress server process of ``modelexpress-server.json``."""
 
-import socket
+import os
+import signal
+import sys
 import sysconfig
-import time
 from pathlib import Path
-from typing import Any
+from threading import Event
 
-from prime_rl.configs.shared import WeightBroadcastConfig
-from prime_rl.utils.process import ProcessGroup
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
+from prime_rl.utils.config import cli
+from prime_rl.utils.process import ProcessGroup, wait_for_port
 from prime_rl.utils.utils import get_free_port
 
 MODELEXPRESS_READY_TIMEOUT_S = 120
-
-
-def wait_for_port(host: str, port: int, processes: ProcessGroup, name: str, timeout: float) -> None:
-    """Block until ``host:port`` accepts TCP connections; fail if ``name`` exits first."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            with socket.create_connection((host, port), timeout=1):
-                return
-        except OSError:
-            pass
-        if processes.stop_events[name].is_set():
-            raise RuntimeError(f"{name} exited before listening on {host}:{port}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"{name} did not listen on {host}:{port} within {timeout}s")
-        time.sleep(0.5)
 
 
 def start_modelexpress(processes: ProcessGroup, port: int, log_dir: Path, base_env: dict[str, str]) -> None:
@@ -83,14 +69,54 @@ def start_modelexpress(processes: ProcessGroup, port: int, log_dir: Path, base_e
     wait_for_port("127.0.0.1", port, processes, "modelexpress", MODELEXPRESS_READY_TIMEOUT_S)
 
 
-def modelexpress_template_vars(weight_broadcast: WeightBroadcastConfig | None, launch: bool) -> dict[str, Any]:
-    """Variables of the multi-node sbatch templates' ModelExpress server (``_launch_modelexpress.sh.j2``).
-    ``launch`` starts a job-scoped server; otherwise the job uses the one at ``weight_broadcast.host``."""
-    mx = weight_broadcast if weight_broadcast is not None and weight_broadcast.type == "modelexpress" else None
-    return {
-        "uses_modelexpress_server": mx is not None,
-        "launch_modelexpress": mx is not None and launch,
-        "modelexpress_host": mx.host if mx is not None else "",
-        "modelexpress_port": mx.port if mx is not None else 0,
-        "modelexpress_valkey_port": 6380 if mx is not None and mx.port == 6379 else 6379,
-    }
+def launch_modelexpress_server(
+    processes: ProcessGroup, config_path: Path, port: int, log_dir: Path, env: dict[str, str]
+) -> None:
+    """Start the ModelExpress server of ``config_path`` as its own process, with its state under ``log_dir``, and
+    wait until it listens on ``port``."""
+    processes.start(
+        "modelexpress-server",
+        [
+            sys.executable,
+            "-m",
+            "prime_rl.entrypoints.modelexpress_server",
+            "@",
+            config_path.as_posix(),
+            "--log-dir",
+            log_dir.as_posix(),
+        ],
+        env=env,
+        log_path=log_dir / "modelexpress-server.log",
+    )
+    wait_for_port("127.0.0.1", port, processes, "modelexpress-server", MODELEXPRESS_READY_TIMEOUT_S)
+
+
+def serve_modelexpress(config: ModelExpressServerConfig) -> int:
+    """Run Valkey + modelexpress-server in the foreground; exit 0 on SIGTERM, 1 if either dies."""
+    shutdown = Event()
+
+    def _handle_stop(signum: int, frame: object) -> None:
+        shutdown.set()
+
+    processes = ProcessGroup()
+    prev_term = signal.signal(signal.SIGTERM, _handle_stop)
+    prev_int = signal.signal(signal.SIGINT, _handle_stop)
+    try:
+        start_modelexpress(processes, config.port, config.log_dir, os.environ.copy())
+        while not shutdown.is_set():
+            if processes.stop_events["valkey"].is_set() or processes.stop_events["modelexpress"].is_set():
+                return 1
+            shutdown.wait(timeout=0.5)
+        return 0
+    finally:
+        processes.cleanup()
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def main() -> None:
+    sys.exit(serve_modelexpress(cli(ModelExpressServerConfig)))
+
+
+if __name__ == "__main__":
+    main()

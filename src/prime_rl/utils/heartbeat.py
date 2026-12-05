@@ -3,7 +3,7 @@ import time
 
 import requests
 
-from prime_rl.configs.shared import HeartbeatConfig
+from prime_rl.configs.blocks.run import HeartbeatConfig
 from prime_rl.utils.logger import get_logger
 
 

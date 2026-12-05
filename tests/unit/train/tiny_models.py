@@ -6,15 +6,24 @@ from pathlib import Path
 
 import torch
 from renderers import AutoRendererConfig
-from transformers import AutoModelForCausalLM, Glm4MoeConfig, LlamaConfig, PretrainedConfig, Qwen3Config, Qwen3MoeConfig
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    Glm4MoeConfig,
+    LlamaConfig,
+    PretrainedConfig,
+    Qwen3Config,
+    Qwen3MoeConfig,
+)
 
-from prime_rl.configs.sft import SFTDataConfig
-from prime_rl.configs.trainer import CompileConfig, ModelConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
+from prime_rl.configs.components.trainer.model import CompileConfig, TrainerModelConfig
 from prime_rl.trainer.data import setup_dataloader
 from prime_rl.trainer.model import forward, resolve_auto_attn
 from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.afmoe import AfmoeConfig
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41ForCausalLM, DeepseekV41TextConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
 from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaConfig
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
@@ -22,6 +31,7 @@ from prime_rl.trainer.models.inkling2 import Inkling2LoopTextConfig, Inkling2Tex
 from prime_rl.trainer.models.kimi_linear import KimiLinearConfig
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
+from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerTextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig
@@ -121,6 +131,38 @@ TINY_PRIME_RL_MODELS: dict[str, PretrainedConfig] = {
         moe_intermediate_size=128,
         num_hash_layers=3,
         max_position_embeddings=4096,
+        dsa_backend="tilelang",
+    ),
+    # One layer of every kind: a sliding-window layer, a ratio-2 KV and index source behind an engram, a ratio-2
+    # consumer, a ratio-1 source that ranks candidate blocks, a second engram, and a ratio-1 index source scoring inside
+    # those candidates. The engram hash maps tokens through the checkpoint's tokenizer (TOKENIZER), which compresses
+    # to 107457 ids, and its tables are a few thousand rows, so every rank owns rows of both.
+    "deepseek_v41": DeepseekV41TextConfig(
+        vocab_size=151936,
+        hidden_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=6,
+        q_lora_rank=256,
+        o_lora_rank=128,
+        max_position_embeddings=4096,
+        sliding_window=32,
+        compress_ratios=[0, 2, 2, 1, 1, 1],
+        kv_source_layer_ids=[1, 3],
+        index_source_layer_ids=[1, 3, 5],
+        candidate_source_layer_id=3,
+        candidate_topk_blocks=4,
+        candidate_block_size=8,
+        index_topk=16,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        engram_layer_ids=[1, 4],
+        engram_num_embeddings=[4062, 4152],
+        engram_max_ngram_size=3,
+        engram_vocab_size=1000,
+        engram_n_heads=2,
+        engram_head_dim=16,
+        engram_pad_token_id=151643,
+        engram_compressed_vocab_size=107457,
         dsa_backend="tilelang",
     ),
     "glm_moe_dsa": GlmMoeDsaConfig(
@@ -356,14 +398,14 @@ class Case:
     """torch.compile costs seconds per case, so few cases turn it on."""
     fullgraph: bool = False
     overrides: dict = field(default_factory=dict)
-    """ModelConfig fields on top of the trainer defaults (full AC with activation offloading, fusions)."""
+    """TrainerModelConfig fields on top of the trainer defaults (full AC with activation offloading, fusions)."""
     tolerances: dict = field(default_factory=dict)
     """Tolerances on top of the invariance test's defaults, each measured for this case."""
 
 
-def model_config(case: Case, models_dir: Path) -> ModelConfig:
-    # SFT does not freeze the router, and the ModelConfig default "auto" is resolved by the trainer config
-    config = ModelConfig(
+def model_config(case: Case, models_dir: Path) -> TrainerModelConfig:
+    # SFT does not freeze the router, and the TrainerModelConfig default "auto" is resolved by the trainer config
+    config = TrainerModelConfig(
         name=(models_dir / case.model).as_posix(),
         cp=case.cp,
         ep=case.ep,
@@ -390,18 +432,26 @@ def save_tiny_model(name: str, models_dir: Path) -> dict:
         if get_world().is_master:
             save_state_dict(model.convert_to_hf(model.state_dict()), models_dir / name)
             config.save_pretrained(models_dir / name)
+    if get_world().is_master:
+        # Beside the weights, as in a published checkpoint: DeepSeek-V4.1's engram hash reads it from there
+        AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(models_dir / name)
     return {}
 
 
 @torch.no_grad()
 def init_weights(model: torch.nn.Module) -> None:
     """Seeded values for every floating parameter, since `from_config` leaves some of them uninitialized, and a
-    DeepSeek-V4 hash routing table with distinct experts per token."""
+    DeepSeek-V4 hash routing table with distinct experts per token. DeepSeek-V4.1's engram rows are drawn at unit
+    scale: at 0.02 they barely move the loss, so rows from the wrong hash buckets would pass."""
     for name, param in model.named_parameters():
         if param.ndim == 1 and name.endswith("norm.weight"):
             param.fill_(1.0)
         else:
             param.normal_(0.0, 0.02)
+    if isinstance(model, DeepseekV41ForCausalLM):
+        for module in model.modules():
+            if isinstance(module, NGramTable):
+                module.weight.normal_(0.0, 1.0)
     for module in model.modules():
         if hasattr(module, "tid2eid"):
             experts = torch.rand(module.tid2eid.shape[0], module.num_experts).argsort(dim=1)

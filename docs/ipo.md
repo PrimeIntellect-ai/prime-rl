@@ -7,7 +7,6 @@ IPO (INTELLECT Policy Optimization) is the default RL loss in prime-rl. This pag
 - [Masking by Probability, Not Ratio](#masking-by-probability-not-ratio)
 - [Ablation: IPO vs IcePop](#ablation-ipo-vs-icepop)
 - [Choosing `eps`](#choosing-eps)
-- [Reproducing](#reproducing)
 
 ## Masking by Probability, Not Ratio
 
@@ -60,15 +59,3 @@ The first IPO default was `eps = 0.1`. On the run above it masked about 2% of to
 | tokens masked | 1.98% | 0.64% | **0.25%** | 0.047% | 0.06% |
 
 The IPO band has the same width in probability everywhere. The IcePop cone is very narrow near zero, where it masks rare tokens that barely moved, and very wide near one, where it keeps likely tokens that lost most of their mass. `eps = 0.3` masks only the tail and targets the tokens IcePop lets through. Both 0.2 and 0.3 were stable in full runs; 0.3 kept the highest entropy with the lowest mismatch KL, so it is the default.
-
-## Reproducing
-
-The configs are in [`recipes/glm-4.5-air/ipo-ablation/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air/ipo-ablation): a shared `base.toml` and one overlay per loss. See the [GLM-4.5-Air README](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-4.5-air) for cluster setup.
-
-```bash
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/ipo.toml
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/ipo.toml --trainer.loss.eps 0.2
-uv run rl @ recipes/glm-4.5-air/ipo-ablation/base.toml @ recipes/glm-4.5-air/ipo-ablation/icepop.toml
-```
-
-Compare `mismatch_kl/all/mean` and the training solve rate across arms.

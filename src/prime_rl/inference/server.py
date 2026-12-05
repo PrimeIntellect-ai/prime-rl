@@ -1,11 +1,11 @@
 import logging.config
 import os
 
-from prime_rl.configs.inference import InferenceConfig, setup_dummy_load
+from prime_rl.configs.components.engine import EngineConfig, setup_dummy_load
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 
 
-def setup_model_source(config: InferenceConfig) -> None:
+def setup_model_source(config: EngineConfig) -> None:
     """A checkpoint step directory as ``model.name`` holds no HF weights: vLLM builds the model from its config.json and
     starts with placeholder weights, which the trainer's startup broadcast replaces."""
     if not is_checkpoint_step_dir(config.vllm.model):
@@ -19,13 +19,15 @@ def setup_model_source(config: InferenceConfig) -> None:
     setup_dummy_load(config, dummy=True)
 
 
-def setup_vllm_env(config: InferenceConfig):
+def setup_vllm_env(config: EngineConfig):
     """Set vLLM environment variables based on config. Must be called before importing vLLM."""
 
     # spawn is more robust in vLLM nightlies and Qwen3-VL (fork can deadlock with multithreaded processes)
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
     os.environ["PRIME_SAMPLING_SUPPORT_CAPACITY"] = str(config.sampling_support_capacity)
+    # Read by the vLLM plugin (`apply_shared_vllm_patches`) in every vLLM process.
+    os.environ["PRIME_ROUTED_EXPERTS_IN_KV_CACHE"] = "1" if config.routed_experts_in_kv_cache else "0"
 
     # vLLM 0.24.0 flipped VLLM_ENFORCE_STRICT_TOOL_CALLING's default to True, which
     # grammar-constrains generation (xgrammar structural tags) for tool_choice

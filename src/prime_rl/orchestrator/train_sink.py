@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
@@ -160,7 +160,6 @@ class TrainSink(Reconfigurable):
         self,
         config: OrchestratorConfig,
         *,
-        tokenizer,
         train_envs: TrainEnvs,
         progress: Progress,
         batch_size: int,
@@ -173,7 +172,6 @@ class TrainSink(Reconfigurable):
         ``group_size`` returns the size a group was drawn with, or None if unknown; an
         unknown group takes its env's current group size."""
         self.config = config
-        self.tokenizer = tokenizer
         self.train_envs = train_envs
         self.progress = progress
         self.batch_size = batch_size

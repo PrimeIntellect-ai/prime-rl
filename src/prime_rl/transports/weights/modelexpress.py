@@ -23,13 +23,28 @@ from modelexpress_rl import (
 )
 from torch import nn
 
-from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig
-from prime_rl.transports.weights.base import WeightReceiver, WeightSender, marker_exists
+from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.transports.weights.base import (
+    WeightReceiver,
+    WeightSender,
+    marker_exists,
+    resolve_weight_broadcast_host,
+)
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.pathing import wait_for_path
+from prime_rl.utils.process import wait_for_port
+from prime_rl.utils.weights import get_chunked_conversion_ops
 
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
+
+
+def transfer_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The state dict to publish. A trainable n-gram table must be split by a chunked conversion, since the trainer
+    client gathers each tensor whole. Frozen tables are rejected at config validation."""
+    state_dict = model.state_dict()
+    get_chunked_conversion_ops(model, state_dict)
+    return state_dict
 
 
 class ModelExpressWeightSender(WeightSender):
@@ -44,16 +59,19 @@ class ModelExpressWeightSender(WeightSender):
 
     def _initialize(self, model: nn.Module) -> None:
         tensors = self._tensors
-        tensors.update(model.state_dict())
+        tensors.update(transfer_state_dict(model))
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+        host = resolve_weight_broadcast_host(self.config.host)
+        server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
+        wait_for_port(host, self.config.port)
         self._trainer = ModelExpressTrainerClient.initialize(
             ModelExpressTrainerConfig(
                 engine_context=FSDPTrainerContext(wire_dtype_overrides=overrides),
                 model_name=self.model_name,
                 device_id=self.world.local_rank,
-                server_url=f"{self.config.host}:{self.config.port}",
+                server_url=server_url,
                 staging_mode=TrainerStagingMode[self.config.staging_mode],
                 payload_format=WeightPayloadFormat.FULL_TENSOR,
             )
@@ -78,7 +96,7 @@ class ModelExpressWeightSender(WeightSender):
             )
         if self.world.is_master:
             workers: dict[str, TrainerTensorsMetadata] = dict(gathered_workers)
-            self._control = ModelExpressControlClient.connect(server_url=f"{self.config.host}:{self.config.port}")
+            self._control = ModelExpressControlClient.connect(server_url=server_url)
             atexit.register(self._control.close)
             mesh = self._control.create_trainer_mesh(
                 model_name=self.model_name,
@@ -96,7 +114,7 @@ class ModelExpressWeightSender(WeightSender):
             # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
             # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards),
             # so refresh the values in place instead of publishing the copies from the first broadcast.
-            self._tensors.update(model.state_dict())
+            self._tensors.update(transfer_state_dict(model))
         assert self._trainer is not None
         offered = None
         if self.world.is_master:
@@ -141,18 +159,22 @@ class ModelExpressWeightSender(WeightSender):
                 raise installation_error
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
         self._trainer.release_version(version=version)
+        # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
+        # splits) would otherwise stay allocated through every training step.
+        self._tensors.clear()
         dist.barrier()
 
 
 class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
-        self._control = ModelExpressControlClient.connect(server_url=f"{self.config.host}:{self.config.port}")
+        host = resolve_weight_broadcast_host(self.config.host)
+        await asyncio.to_thread(wait_for_port, host, self.config.port)
+        self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
         atexit.register(self._control.close)
         await self.admin_plane.initialize_modelexpress(
-            self.config.host,
+            host,
             self.config.port,
             self.config.timeout,
-            self.config.inference_world_size,
             self.config.staging_buffer_bytes,
             self.config.staging_buffers_count,
         )

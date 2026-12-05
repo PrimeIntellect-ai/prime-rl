@@ -76,8 +76,8 @@ artifacts as the default recipe.
 
 | Task | Starting point |
 | --- | --- |
-| Small RL run | [examples/basic/reverse-text/rl.toml](../../examples/basic/reverse-text/rl.toml) |
-| SFT | [examples/basic/reverse-text/sft.toml](../../examples/basic/reverse-text/sft.toml) |
+| Small RL run | [dev/examples/reverse-text/rl.toml](../../dev/examples/reverse-text/rl.toml) |
+| SFT | [dev/examples/reverse-text/sft.toml](../../dev/examples/reverse-text/sft.toml) |
 | Larger model or environment | Select a matching checked-in TOML under [recipes](../../recipes) |
 
 ```bash
@@ -125,8 +125,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 
 data = tomllib.loads(Path(sys.argv[1]).read_text())
 schema = SFTConfig if "data" in data and not {"trainer", "orchestrator"} & data.keys() else RLConfig

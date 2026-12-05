@@ -3,12 +3,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import require_admin_token
 from prime_rl.utils.admin_token import admin_token_digest
-from prime_rl.utils.config import dump_resolved_config
 
 
 @pytest.fixture
@@ -90,9 +90,216 @@ def test_checkpoints(tmp_path):
     client = TestClient(create_app(Controller(requires_step=False), ckpt_dir=tmp_path))
 
     assert client.get("/v1/checkpoints").json() == {
-        "checkpoints": [{"step": 2, "complete": False}, {"step": 10, "complete": True}]
+        "checkpoints": [
+            {"step": 2, "complete": False, "phase": "saving", "storage_url": None, "transfer": None},
+            {"step": 10, "complete": True, "phase": "on_disk", "storage_url": None, "transfer": None},
+        ]
     }
     assert TestClient(create_app(Controller(requires_step=False))).get("/v1/checkpoints").status_code == 404
+
+
+def test_checkpoints_with_remote(tmp_path):
+    import json
+    import time
+
+    import obstore
+    from obstore.store import LocalStore
+
+    from prime_rl.trainer.ckpt_sync import PROGRESS_FILE
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5: pruned from disk, committed in remote.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    # Step 10: on disk with local .metadata, actively uploading with live progress.
+    (local / "step_10" / "trainer").mkdir(parents=True)
+    (local / "step_10" / "trainer" / ".metadata").touch()
+    obstore.put(remote, "step_10/trainer/__0_0.distcp", b"partial")
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 10,
+                "direction": "upload",
+                "bytes_transferred": 500,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 250,
+                "eta_seconds": 2,
+                "updated_at": time.time(),
+            }
+        )
+    )
+
+    client = TestClient(
+        create_app(
+            Controller(requires_step=False),
+            ckpt_dir=local,
+            remote=remote,
+            remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
+        )
+    )
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            },
+            {
+                "step": 10,
+                "complete": False,
+                "phase": "uploading",
+                "storage_url": None,
+                "transfer": {
+                    "direction": "upload",
+                    "bytes_transferred": 500,
+                    "bytes_total": 1000,
+                    "rate_bytes_per_sec": 250,
+                    "eta_seconds": 2,
+                },
+            },
+        ]
+    }
+
+
+def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
+    import json
+    import time
+
+    import obstore
+    from obstore.store import LocalStore
+
+    from prime_rl.trainer.ckpt_sync import PROGRESS_FILE
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5 is already committed in remote and is being pulled on resume.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "download",
+                "bytes_transferred": 400,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 200,
+                "eta_seconds": 3,
+                "updated_at": time.time(),
+            }
+        )
+    )
+
+    client = TestClient(
+        create_app(
+            Controller(requires_step=False),
+            ckpt_dir=local,
+            remote=remote,
+            remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
+        )
+    )
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "downloading",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": {
+                    "direction": "download",
+                    "bytes_transferred": 400,
+                    "bytes_total": 1000,
+                    "rate_bytes_per_sec": 200,
+                    "eta_seconds": 3,
+                },
+            }
+        ]
+    }
+
+    # If .metadata is already committed while an upload progress file has not been cleared yet, report ready.
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "upload",
+                "bytes_transferred": 1000,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 500,
+                "eta_seconds": 0,
+                "updated_at": time.time(),
+            }
+        )
+    )
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+    # Stale download progress expires and falls back to ready without transfer.
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "download",
+                "bytes_transferred": 400,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 200,
+                "eta_seconds": 3,
+                "updated_at": time.time() - 120,
+            }
+        )
+    )
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize("rel_path", ["src/prime_rl/trainer/rl/train.py", "src/prime_rl/trainer/train.py"])
+def test_trainer_starts_control_server_before_prefetch(rel_path):
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[3] / rel_path).read_text()
+    tree = ast.parse(source)
+    train_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "train")
+
+    calls: dict[tuple[str, str], int] = {}
+    for node in ast.walk(train_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            key = (node.func.value.id, node.func.attr)
+            calls[key] = min(calls.get(key, node.lineno), node.lineno)
+
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "prefetch")]
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "load")]
 
 
 @pytest.mark.parametrize("variable", ["PRIME_RL_ADMIN_TOKEN", "PRIME_RL_ADMIN_TOKEN_SHA256"])

@@ -1,9 +1,9 @@
 # GLM-5.3 Flash (288-expert MoE, hybrid linear attention + DSA) RL at 256k context.
-# Model settings only: compose it with a compute overlay from `gpu/` and a data config from
-# `recipes/data/`:
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/h200.toml @ recipes/data/swe.toml
-#   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/h200.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144
 
@@ -15,13 +15,6 @@ name = "zai-org/GLM-5.3-Flash-BF16"
 [weight_broadcast]
 type = "nccl"
 timeout = 12000
-
-[trainer]
-# The 8th and 9th expert scores are often near-tied, so vLLM and the trainer route ~15% of
-# token-layers differently. Without replay the mismatch KL stayed at 0.005-0.006 in ScaleSWE RL;
-# replaying vLLM's experts brings it to ~0.0004 on the same rollouts. Also turns on
-# inference.vllm.enable_return_routed_experts.
-enable_router_replay = true
 
 [trainer.optim]
 type = "muon"

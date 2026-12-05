@@ -5,9 +5,9 @@ from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import HierarchicalGRPOAlgoConfig
+from prime_rl.configs.blocks.algorithm import HierarchicalGRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_advantage
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -40,4 +40,4 @@ class HierarchicalGRPOAlgorithm(Algorithm):
         for members in peers.values():
             baseline = sum(trace.reward for trace in members) / len(members)
             for trace in members:
-                assign_advantage(trace, trace.reward - baseline)
+                assign_reward_advantage(trace, trace.reward, baseline)

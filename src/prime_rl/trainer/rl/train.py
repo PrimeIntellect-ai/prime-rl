@@ -21,7 +21,8 @@ from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
-from prime_rl.configs.trainer import TrainerConfig, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.rl.data import (
     DataLoader,
     FakeDataLoader,
@@ -98,8 +99,8 @@ from prime_rl.control.controller import Controller
 from prime_rl.control.server import ControlServer
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.worker_pool import WorkerPool
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
-    ckpt_output_dir,
     get_ckpt_dir,
     get_step_path,
     is_checkpoint_step_dir,
@@ -220,6 +221,17 @@ def train(config: TrainerConfig):
             raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, model_files, resume=config.resume)
+
+    # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
+    controller = Controller(requires_step=False)
+    control_server = ControlServer(
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
+    )
+    control_server.start()
 
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
     if config.resume is not None and config.resume.dir is None:
@@ -374,9 +386,6 @@ def train(config: TrainerConfig):
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
-    controller = Controller(requires_step=False)
-    control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
-    control_server.start()
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
@@ -427,6 +436,7 @@ def train(config: TrainerConfig):
         cp_size = parallel_dims.cp
 
         routing_stats = []
+        micro_batches_without_routing = 0
         step_local_num_tokens = 0
         step_local_flops = 0
         score_centering = config.loss.type == "icepop" and config.loss.score_centering
@@ -457,9 +467,9 @@ def train(config: TrainerConfig):
             routed_experts = micro_batch["routed_experts"]
 
             if routed_experts is None and config.enable_router_replay:
-                raise ValueError(
-                    "You must set `enable_return_routed_experts=True` in the inference config or pass `--enable-return-routed-experts` to vLLM server to use router replay."
-                )
+                # Samples without routing (rollouts generated before replay was on, e.g. restored from a
+                # checkpoint of a run without it) route with the trainer's own gate, as without replay.
+                micro_batches_without_routing += 1
 
             if routed_experts is not None and not config.enable_router_replay:
                 # we could've gotten routed experts from the inference server, but we didn't enable router replay
@@ -678,6 +688,12 @@ def train(config: TrainerConfig):
             annotation_writer.flush()
         # Invalid sampler evidence fails the step before the optimizer applies its gradients
         raise_score_centering_data_errors(score_centering_errors)
+        if micro_batches_without_routing:
+            logger.warning(
+                f"Router replay: {micro_batches_without_routing}/{len(micro_batches)} micro batches on this rank had no "
+                "routed experts and used the trainer's own routing. Expected for rollouts generated before replay was "
+                "on; otherwise check `inference.vllm.enable_return_routed_experts`."
+            )
 
         return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
 
@@ -847,8 +863,11 @@ def train(config: TrainerConfig):
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
-            if step_action == "checkpoint" or config.rollout_transport.retain:
-                # The action and the release of retained rollouts both need the checkpoint on storage
+            if step_action == "checkpoint":
+                # The action commits once the checkpoint is on storage, including the remote.
+                ckpt_manager.flush()
+            elif config.rollout_transport.retain:
+                # Releasing retained rollouts needs the checkpoint on storage.
                 ckpt_manager.wait()
             dataloader.commit(progress.step, release=is_data_master)
             if step_action == "checkpoint":
@@ -978,11 +997,11 @@ def train(config: TrainerConfig):
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
-        if step_action is not None:
-            controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
         ckpt_manager.close()
+        if step_action is not None:
+            controller.mark_saved(progress.step)
 
     if gradient_manager is not None:
         gradient_manager.close()

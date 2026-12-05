@@ -90,7 +90,6 @@ export WEIGHT_BROADCAST_HOST="$MASTER_ADDR"
 export WEIGHT_BROADCAST_HOST="{{ modelexpress_host }}"
 {% endif -%}
 export MODEL_EXPRESS_PORT={{ modelexpress_port }}
-export MODEL_EXPRESS_VALKEY_PORT={{ modelexpress_valkey_port }}
 echo "WEIGHT_BROADCAST_HOST=${WEIGHT_BROADCAST_HOST}"
 echo "MODEL_EXPRESS_PORT=${MODEL_EXPRESS_PORT}"
 {% endif %}
@@ -107,6 +106,7 @@ for host in ${INFER_HOSTS[@]}; do
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + d))"
     done
 done
+ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 export INFER_URLS
 export ADMIN_URLS
 export ROUTER_ARGS
@@ -195,12 +195,15 @@ python -m prime_rl.entrypoints.run_owner {{ entrypoint }} {{ run_config_path }} 
 if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     INFER_NODE_RANK=$SLURM_PROCID
     LOCAL_IP=$(hostname -I | awk "{print \$1}")
-    CONFIG_PATH=$CONFIG_DIR/inference.json
+    CONFIG_PATH=$CONFIG_DIR/engine.json
 
     # Inference env vars: launcher defaults + [env_vars] + [inference.env_vars]
 {%- for key, value in inference_env_vars.items() %}
     export {{ key }}="{{ value }}"
 {%- endfor %}
+    # FlashInfer autotune results on shared storage, so a restart reuses them on any host. One directory per node
+    # gives each file a single writer: a rank of this node's engine.
+    export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
 
 {%- if admin_token.guards and admin_token.by_process.inference.checks %}
     ADMIN_TOKEN_ENV="{{ admin_token.by_process.inference.checks }}_SHA256=$ADMIN_TOKEN_DIGEST"
@@ -225,12 +228,13 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     done
 
     if [ "$INFER_NODE_RANK" -eq 0 ]; then
-        launch_router regular "$ROUTER_ARGS" "$ROUTER_PORT" "{{ router.policy }}" "$LOG_DIR/inference/router.log"
+        launch_router "$ROUTER_ARGS" "$LOG_DIR/inference/router.log"
 {%- if eval_env_names %}
 
         mkdir -p $LOG_DIR/envs/eval
 {%- for name in eval_env_names %}
         uv run env-worker-pool @ $CONFIG_DIR/envs/eval/{{ name }}.json \
+            --address-file $CONFIG_DIR/envs/eval/{{ name }}.address \
             > $LOG_DIR/envs/eval/{{ name }}.log 2>&1 &
 {%- endfor %}
 {%- endif %}
@@ -242,7 +246,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 {%- endfor %}
         (
             {% if admin_token.guards and admin_token.by_process['online-eval'].sends %}{{ admin_token.by_process['online-eval'].sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process['online-eval'].checks %}{{ admin_token.by_process['online-eval'].checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_LOG_DIR=$LOG_DIR WANDB_SHARED_LABEL=online-eval uv run python -m prime_rl.eval.online \
-                @ $CONFIG_DIR/eval.json \
+                @ $CONFIG_DIR/online-eval.json \
                 --client.base-url $INFER_URLS \
                 --client.admin-base-url $ADMIN_URLS \
 {%- if use_nccl_broadcast %}
@@ -284,9 +288,7 @@ else
             --local-ranks-filter={{ ranks_filter }} \
             -m prime_rl.trainer.{{ entrypoint }}.train \
             @ $TRAIN_CONFIG_PATH \
-{%- if use_nccl_broadcast %}
-            --weight-broadcast.host 0.0.0.0 \
-{%- elif uses_modelexpress_server %}
+{%- if uses_modelexpress_server %}
             --weight-broadcast.host $WEIGHT_BROADCAST_HOST \
 {%- endif %}
             2>&1 | sed -u 's/^\[[a-zA-Z]*[0-9]*\]://' | tee -a $LOG_DIR/trainer/node_${TRAIN_NODE_RANK}.log

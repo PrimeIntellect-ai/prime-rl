@@ -19,7 +19,7 @@ from torch.utils.checkpoint import (
     create_selective_checkpoint_contexts,
 )
 
-from prime_rl.configs.trainer import MODULE_TARGET_SEPARATOR, ActivationCheckpointConfig
+from prime_rl.configs.components.trainer.model import MODULE_TARGET_SEPARATOR, ActivationCheckpointConfig
 
 # FSDP's replay-specific hooks emit a different number of profiler markers.
 SAC_IGNORED_OPS.update(
@@ -39,6 +39,8 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "aten::topk",
         "prime_rl::fp8_indexer",
         "prime_rl::fp8_indexer_prequantized",
+        "prime_rl::dsv41_index_topk",
+        "prime_rl::dsv41_index_topk_cudnn",
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",

@@ -1,6 +1,6 @@
 [project]
 name = "prime-rl"
-version = "0.11.0"
+version = "0.12.0"
 description = "Async RL Training at Scale"
 readme = "README.md"
 requires-python = "~=3.12.0"
@@ -29,8 +29,8 @@ dependencies = [
     "rich>=14.0.0",
     "setproctitle>=1.3.0",
     "uvloop>=0.21.0",
-    "verifiers[harbor]>=0.4.1",
-    "renderers[multimodal]>=0.2.0",
+    "verifiers[harbor]>=0.5.0",
+    "renderers[multimodal]>=0.3.0",
     "pillow>=13.0.0",
     "pybase64>=1.4.2",
     "msgspec>=0.18",
@@ -45,10 +45,12 @@ rl = "prime_rl.entrypoints.rl:main"
 sft = "prime_rl.entrypoints.sft:main"
 pretrain = "prime_rl.entrypoints.pretrain:main"
 inference = "prime_rl.entrypoints.inference:main"
-trainer = "prime_rl.entrypoints.trainer:main"
-orchestrator = "prime_rl.entrypoints.orchestrator:main"
+router = "prime_rl.components.router:main"
+engine = "prime_rl.components.engine:main"
+trainer = "prime_rl.components.trainer:main"
+orchestrator = "prime_rl.components.orchestrator:main"
 eval = "prime_rl.entrypoints.eval:main"
-env-worker-pool = "prime_rl.entrypoints.env_worker_pool:main"
+env-worker-pool = "prime_rl.components.env_worker_pool:main"
 dashboard = "prime_rl.entrypoints.dashboard:main"
 
 [project.entry-points."vllm.general_plugins"]
@@ -63,13 +65,12 @@ train = [
     "torchvision ; sys_platform == 'linux'",
     "torchdata>=0.11.0 ; sys_platform == 'linux'",
     "torchtitan ; sys_platform == 'linux'",
-    "dion ; sys_platform == 'linux'",
     "tilelang>=0.1.8 ; sys_platform == 'linux'",
     # DSA sparse MLA backward kernel (CuTe DSL). FlashInfer 0.7.3 (vLLM 0.34) requires >=1.32. `cudnn_dsa_patch`
     # reaches into the frontend's private compile caches, so the version stays pinned (1.32.3 reorders the SM90 key).
     "nvidia-cudnn-frontend==1.32.2 ; sys_platform == 'linux'",
     "deep-select ; sys_platform == 'linux'",
-    "flash-linear-attention>=0.6.0 ; sys_platform == 'linux'",
+    "flash-linear-attention==0.6.1 ; sys_platform == 'linux'",
     "mamba-ssm>=2.3.0 ; sys_platform == 'linux'",
     "nvidia-ml-py>=12.575.51 ; sys_platform == 'linux'",
     "torchao>=0.18.0 ; sys_platform == 'linux'",
@@ -166,6 +167,12 @@ override-dependencies = [
     # Shared by vLLM, TileLang, and the pinned FlashAttention 4 runtime.
     "apache-tvm-ffi==0.1.11",
     "nvidia-cudnn-cu13>=9.15 ; sys_platform == 'linux'",
+    # humming-kernels' cu13 extra leaves the CUDA compiler unpinned, so it resolves past torch's
+    # CUDA runtime (13.0). TileLang JIT then fails: CCCL refuses nvcc newer than the runtime
+    # headers, and ptxas rejects the PTX of a newer cicc (nvvm).
+    "nvidia-cuda-nvcc==13.0.* ; sys_platform == 'linux'",
+    "nvidia-cuda-crt==13.0.* ; sys_platform == 'linux'",
+    "nvidia-nvvm==13.0.* ; sys_platform == 'linux'",
     # vLLM 0.34.0 requires this exact CUTLASS DSL version and quack-kernels 0.6.5.
     # Keep this pin aligned with quack-kernels and the flash-attn-4 revision below.
     "nvidia-cutlass-dsl==4.8.0",
@@ -285,7 +292,6 @@ renderers = false
 prime-pydantic-config = false
 # Trusted git/URL sources pinned by rev or wheel URL (defensive: belt-and-suspenders)
 vllm-router = false
-dion = false
 deep-ep = false
 modelexpress-server = false
 nixl-cu13 = false
@@ -308,7 +314,6 @@ torchao = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/torchao-0.18.0+git5f2baf9d5-cp310-abi3-linux_x86_64.whl", marker = "platform_machine == 'x86_64'" },
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/torchao-0.18.0+git5f2baf9d5-cp310-abi3-linux_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
-dion = { git = "https://github.com/samsja/dion.git", rev = "0c801b0" }
 sonic-moe = { git = "https://github.com/S1ro1/sonic-moe", rev = "0bf06ac" }
 quack-kernels = { git = "https://github.com/S1ro1/quack", rev = "f62009f" }
 flash-attn-4 = { git = "https://github.com/Dao-AILab/flash-attention.git", subdirectory = "flash_attn/cute", rev = "0251105" }
@@ -317,8 +322,8 @@ modelexpress-server = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
 vllm-router = [
-    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.8/vllm_router-0.2.8-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
-    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.8/vllm_router-0.2.8-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
+    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
+    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
 vllm = [
     { url = "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
@@ -336,7 +341,7 @@ deep-select = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170237-cp312-cp312-linux_x86_64.whl", marker = "platform_machine == 'x86_64'" },
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170213-cp312-cp312-linux_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
-flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention" }
+flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention", rev = "d753aa9" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba", rev = "f577286" }
 flash_attn_3 = { index = "pytorch-cu130-test" }
 flashinfer-cubin = { index = "flashinfer" }

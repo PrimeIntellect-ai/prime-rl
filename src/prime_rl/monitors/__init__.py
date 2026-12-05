@@ -13,16 +13,12 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from prime_rl.configs.monitors import (
-    FileMonitorConfig,
-    PrimeMonitorConfig,
-    WandbMonitorConfig,
-)
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.monitors.file import FileMonitor
 from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
 from prime_rl.monitors.wandb import WandbMonitor
-from prime_rl.utils.config import BaseConfig
 from prime_rl.utils.logger import format_time, get_logger
 
 if TYPE_CHECKING:
@@ -173,11 +169,11 @@ async def log_live(events: list[dict[str, Any]]) -> None:
             get_logger().warning(f"Failed to log to {monitor.__class__.__name__}: {e}")
 
 
-async def log_eval_epoch(env_name: str, step: int, episodes: list[EpisodeHead]) -> None:
-    """Log one finished eval epoch to all registered monitors."""
+async def log_eval_epoch(env_name: str, step: int, summary: dict[str, Any]) -> None:
+    """Log one finished eval epoch summary to all registered monitors."""
     for monitor in MONITORS:
         try:
-            await monitor.log_eval_epoch(env_name, step, episodes)
+            await monitor.log_eval_epoch(env_name, step, summary)
         except Exception as e:
             get_logger().warning(f"Failed to log to {monitor.__class__.__name__}: {e}")
 
