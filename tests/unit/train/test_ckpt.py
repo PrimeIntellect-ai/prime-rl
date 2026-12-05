@@ -10,6 +10,7 @@ import torch.distributed as dist
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
+from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.utils.logger import get_logger
@@ -61,6 +62,24 @@ def process_group(tmp_path):
     yield
     get_dcp_group.cache_clear()
     dist.destroy_process_group()
+
+
+def test_sync_save_keeps_offloaded_adam_moments(tmp_path, process_group):
+    model = torch.nn.Linear(4, 2)
+    adam = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 4)).sum().backward()
+    adam.step()
+    # A restored optimizer whose Adam moments already live on the host.
+    optimizer = CPUOffloadOptimizer(adam, pin_memory=False)
+    optimizer.finish_checkpoint_load()
+    moments = {(p, key): adam.state[p][key] for p in model.parameters() for key in ("exp_avg", "exp_avg_sq")}
+
+    manager = CheckpointManager(tmp_path, CheckpointConfig(async_save=False), Mock(spec=ModelFiles))
+    manager.save(1, model, [optimizer], Progress(step=1))
+
+    assert (manager.get_ckpt_path(1) / ".metadata").is_file()
+    for (param, key), moment in moments.items():
+        assert optimizer.state[param][key] is moment
 
 
 def train(run: Run, checkpoint_step: int | None, manager: CheckpointManager | None = None) -> dict:
