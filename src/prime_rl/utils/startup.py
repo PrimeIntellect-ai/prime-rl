@@ -2,20 +2,25 @@
 
 A launcher (the node agent, a Kubernetes operator) gives each process only the contract env: the wiring
 (``prime_rl.utils.wiring``), ``PRL_RUN_ID`` and, when the run has one, the admin token: raw in ``PRL_ADMIN_TOKEN`` to a
-process that sends it, else its digest in ``PRL_ADMIN_TOKEN_SHA256`` to one that checks it.
+process that sends it, else its digest in ``PRL_ADMIN_TOKEN_SHA256`` to one that checks it. Each process writes its
+own log, so a launcher need not capture its output.
 """
 
+import io
 import os
 import resource
+import signal
+import subprocess
 import sys
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
-from prime_rl.utils.pathing import config_attempt, launcher_attempt_env
+from prime_rl.utils.pathing import component_log_path, config_attempt, launcher_attempt_env
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.rdma import infiniband_hcas
+from prime_rl.utils.wiring import COMPONENT_VAR, Wiring
 
 ADMIN_TOKEN_VAR = "PRL_ADMIN_TOKEN"
 """The variable a launcher passes the run's raw admin token in, to a process that sends it. Each process moves it to
@@ -26,6 +31,9 @@ ADMIN_TOKEN_DIGEST_VAR = "PRL_ADMIN_TOKEN_SHA256"
 
 _launcher_keys: frozenset[str] = frozenset()
 """The env vars this process got from its launcher, recorded by ``start_component``."""
+
+LOG_FILE_VAR = "PRL_LOG_FILE"
+"""The log file that a process and every process it starts write to (see ``write_own_log``)."""
 
 
 def common_env() -> dict[str, str]:
@@ -88,6 +96,7 @@ def start_component(
     os.environ.update(config.env_vars)
     scope_admin_token(config.admin_token_use())
     pin_attempt(argv)
+    write_own_log()
     raise_limits()
 
 
@@ -122,6 +131,49 @@ def pin_attempt(argv: list[str], environ: MutableMapping[str, str] = os.environ)
         return
     if attempt := config_attempt(Path(argv[argv.index("@") + 1])):
         environ.update(launcher_attempt_env(*attempt))
+
+
+def write_own_log() -> None:
+    """Copy this process's stdout and stderr to its component's log in its attempt's log dir
+    (``prime_rl.utils.pathing.component_log_path``), and still to its stdout. The processes it starts inherit the
+    copy, so a process tree writes one log. Without an attempt or a component (``PRL_COMPONENT``), it writes none."""
+    log_dir = os.environ.get("PRL_ATTEMPT_LOG_DIR")
+    key = os.environ.get(COMPONENT_VAR)
+    if not log_dir or not key or LOG_FILE_VAR in os.environ:
+        return
+    wiring = Wiring.from_env()
+    num_nodes = len(wiring.nodes(key)) if wiring.hosts is not None else 1
+    path = component_log_path(Path(log_dir), key, wiring.node_rank, num_nodes)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if num_nodes > 1 and wiring.node_rank == 0:
+        link = Path(log_dir) / f"{key}.log"
+        link.unlink(missing_ok=True)
+        link.symlink_to(path.relative_to(link.parent))
+    os.environ[LOG_FILE_VAR] = str(path)
+    copy_output_to(path)
+
+
+def copy_output_to(path: Path) -> None:
+    """Point this process's stdout and stderr (fds 1 and 2) at a copier into ``path`` and the original stdout."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # The copier ignores the stop signals that a launcher sends the process group: it ends once every writer
+    # closed its stdin, so the lines of a process that stops slowly (a trainer finishing its checkpoint) still
+    # reach the log, and no writer gets a broken pipe.
+    stop_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    handlers = {signum: signal.signal(signum, signal.SIG_IGN) for signum in stop_signals}
+    try:
+        copier = subprocess.Popen([sys.executable, "-m", "prime_rl.utils.log_copy", str(path)], stdin=subprocess.PIPE)
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    assert copier.stdin is not None
+    os.dup2(copier.stdin.fileno(), 1)
+    os.dup2(copier.stdin.fileno(), 2)
+    copier.stdin.close()
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(line_buffering=True)
 
 
 def raise_limits() -> None:

@@ -345,7 +345,7 @@ num_train_gpus = 1  # trainer
 num_infer_gpus = 1  # inference
 ```
 
-The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. LoRA and externally managed inference use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
+The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/online-eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. LoRA and externally managed inference use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
 
 #### Multi-Node Trainer and Inference Pool
 
@@ -754,22 +754,22 @@ Each launch writes its command, input TOML, and resolved JSON files to
 
 ### Log Files
 
-The launcher writes every process's stdout/stderr into `<run_dir>/logs/attempt_<n>/`. Every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. A component that runs on several nodes logs to `<name>/node_<rank>.log`, and `<name>.log` links to its node 0. The full layout:
+Each process copies its stdout and stderr into `<run_dir>/logs/attempt_<n>/<key>.log`, where `<key>` is its component key. Every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. A component that runs on several nodes logs to `<key>/node_<rank>.log`, and `<key>.log` links to its node 0. Output that a process writes to stderr before its log opens (e.g. a config error) goes to the terminal or the SLURM job log. The full layout:
 
 ```
 <run_dir>/logs/latest/     # symlink -> attempt_<n>, one per launch
 ├── trainer.log                  # rank 0 only; symlink → trainer/node_0.log on multi-node
 ├── orchestrator.log             # single instance, single file
-├── eval.log                     # `uv run eval` process, or the SFT online-eval process
-├── inference.log                # symlink → inference/node_0.log on multi-node
+├── eval.log                     # `uv run eval` process
+├── online-eval.log              # the SFT online-eval process
+├── engine.log                   # symlink → engine/node_0.log on multi-node
+├── engine-{prefill,decode}.log  # per-role engines of a disaggregated deployment
 ├── router.log                   # the router in front of the engines
-├── modelexpress.log             # the job's ModelExpress server, if the run starts one
+├── modelexpress-server.log      # the job's ModelExpress server, if the run starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
-├── inference/
-│   ├── node_*.log               # per-node inference stdout (multi-node only)
-│   └── {prefill,decode}.log     # per-role engines of a disaggregated deployment
+├── engine/node_*.log             # per-node engine stdout (multi-node only)
 └── envs/{train,eval}/<env_name>.log # source's worker pool (broker + worker processes)
 ```
 
@@ -778,7 +778,7 @@ Env logs are the first place to look for env-side errors (most user code lives t
 Live tailing from a single point (works on the head node for multi-node runs over a shared filesystem):
 
 ```bash
-tail -F <run_dir>/logs/latest/{trainer,orchestrator,eval,inference,router}.log
+tail -F <run_dir>/logs/latest/{trainer,orchestrator,online-eval,engine,router}.log
 tail -F <run_dir>/logs/latest/trainer/node_*.log   # multi-node only
 ```
 

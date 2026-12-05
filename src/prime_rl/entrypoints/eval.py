@@ -13,7 +13,7 @@ import sys
 import threading
 import tomllib
 from pathlib import Path
-from subprocess import Popen
+from subprocess import DEVNULL, Popen
 from typing import Any
 
 from prime_rl.configs.blocks.run import ControlConfig
@@ -164,17 +164,14 @@ def main():
     processes: list[Popen] = []
     for name in env_names:
         logger.info(f"Starting {name} env worker pool")
-        env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
-        env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)
-        with open(env_worker_pool_log, "w") as log_file_handle:
-            processes.append(
-                Popen(
-                    env_worker_pool_command(config_dir, "eval", name),
-                    env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
-                    stdout=log_file_handle,
-                    stderr=log_file_handle,
-                )
+        # Each pool writes its own log (``start_component``).
+        processes.append(
+            Popen(
+                env_worker_pool_command(config_dir, "eval", name),
+                env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
+                stdout=DEVNULL,
             )
+        )
 
     logger.info(f"Configs:\n{format_config_message(config_dir, 'eval', components)}")
     logger.info(format_log_message(log_dir, eval=True, env_names={"eval": env_names}))

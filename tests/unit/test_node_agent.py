@@ -5,6 +5,8 @@ process, or a service that exits first, fails it."""
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -29,6 +31,15 @@ from prime_rl.utils.startup import (
 from prime_rl.utils.wiring import Wiring
 
 REVERSE_TEXT = {"id": "reverse-text"}
+START_COMPONENT = (
+    "import signal, subprocess, sys; from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig;"
+    " from prime_rl.utils.startup import start_component;"
+    " start_component('X', ModelExpressServerConfig(port=1, log_dir='.'));"
+)
+CHILD = START_COMPONENT + " print('child', flush=True); print('error', file=sys.stderr)"
+WRITE_OWN_LOG = (
+    START_COMPONENT + f" print('parent', flush=True); subprocess.run([sys.executable, '-c', {CHILD!r}, *sys.argv[1:]])"
+)
 SLEEP = "import time; time.sleep(60)"
 WRITE_ENV = (
     "import json, os, sys, time; json.dump(dict(os.environ), open(sys.argv[-1].replace('.json', '.env'), 'w'));"
@@ -66,8 +77,7 @@ def test_the_run_succeeds_when_every_task_finishes_and_its_services_stop(tmp_pat
     assert service.poll() is not None
     done = tmp_path / "configs" / "attempt_1" / "done"
     assert sorted(path.name for path in done.iterdir()) == ["orchestrator.done", "trainer.done"]
-    logs = tmp_path / "logs" / "attempt_1"
-    assert sorted(path.name for path in logs.iterdir()) == ["inference.log", "orchestrator.log", "trainer.log"]
+    assert not (tmp_path / "logs").exists()
 
 
 @pytest.mark.parametrize(
@@ -162,13 +172,9 @@ def test_a_run_whose_processes_check_the_token_gets_a_fresh_one(tmp_path):
     assert NodeAgent(launch(tmp_path / "none", {"router": python("pass")}) / LAUNCH_FILE, 0, ["n0"], {}).token is None
 
 
-def test_a_component_on_several_nodes_logs_per_node_and_links_its_first(tmp_path):
+def test_a_run_on_several_nodes_gives_each_component_its_nodes(tmp_path):
     path = launch(tmp_path, {"trainer": python("pass", nodes=2)}) / LAUNCH_FILE
-    agent = NodeAgent(path, 0, ["n0", "n1"])
-    logs = tmp_path / "logs" / "attempt_1"
-    assert agent.log_path("trainer", 0) == logs / "trainer" / "node_0.log"
-    assert (logs / "trainer.log").readlink() == Path("trainer/node_0.log")
-    assert agent.wiring.hosts == {"trainer": ["n0", "n1"]}
+    assert NodeAgent(path, 0, ["n0", "n1"]).wiring.hosts == {"trainer": ["n0", "n1"]}
 
 
 def test_services_take_the_first_nodes_and_colocated_components_share_them():
@@ -444,6 +450,70 @@ def test_a_process_pins_the_attempt_its_config_is_in(tmp_path):
     environ = {}
     pin_attempt(["x", "@", str(tmp_path / "rl.toml")], environ)
     assert environ == {}
+
+
+def test_a_process_under_the_agent_and_its_children_write_its_log(tmp_path, capfd):
+    with local_agent(launch(tmp_path, {"trainer": python(WRITE_OWN_LOG)})) as agent:
+        assert agent.wait() == 0
+    assert (tmp_path / "logs" / "attempt_1" / "trainer.log").read_text() == "parent\nchild\nerror\n"
+    assert "parent" not in capfd.readouterr().out
+
+
+def test_a_stopped_process_logs_until_it_exits(tmp_path):
+    code = START_COMPONENT + (
+        " import time; signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), print('stopped'), sys.exit(0)));"
+        " print('ready'); time.sleep(60)"
+    )
+    with local_agent(launch(tmp_path, {"trainer": python(code)})) as agent:
+        log = tmp_path / "logs" / "attempt_1" / "trainer.log"
+        deadline = time.monotonic() + 30
+        while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        os.killpg(agent.running[("trainer", 0)].pid, signal.SIGTERM)
+        assert agent.wait() == 0
+    deadline = time.monotonic() + 5
+    while log.read_text() != "ready\nstopped\n" and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert log.read_text() == "ready\nstopped\n"
+
+
+@pytest.mark.parametrize(
+    ("key", "num_nodes", "logs"),
+    [
+        ("engine", 0, ["engine.log"]),
+        ("engine", 1, ["engine.log"]),
+        ("engine", 2, ["engine/node_0.log", "engine/node_1.log"]),
+        ("envs/train/x", 1, ["envs/train/x.log"]),
+    ],
+    ids=["no-hosts", "1-node", "2-node", "env-pool"],
+)
+def test_a_process_copies_its_output_to_its_log_and_its_stdout(tmp_path, key, num_nodes, logs):
+    (tmp_path / "configs" / "attempt_1" / "resolved" / "envs").mkdir(parents=True)
+    (tmp_path / "configs" / "latest").symlink_to("attempt_1")
+    env = {**os.environ, "PRL_COMPONENT": key}
+    if num_nodes:
+        env["PRL_HOSTS"] = json.dumps({key: [f"n{rank}" for rank in range(num_nodes)]})
+    for rank in range(max(num_nodes, 1)):
+        env["PRL_NODE_RANK"] = str(rank)
+        command = [sys.executable, "-c", WRITE_OWN_LOG, "@", str(tmp_path / f"configs/latest/resolved/{key}.json")]
+        out = subprocess.run(command, env=env, capture_output=True)
+        assert (out.returncode, out.stdout, out.stderr) == (0, b"parent\nchild\nerror\n", b"")
+    log_dir = tmp_path / "logs" / "attempt_1"
+    for log in logs:
+        assert (log_dir / log).read_text() == "parent\nchild\nerror\n"
+    if num_nodes > 1:
+        assert (log_dir / f"{key}.log").readlink() == Path(f"{key}/node_0.log")
+
+
+def test_a_process_outside_a_run_writes_no_log(tmp_path):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PRL_")}
+    out = subprocess.run(
+        [sys.executable, "-c", WRITE_OWN_LOG, "@", str(launch(tmp_path, {}) / "engine.json")],
+        env=env,
+        capture_output=True,
+    )
+    assert out.stdout == b"parent\nchild\n"
+    assert not (tmp_path / "logs").exists()
 
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):
