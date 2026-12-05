@@ -601,6 +601,9 @@ class InferenceConfig(BaseConfig):
     fast_prefix_cache_lookup: bool = False
     """Look up a new request's locally cached prefix blocks in the EngineCore scheduler with fewer Python calls per block: ``BlockPool.get_cached_block`` reads the block hash map inline, and the full-attention and sliding-window searches over the prompt's block hashes look them up a chunk at a time with C-level ``map`` calls (the full-attention one stops at the first chunk with a miss). With a 4-token hash block a 75k-token prompt is about 19k hashes per KV cache group, which makes this lookup a multi-millisecond spike in ``schedule()`` for every new request. Same blocks and hit length as vLLM's lookup; applies only to the stock block pool and the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
 
+    fast_block_ids: bool = False
+    """Build per-request KV block-id lists in the EngineCore scheduler with fewer Python steps per block: a leading run of the shared null block (the out-of-window prefix of sliding-window KV cache groups, ~30k blocks of an 80k-token DeepSeek-V4 request) becomes one repeated id, the rest is converted with C-level ``map`` calls, and NIXL's ``update_state_after_alloc`` counts prefix-hit blocks without that null run. Used when a request is scheduled after its KV load and when it finishes. Same block ids and NIXL state as vLLM; applies only to the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 
