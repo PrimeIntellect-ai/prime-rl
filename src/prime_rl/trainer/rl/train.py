@@ -222,6 +222,17 @@ def train(config: TrainerConfig):
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, model_files, resume=config.resume)
 
+    # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
+    controller = Controller(requires_step=False)
+    control_server = ControlServer(
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
+    )
+    control_server.start()
+
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
     if config.resume is not None and config.resume.dir is None:
         if config.resume.step is None:
@@ -375,15 +386,6 @@ def train(config: TrainerConfig):
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
-    controller = Controller(requires_step=False)
-    control_server = ControlServer(
-        controller,
-        config.control if world.is_master else None,
-        ckpt_manager.ckpt_dir,
-        remote=ckpt_manager.remote,
-        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
-    )
-    control_server.start()
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
