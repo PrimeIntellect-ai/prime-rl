@@ -532,21 +532,21 @@ Some things to know:
 
 #### Remote Checkpoints
 
-`[ckpt.remote]` (`[trainer.ckpt.remote]` in `rl`) mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
+`[ckpt.remote]` mirrors checkpoints to an S3-compatible object store, with a retention policy of its own:
 
 ```toml
 [ckpt]
 keep_last = 2              # disk
 
-[ckpt.remote]              # [trainer.ckpt.remote] in rl
+[ckpt.remote]
 dir = "s3://bucket/run/checkpoints"
 keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
 ```
 
-Credentials and the endpoint come from the `AWS_*` environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for R2). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk. Node 0's sync process also uploads the step's model files (`config.json`, tokenizer), and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
+Credentials and the endpoint come from the object store's standard environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for S3/R2; `GOOGLE_*` / `AZURE_*` for `gs://` / `az://`). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk and pulls remote steps (including external `--resume.dir` forks). Node 0's sync process also uploads the step's model files (`config.json`, tokenizer), and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
 
-On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. Only the trainer checkpoint is mirrored, so `rl` still resumes from the run directory, which needs the orchestrator checkpoint: `rl --resume` fails fast when the remote has a later step than the run directory.
+On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled by each node's sync process while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. In `rl`, the orchestrator also mirrors `step_<N>/orchestrator/` (including its snapshot ledger when enabled) to the same `[ckpt.remote]` store via a non-blocking background worker, committing `orchestrator/progress.pt` last, and `rl --resume` picks the latest step whose trainer and orchestrator checkpoints are both complete (failing fast if the remote holds newer trainer-only steps). You can also fork from an external remote step by passing `--resume.dir s3://bucket/parent/checkpoints/step_<N>` (or `s3a://`, `gs://`, `az://`, `azure://`, `abfs://`, `abfss://`, `file://`), which prefetches the parent step into an isolated local cache and deletes the cached copy immediately after loading.
 
 ### Resuming a Run
 

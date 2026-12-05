@@ -1,5 +1,4 @@
 import socket
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,9 +8,9 @@ import torch.distributed as dist
 from obstore.store import LocalStore
 from torch import nn
 
-from prime_rl.configs.blocks.ckpt import ResumeConfig
-from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig, TrainerCheckpointConfig
-from prime_rl.entrypoints.rl import validate_remote_resume
+from prime_rl.configs.blocks.ckpt import RemoteCheckpointConfig, ResumeConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.entrypoints.rl import resolve_remote_rl_resume
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.trainer.utils import get_dcp_group
@@ -144,14 +143,23 @@ def test_resume_takes_the_later_of_the_disk_step_and_the_remote(
     assert steps == (3, 3, 8)
 
 
-@pytest.mark.parametrize(
-    ("disk_step", "expectation"),
-    [(None, pytest.raises(ValueError)), (2, pytest.raises(ValueError)), (3, nullcontext())],
-)
-def test_rl_resume_fails_fast_when_remote_is_ahead_of_disk(
-    tmp_path: Path, config: TrainerCheckpointConfig, disk_step: int | None, expectation
+def test_rl_resume_rejects_trainer_only_remote_ahead_and_resolves_complete_pair(
+    tmp_path: Path, config: TrainerCheckpointConfig
 ) -> None:
-    save(make_manager(tmp_path / "run", config), 3)
+    import obstore
+    from obstore.store import from_url
 
-    with expectation:
-        validate_remote_resume(config, disk_step)
+    manager = make_manager(tmp_path / "run", config)
+    save(manager, 2, 3)
+    remote = from_url(config.remote.dir)
+    # Only step 2 has an orchestrator half in the remote; step 3 is trainer-only.
+    obstore.put(remote, "step_2/orchestrator/progress.pt", b"ok")
+    fresh_ckpt_dir = tmp_path / "fresh" / "checkpoints"
+
+    with pytest.raises(ValueError, match="committed trainer step 3"):
+        resolve_remote_rl_resume(config, fresh_ckpt_dir)
+
+    assert resolve_remote_rl_resume(config, fresh_ckpt_dir, require_orchestrator=False) == 3
+
+    obstore.put(remote, "step_3/orchestrator/progress.pt", b"ok")
+    assert resolve_remote_rl_resume(config, fresh_ckpt_dir) == 3

@@ -34,12 +34,22 @@ import obstore
 from obstore.exceptions import BaseError
 from obstore.store import ObjectStore, from_url
 
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
+)
+from prime_rl.utils.ckpt_store import (
+    atomic_partial_path,
+    list_remote_steps,
+    remove_remote_step,
+    remove_remote_trainer_step,
+    trainer_metadata_key,
+    uploading_metadata_key,
+    weights_metadata_key,
+    write_bytes_atomic,
+)
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_step_path, try_rmtree
 
-METADATA_FILE = ".metadata"
-WEIGHTS_METADATA_FILE = "weights.metadata"
-UPLOADING_METADATA_FILE = ".metadata.uploading"
 MODEL_FQN_PREFIX = "app.model."
 PROGRESS_FILE = ".sync_progress.json"
 PROGRESS_WRITE_INTERVAL_SECONDS = 2.0
@@ -52,8 +62,39 @@ DOWNLOAD_PARTS_IN_FLIGHT = 256
 # Other nodes' uploads are only visible in the remote, so node 0 lists the step until they are in
 UPLOADS_POLL_SECONDS = 1
 UPLOADS_LOG_SECONDS = 60
-STEP_KEY = re.compile(r"step_(\d+)/")
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
+
+
+def fetch_remote_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
+    """Download only the top-level model/tokenizer files under ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``).
+
+    Returns True if ``config.json`` was downloaded (or already exists), atomically writing ``config.json`` last.
+    """
+    if (dest_step_dir / "config.json").exists():
+        return True
+    prefix = f"step_{step}/"
+    objects = [
+        meta for meta in obstore.list(remote, prefix=prefix).collect() if "/" not in meta["path"].removeprefix(prefix)
+    ]
+    if not objects:
+        return False
+    dest_step_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_step_dir.resolve()
+    config_key = f"{prefix}config.json"
+    for meta in sorted(objects, key=lambda item: item["path"]):
+        if meta["path"] == config_key:
+            continue
+        name = meta["path"].removeprefix(prefix)
+        if not name or name in (".", "..") or name.startswith("/"):
+            continue
+        target = (dest_step_dir / name).resolve()
+        if target.parent != dest_root:
+            continue
+        write_bytes_atomic(target, bytes(obstore.get(remote, meta["path"]).bytes()))
+    if any(meta["path"] == config_key for meta in objects):
+        write_bytes_atomic(dest_step_dir / "config.json", bytes(obstore.get(remote, config_key).bytes()))
+        return True
+    return False
 
 
 class _ProgressReporter:
@@ -136,9 +177,19 @@ def read_sync_progress(ckpt_dir: Path, *, max_age_seconds: float = PROGRESS_MAX_
 
 
 class CheckpointSync:
-    def __init__(self, remote: ObjectStore, ckpt_dir: Path, node_rank: int, num_nodes: int, ranks_per_node: int):
+    def __init__(
+        self,
+        remote: ObjectStore,
+        ckpt_dir: Path,
+        node_rank: int,
+        num_nodes: int,
+        ranks_per_node: int,
+        *,
+        progress_dir: Path | None = None,
+    ):
         self.remote = remote
         self.ckpt_dir = ckpt_dir
+        self.progress_dir = progress_dir or ckpt_dir
         self.node_rank = node_rank
         self.num_nodes = num_nodes
         self.ranks = range(node_rank * ranks_per_node, (node_rank + 1) * ranks_per_node)
@@ -149,9 +200,7 @@ class CheckpointSync:
     def commit(self, step: int) -> str:
         """Download ``.metadata`` after every node pulled its share, so a cut-off pull never reads as complete."""
         path = self._get_path(step)
-        partial = path / f"{METADATA_FILE}.partial"
-        partial.write_bytes(obstore.get(self.remote, _get_metadata_key(step)).bytes())
-        partial.replace(path / METADATA_FILE)
+        write_bytes_atomic(path / METADATA_FILE, bytes(obstore.get(self.remote, trainer_metadata_key(step)).bytes()))
         return f"committed {step}"
 
     def delete_local(self, step: int) -> None:
@@ -163,22 +212,24 @@ class CheckpointSync:
     def pull(self, step: int) -> str:
         """Download this node's share of a step (every ``num_nodes``-th file, as concurrent byte ranges): the trainer
         checkpoint and the model files next to it."""
+        prefix = f"step_{step}/"
+        orch_prefix = f"{prefix}orchestrator/"
         transient_keys = {
-            _get_metadata_key(step),
-            _get_weights_metadata_key(step),
-            _get_uploading_metadata_key(step),
+            trainer_metadata_key(step),
+            weights_metadata_key(step),
+            uploading_metadata_key(step),
         }
         objects = sorted(
             (
                 meta
-                for meta in obstore.list(self.remote, prefix=f"step_{step}/").collect()
-                if meta["path"] not in transient_keys
+                for meta in obstore.list(self.remote, prefix=prefix).collect()
+                if meta["path"] not in transient_keys and not meta["path"].startswith(orch_prefix)
             ),
             key=lambda meta: meta["path"],
         )
         start_time = time.perf_counter()
         total_bytes = sum(meta["size"] for meta in objects)
-        reporter = _ProgressReporter(self.ckpt_dir, step, "download", total_bytes, enabled=self.node_rank == 0)
+        reporter = _ProgressReporter(self.progress_dir, step, "download", total_bytes, enabled=self.node_rank == 0)
         reporter.update(0, force=True)
         try:
             asyncio.run(self._get(objects[self.node_rank :: self.num_nodes], reporter=reporter))
@@ -187,11 +238,35 @@ class CheckpointSync:
         self.logger.info(f"Pulled step {step} from the remote in {time.perf_counter() - start_time:.1f}s")
         return f"pulled {step}"
 
+    def pull_url(self, step: int, dest_ckpt_dir: Path, remote_url: str) -> str:
+        """Download ``step`` from an external ``remote_url`` into ``dest_ckpt_dir`` without touching ``self.remote``."""
+        one_shot = CheckpointSync(
+            remote=from_url(remote_url),
+            ckpt_dir=dest_ckpt_dir,
+            node_rank=self.node_rank,
+            num_nodes=self.num_nodes,
+            ranks_per_node=len(self.ranks),
+            progress_dir=self.progress_dir,
+        )
+        return one_shot.pull(step)
+
+    def commit_url(self, step: int, dest_ckpt_dir: Path, remote_url: str) -> str:
+        """Commit ``.metadata`` for a ``pull_url`` download from ``remote_url`` into ``dest_ckpt_dir``."""
+        one_shot = CheckpointSync(
+            remote=from_url(remote_url),
+            ckpt_dir=dest_ckpt_dir,
+            node_rank=self.node_rank,
+            num_nodes=self.num_nodes,
+            ranks_per_node=len(self.ranks),
+            progress_dir=self.progress_dir,
+        )
+        return one_shot.commit(step)
+
     def remove_uncommitted(self) -> None:
-        """Remove steps a crash left without ``.metadata``: nothing else would ever read or remove them."""
-        steps, committed = get_remote_steps(self.remote)
-        for step in steps - committed:
-            remove_remote_step(self.remote, step)
+        """Remove trainer files a crash left without ``.metadata`` while never touching orchestrator keys."""
+        rs = list_remote_steps(self.remote)
+        for step in rs.trainer_all - rs.trainer_committed:
+            remove_remote_trainer_step(self.remote, step)
 
     def upload(self, step: int) -> None:
         """Upload model weight shards first (layer order) so inference can deploy early, then optimizer/dataloader
@@ -213,10 +288,10 @@ class CheckpointSync:
         rank_files = [*weight_files, *other_files]
         world_files = [*world_weight_files, *world_other_files]
         total_bytes = _upload_total_bytes(rank_files, world_files, extra_files, metadata_file, self.num_nodes)
-        reporter = _ProgressReporter(self.ckpt_dir, step, "upload", total_bytes, enabled=True)
+        reporter = _ProgressReporter(self.progress_dir, step, "upload", total_bytes, enabled=True)
         reporter.update(0, force=True)
-        uploading_key = _get_uploading_metadata_key(step)
-        weights_key = _get_weights_metadata_key(step)
+        uploading_key = uploading_metadata_key(step)
+        weights_key = weights_metadata_key(step)
         wrote_uploading = False
         wrote_weights = False
         try:
@@ -280,7 +355,8 @@ class CheckpointSync:
         async def get_object(meta: dict) -> None:
             file = self.ckpt_dir / meta["path"]
             file.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+            partial = atomic_partial_path(file)
+            fd = os.open(partial, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
             try:
                 size = meta["size"]
                 await asyncio.gather(
@@ -289,8 +365,13 @@ class CheckpointSync:
                         for start in range(0, size, TRANSFER_PART_BYTES)
                     ]
                 )
-            finally:
+            except BaseException:
                 os.close(fd)
+                partial.unlink(missing_ok=True)
+                raise
+            else:
+                os.close(fd)
+                partial.replace(file)
 
         async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
             await asyncio.gather(*[get_object(meta) for meta in objects])
@@ -361,34 +442,10 @@ class CheckpointSync:
 
 
 def get_remote_steps(remote: ObjectStore) -> tuple[set[int], set[int]]:
-    """Every step in the remote, and the committed ones: those whose ``.metadata`` was uploaded. Keys outside a
-    ``step_<N>/`` are not steps."""
-    keys = {meta["path"] for meta in obstore.list(remote).collect()}
-    steps = {int(match.group(1)) for key in keys if (match := STEP_KEY.match(key))}
-    return steps, {step for step in steps if _get_metadata_key(step) in keys}
-
-
-def remove_remote_step(remote: ObjectStore, step: int) -> None:
-    """``.metadata`` and weights markers go first, so a partly removed step never reads as complete. Logs and skips
-    on failure: an uncommitted rest is removed by the next start."""
-    try:
-        keys = [meta["path"] for meta in obstore.list(remote, prefix=f"step_{step}/").collect()]
-        markers = [
-            key
-            for key in (
-                _get_metadata_key(step),
-                _get_weights_metadata_key(step),
-                _get_uploading_metadata_key(step),
-            )
-            if key in keys
-        ]
-        if markers:
-            obstore.delete(remote, markers)
-        remaining = [key for key in keys if key not in markers]
-        if remaining:
-            obstore.delete(remote, remaining)
-    except BaseError as error:
-        get_logger().warning(f"Failed to remove step {step} from the remote: {error}, skipping cleanup")
+    """Every trainer step in the remote, and the committed ones: those whose ``trainer/.metadata`` was uploaded.
+    Keys outside ``step_<N>/trainer/`` (including orchestrator-only keys) are ignored."""
+    rs = list_remote_steps(remote)
+    return set(rs.trainer_all), set(rs.trainer_committed)
 
 
 def main() -> None:
@@ -398,6 +455,7 @@ def main() -> None:
     parser.add_argument("--node-rank", type=int, required=True)
     parser.add_argument("--num-nodes", type=int, required=True)
     parser.add_argument("--ranks-per-node", type=int, required=True)
+    parser.add_argument("--no-cleanup", action="store_true")
     args = parser.parse_args()
     # Answers keep stdout to themselves: anything else written to it, logs included, goes to stderr
     answers = os.fdopen(os.dup(sys.stdout.fileno()), "w")
@@ -421,14 +479,19 @@ def main() -> None:
     commands: queue.Queue[str] = queue.Queue()
     threading.Thread(target=_read_commands, args=(commands, sync), daemon=True).start()
 
-    if args.node_rank == 0:
+    if args.node_rank == 0 and not args.no_cleanup:
         sync.remove_uncommitted()
     while (line := commands.get()) != "exit":
         if line == "flush":
             print("flushed", file=answers, flush=True)
             continue
-        command, step = line.split()
-        answer = command_to_handler[command](int(step))
+        command, payload = line.split(" ", 1)
+        if command in ("pull-url", "commit-url"):
+            spec = json.loads(payload)
+            fn = sync.pull_url if command == "pull-url" else sync.commit_url
+            answer = fn(int(spec["step"]), Path(spec["dest"]), spec["url"])
+        else:
+            answer = command_to_handler[command](int(payload))
         if answer is not None:
             print(answer, file=answers, flush=True)
 
@@ -452,18 +515,6 @@ def _upload_total_bytes(
     world_bytes = _world_files_bytes(rank_files, world_files, num_nodes)
     extra_bytes = sum(file.stat().st_size for file in [*extra_files, metadata_file] if file.exists())
     return world_bytes + extra_bytes
-
-
-def _get_metadata_key(step: int) -> str:
-    return f"step_{step}/trainer/{METADATA_FILE}"
-
-
-def _get_weights_metadata_key(step: int) -> str:
-    return f"step_{step}/trainer/{WEIGHTS_METADATA_FILE}"
-
-
-def _get_uploading_metadata_key(step: int) -> str:
-    return f"step_{step}/trainer/{UPLOADING_METADATA_FILE}"
 
 
 def _delete_best_effort(remote: ObjectStore, keys: list[str]) -> None:
