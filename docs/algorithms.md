@@ -409,6 +409,20 @@ num_input_tokens_weight = 0.25
 skip_stop_conditions = ["max_turn_tokens"]
 ```
 
+The `budget` penalty charges each rollout against a token budget: its reward becomes $r - \min(1, \lambda (T / B)^{\alpha} + \gamma \min(M, K))$, where $T$ is the rollout's `num_total_tokens` (the count `env.agent.max_total_tokens` limits), $B$ the `budget`, $\lambda$ the `weight`, and $K$ the sum of the trace metrics listed in `penalty_metrics` (for example a task metric counting malformed tool calls), capped at $M$ = `max_penalty` and scaled by $\gamma$ = `penalty_weight`. With $\alpha > 1$ short rollouts pay little and the cost rises steeply toward the budget; with $\lambda = 1$ a rollout at the budget loses a full reward. The rule-break term lets a rollout keep running and pay per break instead of being stopped. Like `cost`, it does not scale with the group's pass rate, and a group where every rollout failed is not charged. With `apply_to = "all"` (the default) failed rollouts in a group with a success pay too, so a long failure ranks below a short one; `apply_to = "solved"` charges only rollouts with reward $\geq 1$. A rollout whose stop condition is in `skip_stop_conditions` (empty by default) keeps its reward as is.
+
+```toml
+[orchestrator.train.source.algo.length_penalty]
+type = "budget"
+budget = 500_000             # usually the env's agent.max_total_tokens
+alpha = 1.5
+weight = 0.5                 # cost at the budget (lambda)
+penalty_metrics = ["format_violations"]
+penalty_weight = 0.04        # per counted break (gamma)
+max_penalty = 10             # cap on the counted breaks (M)
+apply_to = "all"
+```
+
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.
