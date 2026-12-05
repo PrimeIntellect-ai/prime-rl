@@ -585,11 +585,9 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.rollouts
 
 The orchestrator then cuts step N when the trainer publishes the weights of N, before inference applies them. The checkpoint holds the pipeline of that moment, so a resumed run ships the batches that the first run would have shipped.
 
-The cut takes well under a second, and then training and inference go on:
-
 1. At the publish barrier of N, the orchestrator records the open work at one instant. It pins the training arrays that the open work references on the env workers that keep them, so neither the trainer nor the orchestrator frees them before they are written.
 2. While training goes on, the arrays are written to the checkpoint and then unpinned. Each rollout that was running at the cut takes its memory checkpoint. It stops only while its own snapshot is taken.
-3. The publish barrier of N + 1 closes the save. No memory checkpoint starts after that, so every token that a restore point holds was sampled with the weights of N or older. A resumed run serves the weights of N.
+3. At the publish barrier of N + 1, the orchestrator waits up to `ckpt.rollouts_save_timeout` for the checkpoint to finish. If the wait expires, it closes any open saves before inference applies the new weights. Every token in a restore point was sampled with the weights of N or older. A resumed run serves the weights of N.
 4. The checkpoint is complete once the env workers have answered and the arrays and files are written. A resume picks the newest complete checkpoint.
 
 A checkpoint that a [pause or checkpoint request](#pausing-or-checkpointing-a-live-run) asks for keeps every running rollout at its restore point instead: the trainer waits in its broadcast while all running rollouts take their memory checkpoints, then the orchestrator records the open work and the rollouts go on.
@@ -610,7 +608,7 @@ These start over:
   - A rollout whose task has tool servers, shared tools or services of its own.
   - A rollout that has not booted its sandbox yet, or that is in setup or scoring. One that boots or is in setup is tried again every 10 seconds until the save closes.
 - A rollout that finished after the cut, before its memory checkpoint. The first run trained on it after the checkpoint; the resumed run runs it again.
-- A rollout whose memory checkpoint did not start before the next publish barrier closed the save. Each env worker takes up to 250 memory checkpoints at once, so a save of many rollouts can outlast a step.
+- A rollout whose memory checkpoint did not start before the save closed. Each env worker takes up to 250 memory checkpoints at once.
 - A running rollout that did not take its memory checkpoint within `ckpt.rollouts_save_timeout` seconds (120 by default). A rollout's memory checkpoint ends when the sandbox provider accepts the snapshot, not when the sandbox has stopped or runs again. At a checkpoint that a pause or checkpoint request asks for, the trainer waits in its weight broadcast for the whole save, so a longer timeout trades a longer pause for fewer rollouts that start over.
 - A running rollout whose sandbox did not stop for its snapshot, or whose program ended while it stopped. The owner learns this only when it restores the rollout: the snapshot is gone, so the rollout starts over.
 - A running rollout whose env worker pool did not confirm within 10 seconds that it closed the save, or did not answer within 600 seconds after the timeout. The pool's other rollouts start over too, even those whose memory checkpoint was taken.
@@ -630,7 +628,7 @@ The orchestrator logs one line per checkpoint with the episode counts, the time 
 | `ckpt/rollouts/time/barrier` | Seconds the publish barrier spent on the checkpoint |
 | `ckpt/rollouts/time/window` | Seconds the save of the restore points was open |
 
-A high `missed/deadline` count means that the save does not fit into one step.
+A high `missed/deadline` count means many rollouts were still waiting to start their snapshots when the save closed.
 
 Until the arrays are written, the env workers keep the pinned arrays in memory, also those that the trainer or the orchestrator has already freed. A pin that its orchestrator never releases expires after 30 minutes. One rollout checkpoint runs at a time: a checkpoint that is due while the previous one is still being completed waits for it at its barrier.
 

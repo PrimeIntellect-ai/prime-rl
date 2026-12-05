@@ -1216,8 +1216,8 @@ class Orchestrator:
         return bool(interval and step % interval == 0) or step in self.control_steps
 
     async def checkpoint_rollouts(self, step: int) -> None:
-        """Watcher hook at the publish barrier of v{step}: close the save of the
-        checkpoint before, then save ``step`` with the pipeline as it is now. Nothing is
+        """Watcher hook at the publish barrier of v{step}: give the previous checkpoint a
+        bounded wait to finish, then save ``step`` with the pipeline as it is now. Nothing is
         dispatched during the barrier and the trainer waits in its broadcast, so every
         token sampled so far used v{step - 1} or older, and a run that resumes from
         ``step`` continues exactly this pipeline with v{step}.
@@ -1226,16 +1226,19 @@ class Orchestrator:
         references, so that neither the trainer nor the sink frees them before they are
         written (``write_rollout_ckpt``). Then it returns, and the broadcast completes.
         Each rollout in flight at the cut takes its memory checkpoint afterwards, held
-        only while it is taken, until the barrier of v{step + 1} closes the save
-        (``save_listed``): every token a restore point holds used v{step} or older, the
-        policy a resumed run serves. A rollout without a restore point by then starts
-        over on resume. The checkpoint is complete when ``ckpt_task`` ends.
+        only while it is taken. The next barrier waits up to ``rollouts_save_timeout``
+        for the checkpoint to finish, then closes any open save before inference
+        receives its weights. Every token a restore point holds used v{step} or older,
+        the policy a resumed run serves.
 
         A step that a pause or checkpoint request saves keeps today's order, while the
         trainer waits: every running rollout takes its memory checkpoint and waits at
         it, then the open work is cut, then they go on (``save_inflight``)."""
         if not self.saves_rollouts:
             return
+        if self.ckpt_task is not None and not self.ckpt_task.done():
+            # On timeout the checkpoint can still publish the restore points it collected.
+            await asyncio.wait((self.ckpt_task,), timeout=self.config.ckpt.rollouts_save_timeout)
         await self.close_rollout_save()
         if self.controller is not None:
             self.apply_control()

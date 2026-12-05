@@ -447,15 +447,16 @@ class CheckpointConfig(BaseCheckpointConfig):
     continues them, so it starts with the batches the checkpointed run would have
     shipped. A rollout that cannot take a memory checkpoint starts over. The checkpoint
     of step N is cut when the trainer publishes the weights of N, not when N ships. The
-    rollouts take their memory checkpoints after that, while training goes on, until the
-    weights of N + 1 are published. Eval rollouts are never checkpointed."""
+    rollouts take their memory checkpoints after that, while training goes on. The next
+    publish barrier waits for the checkpoint before applying new weights, up to the
+    save timeout. Eval rollouts are never checkpointed."""
 
     rollouts_save_timeout: int = Field(120, ge=1)
     """Seconds each running train rollout gets to take its memory checkpoint. A rollout
-    that takes longer has no restore point and starts over on resume. At a checkpoint
-    that a pause or checkpoint request asks for, the trainer waits in its weight
-    broadcast for the whole save, which takes at most this long, plus the time the env
-    worker pools take to write the restore files."""
+    that takes longer has no restore point and starts over on resume. The next publish
+    barrier also waits up to this long for the checkpoint to finish before closing any
+    pending saves. At a checkpoint requested by a pause or checkpoint action, the
+    trainer waits in its weight broadcast for the whole save."""
 
 
 class ConcurrencyConfig(BaseConfig):

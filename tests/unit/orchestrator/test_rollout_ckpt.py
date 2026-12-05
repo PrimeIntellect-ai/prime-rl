@@ -610,11 +610,10 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     return o
 
 
-def test_the_publish_barrier_ends_after_the_cut_and_the_next_one_closes_the_save(tmp_path, monkeypatch):
-    """The hook at the publish barrier cuts the open work and pins its arrays, then returns:
-    the rollouts take their memory checkpoints afterwards, while the arrays are written. The
-    next publish barrier closes the save before inference gets its weights, and the
-    checkpoint completes with the restore points taken by then."""
+@pytest.mark.parametrize("wait_expires", [False, True])
+def test_the_next_publish_barrier_waits_for_the_checkpoint_before_closing_the_save(tmp_path, monkeypatch, wait_expires):
+    """The cut returns before snapshots start. The next barrier waits for completion
+    or closes the save when its wait expires."""
 
     async def run():
         events: list = []
@@ -628,15 +627,30 @@ def test_the_publish_barrier_ends_after_the_cut_and_the_next_one_closes_the_save
         for _ in range(10):
             await asyncio.sleep(0)
         assert "close_save" not in events and "finish_save" not in events
-        # A barrier without a checkpoint closes the save; nothing waits for its restore points.
-        await asyncio.wait_for(o.checkpoint_rollouts(3), 1)
-        assert o.barrier_step == 3
-        while ("record", 2) not in events:
+        if wait_expires:
+            o.config.ckpt.rollouts_save_timeout = 0
+        barrier = asyncio.create_task(o.checkpoint_rollouts(3))
+        if wait_expires:
+            await asyncio.wait_for(barrier, 1)
+            assert o.barrier_step == 3 and "close_save" in events
+        else:
             await asyncio.sleep(0)
-        assert events.index("close_save") < events.index("finish_save")
+            assert o.barrier_step == 2 and not barrier.done() and "close_save" not in events
+            o.train_envs[0].answered.set()
+        async with asyncio.timeout(1):
+            while ("record", 2) not in events:
+                await asyncio.sleep(0)
         assert not o.ckpt_task.done()
+        if wait_expires:
+            assert events.index("close_save") < events.index("finish_save")
+            o.train_envs[0].answered.set()
+        else:
+            assert not barrier.done()
         o.persisted.set()
-        await o.ckpt_task
+        await asyncio.wait_for(barrier, 1)
+        await asyncio.wait_for(o.ckpt_task, 1)
+        assert o.barrier_step == 3
+        assert ("close_save" in events) == wait_expires
         assert ("writer", 42) in events and events[-3:] == ["persist", "unpin", ("complete", ["r1"])]
         ((step, restores, unused, seconds, coverage),) = o.finished
         assert step == 2 and [r and r.trace_id for r in restores] == ["t1", None] and unused == []

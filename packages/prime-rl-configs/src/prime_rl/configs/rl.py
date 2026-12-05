@@ -102,7 +102,8 @@ class SharedCheckpointConfig(BaseConfig):
     """Also checkpoint the orchestrator's finished but unshipped episodes and its running rollouts, so a resumed run continues them (``orchestrator.ckpt.rollouts``)."""
 
     rollouts_save_timeout: int = Field(120, ge=1)
-    """Seconds each running rollout gets to take its memory checkpoint at a rollout checkpoint (``orchestrator.ckpt.rollouts_save_timeout``)."""
+    """Seconds allowed per rollout memory checkpoint and for the next publish barrier
+    to wait for the previous checkpoint (``orchestrator.ckpt.rollouts_save_timeout``)."""
 
     async_save: bool | None = None
     """Write trainer checkpoints in the background (see ``trainer.ckpt.async_save``). If None, uses the trainer's default."""

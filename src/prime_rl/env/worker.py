@@ -86,8 +86,8 @@ _SHUTDOWN_DRAIN_SECONDS = 5.0
 """Leave time for shared-resource teardown before the pool's 10-second kill deadline."""
 
 SAVES_IN_FLIGHT = 250
-"""Memory checkpoints a listed save takes at once. The ones waiting for their turn start
-none after the save closes."""
+"""Match the Prime runtime's per-process snapshot limit. Gate before ``Rollout.save``
+so rollouts waiting for a snapshot slot can keep running."""
 
 SAVE_RETRY_SECONDS = 10.0
 """How often a listed save tries again a rollout that cannot take a memory checkpoint yet."""
