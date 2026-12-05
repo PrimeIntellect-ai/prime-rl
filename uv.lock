@@ -5707,7 +5707,7 @@ requires-dist = [
     { name = "renderers", specifier = ">=0.1.11" },
     { name = "tomli", specifier = ">=2.2.1" },
     { name = "tomli-w", specifier = ">=1.2.0" },
-    { name = "verifiers", specifier = ">=0.4.1" },
+    { name = "verifiers", specifier = ">=0.5.0" },
 ]
 
 [[package]]
@@ -8373,7 +8373,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.2.1.dev17" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },
