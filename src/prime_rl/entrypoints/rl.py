@@ -190,6 +190,7 @@ def rl_local(config: RLConfig):
                 "WANDB_SHARED_LABEL": "orchestrator",
             },
             log_path=log_dir / "orchestrator.log",
+            terminal=True,
         )
 
         logger.info(f"Starting trainer on GPU(s) {' '.join(map(str, trainer_gpu_ids))}")
@@ -218,6 +219,7 @@ def rl_local(config: RLConfig):
                 "CUDA_VISIBLE_DEVICES": ",".join(map(str, trainer_gpu_ids)),
             },
             log_path=log_dir / "trainer.log",
+            terminal=True,
         )
 
         logger.success("Launcher complete")
@@ -225,7 +227,7 @@ def rl_local(config: RLConfig):
         log_run_links(dashboard_url, links)
 
         # Trainer and orchestrator completion is the successful stop condition.
-        processes.wait("trainer", "orchestrator")
+        processes.wait()
         logger.success("Training finished!")
 
 

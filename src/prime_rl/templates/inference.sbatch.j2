@@ -336,12 +336,16 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         2>&1 | tee -a $LOG_DIR/inference/node_${INFER_NODE_RANK}.log &
 {%- endif %}
 
-# Wait for the first background job to exit and propagate its exit code. This
-# turns background process crashes (router) into task failures that
-# --kill-on-bad-exit=1 can broadcast to the other nodes so the whole job tears
-# down instead of leaving zombies holding the allocation.
+# Every background job is a service, so the first one to exit fails the task,
+# even with code 0. --kill-on-bad-exit=1 then broadcasts the failure to the other
+# nodes so the whole job tears down instead of leaving zombies holding the
+# allocation.
 wait -n
 EXIT_CODE=$?
+if [ "$EXIT_CODE" -eq 0 ]; then
+    echo "[$(hostname)] a service exited with code 0 before the job was stopped"
+    EXIT_CODE=1
+fi
 echo "[$(hostname)] component exited with code $EXIT_CODE - terminating remaining processes"
 for pid in $(jobs -p); do
     kill -TERM $pid 2>/dev/null || true
