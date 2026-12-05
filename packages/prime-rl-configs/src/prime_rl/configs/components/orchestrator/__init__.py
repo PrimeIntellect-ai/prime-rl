@@ -124,6 +124,11 @@ class OrchestratorSection(BaseConfig):
     constant_trainer_batch_size: bool = True
     """Require each batch to reach its effective sample target."""
 
+    prune_zero_advantages: bool | None = None
+    """Take zero-advantage tokens out of the rl component, and samples left with nothing to train out of the
+    batch. Disable it for advantage-independent rl penalties such as the sampler KL. If None, the orchestrator
+    prunes, and ``rl`` disables it when the trainer's sampler KL can be nonzero."""
+
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
 
