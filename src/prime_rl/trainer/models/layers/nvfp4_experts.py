@@ -4,8 +4,8 @@ Forward: the GEMM operands are bit-identical to the engines'. Activations go thr
 quantizer (the kernel the engines run on the GEMM1 input and, after SwiGLU, on the GEMM2 input), weights through
 vLLM's load-time NVFP4 quantizer (one FP32 scale per expert, E4M3 scales per 16 values). The GEMMs run on the FP4
 tensor cores (cuBLASLt block-scaled NVFP4) with FP32 output, one expert group at a time; the per-token and per-expert
-scales and, after GEMM1, the activation apply to the FP32 result before the single BF16 rounding, as in the engine's
-GEMM epilogue.
+scales and, after GEMM1, the activation (SwiGLU for gated experts, ReLU² for non-gated ones) apply to the FP32 result
+before the single BF16 rounding, as in the engine's GEMM epilogue.
 
 Backward: MXFP8 dgrad and wgrad on the forward's NVFP4 operands, requantized to MXFP8 straight from their packed form
 (straight through the quantizers).
@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from prime_rl.trainer.models.kernels.nvfp4_epilogue import nvfp4_epilogue, swiglu_backward
+from prime_rl.trainer.models.kernels.nvfp4_epilogue import nvfp4_epilogue, relu2_backward, swiglu_backward
 from prime_rl.trainer.models.kernels.nvfp4_to_mxfp8 import nvfp4_to_mxfp8_columns
-from prime_rl.trainer.models.layers.activations import ClampedSilu, Silu
+from prime_rl.trainer.models.layers.activations import ClampedSilu, Relu2, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
 
 if TYPE_CHECKING:
@@ -62,10 +62,15 @@ def quantize_weights(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
 
 
 def _blocked(block_scales: torch.Tensor) -> torch.Tensor:
-    """``[..., rows, K // 16]`` E4M3 block scales, ``rows`` a multiple of 128 and ``K // 16`` of 4, in cuBLAS's 128x4
-    block layout: ``[..., rows // 128 * K // 64, 512]``, one 128x4 tile per row."""
+    """``[..., rows, K // 16]`` E4M3 block scales, ``K // 16`` a multiple of 4, in cuBLAS's 128x4 block layout:
+    ``[..., ceil(rows / 128) * K // 64, 512]``, one 128x4 tile per row, the last tile's missing rows zero."""
     *batch, rows, cols = block_scales.shape
-    tiles = block_scales.view(torch.uint8).view(*batch, rows // 128, 4, 32, cols // 4, 4)
+    block_scales = block_scales.view(torch.uint8)
+    if rows % 128:
+        padded = block_scales.new_zeros(*batch, rows + -rows % 128, cols)
+        padded[..., :rows, :] = block_scales
+        block_scales, rows = padded, padded.shape[-2]
+    tiles = block_scales.view(*batch, rows // 128, 4, 32, cols // 4, 4)
     return tiles.permute(*range(len(batch)), -5, -2, -3, -4, -1).reshape(*batch, -1, 512).view(torch.float8_e4m3fn)
 
 
@@ -108,12 +113,17 @@ def _nvfp4_grouped_mm(x, weight, bounds: list[int], epilogue) -> None:
             epilogue(result, expert, start)
 
 
-def _swiglu_limit(activation) -> float | None:
-    """The clamp of a SwiGLU the fused epilogue runs; raises for other activations."""
+def _epilogue_activation(activation, gated: bool) -> tuple[bool, float | None]:
+    """Whether the fused epilogue runs a ReLU² (non-gated experts) rather than a SwiGLU (gated experts), and the
+    SwiGLU's clamp; raises for other activations."""
+    if not gated:
+        if activation is Relu2 or isinstance(activation, Relu2):
+            return True, None
+        raise ValueError(f"NVFP4 expert compute supports ReLU² non-gated experts, got {activation}.")
     if activation is Silu or isinstance(activation, Silu):
-        return None
+        return False, None
     if isinstance(activation, ClampedSilu):
-        return activation.limit
+        return False, activation.limit
     raise ValueError(f"NVFP4 expert compute supports SiLU-gated experts, got {activation}.")
 
 
@@ -189,39 +199,47 @@ class _NVFP4GroupedLinear(torch.autograd.Function):
         return *grads, None, None, None, None
 
 
-class _NVFP4GatedLinear(torch.autograd.Function):
-    """``activation(gate, up)`` of ``x @ gate_up[e].T`` per expert group, BF16 out: the SwiGLU runs on each group's
-    FP32 GEMM result, as in the engine's GEMM1 epilogue. The backward takes the SwiGLU's gradient on the BF16 GEMM
-    result, which only the forward has to see in FP32."""
+class _NVFP4ActivatedLinear(torch.autograd.Function):
+    """The activation of ``x @ w1[e].T`` per expert group, BF16 out: SwiGLU of the gate/up halves of a gated ``w1``,
+    or ReLU² of a non-gated one. It runs on each group's FP32 GEMM result, as in the engine's GEMM1 epilogue. The
+    backward takes the activation's gradient on the BF16 GEMM result, which only the forward has to see in FP32."""
 
     @staticmethod
-    def forward(ctx, x, gate_up, offsets, bounds, four_over_six, mxfp8, activation):
+    def forward(ctx, x, w1, offsets, bounds, four_over_six, mxfp8, relu2, limit):
         x_quantized = quantize_activations(x, four_over_six)
-        w_quantized = quantize_weights(gate_up)
+        w_quantized = quantize_weights(w1)
         token_scales, expert_scales = x_quantized[2], w_quantized[2]
-        limit = _swiglu_limit(activation)
-        gate_up_out = x.new_empty(x.shape[0], gate_up.shape[1])
-        out = x.new_empty(x.shape[0], gate_up.shape[1] // 2)
-        gate_up_out[bounds[-1] :] = 0
+        pre_activation = x.new_empty(x.shape[0], w1.shape[1])
+        out = x.new_empty(x.shape[0], w1.shape[1] if relu2 else w1.shape[1] // 2)
+        pre_activation[bounds[-1] :] = 0
         out[bounds[-1] :] = 0
 
         def epilogue(result, expert, start):
             rows = slice(start, start + len(result))
-            nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows], gate_up_out[rows], limit)
+            nvfp4_epilogue(
+                result, token_scales[rows], expert_scales, expert, out[rows], pre_activation[rows], limit, relu2
+            )
 
         _nvfp4_grouped_mm(x_quantized, w_quantized, bounds, epilogue)
-        ctx.save_for_backward(*x_quantized, *w_quantized, offsets, gate_up_out)
-        ctx.mxfp8, ctx.limit = mxfp8, limit
+        ctx.save_for_backward(*x_quantized, *w_quantized, offsets, pre_activation)
+        ctx.mxfp8, ctx.relu2, ctx.limit = mxfp8, relu2, limit
         return out
 
     @staticmethod
     def backward(ctx, grad_hidden):
-        *quantized, offsets, gate_up_out = ctx.saved_tensors
-        grad_gate_up = swiglu_backward(gate_up_out, grad_hidden.bfloat16(), ctx.limit)
+        *quantized, offsets, pre_activation = ctx.saved_tensors
+        if ctx.relu2:
+            grad_pre_activation = relu2_backward(pre_activation, grad_hidden)
+        else:
+            grad_pre_activation = swiglu_backward(pre_activation, grad_hidden.bfloat16(), ctx.limit)
         grads = _mxfp8_backward(
-            grad_gate_up, quantized[:3], quantized[3:], offsets, ctx.mxfp8, *ctx.needs_input_grad[:2]
+            grad_pre_activation, quantized[:3], quantized[3:], offsets, ctx.mxfp8, *ctx.needs_input_grad[:2]
         )
-        return *grads, None, None, None, None, None
+        return *grads, None, None, None, None, None, None
+
+
+def _gated(experts: "GroupedExperts") -> bool:
+    return experts.gate_proj is not None or experts.gate_up_proj is not None
 
 
 class NVFP4ExpertCompute:
@@ -238,11 +256,9 @@ class NVFP4ExpertCompute:
         self.token_group_alignment = mxfp8_kernel.TOKEN_GROUP_ALIGNMENT
 
     def validate(self, experts: "GroupedExperts") -> None:
-        if experts.gate_proj is None and experts.gate_up_proj is None:
-            raise ValueError("NVFP4 expert compute supports gated experts only.")
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("NVFP4 expert compute does not support expert biases.")
-        _swiglu_limit(experts.activation)
+        _epilogue_activation(experts.activation, _gated(experts))
         # Whole 128x4 scale tiles for the weights, whole 64-value tiles for the MXFP8 requantization
         dim = experts.down_proj.shape[-2]
         if dim % 128 or experts.hidden_dim % 64:
@@ -257,12 +273,15 @@ class NVFP4ExpertCompute:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         bounds = [0, *offsets.tolist()]
         if experts.gate_up_proj is not None:
-            gate_up_proj = to_local(experts.gate_up_proj)
-        else:
+            w1 = to_local(experts.gate_up_proj)
+        elif experts.gate_proj is not None:
             # vLLM quantizes gate and up as one w13 weight with one scale per expert.
-            gate_up_proj = torch.cat((to_local(experts.gate_proj), to_local(experts.up_proj)), dim=1)
-        hidden = _NVFP4GatedLinear.apply(
-            x.bfloat16(), gate_up_proj.bfloat16(), offsets, bounds, self.four_over_six, self.mxfp8, experts.activation
+            w1 = torch.cat((to_local(experts.gate_proj), to_local(experts.up_proj)), dim=1)
+        else:
+            w1 = to_local(experts.up_proj)
+        relu2, limit = _epilogue_activation(experts.activation, _gated(experts))
+        hidden = _NVFP4ActivatedLinear.apply(
+            x.bfloat16(), w1.bfloat16(), offsets, bounds, self.four_over_six, self.mxfp8, relu2, limit
         )
         down_proj = to_local(experts.down_proj).bfloat16()
         return _NVFP4GroupedLinear.apply(hidden, down_proj, offsets, bounds, self.four_over_six, self.mxfp8).type_as(x)
