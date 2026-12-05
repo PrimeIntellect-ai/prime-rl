@@ -6,7 +6,11 @@ import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
-from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import (
+    BudgetLengthPenaltyConfig,
+    CostLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
@@ -94,6 +98,28 @@ class GRPOAlgorithm(Algorithm):
                 [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
             )
             penalty = penalty.masked_fill(exempt, 0.0)
+            shaped_rewards = rewards - penalty.to(rewards.dtype)
+        elif isinstance(length_penalty, BudgetLengthPenaltyConfig):
+            # Each rollout pays a power of its share of the token budget, plus its rule breaks, inside one clip.
+            tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
+            cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
+            if length_penalty.penalty_weight > 0:
+                breaks = torch.tensor(
+                    [
+                        sum(trace.metrics.get(name) or 0.0 for name in length_penalty.penalty_metrics)
+                        for trace in traces
+                    ],
+                    dtype=torch.float64,
+                )
+                if length_penalty.max_penalty is not None:
+                    breaks = breaks.clamp(max=length_penalty.max_penalty)
+                cost = cost + length_penalty.penalty_weight * breaks
+            charged = torch.tensor(
+                [trace.stop_condition not in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
+            )
+            if length_penalty.apply_to == "solved":
+                charged &= rewards >= 1.0
+            penalty = cost.clamp(0, 1).masked_fill(~charged, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         else:
             subagent_weight = (

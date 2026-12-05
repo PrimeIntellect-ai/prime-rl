@@ -12,6 +12,7 @@ from prime_rl.configs.blocks.algorithm import (
     RAEAlgoConfig,
 )
 from prime_rl.configs.blocks.length_penalty import (
+    BudgetLengthPenaltyConfig,
     CostLengthPenaltyConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
@@ -299,6 +300,52 @@ def test_cost_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, e
     heads = _grpo_heads(group, length_penalty=cfg)
     assert [_scalar(head) for head in heads] == pytest.approx(expected, abs=1e-6)
     assert _shaped(heads) == pytest.approx(shaped)
+
+
+def test_budget_penalty_charges_budget_share_and_rule_breaks():
+    def group():
+        return [
+            _make_episode(1.0, 99),
+            _make_episode(1.0, 399, metrics={"breaks": 3.0}),
+            _make_episode(0.0, 99, metrics={"breaks": 30.0}),
+            _make_episode(0.0, 399),
+        ]
+
+    tokens = [episode.traces[0].num_total_tokens for episode in group()]
+    budget = 1000
+
+    def expected(charged, cost):
+        shaped = [r - (min(1.0, c) if on else 0.0) for r, on, c in zip([1.0, 1.0, 0.0, 0.0], charged, cost)]
+        return [s - sum(shaped) / 4 for s in shaped]
+
+    length = [0.5 * (t / budget) ** 1.5 for t in tokens]
+    cfg = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5)
+    # every rollout of a group with a success pays its own share of the budget: a long failure ranks below a short one
+    assert _grpo(group(), length_penalty=cfg) == pytest.approx(expected([True] * 4, length), abs=1e-6)
+
+    # rule breaks add gamma per counted break, capped at max_penalty, inside the same clip
+    with_breaks = BudgetLengthPenaltyConfig(
+        budget=budget, alpha=1.5, weight=0.5, penalty_metrics=["breaks"], penalty_weight=0.04, max_penalty=10
+    )
+    cost = [c + 0.04 * min(10.0, b) for c, b in zip(length, [0.0, 3.0, 30.0, 0.0])]
+    assert _grpo(group(), length_penalty=with_breaks) == pytest.approx(expected([True] * 4, cost), abs=1e-6)
+
+    # apply_to = "solved" charges only rollouts with reward >= 1
+    solved = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5, apply_to="solved")
+    assert _grpo(group(), length_penalty=solved) == pytest.approx(
+        expected([True, True, False, False], length), abs=1e-6
+    )
+
+    # a listed stop condition keeps its reward as is; an all-failed group is not charged
+    episodes = group()
+    episodes[3].traces[0].stop("max_total_tokens")
+    exempt = BudgetLengthPenaltyConfig(budget=budget, weight=0.5, skip_stop_conditions=["max_total_tokens"])
+    length_15 = [0.5 * (t / budget) ** 1.5 for t in tokens]
+    assert _grpo(episodes, length_penalty=exempt) == pytest.approx(
+        expected([True, True, True, False], length_15), abs=1e-6
+    )
+    failed = [_make_episode(0.0, 99), _make_episode(0.0, 399)]
+    assert _grpo(failed, length_penalty=cfg) == pytest.approx([0.0, 0.0], abs=1e-6)
 
 
 def test_max_rl_mean_normalized():
