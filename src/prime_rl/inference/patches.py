@@ -37,6 +37,13 @@ def apply_shared_vllm_patches():
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
     monkey_patch_aux_output_store()
+    from prime_rl.inference.vllm.engine_dp_sync_shm import (
+        engine_dp_sync_shm_enabled,
+        monkey_patch_engine_dp_sync_shared_memory,
+    )
+
+    if engine_dp_sync_shm_enabled():
+        monkey_patch_engine_dp_sync_shared_memory()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
