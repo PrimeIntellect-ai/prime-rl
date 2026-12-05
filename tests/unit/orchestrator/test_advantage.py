@@ -199,6 +199,26 @@ def _shaped(heads: list[EpisodeHead]) -> list[float | None]:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("enabled", "scores", "expected"),
+    [
+        (True, [1.0, 0.95, 0.3], [1.0, 0.0, 0.0]),
+        (True, [0.0, 0.3, 0.95], [0.0, 0.3, 0.95]),
+        (True, [1.0, 1.0], [1.0, 1.0]),
+        (True, [0.0, 0.0], [0.0, 0.0]),
+        (True, [1.0 - 1e-14, 1.0 - 1e-8], [1.0, 0.0]),
+        (False, [1.0, 0.95, 0.3], [1.0, 0.95, 0.3]),
+    ],
+)
+def test_grpo_binary_on_full_pass(enabled, scores, expected):
+    group = _make_group(rewards=scores, completion_lengths=[3] * len(scores))
+    heads = _score(GRPOAlgorithm(GRPOAlgoConfig(binary_on_full_pass=enabled), clients=None), group)
+    assert [head.traces[0].reward for head in heads] == scores
+    assert _shaped(heads) == pytest.approx(expected)
+    mean = sum(expected) / len(expected)
+    assert [_scalar(head) for head in heads] == pytest.approx([r - mean for r in expected], abs=1e-6)
+
+
 def test_grpo_plain_mean():
     advs = _grpo(_make_group(rewards=[1.0, 0.5, 0.8], completion_lengths=[10, 12, 8]))
     assert len(advs) == 3
