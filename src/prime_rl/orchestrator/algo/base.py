@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,6 +39,18 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
+def is_solved_all(traces: Iterable[TraceHead]) -> bool:
+    """Whether every trace in the group solved the task (``reward >= 1``)."""
+    items = list(traces)
+    return bool(items) and all(trace.reward >= 1.0 for trace in items)
+
+
+def is_solved_none(traces: Iterable[TraceHead]) -> bool:
+    """Whether no trace in the group achieved a positive reward (``reward <= 0``)."""
+    items = list(traces)
+    return bool(items) and all(trace.reward <= 0.0 for trace in items)
+
+
 class Algorithm:
     """An algorithm's training signal, computed where each part's data lives.
 
@@ -52,6 +65,11 @@ class Algorithm:
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
+
+    @property
+    def skip_solved_all_and_none(self) -> bool:
+        """Whether solved-all and solved-none groups are excluded from training."""
+        return self.action_loss_type == "rl"
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""

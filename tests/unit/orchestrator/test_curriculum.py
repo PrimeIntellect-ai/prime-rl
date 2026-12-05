@@ -7,13 +7,22 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
+from prime_rl.configs.blocks.algorithm import (
+    DebugAlgoConfig,
+    FrozenModelConfig,
+    GRPOAlgoConfig,
+    OPDAlgoConfig,
+    SFTAlgoConfig,
+)
 from prime_rl.configs.components.orchestrator.curriculum import (
     AdvRangeGateConfig,
     CurriculumConfig,
     DifficultyPoolConfig,
     DifficultyPoolSamplerConfig,
+    StandardSamplerConfig,
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
+from prime_rl.orchestrator.algo import build_algorithm
 from prime_rl.orchestrator.curriculum import (
     AdvRangeGate,
     Curriculum,
@@ -278,7 +287,8 @@ def test_standard_sampler_converts_a_legacy_cursor() -> None:
 
 def test_curriculum_resumes_a_legacy_checkpoint() -> None:
     tasks = [make_task(i) for i in range(3)]
-    curriculum = Curriculum(None, tasks)
+    standard_config = CurriculumConfig(sampler=StandardSamplerConfig())
+    curriculum = Curriculum(standard_config, tasks)
     curriculum.load_state_dict({"sampler": {"cursor": 4}, "gates": {}})
 
     assert next(curriculum.sampler).key == tasks[1].key
@@ -288,7 +298,8 @@ def test_curriculum_starts_a_changed_sampler_type_fresh() -> None:
     tasks = [make_task(i) for i in range(3)]
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
     pool_config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools))
-    standard = Curriculum(None, tasks)
+    standard_config = CurriculumConfig(sampler=StandardSamplerConfig())
+    standard = Curriculum(standard_config, tasks)
     next(standard.sampler)
 
     pool = Curriculum(pool_config, tasks)
@@ -296,13 +307,13 @@ def test_curriculum_starts_a_changed_sampler_type_fresh() -> None:
     assert pool.state_dict() == Curriculum(pool_config, tasks).state_dict()
 
     pool.on_result(make_rollout(tasks[0], reward=0.5))
-    restored = Curriculum(None, tasks)
+    restored = Curriculum(standard_config, tasks)
     restored.load_state_dict(pool.state_dict())
-    assert restored.state_dict() == Curriculum(None, tasks).state_dict()
+    assert restored.state_dict() == Curriculum(standard_config, tasks).state_dict()
     # A checkpoint written before the sampler type was recorded.
     legacy = {key: value for key, value in pool.state_dict().items() if key != "sampler_type"}
     restored.load_state_dict(legacy)
-    assert restored.state_dict() == Curriculum(None, tasks).state_dict()
+    assert restored.state_dict() == Curriculum(standard_config, tasks).state_dict()
 
 
 def test_curriculum_matches_gates_by_name() -> None:
@@ -360,9 +371,11 @@ def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
     assert CountingTask.key_reads == key_reads
 
 
-def make_env(name: str, tasks: list[vf.Task]) -> SimpleNamespace:
-    config = SimpleNamespace(ratio=1.0, group_size=1, curriculum=None)
-    return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=len(tasks), config=config)
+def make_env(name: str, tasks: list[vf.Task], *, curriculum=None, algorithm=None) -> SimpleNamespace:
+    if curriculum is None:
+        curriculum = CurriculumConfig(sampler=StandardSamplerConfig())
+    config = SimpleNamespace(ratio=1.0, group_size=1, curriculum=curriculum)
+    return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=len(tasks), config=config, algorithm=algorithm)
 
 
 def test_train_source_records_group_size_at_draw_time() -> None:
@@ -460,3 +473,73 @@ def test_train_source_loads_a_checkpoint_without_open_groups() -> None:
     restored.load_state_dict(state)
     assert not restored.reopened
     assert restored.next_task(step=2).task.key == tasks[1].key
+
+
+def test_default_difficulty_pool_never_resamples_easy_and_errors_when_exhausted() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    curriculum = Curriculum(None, tasks)
+    assert isinstance(curriculum.sampler, DifficultyPoolSampler)
+    assert curriculum.sampler.pools["hard"].weight == 1.0
+    assert curriculum.sampler.pools["normal"].weight == 1.0
+    assert curriculum.sampler.pools["easy"].weight == 0.0
+
+    curriculum.on_result(make_rollout(tasks[0], reward=0.0))
+    curriculum.on_result(make_rollout(tasks[1], reward=0.5))
+    curriculum.on_result(make_rollout(tasks[2], reward=1.0))
+
+    sampled = {next(curriculum.sampler).key for _ in range(30)}
+    assert tasks[2].key not in sampled
+    assert sampled <= {tasks[0].key, tasks[1].key}
+
+    curriculum.on_result(make_rollout(tasks[0], reward=1.0))
+    curriculum.on_result(make_rollout(tasks[1], reward=1.0))
+    with pytest.raises(RuntimeError, match="no tasks in a pool with positive weight"):
+        next(curriculum.sampler)
+
+
+def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    teacher = FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")
+    envs = [
+        SimpleNamespace(
+            name="grpo",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(GRPOAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="grpo_stream",
+            tasks=iter(tasks),
+            num_tasks=None,
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(GRPOAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="debug",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(DebugAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="opd",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(OPDAlgoConfig(teacher=teacher), None),
+        ),
+        SimpleNamespace(
+            name="sft",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
+        ),
+    ]
+    source = TrainSource(envs)
+    assert isinstance(source.curricula["grpo"].sampler, DifficultyPoolSampler)
+    assert isinstance(source.curricula["grpo_stream"].sampler, StandardSampler)
+    assert isinstance(source.curricula["debug"].sampler, StandardSampler)
+    assert isinstance(source.curricula["opd"].sampler, StandardSampler)
+    assert isinstance(source.curricula["sft"].sampler, StandardSampler)
