@@ -29,6 +29,10 @@ def setup_vllm_env(config: InferenceConfig):
     # Read by the vLLM plugin (`apply_shared_vllm_patches`) in every vLLM process.
     os.environ["PRIME_ROUTED_EXPERTS_IN_KV_CACHE"] = "1" if config.routed_experts_in_kv_cache else "0"
 
+    os.environ["PRIME_ENGINE_DP_SYNC_SHM"] = "1" if config.engine_dp_sync_shared_memory else "0"
+    os.environ["PRIME_FRONTEND_BLOCK_HASHES"] = "1" if config.frontend_block_hashes else "0"
+    os.environ["PRIME_FAST_PREFIX_LOOKUP"] = "1" if config.fast_prefix_cache_lookup else "0"
+    os.environ["PRIME_FAST_BLOCK_IDS"] = "1" if config.fast_block_ids else "0"
     # vLLM 0.24.0 flipped VLLM_ENFORCE_STRICT_TOOL_CALLING's default to True, which
     # grammar-constrains generation (xgrammar structural tags) for tool_choice
     # "required"/named and strict tools — a sampling distribution the trainer never

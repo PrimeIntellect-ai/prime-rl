@@ -40,6 +40,32 @@ def apply_shared_vllm_patches():
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
     monkey_patch_aux_output_store()
+    from prime_rl.inference.vllm.engine_dp_sync_shm import (
+        engine_dp_sync_shm_enabled,
+        monkey_patch_engine_dp_sync_shared_memory,
+    )
+
+    if engine_dp_sync_shm_enabled():
+        monkey_patch_engine_dp_sync_shared_memory()
+    from prime_rl.inference.vllm.frontend_block_hashes import (
+        frontend_block_hashes_enabled,
+        monkey_patch_frontend_block_hashes,
+    )
+
+    if frontend_block_hashes_enabled():
+        monkey_patch_frontend_block_hashes()
+    from prime_rl.inference.vllm.fast_prefix_lookup import (
+        fast_prefix_lookup_enabled,
+        monkey_patch_fast_prefix_lookup,
+    )
+
+    if fast_prefix_lookup_enabled():
+        monkey_patch_fast_prefix_lookup()
+    from prime_rl.inference.vllm.fast_block_ids import fast_block_ids_enabled, monkey_patch_fast_block_ids
+
+    # Before the NIXL spill patch below, which wraps update_state_after_alloc again.
+    if fast_block_ids_enabled():
+        monkey_patch_fast_block_ids()
     if routes_in_kv_enabled():
         # Replaces vLLM's routed-experts connectors, which the patches above modify.
         monkey_patch_routed_experts_in_kv_cache()
