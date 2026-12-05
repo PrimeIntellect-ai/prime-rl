@@ -139,7 +139,7 @@ A launcher runs a run in two steps, and adds no flag of its own:
 **Core assumption: one shared file system.** Every step shares one run dir, `<run_dir>` of the entrypoint config, on a file system that every node mounts. prime-rl keeps the run's state only there (configs, checkpoints, logs, markers), so every launcher must mount it on every node:
 
 - Mount it read-write at the same path in the init step and in every process. A process finds its attempt from the path of its config: `configs/latest/resolved` resolves to `configs/attempt_<n>/resolved` and `logs/attempt_<n>` (`prime_rl.utils.pathing.config_attempt`).
-- Components write their state there: checkpoints, rollouts, weight broadcasts, logs. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
+- Components write their state there: checkpoints, rollouts, weight broadcasts, logs. Each process copies its stdout and stderr to `logs/attempt_<n>/<key>.log`, or to `<key>/node_<rank>.log` for a component on several nodes (node 0 links `<key>.log` to its file), and still writes them to its stdout. A launcher does not need to capture output. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
 - The node agent writes a task's done marker to `configs/attempt_<n>/done/<key>.done`. A launcher that tracks exits itself does not need them.
 
 `role` says what a component is, whatever its key: `trainer`, `orchestrator`, `engine` (also `engine-prefill` and `engine-decode`), `router`, `env_worker_pool`, `modelexpress` or `online_eval`. A launcher picks networking, metrics and sandboxing by it, never by the key.
