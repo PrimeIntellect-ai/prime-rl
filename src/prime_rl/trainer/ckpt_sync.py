@@ -19,6 +19,7 @@ exits it non-zero, which the trainer raises on its next command."""
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import queue
@@ -26,6 +27,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import obstore
@@ -94,6 +96,26 @@ class _ProgressReporter:
         partial = self.path.with_suffix(".json.tmp")
         partial.write_text(json.dumps(payload))
         partial.replace(self.path)
+
+    @contextlib.asynccontextmanager
+    async def heartbeat(self) -> AsyncIterator[None]:
+        """Refresh ``.sync_progress.json`` while a long transfer runs so large shards never expire it."""
+        if not self.enabled:
+            yield
+            return
+
+        async def beat() -> None:
+            while True:
+                await asyncio.sleep(PROGRESS_WRITE_INTERVAL_SECONDS)
+                self.update(self.bytes_transferred, force=True)
+
+        task = asyncio.create_task(beat())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def clear(self) -> None:
         if self.enabled:
@@ -188,11 +210,9 @@ class CheckpointSync:
         extra_files = [*model_files, *path.glob("mapping.json")]
         world_weight_files, world_other_files = _split_rank_files(path, self.world)
         metadata_file = path / METADATA_FILE
-        total_bytes = sum(
-            file.stat().st_size
-            for file in [*world_weight_files, *world_other_files, *extra_files, metadata_file]
-            if file.exists()
-        )
+        rank_files = [*weight_files, *other_files]
+        world_files = [*world_weight_files, *world_other_files]
+        total_bytes = _upload_total_bytes(rank_files, world_files, extra_files, metadata_file, self.num_nodes)
         reporter = _ProgressReporter(self.ckpt_dir, step, "upload", total_bytes, enabled=True)
         reporter.update(0, force=True)
         uploading_key = _get_uploading_metadata_key(step)
@@ -218,7 +238,7 @@ class CheckpointSync:
                     _delete_best_effort(self.remote, [uploading_key])
                     self.active_uploading_key = None
                     wrote_uploading = False
-            weight_and_extra_bytes = extra_bytes + sum(f.stat().st_size for f in world_weight_files if f.exists())
+            weight_and_extra_bytes = extra_bytes + _world_files_bytes(weight_files, world_weight_files, self.num_nodes)
             if other_files:
                 asyncio.run(
                     self._put(other_files, reporter=reporter, scale=self.num_nodes, base=weight_and_extra_bytes)
@@ -272,7 +292,8 @@ class CheckpointSync:
             finally:
                 os.close(fd)
 
-        await asyncio.gather(*[get_object(meta) for meta in objects])
+        async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
+            await asyncio.gather(*[get_object(meta) for meta in objects])
 
     def _get_path(self, step: int) -> Path:
         return get_step_path(self.ckpt_dir, step) / "trainer"
@@ -307,7 +328,8 @@ class CheckpointSync:
                 done += file.stat().st_size
                 reporter.update(start_bytes + done * scale)
 
-        await asyncio.gather(*[put_one(file) for file in files])
+        async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
+            await asyncio.gather(*[put_one(file) for file in files])
 
     def _wait_for_uploads(
         self,
@@ -409,6 +431,27 @@ def main() -> None:
         answer = command_to_handler[command](int(step))
         if answer is not None:
             print(answer, file=answers, flush=True)
+
+
+def _world_files_bytes(rank_files: list[Path], world_files: list[Path], num_nodes: int) -> int:
+    """Total bytes across ``world_files``. On shared storage every world file exists on node 0; on
+    node-local storage only node 0's ``rank_files`` exist, so scale them by ``num_nodes`` to match
+    ``_put(..., scale=num_nodes)``."""
+    if all(file.exists() for file in world_files):
+        return sum(file.stat().st_size for file in world_files)
+    return sum(file.stat().st_size for file in rank_files if file.exists()) * num_nodes
+
+
+def _upload_total_bytes(
+    rank_files: list[Path],
+    world_files: list[Path],
+    extra_files: list[Path],
+    metadata_file: Path,
+    num_nodes: int,
+) -> int:
+    world_bytes = _world_files_bytes(rank_files, world_files, num_nodes)
+    extra_bytes = sum(file.stat().st_size for file in [*extra_files, metadata_file] if file.exists())
+    return world_bytes + extra_bytes
 
 
 def _get_metadata_key(step: int) -> str:

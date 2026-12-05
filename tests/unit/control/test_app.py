@@ -168,6 +168,140 @@ def test_checkpoints_with_remote(tmp_path):
     }
 
 
+def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
+    import json
+    import time
+
+    import obstore
+    from obstore.store import LocalStore
+
+    from prime_rl.trainer.ckpt_sync import PROGRESS_FILE
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5 is already committed in remote and is being pulled on resume.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "download",
+                "bytes_transferred": 400,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 200,
+                "eta_seconds": 3,
+                "updated_at": time.time(),
+            }
+        )
+    )
+
+    client = TestClient(
+        create_app(
+            Controller(requires_step=False),
+            ckpt_dir=local,
+            remote=remote,
+            remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
+        )
+    )
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "downloading",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": {
+                    "direction": "download",
+                    "bytes_transferred": 400,
+                    "bytes_total": 1000,
+                    "rate_bytes_per_sec": 200,
+                    "eta_seconds": 3,
+                },
+            }
+        ]
+    }
+
+    # If .metadata is already committed while an upload progress file has not been cleared yet, report ready.
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "upload",
+                "bytes_transferred": 1000,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 500,
+                "eta_seconds": 0,
+                "updated_at": time.time(),
+            }
+        )
+    )
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+    # Stale download progress expires and falls back to ready without transfer.
+    (local / PROGRESS_FILE).write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "direction": "download",
+                "bytes_transferred": 400,
+                "bytes_total": 1000,
+                "rate_bytes_per_sec": 200,
+                "eta_seconds": 3,
+                "updated_at": time.time() - 120,
+            }
+        )
+    )
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize("rel_path", ["src/prime_rl/trainer/rl/train.py", "src/prime_rl/trainer/train.py"])
+def test_trainer_starts_control_server_before_prefetch(rel_path):
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[3] / rel_path).read_text()
+    tree = ast.parse(source)
+    train_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "train")
+
+    calls: dict[tuple[str, str], int] = {}
+    for node in ast.walk(train_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            key = (node.func.value.id, node.func.attr)
+            calls[key] = min(calls.get(key, node.lineno), node.lineno)
+
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "prefetch")]
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "load")]
+
+
 @pytest.mark.parametrize("variable", ["PRIME_RL_ADMIN_TOKEN", "PRIME_RL_ADMIN_TOKEN_SHA256"])
 def test_control_api_requires_the_admin_token(run, monkeypatch, variable):
     monkeypatch.setenv(variable, "secret" if variable == "PRIME_RL_ADMIN_TOKEN" else admin_token_digest("secret"))
