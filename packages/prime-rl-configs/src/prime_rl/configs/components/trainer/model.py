@@ -22,8 +22,8 @@ MODULE_TARGET_SEPARATOR = "@"
 class ActivationCheckpointConfig(BaseConfig):
     """Activation checkpointing: recompute activations in the backward pass instead of keeping them in memory."""
 
-    mode: Literal["full", "selective"] = "full"
-    """Both modes checkpoint whole transformer blocks. ``selective`` additionally retains selected operations."""
+    mode: Literal["full", "selective", "attn"] = "full"
+    """All modes checkpoint whole transformer blocks. ``full`` recomputes the entire block (retaining only correctness-required ops). ``attn`` retains only attention kernel outputs (e.g. ``(out, lse)`` from FlashAttention / sparse MLA) while recomputing Q/K/V projections, MLP/MoE GEMMs, and collectives — skipping the second quadratic attention forward pass at a fraction of ``selective``'s memory. ``selective`` retains ``DEFAULT_SELECTIVE_TARGETS`` (attention, GEMMs, grouped GEMMs, and collectives) or custom ``targets``."""
 
     freq: int = Field(1, ge=1)
     """Apply activation checkpointing to every N layers."""
@@ -42,6 +42,12 @@ class ActivationCheckpointConfig(BaseConfig):
                     "optionally followed by '@<module path pattern>'."
                 )
         return targets
+
+    @model_validator(mode="after")
+    def validate_mode_targets(self):
+        if self.mode == "attn" and self.targets is not None:
+            raise ValueError('model.ac.targets is only supported with model.ac.mode = "selective", not "attn".')
+        return self
 
     token_chunk_size: int | None = Field(None, ge=3)
     """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""

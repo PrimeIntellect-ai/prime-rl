@@ -150,11 +150,21 @@ cp = 2                       # CP degree
 
 | Knob | Memory ↓ | Throughput ↓ |
 |---|---|---|
-| `trainer.model.ac` | large | ~25% |
+| `trainer.model.ac` (`mode = "full"`) | large | ~25% |
+| `trainer.model.ac.mode = "attn"` | large (keeps attn `(out, lse)` only) | medium (skips 2nd attn fwd) |
 | `trainer.model.ac.mode = "selective"` | medium | small | 
 | `trainer.model.ac_offloading` | extra | a bit more |
 
-AC and AC offloading are enabled by default (full mode). Both AC modes retain stateful MoE routing updates that cannot safely replay; full AC recomputes MoE dispatch communication. Selective AC uses the same transformer-block boundaries and additionally retains distributed communication, expensive matrix multiplications, grouped GEMMs, and supported attention kernels:
+AC and AC offloading are enabled by default (full mode). All AC modes retain stateful MoE routing updates that cannot safely replay; full AC recomputes MoE dispatch communication and attention forward passes.
+
+At long context (128k–256k tokens), full AC runs the quadratic attention forward pass twice while default selective AC retains Q/K/V and MLP GEMMs and can OOM. `mode = "attn"` retains only attention kernel outputs (such as `(out, lse)` from FlashAttention or sparse MLA) while recomputing Q/K/V projections, MLP/MoE GEMMs, and collectives:
+
+```toml
+[trainer.model.ac]
+mode = "attn"
+```
+
+Selective AC uses the same transformer-block boundaries and additionally retains distributed communication, expensive matrix multiplications, grouped GEMMs, and supported attention kernels:
 
 ```toml
 [trainer.model.ac]
