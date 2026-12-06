@@ -136,12 +136,8 @@ class Fp8WeightShard(torch.Tensor):
             return out
         return pytree.tree_map_only(Tensor, Fp8WeightShard, out)
 
-    def __tensor_flatten__(self):
-        return ["_tensor"], None
-
-    @staticmethod
-    def __tensor_unflatten__(inner_tensors, metadata, outer_size, outer_stride):
-        return Fp8WeightShard(inner_tensors["_tensor"])
+    # No __tensor_flatten__: compiled optimizer steps then run the shard's updates eagerly instead of tracing it,
+    # which dynamo fails to do for a flattened view of it with dynamic shapes
 
     def _all_gather_inputs(self, mesh_size: int, dtype: torch.dtype) -> tuple[Tensor, ...]:
         key = (self._tensor.data_ptr(), self._tensor.shape)
