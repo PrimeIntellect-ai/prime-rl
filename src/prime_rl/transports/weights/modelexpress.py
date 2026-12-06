@@ -24,6 +24,7 @@ from modelexpress_rl import (
 from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.trainer.models.layers.quantized_weights import unwrap_quantized_shards
 from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
@@ -42,7 +43,7 @@ INSTALLED_MARKER = ".installed"
 def transfer_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     """The state dict to publish. A trainable n-gram table must be split by a chunked conversion, since the trainer
     client gathers each tensor whole. Frozen tables are rejected at config validation."""
-    state_dict = model.state_dict()
+    state_dict = unwrap_quantized_shards(model.state_dict())
     get_chunked_conversion_ops(model, state_dict)
     return state_dict
 

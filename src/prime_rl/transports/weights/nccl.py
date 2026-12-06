@@ -11,6 +11,7 @@ from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
 from prime_rl.configs.blocks.weight_broadcast import NCCLWeightBroadcastConfig
 from prime_rl.trainer.models import PreTrainedModelPrimeRL
+from prime_rl.trainer.models.layers.quantized_weights import unwrap_quantized_shards
 from prime_rl.trainer.utils import get_world
 from prime_rl.trainer.vlm import get_layer_prefix
 from prime_rl.transports.weights.base import WeightReceiver, WeightSender, resolve_weight_broadcast_host
@@ -188,7 +189,7 @@ class NCCLBroadcaster:
     @torch.no_grad()
     def send(self, model: nn.Module) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL."""
-        state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+        state_dict = drop_frozen_ngram_tables(model, unwrap_quantized_shards(model.state_dict()))
         layer_prefix = get_layer_prefix(model)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         chunked_ops = get_chunked_conversion_ops(model, state_dict)

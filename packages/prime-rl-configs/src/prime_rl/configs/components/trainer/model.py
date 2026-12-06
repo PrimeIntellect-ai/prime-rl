@@ -310,14 +310,17 @@ class TrainerModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def quantized_all_gather_shards_dim0(self):
-        if (
-            isinstance(self.quantization, FP8Config)
-            and self.quantization.quantized_all_gather
-            and self.fusions.shard_fused_on_dim1
-        ):
+    def validate_quantized_all_gather(self):
+        dense = getattr(self.quantization, "quantized_all_gather", False)
+        experts = getattr(self.moe.compute, "quantized_all_gather", False)
+        if (dense or experts) and self.lora is not None:
+            raise ValueError("quantized_all_gather does not support model.lora")
+        # Full offload recasts the GPU parameters to their compute dtype, which drops the quantized shards
+        if (dense or experts) and self.offload == "full":
+            raise ValueError('quantized_all_gather does not support model.offload = "full"')
+        if dense and self.fusions.shard_fused_on_dim1:
             raise ValueError(
-                "model.quantization.quantized_all_gather casts whole 128-row blocks of each shard, which "
+                "model.quantization.quantized_all_gather casts whole blocks of each shard's rows, which "
                 "model.fusions.shard_fused_on_dim1 does not give."
             )
         return self

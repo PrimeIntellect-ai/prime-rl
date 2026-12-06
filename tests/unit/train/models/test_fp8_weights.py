@@ -9,12 +9,10 @@ from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from prime_rl.trainer.models.layers import fp8_weights
 from prime_rl.trainer.models.layers.expert_compute import DeepGemmFP8ExpertCompute
 from prime_rl.trainer.models.layers.fp8_linear import Float8BlockwiseLinear
-from prime_rl.trainer.models.layers.fp8_weights import (
-    all_gather_dense_weight_in_fp8,
-    all_gather_expert_weights_in_fp8,
-    clear_fp8_weight_casts,
-)
+from prime_rl.trainer.models.layers.fp8_weights import all_gather_dense_weight_in_fp8, all_gather_expert_weights_in_fp8
 from prime_rl.trainer.models.layers.moe import GroupedExperts
+from prime_rl.trainer.models.layers.quantized_weights import clear_weight_casts
+from prime_rl.utils.weights import gather_weights_parallel
 
 pytestmark = [
     pytest.mark.gpu,
@@ -73,7 +71,7 @@ def init_worker(rank: int, world_size: int, init_file: str):
 
 
 def run_steps(quantized_all_gather: bool, world_size: int, mesh, compiled: bool, steps: int = 2, micro_steps: int = 3):
-    """Outputs and gradients of a few optimizer steps of FSDP-sharded `Block` micro steps."""
+    """Outputs, gradients and transferred weights of a few optimizer steps of FSDP-sharded `Block` micro steps."""
     model = Block(quantized_all_gather, world_size)
     if compiled:
         model.compile()
@@ -88,10 +86,10 @@ def run_steps(quantized_all_gather: bool, world_size: int, mesh, compiled: bool,
             out.float().square().mean().backward()
             outputs.append(out.detach())
         grads.append([p.grad.to_local().clone() for p in model.parameters()])
-        clear_fp8_weight_casts()
+        clear_weight_casts()
         optimizer.step()
         optimizer.zero_grad()
-    return outputs, grads
+    return outputs, grads, gather_weights_parallel(model)
 
 
 def matches_plain_fsdp_worker(rank: int, world_size: int, init_file: str, compiled: bool) -> None:
@@ -103,6 +101,9 @@ def matches_plain_fsdp_worker(rank: int, world_size: int, init_file: str, compil
     for step, (a, b) in enumerate(zip(plain[1], gathered[1])):
         for index, (grad_a, grad_b) in enumerate(zip(a, b)):
             assert torch.equal(bits(grad_a), bits(grad_b)), f"step {step}: gradient {index} differs on rank {rank}"
+    assert plain[2].keys() == gathered[2].keys()
+    for key, weight in gathered[2].items():
+        assert type(weight) is torch.Tensor and torch.equal(bits(plain[2][key]), bits(weight)), f"transferred {key}"
     dist.destroy_process_group()
 
 
@@ -110,12 +111,12 @@ def matches_plain_fsdp_worker(rank: int, world_size: int, init_file: str, compil
 @pytest.mark.parametrize("world_size", WORLD_SIZES)
 def test_fp8_all_gather_matches_the_bf16_all_gather_bitwise(tmp_path, world_size, compiled):
     """Over optimizer steps of several micro steps each, the FP8 all-gather gives the outputs and gradients of the bf16
-    all-gather that each GEMM casts itself, bit for bit."""
+    all-gather that each GEMM casts itself, bit for bit, and weight transfers read the same masters."""
     spawn(matches_plain_fsdp_worker, world_size, tmp_path, compiled)
 
 
 def test_one_cast_per_optimizer_step(tmp_path, monkeypatch):
-    """Every micro step's forward, recompute and backward reuses the shard casts until `clear_fp8_weight_casts`."""
+    """Every micro step's forward, recompute and backward reuses the shard casts until `clear_weight_casts`."""
     casts = []
     cast = fp8_weights.grouped_per_block_cast_to_fp8_triton
     monkeypatch.setattr(

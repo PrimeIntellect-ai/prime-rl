@@ -1022,8 +1022,8 @@ def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
 
 
 def apply_quantized_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 weights in FP8 where ``quantized_all_gather`` is set (`fp8_weights`). Call before
-    ``fully_shard``."""
+    """Make FSDP all-gather the quantized weights as their quantized casts where ``quantized_all_gather`` is set
+    (`quantized_weights`). Call before ``fully_shard``."""
     logger = get_logger()
     quant = config.quantization
     if isinstance(quant, FP8Config) and quant.quantized_all_gather:

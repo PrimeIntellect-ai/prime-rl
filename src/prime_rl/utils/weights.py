@@ -219,9 +219,12 @@ def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat1
     back up rather than failing, so a downcast here shows up as lost mantissa in a
     Sinkhorn normalization rather than as an error.
     """
+    # Deferred: the model packages import this module
+    from prime_rl.trainer.models.layers.quantized_weights import unwrap_quantized_shards
+
     keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
     world = get_world()
-    state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+    state_dict = drop_frozen_ngram_tables(model, unwrap_quantized_shards(model.state_dict()))
     # A trainable n-gram table would be gathered whole on every rank; reject one that no chunked conversion splits.
     get_chunked_conversion_ops(model, state_dict)
     owners = partition_weights(state_dict, world.world_size, dtype)
