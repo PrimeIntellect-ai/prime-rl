@@ -80,8 +80,10 @@ class TrainSource(Reconfigurable):
             env_name, task, group_size = self.reopened.popleft()
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
-            task = next(self.curricula[env_name].sampler)
-            group_size = self.envs_by_name[env_name].config.group_size
+            task, group_size = self.curricula[env_name].sampler.next_with_rollouts(
+                step=step,
+                default_group_size=self.envs_by_name[env_name].config.group_size,
+            )
         group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
         return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)

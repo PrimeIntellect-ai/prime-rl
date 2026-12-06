@@ -413,15 +413,23 @@ class TrainSink(Reconfigurable):
             return
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
+        sampler_cfg = getattr(getattr(env.config, "curriculum", None), "sampler", None)
+        overrides_advantages = bool(getattr(sampler_cfg, "override_advantages", False))
         skipped_outcome: str | None = None
         if survivors and env.algorithm.skip_solved_all_and_none:
             if is_solved_all(survivors):
                 skipped_outcome = "solved all"
             elif is_solved_none(survivors):
                 skipped_outcome = "solved none"
-        if survivors and skipped_outcome is None:
+        if survivors and (skipped_outcome is None or overrides_advantages):
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
+        if (
+            skipped_outcome is not None
+            and overrides_advantages
+            and any((adv := trace_advantage(trace)) is not None and adv != 0.0 for trace in survivors)
+        ):
+            skipped_outcome = None
         if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])
             self._record_group(group, failures, cancellation, env_name, admitted=admitted and skipped_outcome is None)

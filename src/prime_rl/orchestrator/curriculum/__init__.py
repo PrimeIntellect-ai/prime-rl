@@ -2,7 +2,12 @@
 
 from prime_rl.orchestrator.curriculum.base import Curriculum
 from prime_rl.orchestrator.curriculum.gates import AdmissionGate, AdvRangeGate
-from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler, TaskSampler
+from prime_rl.orchestrator.curriculum.samplers import (
+    DifficultyPoolSampler,
+    StandardSampler,
+    TaskSampler,
+    WhittleSampler,
+)
 
 __all__ = [
     "AdmissionGate",
@@ -11,4 +16,5 @@ __all__ = [
     "DifficultyPoolSampler",
     "StandardSampler",
     "TaskSampler",
+    "WhittleSampler",
 ]

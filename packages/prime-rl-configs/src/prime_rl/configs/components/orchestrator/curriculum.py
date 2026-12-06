@@ -57,8 +57,57 @@ class DifficultyPoolSamplerConfig(BaseConfig):
         return self
 
 
+class WhittleSamplerConfig(BaseConfig):
+    """Adaptive per-task rollout allocator backed by a restless solvability and pass-rate belief.
+
+    Tracks per-task solvability probability and decaying Beta pass/fail counts, allocates
+    variable group sizes via a closed-form Whittle priority index, and optionally replaces
+    group advantages with causal prior-anchored pass@K advantages (enabling k = 1 groups on
+    confirmed solvable tasks). Requires a finite taskset."""
+
+    type: Literal["whittle"] = "whittle"
+
+    budget: int = Field(96, ge=2)
+    """Total rollout budget planned per allocation batch."""
+
+    k_min: int = Field(1, ge=1)
+    """Minimum rollouts per group for confirmed tasks (unconfirmed tasks always use >= 2)."""
+
+    k_max: int = Field(32, ge=2)
+    """Maximum rollouts per group for a single task."""
+
+    target_k: int = Field(8, ge=1)
+    """Target K for pass@K priority and advantage weighting."""
+
+    pass1_mix: float = Field(0.15, ge=0.0)
+    """Pass@1 weight mixed with pass@K weighting."""
+
+    wakeup_prob: float = Field(0.015, ge=0.0, le=1.0)
+    """Per-step probability that an unsolvable task becomes solvable."""
+
+    discount: float = Field(0.96, gt=0.0, le=1.0)
+    """Per-step exponential forgetting factor on Beta pass/fail counts."""
+
+    cost_exponent: float = Field(0.0, ge=0.0, le=1.0)
+    """Token-length priority cost exponent (0 disables; 0.5 weights by 1 / sqrt(mean_tokens))."""
+
+    override_advantages: bool = True
+    """Overwrite group advantages with prior-anchored pass@K advantages (required for k_min = 1)."""
+
+    seed: int = 42
+    """Seed of the sampler's random number generator."""
+
+    @model_validator(mode="after")
+    def validate_bounds(self):
+        if self.k_min > self.k_max:
+            raise ValueError("k_min must be less than or equal to k_max")
+        if self.k_min == 1 and not self.override_advantages:
+            raise ValueError("k_min=1 requires override_advantages=True")
+        return self
+
+
 TaskSamplerConfig: TypeAlias = Annotated[
-    StandardSamplerConfig | DifficultyPoolSamplerConfig,
+    StandardSamplerConfig | DifficultyPoolSamplerConfig | WhittleSamplerConfig,
     Field(discriminator="type"),
 ]
 

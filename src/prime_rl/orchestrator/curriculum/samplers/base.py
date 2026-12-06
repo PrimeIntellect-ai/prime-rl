@@ -20,6 +20,10 @@ class TaskSampler(Iterator[vf.Task], ABC):
         """Choose the next task."""
         raise NotImplementedError
 
+    def next_with_rollouts(self, *, step: int, default_group_size: int) -> tuple[vf.Task, int]:
+        """Choose the next task and its rollout count."""
+        return next(self), default_group_size
+
     def find_task(self, key: str) -> vf.Task | None:
         """Return the task with this key, or ``None`` if the sampler cannot find it by key."""
         return None

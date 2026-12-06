@@ -30,9 +30,10 @@ class Curriculum:
             CurriculumConfig,
             DifficultyPoolSamplerConfig,
             StandardSamplerConfig,
+            WhittleSamplerConfig,
         )
         from prime_rl.orchestrator.curriculum.gates import AdvRangeGate
-        from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler
+        from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler, WhittleSampler
 
         if config is None:
             config = CurriculumConfig()
@@ -44,6 +45,8 @@ class Curriculum:
             self.sampler: TaskSampler = StandardSampler(tasks)
         elif isinstance(sampler_config, DifficultyPoolSamplerConfig):
             self.sampler = DifficultyPoolSampler(sampler_config, tasks)
+        elif isinstance(sampler_config, WhittleSamplerConfig):
+            self.sampler = WhittleSampler(sampler_config, tasks)
         else:
             raise TypeError(f"Unsupported task sampler config: {type(sampler_config).__name__}")
 
