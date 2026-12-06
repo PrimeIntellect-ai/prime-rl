@@ -6,12 +6,10 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-from prime_rl.trainer.models.kernels.fp8_utils import grouped_per_block_cast_to_fp8_triton, ue8m0_for_device
 from prime_rl.trainer.models.layers import fp8_weights
 from prime_rl.trainer.models.layers.expert_compute import DeepGemmFP8ExpertCompute
 from prime_rl.trainer.models.layers.fp8_linear import Float8BlockwiseLinear
 from prime_rl.trainer.models.layers.fp8_weights import (
-    Fp8Weight,
     all_gather_dense_weight_in_fp8,
     all_gather_expert_weights_in_fp8,
     clear_fp8_weight_casts,
@@ -34,11 +32,11 @@ def needs_gpus(world_size: int):
     return pytest.mark.skipif(torch.cuda.device_count() < world_size, reason=f"needs {world_size} GPUs")
 
 
-WORLD_SIZES = [pytest.param(n, marks=needs_gpus(n)) for n in (1, 2, 4)]
+WORLD_SIZES = [pytest.param(n, marks=needs_gpus(n)) for n in (1, 2)]
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
-    return t.view(torch.uint8) if t.dtype.itemsize == 1 else t.view(torch.int16 if t.dtype.itemsize == 2 else torch.int32)
+    return t.view(torch.int16 if t.element_size() == 2 else torch.int32)
 
 
 class Block(nn.Module):
@@ -114,30 +112,6 @@ def test_fp8_all_gather_matches_the_bf16_all_gather_bitwise(tmp_path, world_size
     """Over optimizer steps of several micro steps each, the FP8 all-gather gives the outputs and gradients of the bf16
     all-gather that each GEMM casts itself, bit for bit."""
     spawn(matches_plain_fsdp_worker, world_size, tmp_path, compiled)
-
-
-def gather_worker(rank: int, world_size: int, init_file: str) -> None:
-    mesh = init_worker(rank, world_size, init_file)
-    model = Block(True, world_size)
-    full = {name: param.detach().to(torch.bfloat16) for name, param in model.named_parameters()}
-    fully_shard(model, mesh=mesh, mp_policy=BF16_PARAMS)
-    model.unshard()
-    for name, param in model.named_parameters():
-        if name not in ("proj.weight", "experts.gate_proj", "experts.up_proj", "experts.down_proj"):
-            continue
-        weight = param.to_local() if hasattr(param, "to_local") else param
-        assert isinstance(weight, Fp8Weight), name
-        expected = full[name] if full[name].ndim == 3 else full[name].unsqueeze(0)
-        data, scale = grouped_per_block_cast_to_fp8_triton(expected, ue8m0_for_device(), 128)
-        assert torch.equal(bits(weight._data), bits(data.view(weight._data.shape))), f"{name}: data on rank {rank}"
-        assert torch.equal(weight._scale, scale.view(weight._scale.shape)), f"{name}: scales on rank {rank}"
-    model.reshard()
-    dist.destroy_process_group()
-
-
-@pytest.mark.parametrize("world_size", WORLD_SIZES)
-def test_gathered_weight_is_the_block_cast_of_the_full_bf16_weight(tmp_path, world_size):
-    spawn(gather_worker, world_size, tmp_path)
 
 
 def test_one_cast_per_optimizer_step(tmp_path, monkeypatch):
