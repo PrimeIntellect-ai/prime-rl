@@ -340,12 +340,12 @@ def test_grpo_reconfigure_applies_new_length_penalty():
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
     algo = GRPOAlgorithm(GRPOAlgoConfig(), clients=None)
     algo.reconfigure(GRPOAlgoConfig(length_penalty=cfg))
-    group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30])]
+    group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 0.0], completion_lengths=[10, 20, 30])]
 
     asyncio.run(algo.score_group(group))
 
     assert [_scalar(episode) for episode in group] == pytest.approx(
-        _grpo(_make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30]), length_penalty=cfg)
+        _grpo(_make_group(rewards=[1.0, 1.0, 0.0], completion_lengths=[10, 20, 30]), length_penalty=cfg)
     )
 
 
@@ -353,7 +353,7 @@ def test_linear_completion_term_penalizes_longer():
     """With only the completion term, longer completions get a larger penalty and a
     lower advantage; advantages stay zero-mean."""
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    advs = _grpo(_make_group(rewards=[1.0, 1.0, 1.0], completion_lengths=[10, 20, 30]), length_penalty=cfg)
+    advs = _grpo(_make_group(rewards=[0.5, 0.5, 0.5], completion_lengths=[10, 20, 30]), length_penalty=cfg)
     assert advs[0] > advs[1] > advs[2]
     assert sum(advs) == pytest.approx(0.0, abs=1e-6)
 
@@ -363,8 +363,8 @@ def test_linear_context_term_penalizes_more_context():
     equal completion length, more context tokens yields a lower advantage."""
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.0, num_input_tokens_weight=0.25, num_turns_weight=0.0)
     group = [
-        _build_episode(1.0, sampled_lengths=[10], obs_lengths=[]),
-        _build_episode(1.0, sampled_lengths=[10], obs_lengths=[100]),
+        _build_episode(0.5, sampled_lengths=[10], obs_lengths=[]),
+        _build_episode(0.5, sampled_lengths=[10], obs_lengths=[100]),
     ]
     advs = _grpo(group, length_penalty=cfg)
     assert advs[0] > advs[1]
@@ -375,7 +375,7 @@ def test_linear_turns_term_penalizes_more_turns():
     """The turns term penalizes higher turn counts at equal token lengths."""
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.0, num_input_tokens_weight=0.0, num_turns_weight=0.25)
     advs = _grpo(
-        _make_group(rewards=[1.0, 1.0], completion_lengths=[100, 100], num_turns=[1, 4]),
+        _make_group(rewards=[0.5, 0.5], completion_lengths=[100, 100], num_turns=[1, 4]),
         length_penalty=cfg,
     )
     assert advs[0] > advs[1]
@@ -385,7 +385,7 @@ def test_linear_turns_term_penalizes_more_turns():
 @pytest.mark.parametrize("subagent_token_weight", [0.0, 0.7, 1.0])
 @pytest.mark.parametrize("term", ["num_output_tokens_weight", "num_input_tokens_weight", "num_turns_weight"])
 def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, term):
-    episode = _build_episode(1.0, sampled_lengths=[1])
+    episode = _build_episode(0.5, sampled_lengths=[1])
     trace = episode.traces[0]
     trace.nodes.clear()
     trace.calls.clear()
@@ -447,9 +447,9 @@ def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, ter
     )
     setattr(cfg, term, 0.25)
     expected = {"num_output_tokens_weight": expected_output / 290, "num_input_tokens_weight": expected_input / 567}
-    advantage = 0.125 * (1 - expected.get(term, 1.0))
+    advantage = 0.0625 * (1 - expected.get(term, 1.0))
     assert _grpo([episode, unlabelled], length_penalty=cfg) == pytest.approx([advantage, -advantage], abs=1e-6)
-    assert trace.reward == 1.0
+    assert trace.reward == 0.5
     assert trace.num_turns == 7
     assert sum(sum(node.mask) for node in trace.nodes) == 290
 
@@ -458,14 +458,14 @@ def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, ter
         {k: v for k, v in cfg.model_dump().items() if k not in ("type", "subagent_token_weight")}
     )
     assert _grpo([episode, unlabelled], length_penalty=linear) == pytest.approx([0.0, 0.0], abs=1e-6)
-    peer = _build_episode(1.0, sampled_lengths=[10])
+    peer = _build_episode(0.5, sampled_lengths=[10])
     traces = [trace, peer.traces[0]]
     counts = {
         "num_output_tokens_weight": [t.num_output_tokens for t in traces],
         "num_input_tokens_weight": [t.num_total_tokens - t.num_output_tokens for t in traces],
         "num_turns_weight": [t.num_turns for t in traces],
     }[term]
-    penalties = [0.25 * count / max(max(counts), 1) for count in counts]
+    penalties = [0.5 * 0.25 * count / max(max(counts), 1) for count in counts]
     mean_penalty = sum(penalties) / len(penalties)
     assert _grpo([episode, peer], length_penalty=linear) == pytest.approx(
         [mean_penalty - penalty for penalty in penalties], abs=1e-6
@@ -475,7 +475,7 @@ def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, ter
 @pytest.mark.parametrize("penalty_type", [LinearLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig])
 @pytest.mark.parametrize("term", ["num_output_tokens_weight", "num_input_tokens_weight", "num_turns_weight"])
 def test_length_penalty_ignores_discarded_compactions(penalty_type, term):
-    episode = _build_episode(1.0, sampled_lengths=[5])
+    episode = _build_episode(0.5, sampled_lengths=[5])
     trace = episode.traces[0]
     trace.calls[0].usage = vf.Usage(prompt_tokens=10, completion_tokens=5)
     trace.nodes.extend(
@@ -546,9 +546,12 @@ OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, nu
         (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
         # weight * output, whatever the rest of the group
         (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
-        # a group where every rollout failed is not charged
+        # solved-none and solved-all groups are not charged
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
         (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),
+        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 1.0], [1.0, 1.0]),
+        (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 1.0], [1.0, 1.0]),
+        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 1.0], [1.0, 1.0]),
     ],
 )
 def test_grpo_shaped_reward(length_penalty, rewards, expected):
@@ -573,7 +576,10 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
         group = _make_group(rewards, completion_lengths=[10, 40, 25, 5], num_turns=[1, 3, 2, 1])
         traces = [head.traces[0] for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
         shaped = np.array([trace_shaped_reward(trace) for trace in traces])
-        if length_penalty is not None and any(rewards):
+        skipped = length_penalty is None or all(r <= 0.0 for r in rewards) or all(r >= 1.0 for r in rewards)
+        if skipped:
+            assert np.allclose(shaped, rewards)
+        else:
             assert not np.allclose(shaped, rewards)
         weights = np.array([trace.trainable_tokens if length_weighted_baseline else 1 for trace in traces])
         baseline = (weights * shaped).sum() / weights.sum()
