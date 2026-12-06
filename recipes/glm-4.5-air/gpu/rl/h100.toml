@@ -1,0 +1,37 @@
+# H100 80GB 2-node overlay for rl.toml: 1 trainer node with full CPU offload + Sign-SGD, and 1
+# one-node TP8 + EP inference replica serving the bf16 checkpoint. Full offload does not support
+# Muon yet (#4834), and AdamW's two FP32 moments push 1-node host RAM over 1.57 TiB, so this overlay
+# overrides rl.toml's optimizer with Sign-SGD (~800 GiB host RAM).
+# Trainer fit on fake 128k samples (measured on H200, SM90): 1 node, cp 8, ep 8, full offload,
+# Sign-SGD: 5.6-5.7k tok/s (702-712 per GPU), 52.1-52.6 GiB steady peak allocated (58.9 GiB reserved).
+# Math RL smoke test on H200 (SM90) with gpu_memory_utilization = 0.50 (~70.5 GiB budget to simulate
+# H100 80 GB, 3 steps, batch 32): trainer peaked at 54.1-54.9 GiB allocated (63.5-69.7 GiB reserved,
+# incl. 5.6 GiB non-torch, EP imbalance 1.23-1.26), 10.6-12.8k tok/s (1.3-1.6k per GPU), mismatch KL
+# 0.0006-0.0008 without router replay; inference TP8 + EP allocated 41.4 GiB KV cache per GPU with clean
+# NCCL weight broadcasts.
+#
+#   uv run rl @ recipes/glm-4.5-air/rl.toml @ recipes/glm-4.5-air/gpu/rl/h100.toml @ recipes/data/rl/math.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[trainer.model]
+cp = 8
+ep = 8
+offload = "full"
+
+[trainer.model.ac_offloading]
+max_inflight_activations = 1
+
+[trainer.optim]
+type = "sign_sgd"
+lr = 1e-6
+
+# ~25.7 GiB bf16 weights per GPU at TP8 + EP, leaving ~41 GiB/GPU for KV cache on an H100.
+[inference.vllm]
+tensor_parallel_size = 8
+enable_expert_parallel = true
+gpu_memory_utilization = 0.85

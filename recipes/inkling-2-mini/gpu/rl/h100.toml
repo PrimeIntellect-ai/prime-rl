@@ -1,11 +1,11 @@
 # H100 80GB overlay for rl.toml: 1 trainer node and 1 one-node inference replica, bf16 experts on both
 # sides. Activation offloading stays off (rl.toml): compiled flex attention hits the saved-tensor
 # tracker assertion with it. Math RL smoke test on H200 (SM90) with gpu_memory_utilization = 0.50
-# (~70.5 GiB budget to simulate H100 80 GB): trainer peaked at 71.2 GiB allocated (77.8 GiB reserved,
-# including 5.7 GiB non-torch memory, EP imbalance 1.87), 17.1k tok/s (2.1k per GPU), mismatch KL
-# 0.0012 without router replay; inference TP2 x DP4 allocated 43.9 GiB KV cache per GPU (4.1M tokens
-# per node), decoded ~5.1-5.5k tok/s at 128 inflight episodes with <50% KV usage and clean NCCL weight
-# broadcast. On H200 fake 256k samples the same trainer peaked at 59.8 GiB allocated (66.8 GiB on
+# (~70.5 GiB budget to simulate H100 80 GB, 2 steps): trainer peaked at 71.2-71.4 GiB allocated
+# (77.8-80.0 GiB reserved, including 5.7 GiB non-torch memory, EP imbalance 1.84-1.87), 17.1-17.4k
+# tok/s (2.1-2.2k per GPU), mismatch KL 0.0011-0.0012 without router replay; inference TP2 x DP4
+# allocated 43.9 GiB KV cache per GPU (4.1M tokens per node), decoded ~5.1-5.5k tok/s at 128 inflight
+# episodes with <50% KV usage and clean NCCL weight broadcasts. On H200 fake 256k samples the same trainer peaked at 59.8 GiB allocated (66.8 GiB on
 # ScaleSWE).
 #
 #   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h100.toml @ recipes/data/rl/math.toml

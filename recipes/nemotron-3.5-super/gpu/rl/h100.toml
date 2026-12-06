@@ -1,0 +1,40 @@
+# H100 80GB 2-node overlay for rl.toml: 1 trainer node with full CPU offload + Sign-SGD, and 1
+# one-node DEP8 inference replica. AdamW's two FP32 moments exceed 1.57 TiB host RAM on 1 node with
+# full offload, so this overlay overrides rl.toml's AdamW with Sign-SGD (~900 GiB host RAM).
+# Trainer fit on fake 256k samples (measured on H200, SM90): 1 node, cp 8, ep 8, full offload,
+# Sign-SGD: 14.9-15.5k tok/s (1.9k per GPU), 57.7-59.1 GiB steady peak allocated (67.7 GiB reserved).
+# Math RL smoke test on H200 (SM90) with gpu_memory_utilization = 0.50 (~70.5 GiB budget to simulate
+# H100 80 GB, batch 32): trainer peaked at 63.1 GiB allocated (incl. 5.6 GiB non-torch, EP imbalance
+# 1.18), 14.8k tok/s (1.8k per GPU), mismatch KL 0.0040 without router replay; inference DEP8
+# allocated 13.25 GiB KV cache per GPU (404 Mamba cache blocks per rank) and decoded ~10-11k tok/s
+# across the node with clean NCCL weight broadcasts.
+#
+#   uv run rl @ recipes/nemotron-3.5-super/rl.toml @ recipes/nemotron-3.5-super/gpu/rl/h100.toml @ recipes/data/rl/math.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[trainer.model]
+# The Mamba layers split their 8 groups across CP ranks, so cp is at most 8.
+cp = 8
+ep = 8
+offload = "full"
+
+[trainer.optim]
+type = "sign_sgd"
+lr = 1e-6
+
+# One DEP8 replica per node (~28 GiB bf16 weights/GPU). At 80 GB, vLLM fits ~404 Mamba cache blocks
+# per rank, so cap max_num_seqs below that (vLLM's default 1024 fails CUDA graph capture).
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+gpu_memory_utilization = 0.85
+max_num_seqs = 256
+
+# At ~250 inflight episodes under the 80 GB KV cap, KV usage reached ~90-99%; cap at 192 for headroom.
+[orchestrator.concurrency]
+max_inflight = 192
