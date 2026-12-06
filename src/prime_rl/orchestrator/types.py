@@ -137,6 +137,9 @@ class OpenEpisode:
     foreign: frozenset[str] = frozenset()
     """Ids of the restore point's snapshots that another run owns: a point taken in this
     run can still continue a call from a snapshot of the checkpoint it resumed from."""
+    dispatch_id: str | None = None
+    """The run's wire ``request_id`` when the checkpoint was cut: a restore point taken
+    after the cut finds its episode by it. None for an episode not dispatched then."""
 
 
 @dataclass

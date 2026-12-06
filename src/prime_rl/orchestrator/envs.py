@@ -21,6 +21,7 @@ import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -33,7 +34,14 @@ from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSour
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
-from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
+from prime_rl.env.types import (
+    SKIP_CLOSED,
+    SKIP_FINISHED,
+    SKIP_NOT_READY,
+    RecordRequest,
+    RestoreRef,
+    TrainRequest,
+)
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 from prime_rl.utils.logger import format_time, get_logger
@@ -48,6 +56,37 @@ SAVE_REPLY_SECONDS = 600.0
 Restore files with top-k logprobs take minutes to write. A replica that misses this
 budget loses all its restore points, so the budget is generous. It delays a save
 only when a replica hangs."""
+
+CLOSE_SAVE_SECONDS = 10.0
+"""Seconds a replica gets to confirm that it closed a listed save. One that does not may
+still start memory checkpoints, so the save takes none of its restore points."""
+
+
+def missed_category(reason: str) -> str:
+    """Why a run listed in a save has no restore point, as one of the coverage counts of a
+    rollout checkpoint: it finished first, the save closed before its turn, it could not
+    take a memory checkpoint yet when the save closed, or it cannot take one at all."""
+    if reason == SKIP_FINISHED:
+        return "finished"
+    if reason == SKIP_CLOSED:
+        return "deadline"
+    if reason.startswith(SKIP_NOT_READY):
+        return "not_ready"
+    return "unsaveable"
+
+
+@dataclass
+class ListedSave:
+    """A save of listed runs (`Env.start_save`) on each replica of an env."""
+
+    save_id: str
+    timeout: float
+    runs: list[list[str]]
+    """The listed runs each replica holds."""
+    tasks: list[asyncio.Task | None]
+    """Each replica's save, None where it holds no listed run."""
+    unconfirmed: set[int] = field(default_factory=set)
+    """The replicas that did not confirm the close."""
 
 
 async def wait_for_address(path: Path, timeout: float) -> str:
@@ -86,6 +125,12 @@ class Env:
         self._env_clients: list[EnvClient] = []
         self._in_flight: list[int] = []
         """Runs in flight per replica, to route each run to the least loaded one."""
+        self._replica_of: dict[str, int] = {}
+        """The replica each run in flight with a ``request_id`` runs on."""
+        self._listed: ListedSave | None = None
+        self.save_missed: Counter[str] = Counter()
+        """The runs the last listed save took no restore point for, by ``missed_category``,
+        and ``no_reply`` for those of replicas that gave it none."""
         self.orphan_snapshots: list[dict] = []
         self.late_restores: list[RestoreRef] = []
         self.save_skipped: Counter[str] = Counter()
@@ -163,6 +208,8 @@ class Env:
             sampling = sampling.model_copy(update={"cache_salt": cache_salt})
         replica = min(range(len(self.env_clients)), key=self._in_flight.__getitem__)
         self._in_flight[replica] += 1
+        if request_id is not None:
+            self._replica_of[request_id] = replica
         try:
             return await self.env_clients[replica].run(
                 task_data=task_data,
@@ -181,6 +228,8 @@ class Env:
             )
         finally:
             self._in_flight[replica] -= 1
+            if request_id is not None:
+                self._replica_of.pop(request_id, None)
 
     def train_request(self) -> TrainRequest | None:
         """What a train run's worker needs to keep its samples; None for eval."""
@@ -212,6 +261,92 @@ class Env:
             get_logger().warning(
                 f"{len(pending)} of {len(saves)} replicas of {self.name} did not save their running rollouts "
                 f"within {timeout + SAVE_REPLY_SECONDS:.0f}s; those rollouts start over on resume"
+            )
+        return restores
+
+    def start_save(self, directory: str, save_id: str, request_ids: list[str], timeout: float) -> None:
+        """Have each replica take a memory checkpoint of the listed runs it holds, each
+        written as a restore file under ``directory`` (``EnvClient.save`` with
+        ``request_ids``). The replicas save in the background until ``close_save``; each
+        hold ends when the worker assembles its episode's restore point. A listed run that
+        runs on no replica now finished before."""
+        runs: list[list[str]] = [[] for _ in self.env_clients]
+        for request_id in request_ids:
+            if (replica := self._replica_of.get(request_id)) is not None:
+                runs[replica].append(request_id)
+        tasks = [
+            asyncio.create_task(client.save(directory, timeout, save_id, held)) if held else None
+            for client, held in zip(self.env_clients, runs)
+        ]
+        self._listed = ListedSave(save_id=save_id, timeout=timeout, runs=runs, tasks=tasks)
+        self.save_skipped = Counter()
+        self.save_missed = Counter({"finished": len(request_ids) - sum(map(len, runs))})
+
+    @property
+    def save_tasks(self) -> list[asyncio.Task]:
+        """Each replica's answer to the listed save."""
+        return [task for task in self._listed.tasks if task is not None] if self._listed is not None else []
+
+    async def close_save(self) -> None:
+        """Close the listed save on the replicas that did not answer it yet: once this
+        returns, none of them starts a memory checkpoint for it. A replica that does not
+        confirm within ``CLOSE_SAVE_SECONDS`` gives the save no restore points."""
+        listed = self._listed
+        if listed is None:
+            return
+        waiting = [replica for replica, task in enumerate(listed.tasks) if task is not None and not task.done()]
+        results = await asyncio.gather(
+            *(self.env_clients[replica].close_save(listed.save_id, timeout=CLOSE_SAVE_SECONDS) for replica in waiting),
+            return_exceptions=True,
+        )
+        for replica, result in zip(waiting, results):
+            # One that answered meanwhile started no memory checkpoint after its answer.
+            if isinstance(result, BaseException) and not listed.tasks[replica].done():
+                listed.unconfirmed.add(replica)
+                get_logger().warning(
+                    f"Replica {replica} of {self.name} did not confirm that it closed its save ({result!r}); "
+                    f"its {len(listed.runs[replica])} listed rollouts start over on resume"
+                )
+
+    async def finish_save(self) -> dict[str, RestoreRef]:
+        """The restore points of the listed save, by the ``request_id`` of their run, once
+        it is closed or every replica answered. A replica that confirmed the close gets
+        the save's timeout plus ``SAVE_REPLY_SECONDS`` to answer. What it returns later,
+        and what one that did not confirm returns, lands in ``late_restores``."""
+        listed, self._listed = self._listed, None
+        if listed is None:
+            return {}
+        waiting = [
+            task
+            for replica, task in enumerate(listed.tasks)
+            if task is not None and not task.done() and replica not in listed.unconfirmed
+        ]
+        if waiting:
+            await asyncio.wait(waiting, timeout=listed.timeout + SAVE_REPLY_SECONDS)
+        restores: dict[str, RestoreRef] = {}
+        for replica, task in enumerate(listed.tasks):
+            if task is None:
+                continue
+            runs = listed.runs[replica]
+            if replica in listed.unconfirmed or not task.done():
+                self._late_saves.add(task)
+                task.add_done_callback(self._collect_late_save)
+                self.save_missed["no_reply"] += len(runs)
+            elif task.exception() is not None:
+                get_logger().warning(f"Saving the running rollouts of {self.name} failed: {task.exception()!r}")
+                self.save_missed["no_reply"] += len(runs)
+            else:
+                reply = task.result()
+                self.orphan_snapshots.extend(reply.orphans)
+                restores |= reply.restores
+                self.save_skipped.update(reply.skipped)
+                self.save_missed.update(missed_category(reason) for reason in reply.skipped)
+                # A listed run its replica no longer held when it answered finished first.
+                self.save_missed["finished"] += len(runs) - len(reply.restores) - len(reply.skipped)
+        if listed.unconfirmed or any(task is not None and not task.done() for task in listed.tasks):
+            get_logger().warning(
+                f"{self.save_missed['no_reply']} listed rollouts of {self.name} took no restore point: "
+                "their replica did not confirm the close or did not answer in time"
             )
         return restores
 

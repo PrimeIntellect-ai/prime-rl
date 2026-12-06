@@ -4,6 +4,7 @@ and the train rollouts in flight. Layout under ``<output_dir>/checkpoints``::
 
     step_N/orchestrator/progress.pt                 progress, train source, configs; written last
     step_N/orchestrator/rollouts/open_work.pkl      the unshipped episodes and the open groups
+    step_N/orchestrator/rollouts/restores.pkl       the restore points taken after the cut, by run
     step_N/orchestrator/rollouts/<episode id>.restore an in-flight episode's restore point (env workers write it)
     step_N/orchestrator/rollouts/arrays/<blob id>   the training arrays of the unshipped episodes
     rollout_snapshots.json                          the snapshots each step's restore points hold
@@ -44,6 +45,7 @@ from pydantic import BaseModel
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord
+from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
 from prime_rl.orchestrator.train_source import TrainSource
@@ -57,12 +59,13 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
-from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads
+from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads, pin_payloads, unpin_payloads
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
 
 ROLLOUTS_DIR = "rollouts"
 OPEN_WORK_FILE = "open_work.pkl"
+RESTORES_FILE = "restores.pkl"
 RESUMED_DIR = "resumed"
 SNAPSHOTS_FILE = "rollout_snapshots.json"
 PERSISTED_URL = "checkpoint"
@@ -101,11 +104,11 @@ class CheckpointManager:
         (ckpt_path / "progress.pt").unlink(missing_ok=True)
         shutil.rmtree(ckpt_path / ROLLOUTS_DIR, ignore_errors=True)
 
-    def fork_writer(self, state: dict, work: dict, step: int, freeze: bool) -> int:
-        """Write the rollout checkpoint of ``step`` from a forked child and return its
-        pid (``wait_for_writer``). The child holds the process's memory as of the fork,
-        so ``state`` and ``work`` need no copy and the caller goes on changing what
-        they reference.
+    def fork_writer(self, work: dict, step: int, freeze: bool) -> int:
+        """Write the open work of ``step``'s rollout checkpoint from a forked child and
+        return its pid (``wait_for_writer``). The child holds the process's memory as of
+        the fork, so ``work`` needs no copy and the caller goes on changing what it
+        references. The checkpoint is complete once ``complete`` wrote its state.
 
         ``freeze`` keeps the collector off every object alive now until the caller
         unfreezes: a collection in this process would otherwise write to the pages it
@@ -126,15 +129,22 @@ class CheckpointManager:
             code = 1
             try:
                 gc.disable()
-                ckpt_path = self.get_ckpt_path(step)
-                write_open_work(work, ckpt_path / ROLLOUTS_DIR)
-                write_state({**state, "rollouts": True}, ckpt_path)
+                write_open_work(work, self.get_ckpt_path(step) / ROLLOUTS_DIR)
                 code = 0
             except BaseException:
                 traceback.print_exc()
             finally:
                 os._exit(code)
         return pid
+
+    def complete(self, state: dict, restores: dict[str, tuple[RestoreRef, frozenset[str]]], step: int) -> None:
+        """Complete ``step``'s rollout checkpoint, once its writer wrote the open work:
+        write the restore points and their foreign snapshot ids by ``dispatch_id``,
+        then write the progress state."""
+        ckpt_path = self.get_ckpt_path(step)
+        if restores:
+            write_pickle(restores, ckpt_path / ROLLOUTS_DIR / RESTORES_FILE)
+        write_state({**state, "rollouts": True}, ckpt_path)
 
     def read_state(self, step: int, path: Path | None = None) -> dict:
         """``path`` overrides where the checkpoint is read from (an external run's
@@ -194,6 +204,15 @@ class CheckpointManager:
         finally:
             if collecting:
                 gc.enable()
+        if (rollouts / RESTORES_FILE).exists():
+            with open(rollouts / RESTORES_FILE, "rb") as f:
+                restores = OpenWorkUnpickler(f).load()
+            for episode in work["episodes"]:
+                saved = restores.get(episode.dispatch_id)
+                if isinstance(saved, RestoreRef):
+                    episode.restore = saved
+                elif saved is not None:
+                    episode.restore, episode.foreign = saved
         for episode in work["episodes"]:
             episode.owned = episode.owned and owned
             if episode.restore is not None:
@@ -208,6 +227,20 @@ class CheckpointManager:
 
     def gauges(self) -> dict[str, float]:
         return {f"ckpt/rollouts/{name}": value for name, value in self.rollout_stats.items()}
+
+
+def write_pickle(value: Any, path: Path) -> None:
+    """Pickle ``value`` to ``path``; a reader never sees a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(value, f, protocol=5)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def write_state(state: dict, ckpt_path: Path) -> None:
@@ -314,50 +347,47 @@ def payload_refs(work: dict) -> dict[str, set[str]]:
     return refs
 
 
-def batch_refs(work: dict) -> dict[str, set[str]]:
-    """The training arrays of the batch in ``work`` that the trainer has not taken yet.
-    Returns blob ids by the URL that serves them. The trainer frees these arrays once
-    it fetched the batch."""
-    refs: dict[str, set[str]] = defaultdict(set)
-    if work["batch"] is not None:
-        for sample in work["batch"].samples:
-            refs[sample.url].add(sample.id)
-    return refs
+async def pin_arrays(refs: dict[str, set[str]], name: str) -> int:
+    """Pin the training arrays that ``refs`` names on the env workers that keep them,
+    under ``name`` (``pin_payloads``): a delete frees none of them until
+    ``unpin_arrays``. Returns how many were pinned."""
+    urls = sorted(refs)
+    pinned = await asyncio.gather(*(asyncio.to_thread(pin_payloads, url, name, sorted(refs[url])) for url in urls))
+    return sum(map(len, pinned))
 
 
-async def persist_arrays(refs: dict[str, set[str]], rollouts: Path) -> int:
+async def unpin_arrays(refs: dict[str, set[str]], name: str) -> None:
+    await asyncio.gather(*(asyncio.to_thread(unpin_payloads, url, name) for url in sorted(refs)))
+
+
+async def persist_arrays(refs: dict[str, set[str]], rollouts: Path, pin: str | None = None) -> int:
     """Write the training arrays that ``refs`` names to the checkpoint directory
-    ``rollouts``. The env workers write the arrays they keep in memory. The arrays of
-    an earlier checkpoint are linked. Returns how many were written."""
+    ``rollouts``, as the pin ``pin`` keeps them. The env workers write the arrays they
+    keep in memory. The arrays of an earlier checkpoint are linked. Returns how many
+    were written."""
     rollouts.mkdir(parents=True, exist_ok=True)
     urls = sorted(refs)
     written = await asyncio.gather(
-        *(asyncio.to_thread(persist_payloads, url, rollouts / ARRAYS_DIR, sorted(refs[url])) for url in urls)
+        *(asyncio.to_thread(persist_payloads, url, rollouts / ARRAYS_DIR, sorted(refs[url]), pin) for url in urls)
     )
     return sum(map(len, written))
 
 
-async def persist_open_work(work: dict, rollouts: Path, skip: dict[str, set[str]] | None = None) -> tuple[int, int]:
-    """Bring what ``work`` references into ``rollouts``, its checkpoint directory.
-    This covers its training arrays (``persist_arrays``) except those in ``skip``,
-    which were written before. It also covers the restore file of each episode this
-    run resumed and has not dispatched yet. If that file is gone, the episode starts
-    over. Returns how many arrays it needs besides ``skip``, and how many were
-    written."""
-    refs = payload_refs(work)
-    if skip:
-        refs = {url: ids - skip.get(url, set()) for url, ids in refs.items()}
-    written = await persist_arrays(refs, rollouts)
-    for episode in work["episodes"]:
-        if episode.restore is None:
-            continue
+async def carry_restores(work: dict, rollouts: Path) -> None:
+    """Bring the restore file of each episode in ``work`` that this run resumed and has
+    not dispatched yet into ``rollouts``, its checkpoint directory. If that file is
+    gone, the episode starts over."""
+    carried = [episode for episode in work["episodes"] if episode.restore is not None]
+    if carried:
+        # `CheckpointManager.clear` removed the directory, and the arrays are written later.
+        await asyncio.to_thread(rollouts.mkdir, parents=True, exist_ok=True)
+    for episode in carried:
         source = Path(episode.restore.path)
         target = rollouts / source.name
         if await asyncio.to_thread(link_or_copy, source, target):
             episode.restore.path = str(target)
         else:
             episode.restore = None
-    return sum(map(len, refs.values())), written
 
 
 def _dump_episode(episode: EpisodeHead) -> dict:
@@ -412,7 +442,7 @@ def _map_open_work(work: dict, episode: Callable[[Any], Any], sample: Callable[[
 def write_open_work(work: dict, directory: Path) -> None:
     """Write ``work`` (``Orchestrator.open_work``) to ``<directory>/open_work.pkl``.
     Every training array in it points at ``PERSISTED_URL``, also one that
-    ``persist_open_work`` could not write: the env worker that serves it now is gone
+    ``persist_arrays`` could not write: the env worker that serves it now is gone
     when a run resumes. ``work`` itself is left as it is."""
 
     def dump_batch(batch: TrainBatch) -> dict:
@@ -423,16 +453,7 @@ def write_open_work(work: dict, directory: Path) -> None:
         }
 
     dumped = _map_open_work(work, _dump_episode, _dump_sample, dump_batch)
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f"{OPEN_WORK_FILE}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            pickle.dump(dumped, f, protocol=5)
-        os.replace(tmp_name, directory / OPEN_WORK_FILE)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+    write_pickle(dumped, directory / OPEN_WORK_FILE)
 
 
 class OpenWorkUnpickler(pickle.Unpickler):

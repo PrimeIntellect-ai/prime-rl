@@ -31,6 +31,7 @@ from prime_rl.env.types import (
     BaseRequest,
     BaseResponse,
     CancelRequest,
+    CloseSaveRequest,
     DiscardRequest,
     DiscardResponse,
     HealthRequest,
@@ -284,19 +285,40 @@ class EnvClient:
             head._record = EpisodeRecord(json=response.record, index=response.index or {})
         return head
 
-    async def save(self, directory: str, timeout: float | None = None) -> SaveResponse:
-        """Take a memory checkpoint of every rollout running on the pool's workers, each
+    async def save(
+        self,
+        directory: str,
+        timeout: float | None = None,
+        save_id: str | None = None,
+        request_ids: list[str] | None = None,
+    ) -> SaveResponse:
+        """Take a memory checkpoint of rollouts running on the pool's workers, each
         written as a restore file under `directory`. Each rollout gets `timeout` seconds
-        for its memory checkpoint; one that takes longer starts over. The caller owns the snapshots of
-        the restore points it gets back. Each saved rollout then waits at its restore
-        point until `release`: one that finished and shipped meanwhile would be both in a
-        trained batch and in the checkpoint as in flight, and a resume would train on it
-        twice. A save that failed on some workers still returns what the others saved:
-        the caller owns their snapshots either way."""
-        response = await self._request(SaveRequest(dir=directory, timeout=timeout), SaveResponse, check=False)
+        for its memory checkpoint; one that takes longer starts over. The caller owns the
+        snapshots of the restore points it gets back. A save that failed on some workers
+        still returns what the others saved: the caller owns their snapshots either way.
+
+        Without `request_ids`, every running rollout is saved, and each saved one then
+        waits at its restore point until `release`: one that finished and shipped
+        meanwhile would be both in a trained batch and in the checkpoint as in flight,
+        and a resume would train on it twice.
+
+        With `request_ids`, only those episodes are saved. Their rollouts are held until
+        each episode's restore point is assembled, with new captures admitted until
+        `close_save(save_id)`."""
+        response = await self._request(
+            SaveRequest(dir=directory, timeout=timeout, save_id=save_id, request_ids=request_ids),
+            SaveResponse,
+            check=False,
+        )
         if not response.success:
             get_logger().warning(f"Saving the running rollouts failed on some env workers: {response.error}")
         return response
+
+    async def close_save(self, save_id: str, timeout: float | None = None) -> None:
+        """Close the save `save_id` on every worker of the pool: once this returns, none
+        starts another memory checkpoint for it."""
+        await self._request(CloseSaveRequest(save_id=save_id), BaseResponse, timeout=timeout)
 
     async def release(self, timeout: float | None = 30.0) -> None:
         """Let the rollouts the last `save` holds at their restore points go on, once the

@@ -5,6 +5,8 @@ planned, and the store must serve and free the bodies."""
 import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import msgspec
@@ -34,7 +36,9 @@ from prime_rl.transports.payload import (
     materialize_micro_batches,
     payload_host,
     persist_payloads,
+    pin_payloads,
     require_rollout_store,
+    unpin_payloads,
     wait_for_deletes,
 )
 from prime_rl.utils import pathing
@@ -545,6 +549,125 @@ def test_a_rollout_store_persists_the_files_it_holds(tmp_path, monkeypatch):
     assert (directory / "t1-0").read_bytes() == b"arrays"
     # The trainer's marks still reach the store on the same port.
     require_rollout_store(store.url)
+
+
+def test_a_rollout_store_keeps_pinned_files_through_deletes_and_trained_step_cleanups(tmp_path, monkeypatch):
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    writer = StoreWriter(tmp_path / "store", store.url)
+    for key in ("trained", "dropped"):
+        writer.put(key, key.encode())
+    assert sorted(pin_payloads(store.url, "step_2_ab", ["trained", "dropped", "gone"])) == ["dropped", "trained"]
+    # The trainer trains on one and a checkpoint covers its step; the sink drops the other.
+    mark_trained([store.url], [f"{store.url}/trained"], step=3, committed=2)
+    wait_for_deletes()
+    mark_trained([store.url], [], step=4, committed=3)
+    delete_payloads([f"{store.url}/dropped"])
+    wait_for_deletes()
+    assert store.get("trained") is None and store.get("dropped") is None
+
+    directory = tmp_path / "ckpt" / "arrays"
+    assert sorted(persist_payloads(store.url, directory, ["trained", "dropped"], pin="step_2_ab")) == [
+        "dropped",
+        "trained",
+    ]
+    assert (directory / "trained").read_bytes() == b"trained"
+    unpin_payloads(store.url, "step_2_ab")
+    assert persist_payloads(store.url, tmp_path / "next", ["trained"], pin="step_2_ab") == []
+    # A pin name is a plain file name.
+    assert pin_payloads(store.url, "../evil", ["trained"]) == []
+
+
+def test_crediting_a_stored_blob_leaves_its_pinned_and_persisted_files_alone(tmp_path, monkeypatch):
+    """A pin and an earlier checkpoint link the blob's file: a credit writes a new file."""
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    StoreWriter(tmp_path / "store", store.url).put("t1-0", b"cut")
+    earlier = tmp_path / "ckpt_1" / "arrays"
+    assert persist_payloads(store.url, earlier, ["t1-0"]) == ["t1-0"]
+    assert pin_payloads(store.url, "step_2_ab", ["t1-0"]) == ["t1-0"]
+
+    assert store.replace("t1-0", b"credited")
+    assert store.get("t1-0") == b"credited"
+    assert (earlier / "t1-0").read_bytes() == b"cut"
+    directory = tmp_path / "ckpt_2" / "arrays"
+    assert persist_payloads(store.url, directory, ["t1-0"], pin="step_2_ab") == ["t1-0"]
+    assert (directory / "t1-0").read_bytes() == b"cut"
+    # A freed blob stays freed, and leaves no temporary file behind.
+    store.delete("t1-0")
+    assert not store.replace("t1-0", b"again")
+    assert list((tmp_path / "store" / "live").iterdir()) == []
+
+
+def test_a_rollout_store_pins_a_batch_before_a_concurrent_credit(tmp_path, monkeypatch):
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    store.put("first", b"first-cut")
+    store.put("second", b"second-cut")
+    credit_started = Event()
+    credit_finished = Event()
+    link_or_copy = payload.link_or_copy
+
+    def credit():
+        credit_started.set()
+        assert store.replace("second", b"credited")
+        credit_finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def link_while_crediting(source, target):
+            linked = link_or_copy(source, target)
+            if source.name == "first":
+                executor.submit(credit)
+                assert credit_started.wait(2)
+                credit_finished.wait(0.1)
+            return linked
+
+        monkeypatch.setattr(payload, "link_or_copy", link_while_crediting)
+        assert store.pin("cut", ["first", "second"], ttl=60) == ["first", "second"]
+
+    assert credit_finished.is_set()
+    assert (store.pin_dir("cut") / "second").read_bytes() == b"second-cut"
+    assert store.get("second") == b"credited"
+
+
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_persisting_a_pin_does_not_read_a_later_live_blob(tmp_path, monkeypatch, file_backed):
+    monkeypatch.setattr(pathing, "_save_root", str(tmp_path.resolve()))
+    store = RolloutStore(tmp_path / "store", "127.0.0.1") if file_backed else PayloadServer("127.0.0.1")
+    store.put("existing", b"kept")
+    assert store.pin("cut", ["existing", "late"], ttl=60) == ["existing"]
+    store.put("late", b"new")
+    directory = tmp_path / "ckpt" / "arrays"
+    assert store.persist(str(directory), ["existing", "late"], pin="cut") == ["existing"]
+    assert not (directory / "late").exists()
+
+
+def test_a_worker_delete_during_replacement_leaves_the_blob_deleted(tmp_path, monkeypatch):
+    store = RolloutStore(tmp_path / "store", "127.0.0.1")
+    writer = StoreWriter(store.directory, store.url)
+    writer.put("t1-0", b"sample")
+    deleting = Event()
+    deleted = Event()
+    replace = Path.replace
+
+    def delete():
+        deleting.set()
+        writer.delete("t1-0")
+        deleted.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def replace_while_deleting(source, target):
+            executor.submit(delete)
+            assert deleting.wait(2)
+            assert not deleted.wait(0.1)
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", replace_while_deleting)
+        assert store.replace("t1-0", b"scored")
+
+    assert deleted.is_set()
+    assert store.get("t1-0") is None
 
 
 def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):
