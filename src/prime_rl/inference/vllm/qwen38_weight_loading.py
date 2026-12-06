@@ -29,6 +29,7 @@ def patch_qwen38_weight_loading() -> None:
         cpu_offloaded = embedding.weight.device.type == "cpu"
         info = get_layerwise_info(embedding)
         live_weight = None
+        shared_host = False
         if info.kernel_tensors is not None:
             original_parameters, _ = info.kernel_tensors
             original_weight = original_parameters["weight"]
@@ -40,6 +41,7 @@ def patch_qwen38_weight_loading() -> None:
             # processing would overwrite rows written in place, so they keep the buffered path.
             if cpu_offloaded and set(original_parameters) == {"weight"}:
                 live_weight = original_weight
+                shared_host = hasattr(original_weight, "shared_host_file")
         shard_size = (embedding.org_vocab_size + self.split_ngram_parts - 1) // self.split_ngram_parts
         skipped: set[str] = set()
         wrote_in_place = False
@@ -65,8 +67,9 @@ def patch_qwen38_weight_loading() -> None:
                             continue
                         # Preserve symbolic tensor subclasses used to trace ModelExpress transfers.
                         if live_weight is not None and type(weight) is torch.Tensor:
-                            rows = weight.narrow(0, overlap.source_start, overlap.row_count)
-                            live_weight.narrow(0, overlap.destination_start, overlap.row_count).copy_(rows)
+                            if not shared_host or embedding._shared_group.rank_in_group == 0:
+                                rows = weight.narrow(0, overlap.source_start, overlap.row_count)
+                                live_weight.narrow(0, overlap.destination_start, overlap.row_count).copy_(rows)
                             skipped.add("ngram_embedding.weight")
                             wrote_in_place = True
                             continue
@@ -78,6 +81,8 @@ def patch_qwen38_weight_loading() -> None:
 
         loaded = original_load_weights(self, local_weights())
         if wrote_in_place:
+            if shared_host:
+                torch.distributed.barrier(group=embedding._shared_group.cpu_group)
             # Every local row already sits in the live table: finalize puts it back as is.
             info.load_numel_total = 0
         return loaded | skipped

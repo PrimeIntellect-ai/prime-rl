@@ -1,0 +1,47 @@
+# Qwen4-35B-A3B (256-expert MoE, hybrid Gated DeltaNet + sparse attention, PLE n-gram table) RL at
+# 256k context. Model settings only: compose it with a compute overlay from `gpu/rl/` and a data
+# config from `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+
+seq_len = 262144
+
+[slurm]
+
+[model]
+name = "Qwen/Qwen4-35B-A3B"
+
+[tokenizer]
+trust_remote_code = true
+
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+
+[inference]
+enable_fp32_lm_head = true
+enable_fp32_router_logits = true
+
+[inference.vllm]
+max_model_len = 262144
+enable_expert_parallel = true
+all2all_backend = "allgather_reducescatter"
+enable_prefix_caching = true
+mamba_cache_dtype = "float32"
+trust_remote_code = true
+tool_call_parser = "qwen4"
+reasoning_parser = "qwen4"
+
+# vLLM 0.34's strict weight check expects every shard of the fused hyper-connection weight from
+# the checkpoint, including its alignment padding, which no checkpoint holds.
+[inference.vllm.model_loader_extra_config]
+enable_weights_track = false
+
+[inference.vllm.engram_config]
+cpu_offload = true
+
+# Text-only RL: skip the vision encoder.
+[inference.vllm.limit_mm_per_prompt]
+image = 0
+video = 0
