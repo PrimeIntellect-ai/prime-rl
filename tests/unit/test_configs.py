@@ -2926,6 +2926,16 @@ def test_every_engine_runs_behind_a_router_on_the_backend_port():
         InferenceConfig(router=None)
 
 
+@pytest.mark.parametrize(
+    ("host", "worker_url"),
+    [("127.0.0.1", "http://127.0.0.1:8100"), ("::1", "http://[::1]:8100")],
+)
+def test_local_inference_router_worker_url(host, worker_url):
+    router = InferenceConfig(server={"host": host, "port": 8000}).router_config()
+    assert router.host == host
+    assert router.worker_urls == [worker_url]
+
+
 def test_modelexpress_server_reads_its_own_config_not_the_trainers(tmp_path):
     """The server is a component: its builder gives it the broadcast's port, and the trainer's JSON is not its
     config. A SLURM job that uses an external server starts none."""
