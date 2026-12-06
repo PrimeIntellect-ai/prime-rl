@@ -14,6 +14,9 @@ class NGramEmbeddingWeights(ChunkedConvOp):
     runtime_weight: str
     shard_count: int
 
+    def source_shard_keys(self) -> list[str]:
+        return [f"{self.checkpoint_prefix}.shard_{shard_index}.weight" for shard_index in range(self.shard_count)]
+
     def hf_to_prime(self, state_dict: dict[str, Tensor]) -> None:
         first_shard = f"{self.checkpoint_prefix}.shard_0.weight"
         if first_shard not in state_dict:

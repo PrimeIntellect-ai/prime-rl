@@ -1,7 +1,6 @@
 import importlib.metadata
 import importlib.util
 import os
-import shutil
 import sys
 import time
 import types
@@ -73,22 +72,15 @@ from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
-from prime_rl.trainer.world import get_world, wait_for_master
+from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import has_step_dir_name, is_checkpoint_step_dir
-from prime_rl.utils.weights import (
-    load_state_dict,
-    load_state_dict_keys,
-    save_state_dict,
-)
+from prime_rl.utils.weights import load_state_dict_keys
 
 DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
-
-# The one-time HF <-> PrimeRL conversion runs on the master alone and can take hours for large models.
-CONVERSION_TIMEOUT_S = 4 * 3600
 
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
@@ -774,76 +766,45 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    # Dynamically convert between different weight formats if needed.
-    # All ranks read just the key names (cheap) to determine the path independently.
-    # Only master loads the full state dict when conversion is actually needed.
-    source_path = snapshot_path
-    convert_dir = config.conversion_dir or source_path
-    snapshot_keys = dict.fromkeys(load_state_dict_keys(source_path))
-    model_keys = dict.fromkeys(model.state_dict().keys())
-
-    if source_path.name == "prime" and not (source_path / ".prime-v1").is_file():
-        raise RuntimeError(f"PrimeRL conversion cache {source_path} is missing the required .prime-v1 marker")
-
-    snapshot_is_hf = model.is_hf_state_dict(snapshot_keys)
-    snapshot_is_prime = model.is_prime_state_dict(snapshot_keys)
-
-    if snapshot_is_hf and not snapshot_is_prime and model.is_prime_state_dict(model_keys):
-        logger.warning(
-            "Found HF weight format in snapshot state dict and PrimeRL weight format in model state dict. Trying to auto-convert..."
-        )
-        snapshot_path = convert_dir / "prime"
-        if not (snapshot_path / ".prime-v1").is_file() and get_world().is_master:
-            # The marker is written last, so a cache without it is left over from an interrupted conversion
-            if snapshot_path.exists():
-                logger.warning(f"Removing incomplete PrimeRL conversion cache {snapshot_path} and converting again")
-                shutil.rmtree(snapshot_path)
-            logger.debug(
-                f"Converting snapshot state dict to PrimeRL format and saving to {snapshot_path} on master rank. This is a one-time operation."
-            )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_prime(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
-            (snapshot_path / ".prime-v1").touch()
-            del snapshot_state_dict
-
-    elif snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
-        logger.warning(
-            "Found PrimeRL weight format in snapshot state dict and HF weight format in model state dict. Trying to auto-convert..."
-        )
-        snapshot_path = convert_dir / "hf"
-        if not snapshot_path.exists() and get_world().is_master:
-            logger.debug(
-                f"Converting snapshot state dict to HF format and saving to {snapshot_path} on master rank. This is a one-time operation."
-            )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_hf(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
-            del snapshot_state_dict
-
-    # All ranks wait for master rank to finish conversion
-    wait_for_master(f"model_conversion:{config.name}", timeout=CONVERSION_TIMEOUT_S)
-    if snapshot_path.name == "prime" and not (snapshot_path / ".prime-v1").is_file():
-        raise RuntimeError(f"PrimeRL conversion cache {snapshot_path} is missing the required .prime-v1 marker")
-
-    logger.info(f"Loading weights using HF DCP from {snapshot_path}")
-    load_dcp_start_time = time.perf_counter()
-    state_dict = model.state_dict()
-    state_dict = strip_lora_from_state_dict(state_dict)
+    if config.conversion_dir is not None:
+        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
+    model_state_dict = model.state_dict()
+    to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
+    state_dict = strip_lora_from_state_dict(model_state_dict)
     if model.config.tie_word_embeddings:
         # Tied checkpoints ship no lm_head weight: the head loads through the input embedding it shares.
         assert model.lm_head.weight is model.get_input_embeddings().weight, (
             f"{type(model).__name__} sets tie_word_embeddings but its lm_head does not share the input embedding weight"
         )
         state_dict.pop("lm_head.weight")
-    dcp_load(
-        state_dict,
-        storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
-        process_group=get_dcp_group(),
-    )
+
+    load_start_time = time.perf_counter()
+    if to_prime is None:
+        logger.info(f"Loading weights using HF DCP from {snapshot_path}")
+        dcp_load(
+            state_dict,
+            storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
+            process_group=get_dcp_group(),
+        )
+    else:
+        logger.info(
+            f"Loading weights from {snapshot_path}, converting them to the {'PrimeRL' if to_prime else 'HF'} format"
+        )
+        load_converted_state_dict(model, state_dict, snapshot_path, to_prime)
     write_back_loaded_packed_parameters(model, state_dict)
 
-    logger.debug(f"Loaded weights using HF DCP in {format_time(time.perf_counter() - load_dcp_start_time)}")
+    logger.debug(f"Loaded weights in {format_time(time.perf_counter() - load_start_time)}")
+
+
+def snapshot_converts_to_prime(model: nn.Module, snapshot_keys: dict, model_keys: dict) -> bool | None:
+    """Whether the snapshot converts HF -> PrimeRL (True) or PrimeRL -> HF (False), or None when it loads as is."""
+    snapshot_is_hf = model.is_hf_state_dict(snapshot_keys)
+    snapshot_is_prime = model.is_prime_state_dict(snapshot_keys)
+    if snapshot_is_hf and not snapshot_is_prime and model.is_prime_state_dict(model_keys):
+        return True
+    if snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
+        return False
+    return None
 
 
 def reshard_module(model: nn.Module):
