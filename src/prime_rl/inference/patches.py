@@ -13,10 +13,12 @@ def apply_shared_vllm_patches():
     entry-point target silently skips ALL of these patches.
     """
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
+    from prime_rl.inference.vllm.hopper_nvfp4 import patch_hopper_nvfp4
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
 
     patch_gpt_oss_weight_loading()
+    patch_hopper_nvfp4()
     patch_qwen38_weight_loading()
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()
@@ -50,6 +52,7 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
+    monkey_patch_flashinfer_xqa_sub_sequences()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
@@ -555,6 +558,60 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
 
     get_dtype_for_flashinfer._prime_rl_maps_fp8_ds_mla = True
     FlashInferBackend.get_dtype_for_flashinfer = staticmethod(get_dtype_for_flashinfer)
+
+
+XQA_SUB_SEQUENCES = 16
+
+
+def monkey_patch_flashinfer_xqa_sub_sequences():
+    """Split each sequence over at least ``XQA_SUB_SEQUENCES`` CTAs in FlashInfer's sm90 FP8-KV XQA decode.
+
+    Its launcher splits a sequence into max(1, round(sm_count * 3 // (batch * kv_heads) * 0.25)) sub-sequences: one
+    from 34 sequences on an H100/H200 with 2 KV heads, so each (sequence, KV head) runs on one CTA and the longest
+    context sets the decode time. The launcher takes the SM count from the call, so this passes the count that yields
+    the split (still capped at one tile of ``max_seq_len`` per sub-sequence), as long as the per-sub-sequence partials
+    fit the workspace. Splitting only changes where the softmax is merged.
+    """
+    from functools import wraps
+
+    import flashinfer.decode
+
+    original = flashinfer.decode.xqa
+    if getattr(original, "_prime_rl_sub_sequences", False):
+        return
+
+    @wraps(original)
+    def xqa(
+        q, k_cache, v_cache, page_table, seq_lens, output, workspace_buffer, semaphores, num_kv_heads, *args, **kwargs
+    ):
+        sm90_fp8 = (
+            k_cache.dtype == torch.float8_e4m3fn
+            and q.shape[-1] <= 256
+            and torch.cuda.get_device_capability(q.device)[0] == 9
+        )
+        if sm90_fp8 and kwargs.get("q_seq_len", 1) == 1 and kwargs.get("sm_count") is not None:
+            batch, num_q_heads, head_dim = q.shape[0], q.shape[-2], q.shape[-1]
+            # per (sub-sequence, KV head): the group's partial outputs plus their running max and sum
+            partial_bytes = num_q_heads // num_kv_heads * (head_dim * q.element_size() + 8)
+            fits = workspace_buffer.numel() * workspace_buffer.element_size() // partial_bytes - 1
+            sub = min(XQA_SUB_SEQUENCES, fits // (batch * num_kv_heads))
+            kwargs["sm_count"] = max(kwargs["sm_count"], math.ceil(4 * sub * batch * num_kv_heads / 3))
+        return original(
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            seq_lens,
+            output,
+            workspace_buffer,
+            semaphores,
+            num_kv_heads,
+            *args,
+            **kwargs,
+        )
+
+    xqa._prime_rl_sub_sequences = True
+    flashinfer.decode.xqa = xqa
 
 
 def monkey_patch_flashinfer_autotune_cache_per_environment():
