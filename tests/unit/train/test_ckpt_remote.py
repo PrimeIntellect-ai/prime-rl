@@ -75,6 +75,7 @@ def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: TrainerC
     manager.close()
 
     assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), resumed_model.state_dict().values()))
+    assert not list((tmp_path / "fresh").glob("**/*.distcp"))
 
 
 def test_flush_commits_remote_before_returning(
@@ -163,3 +164,51 @@ def test_rl_resume_rejects_trainer_only_remote_ahead_and_resolves_complete_pair(
 
     obstore.put(remote, "step_3/orchestrator/progress.pt", b"ok")
     assert resolve_remote_rl_resume(config, fresh_ckpt_dir) == 3
+
+
+def test_resumes_from_external_remote_dir_streams_without_local_staging(
+    tmp_path: Path, config: TrainerCheckpointConfig, remote_dir: Path
+) -> None:
+    import io
+
+    import obstore
+    from obstore.store import from_url
+
+    parent_model, parent_optimizer = make_trained(seed=0)
+    parent_manager = make_manager(tmp_path / "parent", config)
+    parent_manager.save(3, parent_model, [parent_optimizer], Progress(step=3))
+    parent_manager.close()
+
+    # Upload a synthetic dataloader rank_0.pt to verify in-memory sidecar reads.
+    dl_buf = io.BytesIO()
+    torch.save({"_snapshot": {"_worker_snapshots": {"0": {"dataset_state": {"dataset": {"step": 3}}}}}}, dl_buf)
+    obstore.put(from_url(config.remote.dir), "step_3/trainer/dataloader/rank_0.pt", dl_buf.getvalue())
+
+    # Even if the forked run already has a different local step_3 on disk, external resume.dir must win.
+    child_remote = tmp_path / "child_remote"
+    child_remote.mkdir()
+    child_cfg = TrainerCheckpointConfig(remote=RemoteCheckpointConfig(dir=f"file://{child_remote}"))
+    stale_model, stale_opt = make_trained(seed=99)
+    stale_mgr = make_manager(tmp_path / "child", TrainerCheckpointConfig())
+    stale_mgr.save(3, stale_model, [stale_opt], Progress(step=3))
+    stale_mgr.close()
+
+    resume_url = f"file://{remote_dir}/step_3"
+    child_manager = make_manager(tmp_path / "child", child_cfg, ResumeConfig(dir=resume_url))
+    child_manager.prefetch_remote_dir(resume_url)
+
+    assert child_manager.load_saved_data_state(3) == {"step": 3}
+    reader_fn = child_manager.dataloader_state_reader(3)
+    assert reader_fn(0)["_snapshot"]["_worker_snapshots"]["0"]["dataset_state"]["dataset"] == {"step": 3}
+    assert reader_fn(1) is None
+
+    resumed_model, resumed_opt = make_trained(seed=1)
+    progress = Progress()
+    child_manager.load(3, resumed_model, [resumed_opt], progress)
+    child_manager.close()
+
+    assert progress.step == 3
+    assert all(
+        torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), resumed_model.state_dict().values())
+    )
+    assert not (tmp_path / "child" / "checkpoints" / "resumed_from").exists()

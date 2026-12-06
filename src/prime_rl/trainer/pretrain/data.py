@@ -672,11 +672,16 @@ def warn_if_no_document_separator(shards: TokenShards, tokenizer: PreTrainedToke
         )
 
 
+def saved_data_state_from_loader_state(state: dict) -> dict:
+    """Extract the dataset cursor and plan from a loaded dataloader state dict."""
+    workers = state["_snapshot"]["_worker_snapshots"]
+    return next(iter(workers.values()))["dataset_state"]["dataset"]
+
+
 def saved_data_state(directory: Path) -> dict:
     """The data state in a checkpoint's dataloader files in ``directory``: at a step boundary, every worker of every
     rank saves the same cursor and plan, so the first worker's of rank 0."""
-    workers = torch.load(directory / "rank_0.pt", weights_only=True)["_snapshot"]["_worker_snapshots"]
-    return next(iter(workers.values()))["dataset_state"]["dataset"]
+    return saved_data_state_from_loader_state(torch.load(directory / "rank_0.pt", weights_only=True))
 
 
 def setup_token_dataset(
