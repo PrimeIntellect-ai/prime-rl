@@ -1021,12 +1021,12 @@ def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
-def apply_fp8_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 weights in FP8 where ``fp8_all_gather`` is set (`fp8_weights`). Call before
+def apply_quantized_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
+    """Make FSDP all-gather the FP8 weights in FP8 where ``quantized_all_gather`` is set (`fp8_weights`). Call before
     ``fully_shard``."""
     logger = get_logger()
     quant = config.quantization
-    if isinstance(quant, FP8Config) and quant.fp8_all_gather:
+    if isinstance(quant, FP8Config) and quant.quantized_all_gather:
         shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
         # Fused projections leave their source linears in place with no weight
         linears = [
@@ -1037,7 +1037,7 @@ def apply_fp8_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_
             f"FSDP all-gathers {gathered}/{len(linears)} FP8 linear weights in FP8 (the others' rows do not split into "
             f"whole 128-row blocks over {shard_size} FSDP ranks)"
         )
-    if isinstance(config.moe.compute, DeepGemmFP8MoEComputeConfig) and config.moe.compute.fp8_all_gather:
+    if isinstance(config.moe.compute, DeepGemmFP8MoEComputeConfig) and config.moe.compute.quantized_all_gather:
         shard_size = parallel_dims.get_mesh("dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp").size()
         experts = [
             module
@@ -1187,7 +1187,7 @@ def setup_model(
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
-    apply_fp8_all_gather(model, config, parallel_dims)
+    apply_quantized_all_gather(model, config, parallel_dims)
 
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:

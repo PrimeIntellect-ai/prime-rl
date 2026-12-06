@@ -141,7 +141,7 @@ class FP8Config(BaseConfig):
     extra_ignore_patterns: list[str] = []
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
-    fp8_all_gather: bool = False
+    quantized_all_gather: bool = False
     """FSDP all-gathers the FP8 linears' weights as their 128 x 128-block FP8 casts instead of in bf16: half the
     all-gather bytes, and one weight cast per optimizer step instead of one per GEMM call. Each rank casts its shard on
     the step's first all-gather and keeps the cast until the optimizer step (one byte per shard element). The cast
@@ -310,14 +310,14 @@ class TrainerModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def fp8_all_gather_shards_dim0(self):
+    def quantized_all_gather_shards_dim0(self):
         if (
             isinstance(self.quantization, FP8Config)
-            and self.quantization.fp8_all_gather
+            and self.quantization.quantized_all_gather
             and self.fusions.shard_fused_on_dim1
         ):
             raise ValueError(
-                "model.quantization.fp8_all_gather casts whole 128-row blocks of each shard, which "
+                "model.quantization.quantized_all_gather casts whole 128-row blocks of each shard, which "
                 "model.fusions.shard_fused_on_dim1 does not give."
             )
         return self

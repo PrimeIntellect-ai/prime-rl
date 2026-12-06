@@ -50,7 +50,7 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
 
     type: Literal["deepgemm_fp8"] = "deepgemm_fp8"
 
-    fp8_all_gather: bool = False
+    quantized_all_gather: bool = False
     """FSDP all-gathers the routed experts' weights as their 128 x 128-block FP8 casts instead of in bf16: half the
     all-gather bytes, and one weight cast per optimizer step instead of one per GEMM call. Each rank casts its experts
     on the step's first all-gather and keeps the cast until the optimizer step (one byte per shard element). The cast

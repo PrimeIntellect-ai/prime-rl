@@ -42,7 +42,7 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 class Block(nn.Module):
     """An FP8 linear feeding FP8 routed experts, with one token group per expert."""
 
-    def __init__(self, fp8_all_gather: bool, world_size: int):
+    def __init__(self, quantized_all_gather: bool, world_size: int):
         super().__init__()
         torch.manual_seed(0)
         linear = nn.Linear(DIM, DIM * world_size, bias=False, device="cuda", dtype=torch.float32)
@@ -52,7 +52,7 @@ class Block(nn.Module):
         self.down = nn.Linear(DIM * world_size, DIM, bias=False, device="cuda", dtype=torch.float32)
         self.experts = GroupedExperts(DIM, HIDDEN, EXPERTS, compute=DeepGemmFP8ExpertCompute()).cuda()
         self.experts.init_weights(0.05)
-        if fp8_all_gather:
+        if quantized_all_gather:
             assert all_gather_dense_weight_in_fp8(self.proj, world_size)
             all_gather_expert_weights_in_fp8(self.experts, world_size)
 
@@ -72,9 +72,9 @@ def init_worker(rank: int, world_size: int, init_file: str):
     return init_device_mesh("cuda", (world_size,))
 
 
-def run_steps(fp8_all_gather: bool, world_size: int, mesh, compiled: bool, steps: int = 2, micro_steps: int = 3):
+def run_steps(quantized_all_gather: bool, world_size: int, mesh, compiled: bool, steps: int = 2, micro_steps: int = 3):
     """Outputs and gradients of a few optimizer steps of FSDP-sharded `Block` micro steps."""
-    model = Block(fp8_all_gather, world_size)
+    model = Block(quantized_all_gather, world_size)
     if compiled:
         model.compile()
     fully_shard(model, mesh=mesh, mp_policy=BF16_PARAMS)

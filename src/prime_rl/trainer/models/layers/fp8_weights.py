@@ -219,7 +219,7 @@ def all_gather_expert_weights_in_fp8(experts: nn.Module, shard_size: int) -> Non
         local_experts = param.to_local().shape[0] if isinstance(param, DTensor) else param.shape[0]
         if local_experts % shard_size:
             raise ValueError(
-                f"model.moe.compute.fp8_all_gather needs the {local_experts} experts of each rank to split evenly over "
+                f"model.moe.compute.quantized_all_gather needs the {local_experts} experts of each rank to split evenly over "
                 f"the {shard_size} FSDP ranks that shard them"
             )
         experts.register_parameter(name, _wrap(param))
