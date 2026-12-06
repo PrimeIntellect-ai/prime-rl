@@ -18,6 +18,7 @@ from prime_rl.utils.logger import get_logger
 POLL_INTERVAL = 5.0
 FETCH_TIMEOUT = 5.0
 METRIC_PREFIX = "vllm:"
+FREIGHT_PREFIX = "freight_"
 CACHE_CONFIG_FAMILY = "vllm:cache_config_info"
 PD_ROLES = {"prefill", "decode"}
 QUANTILES = {"p50": 0.5, "p90": 0.9, "p99": 0.99}
@@ -98,10 +99,12 @@ class EngineSample:
 
 
 def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
-    """Parse a vLLM Prometheus exposition into one snapshot per engine label."""
+    """Parse a vLLM or Freight Prometheus exposition into one snapshot per engine label."""
     engines: dict[str, EngineSnapshot] = {}
     for family in text_string_to_metric_families(text):
-        if not family.name.startswith(METRIC_PREFIX) or family.type not in ("counter", "gauge", "histogram"):
+        is_vllm = family.name.startswith(METRIC_PREFIX)
+        is_freight = family.name.startswith(FREIGHT_PREFIX)
+        if not (is_vllm or is_freight) or family.type not in ("counter", "gauge", "histogram"):
             continue
         for sample in family.samples:
             if sample.name.endswith("_created") or not math.isfinite(sample.value):
@@ -110,7 +113,7 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
             if family.name == CACHE_CONFIG_FAMILY:
                 engine.cache_config.update(sample.labels)
                 continue
-            name = sample.name.removeprefix(METRIC_PREFIX)
+            name = sample.name.removeprefix(METRIC_PREFIX) if is_vllm else sample.name
             # Keep the queue-reason breakdown instead of summing it away — the
             # concurrency controller keys on capacity-queued requests
             if name == "num_requests_waiting_by_reason":
@@ -120,7 +123,9 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
             elif family.type == "counter":
                 engine.counters[name] = engine.counters.get(name, 0.0) + sample.value
             else:
-                histogram = engine.histograms.setdefault(family.name.removeprefix(METRIC_PREFIX), HistogramSnapshot())
+                histogram = engine.histograms.setdefault(
+                    family.name.removeprefix(METRIC_PREFIX) if is_vllm else family.name, HistogramSnapshot()
+                )
                 if sample.name.endswith("_sum"):
                     histogram.sum += sample.value
                 elif sample.name.endswith("_count"):
@@ -425,6 +430,8 @@ class InferenceMetricsCollector:
             kv_capacity_tokens = int(num_gpu_blocks) * int(block_size)
 
         previous = self.previous.get(sample.key)
+        raw_target = sample.snapshot.gauges.get("freight_target_concurrency")
+        target_concurrency = int(raw_target) if raw_target is not None and raw_target >= 0 else None
         return EngineLoadSample(
             engine_id=sample.engine_id,
             role=sample.endpoint.role,
@@ -434,6 +441,7 @@ class InferenceMetricsCollector:
             finished_delta=counter_delta(sample, previous, ("request_success", "request_success_total")),
             generation_tokens_delta=counter_delta(sample, previous, ("generation_tokens", "generation_tokens_total")),
             latency_delta=histogram_sum_delta(sample, previous, "e2e_request_latency_seconds"),
+            target_concurrency=target_concurrency,
         )
 
     def build_metrics(self, samples: list[EngineSample]) -> dict[str, float]:

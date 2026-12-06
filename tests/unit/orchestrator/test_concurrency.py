@@ -429,3 +429,70 @@ def test_rollouts_that_never_ship_do_not_feed_the_trainer():
     shipped = lambda: setattr(capacity, "rollouts_shipped", (ctl.finished or 0) // 2)
     run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=shipped)
     assert min(pool.limits) >= 100
+
+
+def test_engine_target_follows_freight_elastic_scaling_and_clamps_to_band():
+    ctl = ConcurrencyController(ConcurrencyConfig(min_inflight=16, max_inflight=300), fallback_cost=1)
+    pool = Pool(16)
+    ctl.bind(set_limit=pool.limits.append, get_inflight=lambda: pool.inflight)
+
+    # First poll from Freight immediately adopts advertised target_concurrency (no slow blind climb).
+    ctl.observe([EngineLoadSample("e0", None, 1_000_000, 32_768, waiting=0, target_concurrency=120)])
+    assert ctl.max_inflight == 120
+    assert not ctl.climbing
+    assert ctl.gauges()["concurrency/engine_target"] == 120.0
+
+    # Elastic Slice attach doubles Freight target -> prime-rl reacts in one poll.
+    ctl.observe([EngineLoadSample("e0", None, 2_000_000, 32_768, waiting=0, target_concurrency=240)])
+    assert ctl.max_inflight == 240
+
+    # Clamped by configured max_inflight (sandbox budget).
+    ctl.observe([EngineLoadSample("e0", None, 4_000_000, 32_768, waiting=0, target_concurrency=500)])
+    assert ctl.max_inflight == 300
+
+    # AIMD backoff on Freight immediately trims cap.
+    ctl.observe([EngineLoadSample("e0", None, 2_000_000, 32_768, waiting=0, target_concurrency=180)])
+    assert ctl.max_inflight == 180
+
+    # Manual target still overrides engine_target; clearing it immediately restores engine_target.
+    ctl.set_target(64)
+    ctl.observe([EngineLoadSample("e0", None, 2_000_000, 32_768, waiting=0, target_concurrency=240)])
+    assert ctl.max_inflight == 64
+    ctl.set_target(None)
+    assert ctl.max_inflight == 240
+
+    # Fleet draining to 0 updates the engine target cleanly and clamps to min_inflight (no stale cap).
+    ctl.observe([EngineLoadSample("e0", None, 0, 32_768, waiting=0, target_concurrency=0)])
+    assert ctl.engine_target == 0
+    assert ctl.max_inflight == 16
+
+
+def test_engine_target_still_throttles_for_trainer_demand_and_recovers_on_starvation():
+    # Trainer eats 0.24 rollouts/s; Freight can hold 200 sessions, but 200 sessions produce 0.8 rollouts/s -> fed.
+    capacity = trainer(0.24)
+    ctl = ConcurrencyController(ConcurrencyConfig(min_inflight=16, max_inflight=300), fallback_cost=1)
+    pool = Pool(200)
+    ctl.bind(
+        set_limit=pool.limits.append,
+        get_inflight=lambda: pool.inflight,
+        get_train_finished=lambda: int(pool.finished),
+        trainer=capacity,
+    )
+
+    for _ in range(DROP_WINDOW_POLLS + 2):
+        pool.finished += 0.8 * POLL_SECONDS
+        capacity.rollouts_shipped = int(pool.finished)
+        ctl.observe([EngineLoadSample("e0", None, 2_000_000, 32_768, waiting=0, target_concurrency=200)])
+        pool.inflight = ctl.max_inflight
+
+    # Trainer demand cap must throttle below Freight's 200 supply ceiling to minimize staleness.
+    assert ctl.max_inflight < 200
+    assert ctl.trainer_cap is not None and ctl.trainer_cap < 200
+    assert ctl.fed_cut
+
+    # If the trainer then waits >= TRAINER_STARVED for a batch, trainer_shipped lifts the cap back up.
+    cut_cap = ctl.max_inflight
+    capacity.shipped(24, requested_at=430.0, now=500.0)
+    ctl.trainer_shipped()
+    assert ctl.max_inflight > cut_cap
+    assert ctl.max_inflight <= 200

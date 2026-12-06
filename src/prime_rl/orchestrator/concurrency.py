@@ -163,6 +163,8 @@ class EngineLoadSample:
     generation_tokens_delta: int = 0
     # Summed end-to-end latency (arrival at the engine to finish) of the requests in ``finished_delta``
     latency_delta: float = 0.0
+    # Optional supply-side target concurrency advertised natively by the inference engine (e.g. Freight)
+    target_concurrency: int | None = None
 
 
 @dataclass(frozen=True)
@@ -344,6 +346,9 @@ class ConcurrencyController(Reconfigurable):
         self.target: int | None = None
         self.engine_max_len: int | None = None
         self.capacity_by_engine: dict[str, int] = {}
+        # Supply-side target concurrency advertised by engines that own their own KV/compute admission (e.g. Freight)
+        self.engine_target_by_engine: dict[str, int] = {}
+        self.trainer_cap: float | None = None
 
         self.turnover = 0.0
         self.pending_turnover = 0.0
@@ -471,6 +476,8 @@ class ConcurrencyController(Reconfigurable):
             # The running set lives on decode (or colocated) engines; prefill engines only pass it through
             if sample.kv_capacity_tokens and sample.role != "prefill":
                 self.capacity_by_engine[sample.engine_id] = sample.kv_capacity_tokens
+            if sample.target_concurrency is not None and sample.role != "prefill":
+                self.engine_target_by_engine[sample.engine_id] = sample.target_concurrency
             if sample.max_model_len:
                 self.engine_max_len = max(self.engine_max_len or 0, sample.max_model_len)
 
@@ -504,6 +511,10 @@ class ConcurrencyController(Reconfigurable):
         if self.target is not None:
             return
 
+        if self.engine_target is not None:
+            self.observe_engine_target(inflight)
+            return
+
         # Without a configured start, the first capacity observation derives the pessimistic starting cap
         if not self.bootstrapped and self.capacity is not None:
             self.bootstrapped = True
@@ -522,6 +533,40 @@ class ConcurrencyController(Reconfigurable):
         else:
             self.measure(poll)
 
+    def observe_engine_target(self, inflight: int) -> None:
+        """Engine-guided mode (e.g. Freight): follow the engine's advertised supply ceiling directly while still
+        enforcing trainer demand throttling (preventing staleness) and the configured [min_inflight, max_inflight]
+        sandbox band: ``max_inflight = clamp(min(C_engine, C_trainer), min_inflight, max_inflight)``."""
+        if self.engine_target is None:
+            return
+        supply = float(self.engine_target)
+        self.bootstrapped = True
+        self.climbing = False
+
+        if self.window.timed:
+            surplus = self.surplus(self.window)
+            if surplus is not None and surplus >= 1.0 and inflight > 0:
+                cut = max(float(self.floor or 0), inflight / min(surplus, STEP_MAX**0.7))
+                self.trainer_cap = min(self.trainer_cap, cut) if self.trainer_cap is not None else cut
+                self.fed_cut = True
+            elif surplus is not None and surplus < 0.9 and self.trainer_cap is not None:
+                lifted = self.trainer_cap * STEP_MAX**0.7
+                self.trainer_cap = lifted if lifted < supply else None
+                if self.trainer_cap is None:
+                    self.fed_cut = False
+            self.window = Window(start_turnover=self.turnover)
+
+        desired = min(supply, self.trainer_cap) if self.trainer_cap is not None else supply
+        self.cap = self.clamp(desired)
+        new_limit = int(self.cap)
+        if new_limit != self.max_inflight:
+            reason = (
+                f"trainer demand cap (engine target {int(supply)})"
+                if self.trainer_cap is not None and self.trainer_cap < supply
+                else f"engine target concurrency ({int(supply)})"
+            )
+            self.apply_limit(new_limit, reason=reason)
+
     def trainer_shipped(self) -> None:
         """The trainer took a batch. One that waited ``TRAINER_STARVED`` of its step for it after a cut its capacity
         allowed takes the cut back."""
@@ -530,6 +575,13 @@ class ConcurrencyController(Reconfigurable):
         self.fed_cut = False
         self.floor = self.max_inflight
         cap = self.max_inflight * STEP_MAX**0.7
+        if self.engine_target is not None:
+            supply = float(self.engine_target)
+            self.trainer_cap = cap if cap < supply else None
+            self.cap = self.clamp(min(supply, cap))
+            self.apply_limit(int(self.cap), reason=f"trainer waited {self.trainer.waited:.0%} of a step")
+            self.window = Window(start_turnover=self.turnover)
+            return
         if self.ceiling is not None and cap > self.ceiling:
             # Up to a throughput drop's cap; already past it, by the smallest step, as every step up: never down
             cap = self.ceiling if self.max_inflight < self.ceiling else self.max_inflight * STEP_MIN
@@ -558,7 +610,7 @@ class ConcurrencyController(Reconfigurable):
         """Pin the cap at ``target``, outside the configured band too, or hand it back to the adaptive loop with
         None. A lower cap cancels nothing: admission waits for the pool to drain below it."""
         self.target = target
-        self.cap = float(target) if target is not None else self.clamp(self.cap)
+        self.cap = float(target) if target is not None else self.clamp(self.effective_cap())
         self.apply_limit(int(self.cap), reason="manual target" if target is not None else "adaptive")
         self.restart_steps()
 
@@ -567,9 +619,15 @@ class ConcurrencyController(Reconfigurable):
         ``initial_inflight`` only seeds the startup cap, so a new value changes nothing."""
         self.config = update.config.concurrency
         if self.target is None:
-            self.cap = self.clamp(self.cap)
+            self.cap = self.clamp(self.effective_cap())
             self.apply_limit(int(self.cap), reason="config update")
             self.restart_steps()
+
+    def effective_cap(self) -> float:
+        if self.engine_target is None:
+            return self.cap
+        supply = float(self.engine_target)
+        return min(supply, self.trainer_cap) if self.trainer_cap is not None else supply
 
     # ── climb ────────────────────────────────────────────────────────────────
 
@@ -908,6 +966,13 @@ class ConcurrencyController(Reconfigurable):
         """Total KV tokens across decode engines; None until the first poll."""
         return sum(self.capacity_by_engine.values()) or None
 
+    @property
+    def engine_target(self) -> int | None:
+        """Summed supply-side target concurrency advertised by engines (e.g. Freight); None for vLLM."""
+        if not self.engine_target_by_engine:
+            return None
+        return sum(self.engine_target_by_engine.values())
+
     # ── observability ────────────────────────────────────────────────────────
 
     def gauges(self) -> dict[str, float]:
@@ -921,6 +986,10 @@ class ConcurrencyController(Reconfigurable):
             "concurrency/paused": float(self.paused),
             "concurrency/call_turnover": self.call_turnover,
         }
+        if self.engine_target is not None:
+            gauges["concurrency/engine_target"] = float(self.engine_target)
+        if self.trainer_cap is not None:
+            gauges["concurrency/trainer_cap"] = self.trainer_cap
         if self.projection.maturity is not None:
             gauges["concurrency/maturity"] = self.projection.maturity
             gauges["concurrency/steady_context"] = self.projection.steady_context

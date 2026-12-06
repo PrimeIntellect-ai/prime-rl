@@ -7,6 +7,7 @@ from prime_rl.orchestrator.inference_metrics import (
     InferenceMetricsCollector,
     TimedSnapshot,
     engine_values,
+    parse_prometheus_text,
     ratio_deltas,
 )
 
@@ -50,3 +51,33 @@ def test_speculative_zero_acceptance_includes_bonus_token():
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))
     assert engine_values(sample, previous)["spec_decode_acceptance_length"] == 1.0
+
+
+def test_parse_freight_metrics_extracts_target_concurrency_without_affecting_vllm():
+    freight_text = """
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 12
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="m"} 3
+# TYPE vllm:cache_config_info gauge
+vllm:cache_config_info{kv_cache_size_tokens="2097152"} 1
+# TYPE freight_target_concurrency gauge
+freight_target_concurrency{model_name="m"} 144
+# TYPE freight_available_concurrency gauge
+freight_available_concurrency{model_name="m"} 80
+"""
+    parsed = parse_prometheus_text(freight_text)
+    assert "0" in parsed
+    collector = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    sample = EngineSample(collector.endpoints[0], "0", 10.0, parsed["0"])
+    load = collector.build_load_sample(sample)
+    assert load.target_concurrency == 144
+    assert load.kv_capacity_tokens == 2_097_152
+    assert load.waiting == 3
+
+    vllm_only = """
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 8
+"""
+    vllm_sample = EngineSample(collector.endpoints[0], "0", 10.0, parse_prometheus_text(vllm_only)["0"])
+    assert collector.build_load_sample(vllm_sample).target_concurrency is None
