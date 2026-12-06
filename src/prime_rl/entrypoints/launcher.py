@@ -43,9 +43,19 @@ def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
     """The online evals call the engines' admin routes, so they get the token; the inference
     server and the control APIs only check it, so they get its digest."""
     online_eval = config.eval
+    token_var = config.inference.server.admin_token_var if config.inference else None
+    broadcast = config.weight_broadcast
+    # With engines that pull on several nodes, the first rank of each DP group moves its ranks through their admin
+    # routes, so it holds the token
+    group_pull = (
+        broadcast is not None
+        and broadcast.type == "modelexpress"
+        and broadcast.pull
+        and config.deployment.type != "single_node"
+    )
     return AdminTokenUses(
         {
-            "inference": TokenUse(checks=config.inference.server.admin_token_var if config.inference else None),
+            "inference": TokenUse(checks=token_var, sends=token_var if group_pull else None),
             "online-eval": TokenUse(
                 sends=online_eval.client.admin_token_var if online_eval else None,
                 checks=online_eval.control.admin_token_var if online_eval and online_eval.control else None,
@@ -146,6 +156,11 @@ def write_slurm_script(
             run_name=config.run.name,
             online_eval=online_eval,
             admin_token=admin_token_uses(config),
+            weight_pull=(
+                config.weight_broadcast is not None
+                and config.weight_broadcast.type == "modelexpress"
+                and config.weight_broadcast.pull
+            ),
             use_nccl_broadcast=(
                 config.eval is not None
                 and config.weight_broadcast is not None

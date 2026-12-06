@@ -107,13 +107,14 @@ class WeightWatcher:
             # the engine and cascading to every DP rank. Draining first lets the
             # aborts settle under normal stepping. ``on_new_version`` (below)
             # still runs post-update for observers that need the live version.
+            # Engines that pull their weights pause themselves for the swap, with
+            # the requests kept, so scheduling goes on across it.
+            hook = "on_version_published" if self.receiver.engines_pull else "on_version_pending"
             for observer in self.observers:
                 try:
-                    await observer.on_version_pending(next_step)
+                    await getattr(observer, hook)(next_step)
                 except Exception as exc:
-                    get_logger().warning(
-                        f"Observer {type(observer).__name__}.on_version_pending({next_step}) raised: {exc!r}"
-                    )
+                    get_logger().warning(f"Observer {type(observer).__name__}.{hook}({next_step}) raised: {exc!r}")
 
             for hook in self.pending_hooks:
                 await hook(next_step)

@@ -192,7 +192,12 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     # gives each file a single writer: a rank of this node's engine.
     export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
 
+{%- if weight_pull %}
+    # Engines that pull their weights read them from the ModelExpress server of their config
+    WEIGHT_PULL_ARGS="--weight-broadcast.pull"
+{%- endif %}
 {% include '_launch_rank.sh.j2' %}
+{% include '_weight_group.sh.j2' %}
 {% include '_launch_router.sh.j2' %}
 
     # NIXL/RDMA registers pinned host memory (KV offload pools, the HiSparse host pool).
@@ -257,7 +262,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         ROLE_RANK=$((RANK_IN_REPLICA % NODES_PER_PREFILL_REPLICA))
         DP=$((NODES_PER_PREFILL_REPLICA * DP_PER_NODE))
         PORT=$PREFILL_PORT
-        HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + SUB_REPLICA * NODES_PER_PREFILL_REPLICA))]}"
+        GROUP_FIRST_NODE=$((REPLICA_BASE + SUB_REPLICA * NODES_PER_PREFILL_REPLICA))
+        GROUP_NODES=$NODES_PER_PREFILL_REPLICA
+        HEAD_HOST="${HOSTNAMES[$GROUP_FIRST_NODE]}"
 
     else
         # ── Decode node ──
@@ -267,7 +274,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         ROLE_RANK=$((RANK_IN_DECODE % NODES_PER_DECODE_REPLICA))
         DP=$((NODES_PER_DECODE_REPLICA * DP_PER_NODE))
         PORT=$DECODE_PORT
-        HEAD_HOST="${HOSTNAMES[$((REPLICA_BASE + NUM_PREFILL_NODES + SUB_REPLICA * NODES_PER_DECODE_REPLICA))]}"
+        GROUP_FIRST_NODE=$((REPLICA_BASE + NUM_PREFILL_NODES + SUB_REPLICA * NODES_PER_DECODE_REPLICA))
+        GROUP_NODES=$NODES_PER_DECODE_REPLICA
+        HEAD_HOST="${HOSTNAMES[$GROUP_FIRST_NODE]}"
 
     fi
 
@@ -285,6 +294,7 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     # group rooted on the role-replica head (HEAD_HOST); the router balances across the per-rank
     # endpoints. The kv_transfer_config is built in EngineConfig.to_namespace() from the config.
     if [ "$ROLE_RANK" -eq 0 ]; then DP_ADDR=$LOCAL_IP; else DP_ADDR=$HEAD_HOST; fi
+    read -ra GROUP_URLS <<< "$(group_admin_urls "$GROUP_FIRST_NODE" "$GROUP_NODES" "$PORT" "$DP_PER_NODE")"
     for k in $(seq 0 $((DP_PER_NODE - 1))); do
         GLOBAL_RANK=$((ROLE_RANK * DP_PER_NODE + k))
         RANK_GPUS=$(seq -s, $((k * TP)) $((k * TP + TP - 1)))
@@ -292,9 +302,9 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
         # dense model and for DP=1, so those ranks run as independent engines that the router balances.
         if [ "$EP" -eq 1 ] && [ "$DP" -gt 1 ]; then
             RANK_EXTRA="{\"data_parallel_address\": \"$DP_ADDR\", \"data_parallel_rank\": $GLOBAL_RANK}"
-            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" "$DP" "$RPC_PORT" "$RANK_EXTRA" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")" "$(weight_group_args "$GLOBAL_RANK" "${GROUP_URLS[@]}")"
         else
-            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" 1 "" "" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")"
+            launch_inference_rank "$((PORT + k))" "$RANK_GPUS" 1 "" "" "$((5600 + k))" "$(rank_log "$INFER_NODE_RANK" "$k")" "$(weight_group_args 0)"
         fi
     done
 {%- elif is_multi_node %}
@@ -313,18 +323,19 @@ srun --kill-on-bad-exit=1 bash -s <<'LAUNCH_SH'
     # External-LB: one vLLM API server per DP rank on this node (BACKEND_PORT + dp_local),
     # each pinned to its TP slice of GPUs. Each node is an independent replica, so any MoE EP
     # group is node-local (rendezvous on LOCAL_IP); dense models run independent engines.
+    read -ra GROUP_URLS <<< "$(group_admin_urls "$INFER_NODE_RANK" 1 "$BACKEND_PORT" "$DP_PER_NODE")"
     for ((d=0; d<DP_PER_NODE; d++)); do
         RANK_GPUS=$(seq -s, $((d * TP)) $((d * TP + TP - 1)))
         RANK_LOG=$(rank_log "$INFER_NODE_RANK" "$d")
         if [ "$EP" -eq 1 ] && [ "$DP_PER_NODE" -gt 1 ]; then
             RANK_EXTRA="{\"data_parallel_rank\": $d, \"data_parallel_address\": \"$LOCAL_IP\"}"
-            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$DP_PER_NODE" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG"
+            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$DP_PER_NODE" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG" "$(weight_group_args "$d" "${GROUP_URLS[@]}")"
         else
             # Dense or single-DP-rank EP (dp=1, e.g. EP within one tp=8 group):
             # independent single-engine servers. vLLM rejects the external-LB DP
             # args when data_parallel_size == 1; enable_expert_parallel in the
             # inference config alone shards experts across the TP group.
-            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG"
+            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG" "$(weight_group_args 0)"
         fi
     done
 {%- else %}

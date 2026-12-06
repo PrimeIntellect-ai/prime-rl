@@ -33,6 +33,8 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    EngineWeightBroadcastConfig,
+    engine_weight_broadcast,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -356,6 +358,12 @@ class RLConfig(EntrypointConfig):
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
+    @property
+    def weight_pull(self) -> bool:
+        """Whether the engines pull their weights from ModelExpress (``weight_broadcast.pull``)."""
+        broadcast = self.weight_broadcast
+        return broadcast is not None and broadcast.type == "modelexpress" and broadcast.pull
+
     def resolved_inference(self) -> InferenceSection | None:
         """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init, LoRA,
         router replay and NVFP4 experts, the orchestrator's sampling, and the engine layout of the deployment."""
@@ -477,7 +485,11 @@ class RLConfig(EntrypointConfig):
         if inference is None:
             return {}
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-        return inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
+        return inference.engine_configs(self.engine_weight_broadcast(), require_admin_token=True)
+
+    def engine_weight_broadcast(self) -> EngineWeightBroadcastConfig:
+        """The weight transport every engine receives (``engine_weight_broadcast``)."""
+        return engine_weight_broadcast(self.weight_broadcast, self.deployment.type == "single_node")
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
@@ -618,6 +630,15 @@ class RLConfig(EntrypointConfig):
                 "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
                 "change it live with update_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def auto_setup_pull_model_name(self):
+        """Engines that pull follow every version published under their name, so name the versions after the run
+        (``weight_broadcast.model_name``)."""
+        if self.weight_pull and self.weight_broadcast.model_name is None:
+            self._resolve_run_name()
+            self.weight_broadcast.model_name = f"{self.trainer.model.name}@{self.run.name}"
         return self
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
