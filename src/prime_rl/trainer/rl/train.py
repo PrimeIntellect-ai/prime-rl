@@ -53,6 +53,7 @@ from prime_rl.trainer.rl.loss import (
     shift_tensor_left,
     shift_tensor_right,
 )
+from prime_rl.trainer.models.layers.fp8_weights import clear_fp8_weight_casts
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.trainer.rl.annotations import AnnotationWriter
 from prime_rl.trainer.rl.warmup import warmup
@@ -818,6 +819,7 @@ def train(config: TrainerConfig):
         ckpt_manager.wait_for_staging()
 
         # Update the model parameters
+        clear_fp8_weight_casts()
         optimizer.step()
         optimizer.zero_grad()
 
