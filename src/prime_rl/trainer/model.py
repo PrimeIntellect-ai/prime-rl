@@ -39,6 +39,7 @@ from prime_rl.configs.components.trainer.model import (
     MXFP8Config,
     TrainerModelConfig,
 )
+from prime_rl.configs.components.trainer.moe import DeepGemmFP8MoEComputeConfig
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
     get_activation_checkpoint_wrapper,
@@ -62,9 +63,14 @@ from prime_rl.trainer.models.fusions import (
     write_back_loaded_packed_parameters,
 )
 from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
-from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
+from prime_rl.trainer.models.layers.expert_compute import DeepGemmFP8ExpertCompute
+from prime_rl.trainer.models.layers.fp8_linear import Float8BlockwiseLinear, replace_linear_with_fp8_blockwise_linear
+from prime_rl.trainer.models.layers.fp8_weights import (
+    all_gather_dense_weight_in_fp8,
+    all_gather_expert_weights_in_fp8,
+)
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
-from prime_rl.trainer.models.layers.moe import MoE
+from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
@@ -1015,6 +1021,34 @@ def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
+def apply_quantized_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
+    """Make FSDP all-gather the quantized weights as their quantized casts where ``quantized_all_gather`` is set
+    (`quantized_weights`). Call before ``fully_shard``."""
+    logger = get_logger()
+    quant = config.quantization
+    if isinstance(quant, FP8Config) and quant.quantized_all_gather:
+        shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+        # Fused projections leave their source linears in place with no weight
+        linears = [
+            module for module in model.modules() if type(module) is Float8BlockwiseLinear and module.weight is not None
+        ]
+        gathered = sum(all_gather_dense_weight_in_fp8(linear, shard_size) for linear in linears)
+        logger.info(
+            f"FSDP all-gathers {gathered}/{len(linears)} FP8 linear weights in FP8 (the others' rows do not split into "
+            f"whole 128-row blocks over {shard_size} FSDP ranks)"
+        )
+    if isinstance(config.moe.compute, DeepGemmFP8MoEComputeConfig) and config.moe.compute.quantized_all_gather:
+        shard_size = parallel_dims.get_mesh("dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp").size()
+        experts = [
+            module
+            for module in model.modules()
+            if isinstance(module, GroupedExperts) and isinstance(module.compute, DeepGemmFP8ExpertCompute)
+        ]
+        for module in experts:
+            all_gather_expert_weights_in_fp8(module, shard_size)
+        logger.info(f"FSDP all-gathers the weights of {len(experts)} FP8 routed-expert groups in FP8")
+
+
 def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
     """Apply LoRA and identify any vision encoder that must remain frozen."""
     frozen_vision_encoder = None
@@ -1152,6 +1186,8 @@ def setup_model(
     # FP32 masters, so that the checkpoint's FP32 values survive loading whatever the optimization dtype
     for module in get_fp32_modules(model):
         module.to(torch.float32)
+
+    apply_quantized_all_gather(model, config, parallel_dims)
 
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:

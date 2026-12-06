@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
@@ -11,16 +13,20 @@ from prime_rl.trainer.models.kernels.fp8_utils import (
     grouped_per_token_cast_to_fp8_triton,
     ue8m0_for_device,
 )
+from prime_rl.trainer.models.layers.fp8_weights import Fp8Weight, blocks
 
 
 def _is_transposed_contiguous(weight: torch.Tensor) -> bool:
     return not weight.is_contiguous() and weight.transpose(1, 2).is_contiguous()
 
 
-def _empty_grad_weight(weight: torch.Tensor, grad_weight_transposed: bool) -> torch.Tensor:
+def _empty_grad_weight(
+    x: torch.Tensor, weight_shape: torch.Size, weight_dtype: torch.dtype, grad_weight_transposed: bool
+) -> torch.Tensor:
     if grad_weight_transposed:
-        return weight.new_empty(weight.transpose(1, 2).shape).transpose(1, 2)
-    return weight.new_empty(weight.shape)
+        groups, rows, cols = weight_shape
+        return x.new_empty((groups, cols, rows), dtype=weight_dtype).transpose(1, 2)
+    return x.new_empty(weight_shape, dtype=weight_dtype)
 
 
 def _grouped_layout(x: torch.Tensor, offs: torch.Tensor):
@@ -32,7 +38,8 @@ def _grouped_layout(x: torch.Tensor, offs: torch.Tensor):
 def _compute_grad_weight(
     x: torch.Tensor,
     grad_output: torch.Tensor,
-    weight: torch.Tensor,
+    weight_shape: torch.Size,
+    weight_dtype: torch.dtype,
     padded_total_m: int,
     block_to_group: torch.Tensor,
     ks_tensor: torch.Tensor,
@@ -94,10 +101,11 @@ def _compute_grad_weight(
         )
         grouped_weight_grad = deep_gemm.k_grouped_fp8_gemm_nt_contiguous
 
+    groups, rows, cols = weight_shape
     if grad_weight_transposed:
-        lhs, rhs, grad_shape = dy_fp8, x_fp8, weight.transpose(1, 2).shape
+        lhs, rhs, grad_shape = dy_fp8, x_fp8, (groups, cols, rows)
     else:
-        lhs, rhs, grad_shape = x_fp8, dy_fp8, weight.shape
+        lhs, rhs, grad_shape = x_fp8, dy_fp8, weight_shape
     grad_weight = torch.zeros(grad_shape, device=x.device, dtype=torch.float32)
     grouped_weight_grad(
         lhs,
@@ -107,12 +115,12 @@ def _compute_grad_weight(
         ks_tensor,
         grad_weight,
     )
-    grad_weight = grad_weight.to(weight.dtype)
+    grad_weight = grad_weight.to(weight_dtype)
     return grad_weight.transpose(1, 2) if grad_weight_transposed else grad_weight
 
 
-@torch.library.custom_op("prime_rl::grouped_fp8_gemm", mutates_args=())
-def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+def _gemm(x: torch.Tensor, weight_fp8: tuple[torch.Tensor, torch.Tensor], offs: torch.Tensor) -> torch.Tensor:
+    """The grouped ``x @ weight`` from the FP8 128 x 128 blocks ``weight_fp8`` of ``weight.transpose(1, 2)``."""
     from vllm.third_party import deep_gemm
 
     (
@@ -135,13 +143,7 @@ def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor)
         use_ue8m0,
         GROUP_ALIGNMENT,
     )
-    weight_fp8 = grouped_per_block_cast_to_fp8_triton(
-        weight.transpose(1, 2),
-        use_ue8m0,
-        GROUP_ALIGNMENT,
-    )
-
-    out = torch.empty((x.size(0), weight.size(2)), device=x.device, dtype=x.dtype)
+    out = torch.empty((x.size(0), weight_fp8[0].size(1)), device=x.device, dtype=x.dtype)
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         x_fp8,
         weight_fp8,
@@ -152,21 +154,32 @@ def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor)
     return out
 
 
+@torch.library.custom_op("prime_rl::grouped_fp8_gemm", mutates_args=())
+def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    weight_fp8 = grouped_per_block_cast_to_fp8_triton(
+        weight.transpose(1, 2), ue8m0_for_device(x.device), GROUP_ALIGNMENT
+    )
+    return _gemm(x, weight_fp8, offs)
+
+
 @_grouped_fp8_gemm.register_fake
 def _grouped_fp8_gemm_fake(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[2]))
 
 
-@torch.library.custom_op("prime_rl::grouped_fp8_gemm_backward", mutates_args=())
-def _grouped_fp8_gemm_backward(
+def _backward(
     grad_output: torch.Tensor,
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weight_dx_fp8: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    weight_shape: torch.Size,
+    weight_dtype: torch.dtype,
     offs: torch.Tensor,
     needs_grad_x: bool,
     needs_grad_weight: bool,
     grad_weight_transposed: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The input and weight gradients of `_gemm` for a weight of ``weight_shape``; ``weight_dx_fp8`` gives the FP8
+    blocks of the weight itself."""
     (
         grouped_layout,
         block_to_group,
@@ -183,7 +196,8 @@ def _grouped_fp8_gemm_backward(
         grad_weight = _compute_grad_weight(
             x,
             grad_output,
-            weight,
+            weight_shape,
+            weight_dtype,
             grouped_total_m,
             block_to_group[: grouped_total_m // GROUP_ALIGNMENT],
             ks_tensor,
@@ -194,7 +208,7 @@ def _grouped_fp8_gemm_backward(
             grad_weight_transposed,
         )
     else:
-        grad_weight = _empty_grad_weight(weight, grad_weight_transposed)
+        grad_weight = _empty_grad_weight(x, weight_shape, weight_dtype, grad_weight_transposed)
 
     if needs_grad_x:
         from vllm.third_party import deep_gemm
@@ -210,11 +224,10 @@ def _grouped_fp8_gemm_backward(
             use_ue8m0,
             GROUP_ALIGNMENT,
         )
-        weight_dx_fp8 = grouped_per_block_cast_to_fp8_triton(weight, use_ue8m0, GROUP_ALIGNMENT)
         grad_x = torch.empty(x.shape, device=grad_output.device, dtype=grad_output.dtype)
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
             dy_fp8,
-            weight_dx_fp8,
+            weight_dx_fp8(),
             grad_x,
             grouped_layout,
             use_psum_layout=False,
@@ -223,6 +236,29 @@ def _grouped_fp8_gemm_backward(
         grad_x = x.new_empty(x.shape)
 
     return grad_x, grad_weight
+
+
+@torch.library.custom_op("prime_rl::grouped_fp8_gemm_backward", mutates_args=())
+def _grouped_fp8_gemm_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+    grad_weight_transposed: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _backward(
+        grad_output,
+        x,
+        lambda: grouped_per_block_cast_to_fp8_triton(weight, ue8m0_for_device(x.device), GROUP_ALIGNMENT),
+        weight.shape,
+        weight.dtype,
+        offs,
+        needs_grad_x,
+        needs_grad_weight,
+        grad_weight_transposed,
+    )
 
 
 @_grouped_fp8_gemm_backward.register_fake
@@ -235,7 +271,7 @@ def _grouped_fp8_gemm_backward_fake(
     needs_grad_weight: bool,
     grad_weight_transposed: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return x.new_empty(x.shape), _empty_grad_weight(weight, grad_weight_transposed)
+    return x.new_empty(x.shape), _empty_grad_weight(x, weight.shape, weight.dtype, grad_weight_transposed)
 
 
 def _grouped_fp8_gemm_setup_context(ctx, inputs, output) -> None:
@@ -265,6 +301,90 @@ _grouped_fp8_gemm.register_autograd(
 )
 
 
+@torch.library.custom_op("prime_rl::grouped_fp8_gemm_prequant", mutates_args=())
+def _grouped_fp8_gemm_prequant(
+    x: torch.Tensor, weight_data: torch.Tensor, weight_scale: torch.Tensor, offs: torch.Tensor
+) -> torch.Tensor:
+    return _gemm(x, (weight_data, weight_scale), offs)
+
+
+@_grouped_fp8_gemm_prequant.register_fake
+def _grouped_fp8_gemm_prequant_fake(
+    x: torch.Tensor, weight_data: torch.Tensor, weight_scale: torch.Tensor, offs: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight_data.shape[1]))
+
+
+def _transposed_shape(weight_data: torch.Tensor) -> torch.Size:
+    groups, rows, cols = weight_data.shape
+    return torch.Size((groups, cols, rows))
+
+
+@torch.library.custom_op("prime_rl::grouped_fp8_gemm_prequant_backward", mutates_args=())
+def _grouped_fp8_gemm_prequant_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight_data: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_dtype: torch.dtype,
+    offs: torch.Tensor,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _backward(
+        grad_output,
+        x,
+        lambda: blocks(Fp8Weight(weight_data, weight_scale, weight_dtype, transposed=True)),
+        _transposed_shape(weight_data),
+        weight_dtype,
+        offs,
+        needs_grad_x,
+        needs_grad_weight,
+        True,
+    )
+
+
+@_grouped_fp8_gemm_prequant_backward.register_fake
+def _grouped_fp8_gemm_prequant_backward_fake(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight_data: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_dtype: torch.dtype,
+    offs: torch.Tensor,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty(x.shape), _empty_grad_weight(x, _transposed_shape(weight_data), weight_dtype, True)
+
+
+class _PrequantGroupedGemm(torch.autograd.Function):
+    """`_grouped_fp8_gemm` on an FP8 all-gathered expert weight (`Fp8Weight`), given as its ``(G, K, N)`` view: the
+    GEMMs read its blocks."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: Fp8Weight, offs: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, offs)
+        ctx.weight = weight
+        return _grouped_fp8_gemm_prequant(x, weight._data, weight._scale, offs)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x, offs = ctx.saved_tensors
+        needs_grad_x, needs_grad_weight, _ = ctx.needs_input_grad
+        grad_x, grad_weight = _grouped_fp8_gemm_prequant_backward(
+            grad_output,
+            x,
+            ctx.weight._data,
+            ctx.weight._scale,
+            ctx.weight.dtype,
+            offs,
+            needs_grad_x,
+            needs_grad_weight,
+        )
+        return grad_x if needs_grad_x else None, grad_weight if needs_grad_weight else None, None
+
+
 def grouped_fp8_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -280,4 +400,7 @@ def grouped_fp8_gemm(
     Returns:
         (M, N) output tensor in bfloat16. Rows past offs[-1] are left uninitialized.
     """
+    if isinstance(weight, Fp8Weight):
+        assert weight._transposed, "expected the (G, K, N) view of an FP8 all-gathered expert weight"
+        return _PrequantGroupedGemm.apply(x, weight, offs)
     return _grouped_fp8_gemm(x, weight, offs)

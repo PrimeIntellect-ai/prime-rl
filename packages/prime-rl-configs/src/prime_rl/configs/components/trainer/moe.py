@@ -50,6 +50,13 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
 
     type: Literal["deepgemm_fp8"] = "deepgemm_fp8"
 
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the routed experts' weights as their 128 x 128-block FP8 casts instead of in bf16: half the
+    all-gather bytes, and one weight cast per optimizer step instead of one per GEMM call. Each rank casts its experts
+    on the step's first all-gather and keeps the cast until the optimizer step (one byte per shard element). The cast
+    starts from the bf16 rounding of the master weight, as the GEMMs cast the bf16 all-gathered weight, so the numerics
+    do not change. Needs each rank's experts to split evenly over the FSDP ranks that shard them."""
+
 
 class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     """Run routed-expert grouped GEMMs with Prime's vendored MXFP8 implementation."""

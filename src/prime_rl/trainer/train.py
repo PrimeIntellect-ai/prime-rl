@@ -27,6 +27,7 @@ from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
+from prime_rl.trainer.models.layers.quantized_weights import clear_weight_casts
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.utils.logger import format_time, setup_logger
 from prime_rl.trainer.optim import setup_optimizer
@@ -568,6 +569,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
         logger.debug("Optimizer step")
+        clear_weight_casts()
         optimizer.step()
         optimizer.zero_grad()
 

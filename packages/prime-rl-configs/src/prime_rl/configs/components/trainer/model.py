@@ -141,6 +141,14 @@ class FP8Config(BaseConfig):
     extra_ignore_patterns: list[str] = []
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the FP8 linears' weights as their 128 x 128-block FP8 casts instead of in bf16: half the
+    all-gather bytes, and one weight cast per optimizer step instead of one per GEMM call. Each rank casts its shard on
+    the step's first all-gather and keeps the cast until the optimizer step (one byte per shard element). The cast
+    starts from the bf16 rounding of the master weight, as the GEMMs cast the bf16 all-gathered weight, so the numerics
+    do not change. Applies to the linears whose rows split into whole 128-row blocks over the FSDP ranks; the others
+    keep the bf16 all-gather."""
+
 
 class MXFP8Config(BaseConfig):
     """Replace dense linear modules with torchao MXFP8 linears."""
@@ -299,6 +307,22 @@ class TrainerModelConfig(BaseModelConfig):
         """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
         if self.ac is None:
             self.ac_offloading = None
+        return self
+
+    @model_validator(mode="after")
+    def validate_quantized_all_gather(self):
+        dense = getattr(self.quantization, "quantized_all_gather", False)
+        experts = getattr(self.moe.compute, "quantized_all_gather", False)
+        if (dense or experts) and self.lora is not None:
+            raise ValueError("quantized_all_gather does not support model.lora")
+        # Full offload recasts the GPU parameters to their compute dtype, which drops the quantized shards
+        if (dense or experts) and self.offload == "full":
+            raise ValueError('quantized_all_gather does not support model.offload = "full"')
+        if dense and self.fusions.shard_fused_on_dim1:
+            raise ValueError(
+                "model.quantization.quantized_all_gather casts whole blocks of each shard's rows, which "
+                "model.fusions.shard_fused_on_dim1 does not give."
+            )
         return self
 
     @model_validator(mode="after")

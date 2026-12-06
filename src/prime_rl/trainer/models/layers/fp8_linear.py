@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -14,22 +15,25 @@ from prime_rl.trainer.models.kernels.fp8_utils import (
     per_token_cast_to_fp8_triton,
     ue8m0_for_device,
 )
+from prime_rl.trainer.models.layers.fp8_weights import Fp8Weight, blocks
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.utils.logger import get_logger
 
 
-@torch.library.custom_op("prime_rl::fp8_blockwise_mm", mutates_args=())
-def _fp8_blockwise_mm(x: torch.Tensor, weight: torch.Tensor, block_size: int) -> torch.Tensor:
+def _fp8_mm(x: torch.Tensor, weight_fp8: tuple[torch.Tensor, torch.Tensor], block_size: int) -> torch.Tensor:
+    """``x @ weight.T`` from the weight's FP8 128 x 128 blocks ``weight_fp8``."""
     from vllm.third_party import deep_gemm
 
     x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-    use_ue8m0 = ue8m0_for_device(x.device)
-    x_fp8 = per_token_cast_to_fp8_triton(x_2d, use_ue8m0, block_size)
-    weight_fp8 = per_block_cast_to_fp8_triton(weight, use_ue8m0, block_size)
-
-    out = torch.empty((x_2d.size(0), weight.size(0)), device=x.device, dtype=torch.bfloat16)
+    x_fp8 = per_token_cast_to_fp8_triton(x_2d, ue8m0_for_device(x.device), block_size)
+    out = torch.empty((x_2d.size(0), weight_fp8[0].size(0)), device=x.device, dtype=torch.bfloat16)
     deep_gemm.fp8_gemm_nt(x_fp8, weight_fp8, out)
     return out.reshape(*x.shape[:-1], out.size(-1))
+
+
+@torch.library.custom_op("prime_rl::fp8_blockwise_mm", mutates_args=())
+def _fp8_blockwise_mm(x: torch.Tensor, weight: torch.Tensor, block_size: int) -> torch.Tensor:
+    return _fp8_mm(x, per_block_cast_to_fp8_triton(weight, ue8m0_for_device(x.device), block_size), block_size)
 
 
 @_fp8_blockwise_mm.register_fake
@@ -37,28 +41,29 @@ def _fp8_blockwise_mm_fake(x: torch.Tensor, weight: torch.Tensor, block_size: in
     return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("prime_rl::fp8_blockwise_mm_backward", mutates_args=())
-def _fp8_blockwise_mm_backward(
+def _fp8_mm_backward(
     grad_output: torch.Tensor,
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weight_dx_fp8: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    weight_shape: torch.Size,
+    weight_dtype: torch.dtype,
     block_size: int,
     needs_grad_x: bool,
     needs_grad_weight: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The input and weight gradients of `_fp8_mm`; ``weight_dx_fp8`` gives the FP8 blocks of the weight's transpose."""
     from vllm.third_party import deep_gemm
 
     x_2d = x.reshape(-1, x.shape[-1]).contiguous()
     grad_output_2d = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
     use_ue8m0 = ue8m0_for_device(grad_output.device)
     grad_x = x.new_empty(x.shape)
-    grad_weight = weight.new_empty(weight.shape)
+    grad_weight = x.new_empty(weight_shape, dtype=weight_dtype)
 
     if needs_grad_x:
         grad_output_fp8 = per_token_cast_to_fp8_triton(grad_output_2d, use_ue8m0, block_size)
-        weight_dx_fp8 = per_block_cast_to_fp8_tp_triton(weight, use_ue8m0, block_size)
         grad_x_2d = torch.empty_like(x_2d)
-        deep_gemm.fp8_gemm_nt(grad_output_fp8, weight_dx_fp8, grad_x_2d)
+        deep_gemm.fp8_gemm_nt(grad_output_fp8, weight_dx_fp8(), grad_x_2d)
         grad_x = grad_x_2d.reshape(x.shape)
 
     if needs_grad_weight:
@@ -71,7 +76,7 @@ def _fp8_blockwise_mm_backward(
             x_2d = torch.nn.functional.pad(x_2d, (0, 0, 0, pad_rows))
         grad_output_t_fp8 = per_token_cast_to_fp8_tp_triton(grad_output_2d, use_ue8m0, block_size)
         x_t_fp8 = per_token_cast_to_fp8_tp_triton(x_2d, use_ue8m0, block_size)
-        grad_weight_fp32 = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
+        grad_weight_fp32 = torch.zeros(weight_shape, device=x.device, dtype=torch.float32)
         deep_gemm.fp8_gemm_nt(
             grad_output_t_fp8,
             x_t_fp8,
@@ -80,9 +85,30 @@ def _fp8_blockwise_mm_backward(
             recipe=(1, 1, 128),
             compiled_dims="mn",
         )
-        grad_weight = grad_weight_fp32.to(weight.dtype)
+        grad_weight = grad_weight_fp32.to(weight_dtype)
 
     return grad_x, grad_weight
+
+
+@torch.library.custom_op("prime_rl::fp8_blockwise_mm_backward", mutates_args=())
+def _fp8_blockwise_mm_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    block_size: int,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _fp8_mm_backward(
+        grad_output,
+        x,
+        lambda: per_block_cast_to_fp8_tp_triton(weight, ue8m0_for_device(weight.device), block_size),
+        weight.shape,
+        weight.dtype,
+        block_size,
+        needs_grad_x,
+        needs_grad_weight,
+    )
 
 
 @_fp8_blockwise_mm_backward.register_fake
@@ -121,6 +147,83 @@ _fp8_blockwise_mm.register_autograd(
     _fp8_blockwise_mm_autograd_backward,
     setup_context=_fp8_blockwise_mm_setup_context,
 )
+
+
+@torch.library.custom_op("prime_rl::fp8_prequant_mm", mutates_args=())
+def _fp8_prequant_mm(
+    x: torch.Tensor, weight_data: torch.Tensor, weight_scale: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    return _fp8_mm(x, (weight_data, weight_scale), block_size)
+
+
+@_fp8_prequant_mm.register_fake
+def _fp8_prequant_mm_fake(
+    x: torch.Tensor, weight_data: torch.Tensor, weight_scale: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight_data.shape[0]), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("prime_rl::fp8_prequant_mm_backward", mutates_args=())
+def _fp8_prequant_mm_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight_data: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_dtype: torch.dtype,
+    block_size: int,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _fp8_mm_backward(
+        grad_output,
+        x,
+        lambda: blocks(Fp8Weight(weight_data, weight_scale, weight_dtype, transposed=True)),
+        weight_data.shape,
+        weight_dtype,
+        block_size,
+        needs_grad_x,
+        needs_grad_weight,
+    )
+
+
+@_fp8_prequant_mm_backward.register_fake
+def _fp8_prequant_mm_backward_fake(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight_data: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_dtype: torch.dtype,
+    block_size: int,
+    needs_grad_x: bool,
+    needs_grad_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty(x.shape), x.new_empty(weight_data.shape, dtype=weight_dtype)
+
+
+class _Fp8PrequantLinear(torch.autograd.Function):
+    """`_fp8_blockwise_mm` on an FP8 all-gathered weight (`Fp8Weight`): the GEMMs read its blocks."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: Fp8Weight, block_size: int) -> torch.Tensor:
+        ctx.save_for_backward(x)
+        ctx.weight, ctx.block_size = weight, block_size
+        return _fp8_prequant_mm(x, weight._data, weight._scale, block_size)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        needs_grad_x, needs_grad_weight, _ = ctx.needs_input_grad
+        grad_x, grad_weight = _fp8_prequant_mm_backward(
+            grad_output,
+            x,
+            ctx.weight._data,
+            ctx.weight._scale,
+            ctx.weight.dtype,
+            ctx.block_size,
+            needs_grad_x,
+            needs_grad_weight,
+        )
+        return grad_x if needs_grad_x else None, grad_weight if needs_grad_weight else None, None
 
 
 @torch.library.custom_op("prime_rl::fp8_blockwise_bmm", mutates_args=())
@@ -286,6 +389,8 @@ class Float8BlockwiseLinear(nn.Linear):
         self.block_size = block_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.weight, Fp8Weight):
+            return _Fp8PrequantLinear.apply(x, self.weight, self.block_size)
         return _fp8_blockwise_mm(x, self.weight, self.block_size)
 
     @classmethod

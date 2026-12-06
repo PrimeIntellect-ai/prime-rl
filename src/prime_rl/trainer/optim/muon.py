@@ -31,6 +31,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
+from prime_rl.trainer.models.layers.quantized_weights import QuantizedWeightShard
 from prime_rl.utils.logger import get_logger
 
 # Whole matrices each rank receives per bucket. Bounds the step's transient memory to a few buckets.
@@ -211,7 +212,9 @@ def _offsets(sizes: Sequence[int]) -> list[int]:
 
 def _local(tensor: Tensor) -> Tensor:
     # The attribute, not to_local(): that is an autograd function, and the step reads thousands of local tensors
-    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+    local = tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+    # The master of a quantized all-gather weight: the compiled updates then see one tensor type
+    return local._tensor if isinstance(local, QuantizedWeightShard) else local
 
 
 def _shape_class(matrix: "_Matrix") -> tuple:

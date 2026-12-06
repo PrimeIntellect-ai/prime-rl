@@ -124,7 +124,9 @@ class OffloadActivations(saved_tensors_hooks):
                 for module, name in self.param_slots:
                     param = module._parameters[name]
                     if param is not None:
-                        local = param.to_local() if isinstance(param, DTensor) else param
+                        # The attribute, not to_local(): that is an autograd function, run for every
+                        # parameter on every packed activation
+                        local = param._local_tensor if isinstance(param, DTensor) else param
                         storages.add(local.untyped_storage()._cdata)
             return storages
 
