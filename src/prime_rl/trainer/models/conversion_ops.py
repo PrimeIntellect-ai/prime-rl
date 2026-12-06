@@ -42,6 +42,9 @@ StateDict = dict[str, Tensor]
 
 
 class ConvOp(ABC):
+    # Every output's dim 0 is the dim 0 of its inputs, so converting row slices yields the outputs' row slices.
+    preserves_rows: bool = False
+
     @abstractmethod
     def hf_to_prime(self, sd: StateDict) -> None: ...
 
@@ -65,6 +68,10 @@ class ChunkedConvOp(ConvOp):
     def iter_prime_to_hf(
         self, weight: Tensor, resolve_rows: Callable[[Tensor, int, int], Tensor | None]
     ) -> Iterator[StateDict | None]: ...
+
+    def source_shard_keys(self) -> list[str] | None:
+        """Ordered HF shard keys concatenated along dim 0 by ``hf_to_prime``, or None if not a dim-0 concat."""
+        return None
 
     def prime_to_hf(self, sd: StateDict) -> None:
         if self.runtime_weight not in sd:
@@ -211,6 +218,10 @@ class SplitConcat(ConvOp):
     combined: str
     parts: list[tuple[str, "int | None"]]
     dim: int = 0
+
+    @property
+    def preserves_rows(self) -> bool:
+        return self.dim != 0
 
     def _sizes(self, total: int) -> list[int]:
         if all(size is None for _, size in self.parts):
