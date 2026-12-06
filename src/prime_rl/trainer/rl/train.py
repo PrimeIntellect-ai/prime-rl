@@ -325,22 +325,6 @@ def train(config: TrainerConfig):
     else:
         logger.info("Starting from scratch")
 
-    # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
-    # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
-    if config.data.fake:
-        weight_sender = None
-        logger.info("Skipping weight broadcast setup (fake data mode)")
-    else:
-        logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
-        t0 = time.perf_counter()
-        weight_sender = setup_weight_sender(
-            config.output_dir,
-            config.weight_broadcast,
-            config.model.lora,
-            model_name=config.model.name,
-        )
-        logger.debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
-
     # Set up the data loader (Optionally, use a fake data loader for debugging)
     logger.info(f"Initializing data loader ({config.data})")
     t0 = time.perf_counter()
@@ -382,7 +366,7 @@ def train(config: TrainerConfig):
     # A trainer restarted on its own trains the retained steps again, and inference already
     # serves the policies they produced: publish only what it has not finished publishing.
     published = -1
-    if config.rollout_transport.retain and weight_sender is not None:
+    if config.rollout_transport.retain and not config.data.fake:
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
@@ -697,6 +681,28 @@ def train(config: TrainerConfig):
 
         return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
 
+    # Warm up before the weight broadcast: the inference engines take longer to start than the trainer, so
+    # compilation runs while they boot instead of after.
+    if config.warmup:
+        with maybe_record_function("warmup"):
+            warmup_time = warmup(model, optimizer, config, forward_backward)
+        asyncio.run(monitors.log({"time/warmup": warmup_time, "step": progress.step}, step=progress.step))
+
+    # The NCCL sender blocks until every inference engine joins. Skip with fake data (no inference).
+    if config.data.fake:
+        weight_sender = None
+        logger.info("Skipping weight broadcast setup (fake data mode)")
+    else:
+        logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
+        t0 = time.perf_counter()
+        weight_sender = setup_weight_sender(
+            config.output_dir,
+            config.weight_broadcast,
+            config.model.lora,
+            model_name=config.model.name,
+        )
+        logger.debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
+
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
@@ -724,12 +730,6 @@ def train(config: TrainerConfig):
             logger.debug(
                 f"Broadcast startup policy weights (v{startup_version}) in {format_time(time.perf_counter() - t0)}"
             )
-
-        # Warm up while the first batch is still being generated
-        if progress.step == start_step and config.warmup:
-            with maybe_record_function("warmup"):
-                warmup_time = warmup(model, optimizer, config, forward_backward)
-            asyncio.run(monitors.log({"time/warmup": warmup_time, "step": progress.step}, step=progress.step))
 
         # Wait for the batch to be available
         logger.debug("Waiting for training batch to arrive")

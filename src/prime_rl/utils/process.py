@@ -17,6 +17,10 @@ from prime_rl.utils.logger import get_logger
 
 PRIME_RL_PROC_PREFIX = "PRL"
 
+# Root of every component's compile and JIT caches. The libraries default to $HOME, and on a shared FS
+# processes sharing one cache hang or crash, and TP ranks loading a partial cache load different compiled
+# artifacts and hang. Per-user because /tmp is shared by all users.
+COMPILE_CACHE_DIR = Path(os.environ.get("PRL_CACHE_DIR", f"/tmp/prime-rl-cache-{os.getuid()}"))
 
 # Applied to every launched component (trainer, orchestrator, inference).
 DEFAULT_COMMON_ENV_VARS: dict[str, str] = {
@@ -24,8 +28,11 @@ DEFAULT_COMMON_ENV_VARS: dict[str, str] = {
     "PYTHONUNBUFFERED": "1",
     "OMP_NUM_THREADS": "1",
     "GIT_LFS_SKIP_SMUDGE": "1",
-    # Processes sharing ~/.triton on a shared FS hang or crash. Per-user because /tmp is shared by all users.
-    "TRITON_CACHE_DIR": f"/tmp/triton-{os.getuid()}",
+    "TRITON_CACHE_DIR": str(COMPILE_CACHE_DIR / "triton"),
+    "TORCHINDUCTOR_CACHE_DIR": str(COMPILE_CACHE_DIR / "torchinductor"),
+    "DG_JIT_CACHE_DIR": str(COMPILE_CACHE_DIR / "deep_gemm"),
+    "VLLM_CACHE_ROOT": str(COMPILE_CACHE_DIR / "vllm"),
+    "FLASHINFER_WORKSPACE_BASE": str(COMPILE_CACHE_DIR / "flashinfer"),
 }
 
 DEFAULT_TRAINER_ENV_VARS: dict[str, str] = {
@@ -42,10 +49,6 @@ DEFAULT_INFERENCE_ENV_VARS: dict[str, str] = {
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
     "VLLM_ENGINE_READY_TIMEOUT_S": "4200",
     "UCX_TLS": "all",
-    # vLLM's AOT compile cache and FlashInfer's JIT cache default to $HOME; a partial cache shared across
-    # nodes makes TP ranks load different compiled artifacts and hang.
-    "VLLM_CACHE_ROOT": f"/tmp/.vllm-cache-{os.getuid()}",
-    "FLASHINFER_WORKSPACE_BASE": f"/tmp/.flashinfer-cache-{os.getuid()}",
     # vLLM's API server closes idle connections after 5 s, but the router keeps them pooled far longer and
     # reuses ones the server is closing, failing requests with "error sending request".
     "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": "3600",
