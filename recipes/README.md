@@ -48,6 +48,7 @@ checkpointing and activation offloading.
 | [Muse Glimmer 30B](muse-glimmer-30b/rl.toml) | 1 | 12.5k tok/s | 1,569 tok/s | 52.2 GiB (reserved) | lots of headroom |
 | [Qwen3.8 27B](qwen3.8-27b/rl.toml) | 1 | 8.7k tok/s | 1,084 tok/s | 73.2 GiB (reserved) | |
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
+| [Qwen4-35B-A3B](qwen4-35b-a3b/rl.toml) | 1 | 18.1k tok/s | 2,262 tok/s | 93.4 GiB allocated | |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
 | [GLM-5.3](glm-5.3/rl.toml) | 6 | 29.0k tok/s | 604 tok/s | 83.0 GiB allocated | `gpu/rl/h200_10nodes.toml`: fake 128k samples, FP8 dense layers and experts, full offload, no activation offloading, Sign-SGD; with real weights and 4 micro batches per rank 38.0k tok/s, 83.8 GiB |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | 25.9k tok/s | 3,240 tok/s | 65.4 GiB allocated | cp 4, as set in this model's overlay |
@@ -89,10 +90,13 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen4-35b-a3b` | [✓](qwen4-35b-a3b/gpu/sft/h100.toml) | [✓](qwen4-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen4-35b-a3b/gpu/rl/h100.toml), [2 nodes](qwen4-35b-a3b/gpu/rl/h100_2nodes.toml) | [✓](qwen4-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
-GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16
-trainer, 16 inference), and `gpu/rl/h200_10nodes.toml` is the measured 10-node layout (6 trainer, 4
-inference). Until full offload runs Muon (#4834), the 10-node overlay trains with Sign-SGD.
+GLM-5.3 and Qwen4-35B-A3B each have a second RL overlay as an exception to rule 5 until full offload
+runs Muon (#4834): GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and
+`gpu/rl/h200_10nodes.toml` (6 trainer, 4 inference, Sign-SGD); Qwen4-35B-A3B has `gpu/rl/h100.toml`
+(2 trainer, 2 inference, Muon) and `gpu/rl/h100_2nodes.toml` (1 trainer, 1 inference, full offload +
+AdamW).
 
 ## Design rules
 
@@ -109,7 +113,7 @@ Every recipe follows these rules:
 3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
    tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
    known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
-   base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
+   base), GLM-5.3, GLM-5.3 Flash, Qwen3.8 Flash Next and Qwen4-35B-A3B. Muon also keeps less optimizer state than
    AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT and the GLM-5.3 10-node RL overlay) only saves
    memory; replace it when an overlay fits without it.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
@@ -144,6 +148,7 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
 | GLM-5.3 Flash (previous overlay, before P/D) | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
+| Qwen4-35B-A3B | 1 (cp 8) + 1 (DEP8) | 4-7.5 min | 73-87% | 5.5-10k tok/s | 93.5 GiB | 0.0055-0.0063 |
 | GLM-5.3 | 6 (cp 8) + 4 (P/D: 2 prefill + 2 decode nodes), 64 episodes in flight | 1-1.6 h | 91-95% | 0.8-1k tok/s per decode node | 85 GiB | 0.0032-0.0035 (run with router replay) |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
 | Inkling 2 Mini | 1 (cp 8, no AC offload) + 1 (DP8) | 4.5-6 min | 64-80% | 3.5k tok/s | 67 GiB | 0.0005 (run with router replay) |
