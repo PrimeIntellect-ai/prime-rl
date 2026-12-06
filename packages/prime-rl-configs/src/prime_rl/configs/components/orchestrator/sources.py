@@ -109,6 +109,11 @@ class TrainSourceConfig(EnvConfig):
     """User-authored task sampler and admission gates. None cycles
     through the taskset and admits every finalized group."""
 
+    drop_timeouts: bool = True
+    """Keep rollouts that a stage deadline stopped (``is_timeout``) out of training: each
+    counts as a failed rollout, like a sandbox or infra error. False trains on them with
+    the reward their scoring gives (the agent's ``scoring.skip.timeout`` sets a fixed one)."""
+
     @model_validator(mode="after")
     def validate_policy_sampling(self):
         if self.algo.rollout_model != "policy":
@@ -219,6 +224,9 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    drop_timeouts: bool = True
+    """Whether every training source keeps timed-out rollouts out of training."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):

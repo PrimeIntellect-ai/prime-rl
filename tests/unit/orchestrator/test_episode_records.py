@@ -5,6 +5,7 @@ lists, and the orchestrator writes the worker's bytes as they are."""
 import asyncio
 
 import orjson
+import pytest
 import verifiers.v1 as vf
 from prime_runs.sinks.base import stamp_run, to_mapping
 from prime_runs.sinks.traces import names_run
@@ -197,15 +198,19 @@ def test_sampled_episodes_keep_their_arrival_under_a_trace_sample(tmp_path, monk
     assert all(update["info"]["arrival"]["step"] == 1 for update in updates)
 
 
-def test_a_timed_out_train_rollout_is_recorded_as_failed():
+@pytest.mark.parametrize("drop_timeouts", [True, False])
+def test_a_timed_out_train_rollout_is_recorded_as_failed_when_dropped(drop_timeouts):
     timed_out = trace()
     timed_out.record_timeout("rollout")
     source = whole_episode([timed_out])
-    stamp_dispatch(source, vf.TrainRunInfo(id="run", work=vf.TrainWorkInfo(step=1)), "env", "g")
+    stamp_dispatch(source, vf.TrainRunInfo(id="run", work=vf.TrainWorkInfo(step=1)), "env", "g", drop_timeouts)
 
     head = recorded_head(source, float_decimals=4)
     record = head.take_record()
-    assert not head.ok and head.traces[0].last_error.type == "Timeout"
     (written,) = orjson.loads(record.json)["traces"]
-    assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
-    assert record.index["ok"] is False
+    if drop_timeouts:
+        assert not head.ok and head.traces[0].last_error.type == "Timeout"
+        assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
+    else:
+        assert head.ok and head.traces[0].is_timeout and not written["errors"]
+    assert record.index["ok"] is (not drop_timeouts)

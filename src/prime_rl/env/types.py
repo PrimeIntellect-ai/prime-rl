@@ -44,6 +44,8 @@ class TrainRequest(BaseModel):
 
     algo: dict
     """The source's dumped `AlgoConfig`."""
+    drop_timeouts: bool = True
+    """Fail a timed-out rollout so it stays out of training (the source's `drop_timeouts`)."""
 
 
 class SampleToScore(BaseModel):

@@ -265,7 +265,7 @@ class TrainEnv(Env):
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
 
     def train_request(self) -> TrainRequest:
-        return TrainRequest(algo=self.config.algo.model_dump(mode="json"))
+        return TrainRequest(algo=self.config.algo.model_dump(mode="json"), drop_timeouts=self.config.drop_timeouts)
 
     def build_sampling(self, config: TrainSourceConfig) -> vf.SamplingConfig:
         return vf.SamplingConfig(

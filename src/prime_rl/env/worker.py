@@ -114,11 +114,18 @@ def progress_delta(delta: dict) -> dict | None:
     return progress if len(progress) > 1 else None
 
 
-def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, group_id: str | None) -> None:
+def stamp_dispatch(
+    episode: Episode,
+    run: RunInfo | None,
+    env_name: str | None,
+    group_id: str | None,
+    drop_timeouts: bool = False,
+) -> None:
     """Stamp what the dispatch knows of an episode, before its head and record are built: its
-    identity as the orchestrator knows it, the run, each trace's kind and dispatch. A timed-out
-    train trace fails: training keeps it out of the batch like any other failure, while eval
-    keeps it as a scored outcome."""
+    identity as the orchestrator knows it, the run, each trace's kind and dispatch. With
+    `drop_timeouts` (a train rollout whose source drops them), a timed-out trace fails:
+    training keeps it out of the batch like any other failure, while eval keeps it as a
+    scored outcome."""
     if env_name is not None:
         episode.env.name = env_name
     if group_id is not None:
@@ -129,7 +136,7 @@ def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, 
     for trace in episode.traces:
         trace.info["kind"] = run.work.type
         trace.info["dispatch"] = {"step": run.work.step, "time": trace.timing.start}
-        if run.work.type == "train" and trace.is_timeout and not trace.has_error:
+        if drop_timeouts and trace.is_timeout and not trace.has_error:
             trace.errors.append(Error(type="Timeout", message=f"Trace stopped by {trace.stop_condition}"))
             trace.ok = False
             episode.ok = False
@@ -357,7 +364,8 @@ class EnvWorker:
                         await self._score(req, algorithm, episode)
         finally:
             self._slots.pop(request_id.decode(), None)
-        stamp_dispatch(episode, req.run, req.env_name, req.group_id)
+        drop_timeouts = req.train is not None and req.train.drop_timeouts
+        stamp_dispatch(episode, req.run, req.env_name, req.group_id, drop_timeouts)
 
         def reply() -> RunResponse:
             response = RunResponse(head=episode_head(episode).model_dump(mode="json"))
