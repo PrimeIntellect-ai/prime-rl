@@ -275,6 +275,19 @@ class EngineConfig(EngineSection, ComponentConfig):
         if "enable_scale_out" not in extra_fields:
             namespace.enable_scale_out = True
 
+        # Under lockstep data-parallel EP, uncoordinated prefills across ranks pull
+        # pure-decode peers out of FULL CUDA graphs into PIECEWISE steps whenever any
+        # rank admits a prefill (vllm-project/vllm#44558). Align prefill admission on
+        # colocated engines unless explicitly configured; disaggregated P/D roles
+        # separate prefill and decode already.
+        if (
+            "prefill_schedule_interval" not in extra_fields
+            and self.vllm.enable_expert_parallel
+            and self.vllm.data_parallel_size > 1
+            and self.pd_kv_transfer is None
+        ):
+            namespace.prefill_schedule_interval = 2
+
         # vLLM's DeepseekV2-family (and transformers-backend MoE) gates read
         # `moe_router_dtype` off the HF config to pick the router logits dtype.
         if self.enable_fp32_router_logits:

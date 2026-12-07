@@ -1901,6 +1901,42 @@ def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
     assert EngineConfig(vllm={"moe_backend": "flashinfer_trtllm"}).to_namespace().moe_backend == "flashinfer_trtllm"
 
 
+def test_dp_ep_prefill_schedule_interval_default():
+    dp_ep = EngineConfig(vllm={"data_parallel_size": 8, "enable_expert_parallel": True})
+    assert dp_ep.to_namespace().prefill_schedule_interval == 2
+
+    assert not hasattr(
+        EngineConfig(vllm={"data_parallel_size": 8, "enable_expert_parallel": False}).to_namespace(),
+        "prefill_schedule_interval",
+    )
+    assert not hasattr(
+        EngineConfig(vllm={"data_parallel_size": 1, "enable_expert_parallel": True}).to_namespace(),
+        "prefill_schedule_interval",
+    )
+    assert not hasattr(
+        EngineConfig(vllm={"data_parallel_size": 8, "enable_expert_parallel": True}, pd_kv_transfer={}).to_namespace(),
+        "prefill_schedule_interval",
+    )
+    assert (
+        EngineConfig(vllm={"data_parallel_size": 8, "enable_expert_parallel": True, "prefill_schedule_interval": 1})
+        .to_namespace()
+        .prefill_schedule_interval
+        == 1
+    )
+    assert (
+        EngineConfig(vllm={"data_parallel_size": 8, "enable_expert_parallel": True, "prefill_schedule_interval": 4})
+        .to_namespace()
+        .prefill_schedule_interval
+        == 4
+    )
+    assert not hasattr(
+        EngineConfig(
+            vllm={"data_parallel_size": 8, "enable_expert_parallel": True, "prefill_schedule_interval": None}
+        ).to_namespace(),
+        "prefill_schedule_interval",
+    )
+
+
 def test_pd_role_engines_set_multi_node_dp_sizes():
     from prime_rl.configs.base import dump_components
 

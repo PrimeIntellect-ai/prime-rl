@@ -51,6 +51,7 @@ def apply_shared_vllm_patches():
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
+    monkey_patch_sm90_prefill_cudagraph_default()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
@@ -1643,3 +1644,40 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
 
         all_reduce._prime_rl_trtllm_guard = True
         cls.all_reduce = all_reduce
+
+
+SM90_MAX_PREFILL_CUDAGRAPH_CAPTURE_TOKENS = 4096
+
+
+def monkey_patch_sm90_prefill_cudagraph_default():
+    """Raise the unset prefill CUDA graph token cap from 512 to 4096 on SM90 (H100/H200).
+
+    vLLM 0.34 enables wide prefill CUDA graphs (8192 tokens) only on SM100 (``VllmConfig._split_cudagraph_capture_sizes``);
+    on SM90 it falls back to the legacy 512-token cap (vllm-project/vllm#65973). Any turn adding more than 512 uncached
+    tokens (including Qwen3.5/3.6's 1088-token aligned Mamba blocks and multi-turn tool responses) then drops into eager
+    execution, and under data-parallel EP ``sync_cudagraph_and_dp_padding`` downgrades every rank to eager together.
+
+    4096 covers multi-turn prefill chunks while keeping warmup activation headroom within 80 GiB H100s at the default
+    0.90 ``gpu_memory_utilization`` (8192 can hit ``CUBLAS_STATUS_EXECUTION_FAILED`` during warmup at >= 0.90). Explicit
+    prefill or legacy capture settings are left untouched, and vLLM clamps the cap to ``max_num_batched_tokens``.
+    """
+    from vllm.config.vllm import VllmConfig
+    from vllm.platforms import current_platform
+
+    original = VllmConfig._split_cudagraph_capture_sizes
+    if getattr(original, "_prime_rl_sm90_prefill_cg", False):
+        return
+
+    def _split_cudagraph_capture_sizes(self, legacy_sizes, target_query_lens):
+        compilation_config = self.compilation_config
+        if (
+            not legacy_sizes
+            and compilation_config.prefill_cudagraph_capture_token_sizes is None
+            and compilation_config.max_prefill_cudagraph_capture_tokens is None
+            and current_platform.is_device_capability_family(90)
+        ):
+            compilation_config.max_prefill_cudagraph_capture_tokens = SM90_MAX_PREFILL_CUDAGRAPH_CAPTURE_TOKENS
+        return original(self, legacy_sizes, target_query_lens)
+
+    _split_cudagraph_capture_sizes._prime_rl_sm90_prefill_cg = True
+    VllmConfig._split_cudagraph_capture_sizes = _split_cudagraph_capture_sizes
