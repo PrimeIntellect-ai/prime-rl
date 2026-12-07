@@ -34,7 +34,10 @@ class Curriculum:
         from prime_rl.orchestrator.curriculum.gates import AdvRangeGate
         from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler
 
-        config = CurriculumConfig() if config is None else config
+        if config is None:
+            config = (
+                CurriculumConfig() if isinstance(tasks, Sequence) else CurriculumConfig(sampler=StandardSamplerConfig())
+            )
         self.sampler_type = config.sampler.type
         if isinstance(config.sampler, StandardSamplerConfig):
             self.sampler: TaskSampler = StandardSampler(tasks)

@@ -162,6 +162,38 @@ def test_weights_first_upload_commits_weights_metadata_before_optimizer_shards(
     assert "step_5/trainer/.metadata.uploading" not in final_keys
 
 
+def test_delete_remote_step_1_does_not_touch_step_10(tmp_path: Path, remote: LocalStore) -> None:
+    sync = make_sync(remote, tmp_path / "run")
+    for step in (1, 10):
+        write_step(tmp_path / "run", step)
+        sync.upload(step)
+
+    sync.delete_remote(1)
+
+    assert get_remote_steps(remote) == ({10}, {10})
+
+
+def test_trainer_pull_skips_orchestrator_and_remove_uncommitted_preserves_orchestrator(
+    tmp_path: Path, remote: LocalStore
+) -> None:
+    write_step(tmp_path / "run", 3)
+    make_sync(remote, tmp_path / "run").upload(3)
+    obstore.put(remote, "step_3/orchestrator/progress.pt", b"orch-3")
+    obstore.put(remote, "step_4/orchestrator/progress.pt", b"orch-4")
+    obstore.put(remote, "step_4/trainer/__0_0.distcp", b"partial-trainer")
+
+    sync = make_sync(remote, tmp_path / "fresh")
+    sync.remove_uncommitted()
+    sync.pull(3)
+    sync.commit(3)
+
+    assert not (tmp_path / "fresh" / "step_3" / "orchestrator").exists()
+    remaining = {meta["path"] for meta in obstore.list(remote, prefix="step_4/").collect()}
+    assert remaining == {"step_4/orchestrator/progress.pt"}
+    # Orchestrator-only remote steps must not show up in trainer step listings (e.g. /v1/checkpoints).
+    assert get_remote_steps(remote) == ({3}, {3})
+
+
 def test_remote_steps_ignore_keys_outside_step_dirs(tmp_path: Path, remote: LocalStore) -> None:
     write_step(tmp_path / "run", 3)
     make_sync(remote, tmp_path / "run").upload(3)
