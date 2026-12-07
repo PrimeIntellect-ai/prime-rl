@@ -54,12 +54,36 @@ def target_owned_storage(model_runner) -> set[int]:
 class WeightRPCMixin:
     """Weight RPCs shared by every weight-transport worker extension."""
 
-    def update_draft_weights(self, weight_dir: str) -> None:
+    def update_draft_weights(self, weight_dir: str, name: str | None = None) -> None:
         """Load a draft checkpoint from disk, independent of the policy weight transport. The checkpoint is read
-        in full first: an unreadable file then fails before the reload takes the served draft apart."""
-        draft = get_weight_model(self.model_runner, "draft")
-        weights = list(checkpoint_weights(draft, weight_dir, get_draft_load_config(self.vllm_config)))
-        load_draft_weights(self.model_runner, weights, self.vllm_config)
+        in full first: an unreadable file then fails before the reload takes the served draft apart. ``name`` is
+        the draft as the orchestrator names it (``weight_dir`` resolved locally), which ``draft_state`` reports."""
+        name = name or weight_dir
+        self._served_draft = None
+        try:
+            draft = get_weight_model(self.model_runner, "draft")
+            weights = list(checkpoint_weights(draft, weight_dir, get_draft_load_config(self.vllm_config)))
+            load_draft_weights(self.model_runner, weights, self.vllm_config)
+        except Exception:
+            self._rejected_draft = name
+            raise
+        self._served_draft = name
+
+    # Engines that pull their weights load a new draft in a pause of their own, at their next switch
+    # (``prime_rl.inference.vllm.weight_pull``). The draft they are asked for lives here, with the engines, since any
+    # API server may take the request while one of them runs the switch.
+
+    def set_desired_draft(self, weight_dir: str) -> None:
+        self._desired_draft = weight_dir
+
+    def draft_state(self) -> dict[str, str | None]:
+        """The draft this worker was asked for, the one it loaded last (None: its launch draft, or a failed load) and
+        the last one it failed to load."""
+        return {
+            "desired": getattr(self, "_desired_draft", None),
+            "served": getattr(self, "_served_draft", None),
+            "rejected": getattr(self, "_rejected_draft", None),
+        }
 
     def get_weight_fingerprint(self, target: WeightTarget = "model") -> dict:
         """Exact per-worker tensor digests for validating distributed reloads.

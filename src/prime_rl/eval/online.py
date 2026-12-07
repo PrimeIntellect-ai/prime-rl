@@ -170,6 +170,10 @@ class OnlineEval:
         that a live transport's broadcast must always be received (the trainer
         is blocked inside it), eval or no eval."""
         runner = self.runner
+        if self.receiver is not None and self.receiver.engines_pull:
+            # The engines switch on their own: every eval holds them, the startup one included
+            await self.run_eval_on_pulled_weights(step, force=force)
+            return
         if reload_weights:
             assert self.receiver is not None
             broadcast_dir = self.receiver.step_dir(step)
@@ -198,6 +202,43 @@ class OnlineEval:
             return
         superseding_step = (lambda: self.next_published_step(step)) if self.config.cancel_on_new_checkpoint else None
         await runner.run_epoch(fired, step, superseding_step=superseding_step)
+
+    async def run_eval_on_pulled_weights(self, step: int, *, force: bool = False) -> None:
+        """The engines pull every version the trainer publishes, and the trainer never waits for the evals: hold the
+        engines on v{step} for the epoch, so that it evaluates no other version. A version the engines left before it
+        could be held is skipped."""
+        runner, receiver = self.runner, self.receiver
+        assert receiver is not None
+        self.last_step = max(self.last_step, step)
+        is_final = self.config.max_steps is not None and step >= self.config.max_steps
+        if not runner.eval_source.due(step, force=force):
+            # Fires nothing, but counts as the first trigger
+            runner.eval_source.trigger(step, force=force)
+            if is_final:
+                # The trainer keeps its last version until the engines serve it
+                await receiver.receive(step)
+            return
+        await runner.dispatcher.on_version_pending(step)
+        try:
+            held = await receiver.hold(step)
+        finally:
+            await runner.dispatcher.on_new_version(step)
+        if not held:
+            get_logger().warning(f"The engines moved past policy v{step} before its evals could start - skipping them")
+            return
+        renew = asyncio.create_task(receiver.renew(step))
+        try:
+            fired, _ = runner.eval_source.trigger(step, force=force)
+            runner.policy.version = step
+            receiver.mark_installed(step)
+            superseding_step = (
+                (lambda: self.next_published_step(step)) if self.config.cancel_on_new_checkpoint else None
+            )
+            if fired:
+                await runner.run_epoch(fired, step, superseding_step=superseding_step)
+        finally:
+            renew.cancel()
+            await receiver.release()
 
 
 @clean_exit

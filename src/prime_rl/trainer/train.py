@@ -576,6 +576,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             grad_norm, group_grad_norms = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
+        # So must engines that read the published version from the live weights
+        if weight_sender is not None:
+            weight_sender.before_weights_change()
         logger.debug("Optimizer step")
         optimizer.step()
         optimizer.zero_grad()
@@ -769,6 +772,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if weight_sender is not None and not paused:
         logger.info("Broadcasting final weights")
         weight_sender.broadcast(model, step=progress.step)
+    if weight_sender is not None:
+        weight_sender.close()
 
     if gradient_manager is not None:
         gradient_manager.close()

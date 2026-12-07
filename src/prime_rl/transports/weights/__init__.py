@@ -41,6 +41,8 @@ def setup_weight_sender(
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.modelexpress import ModelExpressWeightSender
 
+        # Engines that pull follow the versions of a run-scoped name (``weight_broadcast.model_name``)
+        model_name = config.model_name or model_name
         if model_name is None:
             raise ValueError("modelexpress requires model_name")
         return ModelExpressWeightSender(output_dir, config, model_name=model_name)
@@ -60,6 +62,10 @@ def setup_weight_receiver(
         return NCCLWeightReceiver(broadcast_dir, config, admin_plane, model_name)
     elif config.type == "filesystem":
         return FileSystemWeightReceiver(broadcast_dir, config, admin_plane, model_name)
+    elif config.type == "modelexpress" and config.pull:
+        from prime_rl.transports.weights.modelexpress import ModelExpressPullWeightReceiver
+
+        return ModelExpressPullWeightReceiver(broadcast_dir, config, admin_plane, model_name)
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.modelexpress import ModelExpressWeightReceiver
 

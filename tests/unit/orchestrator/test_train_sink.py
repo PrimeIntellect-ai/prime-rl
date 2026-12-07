@@ -207,7 +207,17 @@ def test_stale_queue_releases_trace_without_recounting_arrivals():
     asyncio.run(run())
 
 
-def test_partially_stale_trace_ships_fresh_tokens():
+@pytest.mark.parametrize(
+    ("dispatched", "label", "mask", "staleness"),
+    [
+        # Batch 4 trains on v3: the unlabelled token took dispatch version v1, past max_staleness.
+        (1, "3", [False, False, False, True], [-1, -1, 2, 0]),
+        # The trainer cannot have published v5 for batch 4: an engine that outlived a trainer restart sampled it.
+        (3, "5", [False, False, True, False], [-1, -1, 0, 0]),
+    ],
+    ids=["older-than-max-staleness", "newer-than-the-trainer"],
+)
+def test_partially_stale_trace_ships_fresh_tokens(dispatched: int, label: str, mask: list[bool], staleness: list[int]):
     async def run():
         s = sink(batch_size=1)
         s.progress.step = 4
@@ -215,15 +225,14 @@ def test_partially_stale_trace_ships_fresh_tokens():
         # Unlabelled tokens take the episode's dispatch version.
         t.nodes[2].weight_versions = [
             WeightVersionSpan(version="default", start=0, end=1),
-            WeightVersionSpan(version="3", start=1, end=2),
+            WeightVersionSpan(version=label, start=1, end=2),
         ]
         t.nodes[2].loss_weights = {"ref_kl": np.ones(2, dtype=np.float32)}
-        batch = await s.add(episode([t], version=1))
+        batch = await s.add(episode([t], version=dispatched))
         [sample] = trained(batch, step=4)
-        assert sample.mask.tolist() == [False, False, False, True]
-        assert sample.ref_kl_weights.tolist() == [0.0, 0.0, 0.0, 1.0]
-        # Batch 4 trains on v3: the unlabelled token took dispatch version v1.
-        assert sample.staleness.tolist() == [-1, -1, 2, 0]
+        assert sample.mask.tolist() == mask
+        assert sample.ref_kl_weights.tolist() == [float(keep) for keep in mask]
+        assert sample.staleness.tolist() == staleness
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
 
     asyncio.run(run())

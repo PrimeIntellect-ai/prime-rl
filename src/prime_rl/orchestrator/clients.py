@@ -291,6 +291,20 @@ class AdminPlane:
             resume_times = await _resume_engines(self.clients)
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
+    async def served_versions(self) -> list[int | None]:
+        """The policy version each engine serves, in client order: None for an engine that installed none yet or
+        does not answer. Read from engines that pull their weights (``weight_broadcast.pull``)."""
+
+        async def fetch(client: AsyncClient) -> int | None:
+            try:
+                response = await client.get("/weight_version", timeout=SERVED_VERSION_TIMEOUT_S)
+                response.raise_for_status()
+            except httpx.HTTPError:
+                return None
+            return response.json()["version"]
+
+        return list(await asyncio.gather(*map(fetch, self.clients)))
+
     async def update_draft_weights(self, weight_dir: Path) -> None:
         """Load a draft checkpoint from disk on every engine. Call while the engines are paused."""
         await _post_all(
@@ -300,6 +314,40 @@ class AdminPlane:
             timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
             retry_errors=False,
         )
+
+    async def hold_weights(self, seconds: float) -> list[tuple[int | None, str | None]]:
+        """Keep engines that pull their weights on the version they serve for ``seconds``, and return the version
+        (step and ModelExpress uid) each serves."""
+
+        async def hold(client: AsyncClient) -> tuple[int | None, str | None]:
+            response = await client.post("/weight_pull/hold", json={"seconds": seconds}, timeout=ADMIN_TIMEOUT_S)
+            response.raise_for_status()
+            return response.json()["version"], response.json()["uid"]
+
+        return list(await asyncio.gather(*map(hold, self.clients)))
+
+    async def release_weights(self) -> None:
+        await _post_all(self.clients, "/weight_pull/release", timeout_s=ADMIN_TIMEOUT_S)
+
+    async def request_pulled_draft(self, weight_dir: Path) -> None:
+        """Ask engines that pull their weights for a draft, which each loads at its next switch."""
+        await _post_all(
+            self.clients,
+            "/weight_pull/draft",
+            json={"weight_dir": weight_dir.as_posix()},
+            timeout_s=ADMIN_TIMEOUT_S,
+            retry_errors=False,
+        )
+
+    async def pulled_draft_states(self) -> list[dict]:
+        """Every inference worker's draft: the one it was asked for, the one it serves and the last it rejected."""
+
+        async def fetch(client: AsyncClient) -> list[dict]:
+            response = await client.get("/weight_pull/draft", timeout=ADMIN_TIMEOUT_S)
+            response.raise_for_status()
+            return response.json()["workers"]
+
+        return [state for states in await asyncio.gather(*map(fetch, self.clients)) for state in states]
 
     async def draft_digests(self) -> list[str]:
         """One digest of the draft-owned tensors per inference worker."""
@@ -567,6 +615,8 @@ def _is_retryable_admin_error(exception: BaseException) -> bool:
 # that tenacity retries. Sized for `/pause`, which drains in-flight requests
 # (mode="keep") and so can legitimately take a while.
 ADMIN_TIMEOUT_S = 300.0
+# A version read is polled: an engine that does not answer in time counts as serving none.
+SERVED_VERSION_TIMEOUT_S = 10.0
 # `/update_weights` runs a collective NCCL receive across all DP workers, which
 # can take longer than the other admin ops.
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0

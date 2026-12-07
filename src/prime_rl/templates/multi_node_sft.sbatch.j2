@@ -208,7 +208,15 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 {%- if admin_token.guards and admin_token.by_process.inference.checks %}
     ADMIN_TOKEN_ENV="{{ admin_token.by_process.inference.checks }}_SHA256=$ADMIN_TOKEN_DIGEST"
 {%- endif %}
+{%- if weight_pull %}
+    # A rank that pulls its group's weights reads them from the job's ModelExpress server
+    WEIGHT_PULL_ARGS="--weight-broadcast.pull --weight-broadcast.host $WEIGHT_BROADCAST_HOST"
+{%- endif %}
+{%- if weight_pull and admin_token.guards and admin_token.by_process.inference.sends %}
+    ADMIN_TOKEN_SEND_ENV="{{ admin_token.by_process.inference.sends }}=$ADMIN_TOKEN"
+{%- endif %}
 {% include '_launch_rank.sh.j2' %}
+{% include '_weight_group.sh.j2' %}
 {% include '_launch_router.sh.j2' %}
 
     echo "INFER_NODE_RANK=${INFER_NODE_RANK}, LOCAL_IP=${LOCAL_IP}" \
@@ -216,14 +224,15 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 
     TP=$((GPUS_PER_NODE / DP_PER_NODE))
     EP={{ "1" if enable_expert_parallel else "0" }}
+    read -ra GROUP_URLS <<< "$(group_admin_urls "$INFER_NODE_RANK" 1 "$BACKEND_PORT" "$DP_PER_NODE")"
     for ((d=0; d<DP_PER_NODE; d++)); do
         RANK_GPUS=$(seq -s, $((d * TP)) $((d * TP + TP - 1)))
         RANK_LOG=$(rank_log "$INFER_NODE_RANK" "$d")
         if [ "$EP" -eq 1 ] && [ "$DP_PER_NODE" -gt 1 ]; then
             RANK_EXTRA="{\"data_parallel_rank\": $d, \"data_parallel_address\": \"$LOCAL_IP\"}"
-            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$DP_PER_NODE" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG"
+            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$DP_PER_NODE" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG" "$(weight_group_args "$d" "${GROUP_URLS[@]}")"
         else
-            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG"
+            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG" "$(weight_group_args 0)"
         fi
     done
 

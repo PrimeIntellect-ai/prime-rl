@@ -1235,6 +1235,39 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
     assert script.count("--weight-broadcast.host $WEIGHT_BROADCAST_HOST") == 2
 
 
+def test_sft_online_evals_pull_on_one_node_and_through_group_leaders_on_several(tmp_path):
+    from prime_rl.entrypoints.launcher import write_slurm_script
+
+    pull = {"type": "modelexpress", "pull": True}
+    config = SFTConfig.model_validate(
+        {"weight_broadcast": pull, "eval": SFT_ONLINE_EVAL, "inference": {}, "run": {"name": "sft-1"}}
+    )
+    engine = config.engine_configs()["engine"].weight_broadcast
+    assert engine.pull and engine.model_name == f"{config.model.name}@sft-1"
+    assert config.trainer_config().weight_broadcast.model_name == engine.model_name
+
+    config = SFTConfig.model_validate(
+        {
+            "weight_broadcast": pull,
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {"vllm": {"enable_expert_parallel": True}},
+            "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1},
+            "max_steps": 10,
+            "slurm": {},
+            "output_dir": tmp_path,
+        }
+    )
+    assert not config.engine_configs()["engine"].weight_broadcast.pull
+    script_path = tmp_path / "sft.sbatch"
+    config_path = tmp_path / "sft.json"
+    write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", False, "sft")
+    script = script_path.read_text()
+    assert 'WEIGHT_PULL_ARGS="--weight-broadcast.pull --weight-broadcast.host $WEIGHT_BROADCAST_HOST"' in script
+    assert '"$(weight_group_args "$d" "${GROUP_URLS[@]}")"' in script
+    # The first rank of a DP group calls its ranks' admin routes
+    assert 'ADMIN_TOKEN_SEND_ENV="PRIME_RL_ADMIN_TOKEN=$ADMIN_TOKEN"' in script
+
+
 def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     """The resolved rl.json re-parses (as a SLURM launch does) to the same config."""
     import json
@@ -2153,6 +2186,118 @@ def test_modelexpress_serves_a_draft_and_swaps_it():
         }
     )
     assert config.orchestrator_config().speculative_decoding.draft == Path("drafts/eagle3")
+
+
+def modelexpress_pull_config(**overrides) -> dict:
+    config = {
+        "weight_broadcast": {
+            "type": "modelexpress",
+            "pull": True,
+            "host": "mx-host",
+            "port": 9001,
+            "staging_buffer_bytes": 1024,
+            "staging_buffers_count": 2,
+            "timeout": 77,
+        },
+        "trainer": {},
+        "orchestrator": {
+            "train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]},
+            "renderer": {"name": "qwen3"},
+        },
+        "inference": {"vllm": {"speculative_config": {"method": "eagle3", "model": "drafts/eagle3"}}},
+    }
+    config.update(overrides)
+    return config
+
+
+def test_modelexpress_pull_reaches_the_engines_and_the_receiver():
+    config = RLConfig.model_validate(modelexpress_pull_config())
+    broadcast = config.engine_configs()["engine"].weight_broadcast
+    assert broadcast.pull and broadcast.group is None
+    assert (broadcast.host, broadcast.port, broadcast.timeout) == ("mx-host", 9001, 77)
+    assert (broadcast.staging_buffer_bytes, broadcast.staging_buffers_count) == (1024, 2)
+    assert config.orchestrator_config().weight_broadcast.pull and config.trainer_config().weight_broadcast.pull
+    # Draft swaps: the engines load a requested draft at their own switch
+    assert config.orchestrator_config().speculative_decoding.draft == Path("drafts/eagle3")
+
+
+def test_modelexpress_pull_names_versions_after_the_run():
+    """Engines that pull follow every version published under their name: the trainer and the engines share a name
+    scoped to the run, so runs that share a ModelExpress server stay apart, and a resumed trainer keeps the name."""
+    config = RLConfig.model_validate(modelexpress_pull_config(run={"name": "exp-1"}))
+    name = f"{config.trainer.model.name}@exp-1"
+    assert config.engine_configs()["engine"].weight_broadcast.model_name == name
+    assert config.trainer_config().weight_broadcast.model_name == name
+    assert RLConfig.model_validate(modelexpress_pull_config(run={"name": "exp-2"})).weight_broadcast.model_name != name
+
+
+def test_modelexpress_model_name_requires_pull():
+    config = modelexpress_pull_config()
+    config["weight_broadcast"] = {"type": "modelexpress", "model_name": "custom"}
+    with pytest.raises(ValidationError, match="only with pull"):
+        RLConfig.model_validate(config)
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("orchestrator", "ckpt", {"rollouts": True}),
+        ("weight_broadcast", "staging_mode", "IN_PLACE"),
+    ],
+)
+def test_modelexpress_pull_takes_what_push_takes(section: str, key: str, value):
+    config = modelexpress_pull_config(ckpt={"interval": 5})
+    config[section][key] = value
+    assert RLConfig.model_validate(config).weight_pull
+
+
+def test_a_group_leaders_pull_args_parse():
+    """The arguments the multi-node template gives the first rank of each DP group's engine."""
+    config = cli(
+        EngineConfig,
+        args=[
+            "--weight-broadcast.type",
+            "modelexpress",
+            "--weight-broadcast.pull",
+            "--weight-broadcast.host",
+            "mx-host",
+            "--weight-broadcast.group",
+            "http://a:8100/v1",
+            "http://a:8101/v1",
+        ],
+    )
+    assert config.weight_broadcast.pull and config.weight_broadcast.host == "mx-host"
+    assert config.weight_broadcast.group == ["http://a:8100/v1", "http://a:8101/v1"]
+
+
+def test_engines_pull_only_from_modelexpress():
+    with pytest.raises(ValidationError, match="only from ModelExpress"):
+        InferenceConfig.model_validate({"weight_broadcast": {"type": "filesystem", "pull": True}})
+
+
+@pytest.mark.parametrize(
+    ("deployment", "pull"),
+    [
+        ({"type": "single_node"}, True),
+        ({"type": "multi_node", "num_nodes": 2}, False),
+        ({"type": "disaggregated"}, False),
+    ],
+)
+def test_a_standalone_deployment_pulls_through_its_launcher_on_several_nodes(deployment, pull):
+    """On several nodes the launcher has the first rank of each DP group pull for the group."""
+    config = InferenceConfig.model_validate(
+        {
+            "weight_broadcast": {"type": "modelexpress", "pull": True},
+            "deployment": deployment,
+            "vllm": {"model": "samsja/mini-glm-moe", "enable_expert_parallel": True},
+            **({"slurm": {}} if deployment["type"] != "single_node" else {}),
+        }
+    )
+    assert all(
+        component.weight_broadcast.pull == pull
+        for name, component in config.components().items()
+        if name.startswith("engine")
+    )
 
 
 @pytest.mark.parametrize(

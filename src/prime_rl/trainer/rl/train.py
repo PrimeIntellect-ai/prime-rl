@@ -828,6 +828,9 @@ def train(config: TrainerConfig):
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
+        # So must engines that read the published version from the live weights
+        if weight_sender is not None:
+            weight_sender.before_weights_change()
 
         # Update the model parameters
         optimizer.step()
@@ -1018,6 +1021,8 @@ def train(config: TrainerConfig):
     if gradient_manager is not None:
         gradient_manager.close()
     micro_batch_workers.close()
+    if weight_sender is not None:
+        weight_sender.close()
 
     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
     logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {progress.step}")

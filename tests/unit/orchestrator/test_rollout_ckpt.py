@@ -519,7 +519,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
             events.append("release")
 
     o.train_envs = [Env()]
-    o.dispatcher = SimpleNamespace(inflight_train_count=1, foreign=set())
+    o.dispatcher = SimpleNamespace(inflight_train_count=1, foreign=set(), scheduling_lock=asyncio.Lock())
     ledger = SimpleNamespace(record=lambda step, snapshots: events.append(("record", step)), orphan=lambda _: None)
     o.ckpt_manager = SimpleNamespace(
         get_ckpt_path=lambda step: tmp_path / f"step_{step}",
