@@ -39,6 +39,7 @@ from prime_rl.utils.ckpt_store import (
 )
 from prime_rl.utils.ckpt_store import (
     atomic_partial_path,
+    download_model_files,
     list_remote_steps,
     remove_remote_step,
     remove_remote_trainer_step,
@@ -65,36 +66,12 @@ UPLOADS_LOG_SECONDS = 60
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
 
 
-def fetch_remote_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
-    """Download only the top-level model/tokenizer files under ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``).
-
-    Returns True if ``config.json`` was downloaded (or already exists), atomically writing ``config.json`` last.
-    """
+def pull_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
+    """Download the ``ModelFiles`` of ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``) unless already on disk.
+    Returns whether ``config.json`` is on disk."""
     if (dest_step_dir / "config.json").exists():
         return True
-    prefix = f"step_{step}/"
-    objects = [
-        meta for meta in obstore.list(remote, prefix=prefix).collect() if "/" not in meta["path"].removeprefix(prefix)
-    ]
-    if not objects:
-        return False
-    dest_step_dir.mkdir(parents=True, exist_ok=True)
-    dest_root = dest_step_dir.resolve()
-    config_key = f"{prefix}config.json"
-    for meta in sorted(objects, key=lambda item: item["path"]):
-        if meta["path"] == config_key:
-            continue
-        name = meta["path"].removeprefix(prefix)
-        if not name or name in (".", "..") or name.startswith("/"):
-            continue
-        target = (dest_step_dir / name).resolve()
-        if target.parent != dest_root:
-            continue
-        write_bytes_atomic(target, bytes(obstore.get(remote, meta["path"]).bytes()))
-    if any(meta["path"] == config_key for meta in objects):
-        write_bytes_atomic(dest_step_dir / "config.json", bytes(obstore.get(remote, config_key).bytes()))
-        return True
-    return False
+    return download_model_files(remote, f"step_{step}", dest_step_dir)
 
 
 class SyncProgressReporter:
