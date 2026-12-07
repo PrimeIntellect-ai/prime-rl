@@ -101,7 +101,12 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
     """Parse a vLLM Prometheus exposition into one snapshot per engine label."""
     engines: dict[str, EngineSnapshot] = {}
     for family in text_string_to_metric_families(text):
-        if not family.name.startswith(METRIC_PREFIX) or family.type not in ("counter", "gauge", "histogram"):
+        family_type = family.type
+        # OpenMetrics-style expositions (vllm-rs under Dynamo) declare a counter without its _total suffix, so the
+        # classic parser can't match the TYPE line to the samples and types them unknown
+        if family_type == "unknown" and family.name.endswith("_total"):
+            family_type = "counter"
+        if not family.name.startswith(METRIC_PREFIX) or family_type not in ("counter", "gauge", "histogram"):
             continue
         for sample in family.samples:
             if sample.name.endswith("_created") or not math.isfinite(sample.value):
@@ -115,9 +120,9 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
             # concurrency controller keys on capacity-queued requests
             if name == "num_requests_waiting_by_reason":
                 name = f"num_requests_waiting_reason_{sample.labels.get('reason', 'unknown')}"
-            if family.type == "gauge":
+            if family_type == "gauge":
                 engine.gauges[name] = engine.gauges.get(name, 0.0) + sample.value
-            elif family.type == "counter":
+            elif family_type == "counter":
                 engine.counters[name] = engine.counters.get(name, 0.0) + sample.value
             else:
                 histogram = engine.histograms.setdefault(family.name.removeprefix(METRIC_PREFIX), HistogramSnapshot())
