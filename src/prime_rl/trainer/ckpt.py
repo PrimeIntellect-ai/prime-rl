@@ -14,7 +14,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import obstore
 import torch
+from obstore.exceptions import NotFoundError
 from obstore.store import from_url
 from torch import nn
 from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
@@ -35,10 +37,11 @@ from torch.optim.optimizer import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 
-from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir, split_remote_step_url
+from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
+from prime_rl.trainer.ckpt_sync import fetch_remote_model_files
 from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
@@ -52,12 +55,25 @@ from prime_rl.trainer.models.fusions import (
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
+)
+from prime_rl.utils.ckpt_store import (
+    RemoteSteps,
+    list_remote_steps,
+    local_trainer_steps,
+    prune_empty_parents,
+    remote_resume_cache_dir,
+    remove_remote_trainer_step,
+    remove_stale_remote_orchestrator_step,
+    resolve_latest_step,
+    trainer_metadata_key,
+)
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import (
-    get_all_ckpt_steps,
     get_ckpt_dir,
     get_step_path,
-    is_ckpt_step_complete,
+    has_step_dir_name,
     kept_ckpt_steps,
     try_rmtree,
 )
@@ -588,6 +604,8 @@ class CheckpointManager:
         config: TrainerCheckpointConfig,
         model_files: ModelFiles,
         resume: ResumeConfig | None = None,
+        *,
+        remote_steps: RemoteSteps | None = None,
     ):
         self.config = config
         self.model_files = model_files
@@ -602,12 +620,9 @@ class CheckpointManager:
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
 
-        # Only complete steps count toward keep_last: a step cut off mid-write before a resume must not displace one
-        all_steps = [
-            step
-            for step in get_all_ckpt_steps(self.ckpt_dir)
-            if is_ckpt_step_complete(get_step_path(self.ckpt_dir, step))
-        ]
+        # Only steps with a complete trainer/.metadata count toward keep_last and trainer resume:
+        # an orchestrator-only step_<N>/ directory (no trainer/ subdir) is NOT a trainer checkpoint.
+        all_steps = sorted(local_trainer_steps(self.ckpt_dir))
         if resume is not None and resume.step is not None:
             self.ckpt_steps = [s for s in all_steps if s <= resume.step]
         else:
@@ -619,19 +634,35 @@ class CheckpointManager:
         self.remote = None
         self.remote_steps: list[int] = []
         self.stale_remote_steps: set[int] = set()
+        self.stale_orchestrator_versions: dict[int, str] = {}
         self.sync: subprocess.Popen | None = None
         self.pull_step: int | None = None
+        self.pull_url_spec: tuple[int, Path, str, bool] | None = None
+        self._fork_cache_step_dir: Path | None = None
         if config.remote is not None:
+            if resume is not None and (resume_url := resume.remote_url) is not None:
+                parent_url, _ = split_remote_step_url(resume_url)
+                if parent_url.rstrip("/") == config.remote.dir.rstrip("/"):
+                    raise ValueError(
+                        f"Forking from resume.dir ({resume_url}) into the same ckpt.remote.dir ({config.remote.dir}) "
+                        "would overwrite or delete the parent run's checkpoints; use a distinct ckpt.remote.dir or --resume.step."
+                    )
             self.remote = from_url(config.remote.dir)
-            steps, committed = get_remote_steps(self.remote)
-            if resume is None and steps:
+            rs = remote_steps if remote_steps is not None else list_remote_steps(self.remote)
+            if resume is None and rs.trainer_all:
                 raise FileExistsError(
-                    f"The checkpoint remote {config.remote.dir} already has steps from a previous run ({max(steps)} is"
-                    " the latest). Pass --resume (or --resume.step N) to resume from it, or use another 'ckpt.remote.dir'."
+                    f"The checkpoint remote {config.remote.dir} already has steps from a previous run "
+                    f"({max(rs.trainer_all)} is the latest). Pass --resume (or --resume.step N) to resume from it, "
+                    "or use another 'ckpt.remote.dir'."
                 )
             max_step = resume.step if resume is not None and resume.step is not None else None
-            self.remote_steps = sorted(step for step in committed if max_step is None or step <= max_step)
-            self.stale_remote_steps = {step for step in steps if max_step is not None and step > max_step}
+            self.remote_steps = sorted(step for step in rs.trainer_committed if max_step is None or step <= max_step)
+            self.stale_remote_steps = {step for step in rs.trainer_all if max_step is not None and step > max_step}
+            self.stale_orchestrator_versions = {
+                step: version
+                for step, version in rs.orchestrator_versions.items()
+                if max_step is not None and step > max_step
+            }
             if self.world.local_rank == 0:
                 self.sync = self._start_sync()
 
@@ -647,6 +678,13 @@ class CheckpointManager:
     def close(self) -> None:
         """Wait for the pending save, then for the sync process to run its queued commands and exit."""
         self.wait()
+        if self.sync is not None:
+            self._stop_sync()
+        if self.remote is not None or self.pull_url_spec is not None:
+            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
+            torch.distributed.barrier(group=get_dcp_group())
+
+    def _stop_sync(self) -> None:
         if self.sync is None:
             return
         self._send("exit")
@@ -661,8 +699,24 @@ class CheckpointManager:
         return get_step_path(self.ckpt_dir, step) / "trainer"
 
     def finish_pull(self) -> None:
-        """Wait for a step ``prefetch`` started pulling: every node pulls its share, then node 0 commits it by writing
-        its ``.metadata``. ``load`` calls it, a reader of the step's files before ``load`` must too."""
+        """Wait for a step ``prefetch`` or ``prefetch_remote_dir`` started pulling: every node pulls its share, then
+        node 0 commits it by writing its ``.metadata``. ``load`` calls it, a reader of the step's files before
+        ``load`` must too."""
+        if self.pull_url_spec is not None:
+            step, dest_ckpt_dir, parent_url, ephemeral = self.pull_url_spec
+            self.pull_url_spec = None
+            try:
+                self._receive(f"pulled {step}")
+                torch.distributed.barrier(group=get_dcp_group())
+                if self.world.is_master:
+                    payload = json.dumps({"step": step, "dest": str(dest_ckpt_dir), "url": parent_url})
+                    self._send(f"commit-url {payload}")
+                    self._receive(f"committed {step}")
+                torch.distributed.barrier(group=get_dcp_group())
+            finally:
+                if ephemeral and self.sync is not None:
+                    self._stop_sync()
+            return
         if self.pull_step is None:
             return
         step = self.pull_step
@@ -683,6 +737,44 @@ class CheckpointManager:
             return
         self.pull_step = step
         self._send(f"pull {step}")
+
+    def prefetch_remote_dir(self, resume_url: str) -> Path:
+        """Start pulling an external ``resume.dir`` object-store URL into a dedicated cache dir via the per-node
+        ``ckpt_sync`` process. Returns the local ``step_<N>`` directory where it will be committed by ``finish_pull``."""
+        parent_url, step = split_remote_step_url(resume_url)
+        dest_ckpt_dir = remote_resume_cache_dir(self.ckpt_dir, resume_url)
+        dest_step_dir = get_step_path(dest_ckpt_dir, step)
+        # Decide on master and broadcast so every rank enters (or skips) finish_pull barriers identically.
+        decision: list[bool] = [False, False]
+        master_error: BaseException | None = None
+        if self.world.is_master:
+            try:
+                if not (dest_step_dir / "trainer" / METADATA_FILE).exists():
+                    remote = from_url(parent_url)
+                    try:
+                        obstore.head(remote, trainer_metadata_key(step))
+                    except (FileNotFoundError, NotFoundError) as err:
+                        raise FileNotFoundError(f"Committed trainer checkpoint not found at {resume_url}") from err
+                    (dest_step_dir / "trainer").mkdir(parents=True, exist_ok=True)
+                    decision[0] = True
+            except BaseException as err:
+                master_error = err
+                decision[1] = True
+        torch.distributed.broadcast_object_list(decision, src=0, group=get_dcp_group())
+        if decision[1]:
+            if master_error is not None:
+                raise master_error
+            raise RuntimeError(f"Rank 0 failed while checking remote resume.dir {resume_url}; see rank 0 logs")
+        self._fork_cache_step_dir = dest_step_dir
+        if not decision[0]:
+            return dest_step_dir
+        ephemeral = self.sync is None
+        if ephemeral and self.world.local_rank == 0:
+            self.sync = self._start_sync(remote_dir=parent_url, no_cleanup=True)
+        self.pull_url_spec = (step, dest_ckpt_dir, parent_url, ephemeral)
+        payload = json.dumps({"step": step, "dest": str(dest_ckpt_dir), "url": parent_url})
+        self._send(f"pull-url {payload}")
+        return dest_step_dir
 
     def resolve_latest_step(self, disk_step: int | None) -> int | None:
         """The later of ``disk_step``, the step the caller resolved on disk, and the latest step in the remote. None
@@ -823,7 +915,7 @@ class CheckpointManager:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
         where the checkpoint is read from (an external run's ``step_<N>/trainer``)."""
         ckpt_path = path if path is not None else self.get_ckpt_path(step)
-        if path is None and step == self.pull_step:
+        if self.pull_url_spec is not None or (path is None and step == self.pull_step):
             self.finish_pull()
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
@@ -834,6 +926,14 @@ class CheckpointManager:
                 f"The checkpoint at {ckpt_path} finished step {progress.step}, not the resume step {step} (with "
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
+        if self._fork_cache_step_dir is not None and ckpt_path.parent == self._fork_cache_step_dir:
+            # Every rank has finished reading the forked trainer shards; drop them immediately so large
+            # parent checkpoints do not sit on disk for the entire run (leaving any sibling orchestrator/ intact).
+            torch.distributed.barrier(group=get_dcp_group())
+            if self.world.is_master:
+                try_rmtree(self._fork_cache_step_dir / "trainer")
+                prune_empty_parents(self._fork_cache_step_dir, stop_at=self.ckpt_dir)
+            self._fork_cache_step_dir = None
 
     def save(
         self,
@@ -854,10 +954,15 @@ class CheckpointManager:
         # re-raise FileExistsError on a parallel FS (see save_to_path).
         if self.world.is_master:
             self.model_files.save(ckpt_path.parent)
-            # Another timeline's files of the step would pass for this save's in the remote
+            # Another timeline's trainer files of the step would pass for this save's in the remote;
+            # delete non-orchestrator keys plus any untouched old-timeline orchestrator checkpoint so a rewind
+            # never leaves a committed step mixing a new trainer with an old orchestrator.
             if step in self.stale_remote_steps:
-                remove_remote_step(self.remote, step)
+                remove_remote_trainer_step(self.remote, step)
+                if expected := self.stale_orchestrator_versions.pop(step, None):
+                    remove_stale_remote_orchestrator_step(self.remote, step, expected)
         self.stale_remote_steps.discard(step)
+        self.stale_orchestrator_versions.pop(step, None)
         torch.distributed.barrier(group=get_dcp_group())
 
         futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader)
@@ -951,18 +1056,87 @@ class CheckpointManager:
         self.sync.stdin.write(f"{command}\n")
         self.sync.stdin.flush()
 
-    def _start_sync(self) -> subprocess.Popen:
+    def _start_sync(self, *, remote_dir: str | None = None, no_cleanup: bool = False) -> subprocess.Popen:
         args = [
             sys.executable,
             "-m",
             "prime_rl.trainer.ckpt_sync",
-            self.config.remote.dir,
+            remote_dir or self.config.remote.dir,
             str(self.ckpt_dir),
             f"--node-rank={self.world.rank // self.world.local_world_size}",
             f"--num-nodes={self.world.num_nodes}",
             f"--ranks-per-node={self.world.local_world_size}",
         ]
+        if no_cleanup:
+            args.append("--no-cleanup")
         return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+
+def prepare_resumed_model_files(
+    model: TrainerModelConfig,
+    tokenizer: TokenizerConfig,
+    ckpt_dir: Path,
+    resume: ResumeConfig | None,
+    ckpt_config: TrainerCheckpointConfig | None,
+    checkpoint_step: int | None,
+    *,
+    require_orchestrator: bool = False,
+) -> tuple[int | None, Path | None, RemoteSteps | None]:
+    """List the remote store once on rank 0, broadcast the resolved resume step and remote summary to all ranks,
+    and fetch remote ``ModelFiles`` (``config.json``, tokenizer) before ``use_resumed_model_files``."""
+    from prime_rl.trainer.model import use_resumed_model_files
+
+    world = get_world()
+    remote_dir = ckpt_config.remote.dir if ckpt_config is not None and ckpt_config.remote is not None else None
+    remote_steps: RemoteSteps | None = None
+    if remote_dir is not None:
+        # List the remote bucket once on rank 0 and broadcast so 512-rank runs never burst-list S3/R2
+        # and every rank agrees on the exact step and stale sets.
+        payload: list[object] = [None, checkpoint_step, False]
+        master_error: BaseException | None = None
+        if world.is_master:
+            try:
+                rs = list_remote_steps(from_url(remote_dir))
+                resolved_step = checkpoint_step
+                if resume is not None and resume.dir is None and resume.step is None:
+                    resolved_step = resolve_latest_step(
+                        ckpt_dir, rs, require_orchestrator=require_orchestrator, remote_dir=remote_dir
+                    )
+                payload[0] = rs
+                payload[1] = resolved_step
+            except BaseException as err:
+                master_error = err
+                payload[2] = True
+        torch.distributed.broadcast_object_list(payload, src=0, group=get_dcp_group())
+        if payload[2]:
+            if master_error is not None:
+                raise master_error
+            raise RuntimeError("Rank 0 failed while listing remote checkpoints; see rank 0 logs")
+        remote_steps = payload[0]  # type: ignore[assignment]
+        checkpoint_step = payload[1]  # type: ignore[assignment]
+
+    if resume is None:
+        return None, None, remote_steps
+
+    remote_parent_url: str | None = None
+    if (resume_url := resume.remote_url) is not None:
+        remote_parent_url, checkpoint_step = split_remote_step_url(resume_url)
+        step_dir = get_step_path(remote_resume_cache_dir(ckpt_dir, resume_url), checkpoint_step)
+    elif resume.local_dir is not None:
+        checkpoint_step = resume.dir_step
+        step_dir = resume.local_dir
+    else:
+        remote_parent_url = remote_dir
+        if checkpoint_step is None:
+            return None, None, remote_steps
+        step_dir = get_step_path(ckpt_dir, checkpoint_step)
+
+    if has_step_dir_name(model.name) and remote_parent_url is not None:
+        if world.is_master:
+            fetch_remote_model_files(from_url(remote_parent_url), checkpoint_step, step_dir)
+        torch.distributed.barrier(group=get_dcp_group())
+    use_resumed_model_files(model, tokenizer, step_dir)
+    return checkpoint_step, step_dir, remote_steps
 
 
 def setup_ckpt_manager(
@@ -970,11 +1144,17 @@ def setup_ckpt_manager(
     ckpt_config: TrainerCheckpointConfig | None,
     model_files: ModelFiles,
     resume: ResumeConfig | None = None,
+    *,
+    remote_steps: RemoteSteps | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
     return CheckpointManager(
-        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or TrainerCheckpointConfig(), model_files, resume
+        ckpt_output_dir(output_dir, ckpt_config),
+        ckpt_config or TrainerCheckpointConfig(),
+        model_files,
+        resume,
+        remote_steps=remote_steps,
     )
 
 

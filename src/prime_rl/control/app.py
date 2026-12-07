@@ -69,7 +69,7 @@ def create_app(
             progress = read_sync_progress(ckpt_dir)
             progress_step = progress["step"] if progress is not None else None
             steps = sorted(
-                set(get_all_ckpt_steps(ckpt_dir))
+                {step for step in get_all_ckpt_steps(ckpt_dir) if (get_step_path(ckpt_dir, step) / "trainer").exists()}
                 | remote_steps
                 | ({progress_step} if isinstance(progress_step, int) else set())
             )
@@ -87,6 +87,7 @@ def create_app(
                     phase="on_disk" if complete else "saving",
                 )
                 for step in get_all_ckpt_steps(ckpt_dir)
+                if (get_step_path(ckpt_dir, step) / "trainer").exists()
             ]
         )
 

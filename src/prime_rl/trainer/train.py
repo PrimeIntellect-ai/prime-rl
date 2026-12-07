@@ -13,7 +13,7 @@ from pathlib import Path
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
-from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
+from prime_rl.trainer.ckpt import Progress, prepare_resumed_model_files, setup_ckpt_manager, setup_model_files
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
@@ -41,7 +41,6 @@ from prime_rl.trainer.model import (
     setup_tokenizer,
     setup_model,
     take_moe_routing_stats,
-    use_resumed_model_files,
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
@@ -120,9 +119,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             checkpoint_step = config.resume.step
             if checkpoint_step is None:
                 checkpoint_step = resolve_latest_ckpt_step(ckpt_dir)
-    if checkpoint_step is not None:
-        resume_step_dir = config.resume.dir or get_step_path(ckpt_dir, checkpoint_step)
-        use_resumed_model_files(config.model, config.tokenizer, resume_step_dir)
 
     # Set precision
     setup_moe_comm_env(config.model)
@@ -131,6 +127,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
+    checkpoint_step, resume_step_dir, remote_steps = prepare_resumed_model_files(
+        config.model, config.tokenizer, ckpt_dir, config.resume, config.ckpt, checkpoint_step
+    )
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
@@ -165,7 +164,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # Set up checkpoint manager
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, model_files, resume=config.resume)
+    ckpt_manager = setup_ckpt_manager(
+        config.run_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+    )
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
     controller = Controller(requires_step=False)
@@ -179,11 +180,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     control_server.start()
 
     # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
-    if config.resume is not None and config.resume.dir is None:
-        if config.resume.step is None:
-            checkpoint_step = ckpt_manager.resolve_latest_step(checkpoint_step)
-        if checkpoint_step is not None:
-            ckpt_manager.prefetch(checkpoint_step)
+    if config.resume is not None and (resume_url := config.resume.remote_url) is not None:
+        resume_step_dir = ckpt_manager.prefetch_remote_dir(resume_url)
+    elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
+        resume_step_dir = get_step_path(ckpt_dir, checkpoint_step)
+        ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
@@ -227,7 +228,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         resume = None
         if checkpoint_step is not None and not (config.ckpt and config.ckpt.skip_dataloader):
             ckpt_manager.finish_pull()
-            path = config.resume.dir / "trainer" if config.resume.dir else ckpt_manager.get_ckpt_path(checkpoint_step)
+            path = (
+                (resume_step_dir / "trainer")
+                if resume_step_dir is not None
+                else ckpt_manager.get_ckpt_path(checkpoint_step)
+            )
             # Without the files, loading the checkpoint fails with its own error.
             if (path / "dataloader" / "rank_0.pt").exists():
                 resume = (saved_data_state(path / "dataloader"), checkpoint_step)
@@ -288,7 +293,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     progress = Progress()
 
     if checkpoint_step is not None:
-        resume_dir = config.resume.dir if config.resume else None
+        external_path = (
+            resume_step_dir / "trainer"
+            if config.resume is not None and config.resume.dir is not None and resume_step_dir is not None
+            else None
+        )
         skip = config.ckpt or TrainerCheckpointConfig()
         ckpt_manager.load(
             checkpoint_step,
@@ -296,12 +305,12 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             [optimizer],
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
-            path=resume_dir / "trainer" if resume_dir is not None else None,
+            path=external_path,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         if isinstance(dataset, SFTDataset) and not skip.skip_dataloader:
-            path = resume_dir / "trainer" if resume_dir is not None else ckpt_manager.get_ckpt_path(checkpoint_step)
+            path = external_path if external_path is not None else ckpt_manager.get_ckpt_path(checkpoint_step)
             view = dataset.saved_view(dataloader, path / "dataloader", world.rank, world.world_size)
             views = [json.loads(saved) for saved in all_gather_bytes(json.dumps(view).encode())]
             if (start := dataset.start_together(dataloader, views)) is not None:
