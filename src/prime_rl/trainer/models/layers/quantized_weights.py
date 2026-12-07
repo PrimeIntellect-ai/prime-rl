@@ -143,11 +143,14 @@ class QuantizedWeightShard(torch.Tensor):
             _CASTS[key] = ((_pack(operands),) if mesh_size == 1 else operands), layout
         return _CASTS[key]
 
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+    def _check_even_shard(self, mesh, outer_size) -> None:
         if self._tensor.shape != (outer_size[0] // mesh.size(), *outer_size[1:]):
             raise ValueError(
                 f"Quantized all-gather needs FSDP to shard dim 0 evenly, got a shard {tuple(self._tensor.shape)}"
             )
+
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        self._check_even_shard(mesh, outer_size)
         inputs, layout = self._all_gather_inputs(mesh.size(), mp_policy.param_dtype or self.dtype)
         return inputs, layout if mesh.size() == 1 else None
 

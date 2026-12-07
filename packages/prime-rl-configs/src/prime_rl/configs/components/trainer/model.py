@@ -163,6 +163,16 @@ class MXFP8Config(BaseConfig):
     extra_ignore_patterns: list[str] = []
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the MXFP8 linears' weights as their MXFP8 casts instead of in bf16, and the GEMMs read the
+    gathered casts: one weight cast per optimizer step instead of one per GEMM call. MXFP8 scales are not transpose
+    invariant, so the forward all-gather sends the cast scaled along the input dim and the backward all-gather sends
+    both casts (the recompute reads the first, the input gradient the second): about 1 and 2 bytes per element instead
+    of 2 and 2. Each rank keeps its shard's casts until the optimizer step (about two bytes per shard element). The
+    casts start from the bf16 rounding of the master weight, as the GEMMs cast the bf16 all-gathered weight, so the
+    numerics do not change. Applies to the linears whose rows split into whole 32-row blocks over the FSDP ranks; the
+    others keep the bf16 all-gather."""
+
 
 QuantizationConfig: TypeAlias = Annotated[FP8Config | MXFP8Config, Field(discriminator="type")]
 
@@ -312,7 +322,13 @@ class TrainerModelConfig(BaseModelConfig):
     @model_validator(mode="after")
     def validate_quantized_all_gather(self):
         dense = getattr(self.quantization, "quantized_all_gather", False)
-        experts = getattr(self.moe.compute, "quantized_all_gather", False)
+        experts = getattr(self.moe.compute, "quantized_all_gather", False) or getattr(
+            self.moe.dispatch, "quantized_all_gather", False
+        )
+        if getattr(self.moe.compute, "quantized_all_gather", False) and self.moe.dispatch.type == "mega_moe":
+            raise ValueError(
+                "model.moe.compute does not apply to Mega MoE layers: set model.moe.dispatch.quantized_all_gather"
+            )
         if (dense or experts) and self.lora is not None:
             raise ValueError("quantized_all_gather does not support model.lora")
         # Full offload recasts the GPU parameters to their compute dtype, which drops the quantized shards

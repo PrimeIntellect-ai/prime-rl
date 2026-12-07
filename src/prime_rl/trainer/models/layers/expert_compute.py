@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib
 from collections.abc import Callable
 from functools import partial
 from types import ModuleType
@@ -127,7 +128,10 @@ class DeepGemmFP8ExpertCompute(GroupedGemmExpertCompute):
 
 class MXFP8ExpertCompute(GroupedGemmExpertCompute):
     def __init__(self, kernel: ModuleType, high_precision_wgrad: bool) -> None:
+        from prime_rl.trainer.models.layers.mxfp8_grouped_gemm import mxfp8_grouped_gemm
+
+        gemm_module = importlib.import_module(f"{kernel.__name__}.grouped_gemm")
         super().__init__(
-            partial(kernel.grouped_gemm, high_precision_wgrad=high_precision_wgrad),
+            partial(mxfp8_grouped_gemm, gemm_module=gemm_module, high_precision_wgrad=high_precision_wgrad),
             token_group_alignment=kernel.TOKEN_GROUP_ALIGNMENT,
         )

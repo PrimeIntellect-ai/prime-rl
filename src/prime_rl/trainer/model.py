@@ -39,7 +39,11 @@ from prime_rl.configs.components.trainer.model import (
     MXFP8Config,
     TrainerModelConfig,
 )
-from prime_rl.configs.components.trainer.moe import DeepGemmFP8MoEComputeConfig
+from prime_rl.configs.components.trainer.moe import (
+    DeepGemmFP8MoEComputeConfig,
+    MXFP8MoEComputeConfig,
+    NVFP4MoEComputeConfig,
+)
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
     get_activation_checkpoint_wrapper,
@@ -63,7 +67,7 @@ from prime_rl.trainer.models.fusions import (
     write_back_loaded_packed_parameters,
 )
 from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
-from prime_rl.trainer.models.layers.expert_compute import DeepGemmFP8ExpertCompute
+from prime_rl.trainer.models.layers.expert_compute import DeepGemmFP8ExpertCompute, MXFP8ExpertCompute
 from prime_rl.trainer.models.layers.fp8_linear import Float8BlockwiseLinear, replace_linear_with_fp8_blockwise_linear
 from prime_rl.trainer.models.layers.fp8_weights import (
     all_gather_dense_weight_in_fp8,
@@ -71,7 +75,13 @@ from prime_rl.trainer.models.layers.fp8_weights import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_weights import (
+    all_gather_expert_weights_in_mxfp8,
+    all_gather_linear_weight_in_mxfp8,
+    all_gather_mega_moe_weights_in_mxfp8,
+    link_phased_shards,
+)
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
@@ -1047,6 +1057,46 @@ def apply_quantized_all_gather(model: nn.Module, config: TrainerModelConfig, par
         for module in experts:
             all_gather_expert_weights_in_fp8(module, shard_size)
         logger.info(f"FSDP all-gathers the weights of {len(experts)} FP8 routed-expert groups in FP8")
+    if isinstance(quant, MXFP8Config) and quant.quantized_all_gather:
+        shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+        linears = [module for module in model.modules() if type(module) is MXFP8Linear and module.weight is not None]
+        gathered = sum(all_gather_linear_weight_in_mxfp8(linear, shard_size) for linear in linears)
+        logger.info(
+            f"FSDP all-gathers {gathered}/{len(linears)} MXFP8 linear weights in MXFP8 (the others' rows do not split "
+            f"into whole 32-row blocks over {shard_size} FSDP ranks)"
+        )
+    compute = config.moe.compute
+    if isinstance(compute, (MXFP8MoEComputeConfig, NVFP4MoEComputeConfig)) and compute.quantized_all_gather:
+        from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute
+        from prime_rl.trainer.models.layers.nvfp4_weights import all_gather_expert_weights_in_nvfp4
+
+        if isinstance(compute, MXFP8MoEComputeConfig):
+            name, compute_cls, wrap = "MXFP8", MXFP8ExpertCompute, all_gather_expert_weights_in_mxfp8
+        else:
+            name, compute_cls, wrap = "NVFP4", NVFP4ExpertCompute, all_gather_expert_weights_in_nvfp4
+        shard_size = parallel_dims.get_mesh("dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp").size()
+        experts = [
+            module
+            for module in model.modules()
+            if isinstance(module, GroupedExperts) and isinstance(module.compute, compute_cls)
+        ]
+        for module in experts:
+            wrap(module, shard_size)
+        logger.info(f"FSDP all-gathers the weights of {len(experts)} {name} routed-expert groups in {name}")
+    if getattr(config.moe.dispatch, "quantized_all_gather", False):
+        from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
+        from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute
+
+        shard_size = parallel_dims.get_mesh("dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp").size()
+        experts = [
+            module
+            for module in model.modules()
+            if isinstance(module, GroupedExperts)
+            and isinstance(module.compute, (MegaMoEExpertCompute, LLEPMegaMoEExpertCompute))
+        ]
+        for module in experts:
+            all_gather_mega_moe_weights_in_mxfp8(module, shard_size)
+        logger.info(f"FSDP all-gathers the weights of {len(experts)} MXFP8 Mega MoE expert groups in MXFP8")
 
 
 def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
@@ -1202,6 +1252,7 @@ def setup_model(
         apply_compile(model, config.compile)
 
     setup_fsdp(model, config, parallel_dims)
+    link_phased_shards(model)
 
     if loading_from_checkpoint_later:
         logger.warning(
