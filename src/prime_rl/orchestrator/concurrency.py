@@ -741,7 +741,8 @@ class ConcurrencyController(Reconfigurable):
         self.cap = float(base.cap)
         self.apply_limit(base.cap, reason="step rejected")
         # Re-measure the reference level: the pool and the workload moved during the step
-        self.restart_steps(direction=-self.direction)
+        # A hold keeps the direction next_step chose; a rejected step turns back
+        self.restart_steps(direction=self.direction if level.cap == base.cap else -self.direction)
         return False
 
     def next_step(self) -> None:
@@ -760,6 +761,7 @@ class ConcurrencyController(Reconfigurable):
             if self.floor is not None:
                 step = min(step, base.cap / (self.floor * STEP_MIN))
             if step < STEP_MIN:
+                self.direction = 1  # after the hold, step up unless the trainer is still fed
                 self.level = Level(cap=base.cap)
                 return
         if self.direction > 0 and self.ceiling is not None and base.cap * step > self.ceiling:
