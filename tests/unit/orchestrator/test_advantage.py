@@ -245,6 +245,52 @@ def test_grpo_pass_metric_handles_explicitly_skipped_scoring(peer_pass, expected
     assert _shaped(heads) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("gate", "rewards", "labels", "expected"),
+    [
+        ({}, [0.8, 0.6, 0.4], [0, 0, 0], [0.6, 0.0, 0.4]),
+        ({"binary_on_full_pass": True}, [1.0, 0.6, 1.0], [0, 0, 0], [0.75, 0.0, 1.0]),
+        ({"binary_on_pass_metric": "solved"}, [0.8, 0.6, 1.0], [1, 1, 0], [0.75, 0.0, 0.0]),
+        ({"binary_on_pass_metric": "solved"}, [0.8, 0.6, 1.0], [0, 0, 0], [0.6, 0.0, 1.0]),
+    ],
+)
+def test_grpo_reward_multiplier_follows_pass_gate(gate, rewards, labels, expected):
+    group = [
+        _make_episode(reward, metrics={"solved": label, "factor": factor})
+        for reward, label, factor in zip(rewards, labels, [0.75, 0.0, 1.0], strict=True)
+    ]
+    config = GRPOAlgoConfig(reward_multiplier_metric="factor", **gate)
+    heads = _score(GRPOAlgorithm(config, clients=None), group)
+    assert [head.traces[0].reward for head in heads] == rewards
+    assert _shaped(heads) == pytest.approx(expected)
+    mean = sum(expected) / len(expected)
+    assert [_scalar(head) for head in heads] == pytest.approx([reward - mean for reward in expected], abs=1e-6)
+
+
+@pytest.mark.parametrize("factor", [None, -0.01, 1.01, float("nan"), float("inf")])
+def test_grpo_reward_multiplier_rejects_invalid_scored_metrics(factor):
+    algo = GRPOAlgorithm(GRPOAlgoConfig(reward_multiplier_metric="factor"), clients=None)
+    with pytest.raises(ValueError, match="Expected trace metric 'factor'"):
+        _score(algo, [_make_episode(0.0, metrics={} if factor is None else {"factor": factor})])
+
+
+def test_grpo_reward_multiplier_preserves_skipped_fixed_reward():
+    algo = GRPOAlgorithm(GRPOAlgoConfig(reward_multiplier_metric="factor"), clients=None)
+    skipped = _make_episode(-0.1)
+    skipped.traces[0].info["scoring_skipped"] = "limit"
+    heads = _score(algo, [_make_episode(1.0, metrics={"factor": 0.5}), skipped])
+    assert _shaped(heads) == pytest.approx([0.5, -0.1])
+
+
+def test_grpo_reward_multiplier_precedes_length_cost_and_weighted_baseline():
+    group = [_make_episode(1.0, 2, metrics={"factor": 0.5}), _make_episode(1.0, 6, metrics={"factor": 1.0})]
+    cost = CostLengthPenaltyConfig(weight=0.1, num_output_tokens_weight=1.0, num_input_tokens_weight=0.0)
+    config = GRPOAlgoConfig(reward_multiplier_metric="factor", length_penalty=cost, length_weighted_baseline=True)
+    heads = _score(GRPOAlgorithm(config, clients=None), group)
+    assert _shaped(heads) == pytest.approx([0.3, 0.4])
+    assert [_scalar(head) for head in heads] == pytest.approx([-0.075, 0.025], abs=1e-6)
+
+
 def test_grpo_plain_mean():
     advs = _grpo(_make_group(rewards=[1.0, 0.5, 0.8], completion_lengths=[10, 12, 8]))
     assert len(advs) == 3

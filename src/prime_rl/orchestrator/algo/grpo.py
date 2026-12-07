@@ -65,6 +65,7 @@ class GRPOAlgorithm(Algorithm):
         self.length_penalty = config.length_penalty
         self.binary_on_full_pass = config.binary_on_full_pass
         self.binary_on_pass_metric = config.binary_on_pass_metric
+        self.reward_multiplier_metric = config.reward_multiplier_metric
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
@@ -94,6 +95,16 @@ class GRPOAlgorithm(Algorithm):
                     passes.append(bool(label))
             if any(passes):
                 scores = [float(passed) for passed in passes]
+        if self.reward_multiplier_metric is not None:
+            for i, trace in enumerate(traces):
+                multiplier = trace.metrics.get(self.reward_multiplier_metric)
+                if multiplier is None and trace.info.get("scoring_skipped") and trace.reward <= 0:
+                    continue
+                if multiplier is None or not 0 <= multiplier <= 1:
+                    raise ValueError(
+                        f"Expected trace metric {self.reward_multiplier_metric!r} in [0, 1], got {multiplier!r}"
+                    )
+                scores[i] *= multiplier
         rewards = torch.tensor(scores, dtype=torch.float32)
         length_penalty = self.length_penalty
         if length_penalty is None or not (rewards > 0).any():
