@@ -7,7 +7,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import HierarchicalGRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_reward_advantage
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage, group_baseline
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -38,6 +38,6 @@ class HierarchicalGRPOAlgorithm(Algorithm):
             key = (trace.agent.name, episode.id if episode_scoped else None)
             peers[key].append(trace)
         for members in peers.values():
-            baseline = sum(trace.reward for trace in members) / len(members)
+            baseline = group_baseline([trace.reward for trace in members])
             for trace in members:
                 assign_reward_advantage(trace, trace.reward, baseline)
