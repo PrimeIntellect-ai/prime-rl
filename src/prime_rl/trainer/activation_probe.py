@@ -3,7 +3,8 @@
 Set ``PRIME_ACTIVATION_PROBE`` to the import path (``my_probes.refusal.RefusalCosine``) of an ``nn.Module``, or of a
 function or class that builds one, with
 - ``layers``: the decoder layers whose output it reads, i.e. the residual stream at the end of each (``-1`` is the last
-  layer, before the final norm). Layer ``i`` is HF ``hidden_states[i + 1]`` and vLLM aux hidden state ``i + 1``.
+  layer). Layer ``i`` is HF ``hidden_states[i + 1]`` and vLLM aux hidden state ``i + 1``, except that the last layer's
+  output is read before the final norm, while HF ``hidden_states[-1]`` is after it.
 - ``forward(*hiddens)``: one fp32 ``[rows, hidden]`` tensor per entry of ``layers`` to ``[rows, K]`` (or ``[rows]``)
   scores. It must be row-wise (row r of the output reads only row r of each input), as linear, cosine-similarity and
   MLP probes are.
@@ -44,7 +45,7 @@ def setup_activation_probe(model: nn.Module, device: str = "cuda") -> dict[str, 
     if not (path := os.environ.get("PRIME_ACTIVATION_PROBE")):
         return None
     probe = import_object(path)
-    probe = (probe if isinstance(probe, nn.Module) else probe()).to(device, torch.float32).eval().requires_grad_(False)
+    probe = (probe if isinstance(probe, nn.Module) else probe()).to(device, torch.float32).eval()
     language_model = get_language_model(model)
     layers, hidden_size = language_model.layers, language_model.config.hidden_size
     if not probe.layers or not all(-len(layers) <= i < len(layers) for i in probe.layers):
@@ -61,7 +62,7 @@ def setup_activation_probe(model: nn.Module, device: str = "cuda") -> dict[str, 
             isinstance(t, torch.Tensor) and t.is_floating_point() for t in rest
         ):
             raise ValueError(f"Activation probe layer {i} does not return one residual stream")
-        hiddens[i] = hidden.detach()
+        hiddens[i] = hidden
         if i < max(taps):
             return
         rows = [hiddens[j].flatten(0, 1) for j in taps]

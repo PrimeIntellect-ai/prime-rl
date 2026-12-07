@@ -255,7 +255,7 @@ def train(config: TrainerConfig):
     from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
-    probe = setup_activation_probe(model)
+    probe_out = setup_activation_probe(model)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
     materialize_images = None
@@ -656,8 +656,8 @@ def train(config: TrainerConfig):
             tensor_stats.add("loss", loss / max_scale * cp_size)
 
             tensor_stats.add("entropy", out["entropy"], loss_mask, env_ids, env_names)
-            if probe is not None:  # [1, T/cp, K]; row t pairs with loss_mask[t], as on inference
-                scores = probe.pop("scores")
+            if probe_out is not None:  # [1, T/cp, K]; row t pairs with loss_mask[t], as on inference
+                scores = probe_out.pop("scores")
                 if cp_enabled:
                     scores = gather_for_cp_wo_grad(scores, cp_size, cp_group)
                 for k in range(scores.shape[-1]):

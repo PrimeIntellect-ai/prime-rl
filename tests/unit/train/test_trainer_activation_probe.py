@@ -7,6 +7,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.utils.checkpoint import set_checkpoint_early_stop
 
+from prime_rl.trainer import activation_probe
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
@@ -57,8 +58,8 @@ def layer_outputs(model: nn.Module, hidden: torch.Tensor) -> list[torch.Tensor]:
 @pytest.mark.parametrize("extra", [None, torch.zeros(1, dtype=torch.long)])
 def test_probe_scores_the_residual_stream_once_per_forward(monkeypatch, extra):
     """Without the env var nothing is wrapped. With it, a cosine probe over several layers scores their output residual
-    streams once per forward: after a compiled layer, after a checkpointed one (not again in its backward recompute),
-    and past the integer indices some layers also return."""
+    streams once per forward, chunk by chunk: after a compiled layer, after a checkpointed one (not again in its backward
+    recompute), and past the integer indices some layers also return."""
     model = make_model(extra)
     model.model.layers[1].compile(backend="eager", fullgraph=True)
     model.model.layers[2] = checkpoint_wrapper(model.model.layers[2])
@@ -66,6 +67,7 @@ def test_probe_scores_the_residual_stream_once_per_forward(monkeypatch, extra):
     assert setup_activation_probe(model, device="cpu") is None
 
     monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.CosineProbe")
+    monkeypatch.setattr(activation_probe, "CHUNK_SIZE", 3)  # several chunks per forward
     probe = setup_activation_probe(model, device="cpu")
     for seq_len in (5, 7):
         with set_checkpoint_early_stop(False):  # the recompute runs the whole checkpointed layer
