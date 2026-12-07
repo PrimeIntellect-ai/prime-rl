@@ -258,6 +258,78 @@ def test_solve_rates():
     assert rates == (0.25, 0.25, 0.5)
 
 
+def test_solve_rates_with_correctness_threshold():
+    continuous = {
+        "all_high": [0.95, 0.98],
+        "boundary": [0.8, 0.85],
+        "all_low": [0.05, 0.02],
+        "mixed": [0.5, 0.9],
+    }
+    episodes = [mk(reward=r, group_id=g, env_name="cont") for g, rs in continuous.items() for r in rs]
+
+    # Without a threshold, continuous rewards retain legacy binary classification.
+    default_out = train_episodes(episodes).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert default_out["train/agg/all/agent/solved_all"] == 0.0
+    assert default_out["train/agg/all/agent/solved_none"] == 0.0
+    assert default_out["train/agg/all/agent/solved_some"] == 1.0
+
+    # With a threshold, all_high + boundary -> solved_all, all_low -> solved_none, mixed -> solved_some.
+    threshold_out = TrainEpisodes(
+        episodes,
+        {ep.traces[0].id for ep in episodes},
+        {ep.id for ep in episodes},
+        correctness_thresholds={"cont": 0.8},
+    ).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        threshold_out["train/agg/all/agent/solved_all"],
+        threshold_out["train/agg/all/agent/solved_none"],
+        threshold_out["train/agg/all/agent/solved_some"],
+    ) == (0.5, 0.25, 0.25)
+
+
+def test_solve_rates_mixed_env_thresholds_and_rollout_window():
+    mixed_episodes = [
+        mk(reward=0.85, group_id="m0", env_name="math"),
+        mk(reward=0.90, group_id="m0", env_name="math"),  # >= 0.8 -> solved_all
+        mk(reward=0.45, group_id="c0", env_name="code"),
+        mk(reward=0.40, group_id="c0", env_name="code"),  # < 0.5 -> solved_none
+        mk(reward=1.0, group_id="b0", env_name="binary"),
+        mk(reward=0.0, group_id="b0", env_name="binary"),  # None (binary) -> solved_some
+    ]
+    thresholds = {"math": 0.8, "code": 0.5, "binary": None}
+    batch = TrainEpisodes(
+        mixed_episodes,
+        {ep.traces[0].id for ep in mixed_episodes},
+        {ep.id for ep in mixed_episodes},
+        correctness_thresholds=thresholds,
+    )
+    agg = batch.metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        agg["train/agg/all/agent/solved_all"],
+        agg["train/agg/all/agent/solved_none"],
+        agg["train/agg/all/agent/solved_some"],
+    ) == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+
+    # .effective must retain correctness_thresholds when sliced.
+    eff_all = batch.effective.metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        eff_all["train/agg/all/agent/solved_all"],
+        eff_all["train/agg/all/agent/solved_none"],
+        eff_all["train/agg/all/agent/solved_some"],
+    ) == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+
+    window = RolloutWindow()
+    for env_name, env_episodes in batch.by_env().items():
+        window.observe(env_episodes, [], None, env_name=env_name, queued_trace_ids=set())
+    window_out = window.metrics.to_dict()
+    assert window_out["train/agg/all/agent/solved_all"] == pytest.approx(1 / 3)
+    assert window_out["train/agg/all/agent/solved_none"] == pytest.approx(1 / 3)
+    assert window_out["train/agg/all/agent/solved_some"] == pytest.approx(1 / 3)
+    assert window_out["train/math/all/agent/solved_all"] == 1.0
+    assert window_out["train/code/all/agent/solved_none"] == 1.0
+    assert window_out["train/binary/all/agent/solved_some"] == 1.0
+
+
 def test_stop_condition_breakdown():
     truncated = [mk(is_truncated=True, stop_condition=c) for c in ("length", "max_turns", "prompt_too_long")]
     out = train_wandb(truncated + [mk(stop_condition=None)])
@@ -440,3 +512,38 @@ def test_eval_accumulator_matches_eval_episodes():
     assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
     assert acc.policy_versions == {1, 2}
     assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]
+
+
+def test_eval_solve_rates_with_correctness_threshold():
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig
+    from prime_rl.orchestrator.eval_sink import EvalSink
+    from prime_rl.orchestrator.metrics import dispatch_failure_metrics
+
+    episodes = [
+        mk(reward=0.85, group_id="g0"),
+        mk(reward=0.90, group_id="g0"),  # solved_all
+        mk(reward=0.20, group_id="g1"),
+        mk(reward=0.79, group_id="g1"),  # solved_none
+    ]
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+    acc = EvalAccumulator("x", group_size=2, correctness_threshold=0.8)
+    for ep in episodes:
+        acc.add_episode(ep)
+    ref = EvalEpisodes(episodes, group_size=2, correctness_threshold=0.8)
+    got = acc.to_wandb()
+    expected = (
+        ref.metrics.to_wandb(prefix="eval/x", subset="all")
+        | ref.effective.metrics.to_wandb(prefix="eval/x", subset="effective")
+        | dispatch_failure_metrics([], prefix="eval/x/all", total_attempts=len(episodes))
+    )
+    assert got == pytest.approx(expected)
+    assert got["eval/x/all/agent/solved_all"] == 0.5
+    assert got["eval/x/all/agent/solved_none"] == 0.5
+    assert got["eval/x/all/agent/solved_some"] == 0.0
+
+    eval_cfg = EvalSourceConfig(name="x", env={"id": "single-agent"}, group_size=2, correctness_threshold=0.8)
+    sink = EvalSink(eval_envs=SimpleNamespace(get=lambda name: SimpleNamespace(config=eval_cfg, examples=[1, 2])))
+    assert sink._accumulator(("x", 0)).correctness_threshold == 0.8

@@ -32,6 +32,9 @@ class EnvConfig(BaseConfig):
     select: vf.SelectConfig = vf.SelectConfig()
     """Which of the taskset's tasks this source uses: ``include``/``exclude`` by ``idx``, ``ids``, ``keys`` or ``names``, then ``shuffle``, ``skip`` and ``limit``, applied in that order."""
 
+    correctness_threshold: float | None = Field(None, allow_inf_nan=False)
+    """Reward threshold at or above which a rollout counts as solved in ``solved_*`` metrics. ``None`` preserves exact binary checks."""
+
     @model_validator(mode="before")
     @classmethod
     def _resolve_env(cls, data):
@@ -220,6 +223,9 @@ class TrainConfig(SourceGroupConfig):
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
 
+    correctness_threshold: float | None = Field(None, allow_inf_nan=False)
+    """Reward threshold at or above which a rollout counts as solved in ``solved_*`` metrics, inherited by every training source unless overridden."""
+
     @model_validator(mode="after")
     def validate_unique_env_names(self):
         env_names = [env.resolved_name for env in self.source]
@@ -246,6 +252,9 @@ class EvalSourcesConfig(SourceGroupConfig):
 
     group_size: int = Field(1, ge=1)
     """Rollouts per example that every eval source inherits."""
+
+    correctness_threshold: float | None = Field(None, allow_inf_nan=False)
+    """Reward threshold at or above which a rollout counts as solved in ``solved_*`` metrics, inherited by every eval source unless overridden."""
 
     @model_validator(mode="after")
     def validate_non_empty_sources(self):
