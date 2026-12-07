@@ -64,6 +64,7 @@ class GRPOAlgorithm(Algorithm):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
         self.binary_on_full_pass = config.binary_on_full_pass
+        self.binary_on_pass_metric = config.binary_on_pass_metric
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
@@ -75,10 +76,22 @@ class GRPOAlgorithm(Algorithm):
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         scores = [trace.reward for trace in traces]
-        if self.binary_on_full_pass:
+        if self.binary_on_full_pass or self.binary_on_pass_metric is not None:
             if not all(math.isfinite(score) for score in scores):
                 raise ValueError("Non-finite training reward")
-            passes = [math.isclose(score, 1.0, rel_tol=0.0, abs_tol=1e-12) for score in scores]
+            if self.binary_on_pass_metric is None:
+                passes = [math.isclose(score, 1.0, rel_tol=0.0, abs_tol=1e-12) for score in scores]
+            else:
+                passes = []
+                for trace in traces:
+                    label = trace.metrics.get(self.binary_on_pass_metric)
+                    if label is None and trace.info.get("scoring_skipped") and trace.reward <= 0:
+                        label = 0
+                    if label not in (0, 1):
+                        raise ValueError(
+                            f"Expected trace metric {self.binary_on_pass_metric!r} to be 0 or 1, got {label!r}"
+                        )
+                    passes.append(bool(label))
             if any(passes):
                 scores = [float(passed) for passed in passes]
         rewards = torch.tensor(scores, dtype=torch.float32)

@@ -219,6 +219,32 @@ def test_grpo_binary_on_full_pass(enabled, scores, expected):
     assert [_scalar(head) for head in heads] == pytest.approx([r - mean for r in expected], abs=1e-6)
 
 
+@pytest.mark.parametrize(("labels", "expected"), [([1, 0, 1], [1, 0, 1]), ([0, 0, 0], [0.98, 1.0, 0.9])])
+def test_grpo_binary_on_pass_metric(labels, expected):
+    rewards = [0.98, 1.0, 0.9]
+    group = [_make_episode(score, metrics={"solved": flag}) for score, flag in zip(rewards, labels)]
+    config = GRPOAlgoConfig(binary_on_pass_metric="solved", binary_on_full_pass=True)
+    heads = _score(GRPOAlgorithm(config, clients=None), group)
+    assert [head.traces[0].reward for head in heads] == rewards
+    assert _shaped(heads) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("metrics", [{}, {"solved": 0.5}])
+def test_grpo_binary_on_pass_metric_requires_binary_labels(metrics):
+    algo = GRPOAlgorithm(GRPOAlgoConfig(binary_on_pass_metric="solved"), clients=None)
+    with pytest.raises(ValueError, match="Expected trace metric 'solved'"):
+        _score(algo, [_make_episode(1.0, metrics=metrics)])
+
+
+@pytest.mark.parametrize("peer_pass,expected", [(1, [1.0, 0.0]), (0, [0.8, -0.1])])
+def test_grpo_pass_metric_handles_explicitly_skipped_scoring(peer_pass, expected):
+    skipped = _make_episode(-0.1)
+    skipped.traces[0].info["scoring_skipped"] = "limit"
+    group = [_make_episode(0.8, metrics={"solved": peer_pass}), skipped]
+    heads = _score(GRPOAlgorithm(GRPOAlgoConfig(binary_on_pass_metric="solved"), clients=None), group)
+    assert _shaped(heads) == pytest.approx(expected)
+
+
 def test_grpo_plain_mean():
     advs = _grpo(_make_group(rewards=[1.0, 0.5, 0.8], completion_lengths=[10, 12, 8]))
     assert len(advs) == 3
