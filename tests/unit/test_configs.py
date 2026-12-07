@@ -1110,38 +1110,6 @@ def test_rl_warns_about_servers_it_does_not_start():
         )
 
 
-def test_rl_warns_qwen35_plus_prefill_cudagraph():
-    dep8 = {
-        "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1, "num_infer_replicas": 1},
-        "slurm": {},
-        "model": {"name": "Qwen/Qwen3.6-35B-A3B"},
-        "inference": {"vllm": {"tensor_parallel_size": 1, "data_parallel_size": 8, "enable_expert_parallel": True}},
-    }
-    with pytest.warns(UserWarning, match="max_prefill_cudagraph_capture_tokens = 4096.*prefill_schedule_interval = 2"):
-        rl_config(**dep8)
-
-    with pytest.warns(UserWarning, match="max_prefill_cudagraph_capture_tokens = 4096"):
-        rl_config(model={"name": "Qwen/Qwen3.8-27B"}, inference={"vllm": {"tensor_parallel_size": 1}})
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        rl_config(
-            **{
-                **dep8,
-                "inference": {
-                    "vllm": {
-                        "tensor_parallel_size": 1,
-                        "data_parallel_size": 8,
-                        "enable_expert_parallel": True,
-                        "prefill_schedule_interval": 2,
-                        "compilation_config": {"max_prefill_cudagraph_capture_tokens": 4096},
-                    }
-                },
-            }
-        )
-        rl_config(model={"name": "Qwen/Qwen3-0.6B"}, inference={"vllm": {"tensor_parallel_size": 1}})
-
-
 def test_rl_launcher_gives_the_admin_token_to_callers_and_its_digest_to_checkers():
     from prime_rl.entrypoints.rl import admin_token_uses
     from prime_rl.utils.admin_token import admin_token_digest

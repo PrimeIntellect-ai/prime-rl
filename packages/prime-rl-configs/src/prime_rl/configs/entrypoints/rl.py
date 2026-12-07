@@ -1,4 +1,3 @@
-import re
 import uuid
 import warnings
 from pathlib import Path
@@ -876,66 +875,6 @@ class RLConfig(EntrypointConfig):
                 "Truncated train sampling or sampler logprobs with no managed inference server: set "
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
-                stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def warn_qwen35_plus_prefill_cudagraph(self):
-        if self.inference is None:
-            return self
-        vllm = self.inference.vllm
-        model_name = vllm.model or self.model.name
-        if not re.search(r"qwen(?:3\.[5-9]|4)(?:[^0-9]|$)", model_name, re.IGNORECASE):
-            return self
-        extra = vllm.model_extra or {}
-        if extra.get("enforce_eager"):
-            return self
-        cc = extra.get("compilation_config")
-        has_prefill_cg = isinstance(cc, dict) and (
-            cc.get("cudagraph_mode") == "NONE"
-            or any(
-                cc.get(key) is not None
-                for key in (
-                    "max_prefill_cudagraph_capture_tokens",
-                    "prefill_cudagraph_capture_token_sizes",
-                    "max_cudagraph_capture_size",
-                    "cudagraph_capture_sizes",
-                )
-            )
-        )
-        is_colocated_dp_ep = (
-            vllm.enable_expert_parallel
-            and isinstance(vllm.data_parallel_size, int)
-            and vllm.data_parallel_size > 1
-            and self.inference.deployment.type != "disaggregated"
-        )
-        missing_cg = not has_prefill_cg
-        missing_psi = is_colocated_dp_ep and "prefill_schedule_interval" not in extra
-        if not missing_cg and not missing_psi:
-            return self
-        if missing_cg and missing_psi:
-            warnings.warn(
-                f"{model_name} on SM90 (H100/H200) defaults to a 512-token prefill CUDA graph cap "
-                "(vllm-project/vllm#65973) and unaligned DP prefill steps, which can halve multi-turn DEP "
-                "throughput. On Hopper GPUs, consider setting [inference.vllm] "
-                "compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 } and "
-                "prefill_schedule_interval = 2 (not needed on B200/SM100).",
-                stacklevel=2,
-            )
-        elif missing_cg:
-            warnings.warn(
-                f"{model_name} on SM90 (H100/H200) defaults to a 512-token prefill CUDA graph cap "
-                "(vllm-project/vllm#65973), causing >512-token prefill chunks to run in eager Python. "
-                "On Hopper GPUs, consider setting [inference.vllm] "
-                "compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 } (not needed on B200/SM100).",
-                stacklevel=2,
-            )
-        else:
-            warnings.warn(
-                f"{model_name} with colocated DP+EP defaults to prefill_schedule_interval = 1, so staggered "
-                "prefills pull pure-decode ranks out of FULL CUDA graphs. Consider setting [inference.vllm] "
-                "prefill_schedule_interval = 2.",
                 stacklevel=2,
             )
         return self
