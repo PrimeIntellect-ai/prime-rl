@@ -580,7 +580,7 @@ class RLConfig(EntrypointConfig):
     """Shared model config. If None, falls back to the sub-config model settings."""
 
     tokenizer: TokenizerConfig | None = None
-    """Shared tokenizer config. Propagated to trainer, orchestrator, and inference. If None, each component uses its own tokenizer config (defaulting to model name)."""
+    """Shared tokenizer config. Propagated to the trainer and to inference (vLLM's ``--tokenizer`` and ``--chat-template``). The orchestrator does not read it: its renderer resolves the tokenizer from ``orchestrator.model.name``. If None, each component uses its own tokenizer config (defaulting to model name)."""
 
     max_steps: int | None = None
     """Maximum training steps of the trainer and the orchestrator. If None, the run does not stop on its own."""
