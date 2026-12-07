@@ -65,6 +65,14 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     recipe: MXFP8Recipe = "mxfp8_rceil"
     """MXFP8 expert-compute recipe."""
 
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the routed experts' weights as their MXFP8 casts instead of in bf16, and the grouped GEMMs read
+    the gathered casts: one weight cast per optimizer step instead of one per GEMM call. The forward all-gather sends
+    the cast scaled along the input dim and the backward all-gather sends it with the cast scaled along the output dim
+    (the recompute reads the first, the input gradient the second): about 1 and 2 bytes per element instead of 2 and 2.
+    Each rank keeps its experts' casts until the optimizer step (about two bytes per shard element). The numerics do
+    not change. Needs each rank's experts to split evenly over the FSDP ranks that shard them."""
+
 
 class NVFP4MoEComputeConfig(MoEComputeConfigBase):
     """Run routed experts with the numerics of vLLM's online ``nvfp4_per_token`` MoE: NVFP4 forward with per-token
@@ -75,6 +83,14 @@ class NVFP4MoEComputeConfig(MoEComputeConfigBase):
     four_over_six: bool = False
     """Choose each activation block's scale with 4/6 (the lower-error of the max-6 and max-4 scales), as FlashInfer's
     ``FLASHINFER_NVFP4_4OVER6``. ``rl`` applies the same setting to the engines. Weights never use it."""
+
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the routed experts' weights as their NVFP4 quantization (packed values, block scales and the
+    per-expert scale) instead of in bf16: about 0.56 bytes per element instead of 2, in the forward and the backward
+    all-gather. Each rank quantizes its experts once per optimizer step and keeps the result until the optimizer step;
+    the backward requantizes the gathered weights to MXFP8 as before. The numerics do not change. Needs the ``gate_up``
+    fusion (gate and up share each expert's scale) and each rank's experts to split evenly over the FSDP ranks that
+    shard them."""
 
     @property
     def flashinfer_env(self) -> dict[str, str]:
@@ -170,12 +186,27 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
     ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
+    quantized_all_gather: bool = False
+    """``mxfp8`` only: FSDP all-gathers the routed experts' weights as the MXFP8 operands the kernels read instead of
+    in bf16, and the kernels read the gathered operands: one weight cast per optimizer step instead of one per kernel
+    call. The forward all-gather sends the operands scaled along the input dim and the backward all-gather sends them
+    with the operands scaled along the output dim (the recompute reads the first, the backward kernel both): about 1
+    and 2 bytes per element instead of 2 and 2. Each rank keeps its experts' casts until the optimizer step (about two
+    bytes per shard element). The numerics do not change. Needs the ``gate_up`` fusion and each rank's experts to split
+    evenly over the FSDP ranks that shard them."""
+
     @model_validator(mode="after")
     def validate_llep_precision(self):
         if self.llep is not None and self.precision not in ("bf16", "mxfp8", "mxfp8_qat", "nvfp4"):
             raise ValueError(
                 "model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16', 'mxfp8', 'mxfp8_qat' or 'nvfp4'."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_quantized_all_gather_precision(self):
+        if self.quantized_all_gather and self.precision != "mxfp8":
+            raise ValueError("model.moe.dispatch.quantized_all_gather requires model.moe.dispatch.precision 'mxfp8'.")
         return self
 
     @model_validator(mode="after")

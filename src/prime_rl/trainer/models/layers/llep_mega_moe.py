@@ -24,7 +24,9 @@ from prime_rl.trainer.models.layers.mega_moe import (
     check_mega_moe_dims,
     mega_moe_available,
     mxfp8_decoded_weights,
+    mxfp8_weights_from_operands,
 )
+from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Weight
 
 if TYPE_CHECKING:
     from deep_gemm.llep import LLEPMegaMoE
@@ -177,6 +179,140 @@ def _backward(ctx, grad_y):
 llep_mega_moe_forward_op.register_autograd(_backward, setup_context=_setup_context)
 
 
+@torch.library.custom_op("prime_rl::llep_mega_moe_mxfp8_prequant_forward", mutates_args=())
+def _llep_mxfp8_prequant_forward(
+    x: torch.Tensor,
+    vids: torch.Tensor,
+    foreign: torch.Tensor,
+    plan_id: torch.Tensor,
+    topk_weights: torch.Tensor,
+    l1: torch.Tensor,
+    l1_sf: torch.Tensor,
+    l2: torch.Tensor,
+    l2_sf: torch.Tensor,
+    state_key: int,
+    activation_clamp: float | None = None,
+) -> torch.Tensor:
+    weights = mxfp8_weights_from_operands(l1=l1, l1_sf=l1_sf, l2=l2, l2_sf=l2_sf)
+    x_fp8, x_sf = mx_cast(x.to(torch.bfloat16).contiguous(), along_rows=False)
+    y = _STATES[state_key].forward_mxfp8(
+        x_fp8, pack_ue8m0_k_major(x_sf), vids, foreign, plan_id, topk_weights, weights.l1, weights.l2, activation_clamp
+    )
+    return y.to(x.dtype)
+
+
+@_llep_mxfp8_prequant_forward.register_fake
+def _(x, vids, foreign, plan_id, topk_weights, l1, l1_sf, l2, l2_sf, state_key, activation_clamp=None):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("prime_rl::llep_mega_moe_mxfp8_prequant_backward", mutates_args=())
+def _llep_mxfp8_prequant_backward(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    vids: torch.Tensor,
+    foreign: torch.Tensor,
+    plan_id: torch.Tensor,
+    topk_weights: torch.Tensor,
+    l1: torch.Tensor,
+    l1_sf: torch.Tensor,
+    l1_t: torch.Tensor,
+    l1_t_sf: torch.Tensor,
+    l2_t: torch.Tensor,
+    l2_t_sf: torch.Tensor,
+    weight_dtype: torch.dtype,
+    state_key: int,
+    activation_clamp: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    weights = mxfp8_weights_from_operands(l1=l1, l1_sf=l1_sf, l1_t=l1_t, l1_t_sf=l1_t_sf, l2_t=l2_t, l2_t_sf=l2_t_sf)
+    dx, dtopk, dw1, dw2 = _STATES[state_key].backward_mxfp8(
+        dy,
+        x,
+        vids,
+        foreign,
+        plan_id,
+        topk_weights,
+        weights.l1,
+        weights.l1_t,
+        weights.l2_t,
+        activation_clamp,
+        weight_dtype if weight_dtype in (torch.bfloat16, torch.float32) else torch.float32,
+    )
+    return dx.to(x.dtype), dtopk, dw1, dw2
+
+
+@_llep_mxfp8_prequant_backward.register_fake
+def _(
+    dy,
+    x,
+    vids,
+    foreign,
+    plan_id,
+    topk_weights,
+    l1,
+    l1_sf,
+    l1_t,
+    l1_t_sf,
+    l2_t,
+    l2_t_sf,
+    weight_dtype,
+    state_key,
+    activation_clamp=None,
+):
+    return (
+        torch.empty_like(x),
+        torch.empty_like(topk_weights, dtype=torch.float32),
+        l1.new_empty(l1.shape, dtype=weight_dtype),
+        l2_t.new_empty(l2_t.shape, dtype=weight_dtype),
+    )
+
+
+class _LLEPMXFP8Prequant(torch.autograd.Function):
+    """MXFP8 LLEP Mega MoE on all-gathered expert weights (`MegaMoeMXFP8Weight`): the forward reads their row casts
+    (l1, l2), the backward the row cast of gate/up and the column casts (l1, l1_t, l2_t)."""
+
+    @staticmethod
+    def forward(ctx, x, vids, foreign, plan_id, topk_weights, gate_up, down, state_key: int, activation_clamp):
+        ctx.save_for_backward(x, vids, foreign, plan_id, topk_weights)
+        ctx.gate_up, ctx.down, ctx.state_key, ctx.activation_clamp = gate_up, down, state_key, activation_clamp
+        return _llep_mxfp8_prequant_forward(
+            x,
+            vids,
+            foreign,
+            plan_id,
+            topk_weights,
+            gate_up._row_data,
+            gate_up._row_scale,
+            down._row_data,
+            down._row_scale,
+            state_key,
+            activation_clamp,
+        )
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, vids, foreign, plan_id, topk_weights = ctx.saved_tensors
+        gate_up, down = ctx.gate_up, ctx.down
+        dx, dtopk, dw1, dw2 = _llep_mxfp8_prequant_backward(
+            dy,
+            x,
+            vids,
+            foreign,
+            plan_id,
+            topk_weights,
+            gate_up._row_data,
+            gate_up._row_scale,
+            gate_up._column_data,
+            gate_up._column_scale,
+            down._column_data,
+            down._column_scale,
+            gate_up.dtype,
+            ctx.state_key,
+            ctx.activation_clamp,
+        )
+        return dx, None, None, None, dtopk.to(topk_weights.dtype), dw1, dw2, None, None
+
+
 class LLEPMegaMoEExpertCompute:
     """Fused-dispatch expert compute (pair it with `FusedTokenDispatcher`) running LLEP on the Mega MoE kernels."""
 
@@ -269,6 +405,18 @@ class LLEPMegaMoEExpertCompute:
         else:
             gate_up_proj = torch.cat([to_local(experts.gate_proj), to_local(experts.up_proj)], dim=1)
         vids, foreign, plan_id = torch.ops.prime_rl.llep_plan(selected_experts_indices.to(torch.int64), self.state_key)
+        if isinstance(gate_up_proj, MegaMoeMXFP8Weight):
+            return _LLEPMXFP8Prequant.apply(
+                x,
+                vids,
+                foreign,
+                plan_id,
+                top_scores.to(torch.float32),
+                gate_up_proj,
+                to_local(experts.down_proj),
+                self.state_key,
+                _activation_clamp(experts.activation),
+            )
         return torch.ops.prime_rl.llep_mega_moe_forward(
             x,
             vids,
