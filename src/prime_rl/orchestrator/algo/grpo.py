@@ -85,6 +85,8 @@ class GRPOAlgorithm(Algorithm):
                 passes = []
                 for trace in traces:
                     label = trace.metrics.get(self.binary_on_pass_metric)
+                    if label is None and trace.info.get("scoring_skipped") and trace.reward <= 0:
+                        label = 0
                     if label not in (0, 1):
                         raise ValueError(
                             f"Expected trace metric {self.binary_on_pass_metric!r} to be 0 or 1, got {label!r}"

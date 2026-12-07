@@ -236,6 +236,15 @@ def test_grpo_binary_on_pass_metric_requires_binary_labels(metrics):
         _score(algo, [_make_episode(1.0, metrics=metrics)])
 
 
+@pytest.mark.parametrize("peer_pass,expected", [(1, [1.0, 0.0]), (0, [0.8, -0.1])])
+def test_grpo_pass_metric_handles_explicitly_skipped_scoring(peer_pass, expected):
+    skipped = _make_episode(-0.1)
+    skipped.traces[0].info["scoring_skipped"] = "limit"
+    group = [_make_episode(0.8, metrics={"solved": peer_pass}), skipped]
+    heads = _score(GRPOAlgorithm(GRPOAlgoConfig(binary_on_pass_metric="solved"), clients=None), group)
+    assert _shaped(heads) == pytest.approx(expected)
+
+
 def test_grpo_plain_mean():
     advs = _grpo(_make_group(rewards=[1.0, 0.5, 0.8], completion_lengths=[10, 12, 8]))
     assert len(advs) == 3
