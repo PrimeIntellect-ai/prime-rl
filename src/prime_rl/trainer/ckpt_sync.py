@@ -97,7 +97,7 @@ def fetch_remote_model_files(remote: ObjectStore, step: int, dest_step_dir: Path
     return False
 
 
-class _ProgressReporter:
+class SyncProgressReporter:
     """Atomically writes active transfer progress for node 0 so the control API can report live speed and ETA."""
 
     def __init__(self, ckpt_dir: Path, step: int, direction: str, bytes_total: int, *, enabled: bool) -> None:
@@ -161,6 +161,9 @@ class _ProgressReporter:
     def clear(self) -> None:
         if self.enabled:
             self.path.unlink(missing_ok=True)
+
+
+_ProgressReporter = SyncProgressReporter
 
 
 def read_sync_progress(ckpt_dir: Path, *, max_age_seconds: float = PROGRESS_MAX_AGE_SECONDS) -> dict | None:
@@ -237,30 +240,6 @@ class CheckpointSync:
             reporter.clear()
         self.logger.info(f"Pulled step {step} from the remote in {time.perf_counter() - start_time:.1f}s")
         return f"pulled {step}"
-
-    def pull_url(self, step: int, dest_ckpt_dir: Path, remote_url: str) -> str:
-        """Download ``step`` from an external ``remote_url`` into ``dest_ckpt_dir`` without touching ``self.remote``."""
-        one_shot = CheckpointSync(
-            remote=from_url(remote_url),
-            ckpt_dir=dest_ckpt_dir,
-            node_rank=self.node_rank,
-            num_nodes=self.num_nodes,
-            ranks_per_node=len(self.ranks),
-            progress_dir=self.progress_dir,
-        )
-        return one_shot.pull(step)
-
-    def commit_url(self, step: int, dest_ckpt_dir: Path, remote_url: str) -> str:
-        """Commit ``.metadata`` for a ``pull_url`` download from ``remote_url`` into ``dest_ckpt_dir``."""
-        one_shot = CheckpointSync(
-            remote=from_url(remote_url),
-            ckpt_dir=dest_ckpt_dir,
-            node_rank=self.node_rank,
-            num_nodes=self.num_nodes,
-            ranks_per_node=len(self.ranks),
-            progress_dir=self.progress_dir,
-        )
-        return one_shot.commit(step)
 
     def remove_uncommitted(self) -> None:
         """Remove trainer files a crash left without ``.metadata`` while never touching orchestrator keys."""
@@ -455,7 +434,6 @@ def main() -> None:
     parser.add_argument("--node-rank", type=int, required=True)
     parser.add_argument("--num-nodes", type=int, required=True)
     parser.add_argument("--ranks-per-node", type=int, required=True)
-    parser.add_argument("--no-cleanup", action="store_true")
     args = parser.parse_args()
     # Answers keep stdout to themselves: anything else written to it, logs included, goes to stderr
     answers = os.fdopen(os.dup(sys.stdout.fileno()), "w")
@@ -479,19 +457,14 @@ def main() -> None:
     commands: queue.Queue[str] = queue.Queue()
     threading.Thread(target=_read_commands, args=(commands, sync), daemon=True).start()
 
-    if args.node_rank == 0 and not args.no_cleanup:
+    if args.node_rank == 0:
         sync.remove_uncommitted()
     while (line := commands.get()) != "exit":
         if line == "flush":
             print("flushed", file=answers, flush=True)
             continue
         command, payload = line.split(" ", 1)
-        if command in ("pull-url", "commit-url"):
-            spec = json.loads(payload)
-            fn = sync.pull_url if command == "pull-url" else sync.commit_url
-            answer = fn(int(spec["step"]), Path(spec["dest"]), spec["url"])
-        else:
-            answer = command_to_handler[command](int(payload))
+        answer = command_to_handler[command](int(payload))
         if answer is not None:
             print(answer, file=answers, flush=True)
 

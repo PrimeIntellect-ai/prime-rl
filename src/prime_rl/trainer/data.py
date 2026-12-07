@@ -1,3 +1,4 @@
+import io
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, TypedDict
@@ -282,11 +283,11 @@ NUMPY_ARRAY_GLOBALS = [
 """What ``torch.load(weights_only=True)`` needs to rebuild numpy arrays of plain dtypes."""
 
 
-def load_dataloader_state(path: Path) -> dict:
+def load_dataloader_state(source: Path | io.BytesIO) -> dict:
     """A dataloader state file (``torch.save(dataloader.state_dict())``). It holds plain values, tensors and the
     numpy arrays of a sample drawn but not packed yet (``CatDataset.pending_sample``)."""
     with torch.serialization.safe_globals(NUMPY_ARRAY_GLOBALS):
-        return torch.load(path, weights_only=True)
+        return torch.load(source, weights_only=True)
 
 
 def get_dataset_state(dataloader: StatefulDataLoader) -> dict:
