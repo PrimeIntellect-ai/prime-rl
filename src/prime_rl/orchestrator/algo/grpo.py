@@ -8,7 +8,7 @@ from verifiers.v1.trace import min_new_input_tokens
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight, group_baseline
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -72,6 +72,8 @@ class GRPOAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
+        if not traces:
+            return
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
         if length_penalty is None or not (rewards > 0).any():
@@ -116,12 +118,11 @@ class GRPOAlgorithm(Algorithm):
             )
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty
-        baseline = shaped_rewards.mean()
-        if self.length_weighted_baseline:
-            lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
-            baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+        shaped = shaped_rewards.tolist()
+        lengths = [trace.trainable_tokens for trace in traces] if self.length_weighted_baseline else None
+        baseline = group_baseline(shaped, lengths)
+        for trace, shaped_reward in zip(traces, shaped, strict=True):
+            assign_reward_advantage(trace, shaped_reward, baseline)
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the

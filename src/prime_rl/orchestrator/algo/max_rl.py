@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_advantage
+from prime_rl.orchestrator.algo.routing import assign_advantage, group_baseline
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -25,8 +25,10 @@ class MaxRLAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
+        if not traces:
+            return
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
-        mean = rewards.mean()
+        mean = group_baseline(rewards.tolist())
         advantages = torch.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean
         for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)

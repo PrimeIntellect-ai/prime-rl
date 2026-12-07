@@ -210,6 +210,18 @@ def test_grpo_singleton_group_is_zero():
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
 
 
+@pytest.mark.parametrize("reward", [0.1, 0.2, 0.7])
+def test_equal_rewards_give_exactly_zero_advantage(reward):
+    # Zero-advantage pruning and the advantage_range gate compare against exactly 0.0. A float32 length-weighted
+    # mean, or a Python float mean of three, of equal rewards rounds off the reward.
+    group = lambda: _make_group(rewards=[reward] * 3, completion_lengths=[3, 7, 11])  # noqa: E731
+    assert _grpo(group()) == [0.0] * 3
+    assert _grpo(group(), length_weighted_baseline=True) == [0.0] * 3
+    assert _max_rl(group()) == [0.0] * 3
+    hierarchical = HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=None)
+    assert [_scalar(head) for head in _score(hierarchical, group())] == [0.0] * 3
+
+
 def test_grpo_length_weighted_baseline():
     # L = [10 + 20 (two turns, observation excluded), 10]: b = (30 * 1 + 10 * 0) / 40 = 0.75
     group = [

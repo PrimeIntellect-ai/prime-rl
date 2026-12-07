@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -19,6 +20,20 @@ def trainable_nodes(trace: vf.Trace) -> list[vf.MessageNode]:
     """Nodes with sampled (mask-True) tokens on the trace's trainable branches, in graph order."""
     on_trainable_branch = {id(node) for branch in trace.branches if branch.trainable for node in branch.nodes}
     return [node for node in trace.nodes if id(node) in on_trainable_branch and np.any(node.mask)]
+
+
+def group_baseline(values: Sequence[float], weights: Sequence[float] | None = None) -> float:
+    """The mean of ``values`` (weighted by ``weights`` if given), summed as offsets from the first value so that a group
+    of equal values gets exactly that value back. A plain mean of equal values can round off them (three rewards of
+    0.1 sum to 0.30000000000000004), which gives a group with no learning signal tiny non-zero advantages, and
+    zero-advantage pruning and the ``advantage_range`` gate compare against exactly 0.0."""
+    reference = values[0]
+    deviations = [value - reference for value in values]
+    if weights is None:
+        return reference + sum(deviations) / len(deviations)
+    return reference + sum(weight * deviation for weight, deviation in zip(weights, deviations, strict=True)) / sum(
+        weights
+    )
 
 
 def assign_advantage(trace: TraceHead, value: float) -> None:
