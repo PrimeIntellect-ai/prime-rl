@@ -431,9 +431,15 @@ def rl(config: RLConfig):
     ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
 
     ckpt_dir = get_ckpt_dir(ckpt_base)
-    step = resolve_resume_step(config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir)
+    require_orchestrator = not config.rollout_transport.retain and not config.trainer.data.fake
     if config.resume is not None and config.resume.dir is None and config.resume.step is None:
-        validate_remote_resume(config.trainer_config().ckpt, step)
+        step = resolve_remote_rl_resume(
+            config.trainer_config().ckpt, ckpt_dir, require_orchestrator=require_orchestrator
+        )
+    else:
+        step = resolve_resume_step(
+            config.resume, ckpt_dir, orchestrator_ckpt_dir=ckpt_dir if require_orchestrator else None
+        )
     if step is not None:
         get_logger().info(f"Resuming from step {step}, cleaning future rollouts and broadcasts")
     else:
@@ -456,23 +462,23 @@ def rl(config: RLConfig):
         rl_local(config)
 
 
-def validate_remote_resume(ckpt: TrainerCheckpointConfig | None, resume_step: int | None) -> None:
-    """The orchestrator checkpoint is only on disk, so a trainer resuming from a later step in its remote would
-    wait for an orchestrator that started from the disk's step."""
-    if ckpt is None or ckpt.remote is None:
-        return
-    from obstore.store import from_url
+def resolve_remote_rl_resume(
+    ckpt: TrainerCheckpointConfig | None,
+    ckpt_dir: Path,
+    *,
+    require_orchestrator: bool = True,
+) -> int | None:
+    """Resolve the latest resumable RL step across disk and ``ckpt.remote``."""
+    from prime_rl.utils.ckpt_store import RemoteSteps, list_remote_steps, resolve_latest_step
 
-    from prime_rl.trainer.ckpt_sync import get_remote_steps
+    remote_steps = RemoteSteps()
+    remote_dir = None
+    if ckpt is not None and ckpt.remote is not None:
+        from obstore.store import from_url
 
-    _, committed = get_remote_steps(from_url(ckpt.remote.dir))
-    remote_step = max(committed, default=None)
-    if remote_step is not None and (resume_step is None or remote_step > resume_step):
-        raise ValueError(
-            f"The trainer's 'ckpt.remote.dir' ({ckpt.remote.dir}) has step {remote_step}, but the latest checkpoint"
-            f" in the run directory is {resume_step}. RL resumes from the run directory, since the orchestrator"
-            " checkpoint is not uploaded: restore it there, or pass '--resume.step' with a step on disk."
-        )
+        remote_dir = ckpt.remote.dir
+        remote_steps = list_remote_steps(from_url(remote_dir))
+    return resolve_latest_step(ckpt_dir, remote_steps, require_orchestrator=require_orchestrator, remote_dir=remote_dir)
 
 
 def main():

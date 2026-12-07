@@ -25,6 +25,7 @@ import asyncio
 import gc
 import json
 import os
+import shutil
 import time
 import uuid
 from collections import Counter, deque
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
 from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.blocks.ckpt import split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
@@ -63,6 +65,7 @@ from prime_rl.orchestrator.ckpt import (
     setup_ckpt_manager,
     wait_for_writer,
 )
+from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
@@ -100,6 +103,13 @@ from prime_rl.orchestrator.watcher import WeightWatcher
 from prime_rl.transports.batch import BatchSender, StepBatch
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
+from prime_rl.utils.ckpt_store import (
+    RemoteSteps,
+    list_remote_steps,
+    prune_empty_parents,
+    remote_resume_cache_dir,
+    resolve_latest_step,
+)
 from prime_rl.utils.diff import ConfigChange, diff_config, merge_resumed_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
@@ -107,8 +117,8 @@ from prime_rl.utils.pathing import (
     get_all_ckpt_steps,
     get_broadcast_dir,
     get_config_dir,
+    get_step_path,
     kept_ckpt_steps,
-    resolve_latest_ckpt_step,
     write_resolved_config,
 )
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
@@ -182,7 +192,16 @@ class Orchestrator:
         # The draft the engines launch with, before live updates are restored.
         self.launch_draft = config.speculative_decoding.draft if config.speculative_decoding is not None else None
         self.config_revision = 0
-        self.resume_step = resolve_resume_step(config, self.ckpt_manager)
+        self._startup_remote_steps: RemoteSteps = (
+            list_remote_steps(self.ckpt_manager.remote) if self.ckpt_manager.remote is not None else RemoteSteps()
+        )
+        self.resume_step = resolve_resume_step(config, self.ckpt_manager, self._startup_remote_steps)
+        if config.resume is not None and config.resume.step is not None and self.ckpt_manager.remote is not None:
+            self.ckpt_manager.stale_remote_steps = {
+                s for s in self._startup_remote_steps.orchestrator_committed if s > config.resume.step
+            }
+        self._resume_ckpt_path = prepare_resume_path(config, self.ckpt_manager, self.resume_step)
+        self._flush_tasks: set[asyncio.Task[None]] = set()
         # Components read the config when built, so a resumed run restores live updates first.
         self.config = self.restore_live_config(config) if self.resume_step is not None else config
         self.controller = None
@@ -338,19 +357,33 @@ class Orchestrator:
             await self.eval_envs.start()
             get_logger().success(f"Eval environments ready in {format_time(time.perf_counter() - t0)}")
 
+        if self.ckpt_manager.remote is not None:
+            await asyncio.to_thread(remove_uncommitted_orchestrator_steps, self.ckpt_manager.remote)
         if config.resume is not None and config.resume.dir is None:
             ledger = self.ckpt_manager.snapshots
+            remote_orch_steps = set(self._startup_remote_steps.orchestrator_committed)
             for step in list(ledger.steps):
-                if not (self.ckpt_manager.get_ckpt_path(step) / "progress.pt").is_file():
+                if (
+                    step not in remote_orch_steps
+                    and not (self.ckpt_manager.get_ckpt_path(step) / "progress.pt").is_file()
+                ):
                     ledger.record(step, [])
             await self.sweep_snapshots()
         self.train_source = TrainSource(self.train_envs)
         open_work = None
         if self.resume_step is not None:
             open_work = self.ckpt_manager.load(
-                self.progress, self.train_source, step=self.resume_step, path=resume_path(self.config)
+                self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
             )
             self.progress.step = self.resume_step + 1
+            if (
+                self._resume_ckpt_path is not None
+                and config.resume is not None
+                and config.resume.remote_url is not None
+            ):
+                # Rollouts were already hard-linked into resumed/; drop the temporary fork cache immediately.
+                shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
+                prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
 
         get_logger().info("Waiting for policy inference pool to be ready")
         t0 = time.perf_counter()
@@ -549,24 +582,34 @@ class Orchestrator:
             # step loop stopped (the last step is fully shipped); a crash mid-loop leaves no consistent
             # state for that step, and the trainer has no checkpoint for it.
             stopped = self.step_loop.phase is Phase.STOPPED
-            if stopped and self.config.ckpt is not None and self.progress.step > 1:
-                self.progress.step -= 1
-                get_logger().info(f"Saving final checkpoint at step {self.progress.step}")
-                self.ckpt_manager.save(self.progress, self.train_source, self.config_state(), step=self.progress.step)
-            if clean_exit:
-                get_logger().success(f"Orchestrator step loop done in {elapsed}")
-                # The background loggers write through the monitors, so they must
-                # stop before finalize marks the run finished
-                if self.inference_metrics is not None:
-                    await self.inference_metrics.stop()
-                if self.periodic_logger is not None:
-                    await self.periodic_logger.stop()
-                # Finalize only on a clean exit — a crashed run must not be marked
-                # completed; the platform run's atexit hook marks it failed instead.
-                await monitors.finalize()
-            else:
-                get_logger().warning(f"Orchestrator interrupted after {elapsed} — forcing cleanup (not a clean exit)")
-            await self.stop(clean_exit)
+            try:
+                if stopped and self.config.ckpt is not None and self.progress.step > 1:
+                    self.progress.step -= 1
+                    get_logger().info(f"Saving final checkpoint at step {self.progress.step}")
+                    self.ckpt_manager.save(
+                        self.progress, self.train_source, self.config_state(), step=self.progress.step
+                    )
+                if clean_exit:
+                    await self.ckpt_manager.flush_remote()
+                    get_logger().success(f"Orchestrator step loop done in {elapsed}")
+                    # The background loggers write through the monitors, so they must
+                    # stop before finalize marks the run finished
+                    if self.inference_metrics is not None:
+                        await self.inference_metrics.stop()
+                    if self.periodic_logger is not None:
+                        await self.periodic_logger.stop()
+                    # Finalize only on a clean exit — a crashed run must not be marked
+                    # completed; the platform run's atexit hook marks it failed instead.
+                    await monitors.finalize()
+                else:
+                    get_logger().warning(
+                        f"Orchestrator interrupted after {elapsed} — forcing cleanup (not a clean exit)"
+                    )
+            finally:
+                try:
+                    await self.ckpt_manager.close_remote()
+                finally:
+                    await self.stop(clean_exit)
             if clean_exit:
                 get_logger().success("Orchestrator finished")
             else:
@@ -1163,11 +1206,25 @@ class Orchestrator:
                 self.control_steps.add(step)
                 return
             if self.ckpt_task.exception() is None:
-                self.controller.mark_saved(step)
+                self._mark_control_saved(step)
                 return
         self.ckpt_manager.save_state(state, step)
-        self.controller.mark_saved(step)
+        self._mark_control_saved(step)
         get_logger().info(f"Saved the state of step {step} for a {action_type}")
+
+    def _mark_control_saved(self, step: int) -> None:
+        """Mark a control checkpoint/pause saved once its remote upload (if any) has completed."""
+        if self.ckpt_manager.remote is None:
+            self.controller.mark_saved(step)
+            return
+
+        async def wait_and_mark() -> None:
+            await self.ckpt_manager.flush_remote()
+            self.controller.mark_saved(step)
+
+        task = asyncio.create_task(wait_and_mark(), name=f"control-flush-{step}")
+        self._flush_tasks.add(task)
+        task.add_done_callback(self._flush_tasks.discard)
 
     @property
     def saves_rollouts(self) -> bool:
@@ -1359,6 +1416,7 @@ class Orchestrator:
         rollouts = self.ckpt_manager.get_ckpt_path(step) / ROLLOUTS_DIR
         for restore in unused:
             Path(restore.path).unlink(missing_ok=True)
+        self.ckpt_manager.enqueue_upload(step)
         size = await asyncio.to_thread(directory_size, rollouts)
         self.ckpt_manager.rollout_stats = {
             "step": float(step),
@@ -1380,6 +1438,7 @@ class Orchestrator:
                 f"resume: {reasons or 'they were dispatched after the env workers saved, or their worker did not reply'}"
             )
         if step in self.control_steps:
+            await self.ckpt_manager.flush_remote()
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
 
@@ -1390,13 +1449,22 @@ class Orchestrator:
         later sweep sees the step directories the trainer removes after its last
         checkpoint, so the snapshots of those steps go now."""
         ledger = self.ckpt_manager.snapshots
+        remote_steps = (
+            await asyncio.to_thread(self.ckpt_manager.remote_steps) if self.ckpt_manager.remote is not None else set()
+        ) - self.ckpt_manager.stale_remote_steps
         kept = None
         if final and self.config.ckpt is not None:
             ckpt = self.config.ckpt
             steps = get_all_ckpt_steps(self.ckpt_manager.ckpt_dir)
 
             def kept(recorded: list[int]) -> set[int]:
-                return kept_ckpt_steps(sorted({*steps, *recorded}), ckpt.keep_last, ckpt.keep_interval)
+                local_kept = kept_ckpt_steps(sorted({*steps, *recorded}), ckpt.keep_last, ckpt.keep_interval)
+                if ckpt.remote is None:
+                    return local_kept
+                remote_kept = kept_ckpt_steps(
+                    sorted({*remote_steps, *recorded}), ckpt.remote.keep_last, ckpt.remote.keep_interval
+                )
+                return local_kept | remote_kept
 
         for env in self.train_envs:
             late, env.late_restores = env.late_restores, []
@@ -1405,12 +1473,18 @@ class Orchestrator:
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
         try:
-            deleted = await ledger.sweep(self.ckpt_manager.ckpt_dir, next(iter(self.train_envs)).discard, kept)
+            deleted = await ledger.sweep(
+                self.ckpt_manager.ckpt_dir,
+                next(iter(self.train_envs)).discard,
+                kept,
+                remote_steps=remote_steps,
+            )
         except Exception as error:  # noqa: BLE001 - the snapshots stay in the ledger
             get_logger().warning(f"Deleting unused rollout snapshots failed: {error!r}")
             return
         if deleted:
             get_logger().debug(f"Deleted {deleted} rollout snapshots that no checkpoint restores from")
+            self.ckpt_manager.enqueue_snapshots_upload()
 
     def apply_config_update(self) -> None:
         """Apply a queued config update from the step about to be collected. Runs right after
@@ -1464,7 +1538,7 @@ class Orchestrator:
         """Resume the live updates checkpointed at the resume step: each value the launch config
         left as the checkpointed run was launched with resumes from the checkpoint, and every
         value it changed wins. Checkpoints without configs resume with the launch config."""
-        state = self.ckpt_manager.read_config_state(self.resume_step, resume_path(launch))
+        state = self.ckpt_manager.read_config_state(self.resume_step, self._resume_ckpt_path)
         if state is None:
             return launch
         merged = merge_resumed_config(state["base"], state["applied"], self.launch_config)
@@ -1609,7 +1683,9 @@ class Orchestrator:
         get_logger().debug(f"Stopped orchestrator components in {format_time(time.perf_counter() - t0)}")
 
 
-def resolve_resume_step(config: OrchestratorConfig, ckpt_manager: CheckpointManager) -> int | None:
+def resolve_resume_step(
+    config: OrchestratorConfig, ckpt_manager: CheckpointManager, remote_steps: RemoteSteps
+) -> int | None:
     """The checkpoint step a run resumes from, None to start from scratch."""
     if config.resume is None:
         return None
@@ -1617,14 +1693,24 @@ def resolve_resume_step(config: OrchestratorConfig, ckpt_manager: CheckpointMana
         return config.resume.dir_step
     if config.resume.step is not None:
         return config.resume.step
-    return resolve_latest_ckpt_step(ckpt_manager.ckpt_dir, ckpt_manager.ckpt_dir)
+    remote_dir = config.ckpt.remote.dir if config.ckpt is not None and config.ckpt.remote is not None else None
+    return resolve_latest_step(ckpt_manager.ckpt_dir, remote_steps, require_orchestrator=True, remote_dir=remote_dir)
 
 
-def resume_path(config: OrchestratorConfig) -> Path | None:
-    """An external checkpoint's orchestrator directory when forking another run, else None."""
-    if config.resume is None or config.resume.dir is None:
+def prepare_resume_path(
+    config: OrchestratorConfig, ckpt_manager: CheckpointManager, resume_step: int | None
+) -> Path | None:
+    """Ensure the resumed orchestrator checkpoint is on disk and return an external path override when forking."""
+    if config.resume is None or resume_step is None:
         return None
-    return config.resume.dir / "orchestrator"
+    if (resume_url := config.resume.remote_url) is not None:
+        parent_url, step = split_remote_step_url(resume_url)
+        dest = get_step_path(remote_resume_cache_dir(ckpt_manager.ckpt_dir, resume_url), step) / "orchestrator"
+        return ckpt_manager.ensure_local(step, remote_url=parent_url, dest=dest)
+    if config.resume.local_dir is not None:
+        return config.resume.local_dir / "orchestrator"
+    ckpt_manager.ensure_local(resume_step)
+    return None
 
 
 @clean_exit

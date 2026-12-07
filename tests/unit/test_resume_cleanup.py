@@ -82,16 +82,15 @@ def test_resume_cleanup_honors_explicit_step_via_cli(tmp_path: Path):
 
 def test_resume_cleanup_remote_preserves_orchestrator_and_resolves_step(tmp_path: Path):
     import obstore
+    import pytest
     from obstore.store import LocalStore
 
     remote_dir = tmp_path / "remote"
     remote_dir.mkdir()
     remote = LocalStore(remote_dir)
     obstore.put(remote, "step_10/trainer/.metadata", b"ok")
-    obstore.put(remote, "step_30/trainer/.metadata", b"ok")
 
-    # Hybrid RL: step 10 has orchestrator half + partial trainer dir; step 20 is uncommitted everywhere;
-    # step 30 is remote-only (no orchestrator half on disk).
+    # Hybrid RL: step 10 has orchestrator half + partial trainer dir (committed in remote); step 20 is uncommitted.
     rl_run = tmp_path / "rl_run"
     step_10 = _touch_ckpt(rl_run, 10, complete=False, orchestrator=True)
     step_20 = _touch_ckpt(rl_run, 20, complete=False, orchestrator=True)
@@ -117,6 +116,11 @@ def test_resume_cleanup_remote_preserves_orchestrator_and_resolves_step(tmp_path
     assert not step_20.exists()
     assert json.loads(rl_eval_resume.read_text()) == {"resume_step": 10}
 
+    # If the remote has a newer trainer-only step 30 without an orchestrator half, RL --resume-step latest fails fast.
+    obstore.put(remote, "step_30/trainer/.metadata", b"ok")
+    with pytest.raises(ValueError, match="committed trainer step 30"):
+        run_resume_cleanup(rl_run, resume_step="latest", rl=True, remote_dir=f"file://{remote_dir}")
+
     # Non-RL (SFT/pretrain): empty local disk resolves latest committed step from remote.
     sft_run = tmp_path / "sft_run"
     sft_eval_resume = tmp_path / "sft-eval-resume.json"
@@ -128,6 +132,11 @@ def test_resume_cleanup_remote_preserves_orchestrator_and_resolves_step(tmp_path
     )
     assert sft_step == 30
     assert json.loads(sft_eval_resume.read_text()) == {"resume_step": 30}
+
+    # Volume-less RL: empty local disk resolves step 30 once orchestrator/progress.pt is also committed remotely.
+    obstore.put(remote, "step_30/orchestrator/progress.pt", b"ok")
+    rl_remote_only = tmp_path / "rl_remote_only"
+    assert run_resume_cleanup(rl_remote_only, resume_step="latest", rl=True, remote_dir=f"file://{remote_dir}") == 30
 
 
 def test_online_eval_resumes_where_the_trainer_does(tmp_path: Path):

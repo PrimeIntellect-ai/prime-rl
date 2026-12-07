@@ -3,9 +3,6 @@
 #
 #   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/qwen3-235b-a22b/gpu/sft/b300.toml @ recipes/data/sft/math.toml
 
-# Covers the first run, which builds the HF -> prime-rl conversion cache.
-dist_timeout_seconds = 14400
-
 # The renderer registry lists Qwen/Qwen3-235B-A22B but not the 2507 Thinking variant, which uses the
 # same Qwen3 chat template.
 [renderer]

@@ -23,9 +23,9 @@ class DifficultyPoolConfig(BaseConfig):
 
 def default_difficulty_pools() -> dict[str, DifficultyPoolConfig]:
     return {
-        "hard": DifficultyPoolConfig(threshold=0.25, weight=0.2),
+        "hard": DifficultyPoolConfig(threshold=0.25, weight=1.0),
         "normal": DifficultyPoolConfig(threshold=0.75, weight=1.0),
-        "easy": DifficultyPoolConfig(threshold=1.0, weight=0.2),
+        "easy": DifficultyPoolConfig(threshold=1.0, weight=0.0),
     }
 
 
@@ -88,8 +88,8 @@ AdmissionGateConfig: TypeAlias = AdvRangeGateConfig
 class CurriculumConfig(BaseConfig):
     """Task sampler and admission gates of a training source."""
 
-    sampler: TaskSamplerConfig = Field(default_factory=StandardSamplerConfig)
-    """Task selection policy. The default cycles through the task iterator in source order."""
+    sampler: TaskSamplerConfig = Field(default_factory=DifficultyPoolSamplerConfig)
+    """Task selection policy. Uses difficulty pools with easy tasks excluded from resampling."""
 
     gates: dict[str, AdmissionGateConfig] = Field(default_factory=dict)
     """Named admission policies. Every gate observes every finalized group,
