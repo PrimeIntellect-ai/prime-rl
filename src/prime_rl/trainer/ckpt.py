@@ -1305,14 +1305,16 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
     """The trainer checkpoint a fresh run initializes its weights from: ``model.name``'s ``trainer/`` when it is a
     checkpoint step directory and ``model.init`` is ``pretrained``. A remote step directory's ``ModelFiles`` are
     fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
-    then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
+    then point at for local config/tokenizer loading; callers needing the configured model identifier (e.g. weight
+    broadcast) should retain ``model.name`` beforehand. Its weights stream from the remote in
+    ``CheckpointManager.load_weights``."""
     step_dir = model.name
     if not is_checkpoint_step_dir(step_dir):
         return None
     if is_remote_url(step_dir):
         _run_on_local_master(lambda: fetch_remote_model_files(step_dir))
         local_dir = remote_model_files_dir(step_dir)
-        if tokenizer.name == model.name:
+        if tokenizer.name in (None, model.name):
             tokenizer.name = str(local_dir)
         model.name = str(local_dir)
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
