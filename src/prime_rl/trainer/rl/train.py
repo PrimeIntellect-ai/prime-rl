@@ -54,6 +54,7 @@ from prime_rl.trainer.rl.loss import (
     shift_tensor_right,
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
+from prime_rl.trainer.activation_probe import setup_activation_probe
 from prime_rl.trainer.rl.annotations import AnnotationWriter
 from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
@@ -254,6 +255,7 @@ def train(config: TrainerConfig):
     from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
+    probe = setup_activation_probe(model)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
     materialize_images = None
@@ -654,6 +656,12 @@ def train(config: TrainerConfig):
             tensor_stats.add("loss", loss / max_scale * cp_size)
 
             tensor_stats.add("entropy", out["entropy"], loss_mask, env_ids, env_names)
+            if probe is not None:  # [1, T/cp, K]; row t pairs with loss_mask[t], as on inference
+                scores = probe.pop("scores")
+                if cp_enabled:
+                    scores = gather_for_cp_wo_grad(scores, cp_size, cp_group)
+                for k in range(scores.shape[-1]):
+                    tensor_stats.add(f"activation_probe/{k}", scores[..., k], loss_mask, env_ids, env_names)
 
             # Mismatch KL is only meaningful where sampling logprobs exist —
             # keep rl/ref_kl member tokens (policy-sampled), exclude tokens
