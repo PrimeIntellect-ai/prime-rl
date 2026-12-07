@@ -64,14 +64,17 @@ ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
 
-H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3.8 27B and Inkling 2 Mini.
-They keep the 1+1 node count, use cp 8 on the trainer (with activation offloading except Inkling 2
-Mini, which keeps it off), and fit inference in 80 GB (Inkling 2 Mini uses TP2 × DP4 instead of DP8
-to leave KV headroom). Measured runs: Qwen3.6-35B-A3B (math, 5 steps, Model Factory): 61.9 GiB peak
-allocated, 2.0-2.3k tok/s per GPU; Inkling 2 Mini (math, H200 SM90 with inference capped at
-`gpu_memory_utilization = 0.50` to simulate 80 GB): 71.2 GiB peak allocated (77.8 GiB reserved),
-17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per
-inference node.
+H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3.8 27B, Inkling 2 Mini,
+Nemotron 3.5 Super and MiniMax-M2.5. The 1+1 node models use cp 8 on the trainer (with activation
+offloading except Inkling 2 Mini, which keeps it off) and fit inference in 80 GB (Inkling 2 Mini
+uses TP2 × DP4 instead of DP8 to leave KV headroom). Nemotron 3.5 Super and MiniMax-M2.5 run 4+4
+nodes with cp 8, ep 8 and real AdamW (MiniMax-M2.5 uses `offload = "full"`, since 6 nodes with
+optimizer offload OOM on 80 GB). Measured runs:
+
+- **Qwen3.6-35B-A3B** (math, 5 steps, Model Factory): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
+- **Inkling 2 Mini** (math, H200 SM90 with inference capped at `gpu_memory_utilization = 0.50` to simulate 80 GB): 71.2 GiB peak allocated (77.8 GiB reserved), 17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per inference node.
+- **Nemotron 3.5 Super** (tool-use, 5 steps, 4+4 H100s on Model Factory): 66.8 GiB peak allocated (69.3 GiB reserved), 30.9-37.8k tok/s (964-1,180 per GPU), steady steps of 3.9-4.4 min with 59-63% trainer wait, mismatch KL 0.0016-0.0019, 9.21M KV tokens per DEP8 inference node (0 preemptions).
+- **MiniMax-M2.5** (tool-use + fake 192k fit, 4+4 H100s on Model Factory): 42.2 GiB peak allocated (47.4 GiB reserved) in RL and 37.1-43.9 GiB on fake 192k samples with `offload = "full"`, step 1 forward/backward 52.4 s (25.4k tok/s, 793 per GPU), 15.5 s NCCL broadcast, mismatch KL 0.0195, 417.8k KV tokens per TP8 inference node (0 preemptions); 4 BF16 TP8 replicas leave the trainer waiting ~93%, so scaling inference replicas (e.g. 4+8 or 4+12) improves step time.
 
 ## Coverage
 
@@ -87,9 +90,9 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  | [✓](minimax-m2.5/gpu/rl/h100.toml) | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` |  | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  | [✓](nemotron-3.5-super/gpu/rl/h100.toml) | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
