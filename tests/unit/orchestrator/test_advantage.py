@@ -19,7 +19,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
-from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, agent_tokens, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
@@ -347,6 +347,10 @@ def test_budget_penalty_charges_budget_share_and_rule_breaks():
     failed = [_make_episode(0.0, 99), _make_episode(0.0, 399)]
     assert _grpo(failed, length_penalty=cfg) == pytest.approx([0.0, 0.0], abs=1e-6)
 
+    # per_agent charges a single-agent rollout its whole length, as without it
+    per_agent = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5, per_agent=True)
+    assert _grpo(group(), length_penalty=per_agent) == pytest.approx(expected([True] * 4, length), abs=1e-6)
+
 
 def test_max_rl_mean_normalized():
     # mean 0.25: the success gets (1 - 0.25)/0.25 = 3, failures (0 - 0.25)/0.25 = -1
@@ -482,6 +486,15 @@ def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, ter
     assert _length_penalty_tokens(trace, subagent_token_weight) == pytest.approx((expected_output, expected_input))
     restored = vf.WireTrace.model_validate_json(trace.model_dump_json())
     assert _length_penalty_tokens(restored, subagent_token_weight) == pytest.approx((expected_output, expected_input))
+
+    # The root, the child (through its compaction) and the nested sub-agent each pay their own tokens.
+    assert sorted(agent_tokens(trace)) == pytest.approx([130, 205, 522])
+    failed = _build_episode(0.0, sampled_lengths=[10])
+    per_agent = BudgetLengthPenaltyConfig(budget=1000, alpha=2.0, weight=1.0, per_agent=True)
+    shaped = [1.0 - (130**2 + 205**2 + 522**2) / 1000**2, 0.0 - (11 / 1000) ** 2]
+    assert _grpo([episode.model_copy(deep=True), failed], length_penalty=per_agent) == pytest.approx(
+        [value - sum(shaped) / 2 for value in shaped], abs=1e-6
+    )
 
     unlabelled = episode.model_copy(deep=True)
     for node in unlabelled.traces[0].nodes:

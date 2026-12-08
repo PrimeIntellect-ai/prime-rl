@@ -97,6 +97,12 @@ class BudgetLengthPenaltyConfig(BaseConfig):
     """Cap on the summed ``penalty_metrics`` before ``penalty_weight`` scales it. None leaves it uncapped (the clip
     to 1 still bounds the whole penalty)."""
 
+    per_agent: bool = False
+    """Charge each agent of a multi-agent rollout on its own tokens: the length term becomes ``weight * sum over
+    agents of (agent tokens / budget) ** alpha``, an agent's tokens being its output plus new input across its turns
+    and compactions. With ``alpha > 1`` work split across agents costs less than the same tokens in one context, so
+    spawning pays off when it shortens contexts. A single-agent rollout pays about the same either way."""
+
     apply_to: Literal["all", "solved"] = "all"
     """Which rollouts are charged. ``"all"`` charges every rollout of a group that has a success. ``"solved"``
     charges only rollouts with reward >= 1, so a failed rollout keeps its reward whatever its length."""
