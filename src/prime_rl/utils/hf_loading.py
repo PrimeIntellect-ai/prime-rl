@@ -205,14 +205,15 @@ def _check_shapes(converted: StateDict, targets: list[str], state_dict: StateDic
         raise RuntimeError(f"Converted checkpoint shapes differ from the model: {mismatched[:5]}")
 
 
-def _check_shards_present(snapshot_path: Path, paths: list[Path]) -> None:
+def _safetensors_paths(snapshot_path: Path) -> list[Path]:
     index_path = snapshot_path / SAFE_WEIGHTS_INDEX_NAME
     if not index_path.is_file():
-        return
-    listed = set(json.loads(index_path.read_text())["weight_map"].values())
-    missing = sorted(listed - {path.name for path in paths})
+        return sorted(snapshot_path.glob("*.safetensors"))
+    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+    missing = [name for name in listed if not (snapshot_path / name).is_file()]
     if missing:
         raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
+    return [snapshot_path / name for name in listed]
 
 
 def _chunked_reads(op: ChunkedConvOp, index: dict[str, _Source], window: tuple[int, int]) -> dict[str, _Read] | None:
@@ -274,17 +275,12 @@ def _expert_reads(
     }
 
 
-def _fast_plan(units: list[_Unit], index: dict[str, _Source], state_dict: StateDict, to_prime: bool) -> _GroupPlan:
-    plan = _GroupPlan({}, {})
-    for unit in units:
-        reads = _fast_reads(unit, index, state_dict, to_prime)
-        if reads is None:
-            plan.reads.update({key: _Read(key) for key in unit.sources})
-            plan.targets.update({key: _local_box(state_dict[key]) for key in unit.targets})
-        else:
-            plan.reads.update(reads)
-            plan.targets.update(dict.fromkeys(unit.targets))
-    return plan
+def _failed_targets(plan: _GroupPlan, converted: StateDict, reference: StateDict, state_dict: StateDict) -> set[str]:
+    return {
+        key
+        for key, box in plan.targets.items()
+        if not _matches(converted.get(key), reference[key], state_dict[key], box)
+    }
 
 
 def _fast_reads(
@@ -313,13 +309,20 @@ def _full_plan(sources: Iterable[str], targets: list[str], state_dict: StateDict
 
 
 def _index_safetensors(snapshot_path: Path) -> dict[str, _Source]:
-    paths = sorted(snapshot_path.glob("*.safetensors"))
-    _check_shards_present(snapshot_path, paths)
+    paths = _safetensors_paths(snapshot_path)
     return {
         key: _Source(path, tuple(entry["shape"]), SAFETENSORS_DTYPES[entry["dtype"]])
         for path in paths
         for key, entry in _read_header(path).items()
     }
+
+
+def _merge_plans(plans: Iterable[_GroupPlan]) -> _GroupPlan:
+    merged = _GroupPlan({}, {})
+    for plan in plans:
+        merged.reads.update(plan.reads)
+        merged.targets.update(plan.targets)
+    return merged
 
 
 def _leaf_ops(ops: list[ConvOp], state_dict: StateDict, to_prime: bool) -> Iterator[ConvOp]:
@@ -374,14 +377,57 @@ def _plan_group(
     if not targets:
         return covered, None
     final, components = _trace(ops, to_prime, sources)
-    units = _units(sources, final, components, targets)
-    fast_plan = _fast_plan(units, index, state_dict, to_prime)
-    if _validates(fast_plan, index, reference, state_dict, convert):
-        return covered, fast_plan
+    units = _units(sources, final, components, targets, to_prime)
+
+    unit_plans = [_unit_plan(unit, index, state_dict, to_prime, fast=True) for unit in units]
+    claimed = {key for unit in units for key in unit.sources}
+    unclaimed = [key for key in keys if key not in claimed]
+    traced_targets = {key for unit in units for key in unit.targets}
+    untraced = [key for key in targets if key not in traced_targets]
+    extra = _full_plan(unclaimed, untraced, state_dict) if untraced else _GroupPlan({}, {})
+
+    plan = _merge_plans([*unit_plans, extra])
+    converted = _run_meta(plan, index, convert)
+    if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
+        return covered, plan
+
     fallbacks.append(keys[0])
-    unit_plan = _full_plan((key for unit in units for key in unit.sources), targets, state_dict)
-    if _validates(unit_plan, index, reference, state_dict, convert):
-        return covered, unit_plan
+    # Fall back per unit so one unit needing extra context does not force all experts in the layer to read whole.
+    if converted is None:
+        failed_units = [
+            i
+            for i, unit_plan in enumerate(unit_plans)
+            if any(box is None for box in unit_plan.targets.values())
+            and not _validates(unit_plan, index, reference, state_dict, convert)
+        ]
+    else:
+        bad = _failed_targets(plan, converted, reference, state_dict)
+        failed_units = [i for i, unit in enumerate(units) if bad.intersection(unit.targets)]
+
+    if failed_units:
+        for i in failed_units:
+            unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
+        plan = _merge_plans([*unit_plans, extra])
+        converted = _run_meta(plan, index, convert)
+        if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
+            return covered, plan
+
+    if unclaimed:
+        extra_all = _full_plan(unclaimed, untraced, state_dict)
+        plan = _merge_plans([*unit_plans, extra_all])
+        converted = _run_meta(plan, index, convert)
+        if converted is not None:
+            bad = _failed_targets(plan, converted, reference, state_dict)
+            if not bad:
+                return covered, plan
+            more_failed = [i for i, unit in enumerate(units) if bad.intersection(unit.targets)]
+            if more_failed:
+                for i in more_failed:
+                    unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
+                plan = _merge_plans([*unit_plans, extra_all])
+                if _validates(plan, index, reference, state_dict, convert):
+                    return covered, plan
+
     return covered, _full_plan(keys, targets, state_dict)
 
 
@@ -465,7 +511,27 @@ def _trace(ops: list[ConvOp], to_prime: bool, sources: StateDict) -> tuple[State
     return dict(state_dict), components
 
 
-def _units(sources: StateDict, final: StateDict, components: _Components, targets: list[str]) -> list[_Unit]:
+def _run_meta(
+    plan: _GroupPlan, index: dict[str, _Source], convert: Callable[[StateDict], StateDict]
+) -> StateDict | None:
+    try:
+        return convert({name: index[read.source].meta(read.rows) for name, read in plan.reads.items()})
+    except (KeyError, RuntimeError, ValueError):
+        return None
+
+
+def _unit_plan(
+    unit: _Unit, index: dict[str, _Source], state_dict: StateDict, to_prime: bool, *, fast: bool
+) -> _GroupPlan:
+    reads = _fast_reads(unit, index, state_dict, to_prime) if fast else None
+    if reads is None:
+        return _full_plan(unit.sources, unit.targets, state_dict)
+    return _GroupPlan(reads, dict.fromkeys(unit.targets))
+
+
+def _units(
+    sources: StateDict, final: StateDict, components: _Components, targets: list[str], to_prime: bool
+) -> list[_Unit]:
     units: dict[int, _Unit] = {}
     for key in targets:
         if key not in final:
@@ -476,10 +542,16 @@ def _units(sources: StateDict, final: StateDict, components: _Components, target
         root = components.root(tensor)
         if root in units:
             units[root].sources.append(key)
-    for key in sources:
-        weight = key.removesuffix(".scale") + ".weight"
-        if key.endswith(".scale") and weight in sources and (root := components.root(sources[weight])) in units:
-            units[root].sources.append(key)
+    if to_prime:
+        for key in sources:
+            weight = key.removesuffix(".scale") + ".weight"
+            if (
+                key.endswith(".scale")
+                and weight in sources
+                and components.root(sources[key]) not in units
+                and (root := components.root(sources[weight])) in units
+            ):
+                units[root].sources.append(key)
     return list(units.values())
 
 
@@ -491,5 +563,5 @@ def _validates(
     convert: Callable[[StateDict], StateDict],
 ) -> bool:
     """Whether converting the planned reads yields every target at the planned shape and the reference dtype."""
-    converted = convert({name: index[read.source].meta(read.rows) for name, read in plan.reads.items()})
-    return all(_matches(converted.get(key), reference[key], state_dict[key], box) for key, box in plan.targets.items())
+    converted = _run_meta(plan, index, convert)
+    return converted is not None and not _failed_targets(plan, converted, reference, state_dict)

@@ -45,7 +45,8 @@ from prime_rl.trainer.models import (
     Qwen3MoeConfig,
     custom_causal_lm_from_config,
 )
-from prime_rl.trainer.models.conversion_ops import Stack, apply_hf_to_prime, apply_prime_to_hf
+from prime_rl.trainer.models.conversion_ops import Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
+from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_state_dict_
 from prime_rl.trainer.models.gpt_oss.converting_gpt_oss import conversion_chain as gpt_oss_chain
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain as inkling2_chain
 from prime_rl.trainer.models.laguna.converting_laguna import conversion_chain as laguna_chain
@@ -255,6 +256,159 @@ def test_streaming_load_rejects_incomplete_checkpoints(corrupt, error, tmp_path)
 
     with pytest.raises(RuntimeError, match=error):
         load_converted_state_dict(stub_model(ops), state_dict, tmp_path, to_prime=True)
+
+
+def test_streaming_load_uses_index_json_and_ignores_extra_safetensors(tmp_path):
+    ops, prime, hf = make_case("laguna_stack")
+    save_shards(hf, tmp_path)
+    weight_map = {}
+    for shard_idx in range(2):
+        shard_name = f"model-{shard_idx}.safetensors"
+        with safe_open(tmp_path / shard_name, framework="pt") as handle:
+            for key in handle.keys():
+                weight_map[key] = shard_name
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    # Extra unindexed files (e.g. consolidated.safetensors) must be ignored even if corrupt.
+    (tmp_path / "consolidated.safetensors").write_bytes(b"not a valid safetensors file")
+
+    state_dict = {key: torch.zeros_like(value) for key, value in prime.items()}
+    load_converted_state_dict(stub_model(ops), state_dict, tmp_path, to_prime=True)
+
+    torch.testing.assert_close(state_dict, prime, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
+def test_sharded_quantized_scale_sibling_keeps_fast_expert_reads(mesh, tmp_path, monkeypatch):
+    """A block-quantized weight+scale dequantized outside conversion_chain must not force experts to read whole."""
+    ops, prime, hf = make_case("laguna_stack")
+    ops = [*ops, Rename("model.layers.0.engram.embed.weight", "model.ngram.tables.0.weight")]
+    engram_w = torch.randn(8, 16, generator=torch.Generator().manual_seed(1)).to(torch.float8_e4m3fn)
+    engram_s = torch.full((2, 2), 2.0, dtype=torch.float32).to(torch.float8_e8m0fnu)
+    hf["model.layers.0.engram.embed.weight"] = engram_w
+    hf["model.layers.0.engram.embed.scale"] = engram_s
+
+    def convert_to_prime(sd):
+        dequantize_state_dict_(sd)
+        return apply_hf_to_prime(sd, ops)
+
+    model = SimpleNamespace(
+        config=None,
+        conversion_chain=lambda config: ops,
+        convert_to_prime=convert_to_prime,
+        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
+    )
+    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    save_shards(hf, tmp_path)
+    state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
+    reads = set()
+    monkeypatch.setattr("prime_rl.utils.hf_loading.safe_open", lambda path, framework: SpyHandle(path, reads))
+    rank = dist.get_rank()
+
+    load_converted_state_dict(model, state_dict, tmp_path, to_prime=True)
+
+    local = {key: value.to_local() for key, value in state_dict.items()}
+    expected = {key: value[local_box(state_dict[key])] for key, value in expected_full.items()}
+    torch.testing.assert_close(local, expected, rtol=0, atol=0)
+    expert_reads = {key for key, _, _ in reads if ".experts." in key and key.endswith(".weight")}
+    assert expert_reads == {
+        f"model.layers.0.mlp.experts.{expert}.{proj}.weight"
+        for expert in (2 * rank, 2 * rank + 1)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    assert ("model.layers.0.engram.embed.weight", None, None) in reads
+    assert ("model.layers.0.engram.embed.scale", None, None) in reads
+
+
+@pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
+def test_sharded_quantized_experts_read_only_local_experts(mesh, tmp_path, monkeypatch):
+    """Quantized MoE experts with .scale siblings still load only this rank's local experts."""
+    ops, _, hf = make_case("laguna_stack")
+    gen = torch.Generator().manual_seed(2)
+    for key in list(hf):
+        if ".experts." in key and key.endswith(".weight"):
+            shape = hf[key].shape
+            hf[key] = torch.randint(-128, 128, (shape[0], shape[1] // 2), generator=gen, dtype=torch.int8)
+            hf[key.removesuffix(".weight") + ".scale"] = torch.ones((shape[0], 1), dtype=torch.float32).to(
+                torch.float8_e8m0fnu
+            )
+
+    def convert_to_prime(sd):
+        dequantize_state_dict_(sd)
+        return apply_hf_to_prime(sd, ops)
+
+    model = SimpleNamespace(
+        config=None,
+        conversion_chain=lambda config: ops,
+        convert_to_prime=convert_to_prime,
+        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
+    )
+    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    save_shards(hf, tmp_path)
+    state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
+    reads = set()
+    monkeypatch.setattr("prime_rl.utils.hf_loading.safe_open", lambda path, framework: SpyHandle(path, reads))
+    rank = dist.get_rank()
+
+    load_converted_state_dict(model, state_dict, tmp_path, to_prime=True)
+
+    local = {key: value.to_local() for key, value in state_dict.items()}
+    expected = {key: value[local_box(state_dict[key])] for key, value in expected_full.items()}
+    torch.testing.assert_close(local, expected, rtol=0, atol=0)
+    expert_reads = {
+        key for key, _, _ in reads if ".experts." in key and (key.endswith(".weight") or key.endswith(".scale"))
+    }
+    assert expert_reads == {
+        f"model.layers.0.mlp.experts.{expert}.{proj}.{suffix}"
+        for expert in (2 * rank, 2 * rank + 1)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        for suffix in ("weight", "scale")
+    }
+
+
+@pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
+def test_per_unit_fallback_keeps_healthy_units_fast(mesh, tmp_path, monkeypatch):
+    """When one unit needs an untraced companion key, only that unit falls back while experts stay sharded."""
+    ops, _, hf = make_case("laguna_stack")
+    ops = [*ops, Rename("model.layers.0.custom.weight", "model.layers.0.custom_out.weight")]
+    hf["model.layers.0.custom.weight"] = torch.randn(8, 16, generator=torch.Generator().manual_seed(3)).to(
+        torch.float8_e4m3fn
+    )
+    hf["model.layers.0.custom.inv_scale"] = torch.full((2, 2), 0.5, dtype=torch.float32)
+
+    def convert_to_prime(sd):
+        if "model.layers.0.custom.weight" in sd and "model.layers.0.custom.inv_scale" in sd:
+            inv = sd.pop("model.layers.0.custom.inv_scale")
+            w = sd["model.layers.0.custom.weight"].float()
+            scale = inv.repeat_interleave(w.shape[0] // inv.shape[0], dim=0).repeat_interleave(
+                w.shape[1] // inv.shape[1], dim=1
+            )
+            sd["model.layers.0.custom.weight"] = (w * scale).bfloat16()
+        return apply_hf_to_prime(sd, ops)
+
+    model = SimpleNamespace(
+        config=None,
+        conversion_chain=lambda config: ops,
+        convert_to_prime=convert_to_prime,
+        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
+    )
+    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    save_shards(hf, tmp_path)
+    state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
+    reads = set()
+    monkeypatch.setattr("prime_rl.utils.hf_loading.safe_open", lambda path, framework: SpyHandle(path, reads))
+    rank = dist.get_rank()
+
+    load_converted_state_dict(model, state_dict, tmp_path, to_prime=True)
+
+    local = {key: value.to_local() for key, value in state_dict.items()}
+    expected = {key: value[local_box(state_dict[key])] for key, value in expected_full.items()}
+    torch.testing.assert_close(local, expected, rtol=0, atol=0)
+    expert_reads = {key for key, _, _ in reads if ".experts." in key and key.endswith(".weight")}
+    assert expert_reads == {
+        f"model.layers.0.mlp.experts.{expert}.{proj}.weight"
+        for expert in (2 * rank, 2 * rank + 1)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
 
 
 class SpyHandle:

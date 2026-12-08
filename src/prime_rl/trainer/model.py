@@ -791,6 +791,8 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
             f"Loading weights from {snapshot_path}, converting them to the {'PrimeRL' if to_prime else 'HF'} format"
         )
         load_converted_state_dict(model, state_dict, snapshot_path, to_prime)
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier(group=get_dcp_group())
     write_back_loaded_packed_parameters(model, state_dict)
 
     logger.debug(f"Loaded weights in {format_time(time.perf_counter() - load_start_time)}")
