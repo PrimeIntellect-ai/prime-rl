@@ -20,6 +20,7 @@ from __future__ import annotations
 from prime_rl.trainer.models.conversion_ops import (
     ConvOp,
     Drop,
+    DropLayersFrom,
     PrefixRename,
     Rename,
     routed_experts_op,
@@ -107,5 +108,11 @@ def conversion_chain(config) -> list[ConvOp]:
     ]
     # Neither HF nor prime-rl instantiates the multi-token-prediction heads a V4 checkpoint
     # ships. They sit at the top level (`mtp.0.hc_attn_base`, ...), never nested inside a layer,
-    # and ship quantized, so they are dropped before the check for weights left quantized.
-    return [Drop("mtp.", is_prefix=True), *dequantize_ops(published_weights(ops), UNCOVERED_WEIGHT_HINT), *ops]
+    # and ship quantized, so they are dropped before the check for weights left quantized, as are the
+    # checkpoint layers past a `num_hidden_layers` truncated with `model.debug.num_layers`.
+    return [
+        Drop("mtp.", is_prefix=True),
+        DropLayersFrom(config.num_hidden_layers),
+        *dequantize_ops(published_weights(ops), UNCOVERED_WEIGHT_HINT),
+        *ops,
+    ]

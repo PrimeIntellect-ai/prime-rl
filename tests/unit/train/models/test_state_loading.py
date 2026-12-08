@@ -1014,6 +1014,10 @@ def test_quantized_deepseek_v4_streams_only_local_experts_and_scales(mesh, tmp_p
     # The published checkpoint's multi-token-prediction heads are quantized too, and dropped.
     hf["mtp.0.attn.wq_a.weight"] = torch.zeros(4, 4).to(torch.float8_e4m3fn)
     hf["mtp.0.attn.wq_a.scale"] = torch.ones(1, 1).to(torch.float8_e8m0fnu)
+    # A model truncated with `debug.num_layers` leaves the checkpoint's later quantized layers unloaded.
+    beyond_model = f"layers.{model.config.num_hidden_layers}.attn.wq_a"
+    hf[f"{beyond_model}.weight"] = torch.zeros(4, 4).to(torch.float8_e4m3fn)
+    hf[f"{beyond_model}.scale"] = torch.ones(1, 1).to(torch.float8_e8m0fnu)
     save_shards(hf, tmp_path)
 
     reads = set()
