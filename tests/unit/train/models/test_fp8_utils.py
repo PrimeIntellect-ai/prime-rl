@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
+    GRAD_AMAX_FLOOR,
     build_grouped_layout,
     grouped_per_block_cast_to_fp8_triton,
     grouped_per_channel_cast_to_fp8_rowmajor_triton,
@@ -137,6 +138,40 @@ def test_grouped_per_channel_cast_matches_the_reference(cols):
 
     assert torch.equal(s, ref_s)
     assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+
+
+def _floor_casts():
+    """The per-token, grouped per-token and grouped per-channel casts of a [256, 256] input in one group, each taking
+    an amax floor."""
+    offs = torch.tensor([256], device="cuda", dtype=torch.int32)
+    _, block_to_group, ks, starts, actual_ms, block_starts = build_grouped_layout(offs, 256)
+    return {
+        "per_token": lambda t, ue8m0, **floor: per_token_cast_to_fp8_triton(t, ue8m0, **floor),
+        "grouped_per_token": lambda t, ue8m0, **floor: grouped_per_token_cast_to_fp8_triton(
+            t, 256, block_to_group, starts, actual_ms, block_starts, ue8m0, **floor
+        ),
+        "grouped_per_channel": lambda t, ue8m0, **floor: grouped_per_channel_cast_to_fp8_rowmajor_triton(
+            t, 256, block_to_group, starts, actual_ms, ks, block_starts, ue8m0, **floor
+        ),
+    }
+
+
+@pytest.mark.parametrize("cast", ["per_token", "grouped_per_token", "grouped_per_channel"])
+@pytest.mark.parametrize("use_ue8m0", [False, True])
+def test_grad_floor_keeps_tiny_gradients_exact(cast, use_ue8m0):
+    """Scaled by 2**-40, every group's amax is below the activation floor (1e-10) but above the gradient floor
+    (1e-30): the gradient cast gives the same fp8 bytes with scales exactly 2**-40 times smaller, the activation cast
+    does not."""
+    torch.manual_seed(0)
+    fn = _floor_casts()[cast]
+    x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    q, s = fn(x, use_ue8m0)
+    tiny = x * 2.0**-40
+    q_grad, s_grad = fn(tiny, use_ue8m0, amax_floor=GRAD_AMAX_FLOOR)
+    assert torch.equal(q_grad.view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(s_grad, s * 2.0**-40)
+    q_act, _ = fn(tiny, use_ue8m0)
+    assert not torch.equal(q_act.view(torch.uint8), q.view(torch.uint8))
 
 
 @pytest.mark.parametrize("use_ue8m0", [False, True])
