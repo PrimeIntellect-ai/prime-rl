@@ -166,29 +166,32 @@ def test_probe_scores_tokens_under_its_names(monkeypatch, layers):
 @pytest.mark.parametrize("with_staleness", [True, False])
 @pytest.mark.parametrize("var_keyword", [False, True])
 def test_probe_gets_tokens_and_turns_if_it_takes_them(monkeypatch, with_staleness, var_keyword):
-    """A turn ends with the last token of a reply the model sampled. Staleness marks every sampled token, so a stale
-    reply that the loss mask drops still ends a turn; without staleness the loss mask stands in."""
+    """A turn ends with the last token of a reply the model sampled, and restarts at 0 in each packed sequence.
+    Staleness marks every sampled token, so a stale reply that the loss mask drops still ends a turn; a sequence
+    without staleness (its -1 fill) falls back to the loss mask. Padding is trimmed from tokens and turns alike."""
     if var_keyword:
-        monkeypatch.setattr(
-            ContextProbe,
-            "forward",
-            lambda self, hidden, **context: torch.stack([context["turns"].float(), context["tokens"].float()], dim=-1),
-        )
+
+        def forward(self, hidden, **context):
+            return torch.stack([context["turns"].float(), context["tokens"].float()], dim=-1)
+
+        monkeypatch.setattr(ContextProbe, "forward", forward)
     model = make_model()
     score = setup_activation_probe(model, probes("ContextProbe"), device="cpu")
-    hidden_states(model, torch.randn(1, 8, H))
-    mask = torch.tensor([[False, True, True, False, False, False, False, False]])
-    staleness = torch.tensor([[-1, 0, 0, -1, -1, 2, 2, -1]], dtype=torch.int16)  # the second reply is stale
+    hidden_states(model, torch.randn(1, 13, H))
+    # Sequence 0 (8 tokens): two replies, the second stale. Sequence 1 (5 tokens, the last one padding): no staleness.
+    mask = torch.tensor([[False, True, True, False, False, False, False, False, False, True, False, True, False]])
+    staleness = torch.tensor([[-1, 0, 0, -1, -1, 2, 2, -1, -1, -1, -1, -1, -1]], dtype=torch.int16)
     stats = score(
-        [8],
+        [8, 5],
         mask,
-        torch.zeros(8, dtype=torch.long),
-        input_ids=torch.arange(100, 108)[None],
+        torch.zeros(13, dtype=torch.long),
+        padding=1,
+        input_ids=torch.arange(100, 113)[None],
         staleness=staleness if with_staleness else None,
     )
-    expected_turns = [0, 0, 0, 1, 1, 1, 1, 2] if with_staleness else [0, 0, 0, 1, 1, 1, 1, 1]
-    assert stats["activation_probe/ContextProbe/turn"][0].tolist() == expected_turns
-    assert stats["activation_probe/ContextProbe/token"][0].tolist() == list(range(100, 108))
+    first = [0, 0, 0, 1, 1, 1, 1, 2] if with_staleness else [0, 0, 0, 1, 1, 1, 1, 1]
+    assert stats["activation_probe/ContextProbe/turn"][0].tolist() == [*first, 0, 0, 1, 1]
+    assert stats["activation_probe/ContextProbe/token"][0].tolist() == list(range(100, 112))
 
 
 def test_several_probes_share_reads_and_get_distinct_names(monkeypatch):

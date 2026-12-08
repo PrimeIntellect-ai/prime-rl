@@ -150,7 +150,8 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         rows are this rank's shard, so the read hidden states are gathered first. The trailing ``padding`` rows (folded
         into the last sequence's length) are never shown to the probes, and sequences without tokens to score are
         skipped. A reply is a run of tokens the model sampled: ``staleness`` is -1 exactly on the tokens the policy did
-        not sample, and the loss mask covers the samples that carry none."""
+        not sample. Samples without it (envs whose rollouts the live policy does not sample) fall back to the loss
+        mask, which drops a reply already trained in another branch of a forked trace, so turns merge there."""
         lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
         bounds = [0, *accumulate(lengths)]
         rows = {
@@ -163,11 +164,14 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
         if not any(scored):
             return {}
-        streams = {"mask": masks}
-        if input_ids is not None:
+        streams, needed = {"mask": masks}, {key for *_, wants in probes for key in wants}
+        if "tokens" in needed:
+            if input_ids is None:
+                raise ValueError("An activation probe takes `tokens`, but score() got no input_ids")
             streams["tokens"] = input_ids.reshape(-1)[: bounds[-1]].to(mask.device).split(lengths)
-        written = mask if staleness is None else mask | (staleness.reshape(-1)[: bounds[-1]].to(mask.device) >= 0)
-        streams["turns"] = [turn_ids(w) for w in written.split(lengths)]
+        if "turns" in needed:
+            written = mask if staleness is None else mask | (staleness.reshape(-1)[: bounds[-1]].to(mask.device) >= 0)
+            streams["turns"] = [turn_ids(w) for w in written.split(lengths)]
         stats = {}
         for name, probe, taps, names, wants in probes:
             sequences = zip(*(rows[k].split(lengths) for k in taps))
