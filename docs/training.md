@@ -521,7 +521,7 @@ uv run sft @ sft.toml --ckpt.interval 2 --ckpt.async-save
 The checkpoint holds the same state that a synchronous save at that step would write. It works with every `model.offload` mode:
 
 - With `model.offload = "none"`, the copy from GPU memory runs alongside the next step's forward and backward passes. The trainer waits for it to finish before the optimizer step changes the state. Until then, any temporary GPU tensors the checkpoint is built from, such as gathered entries of fused parameters, stay allocated.
-- With `optimizer` or `full` offload, the save copies the CPU optimizer state and returns once the copy is done, because offloaded state changes outside the optimizer step. The copy reads the state where it lives, without moving it through the GPU as a synchronous save does.
+- With `optimizer` or `full` offload, the save copies the CPU optimizer state and returns once the copy is done, because offloaded state changes outside the optimizer step. A synchronous save reads the same CPU buffers directly and finishes writing before training resumes.
 
 Some things to know:
 

@@ -514,9 +514,8 @@ class AppState(Stateful):
             state_dict["progress"] = progress_state_dict
         return state_dict
 
-    def async_state_dict(self) -> dict[str, Any]:
-        """The state dict for an async save. It reads CPU-offloaded optimizer state where it lives, without the GPU
-        round trip of ``prepare_checkpoint_save``; the async save copies it to pinned memory before returning."""
+    def save_state_dict(self) -> dict[str, Any]:
+        """Read offloaded optimizer state in place. A save must finish writing or staging it before training resumes."""
         return self._build_state_dict(cpu_optimizer_state=True)
 
     def state_dict(self) -> dict[str, Any]:
@@ -874,7 +873,8 @@ class CheckpointManager:
         # Before the sharded state, so the mapping is in place once .metadata appears
         self._save_mapping(path, model)
         if not self.config.async_save:
-            dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            state = app_state.save_state_dict() if app_state._has_cpu_offload() else app_state
+            dcp_save({"app": state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, start_time)
@@ -895,7 +895,7 @@ class CheckpointManager:
                 max_workers=1, initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),)
             )
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
-        staging = self.stager.stage({"app": app_state.async_state_dict()})
+        staging = self.stager.stage({"app": app_state.save_state_dict()})
         write = self.writer.submit(self._write, staging, path)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
             staging.wait()
