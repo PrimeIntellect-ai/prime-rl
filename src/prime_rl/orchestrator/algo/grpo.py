@@ -58,6 +58,38 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
+def agent_tokens(trace: vf.Trace) -> list[float]:
+    """Output and new input tokens of each agent on the trainable branches, counted once per call. An
+    agent's calls are joined across its turns and compactions by continuation and compaction edges and
+    by sharing a branch; spawn, return and message edges cross agents."""
+    owner = list(range(len(trace.nodes)))
+
+    def find(node: int) -> int:
+        while owner[node] != node:
+            owner[node] = owner[owner[node]]
+            node = owner[node]
+        return node
+
+    for node_id, node in enumerate(trace.nodes):
+        for link in node.semantic_parents:
+            if link.type in {"continuation", "compaction_attempt", "compaction"}:
+                owner[find(node_id)] = find(link.node)
+    branches = [list(min_new_input_tokens(branch.calls)) for branch in trace.branches if branch.trainable]
+    for calls in branches:
+        for call, _ in calls[1:]:
+            owner[find(call.node)] = find(calls[0][0].node)
+    tokens: dict[int, float] = {}
+    seen: set[int] = set()
+    for calls in branches:
+        for call, increment in calls:
+            if id(call) in seen:
+                continue
+            seen.add(id(call))
+            agent = find(call.node)
+            tokens[agent] = tokens.get(agent, 0.0) + call.usage.completion_tokens + increment
+    return list(tokens.values())
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
@@ -101,8 +133,20 @@ class GRPOAlgorithm(Algorithm):
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         elif isinstance(length_penalty, BudgetLengthPenaltyConfig):
             # Each rollout pays a power of its share of the token budget, plus its rule breaks, inside one clip.
-            tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
-            cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
+            if length_penalty.per_agent:
+                cost = length_penalty.weight * torch.tensor(
+                    [
+                        sum(
+                            (tokens / length_penalty.budget) ** length_penalty.alpha
+                            for tokens in trace.length_tokens.agents
+                        )
+                        for trace in traces
+                    ],
+                    dtype=torch.float64,
+                )
+            else:
+                tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
+                cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
             if length_penalty.penalty_weight > 0:
                 breaks = torch.tensor(
                     [

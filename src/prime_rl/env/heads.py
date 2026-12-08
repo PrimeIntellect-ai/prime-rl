@@ -43,6 +43,8 @@ class LengthTokens(BaseModel):
     input: float = 0.0
     subagent_output: float = 0.0
     subagent_input: float = 0.0
+    agents: list[float] = Field(default_factory=list)
+    """Output plus new input tokens of each agent (founders, peers and sub-agents alike)."""
 
 
 class TraceHead(BaseModel):
@@ -184,7 +186,7 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 
 def trace_head(trace: vf.Trace) -> TraceHead:
-    from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
+    from prime_rl.orchestrator.algo.grpo import agent_tokens, length_penalty_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
     from prime_rl.orchestrator.trajectories import trainable_token_layout
 
@@ -220,7 +222,11 @@ def trace_head(trace: vf.Trace) -> TraceHead:
         trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
         token_layout=trainable_token_layout(trace),
         length_tokens=LengthTokens(
-            output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
+            output=output,
+            input=input,
+            subagent_output=subagent_output,
+            subagent_input=subagent_input,
+            agents=agent_tokens(trace),
         ),
         versions=_versions(trace),
     )
