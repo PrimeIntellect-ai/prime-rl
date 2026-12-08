@@ -18,7 +18,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, PrefixRename, Rename, routed_experts_op
-from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, RejectQuantized
+from prime_rl.trainer.models.dequantize import Dequantize, RejectQuantized
 
 BF16_CHECKPOINT_HINT = "load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
 

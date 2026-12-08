@@ -33,9 +33,9 @@ import torch
 from safetensors import safe_open
 
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
 from prime_rl.trainer.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41Config
 from prime_rl.trainer.models.deepseek_v41.converting_deepseek_v41 import conversion_chain
+from prime_rl.trainer.models.dequantize import dequantize_weight
 
 DTYPE_NAMES = {torch.bfloat16: "BF16", torch.float32: "F32", torch.int64: "I64"}
 ENGRAM_CHUNK_ROWS = 1 << 23

@@ -1,13 +1,13 @@
-"""Dequantize the real DeepSeek V4 Flash checkpoint's on-disk fp8/MXFP4 weights.
+"""Dequantize checkpoint weights stored quantized, as a `.weight` with a `.scale` sibling.
 
-The real `deepseek-ai/DeepSeek-V4-Flash-0731` checkpoint ships dense linear layers as
-block-quantized FP8 (`float8_e4m3fn` weight + `float8_e8m0fnu` per-block scale, 128x128
-blocks) and MoE expert weights as packed MXFP4 (two 4-bit e2m1 values per `int8` byte,
-`float8_e8m0fnu` scale, 1x32 blocks after unpacking). Neither prime-rl's model code nor its
-DCP loading path can consume either format directly, so this module turns both back into
-plain `bfloat16` tensors before the checkpoint's state dict reaches the model.
+`dequantize_weight` implements DeepSeek's formats: dense FP8 (`float8_e4m3fn` weight with
+`float8_e8m0fnu` block scales, 128x128 blocks in the V4 checkpoints) and packed MXFP4 MoE experts
+(two 4-bit e2m1 values per `int8` byte, `float8_e8m0fnu` scales over 1x32 blocks after unpacking).
+It derives the block size from the weight and scale shapes. Neither prime-rl's model code nor its
+DCP loading path can consume either format, so both become plain `bfloat16` tensors before the
+checkpoint's state dict reaches the model.
 
-It does so as `Dequantize` ops ahead of the renames in the conversion chain
+`Dequantize` ops do so ahead of the renames in a model's conversion chain
 (`prime_rl.trainer.models.conversion_ops`), one per published weight or routed-expert projection,
 so the streaming loader traces them: each op call is one read unit, which lets a rank read only its
 own rows or experts together with their scales. A `RejectQuantized` op after them raises on any

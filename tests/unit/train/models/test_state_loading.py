@@ -48,7 +48,7 @@ from prime_rl.trainer.models import (
     custom_causal_lm_from_config,
 )
 from prime_rl.trainer.models.conversion_ops import ConvOp, Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
-from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, dequantize_weight
+from prime_rl.trainer.models.dequantize import Dequantize, dequantize_weight
 from prime_rl.trainer.models.gpt_oss.converting_gpt_oss import conversion_chain as gpt_oss_chain
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain as inkling2_chain
 from prime_rl.trainer.models.laguna.converting_laguna import conversion_chain as laguna_chain

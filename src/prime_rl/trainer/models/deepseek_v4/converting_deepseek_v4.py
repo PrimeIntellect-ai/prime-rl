@@ -12,7 +12,7 @@ between the published checkpoint and prime-rl's module tree.
 
 It runs both ways: forward for `load_dcp_from_hf`, and reversed (`convert_to_hf`) for the weight
 broadcast, whose output vLLM's own loader reads back under the published names. Forward, it first
-dequantizes every published weight the checkpoint stores in fp8 or MXFP4 (`dequantize.py`).
+dequantizes every published weight the checkpoint stores in fp8 or MXFP4 (`models/dequantize.py`).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from prime_rl.trainer.models.conversion_ops import (
     Rename,
     routed_experts_op,
 )
-from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, RejectQuantized, published_weights
+from prime_rl.trainer.models.dequantize import Dequantize, RejectQuantized, published_weights
 
 
 def _layer_ops(layer_idx: int, layer_type: str) -> list[ConvOp]:
