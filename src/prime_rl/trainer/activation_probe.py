@@ -5,18 +5,22 @@ function or class that builds one, with
 - ``layers``: the decoder layers whose output it reads, i.e. the residual stream at the end of each (``-1`` is the last
   layer). Layer ``i`` is HF ``hidden_states[i + 1]`` and vLLM aux hidden state ``i + 1``, except that the last layer's
   output is read before the final norm, while HF ``hidden_states[-1]`` is after it.
-- ``forward(*hiddens, mask)``: called once per sequence with one fp32 ``[seq_len, hidden]`` tensor per entry of
-  ``layers`` (row t is the state after the model read token t) and the bool ``[seq_len]`` mask of the tokens the model
-  wrote. It may mix tokens and layers freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]`` (one per
-  token).
-- ``names`` (optional): one metric name per output column.
+- ``forward(*hiddens, mask)``: called once per training sample (one packed sequence: a rollout branch, possibly
+  several turns) with one fp32 ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after the model
+  read token t) and the sample's bool ``[seq_len]`` loss mask (the model-written tokens it trains on). It may mix
+  tokens and layers freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]`` (one per token). Samples
+  without masked-in tokens are skipped.
+- ``names`` (optional): one distinct metric name per output.
 
-The read only keeps references to the tapped layers' outputs, which autograd holds until the backward anyway; the
-probe runs after the backward, under no_grad. It stays outside the module tree, so FSDP, the optimizer and checkpoints
-never see it, and training is unchanged.
+The read only keeps references to the tapped layers' outputs, and the probe runs after the backward, under no_grad.
+Autograd holds those outputs until the backward anyway, except with activation offloading, where holding them keeps
+``len(layers) x tokens per rank x hidden`` bf16 on the GPU through the backward. Under CP each rank gathers the
+tapped layers for the whole micro batch. The probe stays outside the module tree, so FSDP, the optimizer and
+checkpoints never see it, and training is unchanged.
 """
 
 import os
+from itertools import accumulate
 
 import torch
 from torch import nn
@@ -71,25 +75,43 @@ def setup_activation_probe(model: nn.Module, device: str = "cuda"):
         read_after(layers[i], lambda output, i=i: read(i, output))
 
     @torch.no_grad()
-    def score(sequence_lengths, loss_mask, env_ids, cp_size: int = 1, cp_group=None):
+    def score(sequence_lengths, loss_mask, env_ids, padding: int = 0, cp_size: int = 1, cp_group=None):
         """``loss_mask`` and ``env_ids`` cover the whole micro batch. Under CP the read rows are this rank's shard, so
-        the tapped layers are gathered first."""
+        the tapped layers are gathered first. The trailing ``padding`` rows (folded into the last sequence's length)
+        are never shown to the probe, and sequences without tokens to score are skipped."""
         gathered = {i: gather_for_cp_wo_grad(h, cp_size, cp_group) if cp_size > 1 else h for i, h in hiddens.items()}
         hiddens.clear()
-        rows = [gathered[i].flatten(0, 1) for i in taps]
-        mask, env_ids = loss_mask.reshape(-1).bool(), env_ids.reshape(-1)
-        bounds = torch.tensor([0, *sequence_lengths]).cumsum(0).tolist()
-        spans = list(zip(bounds[:-1], bounds[1:]))
-        outputs = [probe(*(r[s:e].float() for r in rows), mask=mask[s:e]).float() for s, e in spans]
-        if outputs[0].ndim < 2:  # one score per sequence, folded where the sequence has tokens to score
-            values = torch.stack([o.reshape(-1) for o in outputs])
-            mask = torch.stack([mask[s:e].any() for s, e in spans])
-            env_ids = env_ids[[s for s, _ in spans]]
-        else:
-            values = torch.cat(outputs)
+        lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
+        bounds = [0, *accumulate(lengths)]
+        mask, env_ids = loss_mask.reshape(-1)[: bounds[-1]], env_ids.reshape(-1)[: bounds[-1]]
+        sequences = zip(*(gathered[i].flatten(0, 1)[: bounds[-1]].split(lengths) for i in taps))
+        masks = mask.split(lengths)
+        scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
+        outputs = [
+            probe(*(h.float() for h in seq), mask=m).float() if s else None
+            for seq, m, s in zip(sequences, masks, scored)
+        ]
+        if not any(scored):
+            return {}
+        first = next(o for o in outputs if o is not None)
+        per_sequence = first.ndim < 2
+        num_outputs = first.numel() if per_sequence else first.shape[-1]
+        if names and (len(names) != num_outputs or len(set(names)) != num_outputs):
+            raise ValueError(f"Activation probe names {names} do not name its {num_outputs} distinct outputs")
+        values = []
+        for output, m in zip(outputs, masks):
+            if output is None:
+                output = torch.zeros(1 if per_sequence else len(m), num_outputs, device=mask.device)
+            elif per_sequence and output.ndim < 2:
+                output = output.reshape(1, -1)
+            if output.shape != ((1, num_outputs) if per_sequence else (len(m), num_outputs)):
+                raise ValueError(f"Activation probe returned {tuple(output.shape)}, not [K] or [seq_len, K]")
+            values.append(output)
+        values = torch.cat(values)
+        if per_sequence:  # one score per sequence, folded where the sequence has tokens to score
+            mask, env_ids = torch.tensor(scored, device=mask.device), env_ids[bounds[:-1]]
         return {
-            f"activation_probe/{names[k] if k < len(names) else k}": (values[:, k], mask, env_ids)
-            for k in range(values.shape[1])
+            f"activation_probe/{names[k] if names else k}": (values[:, k], mask, env_ids) for k in range(num_outputs)
         }
 
     return score

@@ -10,9 +10,11 @@ from torch.utils.checkpoint import set_checkpoint_early_stop
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
-LENGTHS = [3, 4, 2]  # three packed sequences; the last has no model-written tokens
-MASK = torch.tensor([[False, True, True, False, True, False, True, False, False]])
-ENV_IDS = torch.tensor([0, 0, 0, 1, 1, 1, 1, 0, 0])
+# Three packed sequences, the last with no tokens to score and one trailing padding row folded into its length
+LENGTHS, PADDING = [3, 4, 3], 1
+SPANS = [(0, 3), (3, 7), (7, 9)]
+MASK = torch.tensor([[False, True, True, False, True, False, True, False, False, False]])
+ENV_IDS = torch.tensor([0, 0, 0, 1, 1, 1, 1, 0, 0, 0])
 
 
 class Layer(nn.Module):
@@ -38,7 +40,8 @@ class AttentionPoolingProbe(nn.Module):
         self.register_buffer("directions", torch.randn(2, H, generator=generator))
 
     def forward(self, last, first, mask):
-        weights = (first @ self.query).masked_fill(~mask, -torch.inf).softmax(0).nan_to_num()
+        assert mask.any(), "sequences without tokens to score are skipped"
+        weights = (first @ self.query).masked_fill(~mask, -torch.inf).softmax(0)
         return F.normalize(weights @ last, dim=-1) @ F.normalize(self.directions, dim=-1).T
 
 
@@ -74,30 +77,33 @@ def layer_outputs(model: nn.Module, hidden: torch.Tensor) -> list[torch.Tensor]:
 @pytest.mark.parametrize("extra", [None, torch.zeros(1, dtype=torch.long)])
 def test_probe_scores_whole_sequences_across_layers_and_tokens(monkeypatch, extra):
     """Without the env var nothing is wrapped. With it, the probe gets each packed sequence's residual streams at its
-    layers, in its order, and pools over tokens; sequences without written tokens are masked out. The layers are read
-    once per forward: after a compiled layer, after a checkpointed one (not again in its backward recompute), and past
-    the integer indices some layers also return."""
+    layers, in its order, without the padding, and pools over tokens; sequences without tokens to score are skipped
+    and masked out. A compiled layer and a checkpointed one are read once per forward (not again in the backward
+    recompute), past the integer indices some layers also return."""
     model = make_model(extra)
-    model.model.layers[1].compile(backend="eager", fullgraph=True)
+    model.model.layers[0].compile(backend="eager", fullgraph=True)
     model.model.layers[2] = checkpoint_wrapper(model.model.layers[2])
     monkeypatch.delenv("PRIME_ACTIVATION_PROBE", raising=False)
     assert setup_activation_probe(model, device="cpu") is None
 
     monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.AttentionPoolingProbe")
     score = setup_activation_probe(model, device="cpu")
+    calls, read_and_call = [], model.model.layers[2]._compiled_call_impl
+    model.model.layers[2]._compiled_call_impl = lambda *args, **kwargs: calls.append(1) or read_and_call(
+        *args, **kwargs
+    )
     with set_checkpoint_early_stop(False):  # the recompute runs the whole checkpointed layer
         outputs = layer_outputs(model, torch.randn(1, sum(LENGTHS), H, requires_grad=True))
-        stats = score(LENGTHS, MASK, ENV_IDS)
         outputs[-1].sum().backward()
-    with pytest.raises(KeyError):  # nothing was read again in the backward recompute
-        score(LENGTHS, MASK, ENV_IDS)
+    stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
+    assert len(calls) == 1
 
     probe, last, first = AttentionPoolingProbe(), outputs[-1][0].detach(), outputs[0][0].detach()
-    expected = [probe(last[s:e], first[s:e], mask=MASK[0, s:e]) for s, e in [(0, 3), (3, 7), (7, 9)]]
+    expected = [probe(last[s:e], first[s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]
     assert stats.keys() == {"activation_probe/0", "activation_probe/1"}
     for k in range(2):
         values, mask, env_ids = stats[f"activation_probe/{k}"]
-        torch.testing.assert_close(values, torch.stack([e[k] for e in expected]))
+        torch.testing.assert_close(values[:2], torch.stack([e[k] for e in expected]))
         assert mask.tolist() == [True, True, False] and env_ids.tolist() == [0, 1, 0]
 
 
@@ -106,19 +112,33 @@ def test_probe_scores_tokens_under_its_names(monkeypatch):
     model = make_model()
     score = setup_activation_probe(model, device="cpu")
     outputs = layer_outputs(model, torch.randn(1, sum(LENGTHS), H))
-    stats = score(LENGTHS, MASK, ENV_IDS)
-    expected = TokenProbe()(outputs[1][0], outputs[0][0], mask=MASK[0])
+    stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
+    n = sum(LENGTHS) - PADDING
+    expected = [TokenProbe()(outputs[1][0, s:e], outputs[0][0, s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]
     for k, name in enumerate(TokenProbe.names):
         values, mask, env_ids = stats[f"activation_probe/{name}"]
-        torch.testing.assert_close(values, expected[:, k])
-        assert torch.equal(mask, MASK[0]) and torch.equal(env_ids, ENV_IDS)
+        torch.testing.assert_close(values[:7], torch.cat(expected)[:, k])
+        assert values.shape == (n,) and torch.equal(mask, MASK[0, :n]) and torch.equal(env_ids, ENV_IDS[:n])
 
 
-def test_probe_rejects_bad_layers_and_layers_without_one_residual_stream(monkeypatch):
+def test_probe_rejects_bad_layers_outputs_and_layers_without_one_residual_stream(monkeypatch):
     monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.TokenProbe")
     monkeypatch.setattr(TokenProbe, "layers", [3])
     with pytest.raises(ValueError, match="layers"):
         setup_activation_probe(make_model(), device="cpu")
+
+    monkeypatch.setattr(TokenProbe, "layers", [1, 0])
+    for names, forward, match in [
+        (["cosine"], TokenProbe.forward, "names"),
+        (None, lambda self, middle, first, mask: middle.sum(-1)[None], "returned"),  # [1, seq_len], not [seq_len, K]
+    ]:
+        monkeypatch.setattr(TokenProbe, "names", names)
+        monkeypatch.setattr(TokenProbe, "forward", forward)
+        model = make_model()
+        score = setup_activation_probe(model, device="cpu")
+        layer_outputs(model, torch.randn(1, sum(LENGTHS), H))
+        with pytest.raises(ValueError, match=match):
+            score(LENGTHS, MASK, ENV_IDS, PADDING)
 
     monkeypatch.setattr(TokenProbe, "layers", [0])
     model = make_model(extra=torch.zeros(1, 5, 2, H))  # float states next to the residual, like block residuals
