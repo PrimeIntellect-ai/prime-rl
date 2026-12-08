@@ -1,0 +1,7 @@
+[trainer.loss]
+type = "custom"
+import_path = "prime_rl.trainer.rl.repo_r.repo_r_loss"
+
+[trainer.loss.kwargs]
+zeta = 0.01
+clip_eps = 0.2
