@@ -16,6 +16,7 @@ from prime_rl.configs.base import (
     default_output_dir,
     dump_resolved_config,
 )
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
 from prime_rl.configs.blocks.client import has_default_base_url
@@ -425,6 +426,7 @@ class RLConfig(EntrypointConfig):
             ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
+            activation_probe=self.activation_probe,
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
@@ -598,6 +600,9 @@ class RLConfig(EntrypointConfig):
 
     deployment: RLDeploymentConfig = RLSingleNodeDeploymentConfig()
     """GPU and node placement of the trainer and inference."""
+
+    activation_probe: list[ActivationProbeConfig] = []
+    """Activation probes (``[[activation_probe]]``) the trainer runs on the hidden states of every trained sample."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. If None, runs locally."""

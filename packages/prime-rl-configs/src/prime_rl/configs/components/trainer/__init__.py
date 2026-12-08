@@ -3,6 +3,7 @@ from pathlib import Path
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -78,6 +79,9 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
+
+    activation_probe: list[ActivationProbeConfig] = []
+    """Probes run on the hidden states of every trained sample, logged as ``activation_probe/...`` metrics."""
     """Transport used to broadcast updated weights from trainer to inference."""
 
     output_dir: Path = Field(default_factory=default_output_dir)

@@ -255,7 +255,7 @@ def train(config: TrainerConfig):
     from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
-    activation_probe = setup_activation_probe(model)
+    activation_probe = setup_activation_probe(model, config.activation_probe)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
     materialize_images = None

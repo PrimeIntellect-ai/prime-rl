@@ -7,6 +7,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.utils.checkpoint import set_checkpoint_early_stop
 
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
@@ -40,8 +41,8 @@ class Norm(nn.LayerNorm):
 
 class AttentionPoolingProbe(nn.Module):
     """Attends over the written tokens with a query read at the embeddings, pools the final normed state and the
-    residual stream after the second layer, and scores the pooled state by cosine similarity to two directions: one
-    score per sequence."""
+    residual stream after the second layer, and scores the pooled state by cosine similarity to two directions: two
+    unnamed scores per sequence."""
 
     layers = [-1, 0, 2]
 
@@ -66,6 +67,19 @@ class TokenProbe(nn.Module):
     def forward(self, first, embeddings, mask):
         direction = torch.ones(H)
         return torch.stack([F.cosine_similarity(first, direction, dim=-1), (first - embeddings).norm(dim=-1)], dim=-1)
+
+
+class NormProbe(nn.Module):
+    """One unnamed score per sequence: the mean norm of the written tokens' embeddings."""
+
+    layers = [0]
+
+    def forward(self, embeddings, mask):
+        return embeddings[mask].norm(dim=-1).mean()
+
+
+def probes(*paths: str, **names: str) -> list[ActivationProbeConfig]:
+    return [ActivationProbeConfig(import_path=f"{__name__}.{path}", name=names.get(path)) for path in paths]
 
 
 def make_model(extra: torch.Tensor | None = None, output_scale: float = 1.0) -> nn.Module:
@@ -94,22 +108,19 @@ def hidden_states(model: nn.Module, embeddings: torch.Tensor) -> list[torch.Tens
 
 @pytest.mark.parametrize("output_scale", [1.0, 0.25])
 @pytest.mark.parametrize("extra", [None, torch.zeros(1, dtype=torch.long)])
-def test_probe_reads_hf_hidden_states_across_layers_and_tokens(monkeypatch, extra, output_scale):
-    """Without the env var nothing is wrapped. With it, the probe gets each packed sequence's HF hidden_states at its
-    indices (the embeddings, a layer's output, the final normed state without a logit scale folded into the norm), in
-    its order and without the padding, and
-    pools over tokens; sequences without tokens to score are skipped and masked out. The embeddings are read before a
-    compiled layer, and a checkpointed then compiled layer's output once per forward (a backward recompute would give
-    other values), past the integer indices some layers also return."""
+def test_probe_reads_hf_hidden_states_across_layers_and_tokens(extra, output_scale):
+    """Without probes nothing is wrapped. With one, it gets each packed sequence's HF hidden_states at its indices (the
+    embeddings, a layer's output, the final normed state without a logit scale folded into the norm), in its order
+    and without the padding, and pools over tokens; sequences without tokens to score are skipped and masked out. The
+    embeddings are read before a compiled layer, and a checkpointed then compiled layer's output once per forward (a
+    backward recompute would give other values), past the integer indices some layers also return."""
     model = make_model(extra, output_scale)
     model.model.layers[0].compile(backend="eager", fullgraph=True)
     model.model.layers[1] = checkpoint_wrapper(model.model.layers[1])
     model.model.layers[1].compile(backend="eager")
-    monkeypatch.delenv("PRIME_ACTIVATION_PROBE", raising=False)
-    assert setup_activation_probe(model, device="cpu") is None
+    assert setup_activation_probe(model, [], device="cpu") is None
 
-    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.AttentionPoolingProbe")
-    score = setup_activation_probe(model, device="cpu")
+    score = setup_activation_probe(model, probes("AttentionPoolingProbe"), device="cpu")
     with set_checkpoint_early_stop(False):  # the recompute runs the whole checkpointed layer
         states = hidden_states(model, torch.randn(1, sum(LENGTHS), H, requires_grad=True))
         states[-1].sum().backward()
@@ -117,35 +128,58 @@ def test_probe_reads_hf_hidden_states_across_layers_and_tokens(monkeypatch, extr
 
     probe, states = AttentionPoolingProbe(), [state[0].detach() for state in states]
     expected = [probe(*(states[k][s:e] for k in probe.layers), mask=MASK[0, s:e]) for s, e in SPANS[:2]]
-    assert stats.keys() == {"activation_probe/0", "activation_probe/1"}
+    assert stats.keys() == {"activation_probe/AttentionPoolingProbe/0", "activation_probe/AttentionPoolingProbe/1"}
     for k in range(2):
-        values, mask, env_ids = stats[f"activation_probe/{k}"]
+        values, mask, env_ids = stats[f"activation_probe/AttentionPoolingProbe/{k}"]
         torch.testing.assert_close(values[:2], torch.stack([e[k] for e in expected]))
         assert mask.tolist() == [True, True, False] and env_ids.tolist() == [0, 1, 0]
 
 
 @pytest.mark.parametrize("layers", [[1, 0], [-3, -4]])  # negative indices wrap like HF hidden_states
 def test_probe_scores_tokens_under_its_names(monkeypatch, layers):
-    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.TokenProbe")
     monkeypatch.setattr(TokenProbe, "layers", layers)
     model = make_model()
-    score = setup_activation_probe(model, device="cpu")
+    score = setup_activation_probe(model, probes("TokenProbe"), device="cpu")
     states = [state[0] for state in hidden_states(model, torch.randn(1, sum(LENGTHS), H))]
     stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
     n = sum(LENGTHS) - PADDING
     expected = [TokenProbe()(states[1][s:e], states[0][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]
     for k, name in enumerate(TokenProbe.names):
-        values, mask, env_ids = stats[f"activation_probe/{name}"]
+        values, mask, env_ids = stats[f"activation_probe/TokenProbe/{name}"]
         torch.testing.assert_close(values[:7], torch.cat(expected)[:, k])
         assert values.shape == (n,) and torch.equal(mask, MASK[0, :n]) and torch.equal(env_ids, ENV_IDS[:n])
 
 
+def test_several_probes_share_reads_and_get_distinct_names():
+    """Each probe is keyed by its entry's name, else its class name; a single unnamed output is the probe's own key.
+    Probes reading the same hidden state share one read. Colliding names are rejected."""
+    model = make_model()
+    score = setup_activation_probe(
+        model, probes("AttentionPoolingProbe", "TokenProbe", "NormProbe", TokenProbe="tok"), device="cpu"
+    )
+    states = [state[0] for state in hidden_states(model, torch.randn(1, sum(LENGTHS), H))]
+    stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
+    assert stats.keys() == {
+        "activation_probe/AttentionPoolingProbe/0",
+        "activation_probe/AttentionPoolingProbe/1",
+        "activation_probe/tok/cosine",
+        "activation_probe/tok/update",
+        "activation_probe/NormProbe",
+    }
+    values, mask, _ = stats["activation_probe/NormProbe"]
+    expected = [NormProbe()(states[0][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]
+    torch.testing.assert_close(values[:2], torch.stack(expected))
+    assert mask.tolist() == [True, True, False]
+
+    with pytest.raises(ValueError, match="collide"):
+        setup_activation_probe(make_model(), probes("NormProbe", "NormProbe"), device="cpu")
+
+
 def test_probe_rejects_bad_layers_outputs_and_layers_without_one_residual_stream(monkeypatch):
-    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.TokenProbe")
     for layers in ([4], [-5]):  # hidden_states of a 3-layer model has 4 entries
         monkeypatch.setattr(TokenProbe, "layers", layers)
         with pytest.raises(ValueError, match="layers"):
-            setup_activation_probe(make_model(), device="cpu")
+            setup_activation_probe(make_model(), probes("TokenProbe"), device="cpu")
 
     monkeypatch.setattr(TokenProbe, "layers", [1, 0])
     for names, forward, match in [
@@ -155,13 +189,13 @@ def test_probe_rejects_bad_layers_outputs_and_layers_without_one_residual_stream
         monkeypatch.setattr(TokenProbe, "names", names)
         monkeypatch.setattr(TokenProbe, "forward", forward)
         model = make_model()
-        score = setup_activation_probe(model, device="cpu")
+        score = setup_activation_probe(model, probes("TokenProbe"), device="cpu")
         hidden_states(model, torch.randn(1, sum(LENGTHS), H))
         with pytest.raises(ValueError, match=match):
             score(LENGTHS, MASK, ENV_IDS, PADDING)
 
     monkeypatch.setattr(TokenProbe, "layers", [1])
     model = make_model(extra=torch.zeros(1, 5, 2, H))  # float states next to the residual, like block residuals
-    setup_activation_probe(model, device="cpu")
+    setup_activation_probe(model, probes("TokenProbe"), device="cpu")
     with pytest.raises(ValueError, match="residual stream"):
         hidden_states(model, torch.randn(1, 5, H))
