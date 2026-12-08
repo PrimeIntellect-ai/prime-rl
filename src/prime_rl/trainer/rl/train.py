@@ -18,10 +18,11 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
-from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager, setup_model_files
+from prime_rl.trainer.ckpt import Progress, prepare_resumed_model_files, setup_ckpt_manager, setup_model_files
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
-from prime_rl.configs.trainer import TrainerConfig, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.rl.data import (
     DataLoader,
     FakeDataLoader,
@@ -65,7 +66,6 @@ from prime_rl.trainer.model import (
     check_ckpt_dir,
     setup_tokenizer,
     take_moe_routing_stats,
-    use_resumed_model_files,
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
@@ -98,10 +98,9 @@ from prime_rl.control.controller import Controller
 from prime_rl.control.server import ControlServer
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.worker_pool import WorkerPool
-from prime_rl.configs.shared import ckpt_output_dir
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
-    get_step_path,
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
     resolve_latest_trainer_ckpt_step,
@@ -176,6 +175,7 @@ def train(config: TrainerConfig):
     # Check for checkpoint to resume from
     ckpt_dir = get_ckpt_dir(ckpt_output_dir(config.output_dir, config.ckpt))
     checkpoint_step = None
+    require_orchestrator = not config.rollout_transport.retain and not config.data.fake
     if config.resume is not None:
         if config.resume.dir is not None:
             checkpoint_step = config.resume.dir_step
@@ -188,9 +188,6 @@ def train(config: TrainerConfig):
                 # Fake data runs without an orchestrator, so there is no second half to wait for.
                 orchestrator_ckpt_dir = None if config.data.fake else ckpt_dir
                 checkpoint_step = resolve_latest_ckpt_step(ckpt_dir, orchestrator_ckpt_dir)
-    if checkpoint_step is not None:
-        resume_step_dir = config.resume.dir or get_step_path(ckpt_dir, checkpoint_step)
-        use_resumed_model_files(config.model, config.tokenizer, resume_step_dir)
 
     # Set precision
     setup_moe_comm_env(config.model)
@@ -199,6 +196,15 @@ def train(config: TrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
+    checkpoint_step, _, remote_steps = prepare_resumed_model_files(
+        config.model,
+        config.tokenizer,
+        ckpt_dir,
+        config.resume,
+        config.ckpt,
+        checkpoint_step,
+        require_orchestrator=require_orchestrator,
+    )
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
@@ -219,14 +225,31 @@ def train(config: TrainerConfig):
         if processor is None:
             raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    ckpt_manager = setup_ckpt_manager(config.output_dir, config.ckpt, model_files, resume=config.resume)
+    ckpt_manager = setup_ckpt_manager(
+        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+    )
 
-    # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
-    if config.resume is not None and config.resume.dir is None:
-        if config.resume.step is None:
-            checkpoint_step = ckpt_manager.resolve_latest_step(checkpoint_step)
-        if checkpoint_step is not None:
-            ckpt_manager.prefetch(checkpoint_step)
+    # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
+    controller = Controller(requires_step=False)
+    control_server = ControlServer(
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
+    )
+    control_server.start()
+
+    # Register a remote-only checkpoint for streaming directly from object storage during load.
+    external_local_path = (
+        config.resume.local_dir / "trainer"
+        if config.resume is not None and config.resume.local_dir is not None
+        else None
+    )
+    if config.resume is not None and (resume_url := config.resume.remote_url) is not None:
+        ckpt_manager.prefetch_remote_dir(resume_url)
+    elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
+        ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
@@ -294,13 +317,12 @@ def train(config: TrainerConfig):
     # Optionally, resume training from a checkpoint
     progress = Progress()
     if checkpoint_step is not None:
-        resume_dir = config.resume.dir if config.resume else None
         ckpt_manager.load(
             checkpoint_step,
             model,
             [optimizer],
             progress,
-            path=resume_dir / "trainer" if resume_dir is not None else None,
+            path=external_local_path,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
@@ -374,9 +396,6 @@ def train(config: TrainerConfig):
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
-    controller = Controller(requires_step=False)
-    control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
-    control_server.start()
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
@@ -854,8 +873,11 @@ def train(config: TrainerConfig):
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
-            if step_action == "checkpoint" or config.rollout_transport.retain:
-                # The action and the release of retained rollouts both need the checkpoint on storage
+            if step_action == "checkpoint":
+                # The action commits once the checkpoint is on storage, including the remote.
+                ckpt_manager.flush()
+            elif config.rollout_transport.retain:
+                # Releasing retained rollouts needs the checkpoint on storage.
                 ckpt_manager.wait()
             dataloader.commit(progress.step, release=is_data_master)
             if step_action == "checkpoint":
@@ -985,11 +1007,11 @@ def train(config: TrainerConfig):
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
-        if step_action is not None:
-            controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
         ckpt_manager.close()
+        if step_action is not None:
+            controller.mark_saved(progress.step)
 
     if gradient_manager is not None:
         gradient_manager.close()

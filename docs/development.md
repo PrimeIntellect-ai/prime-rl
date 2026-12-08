@@ -80,7 +80,10 @@ Drop the modeling code under `src/prime_rl/trainer/models/<arch>/`, mirroring an
 - **Model**: an inner model and a `*ForCausalLM`, both subclassing `PreTrainedModelPrimeRL` (`models/base.py`, a plain `nn.Module`) and ending `__init__` with `self.post_init()`, which initializes the weights off the meta device and then ties them. The inner model returns the output dataclasses from `models/base.py`.
 - **Tying**: set `supports_tied_word_embeddings = True` on the `*ForCausalLM` if the architecture allows tying `lm_head` to the input embeddings. The config's `tie_word_embeddings` then decides whether a checkpoint ties.
 - **Init**: override `_init_weights` for parameters the default init does not cover, calling `super()._init_weights(module)` first, and `init_buffers_post_meta` for buffers no checkpoint carries.
-- **Conversion**: `conversion_chain`, `is_hf_state_dict` and `is_prime_state_dict`, which map between the HF checkpoint and the training layout.
+- **Conversion**: `conversion_chain`, `is_hf_state_dict` and `is_prime_state_dict`, which map between the HF checkpoint and the training layout. The streaming loader (`utils/hf_loading.py`) traces `conversion_chain` on meta tensors so each rank reads only its own shard slice:
+  - Set `preserves_rows = True` on a custom `ConvOp` only if converting inputs sliced to `[a:b]` along dim 0 yields outputs sliced to `[a:b]` along dim 0 (leaving it `False` is always safe and reads whole tensors; a wrong `True` silently loads wrong values).
+  - For a `ChunkedConvOp` that concatenates HF shards along dim 0, implement `source_shard_keys()` returning the exact ordered keys used by `hf_to_prime` so each rank slices only overlapping shards.
+  - Keep conversion inside `conversion_chain`: work done in `convert_to_prime` outside the chain is not traced by the planner and falls back to whole-layer reads (logged as a warning at load time).
 - **Registration**: the config class / model class pair in `_CUSTOM_CAUSAL_LM_MODELS` (`models/__init__.py`), and the config class with `AutoConfig.register`. A VLM family also registers its composite `model_type` in `_CUSTOM_VLM_MAPPING`.
 
 ### Register a Mini Preset
@@ -113,6 +116,8 @@ To re-verify the roundtrip after a modeling-code change without re-creating the 
 ```bash
 uv run python scripts/mini_moe.py --arch glm4_moe --output-dir ./mini-glm-moe --verify-only
 ```
+
+Architectures without an HF class (`minimax_m2`, `laguna`) run the model's code from the Hub, so they need `--trust-remote-code`.
 
 Warm up the random-weight mini model with SFT on reverse-text so KL divergence becomes meaningful in the RL phase. Loss drops from ~12 to ~2.5 — the output won't be coherent, but the distribution is non-trivial. A pre-built SFT'd checkpoint lives at [samsja/mini-glm-moe](https://huggingface.co/samsja/mini-glm-moe) if you want to skip this step:
 

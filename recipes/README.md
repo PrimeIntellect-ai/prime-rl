@@ -52,6 +52,7 @@ checkpointing and activation offloading.
 | [GLM-5.3](glm-5.3/rl.toml) | 6 | 29.0k tok/s | 604 tok/s | 83.0 GiB allocated | `gpu/rl/h200_10nodes.toml`: fake 128k samples, FP8 dense layers and experts, full offload, no activation offloading, Sign-SGD; with real weights and 4 micro batches per rank 38.0k tok/s, 83.8 GiB |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | 25.9k tok/s | 3,240 tok/s | 65.4 GiB allocated | cp 4, as set in this model's overlay |
 | [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | 56.7k tok/s | 1,772 tok/s | 109.1 GiB allocated | FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
+| [DeepSeek-V4.1-Flash](deepseek-v4.1-flash/rl.toml) | 7 | 59.8k tok/s | 1,068 tok/s | 130.8 GiB allocated | FP8 routed experts, bf16 dense layers, Sign-SGD, cp 8, frozen Engram tables; 139.9 GiB reserved, so little headroom |
 | [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
 | [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
 | [Inkling 2 Mini](inkling-2-mini/rl.toml) | 1 | 7.0k tok/s | 873 tok/s | 59.8 GiB allocated | real weights, AdamW, no activation offloading |
@@ -63,9 +64,15 @@ ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
 
-H100 80GB overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B and Qwen3.8 27B. They keep the H200
-node counts and inference layouts and use cp 8 with activation offloading to fit in 80 GB. Only
-Qwen3.6-35B-A3B has run (math, 5 steps): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU.
+H100 80GB RL and SFT overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3.8 27B and Inkling 2
+Mini; the SFT overlays reuse the RL trainer layout and are not tested as SFT.
+They keep the 1+1 node count, use cp 8 on the trainer (with activation offloading except Inkling 2
+Mini, which keeps it off), and fit inference in 80 GB (Inkling 2 Mini uses TP2 × DP4 instead of DP8
+to leave KV headroom). Measured runs: Qwen3.6-35B-A3B (math, 5 steps, Model Factory): 61.9 GiB peak
+allocated, 2.0-2.3k tok/s per GPU; Inkling 2 Mini (math, H200 SM90 with inference capped at
+`gpu_memory_utilization = 0.50` to simulate 80 GB): 71.2 GiB peak allocated (77.8 GiB reserved),
+17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per
+inference node.
 
 ## Coverage
 
@@ -74,18 +81,19 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | Model | SFT H100 | SFT H200 | SFT B200 | SFT B300 | RL H100 | RL H200 | RL B200 | RL B300 | Inference H100 | Inference H200 | Inference B200 | Inference B300 |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
+| `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `inkling-2-mini` |  | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `muse-glimmer-30b` |  | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
-| `qwen3.6-35b-a3b` |  | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `qwen3.8-27b` |  | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
 GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16

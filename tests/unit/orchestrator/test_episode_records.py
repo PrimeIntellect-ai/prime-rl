@@ -12,7 +12,7 @@ from prime_traces.traces import _encode_record
 from verifiers.v1.delta import DeltaStreamer
 
 from prime_rl import monitors
-from prime_rl.configs.monitors import FileMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.worker import stamp_dispatch

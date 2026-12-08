@@ -1,23 +1,30 @@
 import bisect
 import copy
 import gc
+import io
 import json
 import math
+import pickle
 import queue
+import re
 import subprocess
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import obstore
 import torch
-from obstore.store import from_url
+from obstore.exceptions import NotFoundError
+from obstore.store import ObjectStore, from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
+from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter, StorageReader
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
+from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
@@ -34,10 +41,13 @@ from torch.optim.optimizer import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 
-from prime_rl.configs.shared import ResumeConfig, ckpt_output_dir
-from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
-from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
-from prime_rl.trainer.data import with_workers
+from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir, split_remote_step_url
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
+from prime_rl.trainer.ckpt_sync import fetch_remote_model_files
+from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -48,14 +58,27 @@ from prime_rl.trainer.models.fusions import (
     write_back_loaded_packed_optimizer_state,
 )
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
+from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
 from prime_rl.trainer.world import get_world
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
+)
+from prime_rl.utils.ckpt_store import (
+    RemoteSteps,
+    list_remote_steps,
+    local_trainer_steps,
+    remote_resume_cache_dir,
+    remove_remote_trainer_step,
+    remove_stale_remote_orchestrator_step,
+    resolve_latest_step,
+    trainer_metadata_key,
+)
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import (
-    get_all_ckpt_steps,
     get_ckpt_dir,
     get_step_path,
-    is_ckpt_step_complete,
+    has_step_dir_name,
     kept_ckpt_steps,
     try_rmtree,
 )
@@ -90,6 +113,31 @@ class ModelFiles:
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
+MODEL_STATE_PREFIX = "app.model."
+_LAYER_INDEX = re.compile(r"\.(?:layers|blocks)\.(\d+)\.")
+
+
+def _model_item_sort_key(item: WriteItem) -> tuple[int, int, str]:
+    """Order model weights as embed -> decoder layers 0..N -> tail (norm/lm_head), matching ferry's layerwise load."""
+    fqn = item.index.fqn
+    if match := _LAYER_INDEX.search(fqn):
+        return (1, int(match.group(1)), fqn)
+    if "embed" in fqn:
+        return (0, 0, fqn)
+    return (2, 0, fqn)
+
+
+def _chunk_write_items(items: list[WriteItem], max_file_bytes: int) -> list[list[WriteItem]]:
+    files: list[list[WriteItem]] = []
+    file_bytes = 0
+    for item in items:
+        item_bytes = _write_item_bytes(item)
+        if not files or (files[-1] and file_bytes + item_bytes > max_file_bytes):
+            files.append([])
+            file_bytes = 0
+        files[-1].append(item)
+        file_bytes += item_bytes
+    return files
 
 
 class CheckpointWriter(FileSystemWriter):
@@ -99,22 +147,24 @@ class CheckpointWriter(FileSystemWriter):
     is done. A CPU tensor that is a view into a larger storage is copied before it is written: full offload's masters
     are views into one slab per rank, and fused parameters (``gate_up_proj``) split into strided views. One file per
     rank therefore holds a second copy of the rank's shard in host memory until the save ends, about 400 GiB more on a
-    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread."""
+    node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread.
+
+    Model weights (``app.model.*``) are placed in their own layer-ordered files ahead of optimizer/progress tensors so
+    ``ckpt_sync`` can upload and commit inference weights first without uploading optimizer state."""
 
     def __init__(self, path: Path, max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES, **kwargs: Any):
         super().__init__(path, **kwargs)
         self.max_file_bytes = max_file_bytes
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future:
-        files: list[list[WriteItem]] = []
-        file_bytes = 0
-        for item in plan.items:
-            item_bytes = _write_item_bytes(item)
-            if not files or (files[-1] and file_bytes + item_bytes > self.max_file_bytes):
-                files.append([])
-                file_bytes = 0
-            files[-1].append(item)
-            file_bytes += item_bytes
+        model_items = sorted(
+            (item for item in plan.items if item.index.fqn.startswith(MODEL_STATE_PREFIX)),
+            key=_model_item_sort_key,
+        )
+        other_items = [item for item in plan.items if not item.index.fqn.startswith(MODEL_STATE_PREFIX)]
+        files = _chunk_write_items(model_items, self.max_file_bytes) + _chunk_write_items(
+            other_items, self.max_file_bytes
+        )
         file_queue: queue.Queue = queue.Queue()
         for index, items in enumerate(files):
             file_name = f"{plan.storage_data.prefix}{index}{DEFAULT_SUFFIX}"
@@ -137,7 +187,7 @@ def load_generation_config(model_name: str) -> GenerationConfig | None:
 
 
 def setup_model_files(
-    config: ModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
+    config: TrainerModelConfig, tokenizer: PreTrainedTokenizerBase, processor: ProcessorMixin | None
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
@@ -179,23 +229,28 @@ def architecture_changes(saved: dict, current: dict, config: PretrainedConfig, p
     return changes
 
 
-def check_model_config(model_config: PretrainedConfig, directory: Path) -> None:
-    """Fail when the checkpoint in ``directory`` was saved with another model architecture than ``model_config``. A
-    checkpoint without a config.json loads after a warning."""
-    path = directory / "config.json"
-    if not path.exists():
+def check_model_config_dict(model_config: PretrainedConfig, saved: dict | None, source: Path | str) -> None:
+    """Fail when ``saved`` was produced by another model architecture than ``model_config``."""
+    if saved is None:
         if get_world().is_master:
             get_logger().warning(
-                f"Checkpoint {directory} has no config.json; skipping the architecture check, so a resume with another "
+                f"Checkpoint {source} has no config.json; skipping the architecture check, so a resume with another "
                 "architecture would load silently"
             )
         return
-    saved = json.loads(path.read_text())
     current = json.loads(model_config.to_json_string(use_diff=False))
     changes = architecture_changes(saved, current, model_config)
     if changes:
         more = f", +{len(changes) - 5} more" if len(changes) > 5 else ""
-        raise ValueError(f"Checkpoint at {directory} has another architecture: {', '.join(changes[:5])}{more}")
+        raise ValueError(f"Checkpoint at {source} has another architecture: {', '.join(changes[:5])}{more}")
+
+
+def check_model_config(model_config: PretrainedConfig, directory: Path) -> None:
+    """Fail when the checkpoint in ``directory`` was saved with another model architecture than ``model_config``. A
+    checkpoint without a config.json loads after a warning."""
+    path = directory / "config.json"
+    saved = json.loads(path.read_text()) if path.exists() else None
+    check_model_config_dict(model_config, saved, directory)
 
 
 @dataclass
@@ -550,15 +605,52 @@ class AppState(Stateful):
                 setattr(self.progress, key, value)
 
 
+@dataclass(frozen=True)
+class _RemoteCheckpointSource:
+    """Object-store checkpoint target streamed directly into trainer memory without disk staging."""
+
+    remote: ObjectStore
+    step: int
+    label: str
+    is_external: bool = False
+
+
+def _read_remote_bytes(remote: ObjectStore, key: str) -> bytes | None:
+    try:
+        return bytes(obstore.get(remote, key).bytes())
+    except (FileNotFoundError, NotFoundError):
+        return None
+
+
+def _broadcast_from_master(fn: Callable[[], Any], *, error_context: str) -> Any:
+    """Run ``fn`` on rank 0, broadcast its result over ``get_dcp_group()``, and fail every rank if rank 0 raised."""
+    payload: list[Any] = [None, False]
+    master_error: BaseException | None = None
+    if get_world().is_master:
+        try:
+            payload[0] = fn()
+        except BaseException as err:
+            master_error = err
+            payload[1] = True
+    torch.distributed.broadcast_object_list(payload, src=0, group=get_dcp_group())
+    if payload[1]:
+        if master_error is not None:
+            raise master_error
+        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
+    return payload[0]
+
+
 class CheckpointManager:
     """Saves and loads trainer checkpoints. Every step directory also holds the ``ModelFiles``."""
 
     def __init__(
         self,
         output_dir: Path,
-        config: CheckpointConfig,
+        config: TrainerCheckpointConfig,
         model_files: ModelFiles,
         resume: ResumeConfig | None = None,
+        *,
+        remote_steps: RemoteSteps | None = None,
     ):
         self.config = config
         self.model_files = model_files
@@ -573,12 +665,9 @@ class CheckpointManager:
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
 
-        # Only complete steps count toward keep_last: a step cut off mid-write before a resume must not displace one
-        all_steps = [
-            step
-            for step in get_all_ckpt_steps(self.ckpt_dir)
-            if is_ckpt_step_complete(get_step_path(self.ckpt_dir, step))
-        ]
+        # Only steps with a complete trainer/.metadata count toward keep_last and trainer resume:
+        # an orchestrator-only step_<N>/ directory (no trainer/ subdir) is NOT a trainer checkpoint.
+        all_steps = sorted(local_trainer_steps(self.ckpt_dir))
         if resume is not None and resume.step is not None:
             self.ckpt_steps = [s for s in all_steps if s <= resume.step]
         else:
@@ -590,25 +679,56 @@ class CheckpointManager:
         self.remote = None
         self.remote_steps: list[int] = []
         self.stale_remote_steps: set[int] = set()
+        self.stale_orchestrator_versions: dict[int, str] = {}
         self.sync: subprocess.Popen | None = None
-        self.pull_step: int | None = None
+        self._remote_source: _RemoteCheckpointSource | None = None
+        self._local_step_ready: dict[int, bool] = {}
         if config.remote is not None:
+            if resume is not None and (resume_url := resume.remote_url) is not None:
+                parent_url, _ = split_remote_step_url(resume_url)
+                if parent_url.rstrip("/") == config.remote.dir.rstrip("/"):
+                    raise ValueError(
+                        f"Forking from resume.dir ({resume_url}) into the same ckpt.remote.dir ({config.remote.dir}) "
+                        "would overwrite or delete the parent run's checkpoints; use a distinct ckpt.remote.dir or --resume.step."
+                    )
             self.remote = from_url(config.remote.dir)
-            steps, committed = get_remote_steps(self.remote)
-            if resume is None and steps:
+            rs = remote_steps if remote_steps is not None else list_remote_steps(self.remote)
+            if resume is None and rs.trainer_all:
                 raise FileExistsError(
-                    f"The checkpoint remote {config.remote.dir} already has steps from a previous run ({max(steps)} is"
-                    " the latest). Pass --resume (or --resume.step N) to resume from it, or use another 'ckpt.remote.dir'."
+                    f"The checkpoint remote {config.remote.dir} already has steps from a previous run "
+                    f"({max(rs.trainer_all)} is the latest). Pass --resume (or --resume.step N) to resume from it, "
+                    "or use another 'ckpt.remote.dir'."
                 )
             max_step = resume.step if resume is not None and resume.step is not None else None
-            self.remote_steps = sorted(step for step in committed if max_step is None or step <= max_step)
-            self.stale_remote_steps = {step for step in steps if max_step is not None and step > max_step}
+            self.remote_steps = sorted(step for step in rs.trainer_committed if max_step is None or step <= max_step)
+            self.stale_remote_steps = {step for step in rs.trainer_all if max_step is not None and step > max_step}
+            self.stale_orchestrator_versions = {
+                step: version
+                for step, version in rs.orchestrator_versions.items()
+                if max_step is not None and step > max_step
+            }
             if self.world.local_rank == 0:
                 self.sync = self._start_sync()
+
+    def flush(self) -> None:
+        """Wait for any pending local write and for queued remote sync commands to finish."""
+        self.wait()
+        if self.remote is None:
+            return
+        self._send("flush")
+        self._receive("flushed")
+        torch.distributed.barrier(group=get_dcp_group())
 
     def close(self) -> None:
         """Wait for the pending save, then for the sync process to run its queued commands and exit."""
         self.wait()
+        if self.sync is not None:
+            self._stop_sync()
+        if self.remote is not None:
+            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
+            torch.distributed.barrier(group=get_dcp_group())
+
+    def _stop_sync(self) -> None:
         if self.sync is None:
             return
         self._send("exit")
@@ -623,28 +743,103 @@ class CheckpointManager:
         return get_step_path(self.ckpt_dir, step) / "trainer"
 
     def finish_pull(self) -> None:
-        """Wait for a step ``prefetch`` started pulling: every node pulls its share, then node 0 commits it by writing
-        its ``.metadata``. ``load`` calls it, a reader of the step's files before ``load`` must too."""
-        if self.pull_step is None:
-            return
-        step = self.pull_step
-        self._receive(f"pulled {step}")
-        torch.distributed.barrier(group=get_dcp_group())
-        if self.world.is_master:
-            self._send(f"commit {step}")
-            self._receive(f"committed {step}")
-        torch.distributed.barrier(group=get_dcp_group())
-        if step not in self.ckpt_steps:
-            bisect.insort(self.ckpt_steps, step)
-        self.pull_step = None
+        """Kept for callers that used to block on disk-staged remote pulls; remote checkpoints now stream on ``load``."""
+
+    def _all_ranks_have_local_step(self, step: int) -> bool:
+        """True only when every rank sees ``step_<step>/trainer/.metadata`` on disk, preventing split local/remote loads."""
+        if (cached := self._local_step_ready.get(step)) is not None:
+            return cached
+        has_local = (self.get_ckpt_path(step) / METADATA_FILE).exists()
+        if self.world.world_size > 1:
+            flag = torch.tensor([1 if has_local else 0], dtype=torch.int32)
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=get_dcp_group())
+            has_local = bool(flag.item())
+        self._local_step_ready[step] = has_local
+        return has_local
 
     def prefetch(self, step: int) -> None:
-        """Start pulling a step that is only complete in the remote, so it downloads while the trainer starts up.
-        ``load`` waits for it."""
-        if step not in self.remote_steps or (self.get_ckpt_path(step) / METADATA_FILE).exists():
+        """Register a remote-only step to be streamed directly from object storage during ``load``."""
+        if self.remote is None or step not in self.remote_steps or self._all_ranks_have_local_step(step):
             return
-        self.pull_step = step
-        self._send(f"pull {step}")
+        self._remote_source = _RemoteCheckpointSource(
+            remote=self.remote,
+            step=step,
+            label=f"{self.config.remote.dir.rstrip('/')}/step_{step}",
+        )
+
+    def prefetch_remote_dir(self, resume_url: str) -> Path:
+        """Validate an external ``resume.dir`` object-store URL on rank 0 and register it for streaming ``load``."""
+        parent_url, step = split_remote_step_url(resume_url)
+        parent_remote = from_url(parent_url)
+
+        def check_exists() -> None:
+            try:
+                obstore.head(parent_remote, trainer_metadata_key(step))
+            except (FileNotFoundError, NotFoundError) as err:
+                raise FileNotFoundError(f"Committed trainer checkpoint not found at {resume_url}") from err
+
+        _broadcast_from_master(check_exists, error_context=f"checking remote resume.dir {resume_url}")
+        self._remote_source = _RemoteCheckpointSource(
+            remote=parent_remote,
+            step=step,
+            label=resume_url.rstrip("/"),
+            is_external=True,
+        )
+        return get_step_path(remote_resume_cache_dir(self.ckpt_dir, resume_url), step)
+
+    def _resolve_remote_source(self, step: int, path: Path | None) -> _RemoteCheckpointSource | None:
+        """Return the remote store to stream ``step`` from, or None when reading from local disk."""
+        if path is not None:
+            return None
+        if self._remote_source is not None and self._remote_source.step == step:
+            if self._remote_source.is_external:
+                return self._remote_source
+            if self._all_ranks_have_local_step(step):
+                return None
+            return self._remote_source
+        if self.remote is not None and step in self.remote_steps and not self._all_ranks_have_local_step(step):
+            return _RemoteCheckpointSource(
+                remote=self.remote,
+                step=step,
+                label=f"{self.config.remote.dir.rstrip('/')}/step_{step}",
+            )
+        return None
+
+    def load_saved_data_state(self, step: int, path: Path | None = None) -> dict | None:
+        """Read ``dataloader/rank_0.pt``'s dataset cursor from disk or object storage (broadcast from rank 0)."""
+        if (remote_source := self._resolve_remote_source(step, path)) is not None:
+            key = f"step_{step}/trainer/dataloader/rank_0.pt"
+            raw = _broadcast_from_master(
+                lambda: _read_remote_bytes(remote_source.remote, key),
+                error_context=f"reading remote dataloader state {remote_source.label}",
+            )
+            if raw is None:
+                return None
+            return saved_data_state_from_loader_state(load_dataloader_state(io.BytesIO(raw)))
+        ckpt_path = path if path is not None else self.get_ckpt_path(step)
+        rank_0 = ckpt_path / "dataloader" / "rank_0.pt"
+        if not rank_0.exists():
+            return None
+        return saved_data_state_from_loader_state(load_dataloader_state(rank_0))
+
+    def dataloader_state_reader(self, step: int, path: Path | None = None) -> Callable[[int], dict | None]:
+        """Return a per-rank dataloader checkpoint reader for disk or remote streaming."""
+        if (remote_source := self._resolve_remote_source(step, path)) is not None:
+            prefix = f"step_{step}/trainer/dataloader"
+
+            def read_remote(saved_rank: int) -> dict | None:
+                raw = _read_remote_bytes(remote_source.remote, f"{prefix}/rank_{saved_rank}.pt")
+                return load_dataloader_state(io.BytesIO(raw)) if raw is not None else None
+
+            return read_remote
+
+        dl_dir = (path if path is not None else self.get_ckpt_path(step)) / "dataloader"
+
+        def read_local(saved_rank: int) -> dict | None:
+            rank_path = dl_dir / f"rank_{saved_rank}.pt"
+            return load_dataloader_state(rank_path) if rank_path.exists() else None
+
+        return read_local
 
     def resolve_latest_step(self, disk_step: int | None) -> int | None:
         """The later of ``disk_step``, the step the caller resolved on disk, and the latest step in the remote. None
@@ -759,10 +954,79 @@ class CheckpointManager:
                     raise RuntimeError(
                         f"Couldn't fallback to using the master rank's dataloader checkpoint, because dataloder checkpoint was not found at path {dataloader_path}. Cannot resume training."
                     )
-            state = torch.load(dataloader_path, weights_only=False)
+            state = load_dataloader_state(dataloader_path)
             dataloader.load_state_dict(with_workers(state, dataloader.num_workers))
 
         self.logger.debug(f"Loaded training checkpoint in {format_time(time.perf_counter() - start_time)}")
+
+    def _load_remote_dataloader(self, remote_source: _RemoteCheckpointSource, dataloader: StatefulDataLoader) -> None:
+        prefix = f"step_{remote_source.step}/trainer/dataloader"
+        rank_key = f"{prefix}/rank_{self.world.rank}.pt"
+        raw = _read_remote_bytes(remote_source.remote, rank_key)
+        if raw is None:
+            self.logger.warning(
+                f"No dataloader state at {remote_source.label}/trainer/dataloader/rank_{self.world.rank}.pt "
+                "(the saved run had fewer ranks): this rank loads rank 0's, from which the data reads on"
+            )
+            raw = _read_remote_bytes(remote_source.remote, f"{prefix}/rank_0.pt")
+            if raw is None:
+                raise RuntimeError(
+                    "Couldn't fallback to using the master rank's dataloader checkpoint, because dataloader "
+                    f"checkpoint was not found at {remote_source.label}/trainer/dataloader/rank_0.pt. Cannot resume training."
+                )
+        state = load_dataloader_state(io.BytesIO(raw))
+        dataloader.load_state_dict(with_workers(state, dataloader.num_workers))
+
+    def load_from_remote(
+        self,
+        remote_source: _RemoteCheckpointSource,
+        model: nn.Module,
+        optimizers: list[OptimizerLike],
+        progress: Progress | None,
+        dataloader: StatefulDataLoader | None = None,
+    ) -> None:
+        """Stream the trainer checkpoint directly from object storage into memory/GPUs (0 bytes written to disk)."""
+        self.logger.info(f"Streaming training checkpoint from {remote_source.label}")
+        start_time = time.perf_counter()
+
+        def read_headers() -> tuple[bytes | None, bytes]:
+            config_bytes = _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/config.json")
+            metadata_bytes = _read_remote_bytes(remote_source.remote, trainer_metadata_key(remote_source.step))
+            if metadata_bytes is None:
+                raise FileNotFoundError(f"Committed trainer checkpoint not found at {remote_source.label}")
+            return config_bytes, metadata_bytes
+
+        config_bytes, metadata_bytes = _broadcast_from_master(
+            read_headers, error_context=f"reading remote checkpoint metadata from {remote_source.label}"
+        )
+        saved_config = json.loads(config_bytes.decode()) if config_bytes is not None else None
+        check_model_config_dict(self.model_files.config, saved_config, remote_source.label)
+
+        metadata = pickle.loads(metadata_bytes)
+        reader = StreamingObjectStoreReader(
+            remote=remote_source.remote,
+            prefix=f"step_{remote_source.step}/trainer",
+            metadata=metadata,
+            step=remote_source.step,
+            progress_dir=self.ckpt_dir,
+            world_size=self.world.world_size,
+            local_world_size=self.world.local_world_size,
+            is_master=self.world.is_master,
+        )
+        _load_app_state(
+            None,
+            model,
+            optimizers,
+            progress,
+            model_only=self.skip_optimizer,
+            storage_reader=reader,
+            metadata=metadata,
+        )
+        if dataloader is not None:
+            self._load_remote_dataloader(remote_source, dataloader)
+        self.logger.info(
+            f"Streamed training checkpoint from {remote_source.label} in {format_time(time.perf_counter() - start_time)}"
+        )
 
     def load_weights(self, path: Path, model: nn.Module, optimizers: list[OptimizerLike]) -> None:
         """Load only the model weights of the trainer checkpoint at ``path`` (in-place)."""
@@ -783,17 +1047,20 @@ class CheckpointManager:
         path: Path | None = None,
     ) -> None:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
-        where the checkpoint is read from (an external run's ``step_<N>/trainer``)."""
-        ckpt_path = path if path is not None else self.get_ckpt_path(step)
-        if path is None and step == self.pull_step:
-            self.finish_pull()
-        if not ckpt_path.exists():
-            raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
-        check_model_config(self.model_files.config, ckpt_path.parent)
-        self.load_from_path(ckpt_path, model, optimizers, progress, dataloader)
+        where the checkpoint is read from (an external run's local ``step_<N>/trainer``)."""
+        if (remote_source := self._resolve_remote_source(step, path)) is not None:
+            self.load_from_remote(remote_source, model, optimizers, progress, dataloader)
+            source_label: Path | str = remote_source.label
+        else:
+            ckpt_path = path if path is not None else self.get_ckpt_path(step)
+            if not ckpt_path.exists():
+                raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
+            check_model_config(self.model_files.config, ckpt_path.parent)
+            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader)
+            source_label = ckpt_path
         if progress is not None and progress.step != step:
             raise RuntimeError(
-                f"The checkpoint at {ckpt_path} finished step {progress.step}, not the resume step {step} (with "
+                f"The checkpoint at {source_label} finished step {progress.step}, not the resume step {step} (with "
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
 
@@ -816,10 +1083,15 @@ class CheckpointManager:
         # re-raise FileExistsError on a parallel FS (see save_to_path).
         if self.world.is_master:
             self.model_files.save(ckpt_path.parent)
-            # Another timeline's files of the step would pass for this save's in the remote
+            # Another timeline's trainer files of the step would pass for this save's in the remote;
+            # delete non-orchestrator keys plus any untouched old-timeline orchestrator checkpoint so a rewind
+            # never leaves a committed step mixing a new trainer with an old orchestrator.
             if step in self.stale_remote_steps:
-                remove_remote_step(self.remote, step)
+                remove_remote_trainer_step(self.remote, step)
+                if expected := self.stale_orchestrator_versions.pop(step, None):
+                    remove_stale_remote_orchestrator_step(self.remote, step, expected)
         self.stale_remote_steps.discard(step)
+        self.stale_orchestrator_versions.pop(step, None)
         torch.distributed.barrier(group=get_dcp_group())
 
         futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader)
@@ -832,6 +1104,9 @@ class CheckpointManager:
 
     def _register(self, step: int) -> None:
         """Count a fully written checkpoint, making it visible to ``maybe_clean``, and queue its upload."""
+        self._local_step_ready.pop(step, None)
+        if self._remote_source is not None and not self._remote_source.is_external and self._remote_source.step == step:
+            self._remote_source = None
         if step not in self.ckpt_steps:
             bisect.insort(self.ckpt_steps, step)
         if self.config.remote is not None and step not in self.remote_steps:
@@ -889,6 +1164,9 @@ class CheckpointManager:
             for step in self.remote_steps:
                 if step not in remote_steps_to_keep:
                     self._send(f"delete-remote {step}")
+        for step in self.ckpt_steps:
+            if step not in steps_to_keep:
+                self._local_step_ready.pop(step, None)
         self.ckpt_steps = [step for step in self.ckpt_steps if step in steps_to_keep]
         self.remote_steps = [step for step in self.remote_steps if step in remote_steps_to_keep]
 
@@ -927,16 +1205,89 @@ class CheckpointManager:
         return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
+def prepare_resumed_model_files(
+    model: TrainerModelConfig,
+    tokenizer: TokenizerConfig,
+    ckpt_dir: Path,
+    resume: ResumeConfig | None,
+    ckpt_config: TrainerCheckpointConfig | None,
+    checkpoint_step: int | None,
+    *,
+    require_orchestrator: bool = False,
+) -> tuple[int | None, Path | None, RemoteSteps | None]:
+    """List the remote store once on rank 0, broadcast the resolved resume step and remote summary to all ranks,
+    and fetch remote ``ModelFiles`` (``config.json``, tokenizer) before ``use_resumed_model_files``."""
+    from prime_rl.trainer.model import use_resumed_model_files
+
+    world = get_world()
+    remote_dir = ckpt_config.remote.dir if ckpt_config is not None and ckpt_config.remote is not None else None
+    remote_steps: RemoteSteps | None = None
+    if remote_dir is not None:
+        # List the remote bucket once on rank 0 and broadcast so 512-rank runs never burst-list S3/R2
+        # and every rank agrees on the exact step and stale sets.
+        payload: list[object] = [None, checkpoint_step, False]
+        master_error: BaseException | None = None
+        if world.is_master:
+            try:
+                rs = list_remote_steps(from_url(remote_dir))
+                resolved_step = checkpoint_step
+                if resume is not None and resume.dir is None and resume.step is None:
+                    resolved_step = resolve_latest_step(
+                        ckpt_dir, rs, require_orchestrator=require_orchestrator, remote_dir=remote_dir
+                    )
+                payload[0] = rs
+                payload[1] = resolved_step
+            except BaseException as err:
+                master_error = err
+                payload[2] = True
+        torch.distributed.broadcast_object_list(payload, src=0, group=get_dcp_group())
+        if payload[2]:
+            if master_error is not None:
+                raise master_error
+            raise RuntimeError("Rank 0 failed while listing remote checkpoints; see rank 0 logs")
+        remote_steps = payload[0]  # type: ignore[assignment]
+        checkpoint_step = payload[1]  # type: ignore[assignment]
+
+    if resume is None:
+        return None, None, remote_steps
+
+    remote_parent_url: str | None = None
+    if (resume_url := resume.remote_url) is not None:
+        remote_parent_url, checkpoint_step = split_remote_step_url(resume_url)
+        step_dir = get_step_path(remote_resume_cache_dir(ckpt_dir, resume_url), checkpoint_step)
+    elif resume.local_dir is not None:
+        checkpoint_step = resume.dir_step
+        step_dir = resume.local_dir
+    else:
+        remote_parent_url = remote_dir
+        if checkpoint_step is None:
+            return None, None, remote_steps
+        step_dir = get_step_path(ckpt_dir, checkpoint_step)
+
+    if has_step_dir_name(model.name) and remote_parent_url is not None:
+        if world.is_master:
+            fetch_remote_model_files(from_url(remote_parent_url), checkpoint_step, step_dir)
+        torch.distributed.barrier(group=get_dcp_group())
+    use_resumed_model_files(model, tokenizer, step_dir)
+    return checkpoint_step, step_dir, remote_steps
+
+
 def setup_ckpt_manager(
     output_dir: Path,
-    ckpt_config: CheckpointConfig | None,
+    ckpt_config: TrainerCheckpointConfig | None,
     model_files: ModelFiles,
     resume: ResumeConfig | None = None,
+    *,
+    remote_steps: RemoteSteps | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
     return CheckpointManager(
-        ckpt_output_dir(output_dir, ckpt_config), ckpt_config or CheckpointConfig(), model_files, resume
+        ckpt_output_dir(output_dir, ckpt_config),
+        ckpt_config or TrainerCheckpointConfig(),
+        model_files,
+        resume,
+        remote_steps=remote_steps,
     )
 
 
@@ -949,14 +1300,22 @@ def _saved_masters_in_optimizer_state(saved_keys: set[str], optimizers: list[Opt
 
 
 def _load_app_state(
-    path: Path,
+    path: Path | None,
     model: nn.Module,
     optimizers: list[OptimizerLike],
     progress: Progress | None,
     *,
     model_only: bool,
+    storage_reader: StorageReader | None = None,
+    metadata: Metadata | None = None,
 ) -> None:
-    saved_keys = None if model_only else set(FileSystemReader(path).read_metadata().state_dict_metadata)
+    if model_only:
+        saved_keys = None
+    elif metadata is not None:
+        saved_keys = set(metadata.state_dict_metadata)
+    else:
+        reader = storage_reader if storage_reader is not None else FileSystemReader(path)
+        saved_keys = set(reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
     app_state = AppState(
@@ -967,7 +1326,10 @@ def _load_app_state(
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
     )
-    dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
+    if storage_reader is not None:
+        dcp_load(state_dict={"app": app_state}, storage_reader=storage_reader, process_group=get_dcp_group())
+    else:
+        dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
     # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
     # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
     # reserves on top of them instead of reusing them.

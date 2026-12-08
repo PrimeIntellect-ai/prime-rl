@@ -1,6 +1,6 @@
 [project]
 name = "prime-rl"
-version = "0.11.0"
+version = "0.12.0"
 description = "Async RL Training at Scale"
 readme = "README.md"
 requires-python = "~=3.12.0"
@@ -29,8 +29,8 @@ dependencies = [
     "rich>=14.0.0",
     "setproctitle>=1.3.0",
     "uvloop>=0.21.0",
-    "verifiers[harbor]>=0.4.1",
-    "renderers[multimodal]>=0.2.0",
+    "verifiers[harbor]>=0.5.0",
+    "renderers[multimodal]>=0.3.0",
     "pillow>=13.0.0",
     "pybase64>=1.4.2",
     "msgspec>=0.18",
@@ -45,11 +45,12 @@ rl = "prime_rl.entrypoints.rl:main"
 sft = "prime_rl.entrypoints.sft:main"
 pretrain = "prime_rl.entrypoints.pretrain:main"
 inference = "prime_rl.entrypoints.inference:main"
-router = "prime_rl.entrypoints.router:main"
-trainer = "prime_rl.entrypoints.trainer:main"
-orchestrator = "prime_rl.entrypoints.orchestrator:main"
+router = "prime_rl.components.router:main"
+engine = "prime_rl.components.engine:main"
+trainer = "prime_rl.components.trainer:main"
+orchestrator = "prime_rl.components.orchestrator:main"
 eval = "prime_rl.entrypoints.eval:main"
-env-worker-pool = "prime_rl.entrypoints.env_worker_pool:main"
+env-worker-pool = "prime_rl.components.env_worker_pool:main"
 dashboard = "prime_rl.entrypoints.dashboard:main"
 
 [project.entry-points."vllm.general_plugins"]
@@ -69,7 +70,7 @@ train = [
     # reaches into the frontend's private compile caches, so the version stays pinned (1.32.3 reorders the SM90 key).
     "nvidia-cudnn-frontend==1.32.2 ; sys_platform == 'linux'",
     "deep-select ; sys_platform == 'linux'",
-    "flash-linear-attention>=0.6.0 ; sys_platform == 'linux'",
+    "flash-linear-attention==0.6.1 ; sys_platform == 'linux'",
     "mamba-ssm>=2.3.0 ; sys_platform == 'linux'",
     "nvidia-ml-py>=12.575.51 ; sys_platform == 'linux'",
     "torchao>=0.18.0 ; sys_platform == 'linux'",
@@ -340,7 +341,7 @@ deep-select = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170237-cp312-cp312-linux_x86_64.whl", marker = "platform_machine == 'x86_64'" },
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170213-cp312-cp312-linux_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
-flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention" }
+flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention", rev = "d753aa9" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba", rev = "f577286" }
 flash_attn_3 = { index = "pytorch-cu130-test" }
 flashinfer-cubin = { index = "flashinfer" }

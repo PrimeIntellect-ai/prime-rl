@@ -13,16 +13,12 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from prime_rl.configs.monitors import (
-    FileMonitorConfig,
-    PrimeMonitorConfig,
-    WandbMonitorConfig,
-)
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.monitors.file import FileMonitor
 from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
 from prime_rl.monitors.wandb import WandbMonitor
-from prime_rl.utils.config import BaseConfig
 from prime_rl.utils.logger import format_time, get_logger
 
 if TYPE_CHECKING:

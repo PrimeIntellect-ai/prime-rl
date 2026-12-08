@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp

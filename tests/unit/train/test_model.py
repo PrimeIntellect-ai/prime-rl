@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.trainer import AttnImplementation, DebugModelConfig, ModelConfig
+from prime_rl.configs.components.trainer.model import AttnImplementation, DebugModelConfig, TrainerModelConfig
 from prime_rl.trainer.model import get_model, load_dcp_from_hf
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.utils import get_free_port
@@ -26,7 +26,7 @@ def process_group():
     dist.destroy_process_group()
 
 
-def load_model(config: ModelConfig) -> torch.nn.Module:
+def load_model(config: TrainerModelConfig) -> torch.nn.Module:
     """Build on the meta device and load the checkpoint, as the trainer does."""
     model = get_model(config)
     # Mirror setup_model: the custom Qwen3 forward calls lm_head with
@@ -55,7 +55,7 @@ def attn(request) -> AttnImplementation:
 
 @pytest.fixture
 def model(attn):
-    return load_model(ModelConfig(name="Qwen/Qwen3-0.6B", attn=attn))
+    return load_model(TrainerModelConfig(name="Qwen/Qwen3-0.6B", attn=attn))
 
 
 def test_model_to_gpu(model):
@@ -89,7 +89,7 @@ def test_model_with_position_ids(model):
 
 
 def test_moe_custom_impl():
-    model = get_model(ModelConfig(name="PrimeIntellect/GLM-0.5B", attn="flash_attention_2"))
+    model = get_model(TrainerModelConfig(name="PrimeIntellect/GLM-0.5B", attn="flash_attention_2"))
     inject_prime_lm_head(model, chunk_size=None)
     model.to_empty(device="cuda")
     model.tie_weights()

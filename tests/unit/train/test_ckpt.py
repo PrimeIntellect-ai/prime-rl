@@ -7,7 +7,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.trainer import CheckpointConfig, LinearSchedulerConfig, SchedulerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
@@ -25,7 +26,7 @@ def test_keep_last_ignores_a_step_cut_off_mid_write(tmp_path):
     for step in (1, 2):
         (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").touch()
 
-    manager = CheckpointManager(tmp_path, CheckpointConfig(keep_last=1), Mock(spec=ModelFiles))
+    manager = CheckpointManager(tmp_path, TrainerCheckpointConfig(keep_last=1), Mock(spec=ModelFiles))
     manager.maybe_clean()
 
     assert manager.ckpt_steps == [2]
@@ -111,8 +112,8 @@ def test_resume_trains_with_the_config(tmp_path, process_group, saved, resumed, 
     """A resume trains with the hyperparameters and the schedule of its config, as a run with that config set up at
     the resume step does, and warns of the changed param group values when it loads the optimizer state."""
     model_files = Mock(spec=ModelFiles, config=None)
-    train(saved, None, CheckpointManager(tmp_path, CheckpointConfig(), model_files))
-    manager = CheckpointManager(tmp_path, CheckpointConfig(skip_optimizer=skip_optimizer), model_files)
+    train(saved, None, CheckpointManager(tmp_path, TrainerCheckpointConfig(), model_files))
+    manager = CheckpointManager(tmp_path, TrainerCheckpointConfig(skip_optimizer=skip_optimizer), model_files)
     result = train(resumed, RESUME_STEP, manager)
     expected = train(resumed, RESUME_STEP)
     assert result["groups"] == expected["groups"]
@@ -137,8 +138,8 @@ def test_resume_rejects_optimizer_state_of_other_param_groups(tmp_path, process_
     """A resume that loads the optimizer state raises when the param groups changed in number or algorithm; with
     ckpt.skip_optimizer it trains."""
     model_files = Mock(spec=ModelFiles, config=None)
-    train(saved, None, CheckpointManager(tmp_path, CheckpointConfig(), model_files))
+    train(saved, None, CheckpointManager(tmp_path, TrainerCheckpointConfig(), model_files))
     with pytest.raises(ValueError, match=error):
-        train(resumed, RESUME_STEP, CheckpointManager(tmp_path, CheckpointConfig(), model_files))
-    manager = CheckpointManager(tmp_path, CheckpointConfig(skip_optimizer=True), model_files)
+        train(resumed, RESUME_STEP, CheckpointManager(tmp_path, TrainerCheckpointConfig(), model_files))
+    manager = CheckpointManager(tmp_path, TrainerCheckpointConfig(skip_optimizer=True), model_files)
     assert train(resumed, RESUME_STEP, manager)["lrs"] == train(resumed, RESUME_STEP)["lrs"]

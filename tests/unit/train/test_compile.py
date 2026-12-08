@@ -42,7 +42,8 @@ from tiny_models import (
 from torch._dynamo.utils import clear_compilation_metrics, counters, get_compilation_metrics
 
 import prime_rl._compat  # noqa: F401
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import setup_model, setup_tokenizer
 from prime_rl.trainer.parallel_dims import ParallelDims, get_parallel_dims
 from prime_rl.trainer.rl.warmup import warmup_routed_experts
@@ -99,9 +100,14 @@ CP_MODELS = [
 ]
 # MoE models, whose routers pick `num_experts_per_tok` experts per token
 MOE_MODELS = [model for model, config in TINY_CONFIGS.items() if hasattr(config, "num_experts_per_tok")]
+# ModelConfig fields a model needs in every case
+MODEL_OVERRIDES = {"deepseek_v41": {"freeze_engram_tables": True}}
 CASES = [
-    *(CompileCase(f"{model}-dp2", model) for model in TINY_CONFIGS),
-    *(CompileCase(f"{model}-dp2-router_replay", model, router_replay=True) for model in MOE_MODELS),
+    *(CompileCase(f"{model}-dp2", model, overrides=MODEL_OVERRIDES.get(model, {})) for model in TINY_CONFIGS),
+    *(
+        CompileCase(f"{model}-dp2-router_replay", model, router_replay=True, overrides=MODEL_OVERRIDES.get(model, {}))
+        for model in MOE_MODELS
+    ),
     CompileCase("nemotron_h-dp2-token_chunk", "nemotron_h", overrides={"ac": {"token_chunk_size": 64}}),
     *(CompileCase(f"{model}-cp2", model, cp=2) for model in CP_MODELS),
     CompileCase("qwen3_moe-ep2-torch-bf16", "qwen3_moe", ep=2),
@@ -152,12 +158,17 @@ def isolated(run, *args) -> dict:
 
 def layer_kinds(
     model: torch.nn.Module,
-) -> list[tuple[str | None, tuple[tuple[str, str], ...], tuple[tuple[str, bool], ...]]]:
+) -> list[tuple[str | int | None, tuple[tuple[str, str], ...], tuple[tuple[str, bool], ...]]]:
     """Every decoder layer's triple of config layer type, named submodule classes and bool flags. Layers of
-    different kinds cannot share a compiled graph."""
+    different kinds cannot share a compiled graph. DeepSeek-V4.1 types its layers by compress ratio: a sliding-window
+    layer and a compressed layer reading another layer's entries hold the same submodules."""
     language_model = get_language_model(model)
+    config = language_model.config
     layers = [getattr(layer, "_checkpoint_wrapped_module", layer) for layer in language_model.layers]
-    layer_types = getattr(language_model.config, "layer_types", None) or [None] * len(layers)
+    layer_types = (
+        getattr(config, "layer_types", None) or getattr(config, "compress_ratios", None) or [None] * len(layers)
+    )
+    layer_types = layer_types[: len(layers)]
     return [
         (
             layer_type,
@@ -184,7 +195,7 @@ def num_layer_graphs(model: torch.nn.Module) -> int:
 
 
 def run_step(
-    config: ModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool, progress: dict
+    config: TrainerModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool, progress: dict
 ) -> dict:
     """One forward and backward of this rank's row through the trainer's model, with its summed loss and grad norm.
     `progress` holds the stage reached and the number of graphs the decoder layers compile to, also when the step
@@ -222,7 +233,9 @@ def failures(result: dict) -> list[str]:
     return found
 
 
-def compile_case(config: ModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool) -> dict:
+def compile_case(
+    config: TrainerModelConfig, parallel_dims: ParallelDims, rows: list[dict], router_replay: bool
+) -> dict:
     torch._dynamo.reset()
     counters.clear()
     clear_compilation_metrics()

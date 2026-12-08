@@ -203,7 +203,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     from torch import nn
 
     import prime_rl.transports.weights.modelexpress as sender_module
-    from prime_rl.configs.shared import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 
     class PackedModel(nn.Module):
         def __init__(self):

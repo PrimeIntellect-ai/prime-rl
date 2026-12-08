@@ -5,8 +5,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from prime_rl.configs.shared import ResumeConfig
-from prime_rl.utils.pathing import clean_future_steps, get_ckpt_dir, resolve_latest_ckpt_step
+from prime_rl.configs.blocks.ckpt import ResumeConfig
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.utils.pathing import (
+    clean_future_steps,
+    get_ckpt_dir,
+    resolve_latest_ckpt_step,
+)
 
 ResumeTarget = int | Literal["latest"] | None
 
@@ -26,13 +31,31 @@ def resolve_resume_step(
     return resolve_latest_ckpt_step(ckpt_dir, orchestrator_ckpt_dir)
 
 
-def prune_incomplete_checkpoints(ckpt_dir: Path) -> None:
+def resolve_online_eval_resume_step(config: SFTOnlineEvalConfig) -> int | None:
+    """The trainer step the process resumes at: ``resume_step``, else the step the trainer resumes from. The
+    trainer blocks in its startup broadcast until this process receives it, so it cannot add a checkpoint first."""
+    if config.resume_step is not None:
+        return config.resume_step
+    return resolve_resume_step(config.resume, get_ckpt_dir(config.ckpt_output_dir or config.output_dir))
+
+
+def prune_incomplete_checkpoints(ckpt_dir: Path, *, remote_steps: set[int] | frozenset[int] = frozenset()) -> None:
     if not ckpt_dir.exists():
         return
     for step_dir in ckpt_dir.glob("step_*"):
-        if not (step_dir / "trainer" / ".metadata").exists():
-            print(f"Removing incomplete checkpoint {step_dir}", flush=True)
-            shutil.rmtree(step_dir)
+        trainer_dir = step_dir / "trainer"
+        if (trainer_dir / ".metadata").exists():
+            continue
+        step = _step_number(step_dir)
+        if step is not None and step in remote_steps:
+            if trainer_dir.exists():
+                print(f"Removing partial trainer checkpoint {trainer_dir}", flush=True)
+                shutil.rmtree(trainer_dir)
+            if not any(step_dir.iterdir()):
+                step_dir.rmdir()
+            continue
+        print(f"Removing incomplete checkpoint {step_dir}", flush=True)
+        shutil.rmtree(step_dir)
 
 
 def clean_resume_state(
@@ -56,16 +79,29 @@ def run_resume_cleanup(
     resume_step: ResumeTarget = None,
     rl: bool = False,
     eval_resume_file: Path | None = None,
+    remote_dir: str | None = None,
 ) -> int | None:
+    from prime_rl.utils.ckpt_store import RemoteSteps, list_remote_steps, resolve_latest_step
+
     checkpoints = ckpt_dir if ckpt_dir is not None else get_ckpt_dir(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    prune_incomplete_checkpoints(checkpoints)
+    remote_steps = RemoteSteps()
+    if remote_dir is not None:
+        from obstore.store import from_url
+
+        remote_steps = list_remote_steps(from_url(remote_dir))
+    prune_incomplete_checkpoints(checkpoints, remote_steps=remote_steps.trainer_committed)
     step = (
-        resolve_latest_ckpt_step(checkpoints, orchestrator_ckpt_dir=checkpoints if rl else None)
+        resolve_latest_step(checkpoints, remote_steps, require_orchestrator=rl, remote_dir=remote_dir)
         if resume_step == "latest"
         else resume_step
     )
     return clean_resume_state(run_dir, step, eval_resume_file=eval_resume_file)
+
+
+def _step_number(step_dir: Path) -> int | None:
+    suffix = step_dir.name.removeprefix("step_")
+    return int(suffix) if suffix.isdigit() else None
 
 
 def _parse_resume_step(value: str) -> int | Literal["latest"]:
@@ -87,6 +123,7 @@ def main(args: Sequence[str] | None = None) -> int | None:
     parser.add_argument("--resume-step", type=_parse_resume_step, default=None)
     parser.add_argument("--rl", action="store_true", help="Require complete orchestrator + trainer checkpoints.")
     parser.add_argument("--eval-resume-file", type=Path, default=None)
+    parser.add_argument("--remote-dir", type=str, default=None, help="Remote checkpoint store URL (ckpt.remote.dir).")
     parsed = parser.parse_args(args)
     return run_resume_cleanup(
         parsed.run_dir,
@@ -94,6 +131,7 @@ def main(args: Sequence[str] | None = None) -> int | None:
         resume_step=parsed.resume_step,
         rl=parsed.rl,
         eval_resume_file=parsed.eval_resume_file,
+        remote_dir=parsed.remote_dir,
     )
 
 

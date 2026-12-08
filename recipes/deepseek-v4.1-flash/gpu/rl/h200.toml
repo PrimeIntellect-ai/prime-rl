@@ -1,0 +1,53 @@
+# H200 overlay for rl.toml: 7 trainer nodes and 1 DEP8 inference node, FP8 on the routed experts on
+# both sides (bf16 dense layers).
+#
+#   uv run rl @ recipes/deepseek-v4.1-flash/rl.toml @ recipes/deepseek-v4.1-flash/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#
+# To fit the trainer, compose with `recipes/data/rl/fake.toml` instead and add
+# `--trainer.data.fake.batch-size 7 --trainer.model.debug.force-balanced-routing`. Without inference
+# the orchestrator must name the trainer's model, so pass the PrimeRL copy as both
+# `--trainer.model.name` and `--orchestrator.model.name`. At 256k that fit runs 59.8k tok/s with
+# 130.8 GiB allocated (139.9 GiB reserved) per GPU.
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 7
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[weight_broadcast]
+type = "nccl"
+# The first broadcast waits on vLLM's online FP8 quantization of every expert.
+timeout = 12000
+
+# --- Trainer: DeepGEMM FP8 routed experts, matching vLLM's online per-block FP8 ---
+
+[trainer]
+dist_timeout_seconds = 3600
+
+[trainer.model]
+ep = 8
+# 262144 / 8 = 32k tokens per rank.
+cp = 8
+
+[trainer.model.moe.compute]
+type = "deepgemm_fp8"
+
+# --- Inference: one DEP8 replica (attention data parallel, experts sharded 8 ways), online per-block
+# FP8 experts through DeepGEMM ---
+
+[inference]
+use_deep_gemm = true
+
+[inference.env_vars]
+# vLLM defaults to power-of-two (UE8M0) scales; the trainer uses exact fp32 scales on SM90.
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+enable_expert_parallel = true
+quantization = "online"
+quantization_config = { moe = "fp8_per_block" }
+# The weight reload holds one received bf16 layer (~25 GB) per GPU.
+gpu_memory_utilization = 0.70

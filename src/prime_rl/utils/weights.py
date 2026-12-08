@@ -189,6 +189,20 @@ def get_chunked_conversion_ops(model: nn.Module, state_dict: dict[str, Tensor]) 
     return {key: operations[fqn] for key, fqn in fqns.items() if fqn in operations}
 
 
+def drop_frozen_ngram_tables(model: nn.Module, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Leave frozen n-gram tables out: they never change, so inference keeps the copy it loaded."""
+    from prime_rl.trainer.models.layers.ngram import NGramTable
+
+    frozen = {
+        resolve_fqn(model, f"{name}.weight")
+        for name, module in model.named_modules()
+        if isinstance(module, NGramTable) and not module.weight.requires_grad
+    }
+    if not frozen:
+        return state_dict
+    return {key: value for key, value in state_dict.items() if resolve_fqn(model, key) not in frozen}
+
+
 def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> dict[str, Tensor]:
     """Gather distributed weights cooperatively, each rank keeping a slice on CPU.
 
@@ -207,13 +221,16 @@ def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat1
     """
     keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
     world = get_world()
-    owners = partition_weights(model.state_dict(), world.world_size, dtype)
+    state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+    # A trainable n-gram table would be gathered whole on every rank; reject one that no chunked conversion splits.
+    get_chunked_conversion_ops(model, state_dict)
+    owners = partition_weights(state_dict, world.world_size, dtype)
     partial: dict[str, Tensor] = {}
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning, module="torch.distributed")
         warnings.filterwarnings("ignore", category=UserWarning, module="torch.distributed.*")
 
-        for key, value in model.state_dict().items():
+        for key, value in state_dict.items():
             if isinstance(value, DTensor):
                 # only gather after the downcast to dtype as it will be faster
                 target_dtype = resolve_wire_dtype(keep_in_fp32, key, dtype)

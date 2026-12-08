@@ -180,9 +180,9 @@ Long rollouts span several weight updates, and finished rollouts can wait in the
 - **Token staleness** is the policy version a batch trains on ($n-1$ at step $n$) minus the policy version that sampled the token. Engines label each sampled token with that version. Tokens without a label (Dynamo engines) take their rollout's dispatch version.
 - **Rollout staleness** is the max token staleness of the rollout. It splits into **in-flight** staleness (weight updates between the rollout's oldest token and its completion) and **in-queue** staleness (weight updates while the rollout waits to ship).
 
-`orchestrator.max_staleness` (default 8) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train. By default, rollouts are never cancelled for staleness.
+`orchestrator.max_staleness` (default 16) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train.
 
-A fresh token still attends to the KVs of every earlier token, and the oldest of those KVs come from the rollout's dispatch version. Set `orchestrator.strict_staleness = true` to bound that KV staleness too. A rollout then counts as old as its dispatch version. The orchestrator drops queued rollouts past `max_staleness` whole, and cancels in-flight groups past it before each weight update. No trained token attends to a KV older than `max_staleness`.
+A fresh token still attends to the KVs of every earlier token, and the oldest of those KVs come from the rollout's dispatch version. `orchestrator.strict_staleness` (default `true`) bounds that KV staleness too. A rollout then counts as old as its dispatch version. The orchestrator drops queued rollouts past `max_staleness` whole, and cancels in-flight groups past it before each weight update. No trained token attends to a KV older than `max_staleness`.
 
 The orchestrator ships each sample's per-token staleness to the trainer. The trainer logs the mismatch KL per log2 staleness bin (`0`, `1`, `2-3`, `4-7`, …, `64+`) as `mismatch_kl_by_staleness/{bin}/{mean,std,max}`. Use these metrics to separate the drift that staleness causes from the trainer–inference numerical mismatch: bin `0` holds only the numerical mismatch.
 
@@ -375,6 +375,8 @@ The default advantage is per-group reward minus per-group baseline (DR-GRPO with
 
 This is intentionally simple — it does the right thing for most envs. Write a named algorithm class when you need group-aware shaping that depends on trajectory metadata (sub-agent rollouts, relative-rank shaping, …) — see [Authoring an Algorithm](#authoring-an-algorithm).
 
+RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
+
 A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
 
 ```toml
@@ -396,7 +398,7 @@ num_turns_weight = 0.0
 
 Subagent membership follows harness-declared `subagent_call`, `continuation`, `compaction_attempt`, and `compaction` edges, including nested subagents at the same weight. Return, cancel, message, and unknown edges do not propagate membership. Calls without subagent attribution count fully. Root coordination tokens still count. The multiplier does not change the turns term, training-token weights, or the length-weighted baseline's token counts; set `num_turns_weight = 0` to disable the turns term, as above.
 
-The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout, solved or not, and does not scale with the group's pass rate, except that a group where every rollout failed (no positive reward) is not charged: with no success to keep, the penalty would only teach shorter failures. The penalty is linear, so a token budget would only rescale $\lambda$.
+The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout in trained groups, solved or not, and does not scale with the group's pass rate; solved-none (no positive reward) and solved-all (every rollout has `reward >= 1`) groups are never trained on or charged. The penalty is linear, so a token budget would only rescale $\lambda$.
 
 A rollout whose stop condition is in `skip_stop_conditions` keeps its reward as is. List a framework limit or a `@vf.stop` name there, and give that stop a fixed reward in the env (`scoring.skip` or `@vf.stop(skip_scoring=...)`). The default is `["max_turn_tokens"]`: a rollout that hits the per-turn cap gets its fixed reward with no cost on top. Run-wide caps such as `max_turns` or the token budgets bound every rollout alike, so they keep the cost by default.
 
@@ -515,7 +517,7 @@ class MyAlgorithm(Algorithm):
             assign_advantage(trace, advantage)
 ```
 
-Add a typed `MyAlgoConfig` to `prime_rl.configs.algorithm` and its discriminated union, then register `"my_algo": MyAlgorithm` in `ALGORITHM_CLASSES`. Pick `score_episode` for rollout-local work on the trace graph, `score_sample` for model calls on a rollout's samples, and `score_group` for group-relative credit. `assign_advantage` credits every sampled token on the trace's trainable branches with one value.
+Add a typed `MyAlgoConfig` to `prime_rl.configs.blocks.algorithm` and its discriminated union, then register `"my_algo": MyAlgorithm` in `ALGORITHM_CLASSES`. Pick `score_episode` for rollout-local work on the trace graph, `score_sample` for model calls on a rollout's samples, and `score_group` for group-relative credit. `assign_advantage` credits every sampled token on the trace's trainable branches with one value.
 
 Curriculum admission and metrics read each trace's advantage after group scoring.
 
@@ -546,8 +548,8 @@ Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `
 
 Three small implementations are included:
 
-- `StandardSampler` is the default: it advances the task iterator and cycles finite tasksets in source order.
-- `DifficultyPoolSampler` samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (`<= 0.75`) have weight `1.0`, and `easy` (`<= 1.0`) has weight `0.0` so easy tasks are never resampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
 
 ```toml
@@ -556,7 +558,7 @@ type = "difficulty_pool"
 
 [orchestrator.train.source.curriculum.sampler.pools.hard]
 threshold = 0.25
-weight = 0.2
+weight = 1.0
 
 [orchestrator.train.source.curriculum.sampler.pools.normal]
 threshold = 0.75
@@ -564,7 +566,7 @@ weight = 1.0
 
 [orchestrator.train.source.curriculum.sampler.pools.easy]
 threshold = 1.0
-weight = 0.2
+weight = 0.0
 
 [orchestrator.train.source.curriculum.gates.low_signal]
 type = "advantage_range"

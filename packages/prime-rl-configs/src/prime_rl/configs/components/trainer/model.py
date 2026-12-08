@@ -1,0 +1,322 @@
+from pathlib import Path
+from typing import Annotated, Literal, TypeAlias
+
+from pydantic import Field, field_validator, model_validator
+
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
+from prime_rl.configs.components.trainer.moe import (
+    MoERuntimeConfig,
+    MXFP8MoEComputeConfig,
+    MXFP8Recipe,
+    TorchMoEDispatchConfig,
+)
+
+AttnImplementation: TypeAlias = Literal["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto"]
+
+DSABackend: TypeAlias = Literal["tilelang", "cudnn_flashmla"]
+
+MODULE_TARGET_SEPARATOR = "@"
+
+
+class ActivationCheckpointConfig(BaseConfig):
+    """Activation checkpointing: recompute activations in the backward pass instead of keeping them in memory."""
+
+    mode: Literal["full", "selective"] = "full"
+    """Both modes checkpoint whole transformer blocks. ``selective`` additionally retains selected operations."""
+
+    freq: int = Field(1, ge=1)
+    """Apply activation checkpointing to every N layers."""
+
+    targets: list[str] | None = None
+    """Operator names or namespaces retained in selective mode. ``None`` uses the default targets; an explicit list replaces them. Append ``@<module path pattern>`` to retain an operator only inside matching modules, for example ``"prime_rl::fp8_blockwise_mm@self_attn.o_b_proj"``. The pattern is an ``fnmatch`` glob over module paths relative to the checkpointed block, and it also covers the matching modules' descendants. Module-qualified targets require ``model.compile``, and the trainer raises after the first training forward if one matched no traced operation."""
+
+    @field_validator("targets")
+    @classmethod
+    def validate_targets(cls, targets: list[str] | None) -> list[str] | None:
+        for target in targets or []:
+            operation, separator, module_pattern = target.partition(MODULE_TARGET_SEPARATOR)
+            if not operation or (separator and (not module_pattern or MODULE_TARGET_SEPARATOR in module_pattern)):
+                raise ValueError(
+                    f"Invalid activation checkpointing target {target!r}: expected an operator or namespace, "
+                    "optionally followed by '@<module path pattern>'."
+                )
+        return targets
+
+    token_chunk_size: int | None = Field(None, ge=3)
+    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""
+
+
+class ActivationOffloadingConfig(BaseConfig):
+    """Offload tensors saved for backward to pinned CPU memory during the forward pass."""
+
+    max_inflight_activations: int = Field(5, ge=1)
+    """Max activations kept on GPU while their offload copies are in flight on the side stream. Higher values give more copy/compute overlap at the cost of GPU memory."""
+
+
+OffloadMode: TypeAlias = Literal["none", "optimizer", "full"]
+
+
+class CompileConfig(BaseConfig):
+    """``torch.compile`` of the transformer blocks."""
+
+    fullgraph: bool = False
+    """Compile transformer blocks with ``fullgraph=True``."""
+
+    mode: Literal["reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs", "lite"] | None = None
+    """``torch.compile`` mode. ``reduce-overhead`` records CUDA graphs to cut kernel launch overhead; ``max-autotune`` modes trade longer compile times for tuned kernels (``max-autotune`` also records CUDA graphs, ``max-autotune-no-cudagraphs`` does not). CUDA-graphed layers re-record on new input shapes. ``None`` uses PyTorch's default mode."""
+
+
+class FusionsConfig(BaseConfig):
+    """Runtime parameter fusions."""
+
+    enabled: list[Literal["gate_up", "qkv"]] = ["gate_up", "qkv"]
+    """Runtime parameter fusions. ``gate_up`` runs each MoE expert's gate and up projections as one grouped GEMM; ``qkv`` runs attention's q, k and v projections as one GEMM. Only modules that support a fusion are packed, checkpoints keep the canonical parameter names and shapes, and fusions are skipped when LoRA is enabled. Set to ``[]`` to disable."""
+
+    shard_fused_on_dim1: bool = False
+    """Experimental. Shard fused 2-D weights along dim 1 under FSDP so that weight loading and checkpointing are zero-copy: the checkpoint reads and writes the fused weights and their optimizer state in place, instead of assembling a full copy of every fused weight on each rank first. Requires the hidden size to be divisible by the FSDP shard mesh size."""
+
+
+class LoRAConfig(BaseConfig):
+    """LoRA adapters. The trainer freezes all non-adapter parameters."""
+
+    rank: int = Field(16, ge=1)
+    """Rank of the low-rank decomposition matrices."""
+
+    alpha: float = Field(32.0, ge=0)
+    """LoRA scaling parameter."""
+
+    dropout: float = Field(0.0, ge=0, le=1)
+    """LoRA dropout rate."""
+
+    target_modules: list[str] = [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "experts",
+        "fc1_latent_proj",
+        "fc2_latent_proj",
+    ]
+    """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches the ReLU² grouped experts; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
+
+
+class DebugModelConfig(BaseConfig):
+    """Debugging knobs for the model and distributed training."""
+
+    num_layers: int | None = None
+    """Override the number of transformer layers (truncates the model). If None, loads all layers."""
+
+    force_balanced_routing: bool = False
+    """Replace MoE token-choice routing with a round-robin assignment so every expert sees an equal share. Intended for fake-data smoke tests where untrained routing would otherwise OOM under severe imbalance. Gating scores are still gathered from the override indices so the forward pass stays consistent."""
+
+
+_DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
+    "lm_head",
+    "router",
+    # Use escaped dots — re.search treats `.` as any-char, so the previous
+    # "mlp.gate." pattern was also matching dense MLP `mlp.gate_proj` (the
+    # trailing `.` was matching `_`). That left the dense MLP gate projection
+    # in BF16 on the trainer while inference quantized it to FP8, causing
+    # hidden-state drift before the MoE router.
+    r"mlp\.gate\.",
+    r"shared_expert\.output_gate",  # Qwen3.5 MoE: nn.Linear(hidden, 1, bias=False)
+    "eh_proj",
+    "weights_proj",
+    "in_proj_a",
+    "in_proj_b",
+]
+
+
+class FP8Config(BaseConfig):
+    """Replace dense linear modules with DeepGEMM FP8 linears."""
+
+    type: Literal["fp8"] = "fp8"
+    ignore_patterns: list[str] = _DEFAULT_FP8_IGNORE_PATTERNS
+    """Dense linear module names excluded from DeepGEMM FP8 replacement."""
+
+    extra_ignore_patterns: list[str] = []
+    """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
+
+
+class MXFP8Config(BaseConfig):
+    """Replace dense linear modules with torchao MXFP8 linears."""
+
+    type: Literal["mxfp8"] = "mxfp8"
+    recipe: MXFP8Recipe = "mxfp8_rceil"
+    """MXFP8 recipe for dense linear modules."""
+
+    ignore_patterns: list[str] = _DEFAULT_FP8_IGNORE_PATTERNS
+    """Dense linear module names excluded from torchao MXFP8 replacement."""
+
+    extra_ignore_patterns: list[str] = []
+    """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
+
+
+QuantizationConfig: TypeAlias = Annotated[FP8Config | MXFP8Config, Field(discriminator="type")]
+
+
+class ScratchInit(BaseConfig):
+    """The model's own random init (its ``_init_weights``, with the ``initializer_range`` of ``model.name``'s
+    config.json); ``model.name`` supplies only the architecture and the tokenizer."""
+
+    type: Literal["scratch"] = "scratch"
+
+    seed: int = 0
+    """Seed of the init: the same seed gives the same weights on the same GPU layout."""
+
+
+class PretrainedInit(BaseConfig):
+    """The weights stored at ``model.name``: an HF model (Hub id or local directory), or a checkpoint step directory
+    (``.../step_<N>``) of another run, whose ``trainer/`` weights load and whose ``config.json`` and tokenizer files
+    supply the architecture and the tokenizer. A step directory starts the run at step 0 with a fresh optimizer,
+    scheduler and data."""
+
+    type: Literal["pretrained"] = "pretrained"
+
+
+InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
+
+
+FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
+    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
+    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
+    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
+)
+
+
+class TrainerModelConfig(BaseModelConfig):
+    """The model to train, its parallelism, precision and kernels."""
+
+    vlm: VLMConfig | None = None
+    """VLM configuration. Setting this enables vision-language model support."""
+
+    conversion_dir: Path | None = None
+    """Ignored. Weights in the other format (HF or PrimeRL) convert in memory while loading, so nothing is written."""
+
+    init: InitConfig = PretrainedInit()
+    """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
+
+    seq_len: int = 2048
+    """Sequence length the model is trained on."""
+
+    attn: AttnImplementation = "auto"
+    """Attention implementation. ``auto`` selects FA3 on Hopper (SM90) and FA4 on Blackwell (SM100+)."""
+
+    compile: CompileConfig | None = CompileConfig()
+    """Compile the model with ``torch.compile``. If None, the model runs eagerly."""
+
+    fusions: FusionsConfig = FusionsConfig()
+    """Runtime parameter fusions."""
+
+    ac: ActivationCheckpointConfig | None = ActivationCheckpointConfig()
+    """Activation checkpointing configuration. If None, activation checkpointing is disabled."""
+
+    ac_offloading: ActivationOffloadingConfig | None = ActivationOffloadingConfig()
+    """Activation offloading configuration. If None, activation offloading is disabled."""
+
+    offload: OffloadMode = "optimizer"
+    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
+
+    reshard_after_forward: bool = True
+    """Reshard the model after each forward pass."""
+
+    dp_replicate: int = 1
+    """Data parallel dim where model weights are replicated."""
+
+    ep: int | Literal["auto"] = "auto"
+    """Expert parallelism degree for MoE layers. 1 disables EP. ``auto`` resolves for MoE models to the largest degree up to 8 that divides both ``fsdp_island_size = world_size // dp_replicate`` and the expert count and is a multiple of ``cp``, and to 1 for non-MoE models. Set an explicit integer to override."""
+
+    moe: MoERuntimeConfig = MoERuntimeConfig()
+    """Routed-expert compute and token-dispatch runtime."""
+
+    cp: int = 1
+    """Context parallelism degree. 1 disables CP."""
+
+    optimization_dtype: Literal["bfloat16", "float32"] = "float32"
+    """dtype for model optimization."""
+
+    reduce_dtype: Literal["bfloat16", "float32"] = "float32"
+    """dtype for gradient/parameter reductions."""
+
+    reduce_scatter_max_input_buffers: int = Field(1, ge=1)
+    """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
+
+    quantization: QuantizationConfig | None = None
+    """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
+
+    dsa_backend: DSABackend = "cudnn_flashmla"
+    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5), ``deepseek_v4`` and ``deepseek_v41``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
+
+    dsv4_kv_precision: Literal["bf16", "fp8"] = "fp8"
+    """Precision DeepSeek V4 and V4.1 attention read keys and values at. ``fp8`` rounds them as vLLM's ``fp8_ds_mla`` KV cache stores them, with a straight-through gradient."""
+
+    dsv4_compressor_backend: Literal["cudnn", "torch"] = "cudnn"
+    """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
+
+    freeze_moe_router: bool | Literal["auto"] = "auto"
+    """Freeze MoE router gate parameters. ``auto``: ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
+
+    freeze_engram_tables: bool = False
+    """Freeze the hashed n-gram tables (DeepSeek-V4.1's engram tables, ~98B parameters each), so they carry no gradient or optimizer state, stay out of FSDP and are stored in bf16. The layers reading them still train. Required by DeepSeek-V4.1, which fails at setup without it; a no-op on models without n-gram tables."""
+
+    lora: LoRAConfig | None = None
+    """LoRA configuration. If None, LoRA is disabled."""
+
+    debug: DebugModelConfig = DebugModelConfig()
+    """Debugging knobs for the model and distributed training."""
+
+    fused_lm_head_token_chunk_size: int | Literal["disabled"] = 8192
+    """Flattened token chunk size for the fused LM head. ``int >= 1`` sets the tokens per LM-head chunk explicitly; ``disabled`` uses the vanilla LM head. In SFT the fused head computes the summed cross-entropy and its gradients chunk by chunk, holding one chunk's full-vocab logits at a time."""
+
+    @model_validator(mode="after")
+    def validate_scratch_lora(self):
+        if self.init.type == "scratch" and self.lora is not None:
+            raise ValueError('model.lora adapts pretrained weights, which model.init.type = "scratch" does not load')
+        return self
+
+    @model_validator(mode="after")
+    def validate_cp(self):
+        if self.cp > 1 and self.attn not in ["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto"]:
+            raise ValueError("CP is only supported with flash attention 2, 3, or 4")
+        return self
+
+    @model_validator(mode="after")
+    def module_qualified_ac_targets_require_compile(self):
+        if (
+            self.compile is None
+            and self.ac is not None
+            and any(MODULE_TARGET_SEPARATOR in target for target in self.ac.targets or [])
+        ):
+            raise ValueError("Module-qualified model.ac.targets require model.compile.")
+        return self
+
+    @model_validator(mode="after")
+    def ac_offloading_requires_ac(self):
+        """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
+        if self.ac is None:
+            self.ac_offloading = None
+        return self
+
+    @model_validator(mode="after")
+    def validate_moe_runtime(self):
+        if self.ep == 1:
+            return self
+
+        compute = self.moe.compute
+        dispatch = self.moe.dispatch
+        if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
+            if not isinstance(compute, MXFP8MoEComputeConfig):
+                raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
+        return self
+
+
+def rl_micro_batch_multiple(model: TrainerModelConfig) -> int:
+    """RL micro batches are padded to a multiple of this: one shard per CP rank, and MXFP8 linears quantize
+    grad_output in 32-token blocks per CP rank."""
+    if isinstance(model.quantization, MXFP8Config):
+        return model.cp * 32
+    return model.cp

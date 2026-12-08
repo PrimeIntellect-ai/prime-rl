@@ -42,7 +42,7 @@ uv run rl @ dev/examples/reverse-text/rl.toml
 uv run rl @ dev/examples/reverse-text/rl.toml --dry-run                                # write scripts, don't run
 ```
 
-- Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/rl.py`)
+- Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/rl.py`)
 - Entrypoint: `src/prime_rl/entrypoints/rl.py`
 - SLURM: single- and multi-node
 - Multi-node SLURM stops after `.trainer.done` for trainer-only fake-data runs. Runs with inference stop after both `.trainer.done` and `.orchestrator.done`.
@@ -67,14 +67,14 @@ uv run sft @ dev/examples/reverse-text/sft.toml --slurm
 uv run sft @ dev/examples/reverse-text/sft.toml --dry-run
 ```
 
-- Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/sft.py`)
+- Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/sft.py`)
 - Entrypoint: `src/prime_rl/entrypoints/sft.py`
 - SLURM: single- and multi-node
 - Multi-node online evals use one SLURM job with `num_train_nodes + num_infer_nodes` nodes. The generated `launcher/sft.sbatch` assigns inference nodes first, then trainer nodes.
 
 ## `inference` — vLLM server
 
-OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts a `vllm-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default 8100); admin endpoints must target the engine port directly. The default `sticky_least_loaded` policy keeps each rollout on one replica while assigning new sessions to the least-loaded replica; RL and SFT online eval automatically release completed sessions.
+OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts a `vllm-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default `server.port + 100`, i.e. 8100); admin endpoints must target the engine port directly. The default `sticky_least_loaded` policy keeps each rollout on one replica while assigning new sessions to the least-loaded replica; RL and SFT online eval automatically release completed sessions.
 
 ```bash
 uv run inference --vllm.model Qwen/Qwen3-0.6B
@@ -91,7 +91,7 @@ curl http://localhost:8000/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 50}'
 ```
 
-- Config: `InferenceConfig` (`packages/prime-rl-configs/src/prime_rl/configs/inference.py`)
+- Config: `InferenceConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/inference.py`)
 - Entrypoint: `src/prime_rl/entrypoints/inference.py`
 - SLURM: single-node, multi-node, and disaggregated deployments
 

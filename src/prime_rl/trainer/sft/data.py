@@ -13,12 +13,13 @@ from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.sft import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
+from prime_rl.configs.components.trainer.data import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,
     due,
     get_dataset_state,
+    load_dataloader_state,
     mixture_changed,
     with_workers,
 )
@@ -439,7 +440,15 @@ class SFTDataset(StatefulIterableDataset):
             for name in counts.keys() - set(names):
                 del counts[name]
 
-    def saved_view(self, dataloader: StatefulDataLoader, directory: Path, rank: int, world_size: int) -> list:
+    def saved_view(
+        self,
+        dataloader: StatefulDataLoader,
+        directory: Path | None,
+        rank: int,
+        world_size: int,
+        *,
+        read_rank_state: Callable[[int], dict | None] | None = None,
+    ) -> list:
         """What rank ``rank`` of ``world_size`` adds to the decision of a resume (`start_together`), from the saved
         files ``directory / rank_<rank>.pt``, ``rank_<rank + world_size>.pt``, ... (the ranks read every file between
         them, also on fewer ranks than the saved run):
@@ -454,10 +463,18 @@ class SFTDataset(StatefulIterableDataset):
         The view is plain JSON data, so the ranks can gather it."""
         positions, furthest = [], None
         for saved_rank in itertools.count(rank, world_size):
-            path = directory / f"rank_{saved_rank}.pt"
-            if not path.exists():
-                break
-            for key, worker in torch.load(path, weights_only=False)["_snapshot"]["_worker_snapshots"].items():
+            if read_rank_state is not None:
+                loaded_state = read_rank_state(saved_rank)
+                if loaded_state is None:
+                    break
+            else:
+                if directory is None:
+                    break
+                path = directory / f"rank_{saved_rank}.pt"
+                if not path.exists():
+                    break
+                loaded_state = load_dataloader_state(path)
+            for key, worker in loaded_state["_snapshot"]["_worker_snapshots"].items():
                 state = worker["dataset_state"]
                 layout = state["dataset"].get("layout", [[saved_rank, key], None])
                 positions.append([layout, state["dataset"]["step"], "pending_sample" in state])

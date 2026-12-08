@@ -11,8 +11,8 @@ from httpx import AsyncClient
 from prometheus_client.parser import text_string_to_metric_families
 
 from prime_rl import monitors
+from prime_rl.configs.blocks.client import resolve_client_roles
 from prime_rl.orchestrator.concurrency import EngineLoadSample
-from prime_rl.utils.config import resolve_client_roles
 from prime_rl.utils.logger import get_logger
 
 POLL_INTERVAL = 5.0
