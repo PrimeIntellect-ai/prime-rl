@@ -189,9 +189,11 @@ def _selective_checkpoint_policy(
     runtime_policy = _mandatory_checkpoint_policy(context, operation, *args, **kwargs)
     if runtime_policy is CheckpointPolicy.MUST_SAVE:
         return runtime_policy
-    if _matches_operation(operation, targets):
-        return CheckpointPolicy.MUST_SAVE
+    # Module targets first: a plain target that also names the operation would save it before a module target is
+    # checked, and the module target would then count as matching no traced operation.
     if module_targets and _matches_module_target(operation, module_targets, matched_module_targets):
+        return CheckpointPolicy.MUST_SAVE
+    if _matches_operation(operation, targets):
         return CheckpointPolicy.MUST_SAVE
     return CheckpointPolicy.PREFER_RECOMPUTE
 

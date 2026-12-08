@@ -86,6 +86,7 @@ def test_selective_policy_saves_default_and_custom_targets():
         (["aten::mm@first"], ["first"]),
         (["aten::mm@second"], ["second.0"]),
         (["aten::mm@sec*.0"], ["second.0"]),
+        (["aten::mm", "aten::mm@first"], ["first", "second.0"]),
     ],
 )
 def test_module_qualified_targets_save_only_matching_call_sites(targets, saved_mm_modules, token_chunk_size):
