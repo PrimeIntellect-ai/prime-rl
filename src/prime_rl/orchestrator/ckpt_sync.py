@@ -7,9 +7,12 @@ so a partial upload or pull never reads as a complete orchestrator checkpoint.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import shutil
 import time
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 
 import obstore
 from obstore.exceptions import NotFoundError
@@ -118,6 +121,16 @@ async def _stream_download(remote: ObjectStore, key: str, target: Path) -> None:
         partial.unlink(missing_ok=True)
 
 
+def _run_coro(coro: Coroutine[Any, Any, None]) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(coro)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, coro).result()
+
+
 def pull_orchestrator_step(
     remote: ObjectStore,
     step: int,
@@ -163,7 +176,7 @@ def pull_orchestrator_step(
             await asyncio.gather(*(get_one(key, target) for key, target in targets))
         await _stream_download(remote, progress_key, dest_orch_dir / ORCHESTRATOR_PROGRESS_FILE)
 
-    asyncio.run(download_all())
+    _run_coro(download_all())
 
     if snapshots_dest is not None:
         pull_snapshots_ledger(remote, snapshots_dest)
