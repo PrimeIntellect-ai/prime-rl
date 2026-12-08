@@ -7,6 +7,7 @@ import pickle
 import shutil
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import timedelta
 from functools import cache
 from pathlib import Path
@@ -303,6 +304,40 @@ def get_dcp_group() -> dist.ProcessGroup:
     ``dist_timeout_seconds``; on this group they wait up to ``DCP_TIMEOUT`` instead. Every rank must
     make its first call at the same point."""
     return dist.new_group(backend="gloo", timeout=DCP_TIMEOUT)
+
+
+def run_on_local_master(fn: Callable[[], None]) -> None:
+    """Run ``fn`` on each node's local rank 0, and fail every rank if any of them raised."""
+    error: BaseException | None = None
+    if get_world().local_rank == 0:
+        try:
+            fn()
+        except BaseException as err:
+            error = err
+    failed = torch.tensor([int(error is not None)], dtype=torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=get_dcp_group())
+    if error is not None:
+        raise error
+    if failed.item():
+        raise RuntimeError("A local rank 0 failed to fetch or check the model files; see its logs")
+
+
+def master_value(fn: Callable[[], int | None], *, error_context: str) -> int | None:
+    """``fn()`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every rank
+    acts on rank 0's view of the files, failing every rank if rank 0 raised."""
+    code = torch.tensor([-2], dtype=torch.int64)
+    master_error: BaseException | None = None
+    if get_world().is_master:
+        try:
+            code[0] = -1 if (value := fn()) is None else value
+        except BaseException as err:
+            master_error = err
+    dist.broadcast(code, src=0, group=get_dcp_group())
+    if master_error is not None:
+        raise master_error
+    if code.item() == -2:
+        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
+    return None if code.item() == -1 else int(code.item())
 
 
 def broadcast_step_action(controller: Controller, step: int) -> StepActionType | None:

@@ -59,7 +59,7 @@ from prime_rl.trainer.models.fusions import (
 )
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
-from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
+from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
     TRAINER_METADATA_FILE as METADATA_FILE,
@@ -1277,7 +1277,7 @@ def prepare_resumed_model_files(
         remote_steps = payload[0]  # type: ignore[assignment]
         checkpoint_step = payload[1]  # type: ignore[assignment]
     else:
-        checkpoint_step = _master_value(lambda: checkpoint_step, error_context="resolving the resume step")
+        checkpoint_step = master_value(lambda: checkpoint_step, error_context="resolving the resume step")
 
     if resume is None:
         return None, None, remote_steps
@@ -1297,10 +1297,10 @@ def prepare_resumed_model_files(
 
     if has_step_dir_name(model.name):
         if remote_parent_url is not None:
-            _run_on_local_master(lambda: pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir))
+            run_on_local_master(lambda: pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir))
         config_json = step_dir / "config.json"
-        if _master_value(config_json.exists, error_context=f"checking for {config_json}"):
-            _run_on_local_master(lambda: _check_node_sees(config_json))
+        if master_value(config_json.exists, error_context=f"checking for {config_json}"):
+            run_on_local_master(lambda: _check_node_sees(config_json))
             use_resumed_model_files(model, tokenizer, step_dir)
     return checkpoint_step, step_dir, remote_steps
 
@@ -1311,49 +1311,15 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
     fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
     then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
     step_dir = model.name
-    if not _master_value(lambda: is_checkpoint_step_dir(step_dir), error_context=f"checking model.name {step_dir}"):
+    if not master_value(lambda: is_checkpoint_step_dir(step_dir), error_context=f"checking model.name {step_dir}"):
         return None
     if is_remote_url(step_dir):
-        _run_on_local_master(lambda: fetch_remote_model_files(step_dir))
+        run_on_local_master(lambda: fetch_remote_model_files(step_dir))
         local_dir = remote_model_files_dir(step_dir)
         if tokenizer.name == model.name:
             tokenizer.name = str(local_dir)
         model.name = str(local_dir)
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
-
-
-def _run_on_local_master(fn: Callable[[], Any]) -> None:
-    """Run ``fn`` on each node's local rank 0, and fail every rank if any of them raised."""
-    error: BaseException | None = None
-    if get_world().local_rank == 0:
-        try:
-            fn()
-        except BaseException as err:
-            error = err
-    failed = torch.tensor([int(error is not None)], dtype=torch.int32)
-    torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX, group=get_dcp_group())
-    if error is not None:
-        raise error
-    if failed.item():
-        raise RuntimeError("A local rank 0 failed to fetch or check the model files; see its logs")
-
-
-def _master_value(fn: Callable[[], int | None], *, error_context: str) -> int | None:
-    """``fn()`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every rank
-    acts on rank 0's view of the files, failing every rank if rank 0 raised."""
-    code = torch.tensor([-2], dtype=torch.int64)
-    master_error: BaseException | None = None
-    if get_world().is_master:
-        try:
-            code[0] = -1 if (value := fn()) is None else value
-        except BaseException as err:
-            master_error = err
-    torch.distributed.broadcast(code, src=0, group=get_dcp_group())
-    if master_error is not None:
-        raise master_error
-    if code.item() == -2:
-        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
-    return None if code.item() == -1 else int(code.item())
 
 
 def _check_node_sees(path: Path) -> None:
