@@ -107,11 +107,6 @@ class BudgetLengthPenaltyConfig(BaseConfig):
     """Which rollouts are charged. ``"all"`` charges every rollout of a group that has a success. ``"solved"``
     charges only rollouts with reward >= 1, so a failed rollout keeps its reward whatever its length."""
 
-    penalty_apply_to: Literal["all", "solved"] | None = None
-    """Which rollouts pay the rule-break term, when it should differ from ``apply_to``: ``apply_to = "solved"``
-    with ``penalty_apply_to = "all"`` charges length only to successes and rule breaks to every rollout. None
-    follows ``apply_to``."""
-
     skip_stop_conditions: list[str] = Field(default_factory=list)
     """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the penalty, so it keeps its reward as
     is, for example a stop the env gives a fixed reward (``scoring.skip``). Empty by default: a rollout that hits a

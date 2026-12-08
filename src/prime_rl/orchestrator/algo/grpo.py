@@ -147,11 +147,6 @@ class GRPOAlgorithm(Algorithm):
             else:
                 tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
                 cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
-            charged = torch.tensor(
-                [trace.stop_condition not in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
-            )
-            solved = charged & (rewards >= 1.0)
-            cost = cost.masked_fill(~(solved if length_penalty.apply_to == "solved" else charged), 0.0)
             if length_penalty.penalty_weight > 0:
                 breaks = torch.tensor(
                     [
@@ -162,10 +157,13 @@ class GRPOAlgorithm(Algorithm):
                 )
                 if length_penalty.max_penalty is not None:
                     breaks = breaks.clamp(max=length_penalty.max_penalty)
-                breaks_apply_to = length_penalty.penalty_apply_to or length_penalty.apply_to
-                breaks = breaks.masked_fill(~(solved if breaks_apply_to == "solved" else charged), 0.0)
                 cost = cost + length_penalty.penalty_weight * breaks
-            penalty = cost.clamp(0, 1)
+            charged = torch.tensor(
+                [trace.stop_condition not in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
+            )
+            if length_penalty.apply_to == "solved":
+                charged &= rewards >= 1.0
+            penalty = cost.clamp(0, 1).masked_fill(~charged, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         else:
             subagent_weight = (
