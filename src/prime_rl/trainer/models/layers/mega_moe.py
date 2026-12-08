@@ -91,6 +91,26 @@ def default_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
     check_nccl_max_ctas(num_reserved_sms, num_concurrent)
 
 
+NCCL_SYSTEM_CONF_FILE = "/etc/nccl.conf"
+
+
+def nccl_setting(name: str) -> str | None:
+    """``name`` as NCCL reads it: from the environment, else from ``NCCL_CONF_FILE`` (``~/.nccl.conf`` if that is
+    unset), else from ``/etc/nccl.conf``. The files hold ``NAME=VALUE`` lines and ``#`` comments."""
+    if (value := os.environ.get(name)) is not None:
+        return value
+    user_file = os.environ.get("NCCL_CONF_FILE") or os.path.expanduser("~/.nccl.conf")
+    for path in (user_file, NCCL_SYSTEM_CONF_FILE):
+        if not os.path.isfile(path):
+            continue
+        with open(path) as file:
+            for line in file:
+                key, separator, value = line.strip().partition("=")
+                if separator and not key.startswith("#") and key.strip() == name:
+                    return value.strip()
+    return None
+
+
 def check_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
     """Raise unless ``num_concurrent`` NCCL kernels of ``NCCL_MAX_CTAS`` CTAs fit in the reserved SMs and no NCCL
     minimum (``NCCL_MIN_CTAS``, ``NCCL_MIN_NCHANNELS``) is above ``NCCL_MAX_CTAS``."""
@@ -104,7 +124,7 @@ def check_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
         )
     # NCCL's minimum channel count wins over NCCL_MAX_CTAS
     for name in ("NCCL_MIN_CTAS", "NCCL_MIN_NCHANNELS"):
-        value = os.environ.get(name)
+        value = nccl_setting(name)
         if value is not None and (not value.isdigit() or int(value) > int(nccl_max_ctas)):
             raise ValueError(
                 f"`{name}={value}` makes NCCL kernels launch more than `NCCL_MAX_CTAS={nccl_max_ctas}` CTAs, so they "
