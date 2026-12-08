@@ -80,14 +80,14 @@ def _hide(path: Path) -> None:
     Path.is_dir = lambda self, *args, **kwargs: self != path and is_dir(self, *args, **kwargs)
 
 
-def _start_rank(rank: int, tmp_dir: str, node_1_sees_config: bool) -> None:
+def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None) -> None:
     os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1")
     dist.init_process_group("gloo", init_method=f"file://{tmp_dir}/rendezvous", rank=rank, world_size=2)
     source, ckpt_dir = Path(tmp_dir) / "source" / "step_7", Path(tmp_dir) / "run" / "checkpoints"
     if rank == 1:
         _hide(source / "trainer")
-        if not node_1_sees_config:
-            _hide(get_step_path(ckpt_dir, 5) / "config.json")
+        if unseen_by_node_1 is not None:
+            _hide(Path(tmp_dir) / unseen_by_node_1)
     model, tokenizer = TrainerModelConfig(name=str(source)), TokenizerConfig(name=str(source))
     try:
         init_ckpt = prepare_init_checkpoint(model, tokenizer)
@@ -103,8 +103,8 @@ def _start_rank(rank: int, tmp_dir: str, node_1_sees_config: bool) -> None:
     (Path(tmp_dir) / f"rank_{rank}.json").write_text(json.dumps(result))
 
 
-def _run_on_two_nodes(tmp_path: Path, node_1_sees_config: bool) -> list[dict]:
-    context = mp.spawn(_start_rank, args=(str(tmp_path), node_1_sees_config), nprocs=2, join=False)
+def _run_on_two_nodes(tmp_path: Path, unseen_by_node_1: str | None) -> list[dict]:
+    context = mp.spawn(_start_rank, args=(str(tmp_path), unseen_by_node_1), nprocs=2, join=False)
     deadline = time.monotonic() + 120
     while not context.join(timeout=1):
         if time.monotonic() > deadline:
@@ -118,6 +118,7 @@ def _run_on_two_nodes(tmp_path: Path, node_1_sees_config: bool) -> list[dict]:
 def run_from_checkpoint(tmp_path: Path) -> tuple[Path, Path]:
     source, step_dir = tmp_path / "source" / "step_7", get_step_path(tmp_path / "run" / "checkpoints", 5)
     (source / "trainer").mkdir(parents=True)
+    Qwen3Config().save_pretrained(source)
     Qwen3Config().save_pretrained(step_dir)
     return source, step_dir
 
@@ -125,11 +126,12 @@ def run_from_checkpoint(tmp_path: Path) -> tuple[Path, Path]:
 def test_every_rank_starts_from_what_rank_0_sees(tmp_path, run_from_checkpoint):
     source, step_dir = run_from_checkpoint
     expected = {"init_ckpt": str(source / "trainer"), "step": 5, "model": str(step_dir), "tokenizer": str(step_dir)}
-    assert _run_on_two_nodes(tmp_path, node_1_sees_config=True) == [expected] * 2
+    assert _run_on_two_nodes(tmp_path, unseen_by_node_1=None) == [expected] * 2
 
 
-def test_every_rank_fails_when_a_node_cannot_see_the_resumed_model_files(tmp_path, run_from_checkpoint):
-    config_json = run_from_checkpoint[1] / "config.json"
-    rank_0, rank_1 = _run_on_two_nodes(tmp_path, node_1_sees_config=False)
+@pytest.mark.parametrize("unseen", ["source/step_7/config.json", "run/checkpoints/step_5/config.json"])
+def test_every_rank_fails_when_a_node_cannot_see_a_config_json(tmp_path, run_from_checkpoint, unseen):
+    config_json = tmp_path / unseen
+    rank_0, rank_1 = _run_on_two_nodes(tmp_path, unseen_by_node_1=unseen)
     assert rank_0 == {"error": f"RuntimeError: A local rank 0 failed while checking for {config_json}; see its logs"}
     assert rank_1["error"].startswith(f"FileNotFoundError: Rank 0 sees {config_json}, but this node does not")
