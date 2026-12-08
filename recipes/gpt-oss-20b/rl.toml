@@ -18,6 +18,10 @@ name = "unsloth/gpt-oss-20b-BF16"
 type = "adamw"
 lr = 3e-5
 
+[orchestrator.renderer]
+name = "gpt-oss"
+
 [inference.vllm]
 max_model_len = 65536
 enable_prefix_caching = true
+tool_call_parser = "openai"
