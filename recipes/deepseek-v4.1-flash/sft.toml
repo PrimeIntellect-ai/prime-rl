@@ -19,9 +19,9 @@ name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
 freeze_engram_tables = true
 
 [optim]
-# Muon sweep winner on real 131k SFT traces (TODO: finalize 3e-6 vs 5e-6 after ongoing sweep).
+# Muon sweep winner on real 131k SFT traces (0.5885 best val @ step 90, 0 NaNs).
 type = "muon"
-lr = 3e-6
+lr = 5e-6
 weight_decay = 0.0
 
 [data]
