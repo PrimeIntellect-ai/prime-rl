@@ -347,6 +347,21 @@ def test_budget_penalty_charges_budget_share_and_rule_breaks():
     failed = [_make_episode(0.0, 99), _make_episode(0.0, 399)]
     assert _grpo(failed, length_penalty=cfg) == pytest.approx([0.0, 0.0], abs=1e-6)
 
+    # penalty_apply_to = "all" keeps the rule-break charge on failures while only successes pay for length
+    split = BudgetLengthPenaltyConfig(
+        budget=budget,
+        alpha=1.5,
+        weight=0.5,
+        penalty_metrics=["breaks"],
+        penalty_weight=0.04,
+        max_penalty=10,
+        apply_to="solved",
+        penalty_apply_to="all",
+    )
+    breaks_cost = [0.04 * min(10.0, b) for b in [0.0, 3.0, 30.0, 0.0]]
+    split_cost = [c * on + b for c, on, b in zip(length, [1, 1, 0, 0], breaks_cost)]
+    assert _grpo(group(), length_penalty=split) == pytest.approx(expected([True] * 4, split_cost), abs=1e-6)
+
     # per_agent charges a single-agent rollout its whole length, as without it
     per_agent = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5, per_agent=True)
     assert _grpo(group(), length_penalty=per_agent) == pytest.approx(expected([True] * 4, length), abs=1e-6)
