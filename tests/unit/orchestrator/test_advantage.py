@@ -634,3 +634,18 @@ def test_assign_advantage_zeros_non_trainable():
     [trace] = received(_build_episode(0.0, sampled_lengths=[1], obs_lengths=[1])).traces
     assign_advantage(trace, 0.7)
     assert train_trace(trace)[0].advantages == pytest.approx([0.0, 0.7, 0.0])
+
+
+def test_grpo_scores_each_group_relative_to_its_own_size():
+    """A 2x group (one success in 4) gets its own baseline and rl weights summing to 1, like a 2-rollout group."""
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
+    small = [received(episode) for episode in _make_group(rewards=[1.0, 0.0], completion_lengths=[10, 30])]
+    large = [received(episode) for episode in _make_group(rewards=[1.0, 0.0, 0.0, 0.0], completion_lengths=[10] * 4)]
+    for group in (small, large):
+        asyncio.run(algo.score_group(group))
+    assert [_scalar(episode) for episode in small] == pytest.approx([0.5, -0.5])
+    assert [_scalar(episode) for episode in large] == pytest.approx([0.75, -0.25, -0.25, -0.25])
+    for group, tokens in ((small, 40), (large, 40)):
+        weights = [w for episode in group for sample in train_trace(episode.traces[0]) for w in sample.rl_weights]
+        assert sum(weights) == pytest.approx(1.0)
+        assert max(weights) == pytest.approx(1.0 / tokens)

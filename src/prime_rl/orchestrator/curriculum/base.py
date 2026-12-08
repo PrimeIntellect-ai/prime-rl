@@ -9,6 +9,7 @@ import verifiers.v1 as vf
 
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.curriculum.gates import AdmissionGate
+from prime_rl.orchestrator.curriculum.hard_tasks import HardTaskGroupSize
 from prime_rl.orchestrator.curriculum.samplers import TaskSampler
 from prime_rl.utils.logger import get_logger
 
@@ -54,8 +55,15 @@ class Curriculum:
                 raise TypeError(f"Unsupported admission gate config: {type(gate_config).__name__}")
             self.gates[name] = gate
 
-    def on_result(self, group: list[EpisodeHead]) -> bool:
-        """Observe every result and admit trainable groups that pass every gate."""
+        self.hard_tasks = HardTaskGroupSize(config.hard_tasks) if config.hard_tasks is not None else None
+
+    def group_size(self, task: vf.Task, base: int) -> int:
+        """Rollouts to draw for a fresh group of ``task``, given the source's group size."""
+        return base if self.hard_tasks is None else self.hard_tasks.group_size(task.key, base)
+
+    def on_result(self, group: list[EpisodeHead], large: bool = False) -> bool:
+        """Observe every result and admit trainable groups that pass every gate. ``large``
+        tells whether the group was drawn at the hard-task group size."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         task_keys = {episode.task.key for episode in group}
@@ -64,6 +72,8 @@ class Curriculum:
         if len(task_keys) != 1:
             raise ValueError(f"A finalized group contains multiple task keys: {task_keys}")
         self.sampler.observe(group)
+        if self.hard_tasks is not None:
+            self.hard_tasks.observe(group, large)
         decisions: list[bool] = []
         for name, gate in self.gates.items():
             decision = gate.admit(group)
@@ -73,11 +83,14 @@ class Curriculum:
         return all(decisions) and any(iter_trainable_traces(group))
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        state = {
             "sampler_type": self.sampler_type,
             "sampler": self.sampler.state_dict(),
             "gates": {name: gate.state_dict() for name, gate in self.gates.items()},
         }
+        if self.hard_tasks is not None:
+            state["hard_tasks"] = self.hard_tasks.state_dict()
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore the sampler unless its type changed, and each gate by name. A new
@@ -101,9 +114,16 @@ class Curriculum:
             get_logger().info(
                 f"Dropped the checkpointed state of admission gate {name!r}, which is no longer configured"
             )
+        if self.hard_tasks is not None:
+            if "hard_tasks" in state_dict:
+                self.hard_tasks.load_state_dict(state_dict["hard_tasks"])
+            else:
+                get_logger().info("Hard-task history is not in the checkpoint, so it starts fresh")
 
     def metrics(self) -> dict[str, float]:
         metrics = {f"sampler/{name}": float(value) for name, value in self.sampler.metrics().items()}
         for gate_name, gate in self.gates.items():
             metrics |= {f"gate/{gate_name}/{name}": float(value) for name, value in gate.metrics().items()}
+        if self.hard_tasks is not None:
+            metrics |= {f"hard_tasks/{name}": value for name, value in self.hard_tasks.metrics().items()}
         return metrics

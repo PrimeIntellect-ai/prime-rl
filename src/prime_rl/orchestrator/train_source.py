@@ -15,7 +15,7 @@ from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.types import TaskRequest
-from prime_rl.orchestrator.utils import episode_env_name
+from prime_rl.orchestrator.utils import episode_env_name, episode_group_id
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ class TrainSource(Reconfigurable):
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
-            group_size = self.envs_by_name[env_name].config.group_size
+            group_size = self.curricula[env_name].group_size(task, self.envs_by_name[env_name].config.group_size)
         group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
         return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
@@ -94,7 +94,10 @@ class TrainSource(Reconfigurable):
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         env_name = episode_env_name(group[0])
-        admitted = self.curricula[env_name].on_result(group)
+        # Drawn larger than the source's group size, i.e. at the hard-task size.
+        size = self.group_size(episode_group_id(group[0]))
+        large = size is not None and size > self.envs_by_name[env_name].config.group_size
+        admitted = self.curricula[env_name].on_result(group, large)
         if not isinstance(admitted, bool):
             raise TypeError(f"Curriculum.on_result() must return bool, got {type(admitted).__name__}")
         if admitted:
