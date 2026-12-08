@@ -12,6 +12,7 @@ from prime_rl.configs.blocks.ckpt import RemoteCheckpointConfig, ResumeConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.entrypoints.rl import resolve_remote_rl_resume
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
+from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.trainer.utils import get_dcp_group
 
@@ -212,3 +213,34 @@ def test_resumes_from_external_remote_dir_streams_without_local_staging(
         torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), resumed_model.state_dict().values())
     )
     assert not (tmp_path / "child" / "checkpoints" / "resumed_from").exists()
+
+
+@pytest.mark.parametrize("url", ["s3://bucket/run/step_3/trainer", "s3://bucket/run/step_3"])
+def test_init_weights_from_remote_step_streams_only_model_shards(
+    tmp_path: Path,
+    config: TrainerCheckpointConfig,
+    remote_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    import prime_rl.trainer.ckpt as ckpt
+
+    parent_model, parent_optimizer = make_trained(seed=0)
+    save(make_manager(tmp_path / "parent", config), 3)
+    monkeypatch.setattr(ckpt, "from_url", {"s3://bucket/run": LocalStore(remote_dir)}.__getitem__)
+    read_fqns: list[str] = []
+    read_data = StreamingObjectStoreReader.read_data
+
+    def spy_read_data(self, plan, planner):
+        read_fqns.extend(item.dest_index.fqn for item in plan.items)
+        return read_data(self, plan, planner)
+
+    monkeypatch.setattr(StreamingObjectStoreReader, "read_data", spy_read_data)
+    model, optimizer = make_trained(seed=1)
+    manager = make_manager(tmp_path / "fresh", TrainerCheckpointConfig())
+
+    manager.load_weights(url, model, [optimizer])
+
+    assert all(torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), model.state_dict().values()))
+    assert read_fqns and all(fqn.startswith("app.model.") for fqn in read_fqns)
+    assert not [path for path in tmp_path.joinpath("fresh").rglob("*") if path.is_file()]
