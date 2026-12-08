@@ -1,10 +1,17 @@
-# SFT for DeepSeek-V4.1-Flash at 256k context. Model settings only: compose it with a compute
+# SFT for DeepSeek-V4.1-Flash at 131k context. Model settings only: compose it with a compute
 # overlay from `gpu/sft/` and a data config from `recipes/data/sft/`:
 #
 #   uv run sft @ recipes/deepseek-v4.1-flash/sft.toml @ recipes/deepseek-v4.1-flash/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 #
 # The trainer loads a PrimeRL-format copy of PrimeIntellect/DeepSeek-V4.1-Flash-bf16, written once by
 # `uv run python tools/convert_deepseek_v41_to_prime.py`: point `--model.name` at that copy.
+#
+# Note: `recipes/data/sft/math.toml` overrides `[optim].lr` to `1e-5` and `[scheduler]` to linear;
+# pass `--optim.lr` and a cosine scheduler for full runs (on our Muon sweep, `>= 3e-5` diverged and
+# `1e-5` bounced on validation, while `3e-6`–`5e-6` converged cleanly with zero NaNs).
+#
+# A checkpoint (fp32 master weights plus Muon/AdamW state) is ~8 TiB; set `[ckpt] keep_last = 1` and
+# point `ckpt.output_dir` at a volume that can hold it.
 
 [model]
 name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
@@ -12,11 +19,13 @@ name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
 freeze_engram_tables = true
 
 [optim]
-type = "sign_sgd"
-weight_decay = 0.01
+# Muon sweep winner on real 131k SFT traces (TODO: finalize 3e-6 vs 5e-6 after ongoing sweep).
+type = "muon"
+lr = 3e-6
+weight_decay = 0.0
 
 [data]
-seq_len = 262144
+seq_len = 131072
 
 # The bf16 re-export is not in the renderer map; same renderer as rl.toml.
 [renderer]
