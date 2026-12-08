@@ -1,0 +1,11 @@
+# H100 80GB overlay for sft.toml: single-node 1 GPU with LoRA.
+#
+#   uv run sft @ recipes/gpt-oss-20b/sft.toml @ recipes/gpt-oss-20b/gpu/sft/h100.toml @ recipes/data/sft/math.toml
+
+[data]
+batch_size = 4
+micro_batch_size = 1
+
+[deployment]
+type = "single_node"
+num_train_gpus = 1

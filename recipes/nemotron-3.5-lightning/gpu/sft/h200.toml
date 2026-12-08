@@ -1,0 +1,15 @@
+# H200 overlay for sft.toml: 1 trainer node (cp 8, ep 8).
+#
+#   uv run sft @ recipes/nemotron-3.5-lightning/sft.toml @ recipes/nemotron-3.5-lightning/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+cp = 8
+ep = 8
+
+[data]
+batch_size = 2
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1

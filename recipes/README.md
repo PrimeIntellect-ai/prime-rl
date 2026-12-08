@@ -96,6 +96,12 @@ Representative completed or long-running production runs on Model Factory / Prim
 | `inkling-2-small` | `i3_math` RL | H200 | 20/20 | [p8vn4zz36rj7rvtzibeaark4](https://app.primeintellect.ai/dashboard/training/p8vn4zz36rj7rvtzibeaark4/overview) |
 | `deepseek-v4-flash-0731` | `terminal-lego` / `swelego` | H200 | 5/5 | [eahecw26wsk088d6oahw7fv0](https://app.primeintellect.ai/dashboard/training/eahecw26wsk088d6oahw7fv0/overview) |
 | `minimax-m2.5` | `math` SFT | H100 (On-Demand) | 5/5 | [hvrwo3yn9d93l5pm7i4xzbv1](https://app.primeintellect.ai/dashboard/training/hvrwo3yn9d93l5pm7i4xzbv1/overview) |
+| `nemotron-3.5-lightning` | `koa-lightning` / `tmax` RL | Dedicated (16–64 GPUs) | 200/200 | [l6ncanfox32yv2eqwiz2zjvn](https://app.primeintellect.ai/dashboard/training/l6ncanfox32yv2eqwiz2zjvn/overview) |
+| `qwen3.5-9b` | Robotics RL & SFT | H100 (On-Demand) | 100/100 | [eovefpbh6f1wuqz6j9bxpi1i](https://app.primeintellect.ai/dashboard/training/eovefpbh6f1wuqz6j9bxpi1i/overview) |
+| `qwen3.5-4b` | `swesmith-py-train` RL | Dedicated (2 GPUs) | 60/60 | [d6lk1rr84hw76a74tg0u78bz](https://app.primeintellect.ai/dashboard/training/d6lk1rr84hw76a74tg0u78bz/overview) |
+| `qwen3.5-2b` | `procworld-train` RL | Dedicated (2 GPUs) | 40/40 | [bpo416cfsurx79owok91nxhi](https://app.primeintellect.ai/dashboard/training/bpo416cfsurx79owok91nxhi/overview) |
+| `qwen3.5-0.8b` | `gsm8k` RL | H100 (On-Demand, 2 GPUs) | 10/10 | [pz0fw691nk0ykhojnybpqh25](https://app.primeintellect.ai/dashboard/training/pz0fw691nk0ykhojnybpqh25/overview) |
+| `gpt-oss-20b` | `point` RL (LoRA) | Dedicated (2 GPUs) | 100/100 | [yflzxj2r1ktskka5cfxbfvt4](https://app.primeintellect.ai/dashboard/training/yflzxj2r1ktskka5cfxbfvt4/overview) |
 
 ## Coverage
 
@@ -108,13 +114,19 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `gpt-oss-20b` | [✓](gpt-oss-20b/gpu/sft/h100.toml) |  |  |  | [✓](gpt-oss-20b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-lightning` | [✓](nemotron-3.5-lightning/gpu/sft/h100.toml) | [✓](nemotron-3.5-lightning/gpu/sft/h200.toml) |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h100.toml) | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `qwen3.5-0.8b` | [✓](qwen3.5-0.8b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-0.8b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-2b` | [✓](qwen3.5-2b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-2b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-4b` | [✓](qwen3.5-4b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-4b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-9b` | [✓](qwen3.5-9b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-9b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
