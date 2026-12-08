@@ -671,11 +671,11 @@ def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str
     group = get_dcp_group()
     data: bytes | None = None
     master_error: BaseException | None = None
-    status: dict[str, Any] = {"error": None, "found": False}
+    status: dict[str, Any] = {"error": None, "size": None}
     if get_world().is_master:
         try:
             data = fn()
-            status["found"] = data is not None
+            status["size"] = None if data is None else len(data)
         except BaseException as err:
             master_error = err
             status["error"] = f"{type(err).__name__}: {err}"
@@ -684,8 +684,13 @@ def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str
         raise master_error
     if status["error"] is not None:
         raise RuntimeError(f"Rank 0 failed while {error_context}: {status['error']}")
-    if not status["found"]:
+    if status["size"] is None:
         return None
+    if status["size"] > MAX_BROADCAST_FILE_BYTES:
+        raise ValueError(
+            f"Rank 0 read {status['size']} bytes while {error_context}, more than the {MAX_BROADCAST_FILE_BYTES} "
+            "bytes a broadcast takes"
+        )
     return broadcast_bytes(data, group=group, max_bytes=MAX_BROADCAST_FILE_BYTES)
 
 
