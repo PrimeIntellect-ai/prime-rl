@@ -399,7 +399,7 @@ type = "disaggregated"
 "VLLM_DEEP_GEMM_WARMUP" = "skip"
 ```
 
-These are role-specific and layer on top of [`env_vars`](configuration.md#environment-variables) shared by all inference processes regardless of role.
+These are role-specific and layer on top of [`env_vars`](configuration.md#environment-variables) shared by all inference processes regardless of role. Both roles default to `VLLM_SSM_CONV_STATE_LAYOUT=DS`, the only conv-state layout NIXL can transfer for hybrid models with Mamba/GDN layers (e.g. Qwen3.5/3.6); models without such layers ignore it.
 
 ### Other vLLM features
 The `[inference.vllm]` section is a pass-through: every key is forwarded to the vLLM server under vLLM's own argument name, whether prime-rl types it or not. Anything `vllm serve` accepts can be set here.
