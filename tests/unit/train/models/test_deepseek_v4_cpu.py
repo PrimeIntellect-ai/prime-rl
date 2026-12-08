@@ -1,7 +1,7 @@
 import torch
 
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
+from prime_rl.trainer.models.dequantize import dequantize_weight
 
 
 def test_deepseek_v4_config_translates_legacy_compress_ratios():

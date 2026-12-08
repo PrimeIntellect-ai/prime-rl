@@ -18,6 +18,7 @@ from transformers import PretrainedConfig, PreTrainedTokenizerFast
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import get_model
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.layers.ngram import LAYOUT_BUFFERS
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextForCausalLM, Qwen3_8FlashNextTextConfig
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -128,7 +129,9 @@ def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatc
             for buffer in LAYOUT_BUFFERS:
                 original[f"{hf_prefix}.{buffer}"] = original.pop(f"{runtime_prefix}.{buffer}")
 
-    state = model.convert_to_prime({name: tensor.clone() for name, tensor in original.items()})
+    state = apply_hf_to_prime(
+        {name: tensor.clone() for name, tensor in original.items()}, model.conversion_chain(model.config)
+    )
     assert all(tensor.dtype == torch.float32 for tensor in state.values() if tensor.is_floating_point())
     stored_table_chunks = save_checkpoint(tmp_path, state, row_chunks=3)
     table_reads = []
