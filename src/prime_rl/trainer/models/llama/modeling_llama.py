@@ -100,16 +100,6 @@ class LlamaPreTrainedModel(PreTrainedModelPrimeRL):
         # auto-conversion path in load_dcp_from_hf and lets DCP load directly.
         return False
 
-    @classmethod
-    def convert_to_hf(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Convert state dict from PrimeRL training format to HuggingFace format in-place."""
-        return state_dict
-
-    @classmethod
-    def convert_layer_to_hf(cls, state_dict: dict[str, Tensor], layer_idx: int) -> dict[str, Tensor]:
-        """Convert a single layer's state dict from PrimeRL format to HuggingFace format in-place."""
-        return state_dict
-
 
 class LlamaModel(LlamaPreTrainedModel):
     def __init__(self, config: LlamaConfig):
