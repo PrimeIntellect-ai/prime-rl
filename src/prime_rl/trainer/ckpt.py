@@ -1247,6 +1247,7 @@ def prepare_resumed_model_files(
     """List the remote store once on rank 0, broadcast the resolved resume step and remote summary to all ranks,
     and fetch remote ``ModelFiles`` (``config.json``, tokenizer) on every node before ``use_resumed_model_files``."""
     from prime_rl.trainer.model import use_resumed_model_files
+    from prime_rl.transports.weights.base import marker_exists
 
     world = get_world()
     remote_dir = ckpt_config.remote.dir if ckpt_config is not None and ckpt_config.remote is not None else None
@@ -1302,7 +1303,7 @@ def prepare_resumed_model_files(
                 error_context=f"pulling the model files of {step_dir}",
             )
         config_json = step_dir / "config.json"
-        if master_value(config_json.exists, error_context=f"checking for {config_json}"):
+        if master_value(lambda: marker_exists(config_json), error_context=f"checking for {config_json}"):
             run_on_local_master(lambda: _check_node_sees(config_json), error_context=f"checking for {config_json}")
             use_resumed_model_files(model, tokenizer, step_dir)
     return checkpoint_step, step_dir, remote_steps
@@ -1329,7 +1330,9 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
 
 def _check_node_sees(path: Path) -> None:
     """Fail unless this node sees ``path``, which rank 0 sees."""
-    if not path.exists():
+    from prime_rl.transports.weights.base import marker_exists
+
+    if not marker_exists(path):
         raise FileNotFoundError(
             f"Rank 0 sees {path}, but this node does not: its mount of the checkpoint directory is broken, or the "
             "directory is not shared across nodes (then set ckpt.remote.dir to resume through an object store)"
