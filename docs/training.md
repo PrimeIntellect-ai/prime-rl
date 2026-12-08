@@ -742,6 +742,8 @@ uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10
 uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10 --workers 4
 ```
 
+A model or tokenizer with custom code (`auto_map` in its config) exports only with `--trust-remote-code`: the export tools ignore the run config's `trust_remote_code`, so an export runs no code from the checkpoint unless asked.
+
 N-gram tables are read one stored DCP chunk at a time (one per training rank) and written as their HF table shards. `--workers` bounds how many decoder layers or tables are in flight; peak host memory is each in-flight decoder layer with its conversion buffers, plus, for each in-flight table, about twice its largest DCP storage chunk in the stored dtype (PyTorch holds the raw bytes while decoding a chunk).
 
 The export is staged in a hidden directory next to the output directory and renamed into place when complete, so the output's parent must be writable, a mount point cannot itself be the output directory, and replacing an existing export needs disk for both until the old one is removed. A failed or interrupted publish restores the previous export. An existing non-empty directory other than the default export dir is only replaced with `--overwrite`.

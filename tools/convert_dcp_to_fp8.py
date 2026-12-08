@@ -26,12 +26,13 @@ def convert(
     workers: int = 1,
     device: str = "cpu",
     overwrite: bool = False,
+    trust_remote_code: bool = False,
 ) -> Path:
     """Stream weights on CPU and quantize them on the selected device."""
     logger = get_logger()
     if block_size <= 0:
         raise ValueError("block_size must be positive")
-    checkpoint = open_checkpoint(ckpt_dir)
+    checkpoint = open_checkpoint(ckpt_dir, trust_remote_code=trust_remote_code)
     if isinstance(checkpoint.model, DeepseekV41ForCausalLM):
         raise ValueError("FP8 export is not supported for DeepSeek-V4.1; use convert_dcp_to_bf16.py with --source")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
@@ -77,6 +78,11 @@ def main() -> None:
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing non-default output_dir and everything in it"
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run custom code that the model or tokenizer names (default: off, whatever the run config sets)",
+    )
     args = parser.parse_args()
     setup_logger("info")
     convert(
@@ -86,6 +92,7 @@ def main() -> None:
         workers=args.workers,
         device=args.device,
         overwrite=args.overwrite,
+        trust_remote_code=args.trust_remote_code,
     )
 
 
