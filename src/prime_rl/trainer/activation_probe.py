@@ -5,11 +5,14 @@ with
 - ``layers``: indices into HF ``output_hidden_states``, so a probe fit on ``hidden_states[k]`` reads ``layers=[k]``:
   ``0`` is the embeddings, ``k`` the residual stream at the end of decoder layer ``k - 1``, and the number of layers
   (or ``-1``) the final, normed state the LM head reads.
-- ``forward(*hiddens, mask)``: called once per training sample (one packed sequence: a rollout branch, possibly
-  several turns) with one fp32 ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after the model
-  read token t) and the sample's bool ``[seq_len]`` loss mask (the model-written tokens it trains on). It may mix
-  tokens and layers freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]`` (one per token). Samples
-  without masked-in tokens are skipped.
+- ``forward(*hiddens, mask, tokens, turns)``: called once per training sample (one packed sequence: a rollout branch,
+  possibly several turns) with one fp32 ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after
+  the model read token t) and, by keyword, the sample's bool ``[seq_len]`` loss mask (the model-written tokens it
+  trains on). If ``forward`` takes them (or ``**kwargs``), it also gets the sample's token ids ``tokens`` and
+  ``turns``, the int ``[seq_len]`` turn index of each token: turn t runs from the token after the model's reply t - 1
+  through the end of its reply t (the user or tool messages, then the reply), and context after the last reply opens
+  the next index. It may mix tokens and layers freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]``
+  (one per token). Samples without masked-in tokens are skipped.
 - ``names`` (optional): one distinct metric name per output.
 
 The probe's metrics are ``activation_probe/<probe>`` for a single unnamed output, ``activation_probe/<probe>/<k>`` for
@@ -23,6 +26,7 @@ through the backward. Under CP each rank gathers them for the whole micro batch.
 so FSDP, the optimizer and checkpoints never see them, and training is unchanged.
 """
 
+import inspect
 from itertools import accumulate
 
 import torch
@@ -52,10 +56,17 @@ def read_around(module: nn.Module, before=None, after=None) -> None:
     module._compiled_call_impl = call_and_read
 
 
-def score_probe(name, probe, names, sequences, masks, scored, mask, env_ids, starts):
+def turn_ids(written: torch.Tensor) -> torch.Tensor:
+    """Each token's turn: turn t ends with the last token of the model's reply t."""
+    ends = written & ~torch.cat([written[1:], written.new_zeros(1)])
+    return ends.cumsum(0) - ends.long()
+
+
+def score_probe(name, probe, names, sequences, contexts, scored, mask, env_ids, starts):
     """Run one probe on the micro batch's sequences and return its ``{key: (values, mask, env_ids)}``."""
     outputs = [
-        probe(*(h.float() for h in seq), mask=m).float() if s else None for seq, m, s in zip(sequences, masks, scored)
+        probe(*(h.float() for h in seq), **context).float() if s else None
+        for seq, context, s in zip(sequences, contexts, scored)
     ]
     first = next(o for o in outputs if o is not None)
     per_sequence = first.ndim < 2
@@ -63,12 +74,13 @@ def score_probe(name, probe, names, sequences, masks, scored, mask, env_ids, sta
     if names and (len(names) != num_outputs or len(set(names)) != num_outputs):
         raise ValueError(f"Activation probe {name}'s names {names} do not name its {num_outputs} distinct outputs")
     values = []
-    for output, m in zip(outputs, masks):
+    for output, context in zip(outputs, contexts):
+        seq_len = len(context["mask"])
         if output is None:
-            output = torch.zeros(1 if per_sequence else len(m), num_outputs, device=mask.device)
+            output = torch.zeros(1 if per_sequence else seq_len, num_outputs, device=mask.device)
         elif per_sequence and output.ndim < 2:
             output = output.reshape(1, -1)
-        if output.shape != ((1, num_outputs) if per_sequence else (len(m), num_outputs)):
+        if output.shape != ((1, num_outputs) if per_sequence else (seq_len, num_outputs)):
             raise ValueError(f"Activation probe {name} returned {tuple(output.shape)}, not [K] or [seq_len, K]")
         values.append(output)
     values = torch.cat(values)
@@ -102,7 +114,10 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
             raise ValueError(
                 f"Activation probe {name!r} and its output names {names} must be non-empty and without '/'"
             )
-        probes.append((name, probe, taps, names))
+        parameters = inspect.signature(probe.forward).parameters
+        takes_all = any(p.kind == p.VAR_KEYWORD for p in parameters.values())
+        wants = {"mask"} | {k for k in ("tokens", "turns") if takes_all or k in parameters}
+        probes.append((name, probe, taps, names, wants))
     if len({p[0] for p in probes}) != len(probes):
         raise ValueError(f"Activation probe names {[p[0] for p in probes]} collide; set `name` on the entries")
     hiddens = {}
@@ -119,7 +134,7 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
 
     # The LM head's input without a logit scale folded into the final norm (muse_glimmer folds one)
     scale = getattr(getattr(language_model, "norm", None), "output_scale", 1.0)
-    for k in {k for _, _, taps, _ in probes for k in taps}:
+    for k in {k for _, _, taps, _, _ in probes for k in taps}:
         if k == 0:  # the embeddings: the first layer's input
             read_around(layers[0], before=lambda a, kw: read(0, a[0] if a else kw.get("hidden_states")))
         elif k == len(layers):  # the final, normed state: the LM head's input
@@ -128,10 +143,14 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
             read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
 
     @torch.no_grad()
-    def score(sequence_lengths, loss_mask, env_ids, padding: int = 0, cp_size: int = 1, cp_group=None):
-        """``loss_mask`` and ``env_ids`` cover the whole micro batch. Under CP the read rows are this rank's shard, so
-        the read hidden states are gathered first. The trailing ``padding`` rows (folded into the last sequence's
-        length) are never shown to the probes, and sequences without tokens to score are skipped."""
+    def score(
+        sequence_lengths, loss_mask, env_ids, padding=0, cp_size=1, cp_group=None, input_ids=None, staleness=None
+    ):
+        """``loss_mask``, ``env_ids``, ``input_ids`` and ``staleness`` cover the whole micro batch. Under CP the read
+        rows are this rank's shard, so the read hidden states are gathered first. The trailing ``padding`` rows (folded
+        into the last sequence's length) are never shown to the probes, and sequences without tokens to score are
+        skipped. A reply is a run of tokens the model sampled: ``staleness`` is -1 exactly on the tokens the policy did
+        not sample, and the loss mask covers the samples that carry none."""
         lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
         bounds = [0, *accumulate(lengths)]
         rows = {
@@ -144,10 +163,16 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
         if not any(scored):
             return {}
+        streams = {"mask": masks}
+        if input_ids is not None:
+            streams["tokens"] = input_ids.reshape(-1)[: bounds[-1]].to(mask.device).split(lengths)
+        written = mask if staleness is None else mask | (staleness.reshape(-1)[: bounds[-1]].to(mask.device) >= 0)
+        streams["turns"] = [turn_ids(w) for w in written.split(lengths)]
         stats = {}
-        for name, probe, taps, names in probes:
+        for name, probe, taps, names, wants in probes:
             sequences = zip(*(rows[k].split(lengths) for k in taps))
-            stats |= score_probe(name, probe, names, sequences, masks, scored, mask, env_ids, bounds[:-1])
+            contexts = [{key: streams[key][i] for key in wants} for i in range(len(lengths))]
+            stats |= score_probe(name, probe, names, sequences, contexts, scored, mask, env_ids, bounds[:-1])
         return stats
 
     return score

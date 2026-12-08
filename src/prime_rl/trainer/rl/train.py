@@ -657,10 +657,17 @@ def train(config: TrainerConfig):
 
             tensor_stats.add("entropy", out["entropy"], loss_mask, env_ids, env_names)
             if activation_probe is not None:
-                padding = micro_batch["padding"]
-                for key, stats in activation_probe(
-                    sequence_lengths, loss_mask, env_ids, padding, cp_size, cp_group
-                ).items():
+                probe_stats = activation_probe(
+                    sequence_lengths,
+                    loss_mask,
+                    env_ids,
+                    micro_batch["padding"],
+                    cp_size,
+                    cp_group,
+                    input_ids=micro_batch["input_ids"],
+                    staleness=micro_batch["staleness"],
+                )
+                for key, stats in probe_stats.items():
                     tensor_stats.add(key, *stats, env_names)
 
             # Mismatch KL is only meaningful where sampling logprobs exist —

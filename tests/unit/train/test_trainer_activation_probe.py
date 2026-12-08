@@ -71,6 +71,16 @@ class TokenProbe(nn.Module):
         return torch.stack([F.cosine_similarity(first, direction, dim=-1), (first - embeddings).norm(dim=-1)], dim=-1)
 
 
+class ContextProbe(nn.Module):
+    """Echoes each token's turn index and token id."""
+
+    layers = [1]
+    names = ["turn", "token"]
+
+    def forward(self, hidden, mask, tokens, turns):
+        return torch.stack([turns.float(), tokens.float()], dim=-1)
+
+
 class NormProbe(nn.Module):
     """One unnamed score per sequence: the mean norm of the written tokens' embeddings, under the probe's own name."""
 
@@ -151,6 +161,34 @@ def test_probe_scores_tokens_under_its_names(monkeypatch, layers):
         values, mask, env_ids = stats[f"activation_probe/TokenProbe/{name}"]
         torch.testing.assert_close(values[:7], torch.cat(expected)[:, k])
         assert values.shape == (n,) and torch.equal(mask, MASK[0, :n]) and torch.equal(env_ids, ENV_IDS[:n])
+
+
+@pytest.mark.parametrize("with_staleness", [True, False])
+@pytest.mark.parametrize("var_keyword", [False, True])
+def test_probe_gets_tokens_and_turns_if_it_takes_them(monkeypatch, with_staleness, var_keyword):
+    """A turn ends with the last token of a reply the model sampled. Staleness marks every sampled token, so a stale
+    reply that the loss mask drops still ends a turn; without staleness the loss mask stands in."""
+    if var_keyword:
+        monkeypatch.setattr(
+            ContextProbe,
+            "forward",
+            lambda self, hidden, **context: torch.stack([context["turns"].float(), context["tokens"].float()], dim=-1),
+        )
+    model = make_model()
+    score = setup_activation_probe(model, probes("ContextProbe"), device="cpu")
+    hidden_states(model, torch.randn(1, 8, H))
+    mask = torch.tensor([[False, True, True, False, False, False, False, False]])
+    staleness = torch.tensor([[-1, 0, 0, -1, -1, 2, 2, -1]], dtype=torch.int16)  # the second reply is stale
+    stats = score(
+        [8],
+        mask,
+        torch.zeros(8, dtype=torch.long),
+        input_ids=torch.arange(100, 108)[None],
+        staleness=staleness if with_staleness else None,
+    )
+    expected_turns = [0, 0, 0, 1, 1, 1, 1, 2] if with_staleness else [0, 0, 0, 1, 1, 1, 1, 1]
+    assert stats["activation_probe/ContextProbe/turn"][0].tolist() == expected_turns
+    assert stats["activation_probe/ContextProbe/token"][0].tolist() == list(range(100, 108))
 
 
 def test_several_probes_share_reads_and_get_distinct_names(monkeypatch):
