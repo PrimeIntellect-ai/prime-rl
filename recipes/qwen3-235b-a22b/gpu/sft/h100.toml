@@ -1,0 +1,19 @@
+# H100 80GB overlay for sft.toml: 4 trainer nodes, cp 8, ep 8, full offload (CPU AdamW) and default
+# activation offloading. Verified on 256k fake samples (balanced routing: 40.9-42.2 GiB peak
+# allocated, 45.7 GiB reserved, 3.08-3.20k tok/s, 96-100 per GPU, 24.8-25.8% MFU).
+#
+#   uv run sft @ recipes/qwen3-235b-a22b/sft.toml @ recipes/qwen3-235b-a22b/gpu/sft/h100.toml @ recipes/data/sft/math.toml
+
+[model]
+cp = 8
+ep = 8
+offload = "full"
+
+[data]
+# One 256k sample per data-parallel rank per step (32 GPUs / cp 8 = 4).
+batch_size = 4
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4

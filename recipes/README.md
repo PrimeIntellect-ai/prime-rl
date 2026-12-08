@@ -111,25 +111,25 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-4.5-air` | [✓](glm-4.5-air/gpu/sft/h100.toml) | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `inkling-2-small` | [✓](inkling-2-small/gpu/sft/h100.toml) | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `minimax-m2.5` | [✓](minimax-m2.5/gpu/sft/h100.toml) | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-lightning` |  |  |  |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `nemotron-3.5-super` | [✓](nemotron-3.5-super/gpu/sft/h100.toml) | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3-235b-a22b` | [✓](qwen3-235b-a22b/gpu/sft/h100.toml) |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
 | `qwen3.5-0.8b` |  |  |  |  | [✓](qwen3.5-0.8b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.5-2b` |  |  |  |  | [✓](qwen3.5-2b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.5-4b` |  |  |  |  | [✓](qwen3.5-4b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.5-9b` | [✓](qwen3.5-9b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-9b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-flash-next` | [✓](qwen3.8-flash-next/gpu/sft/h100.toml) | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
 GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16
 trainer, 16 inference), and `gpu/rl/h200_10nodes.toml` is the measured 10-node layout (6 trainer, 4
@@ -284,6 +284,21 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
+- H100 80GB SFT overlays verified at full context:
+  - `nemotron-3.5-super/gpu/sft/h100.toml`: 4 nodes (cp 8, ep 8), 256k fake (65.64 GiB allocated,
+    24.9-27.3k tok/s) and real `math.toml` (66.26 GiB allocated, 29.0-33.4k tok/s, 908-1,044/GPU).
+  - `minimax-m2.5/gpu/sft/h100.toml`: 4 nodes (cp 8, ep 8, full offload), 192k fake (37.1-43.9 GiB
+    allocated; 3 nodes host-RAM OOM) and real `math.toml` (43.8-49.1 GiB allocated, 23.6-29.9k tok/s,
+    737-935/GPU).
+  - `qwen3-235b-a22b/gpu/sft/h100.toml`: 4 nodes (cp 8, ep 8, full offload), 256k fake
+    (40.9-42.2 GiB allocated, 3.08-3.20k tok/s, 96-100/GPU, 24.8-25.8% MFU).
+  - `glm-4.5-air/gpu/sft/h100.toml`: 3 nodes (cp 8, ep 8, activation offloading capped at 1), 128k
+    fake (64.13 GiB allocated, 7.2-9.5k tok/s, 38.8% MFU).
+  - `qwen3.8-flash-next/gpu/sft/h100.toml`: 6 nodes (cp 8, ep 8), 256k fake (72.38 GiB allocated,
+    32.3-35.9k tok/s, 673-748/GPU).
+  - `inkling-2-small/gpu/sft/h100.toml`: 8 nodes (cp 16, ep 16, full offload, FP8 routed experts,
+    1024-token chunked fused lm_head), 256k fake (59.44 GiB allocated, 14.1-15.2k tok/s,
+    220-238/GPU; cp 8, ep 8 OOMs on 80 GB).
 
 ## Fit a trainer
 
