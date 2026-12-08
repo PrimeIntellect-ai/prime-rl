@@ -660,6 +660,10 @@ def test_moe_compute_apply_to_cli(selection, selected):
             {"ep": 8, "moe": {"dispatch": {"type": "mega_moe", "precision": "fp8", "llep": {}}}},
             "llep requires",
         ),
+        (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "fused": True}}},
+            'fused requires token_copies = "per_rank"',
+        ),
     ],
 )
 def test_invalid_moe_runtime_configs_fail(model, message):

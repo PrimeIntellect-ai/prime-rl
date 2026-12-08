@@ -135,7 +135,9 @@ score functions, normalization and routing weights remain FP32.
 
 For models that weight expert outputs after expert computation, local and Torch EP dispatch multiply
 by FP32 routing weights and sum the contributions in FP32, then cast once to the expert output dtype.
-This also covers MXFP8 expert compute with Torch dispatch. With DeepEP, each rank sums its experts'
+This also covers MXFP8 expert compute with Torch dispatch. With `token_copies = "per_rank"`, each EP rank
+sums its share of a token's contributions in FP32 and sends the partial sum in the expert output dtype; the
+partial sums are then added in FP32. With DeepEP, each rank sums its experts'
 outputs for a token in FP32 and casts once, then DeepEP's combine adds these per-rank BF16 sums in FP32
 (across nodes, after summing each node's ranks in FP32 and casting to BF16). MegaMoE uses its own combine
 kernels and does not share this accumulation guarantee.
@@ -152,7 +154,7 @@ A model can keep parameters out of FSDP's BF16 cast when its checkpoint stores t
 
 `[trainer.model.moe.dispatch]` selects how routed tokens are dispatched and combined:
 
-- **`torch`** (default): torch all-to-all with `transport = "bf16"` or, when MXFP8 expert compute is selected, `transport = "mxfp8"` on SM100.
+- **`torch`** (default): torch all-to-all with `transport = "bf16"` or, when MXFP8 expert compute is selected, `transport = "mxfp8"` on SM100. With the BF16 transport, `token_copies = "per_rank"` sends each token once per EP rank instead of once per selected expert and combines one partial sum per token and rank (fewer bytes in both all-to-alls when a token's experts share ranks). `fused = true` runs it with fused kernels: the dispatch indices are built without sorting on the receiving rank, and every scatter and sum of routed rows is one Triton pass per direction, with the routing weights applied and their gradient computed in the expert-side sum; without expert parallelism the local dispatch uses the same kernels. `async_counts = true` (with `fused`) starts the copy of the split sizes to the host right after the routing and queues the experts' input projection and the shared expert before waiting for it, so the GPU does not drain at every MoE layer.
 - **`deepep`**: DeepEP custom dispatch/combine kernels. `num_sms` (default 32) is the number of SMs its kernels take from compute. DeepEP runs one communication channel per two SMs, so more SMs move tokens faster. Pre-built H100/H200 binaries use CUDA 13.0 and are installed by `uv sync --all-extras`.
 
 ```toml
