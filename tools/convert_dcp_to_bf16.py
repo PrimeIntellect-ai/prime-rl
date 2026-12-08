@@ -72,6 +72,11 @@ def resolve_run_configs(
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
+            if not trust_remote_code and (model.get("trust_remote_code") or tokenizer.get("trust_remote_code")):
+                raise ValueError(
+                    f"The run config {path} sets trust_remote_code: rerun the export with --trust-remote-code to run "
+                    "the model's custom code"
+                )
             model["trust_remote_code"] = tokenizer["trust_remote_code"] = trust_remote_code
             return TrainerModelConfig(**model), TokenizerConfig(**tokenizer)
     raise FileNotFoundError(f"No resolved run config ({' or '.join(RUN_CONFIG_NAMES)}) found under {config_dir}")

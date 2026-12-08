@@ -477,7 +477,7 @@ def test_open_checkpoint_runs_no_custom_code_that_only_the_run_config_trusts(tmp
     (step_dir / "forged.py").write_text(f"import os\n\nos.mkdir({str(marker)!r})\n")
     dcp.save({"app": {"model": {"w": torch.zeros(1)}}}, checkpoint_id=step_dir / "trainer", no_dist=True)
 
-    with pytest.raises(ValueError, match="contains custom code"):
+    with pytest.raises(ValueError, match="sets trust_remote_code: rerun the export with --trust-remote-code"):
         exporter.open_checkpoint(step_dir)
 
     assert not marker.exists()
