@@ -76,6 +76,7 @@ from prime_rl.utils.ckpt_store import (
     resolve_latest_step,
     trainer_metadata_key,
 )
+from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
@@ -661,22 +662,31 @@ def _read_remote_bytes(remote: ObjectStore, key: str) -> bytes | None:
         return None
 
 
-def _broadcast_from_master(fn: Callable[[], Any], *, error_context: str) -> Any:
-    """Run ``fn`` on rank 0, broadcast its result over ``get_dcp_group()``, and fail every rank if rank 0 raised."""
-    payload: list[Any] = [None, False]
+MAX_BROADCAST_FILE_BYTES = 2 * 1024**3
+
+
+def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str) -> bytes | None:
+    """Run ``fn`` on rank 0, broadcast the bytes or None it returns over ``get_dcp_group()``, and fail every rank if
+    rank 0 raised."""
+    group = get_dcp_group()
+    data: bytes | None = None
     master_error: BaseException | None = None
+    status: dict[str, Any] = {"error": None, "found": False}
     if get_world().is_master:
         try:
-            payload[0] = fn()
+            data = fn()
+            status["found"] = data is not None
         except BaseException as err:
             master_error = err
-            payload[1] = True
-    torch.distributed.broadcast_object_list(payload, src=0, group=get_dcp_group())
-    if payload[1]:
-        if master_error is not None:
-            raise master_error
-        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
-    return payload[0]
+            status["error"] = f"{type(err).__name__}: {err}"
+    status = json.loads(broadcast_bytes(json.dumps(status).encode(), group=group))
+    if master_error is not None:
+        raise master_error
+    if status["error"] is not None:
+        raise RuntimeError(f"Rank 0 failed while {error_context}: {status['error']}")
+    if not status["found"]:
+        return None
+    return broadcast_bytes(data, group=group, max_bytes=MAX_BROADCAST_FILE_BYTES)
 
 
 class CheckpointManager:
@@ -1092,16 +1102,16 @@ class CheckpointManager:
         self.logger.info(f"Streaming training checkpoint from {remote_source.label}")
         start_time = time.perf_counter()
 
-        def read_headers() -> tuple[bytes | None, bytes]:
-            config_bytes = _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/config.json")
-            metadata_bytes = _read_remote_bytes(remote_source.remote, trainer_metadata_key(remote_source.step))
-            if metadata_bytes is None:
-                raise FileNotFoundError(f"Committed trainer checkpoint not found at {remote_source.label}")
-            return config_bytes, metadata_bytes
-
-        config_bytes, metadata_bytes = _broadcast_from_master(
-            read_headers, error_context=f"reading remote checkpoint metadata from {remote_source.label}"
+        config_bytes = _broadcast_from_master(
+            lambda: _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/config.json"),
+            error_context=f"reading remote checkpoint config from {remote_source.label}",
         )
+        metadata_bytes = _broadcast_from_master(
+            lambda: _read_remote_bytes(remote_source.remote, trainer_metadata_key(remote_source.step)),
+            error_context=f"reading remote checkpoint metadata from {remote_source.label}",
+        )
+        if metadata_bytes is None:
+            raise FileNotFoundError(f"Committed trainer checkpoint not found at {remote_source.label}")
         saved_config = json.loads(config_bytes.decode()) if config_bytes is not None else None
         check_model_config_dict(self.model_files.config, saved_config, remote_source.label)
 
