@@ -21,12 +21,11 @@ from safetensors import safe_open
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Conditional, ConvOp, Sequence, Stack, StateDict
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.weights import group_by_layer
+from prime_rl.utils.weights import group_by_layer, safetensors_paths
 
 # Layers read ahead of the one being copied to the device.
 PREFETCH_GROUPS = 2
@@ -205,17 +204,6 @@ def _check_shapes(converted: StateDict, targets: list[str], state_dict: StateDic
         raise RuntimeError(f"Converted checkpoint shapes differ from the model: {mismatched[:5]}")
 
 
-def _safetensors_paths(snapshot_path: Path) -> list[Path]:
-    index_path = snapshot_path / SAFE_WEIGHTS_INDEX_NAME
-    if not index_path.is_file():
-        return sorted(snapshot_path.glob("*.safetensors"))
-    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
-    missing = [name for name in listed if not (snapshot_path / name).is_file()]
-    if missing:
-        raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
-    return [snapshot_path / name for name in listed]
-
-
 def _chunked_reads(op: ChunkedConvOp, index: dict[str, _Source], window: tuple[int, int]) -> dict[str, _Read] | None:
     """Slice only the shards overlapping ``window``; non-overlapping shards yield 0-row empties without disk I/O."""
     keys = op.source_shard_keys()
@@ -309,7 +297,7 @@ def _full_plan(sources: Iterable[str], targets: list[str], state_dict: StateDict
 
 
 def _index_safetensors(snapshot_path: Path) -> dict[str, _Source]:
-    paths = _safetensors_paths(snapshot_path)
+    paths = safetensors_paths(snapshot_path)
     return {
         key: _Source(path, tuple(entry["shape"]), SAFETENSORS_DTYPES[entry["dtype"]])
         for path in paths
