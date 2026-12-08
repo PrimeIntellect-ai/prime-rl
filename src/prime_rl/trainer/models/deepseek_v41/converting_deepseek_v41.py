@@ -18,7 +18,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, PrefixRename, Rename, routed_experts_op
-from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, RejectQuantized, published_weights
+from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, RejectQuantized
 
 BF16_CHECKPOINT_HINT = "load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
 
@@ -99,12 +99,9 @@ def conversion_chain(config) -> list[ConvOp]:
         PrefixRename("layers.", "model.layers."),
         PrefixRename("ngram.", "model.ngram."),
     ]
-    engram_tables = {f"layers.{layer_idx}.engram.embed.weight" for layer_idx in text_config.engram_layer_ids}
     return [
-        *(
-            Dequantize(weight) if weight in engram_tables else RejectQuantized(weight, BF16_CHECKPOINT_HINT)
-            for weight in published_weights(ops)
-        ),
+        *(Dequantize(f"layers.{layer_idx}.engram.embed.weight") for layer_idx in text_config.engram_layer_ids),
+        RejectQuantized(BF16_CHECKPOINT_HINT),
         *ops,
     ]
 

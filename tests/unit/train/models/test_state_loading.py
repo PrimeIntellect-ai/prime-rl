@@ -1008,6 +1008,9 @@ def test_quantized_deepseek_v4_streams_only_local_experts_and_scales(mesh, tmp_p
         dequantized[key] = dequantize_weight(weight, scale)
         hf[key], hf[key.removesuffix(".weight") + ".scale"] = weight, scale
     expected = model.convert_to_prime(dequantized)
+    # The published checkpoint's multi-token-prediction heads are quantized too, and dropped.
+    hf["mtp.0.attn.wq_a.weight"] = torch.zeros(4, 4).to(torch.float8_e4m3fn)
+    hf["mtp.0.attn.wq_a.scale"] = torch.ones(1, 1).to(torch.float8_e8m0fnu)
     save_shards(hf, tmp_path)
 
     reads = set()
@@ -1043,7 +1046,7 @@ def test_quantized_deepseek_v41_engram_tables_stream_only_local_rows(mesh, tmp_p
     generator = torch.Generator().manual_seed(0)
     seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
     hf = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
-    # Store the engram tables as the bf16 checkpoint does: fp8 rows with a scale per block of 8 channels.
+    # Store the engram tables as the bf16 checkpoint does: fp8 with a scale per block of channels within each row.
     tables = [f"layers.{layer}.engram.embed.weight" for layer in model.config.engram_layer_ids]
     dequantized = dict(hf)
     for key in tables:
@@ -1077,7 +1080,9 @@ def test_quantized_deepseek_v41_engram_tables_stream_only_local_rows(mesh, tmp_p
     }
 
 
-@pytest.mark.parametrize("quantized", ["layers.0.attn.wq_a.weight", "layers.2.ffn.experts.1.w2.weight"])
+@pytest.mark.parametrize(
+    "quantized", ["layers.0.attn.wq_a.weight", "layers.2.ffn.experts.1.w2.weight", "layers.1.engram.wkv.weight"]
+)
 def test_quantized_deepseek_v41_weight_outside_engram_tables_is_rejected(quantized, tmp_path):
     with torch.device("meta"):
         model = custom_causal_lm_from_config(SUPPORTED_MODEL_CONFIGS["deepseek_v41"]())
