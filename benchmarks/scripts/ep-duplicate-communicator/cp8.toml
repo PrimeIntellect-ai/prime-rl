@@ -1,9 +1,0 @@
-# Layout 1: EP8 CP8, 16k tokens per GPU per step (two 64k rows per CP group, one per micro step).
-#   run_arm.sh ... base.toml cp8.toml
-
-[model]
-cp = 8
-
-[data]
-seq_len = 65536
-batch_size = 4
