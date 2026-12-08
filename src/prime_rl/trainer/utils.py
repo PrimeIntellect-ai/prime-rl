@@ -322,22 +322,26 @@ def run_on_local_master(fn: Callable[[], None], *, error_context: str) -> None:
         raise RuntimeError(f"A local rank 0 failed while {error_context}; see its logs")
 
 
+_MASTER_RETURNED_NONE = -1
+_MASTER_RAISED = -2
+
+
 def master_value(fn: Callable[[], int | None], *, error_context: str) -> int | None:
     """``fn()`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every rank
     acts on rank 0's view of the files, failing every rank if rank 0 raised."""
-    code = torch.tensor([-2], dtype=torch.int64)
+    code = torch.tensor([_MASTER_RAISED], dtype=torch.int64)
     master_error: BaseException | None = None
     if get_world().is_master:
         try:
-            code[0] = -1 if (value := fn()) is None else value
+            code[0] = _MASTER_RETURNED_NONE if (value := fn()) is None else value
         except BaseException as err:
             master_error = err
     dist.broadcast(code, src=0, group=get_dcp_group())
     if master_error is not None:
         raise master_error
-    if code.item() == -2:
+    if code.item() == _MASTER_RAISED:
         raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
-    return None if code.item() == -1 else int(code.item())
+    return None if code.item() == _MASTER_RETURNED_NONE else int(code.item())
 
 
 def broadcast_step_action(controller: Controller, step: int) -> StepActionType | None:
