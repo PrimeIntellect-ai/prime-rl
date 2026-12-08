@@ -53,8 +53,8 @@ checkpointing and activation offloading.
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | 25.9k tok/s | 3,240 tok/s | 65.4 GiB allocated | cp 4, as set in this model's overlay |
 | [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | 56.7k tok/s | 1,772 tok/s | 109.1 GiB allocated | FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
 | [DeepSeek-V4.1-Flash](deepseek-v4.1-flash/rl.toml) | 7 | 59.8k tok/s | 1,068 tok/s | 130.8 GiB allocated | FP8 routed experts, bf16 dense layers, Sign-SGD, cp 8, frozen Engram tables; 139.9 GiB reserved, so little headroom |
-| [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
-| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
+| [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | verified on Model Factory H100 (`general-agent` RL + `math` SFT) and dedicated clusters |
+| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; verified on `i3_math` and `prebuilt-harbor` RL |
 | [Inkling 2 Mini](inkling-2-mini/rl.toml) | 1 | 7.0k tok/s | 873 tok/s | 59.8 GiB allocated | real weights, AdamW, no activation offloading |
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
@@ -73,6 +73,29 @@ allocated, 2.0-2.3k tok/s per GPU; Inkling 2 Mini (math, H200 SM90 with inferenc
 `gpu_memory_utilization = 0.50` to simulate 80 GB): 71.2 GiB peak allocated (77.8 GiB reserved),
 17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per
 inference node.
+
+## Verified Platform Runs
+
+Representative completed or long-running production runs on Model Factory / Prime Research clusters:
+
+| Recipe | Workload | Hardware | Steps | Run |
+|---|---|---|---|---|
+| `qwen3.6-35b-a3b` | `scaleswe` RL | H100 (On-Demand) | 12/12 | [sfcfywchzd82nf04i099h11w](https://app.primeintellect.ai/dashboard/training/sfcfywchzd82nf04i099h11w/overview) |
+| `qwen3.6-35b-a3b` | `scaleswe` RL | Dedicated | 2000/2000 | [tcp4o22q6ufrpfqkeb0cjp6c](https://app.primeintellect.ai/dashboard/training/tcp4o22q6ufrpfqkeb0cjp6c/overview) |
+| `qwen3.6-35b-a3b` | `general-agent` RL | Dedicated | 500/500 | [qzseid0jrc72j1pk5qgcxqmq](https://app.primeintellect.ai/dashboard/training/qzseid0jrc72j1pk5qgcxqmq/overview) |
+| `inkling-2-mini` | `scaleswe` RL | H100 (On-Demand) | 5/5 | [llbf88rk4b6xvof3nrn5vwu0](https://app.primeintellect.ai/dashboard/training/llbf88rk4b6xvof3nrn5vwu0/overview) |
+| `qwen3.8-27b` | `general-agent` RL | Dedicated | 260/500 | [hvadghmjnsyaae6w26n3km6l](https://app.primeintellect.ai/dashboard/training/hvadghmjnsyaae6w26n3km6l/overview) |
+| `qwen3.8-27b` | `math` RL | Dedicated | 5/5 | [x5unx9xl7ke7o8gt33ap4mv7](https://app.primeintellect.ai/dashboard/training/x5unx9xl7ke7o8gt33ap4mv7/overview) |
+| `qwen3.8-flash-next` | `scaleswe` RL | H200 | 899/1000 | [wipi6lp4s3bb5ozdkr9ejw17](https://app.primeintellect.ai/dashboard/training/wipi6lp4s3bb5ozdkr9ejw17/overview) |
+| `muse-glimmer-30b` | `math` RL | Dedicated | 5/5 | [wwbbyzndpywiic45l14wuvxc](https://app.primeintellect.ai/dashboard/training/wwbbyzndpywiic45l14wuvxc/overview) |
+| `nemotron-3.5-super` | `math` SFT | H100 (On-Demand) | 5/5 | [zedgkux052taojjt52f7mf3r](https://app.primeintellect.ai/dashboard/training/zedgkux052taojjt52f7mf3r/overview) |
+| `nemotron-3.5-super` | `general-agent` RL | H100 (On-Demand) | 5/5 | [nlhst8lb1svujiapngq1jd2t](https://app.primeintellect.ai/dashboard/training/nlhst8lb1svujiapngq1jd2t/overview) |
+| `nemotron-3.5-super` | Dedicated SFT/RL | Dedicated | 2768/2768 | [wq2yb00um9j5s6u5k211hbnq](https://app.primeintellect.ai/dashboard/training/wq2yb00um9j5s6u5k211hbnq/overview) |
+| `glm-5.3-flash` | `prebuilt-harbor` RL | H200 | 196/300 | [b4dze1p706plgf3wrq9hqtrp](https://app.primeintellect.ai/dashboard/training/b4dze1p706plgf3wrq9hqtrp/overview) |
+| `glm-4.5-air` | `scaleswe` RL | H200 | 40/40 | [ltn1722o0kl2kki0yig9fp4h](https://app.primeintellect.ai/dashboard/training/ltn1722o0kl2kki0yig9fp4h/overview) |
+| `inkling-2-small` | `i3_math` RL | H200 | 20/20 | [p8vn4zz36rj7rvtzibeaark4](https://app.primeintellect.ai/dashboard/training/p8vn4zz36rj7rvtzibeaark4/overview) |
+| `deepseek-v4-flash-0731` | `terminal-lego` / `swelego` | H200 | 5/5 | [eahecw26wsk088d6oahw7fv0](https://app.primeintellect.ai/dashboard/training/eahecw26wsk088d6oahw7fv0/overview) |
+| `minimax-m2.5` | `math` SFT | H100 (On-Demand) | 5/5 | [hvrwo3yn9d93l5pm7i4xzbv1](https://app.primeintellect.ai/dashboard/training/hvrwo3yn9d93l5pm7i4xzbv1/overview) |
 
 ## Coverage
 
