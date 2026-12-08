@@ -392,11 +392,8 @@ def _plan_group(
     unit_plans = [_unit_plan(unit, index, state_dict, to_prime, fast=True) for unit in units]
     claimed = {key for unit in units for key in unit.sources}
     unclaimed = [key for key in keys if key not in claimed]
-    traced_targets = {key for unit in units for key in unit.targets}
-    untraced = [key for key in targets if key not in traced_targets]
-    extra = _full_plan(unclaimed, untraced, state_dict) if untraced else _GroupPlan({}, {})
 
-    plan = _merge_plans([*unit_plans, extra])
+    plan = _merge_plans(unit_plans)
     converted = _run_meta(plan, index, convert)
     if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
         return covered, plan
@@ -417,14 +414,14 @@ def _plan_group(
     if failed_units:
         for i in failed_units:
             unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
-        plan = _merge_plans([*unit_plans, extra])
+        plan = _merge_plans(unit_plans)
         converted = _run_meta(plan, index, convert)
         if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
             return covered, plan
 
     if unclaimed:
-        extra_all = _full_plan(unclaimed, untraced, state_dict)
-        plan = _merge_plans([*unit_plans, extra_all])
+        unclaimed_reads = _full_plan(unclaimed, [], state_dict)
+        plan = _merge_plans([*unit_plans, unclaimed_reads])
         converted = _run_meta(plan, index, convert)
         if converted is not None:
             bad = _failed_targets(plan, converted, reference, state_dict)
@@ -434,7 +431,7 @@ def _plan_group(
             if more_failed:
                 for i in more_failed:
                     unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
-                plan = _merge_plans([*unit_plans, extra_all])
+                plan = _merge_plans([*unit_plans, unclaimed_reads])
                 if _validates(plan, index, reference, state_dict, convert):
                     return covered, plan
 
@@ -542,8 +539,6 @@ def _unit_plan(
 def _units(sources: StateDict, final: StateDict, components: _Components, targets: list[str]) -> list[_Unit]:
     units: dict[int, _Unit] = {}
     for key in targets:
-        if key not in final:
-            continue
         root = components.root(final[key])
         units.setdefault(root, _Unit([], [], components.ops.get(root, []))).targets.append(key)
     for key, tensor in sources.items():
