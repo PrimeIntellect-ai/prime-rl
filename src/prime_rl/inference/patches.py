@@ -35,6 +35,7 @@ def apply_shared_vllm_patches():
     monkey_patch_dp_coordinator_startup_timeout()
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
+    monkey_patch_nano_nemotron_vl_reloadable_projector()
     monkey_patch_moe_runner_loads_score_correction_bias()
     monkey_patch_packed_sampling_masks()
     monkey_patch_engine_gc()
@@ -1518,6 +1519,33 @@ def monkey_patch_dp_coordinator_startup_timeout():
             zmq_addr_pipe.close()
 
     DPCoordinator._wait_for_zmq_addrs = _patched_wait_for_zmq_addrs
+
+
+def monkey_patch_nano_nemotron_vl_reloadable_projector():
+    """INTERIM workaround for a vLLM bug; remove once ``NemotronH_Nano_VL_V2.load_weights`` loads every weight through
+    its parameter's ``weight_loader``.
+
+    ``NemotronH_Nano_VL_V2.load_weights`` copies the projector (``mlp1.*``) and ``vision_final_layernorm`` with a direct
+    ``default_weight_loader`` call. vLLM's layerwise reload (every in-place weight update: NCCL, filesystem and
+    ModelExpress alike) moves parameters to meta and only sees loads through ``param.weight_loader``, so it drops those
+    copies and puts the previous tensors back: an engine that boots with dummy weights keeps a random projector and
+    embeds every image wrong. Routing the module's ``default_weight_loader`` through each parameter's own loader fixes
+    the reload and leaves a regular load unchanged.
+    """
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from vllm.model_executor.models import nano_nemotron_vl
+
+    if getattr(nano_nemotron_vl.default_weight_loader, "_prime_param_loader", False):
+        return
+
+    def param_weight_loader(param, loaded_weight):
+        loader = getattr(param, "weight_loader", default_weight_loader)
+        if getattr(loader, "_prime_param_loader", False):
+            loader = default_weight_loader
+        loader(param, loaded_weight)
+
+    param_weight_loader._prime_param_loader = True
+    nano_nemotron_vl.default_weight_loader = param_weight_loader
 
 
 def monkey_patch_minimax_m2_named_norm_loaders():

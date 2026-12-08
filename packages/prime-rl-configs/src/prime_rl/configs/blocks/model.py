@@ -12,6 +12,11 @@ class VLMConfig(BaseConfig):
     freeze_vision_encoder: bool = True
     """Freeze the vision encoder parameters during training."""
 
+    vision_weights: str | None = None
+    """HF model name or local path whose checkpoint supplies the vision encoder weights of a model that loads them
+    apart from the language model (Nemotron-H Omni). Defaults to the model name; set it when the model name is a
+    checkpoint step directory that holds only the language model (e.g. an SFT checkpoint)."""
+
 
 class BaseModelConfig(BaseConfig):
     """The model a process loads."""

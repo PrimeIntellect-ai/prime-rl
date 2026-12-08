@@ -24,6 +24,17 @@ def get_layer_prefix(model: nn.Module) -> str:
     return "model.language_model.layers." if hasattr(model.model, "language_model") else "model.layers."
 
 
+SEPARATE_VISION_PREFIX = "model.visual."
+
+
+def separately_loaded_vision_keys(model: nn.Module) -> list[str]:
+    """The state dict keys of a vision encoder whose weights load from an HF checkpoint apart from the language model
+    (``[model.vlm] vision_weights``), as for Nemotron-H Omni, whose SFT checkpoints hold only the language model."""
+    if not getattr(model, "loads_vision_weights_separately", False):
+        return []
+    return [key for key in model.state_dict() if key.startswith(SEPARATE_VISION_PREFIX)]
+
+
 def load_image(data_url: str) -> Image.Image:
     header, separator, payload = data_url.partition(",")
     if not separator or not header.startswith("data:image/") or ";base64" not in header:
