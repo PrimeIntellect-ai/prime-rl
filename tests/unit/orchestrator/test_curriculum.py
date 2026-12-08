@@ -12,6 +12,7 @@ from prime_rl.configs.blocks.algorithm import (
     FrozenModelConfig,
     GRPOAlgoConfig,
     OPDAlgoConfig,
+    OPSDAlgoConfig,
     SFTAlgoConfig,
 )
 from prime_rl.configs.components.orchestrator.curriculum import (
@@ -497,7 +498,8 @@ def test_default_difficulty_pool_never_resamples_easy_and_errors_when_exhausted(
         next(curriculum.sampler)
 
 
-def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
+@pytest.mark.parametrize("curriculum", [None, CurriculumConfig(gates={"non_zero": AdvRangeGateConfig()})])
+def test_train_source_default_sampler_by_algorithm_and_taskset(curriculum: CurriculumConfig | None) -> None:
     tasks = [make_task(i) for i in range(3)]
     teacher = FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")
     envs = [
@@ -505,35 +507,42 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             name="grpo",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="grpo_stream",
             tasks=iter(tasks),
             num_tasks=None,
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="debug",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
             algorithm=build_algorithm(DebugAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="opd",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
             algorithm=build_algorithm(OPDAlgoConfig(teacher=teacher), None),
+        ),
+        SimpleNamespace(
+            name="opsd",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
+            algorithm=build_algorithm(OPSDAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="sft",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=curriculum),
             algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
         ),
     ]
@@ -542,4 +551,73 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
     assert isinstance(source.curricula["grpo_stream"].sampler, StandardSampler)
     assert isinstance(source.curricula["debug"].sampler, StandardSampler)
     assert isinstance(source.curricula["opd"].sampler, StandardSampler)
+    assert isinstance(source.curricula["opsd"].sampler, StandardSampler)
     assert isinstance(source.curricula["sft"].sampler, StandardSampler)
+    if curriculum is not None:
+        for env_name in ("grpo", "grpo_stream", "debug", "opd", "opsd", "sft"):
+            assert list(source.curricula[env_name].gates) == ["non_zero"]
+            assert curriculum.sampler is None
+
+
+def test_curriculum_none_sampler_defaults_by_taskset_finiteness_and_explicit_overrides() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    gate_config = CurriculumConfig(gates={"non_zero": AdvRangeGateConfig()})
+    assert gate_config.sampler is None
+
+    finite_from_none = Curriculum(None, tasks)
+    finite_from_config = Curriculum(gate_config, tasks)
+    assert isinstance(finite_from_none.sampler, DifficultyPoolSampler)
+    assert isinstance(finite_from_config.sampler, DifficultyPoolSampler)
+    assert list(finite_from_config.gates) == ["non_zero"]
+
+    stream_from_none = Curriculum(None, iter(tasks))
+    stream_from_config = Curriculum(gate_config, iter(tasks))
+    assert isinstance(stream_from_none.sampler, StandardSampler)
+    assert isinstance(stream_from_config.sampler, StandardSampler)
+    assert list(stream_from_config.gates) == ["non_zero"]
+
+    # Explicit DifficultyPoolSampler still overrides non-RL defaults and fails on streaming tasksets.
+    explicit_pool = CurriculumConfig(sampler=DifficultyPoolSamplerConfig(), gates={"non_zero": AdvRangeGateConfig()})
+    debug_env = SimpleNamespace(
+        name="debug",
+        tasks=iter(tasks),
+        num_tasks=len(tasks),
+        config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=explicit_pool),
+        algorithm=build_algorithm(DebugAlgoConfig(), None),
+    )
+    assert isinstance(TrainSource([debug_env]).curricula["debug"].sampler, DifficultyPoolSampler)
+
+    stream_env = SimpleNamespace(
+        name="stream",
+        tasks=iter(tasks),
+        num_tasks=None,
+        config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=explicit_pool),
+        algorithm=build_algorithm(GRPOAlgoConfig(), None),
+    )
+    with pytest.raises(ValueError, match="DifficultyPoolSampler requires a finite taskset"):
+        TrainSource([stream_env])
+
+
+def test_curriculum_config_serialization_preserves_unset_sampler(tmp_path) -> None:
+    import tomli_w
+
+    from prime_rl.configs.base import dump_resolved_config
+    from prime_rl.utils.config import cli
+
+    toml_path = tmp_path / "curriculum.toml"
+    with open(toml_path, "wb") as f:
+        tomli_w.dump({"gates": {"non_zero": {"type": "advantage_range"}}}, f)
+    from_toml = cli(CurriculumConfig, args=["@", str(toml_path)])
+    assert from_toml.sampler is None
+    assert list(from_toml.gates) == ["non_zero"]
+
+    config = CurriculumConfig(gates={"non_zero": AdvRangeGateConfig()})
+    assert from_toml == config
+    dumped = dump_resolved_config(config)
+    assert dumped["sampler"] is None
+    reloaded = CurriculumConfig.model_validate(dumped)
+    assert reloaded == config
+    assert reloaded.sampler is None
+
+    explicit = CurriculumConfig(sampler=StandardSamplerConfig())
+    assert CurriculumConfig.model_validate(dump_resolved_config(explicit)) == explicit
