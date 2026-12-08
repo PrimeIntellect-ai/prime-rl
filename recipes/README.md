@@ -284,7 +284,7 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
-- H100 80GB SFT overlays verified at full context:
+- Verified H100 80GB SFT overlays:
   - `nemotron-3.5-super/gpu/sft/h100.toml`: 4 nodes (cp 8, ep 8), 256k fake (65.64 GiB allocated,
     24.9-27.3k tok/s) and real `math.toml` (66.26 GiB allocated, 29.0-33.4k tok/s, 908-1,044/GPU).
   - `minimax-m2.5/gpu/sft/h100.toml`: 4 nodes (cp 8, ep 8, full offload), 192k fake (37.1-43.9 GiB
@@ -296,9 +296,10 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
     fake (64.13 GiB allocated, 7.2-9.5k tok/s, 38.8% MFU).
   - `qwen3.8-flash-next/gpu/sft/h100.toml`: 6 nodes (cp 8, ep 8), 256k fake (72.38 GiB allocated,
     32.3-35.9k tok/s, 673-748/GPU).
-  - `inkling-2-small/gpu/sft/h100.toml`: 8 nodes (cp 16, ep 16, full offload, FP8 routed experts,
-    1024-token chunked fused lm_head), 256k fake (59.44 GiB allocated, 14.1-15.2k tok/s,
-    220-238/GPU; cp 8, ep 8 OOMs on 80 GB).
+  - `inkling-2-small/gpu/sft/h100.toml`: 8 nodes (cp 8, ep 8, full offload, FP8 routed experts,
+    1024-token chunked fused lm_head), 128k fake (69.35 GiB allocated, 79.19 GiB reserved,
+    17.5-19.1k tok/s, 273-299/GPU, 2.97-3.26% MFU; 256k at cp 8, ep 8 OOMs on 80 GB without
+    activation offloading).
 
 ## Fit a trainer
 
