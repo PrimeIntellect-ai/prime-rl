@@ -7,18 +7,21 @@ blocks) and MoE expert weights as packed MXFP4 (two 4-bit e2m1 values per `int8`
 DCP loading path can consume either format directly, so this module turns both back into
 plain `bfloat16` tensors before the checkpoint's state dict reaches the model.
 
-This is intentionally a one-way, plain preprocessing pass, not a `ConvOp`
-(`prime_rl.trainer.models.conversion_ops`): that framework is for two-way *structural*
-conversions between per-key HF and PrimeRL names, whereas dequantization merges two source
-keys (`*.weight`, `*.scale`) into one output key and is never reversed.
+It does so as `Dequantize` ops at the head of the conversion chain
+(`prime_rl.trainer.models.conversion_ops`), one per published weight or routed-expert projection,
+so the streaming loader traces them: each op call is one read unit, which lets a rank read only its
+own rows or experts together with their scales. Converting back emits the bf16 weights.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from itertools import count
+
 import torch
 from torch import Tensor
 
-from prime_rl.trainer.models.conversion_ops import StateDict
+from prime_rl.trainer.models.conversion_ops import ConvOp, Rename, Sequence, Stack, StateDict
 
 FP4_E2M1_LUT = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -65,17 +68,61 @@ def dequantize_weight(weight: Tensor, scale: Tensor) -> Tensor:
     return (values * scale_expanded).bfloat16()
 
 
-def dequantize_state_dict_(state_dict: StateDict) -> None:
-    """Dequantize every on-disk `*.weight` / `*.scale` pair in place, dropping the scale.
+def published_weights(ops: list[ConvOp]) -> list[str]:
+    """The published `.weight` keys that `ops` rename or stack, a stacked expert's with its `{e}` kept."""
+    weights = []
+    for op in ops:
+        if isinstance(op, Sequence):
+            weights += published_weights(op.ops)
+        elif isinstance(op, Rename) and op.hf.endswith(".weight"):
+            weights.append(op.hf)
+        elif isinstance(op, Stack) and op.item.endswith(".weight"):
+            weights.append(op.item)
+    return weights
 
-    Must run on raw on-disk key names (e.g. `layers.0.attn.wq_a.weight`,
-    `layers.0.ffn.experts.0.w1.weight`), before any renaming. Keys with no `.scale` sibling
-    (plain `bfloat16`/`float32` params, the `int64` `tid2eid` routing table) have no sibling
-    to pop and are left untouched.
+
+def _quantized(weight: str, state_dict: StateDict) -> list[tuple[str, str]]:
+    """The `(weight, scale)` keys `state_dict` stores for `weight`, or for each expert's key when it holds `{e}`."""
+    keys = (weight.format(e=e) for e in count()) if "{e}" in weight else [weight]
+    pairs = []
+    for key in keys:
+        if key not in state_dict:
+            break
+        if (scale := key.removesuffix(".weight") + ".scale") in state_dict:
+            pairs.append((key, scale))
+    return pairs
+
+
+@dataclass
+class Dequantize(ConvOp):
+    """Replace the published `weight` stored quantized by its `bfloat16` value and drop its scale; HF -> PrimeRL only.
+
+    An `{e}` in `weight` is swept from 0 as `Stack` sweeps it, so one op covers a projection's routed experts. Rows are
+    preserved whenever the weight and scale share dim 0 (row-wise blocks, or a leading expert dim); a block scale has
+    fewer rows than its weight, so the loader never slices it.
     """
-    for key in [k for k in state_dict if k.endswith(".weight")]:
-        scale_key = key.removesuffix(".weight") + ".scale"
-        scale = state_dict.pop(scale_key, None)
-        if scale is None:
-            continue
-        state_dict[key] = dequantize_weight(state_dict[key], scale)
+
+    weight: str
+    preserves_rows = True
+
+    def hf_to_prime(self, sd: StateDict) -> None:
+        for weight, scale in _quantized(self.weight, sd):
+            sd[weight] = dequantize_weight(sd[weight], sd.pop(scale))
+
+    def prime_to_hf(self, sd: StateDict) -> None:
+        return None
+
+
+@dataclass
+class RejectQuantized(ConvOp):
+    """Raise a `ValueError` ending in `hint` when the published `weight` is stored quantized; HF -> PrimeRL only."""
+
+    weight: str
+    hint: str
+
+    def hf_to_prime(self, sd: StateDict) -> None:
+        if quantized := _quantized(self.weight, sd):
+            raise ValueError(f"{quantized[0][0]} is quantized; {self.hint}")
+
+    def prime_to_hf(self, sd: StateDict) -> None:
+        return None

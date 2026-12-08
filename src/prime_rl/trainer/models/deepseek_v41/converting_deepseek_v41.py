@@ -5,8 +5,12 @@ The published `deepseek-ai/DeepSeek-V4.1-Flash` keys use V4's compact naming (`a
 (`layers.{i}.engram.*`). The vision tower, its aligner and the DSpark draft head (`mtp.*`) are not
 trained and are dropped, as is the gate's vision-token routing bias.
 
-Every op is written per key and is reversible apart from those drops, so the chain also runs
-backwards (`convert_to_hf`) for a checkpoint written under the published names.
+The chain expects the bf16 checkpoint (`PrimeIntellect/DeepSeek-V4.1-Flash-bf16`), where everything
+except the engram tables is bf16. The tables stay fp8 there because vLLM serves them only in fp8, so
+the chain dequantizes them and rejects any other quantized weight.
+
+Every op is written per key and is reversible apart from those drops and the dequantization, so the
+chain also runs backwards (`convert_to_hf`) for a checkpoint written under the published names.
 """
 
 from __future__ import annotations
@@ -14,6 +18,9 @@ from __future__ import annotations
 from torch import Tensor
 
 from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, PrefixRename, Rename, routed_experts_op
+from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, RejectQuantized, published_weights
+
+BF16_CHECKPOINT_HINT = "load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
 
 
 def _layer_ops(config, layer_idx: int) -> list[ConvOp]:
@@ -92,7 +99,14 @@ def conversion_chain(config) -> list[ConvOp]:
         PrefixRename("layers.", "model.layers."),
         PrefixRename("ngram.", "model.ngram."),
     ]
-    return ops
+    engram_tables = {f"layers.{layer_idx}.engram.embed.weight" for layer_idx in text_config.engram_layer_ids}
+    return [
+        *(
+            Dequantize(weight) if weight in engram_tables else RejectQuantized(weight, BF16_CHECKPOINT_HINT)
+            for weight in published_weights(ops)
+        ),
+        *ops,
+    ]
 
 
 def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:

@@ -1,4 +1,5 @@
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,7 @@ from prime_rl.trainer.models import (
     custom_causal_lm_from_config,
 )
 from prime_rl.trainer.models.conversion_ops import Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_state_dict_
+from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, dequantize_weight
 from prime_rl.trainer.models.gpt_oss.converting_gpt_oss import conversion_chain as gpt_oss_chain
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain as inkling2_chain
 from prime_rl.trainer.models.laguna.converting_laguna import conversion_chain as laguna_chain
@@ -279,25 +280,20 @@ def test_streaming_load_uses_index_json_and_ignores_extra_safetensors(tmp_path):
 
 @pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
 def test_sharded_quantized_scale_sibling_keeps_fast_expert_reads(mesh, tmp_path, monkeypatch):
-    """A block-quantized weight+scale dequantized outside conversion_chain must not force experts to read whole."""
+    """A block-quantized weight+scale dequantized in conversion_chain reads whole without forcing experts to read whole."""
     ops, prime, hf = make_case("laguna_stack")
-    ops = [*ops, Rename("model.layers.0.engram.embed.weight", "model.ngram.tables.0.weight")]
+    ops = [
+        *ops,
+        Dequantize("model.layers.0.engram.embed.weight"),
+        Rename("model.layers.0.engram.embed.weight", "model.ngram.tables.0.weight"),
+    ]
     engram_w = torch.randn(8, 16, generator=torch.Generator().manual_seed(1)).to(torch.float8_e4m3fn)
     engram_s = torch.full((2, 2), 2.0, dtype=torch.float32).to(torch.float8_e8m0fnu)
     hf["model.layers.0.engram.embed.weight"] = engram_w
     hf["model.layers.0.engram.embed.scale"] = engram_s
 
-    def convert_to_prime(sd):
-        dequantize_state_dict_(sd)
-        return apply_hf_to_prime(sd, ops)
-
-    model = SimpleNamespace(
-        config=None,
-        conversion_chain=lambda config: ops,
-        convert_to_prime=convert_to_prime,
-        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
-    )
-    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    model = stub_model(ops)
+    expected_full = apply_hf_to_prime({k: v.clone() for k, v in hf.items()}, ops)
     save_shards(hf, tmp_path)
     state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
     reads = set()
@@ -323,6 +319,13 @@ def test_sharded_quantized_scale_sibling_keeps_fast_expert_reads(mesh, tmp_path,
 def test_sharded_quantized_experts_read_only_local_experts(mesh, tmp_path, monkeypatch):
     """Quantized MoE experts with .scale siblings still load only this rank's local experts."""
     ops, _, hf = make_case("laguna_stack")
+    ops = [
+        *(
+            Dequantize(f"model.layers.0.mlp.experts.{{e}}.{proj}.weight")
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        ),
+        *ops,
+    ]
     gen = torch.Generator().manual_seed(2)
     for key in list(hf):
         if ".experts." in key and key.endswith(".weight"):
@@ -332,17 +335,8 @@ def test_sharded_quantized_experts_read_only_local_experts(mesh, tmp_path, monke
                 torch.float8_e8m0fnu
             )
 
-    def convert_to_prime(sd):
-        dequantize_state_dict_(sd)
-        return apply_hf_to_prime(sd, ops)
-
-    model = SimpleNamespace(
-        config=None,
-        conversion_chain=lambda config: ops,
-        convert_to_prime=convert_to_prime,
-        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
-    )
-    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    model = stub_model(ops)
+    expected_full = apply_hf_to_prime({k: v.clone() for k, v in hf.items()}, ops)
     save_shards(hf, tmp_path)
     state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
     reads = set()
@@ -997,18 +991,23 @@ def test_quantized_deepseek_v4_streams_only_local_experts_and_scales(mesh, tmp_p
     generator = torch.Generator().manual_seed(0)
     seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
     hf = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
-    # Quantize one dense linear weight to FP8 + block scale and all routed experts to packed MXFP4 + 1x32 scales.
-    dense_key = "layers.0.attn.wq_a.weight"
-    hf[dense_key] = hf[dense_key].to(torch.float8_e4m3fn)
-    hf["layers.0.attn.wq_a.scale"] = torch.tensor([[128]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
-    for key in list(hf):
-        if ".ffn.experts." in key and key.endswith(".weight"):
-            rows, cols = hf[key].shape
-            hf[key] = torch.randint(-128, 128, (rows, cols // 2), generator=generator, dtype=torch.int8)
-            hf[key.removesuffix(".weight") + ".scale"] = torch.randint(
-                125, 130, (rows, cols // 32), generator=generator, dtype=torch.uint8
-            ).view(torch.float8_e8m0fnu)
-    expected = model.convert_to_prime({key: tensor.clone() for key, tensor in hf.items()})
+    # Quantize every dense matrix to FP8 + a 2x2 grid of block scales and every routed expert to packed MXFP4 + 1x32
+    # scales, and dequantize each pair on its own as the reference.
+    dequantized = dict(hf)
+    dense_keys = []
+    for key in [key for key, tensor in hf.items() if key.endswith(".weight") and tensor.ndim == 2]:
+        rows, cols = hf[key].shape
+        if ".ffn.experts." in key:
+            weight = torch.randint(-128, 128, (rows, cols // 2), generator=generator, dtype=torch.int8)
+            scale_shape = (rows, cols // 32)
+        else:
+            weight = hf[key].to(torch.float8_e4m3fn)
+            scale_shape = (2, 2)
+            dense_keys.append(key)
+        scale = torch.randint(125, 130, scale_shape, generator=generator, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        dequantized[key] = dequantize_weight(weight, scale)
+        hf[key], hf[key.removesuffix(".weight") + ".scale"] = weight, scale
+    expected = model.convert_to_prime(dequantized)
     save_shards(hf, tmp_path)
 
     reads = set()
@@ -1033,6 +1032,65 @@ def test_quantized_deepseek_v4_streams_only_local_experts_and_scales(mesh, tmp_p
         for kind in ("weight", "scale")
     }
     assert expert_reads == expected_expert_reads
+    dense_names = {key.removesuffix(".weight") + suffix for key in dense_keys for suffix in (".weight", ".scale")}
+    assert {entry for entry in reads if entry[0] in dense_names} == {(name, None, None) for name in dense_names}
+
+
+@pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
+def test_quantized_deepseek_v41_engram_tables_stream_only_local_rows(mesh, tmp_path, monkeypatch):
+    with torch.device("meta"):
+        model = custom_causal_lm_from_config(SUPPORTED_MODEL_CONFIGS["deepseek_v41"]())
+    generator = torch.Generator().manual_seed(0)
+    seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
+    hf = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
+    # Store the engram tables as the bf16 checkpoint does: fp8 rows with a scale per block of 8 channels.
+    tables = [f"layers.{layer}.engram.embed.weight" for layer in model.config.engram_layer_ids]
+    dequantized = dict(hf)
+    for key in tables:
+        rows, cols = hf[key].shape
+        weight = hf[key].to(torch.float8_e4m3fn)
+        scale = torch.randint(125, 130, (rows, cols // 8), generator=generator, dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        dequantized[key] = dequantize_weight(weight, scale)
+        hf[key], hf[key.removesuffix(".weight") + ".scale"] = weight, scale
+    expected = model.convert_to_prime(dequantized)
+    save_shards(hf, tmp_path)
+
+    reads = set()
+    warnings: list[str] = []
+    monkeypatch.setattr("prime_rl.utils.hf_loading.safe_open", lambda path, framework: SpyHandle(path, reads))
+    monkeypatch.setattr("prime_rl.utils.hf_loading.get_logger", lambda: SimpleNamespace(warning=warnings.append))
+    rank = dist.get_rank()
+    sharded = {key: sharded_zeros(value, mesh, 0) for key, value in expected.items()}
+
+    load_converted_state_dict(model, sharded, tmp_path, to_prime=True)
+
+    assert not warnings
+    for key, want in expected.items():
+        assert torch.equal(sharded[key].to_local(), want[local_box(sharded[key])]), key
+    local_rows = {key: hf[key].shape[0] // WORLD_SIZE for key in tables}
+    assert {entry for entry in reads if ".engram.embed." in entry[0]} == {
+        (key.removesuffix(".weight") + suffix, rank * rows, (rank + 1) * rows)
+        for key, rows in local_rows.items()
+        for suffix in (".weight", ".scale")
+    }
+
+
+@pytest.mark.parametrize("quantized", ["layers.0.attn.wq_a.weight", "layers.2.ffn.experts.1.w2.weight"])
+def test_quantized_deepseek_v41_weight_outside_engram_tables_is_rejected(quantized, tmp_path):
+    with torch.device("meta"):
+        model = custom_causal_lm_from_config(SUPPORTED_MODEL_CONFIGS["deepseek_v41"]())
+    generator = torch.Generator().manual_seed(0)
+    seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
+    hf = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
+    hf[quantized] = hf[quantized].to(torch.float8_e4m3fn)
+    hf[quantized.removesuffix(".weight") + ".scale"] = torch.ones((1, 1)).to(torch.float8_e8m0fnu)
+    save_shards(hf, tmp_path)
+    state_dict = {key: torch.zeros_like(tensor) for key, tensor in seed_prime.items()}
+
+    with pytest.raises(ValueError, match=re.escape(f"{quantized} is quantized; load the bf16 checkpoint")):
+        load_converted_state_dict(model, state_dict, tmp_path, to_prime=True)
 
 
 def test_load_dcp_from_hf_streams_hf_snapshot_without_dcp_load(model, tmp_path, monkeypatch):

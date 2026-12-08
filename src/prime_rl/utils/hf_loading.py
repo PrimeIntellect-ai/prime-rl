@@ -73,7 +73,7 @@ def load_converted_state_dict(
     _check_coverage(covered, state_dict)
     if fallbacks:
         get_logger().warning(
-            f"{len(fallbacks)} layers have no partial read plan and are read whole, e.g. {fallbacks[0]}"
+            f"{len(fallbacks)} layers read some units whole for lack of a partial read plan, e.g. {fallbacks[0]}"
         )
     cuda_device = next((_local(tensor).device for tensor in state_dict.values() if _local(tensor).is_cuda), None)
     pin = cuda_device is not None
@@ -377,7 +377,7 @@ def _plan_group(
     if not targets:
         return covered, None
     final, components = _trace(ops, to_prime, sources)
-    units = _units(sources, final, components, targets, to_prime)
+    units = _units(sources, final, components, targets)
 
     unit_plans = [_unit_plan(unit, index, state_dict, to_prime, fast=True) for unit in units]
     claimed = {key for unit in units for key in unit.sources}
@@ -529,9 +529,7 @@ def _unit_plan(
     return _GroupPlan(reads, dict.fromkeys(unit.targets))
 
 
-def _units(
-    sources: StateDict, final: StateDict, components: _Components, targets: list[str], to_prime: bool
-) -> list[_Unit]:
+def _units(sources: StateDict, final: StateDict, components: _Components, targets: list[str]) -> list[_Unit]:
     units: dict[int, _Unit] = {}
     for key in targets:
         if key not in final:
@@ -542,16 +540,6 @@ def _units(
         root = components.root(tensor)
         if root in units:
             units[root].sources.append(key)
-    if to_prime:
-        for key in sources:
-            weight = key.removesuffix(".scale") + ".weight"
-            if (
-                key.endswith(".scale")
-                and weight in sources
-                and components.root(sources[key]) not in units
-                and (root := components.root(sources[weight])) in units
-            ):
-                units[root].sources.append(key)
     return list(units.values())
 
 

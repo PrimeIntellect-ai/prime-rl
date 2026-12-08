@@ -4,11 +4,12 @@ The input is either the published fp8 / fp4 checkpoint or its bf16 copy
 (`PrimeIntellect/DeepSeek-V4.1-Flash-bf16`, fp8 engram tables only); any weight with a `.scale`
 sibling is dequantized.
 
-The trainer can convert a checkpoint itself, but it loads the whole state dict on one rank first,
-and V4.1 Flash is ~1.5 TB in bf16 (two ~98B-parameter engram tables alone are ~400 GB). This
-streams instead: one decoder layer at a time, dequantized on the GPU and written straight to its
-own safetensors file, with each engram table dequantized and written in row chunks so it never
-sits in host memory whole. Dequantization is exact: every fp8 / fp4 value times its power-of-two
+The trainer loads the bf16 copy itself, each rank reading and dequantizing only its own shard, but
+rejects quantized weights outside the engram tables, so it cannot load the published checkpoint.
+This converts either input offline: one decoder layer at a time, dequantized on the GPU and written
+straight to its own safetensors file, with each engram table dequantized and written in row chunks
+so it never sits in host memory whole (V4.1 Flash is ~1.5 TB in bf16; two ~98B-parameter engram
+tables alone are ~400 GB). Dequantization is exact: every fp8 / fp4 value times its power-of-two
 scale is representable in bf16.
 
 The output directory is a drop-in `model.name`: it gets the PrimeRL-named weights, an index,
