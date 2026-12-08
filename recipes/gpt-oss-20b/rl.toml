@@ -10,7 +10,7 @@ seq_len = 65536
 [slurm]
 
 [model]
-name = "openai/gpt-oss-20b"
+name = "unsloth/gpt-oss-20b-BF16"
 
 [trainer.model.lora]
 
