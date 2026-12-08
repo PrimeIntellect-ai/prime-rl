@@ -129,9 +129,7 @@ def test_every_rank_starts_from_what_rank_0_sees(tmp_path, run_from_checkpoint):
 
 
 def test_every_rank_fails_when_a_node_cannot_see_the_resumed_model_files(tmp_path, run_from_checkpoint):
-    _, step_dir = run_from_checkpoint
+    config_json = run_from_checkpoint[1] / "config.json"
     rank_0, rank_1 = _run_on_two_nodes(tmp_path, node_1_sees_config=False)
-    assert rank_0 == {"error": "RuntimeError: A local rank 0 failed to fetch or check the model files; see its logs"}
-    assert rank_1["error"].startswith(
-        f"FileNotFoundError: Rank 0 sees {step_dir / 'config.json'}, but this node does not"
-    )
+    assert rank_0 == {"error": f"RuntimeError: A local rank 0 failed while checking for {config_json}; see its logs"}
+    assert rank_1["error"].startswith(f"FileNotFoundError: Rank 0 sees {config_json}, but this node does not")
