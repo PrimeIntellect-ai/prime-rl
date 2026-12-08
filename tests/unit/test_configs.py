@@ -2699,7 +2699,11 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
             OrchestratorSection,
             {"env_worker_pool_replicas", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
         ),
-        (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
+        (
+            TrainerConfig,
+            TrainerSection,
+            {"output_dir", "weight_broadcast", "monitors", "activation_probe", *RL_RUN_FIELDS},
+        ),
         (SFTTrainerConfig, SFTTrainerSection, set()),
         (PretrainTrainerConfig, PretrainTrainerSection, set()),
         (SFTConfig, SFTTrainerSection, {"inference", "deployment", "slurm", "dashboard", "dry_run", "clean", "mode"}),

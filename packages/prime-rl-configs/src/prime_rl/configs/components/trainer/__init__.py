@@ -79,10 +79,11 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
+    """Transport used to broadcast updated weights from trainer to inference."""
 
     activation_probe: list[ActivationProbeConfig] = []
-    """Probes run on the hidden states of every trained sample, logged as ``activation_probe/...`` metrics."""
-    """Transport used to broadcast updated weights from trainer to inference."""
+    """Probes run on the hidden states of every trained sample, logged as ``activation_probe/...`` metrics. The ``rl``
+    entrypoint fills it from its ``[[activation_probe]]`` entries."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
