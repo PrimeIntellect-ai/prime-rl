@@ -347,6 +347,9 @@ class OffloadActivations(saved_tensors_hooks):
                         self.s1.wait_event(event)
                         del self.bwd_tensor_stash[id]
 
+                    if self.curr_autograd_node is node:
+                        self.curr_autograd_node = None
+
                     return outputs
 
                 node.register_hook(hook)
@@ -357,6 +360,14 @@ class OffloadActivations(saved_tensors_hooks):
 
         unpack_tensor = unpack_tensor_with_streams if self.use_streams else unpack_tensor_single_stream
         super().__init__(pack_tensor, unpack_tensor)
+
+    def __exit__(self, *args) -> None:
+        super().__exit__(*args)
+        # Break the self -> pack_hook/unpack_hook -> self reference cycle immediately
+        # once forward finishes; SavedVariables in the autograd graph still keep
+        # unpack_tensor (and therefore self) alive until backward completes.
+        self.pack_hook = None
+        self.unpack_hook = None
 
 
 def maybe_activation_offloading(

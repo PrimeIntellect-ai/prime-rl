@@ -85,6 +85,6 @@ LLMD_EOF
     else
         cmd+=(--worker-urls $worker_args)
     fi
-    "${cmd[@]}" >> "$log" 2>&1 &
+    RUST_LOG="${VLLM_ROUTER_RUST_LOG:-warn}" "${cmd[@]}" >> "$log" 2>&1 &
 {%- endif %}
 }

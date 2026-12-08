@@ -19,7 +19,7 @@ import heapq
 import importlib.util
 import math
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -609,6 +609,19 @@ class Muon(Optimizer):
 
         for params in plan.adamw:
             self._adamw(params, hyperparameters[params[0]], grads)
+
+    def initialize_state(self, new_moment: Callable[[Tensor, str], Tensor] | None = None) -> None:
+        """Create every parameter's state as its first step would."""
+        for group in self.param_groups:
+            keys = ("momentum",) if group["algorithm"] == "muon" else ("momentum", "variance")
+            for param in group["params"]:
+                if new_moment is None:
+                    self._state(param, *keys)
+                else:
+                    state = self.state[param]
+                    for key in keys:
+                        if key not in state:
+                            state[key] = new_moment(param, key)
 
     def _state(self, param: Tensor, *keys: str) -> list[Tensor]:
         """State tensors, read at every use: an offloaded step swaps them for GPU copies between updates."""

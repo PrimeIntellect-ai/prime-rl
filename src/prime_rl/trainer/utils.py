@@ -66,10 +66,68 @@ class GarbageCollection:
         if not cache_hit and any(math.inf in timings for timings in configs_timings.values()):
             self._collect()
 
-    def _collect(self, generation: int = 1):
+    def _collect(self, generation: int = 2):
         begin = time.monotonic()
         gc.collect(generation)
         get_logger().debug(f"Collected garbage in {format_time(time.monotonic() - begin)}")
+
+
+def reclaim_host_memory() -> None:
+    """Break Python reference cycles, release PyTorch's cached pinned host blocks, and return freed glibc heap."""
+    import ctypes
+
+    gc.collect()
+    if torch.cuda.is_initialized() and hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
+def log_host_memory(tag: str) -> None:
+    """Log node-wide /proc/meminfo breakdown and local Python RSS/VmLck on local rank 0."""
+    if get_world().local_rank != 0:
+        return
+    try:
+        meminfo: dict[str, int] = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])  # KiB
+        total_gib = meminfo.get("MemTotal", 0) / (1024 * 1024)
+        avail_gib = meminfo.get("MemAvailable", 0) / (1024 * 1024)
+        used_pct = (1.0 - avail_gib / total_gib) * 100.0 if total_gib > 0 else 0.0
+        anon_gib = meminfo.get("AnonPages", 0) / (1024 * 1024)
+        unevict_gib = meminfo.get("Unevictable", 0) / (1024 * 1024)
+        cached_gib = meminfo.get("Cached", 0) / (1024 * 1024)
+        slab_gib = meminfo.get("Slab", 0) / (1024 * 1024)
+        py_rss_kib = 0
+        py_lck_kib = 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/comm") as cf:
+                    comm = cf.read().strip()
+                if "python" not in comm and "pt_" not in comm:
+                    continue
+                with open(f"/proc/{entry}/status") as sf:
+                    for sline in sf:
+                        if sline.startswith("VmRSS:"):
+                            py_rss_kib += int(sline.split()[1])
+                        elif sline.startswith("VmLck:"):
+                            py_lck_kib += int(sline.split()[1])
+            except OSError:
+                continue
+        get_logger().info(
+            f"[host-mem {tag}] used={used_pct:.1f}% avail={avail_gib:.1f}/{total_gib:.1f}GiB "
+            f"(anon={anon_gib:.1f} unevict={unevict_gib:.1f} cached={cached_gib:.1f} slab={slab_gib:.1f}GiB) | "
+            f"py_rss={py_rss_kib / (1024 * 1024):.1f}GiB py_lck={py_lck_kib / (1024 * 1024):.1f}GiB"
+        )
+    except OSError:
+        pass
 
 
 def prepare_gradient_offload(

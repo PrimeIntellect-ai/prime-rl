@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import os
+
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
@@ -75,7 +78,14 @@ class GRPOAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        scores = [trace.reward for trace in traces]
+        if os.environ.get("PRIME_RL_GROUP_REWARD_MODE") == "binary_on_full_pass":
+            if not all(math.isfinite(score) for score in scores):
+                raise ValueError("Non-finite training reward")
+            passes = [math.isclose(score, 1.0, rel_tol=0.0, abs_tol=1e-12) for score in scores]
+            if any(passes):
+                scores = [float(passed) for passed in passes]
+        rewards = torch.tensor(scores, dtype=torch.float32)
         length_penalty = self.length_penalty
         if length_penalty is None or not (rewards > 0).any():
             # A group where every rollout failed has no success to keep, so it is not charged for length.

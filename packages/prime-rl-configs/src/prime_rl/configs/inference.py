@@ -755,7 +755,7 @@ class InferenceConfig(BaseConfig):
         bidirectional = self.use_pd_kv_transfer and self.pd_decode_blocks_ttl_s is not None
         spill = self.pd_spill_to_store if bidirectional else None
         if self.use_pd_kv_transfer:
-            nixl_extra: dict[str, Any] = {"num_threads": 1}
+            nixl_extra: dict[str, Any] = {"num_threads": 1, "kv_lease_duration": 180}
             if bidirectional:
                 nixl_extra |= {"bidirectional_kv_xfer": True, "decoder_kv_blocks_ttl": self.pd_decode_blocks_ttl_s}
             if spill is not None:

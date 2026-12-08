@@ -68,7 +68,7 @@ train = [
     # reaches into the frontend's private compile caches, so the version stays pinned (1.32.3 reorders the SM90 key).
     "nvidia-cudnn-frontend==1.32.2 ; sys_platform == 'linux'",
     "deep-select ; sys_platform == 'linux'",
-    "flash-linear-attention>=0.6.0 ; sys_platform == 'linux'",
+    "flash-linear-attention==0.6.1 ; sys_platform == 'linux'",
     "mamba-ssm>=2.3.0 ; sys_platform == 'linux'",
     "nvidia-ml-py>=12.575.51 ; sys_platform == 'linux'",
     "torchao>=0.18.0 ; sys_platform == 'linux'",
@@ -183,7 +183,7 @@ override-dependencies = [
     # Drop this pin once torch pins NCCL >= 2.31.2. With NCCL >= 2.31.2, torch releases up to 2.15
     # can hang in destroy_process_group when a process group holds several communicators, e.g.
     # unbatched send/recv to several peers on a group created without device_id (pytorch#201536).
-    "nvidia-nccl-cu13==2.32.3 ; sys_platform == 'linux'",
+    "nvidia-nccl-cu13==2.32.7 ; sys_platform == 'linux'",
     "openenv-core",
     # enterprise-ops-gym and mcp-atlas cap datasets<5, which holds huggingface-hub,
     # filelock and fsspec at versions with known vulnerabilities.
@@ -259,6 +259,7 @@ requires-dist = [
 ]
 
 [tool.uv.exclude-newer-package]
+nvidia-nccl-cu13 = "2026-12-01T23:59:59Z"
 # The pinned MX nightly must be available without the rolling release cooldown.
 modelexpress = false
 # verifiers pins harbor==0.24.0, published inside the rolling window;
@@ -339,7 +340,7 @@ deep-select = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170237-cp312-cp312-linux_x86_64.whl", marker = "platform_machine == 'x86_64'" },
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_select-1.0.0+bfa4507.20261109.170213-cp312-cp312-linux_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
-flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention" }
+flash-linear-attention = { git = "https://github.com/fla-org/flash-linear-attention", rev = "d753aa9" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba", rev = "f577286" }
 flash_attn_3 = { index = "pytorch-cu130-test" }
 flashinfer-cubin = { index = "flashinfer" }

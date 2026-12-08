@@ -266,7 +266,17 @@ def _sharded_worker(rank: int, world_size: int, tmp_dir: str) -> None:
         with torch.no_grad():
             for param, value in zip(resumed.parameters(), model.parameters()):
                 param.copy_(value)
+        # The trainer creates the state before a load, which DCP would otherwise create with a zero-gradient step
+        resumed_optimizer.initialize_state()
+        stepped, stepped_optimizer = _make_sharded_muon(mesh)
+        expected = get_optimizer_state_dict(stepped, stepped_optimizer)["state"]
         state_dict = get_optimizer_state_dict(resumed, resumed_optimizer)
+        assert state_dict["state"].keys() == expected.keys()
+        for name, state in state_dict["state"].items():
+            assert state.keys() == expected[name].keys(), name
+            for key, value in state.items():
+                assert value.placements == expected[name][key].placements, (name, key)
+                torch.testing.assert_close(value.to_local(), expected[name][key].to_local(), atol=0, rtol=0)
         dcp.load(state_dict, checkpoint_id=f"{tmp_dir}/checkpoint")
         set_optimizer_state_dict(resumed, resumed_optimizer, state_dict)
         _sharded_step(model, optimizer, 3, mesh)

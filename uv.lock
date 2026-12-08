@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -17,31 +17,32 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-ai-dynamo = false
-ai-dynamo-runtime = false
-certifi = false
-deep-ep = false
-deep-select = false
-fastokens = false
-flash-attn-3 = false
-flashinfer-python = false
-harbor = "2026-10-08T00:00:00Z"
-humming-kernels = false
-instanttensor = false
-modelexpress = false
-modelexpress-server = false
-nixl-cu13 = false
-prime-kernels = false
-prime-pydantic-config = false
-prime-runs = false
-prime-sandboxes = false
-prime-traces = false
-prime-tunnel = false
-renderers = false
-tokenspeed-mla = false
-torchao = false
 verifiers = false
+prime-pydantic-config = false
+harbor = "2026-10-08T00:00:00Z"
+prime-traces = false
 vllm-router = false
+deep-select = false
+nvidia-nccl-cu13 = "2026-12-01T23:59:59Z"
+prime-runs = false
+flash-attn-3 = false
+prime-tunnel = false
+flashinfer-python = false
+humming-kernels = false
+torchao = false
+instanttensor = false
+tokenspeed-mla = false
+ai-dynamo-runtime = false
+nixl-cu13 = false
+deep-ep = false
+ai-dynamo = false
+certifi = false
+prime-sandboxes = false
+renderers = false
+modelexpress = false
+prime-kernels = false
+modelexpress-server = false
+fastokens = false
 
 [manifest]
 members = [
@@ -174,7 +175,7 @@ overrides = [
     { name = "nvidia-cuda-nvcc", marker = "sys_platform == 'linux'", specifier = "==13.0.*" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux'", specifier = ">=9.15" },
     { name = "nvidia-cutlass-dsl", specifier = "==4.8.0" },
-    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'", specifier = "==2.32.3" },
+    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'", specifier = "==2.32.7" },
     { name = "nvidia-nvvm", marker = "sys_platform == 'linux'", specifier = "==13.0.*" },
     { name = "openenv-core" },
     { name = "tilelang", specifier = "==0.1.12" },
@@ -1932,10 +1933,11 @@ dependencies = [
 
 [[package]]
 name = "flash-linear-attention"
-version = "0.6.0"
-source = { git = "https://github.com/fla-org/flash-linear-attention#413ad2c655ece57b94bc9ddc51fdbd43cf09d984" }
+version = "0.6.1"
+source = { git = "https://github.com/fla-org/flash-linear-attention?rev=d753aa9#d753aa91fb11db903a9ccd8fda490a9c2c3ba9f3" }
 dependencies = [
     { name = "einops" },
+    { name = "packaging" },
     { name = "transformers" },
 ]
 
@@ -4649,11 +4651,11 @@ wheels = [
 
 [[package]]
 name = "nvidia-nccl-cu13"
-version = "2.32.3"
+version = "2.32.7"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/0a/c29c302036a06d27dd732588f3fd8ee89b1f7b0087e38c668ae7be8ff7b2/nvidia_nccl_cu13-2.32.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:a5bee92b2f4af218c109f8d221c3c9adcc752b94ae0ffcb0ed5abf9341a7724c", size = 305107282, upload-time = "2026-09-22T08:30:28.048Z" },
-    { url = "https://files.pythonhosted.org/packages/5b/29/6b277e63c92d91f9cb4d1a3a554e148983de39d54baa652bb52c798af78e/nvidia_nccl_cu13-2.32.3-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:1459723080ac889d73a26edfa3e04383a7928ab31ac8f0ec43b3ea9548b04ff3", size = 305100071, upload-time = "2026-09-22T08:30:53.705Z" },
+    { url = "https://files.pythonhosted.org/packages/16/ab/237fe93bcf36a32c4063d03e11617814d4f8fd3fde0848fba05c28d41616/nvidia_nccl_cu13-2.32.7-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b0635c3c752847f063926726e872d6282ad7c2058ea725e53a482f1088155a28", size = 206436045, upload-time = "2026-12-01T00:31:37.948Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/c1/dcd3a0487af6ba348626baed686f5eced5e3a78dc76d1bd6570cb0462eaa/nvidia_nccl_cu13-2.32.7-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:aeb74cd018c1825f5bd5a7c3420a288c648001368b85ac3c5569aa4e7658d4ca", size = 206591681, upload-time = "2026-12-01T00:32:14.456Z" },
 ]
 
 [[package]]
@@ -5634,7 +5636,7 @@ requires-dist = [
     { name = "flash-attn", marker = "platform_machine == 'x86_64' and extra == 'flash-attn'", url = "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl" },
     { name = "flash-attn-3", marker = "sys_platform == 'linux' and extra == 'flash-attn-3'", index = "https://download.pytorch.org/whl/test/cu130" },
     { name = "flash-attn-4", marker = "sys_platform == 'linux' and extra == 'flash-attn-cute'", git = "https://github.com/Dao-AILab/flash-attention.git?subdirectory=flash_attn%2Fcute&rev=0251105" },
-    { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/fla-org/flash-linear-attention" },
+    { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/fla-org/flash-linear-attention?rev=d753aa9" },
     { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.3", index = "https://flashinfer.ai/whl" },
     { name = "flashinfer-jit-cache", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl" },
     { name = "flashinfer-jit-cache", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.3+cu130" },
@@ -5765,7 +5767,7 @@ train = [
 
 [[package]]
 name = "prime-sandboxes"
-version = "0.5.20"
+version = "0.5.21"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -5778,9 +5780,9 @@ dependencies = [
     { name = "pyqwest" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/70/96/8542755f405e6290ec844a3e75bb2c8ee80cc008016f2d6bdf363b9d7d6d/prime_sandboxes-0.5.20.tar.gz", hash = "sha256:b38819c175d82885edfad67f6accdaf58e635803565e2028b623a5ebede9f749", size = 188046, upload-time = "2026-11-29T05:12:41.569Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/1b/e1a597efe38bea5bd0a09ed5e5be2c6b6d87c4478af03b930e26052f871b/prime_sandboxes-0.5.21.tar.gz", hash = "sha256:4fc8834fe79d22e2291cff17e0b1459e8e6e178ee79443d86c9e06f70930d29e", size = 188558, upload-time = "2026-12-01T19:06:36.84Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/57/77/2bae7703e9fcc48daa6512682cc881fd9fccc079685434569f9b1f74b32f/prime_sandboxes-0.5.20-py3-none-any.whl", hash = "sha256:108232e4aec1708151a7a20a153f58b80634bd33bfd2b1a4e21c84bd5dcd3ce3", size = 115666, upload-time = "2026-11-29T05:12:40.047Z" },
+    { url = "https://files.pythonhosted.org/packages/de/92/bf13212b5d04f5fdce35c9e6774ea1c93950447985fd24bf9e5ababbd7ff/prime_sandboxes-0.5.21-py3-none-any.whl", hash = "sha256:b743cdb34eeb810f63d113033ac936dec524d35f118641705c4a79cdb972c7d0", size = 116190, upload-time = "2026-12-01T19:06:35.469Z" },
 ]
 
 [[package]]

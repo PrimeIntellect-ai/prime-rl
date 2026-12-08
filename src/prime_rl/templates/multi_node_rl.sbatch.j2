@@ -533,7 +533,11 @@ if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
         {% if use_nccl_broadcast %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --weight_broadcast.host $MASTER_ADDR"
         {% elif uses_modelexpress_server %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --weight_broadcast.host $WEIGHT_BROADCAST_HOST"
         {% endif %}ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --rollout_transport.host $ORCH_ADDR"
-        {% if admin_token.guards and admin_token.by_process.orchestrator.sends %}{{ admin_token.by_process.orchestrator.sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process.orchestrator.checks %}{{ admin_token.by_process.orchestrator.checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}WANDB_SHARED_LABEL=orchestrator uv run orchestrator $ORCHESTRATOR_ARGS \
+        ORCH_CMD=(uv run orchestrator $ORCHESTRATOR_ARGS)
+        if command -v numactl >/dev/null 2>&1; then
+            ORCH_CMD=(numactl --interleave=all "${ORCH_CMD[@]}")
+        fi
+        {% if admin_token.guards and admin_token.by_process.orchestrator.sends %}{{ admin_token.by_process.orchestrator.sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process.orchestrator.checks %}{{ admin_token.by_process.orchestrator.checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}WANDB_SHARED_LABEL=orchestrator "${ORCH_CMD[@]}" \
             2>&1 | tee $LOG_DIR/orchestrator.log
         COMPONENT_CODE=$?
         if [ "$COMPONENT_CODE" -eq 0 ]; then
@@ -585,8 +589,8 @@ REMAINING_PIDS=$(jobs -p)
 # --kill-on-bad-exit from reaping checkpointing trainers on peer nodes. We then
 # propagate the exit code so the allocation tears down. A clean (zero) exit cannot
 # trip --kill-on-bad-exit, so we tear down immediately.
-if [ "$EXIT_CODE" -ne 0 ]; then
-    echo "[$(hostname)] component exited with code $EXIT_CODE - waiting up to {{ cleanup_grace_period }}s for an in-flight trainer checkpoint to finish before teardown"
+if [ "$EXIT_CODE" -ne 0 ] && [ "${NUM_INFER_NODES:-0}" -gt 0 ] && [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
+    echo "[$(hostname)] inference/orchestrator component exited with code $EXIT_CODE - waiting up to {{ cleanup_grace_period }}s for an in-flight trainer checkpoint to finish before teardown"
     GRACE_DEADLINE=$((SECONDS + {{ cleanup_grace_period }}))
     while [ "$SECONDS" -lt "$GRACE_DEADLINE" ]; do
         LATEST_CKPT=$(ls -d {{ ckpt_dir }}/step_*/trainer 2>/dev/null | sort -V | tail -n 1)

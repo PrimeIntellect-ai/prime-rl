@@ -84,7 +84,9 @@ from prime_rl.trainer.utils import (
     finish_backward,
     get_ckpt_disk_metrics,
     get_peak_memory_across_ranks,
+    log_host_memory,
     prepare_gradient_offload,
+    reclaim_host_memory,
     scale_gradients_,
     setup_cpu_offload,
     setup_torch_distributed,
@@ -457,8 +459,9 @@ def train(config: TrainerConfig):
             routed_experts = micro_batch["routed_experts"]
 
             if routed_experts is None and config.enable_router_replay:
-                raise ValueError(
-                    "You must set `enable_return_routed_experts=True` in the inference config or pass `--enable-return-routed-experts` to vLLM server to use router replay."
+                logger.warning(
+                    f"Micro-batch {micro_step} has no routed_experts from inference despite enable_router_replay=True; "
+                    "falling back to trainer router gate for this micro-batch."
                 )
 
             if routed_experts is not None and not config.enable_router_replay:
@@ -786,6 +789,8 @@ def train(config: TrainerConfig):
         )
         # Free this batch before the next one is received and converted
         del micro_batches
+        if config.model.offload != "none" or config.model.ac_offloading is not None:
+            reclaim_host_memory()
 
         # Divide by max_scale and undo FSDP's per-rank averaging across dp_cp so the final
         # gradient is the true per-token mean over the global batch.
@@ -844,6 +849,8 @@ def train(config: TrainerConfig):
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         # The last step is written once after the loop (final ckpt), so skip it here.
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+            reclaim_host_memory()
+            log_host_memory(f"step={progress.step}:pre-ckpt")
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
@@ -856,8 +863,11 @@ def train(config: TrainerConfig):
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
+            reclaim_host_memory()
+            log_host_memory(f"step={progress.step}:post-ckpt")
         else:
             save_ckpt_time = 0
+            log_host_memory(f"step={progress.step}")
 
         # Optionally, dump memory snapshot
         if memory_profiler is not None:
