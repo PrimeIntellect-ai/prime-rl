@@ -12,6 +12,7 @@ from torch.distributed.checkpoint._traverse import set_element
 from torch.distributed.checkpoint.metadata import Metadata, StorageMeta
 from torch.distributed.checkpoint.planner import ReadItem
 
+from prime_rl.trainer.ckpt_sync import SHARD_RANK
 from prime_rl.utils.safe_pickle import AllowlistUnpickler
 
 _METADATA_GLOBALS = frozenset(
@@ -39,12 +40,17 @@ _METADATA_GLOBALS = frozenset(
 
 
 def load_dcp_metadata(raw: bytes) -> Metadata:
-    """Decode a DCP ``.metadata`` file, refusing every global but the types DCP metadata is made of."""
+    """Decode a DCP ``.metadata`` file, refusing every global but the types DCP metadata is made of and every storage
+    file but a shard file in the checkpoint's own directory."""
     metadata = AllowlistUnpickler(
         io.BytesIO(raw), _METADATA_GLOBALS, source="DCP metadata", allowed_kind="a DCP metadata type"
     ).load()
     if not isinstance(metadata, Metadata):
         raise pickle.UnpicklingError(f"DCP metadata decoded to a {type(metadata).__name__}, not a Metadata")
+    for info in metadata.storage_data.values():
+        relative_path = getattr(info, "relative_path", None)
+        if not isinstance(relative_path, str) or SHARD_RANK.fullmatch(relative_path) is None:
+            raise ValueError(f"DCP metadata names {relative_path!r} as a storage file, which is not a shard file name")
     return metadata
 
 
