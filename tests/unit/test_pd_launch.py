@@ -363,6 +363,38 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     )
     assert resolve_mooncake_master_config(parsed_roles) == MooncakeMasterConfig(lease_ttl_s=75.0, disk_path=None)
 
+    # Strict EngineConfig JSON (with weight_broadcast, pd_kv_transfer, pd_sidecar) also resolves cleanly.
+    from prime_rl.configs.components.engine import EngineConfig as StrictEngineConfig
+
+    strict_prefill_path = tmp_path / "strict-prefill.json"
+    strict_prefill_path.write_text(
+        StrictEngineConfig(
+            kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 512}, "lease_ttl_s": 80.0},
+            pd_kv_transfer={},
+        ).model_dump_json()
+    )
+    strict_decode_path = tmp_path / "strict-decode.json"
+    strict_decode_path.write_text(
+        StrictEngineConfig(
+            kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 256}, "lease_ttl_s": 40.0},
+            pd_kv_transfer={},
+            pd_sidecar={"port_offset": 100},
+        ).model_dump_json()
+    )
+    resolved_strict = resolve_mooncake_master_config(
+        cli(
+            MooncakeMasterEntrypointConfig,
+            args=[
+                "@",
+                strict_prefill_path.as_posix(),
+                "--role-configs",
+                strict_prefill_path.as_posix(),
+                strict_decode_path.as_posix(),
+            ],
+        )
+    )
+    assert resolved_strict == MooncakeMasterConfig(lease_ttl_s=80.0, disk_path=None)
+
     with pytest.raises(ValueError, match="No Mooncake"):
         resolve_mooncake_master_config(MooncakeMasterEntrypointConfig())
 
