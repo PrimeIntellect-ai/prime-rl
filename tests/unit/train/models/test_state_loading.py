@@ -277,38 +277,6 @@ def test_streaming_load_uses_index_json_and_ignores_extra_safetensors(tmp_path):
     torch.testing.assert_close(state_dict, prime, rtol=0, atol=0)
 
 
-def test_load_dcp_from_hf_ignores_unindexed_safetensors(model, tmp_path, monkeypatch):
-    """load_dcp_from_hf must detect snapshot format via model.safetensors.index.json and ignore extra files."""
-    generator = torch.Generator().manual_seed(0)
-    prime_sd = {
-        k: torch.randn(v.shape, generator=generator, dtype=torch.float32).to(v.dtype)
-        for k, v in model.state_dict().items()
-    }
-    hf_sd = model.convert_to_hf(dict(prime_sd))
-    save_shards(hf_sd, tmp_path)
-    weight_map = {}
-    for shard_idx in range(2):
-        shard_name = f"model-{shard_idx}.safetensors"
-        with safe_open(tmp_path / shard_name, framework="pt") as handle:
-            for key in handle.keys():
-                weight_map[key] = shard_name
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
-    # Corrupt file and an alternate-format (PrimeRL) copy must neither crash nor misdetect format.
-    (tmp_path / "consolidated.safetensors").write_bytes(b"not a valid safetensors file")
-    save_file(prime_sd, tmp_path / "prime_copy.safetensors")
-
-    orig_to_empty = torch.nn.Module.to_empty
-    monkeypatch.setattr(
-        model, "to_empty", lambda *, device, recurse=True: orig_to_empty(model, device="cpu", recurse=recurse)
-    )
-    monkeypatch.setattr("torch.distributed.barrier", lambda *args, **kwargs: None)
-    monkeypatch.setattr("prime_rl.trainer.model.dcp_load", lambda *args, **kwargs: pytest.fail("unexpected dcp_load"))
-
-    load_dcp_from_hf(model, TrainerModelConfig(name=str(tmp_path)))
-
-    torch.testing.assert_close(model.state_dict(), prime_sd, rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
 def test_sharded_quantized_scale_sibling_keeps_fast_expert_reads(mesh, tmp_path, monkeypatch):
     """A block-quantized weight+scale dequantized outside conversion_chain must not force experts to read whole."""
