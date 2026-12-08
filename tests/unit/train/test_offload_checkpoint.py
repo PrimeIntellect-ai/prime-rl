@@ -80,6 +80,8 @@ HYPERPARAMETERS = ("lr", "initial_lr", "betas", "eps", "weight_decay")
 # Full offload against no offloading: about 3x the worst relative errors measured, 3.6e-2 for a norm weight's update
 # and 6.9e-3 for an optimizer state
 TOLERANCES = {"update": 1e-1, "state": 2e-2}
+# Muon's Newton-Schulz amplifies the BF16 gradient sums' rounding in small matrices: 0.24 for a router gate's update
+MUON_TOLERANCES = {"update": 5e-1, "state": 2e-2}
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,8 @@ CASES = [
     Offload("qwen3-dp2-full", FULL, replace(DENSE, max_norm=None)),
     Offload("qwen3-dp2-full-step_after_backward", replace(FULL, step_during_backward=False), FULL),
     Resume("resume-qwen3-dp2-optimizer-ac_offloading-async", replace(OPTIMIZER, ac_offloading=True, async_save=True)),
+    # Muon keeps gradient clipping under full offload, so its reference clips too
+    Offload("qwen3-dp2-muon-full", replace(FULL, optimizer="muon"), replace(DENSE, optimizer="muon")),
 ]
 FULL_SUITE_CASES = [
     Offload("qwen3-cp2-ac_offloading", replace(DENSE_CP2, ac_offloading=True), DENSE_CP2),
@@ -179,6 +183,24 @@ FULL_SUITE_CASES = [
         replace(MOE_EP2, offload="full", step_during_backward=False),
         replace(MOE_EP2, offload="full"),
     ),
+    Offload(
+        "qwen3_moe-ep2-muon-full",
+        replace(MOE_EP2, offload="full", optimizer="muon"),
+        replace(MOE_EP2, optimizer="muon"),
+    ),
+    # Without the step during backward, the momenta take the BF16 gradient sums, so compare to no offloading
+    Offload(
+        "qwen3_moe-ep2-muon-full-step_after_backward",
+        replace(MOE_EP2, offload="full", optimizer="muon", step_during_backward=False),
+        replace(MOE_EP2, optimizer="muon"),
+    ),
+    # The tiny models' gradients are clipped every step, so the step during backward takes back its unclipped
+    # updates; without clipping it keeps them
+    Offload(
+        "qwen3_moe-ep2-muon-full-unclipped",
+        replace(MOE_EP2, offload="full", optimizer="muon", max_norm=None),
+        replace(MOE_EP2, optimizer="muon", max_norm=None),
+    ),
     Resume("resume-qwen3-dp2-none", DENSE),
     Resume("resume-qwen3-dp2-none-async", replace(DENSE, async_save=True)),
     Resume("resume-qwen3-dp2-optimizer", OPTIMIZER),
@@ -187,14 +209,35 @@ FULL_SUITE_CASES = [
     Resume("resume-qwen3-dp2-full-constant_lr", replace(FULL, lr_schedule="constant")),
     Resume("resume-qwen3-dp2-full-async-constant_lr", replace(FULL, lr_schedule="constant", async_save=True)),
     Resume("resume-qwen3-dp2-sign_sgd-full-constant_lr", replace(FULL, optimizer="sign_sgd", lr_schedule="constant")),
+    # A resumed run's first step runs after backward. With clipping, the step during backward takes back its
+    # unclipped updates in FP32, which rounds differently, so only unclipped Muon runs resume bitwise.
+    Resume("resume-qwen3-dp2-muon-full-unclipped", replace(FULL, optimizer="muon", max_norm=None)),
+    Resume(
+        "resume-qwen3-dp2-muon-full-unclipped-constant_lr",
+        replace(FULL, optimizer="muon", max_norm=None, lr_schedule="constant"),
+    ),
     Resume("resume-qwen3_moe-ep2-optimizer-ac_offloading", replace(MOE_EP2, offload="optimizer", ac_offloading=True)),
     # RL freezes the MoE routers by default
     Resume(
         "resume-qwen3_moe-ep2-full-frozen_router-constant_lr",
         replace(MOE_EP2, offload="full", lr_schedule="constant", freeze_moe_router=True),
     ),
+    Resume(
+        "resume-qwen3_moe-ep2-muon-full-unclipped-frozen_router-constant_lr",
+        replace(
+            MOE_EP2, offload="full", optimizer="muon", max_norm=None, lr_schedule="constant", freeze_moe_router=True
+        ),
+    ),
     *(
         Load(f"load-qwen3-dp2-{saved}-to-{loaded}", replace(DENSE, offload=saved), replace(DENSE, offload=loaded))
+        for saved, loaded in permutations(("none", "optimizer", "full"), 2)
+    ),
+    *(
+        Load(
+            f"load-qwen3-dp2-muon-{saved}-to-{loaded}",
+            replace(DENSE, offload=saved, optimizer="muon"),
+            replace(DENSE, offload=loaded, optimizer="muon"),
+        )
         for saved, loaded in permutations(("none", "optimizer", "full"), 2)
     ),
     Load(
@@ -205,6 +248,11 @@ FULL_SUITE_CASES = [
         replace(MOE, offload="full", lr_schedule="constant"),
         replace(MOE_EP2, offload="full", lr_schedule="constant"),
     ),
+    Load(
+        "load-qwen3_moe-dp2-to-ep2-muon-full-constant_lr",
+        replace(MOE, offload="full", optimizer="muon", lr_schedule="constant"),
+        replace(MOE_EP2, offload="full", optimizer="muon", lr_schedule="constant"),
+    ),
 ]
 # Checkpoints of the full suite, loaded on one GPU
 ONE_GPU_CASES = [
@@ -213,6 +261,10 @@ ONE_GPU_CASES = [
         ("qwen3-dp2-none", DENSE),
         ("qwen3-dp2-optimizer", OPTIMIZER),
         ("qwen3-dp2-full-constant_lr", replace(FULL, lr_schedule="constant")),
+        (
+            "qwen3-dp2-muon-full-unclipped-constant_lr",
+            replace(FULL, optimizer="muon", max_norm=None, lr_schedule="constant"),
+        ),
         ("qwen3_moe-ep2-optimizer-ac_offloading", replace(MOE_EP2, offload="optimizer", ac_offloading=True)),
     ]
 ] + [
@@ -480,7 +532,7 @@ def relative_error(value: torch.Tensor, reference: torch.Tensor) -> float:
     return error / norm if norm > 0 else (0.0 if error == 0 else math.inf)
 
 
-def tolerance_errors(state: dict, reference: dict, initial_weights: dict) -> dict:
+def tolerance_errors(state: dict, reference: dict, initial_weights: dict, tolerances: dict[str, float]) -> dict:
     """The worst relative errors of the weight updates and of the optimizer state tensors, which must stay within the
     tolerances. The other entries (step counters, learning rates, progress) must be equal."""
     errors = {"update": {}, "state": {}}
@@ -495,7 +547,7 @@ def tolerance_errors(state: dict, reference: dict, initial_weights: dict) -> dic
         elif sha256(value) != sha256(ref):
             unequal.append(key)
     worst = {kind: max(kind_errors.items(), key=lambda item: item[1]) for kind, kind_errors in errors.items()}
-    unequal += [f"{key}: {kind} error {error:.1e}" for kind, (key, error) in worst.items() if error > TOLERANCES[kind]]
+    unequal += [f"{key}: {kind} error {error:.1e}" for kind, (key, error) in worst.items() if error > tolerances[kind]]
     return {"differing": unequal, "worst": worst}
 
 
@@ -503,7 +555,8 @@ def run_offload(case: Offload, env: Env) -> dict:
     # Full offload's math differs from that of the other strategies
     if (case.setup.offload == "full") != (case.reference.offload == "full"):
         state, reference = (training_state(env.train(setup)) for setup in (case.setup, case.reference))
-        return tolerance_errors(state, reference, env.initial_weights[case.setup.model])
+        tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
+        return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
 
 
