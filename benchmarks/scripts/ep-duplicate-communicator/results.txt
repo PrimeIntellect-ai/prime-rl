@@ -1,0 +1,38 @@
+EP8 CP8, 2 nodes (base = main c437ee6a1, fix = 9dda941ff); rounds base, fix, fix, base
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp8-r1-base                     15    5.012     5.011   4.986   5.056       3269      47.63     48.25     8.84  True    {6: 16}
+cp8-r1-fix                      15    5.016     5.017   4.997   5.047       3266      44.75     45.37     5.96  False   {4: 16}
+cp8-r2-fix                      15    5.023     5.019   5.000   5.051       3264      44.75     45.37     5.96  False   {4: 16}
+cp8-r2-base                     15    5.016     5.012   4.994   5.044       3269      47.63     48.25     8.84  False   {6: 16}
+
+against cp8-r1-base: steps whose loss or grad norm differ, and the largest relative differences
+cp8-r1-fix                   20/20 steps, loss 1.32e-03, grad norm 1.30e-02
+cp8-r2-fix                   20/20 steps, loss 2.27e-03, grad norm 1.27e-02
+cp8-r2-base                  20/20 steps, loss 1.59e-03, grad norm 1.05e-02
+against cp8-r1-fix: steps whose loss or grad norm differ, and the largest relative differences
+cp8-r2-fix                   20/20 steps, loss 2.22e-03, grad norm 6.26e-03
+
+EP8 CP1, 2 nodes; rounds base, fix, fix, base
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp1-r1-base                     15    2.277     2.271   2.255   2.307       7216      44.98     45.60     6.19  True    {5: 16}
+cp1-r1-fix                      15    2.281     2.274   2.250   2.326       7204      44.75     45.37     5.96  False   {4: 16}
+cp1-r2-fix                      15    2.279     2.274   2.257   2.303       7205      44.75     45.37     5.96  False   {4: 16}
+cp1-r2-base                     15    2.281     2.277   2.263   2.316       7196      44.98     45.60     6.19  False   {5: 16}
+
+against cp1-r1-base: steps whose loss or grad norm differ, and the largest relative differences
+cp1-r1-fix                   20/20 steps, loss 1.06e-03, grad norm 1.25e-02
+cp1-r2-fix                   20/20 steps, loss 8.13e-04, grad norm 1.05e-02
+cp1-r2-base                  20/20 steps, loss 6.60e-04, grad norm 2.20e-02
+against cp1-r1-fix: steps whose loss or grad norm differ, and the largest relative differences
+cp1-r2-fix                   20/20 steps, loss 9.65e-04, grad norm 1.99e-02
+
+EP8 CP1, base twice with one shared compile cache (SHARED_CACHE): same-code runs still differ
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp1-det-base-a                  15    2.280     2.288   2.239   2.311       7162      44.98     45.60     6.19  True    {5: 16}
+cp1-det-base-b                  15    2.275     2.277   2.241   2.310       7194      44.98     45.60     6.19  False   {5: 16}
+
+against cp1-det-base-a: steps whose loss or grad norm differ, and the largest relative differences
+cp1-det-base-b               20/20 steps, loss 1.42e-03, grad norm 2.24e-02
