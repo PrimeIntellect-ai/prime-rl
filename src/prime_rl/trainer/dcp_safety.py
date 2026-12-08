@@ -12,6 +12,8 @@ from torch.distributed.checkpoint._traverse import set_element
 from torch.distributed.checkpoint.metadata import Metadata, StorageMeta
 from torch.distributed.checkpoint.planner import ReadItem
 
+from prime_rl.utils.safe_pickle import AllowlistUnpickler
+
 _METADATA_GLOBALS = frozenset(
     {
         *(
@@ -36,16 +38,11 @@ _METADATA_GLOBALS = frozenset(
 )
 
 
-class _MetadataUnpickler(pickle.Unpickler):
-    def find_class(self, module: str, name: str) -> Any:
-        if (module, name) not in _METADATA_GLOBALS:
-            raise pickle.UnpicklingError(f"DCP metadata holds {module}.{name}, which is not a DCP metadata type")
-        return super().find_class(module, name)
-
-
 def load_dcp_metadata(raw: bytes) -> Metadata:
     """Decode a DCP ``.metadata`` file, refusing every global but the types DCP metadata is made of."""
-    metadata = _MetadataUnpickler(io.BytesIO(raw)).load()
+    metadata = AllowlistUnpickler(
+        io.BytesIO(raw), _METADATA_GLOBALS, source="DCP metadata", allowed_kind="a DCP metadata type"
+    ).load()
     if not isinstance(metadata, Metadata):
         raise pickle.UnpicklingError(f"DCP metadata decoded to a {type(metadata).__name__}, not a Metadata")
     return metadata
