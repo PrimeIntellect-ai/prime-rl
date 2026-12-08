@@ -9,6 +9,7 @@ from torch import nn
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import load_dcp_from_hf
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config, DeepseekV4ForCausalLM
 from prime_rl.trainer.models.deepseek_v4 import attention as dsv4_attention
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Attention, PackedContext
@@ -243,7 +244,7 @@ def test_deepseek_v4_weight_conversion_roundtrip():
     model.convert_to_hf(state_dict)
     assert DeepseekV4ForCausalLM.is_hf_state_dict(state_dict)
     assert not DeepseekV4ForCausalLM.is_prime_state_dict(state_dict)
-    model.convert_to_prime(state_dict)
+    apply_hf_to_prime(state_dict, model.conversion_chain(model.config))
     assert DeepseekV4ForCausalLM.is_prime_state_dict(state_dict)
 
     assert set(state_dict) == set(original)
@@ -291,7 +292,7 @@ def test_deepseek_v4_hash_table_survives_the_load_path(tmp_path, monkeypatch):
     for layer_idx, table in tables.items():
         assert torch.equal(state_dict[f"layers.{layer_idx}.ffn.gate.tid2eid"], table)
 
-    model.convert_to_prime(state_dict)
+    apply_hf_to_prime(state_dict, model.conversion_chain(model.config))
     reloaded = DeepseekV4ForCausalLM(MODEL_CONFIG).to("cuda")
     reloaded.load_state_dict(state_dict)
     for layer_idx, table in tables.items():

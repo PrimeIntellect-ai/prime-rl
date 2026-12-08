@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -24,7 +25,16 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
-from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Conditional, ConvOp, Sequence, Stack, StateDict
+from prime_rl.trainer.models.conversion_ops import (
+    ChunkedConvOp,
+    Conditional,
+    ConvOp,
+    Sequence,
+    Stack,
+    StateDict,
+    apply_hf_to_prime,
+    apply_prime_to_hf,
+)
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.weights import group_by_layer
 
@@ -60,8 +70,8 @@ def load_converted_state_dict(
     Raises when a weight is missing from the snapshot or its converted shape differs from the model's.
     """
     index = _index_safetensors(snapshot_path)
-    convert = model.convert_to_prime if to_prime else model.convert_to_hf
     ops = model.conversion_chain(model.config)
+    convert = partial(apply_hf_to_prime if to_prime else apply_prime_to_hf, ops=ops)
     covered: set[str] = set()
     fallbacks: list[str] = []
     plans: list[_GroupPlan] = []

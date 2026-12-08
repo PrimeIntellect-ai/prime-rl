@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,7 @@ from prime_rl.trainer.models import (
     Qwen3MoeConfig,
     custom_causal_lm_from_config,
 )
-from prime_rl.trainer.models.conversion_ops import Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
+from prime_rl.trainer.models.conversion_ops import ConvOp, Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
 from prime_rl.trainer.models.deepseek_v4.dequantize import Dequantize, dequantize_weight
 from prime_rl.trainer.models.gpt_oss.converting_gpt_oss import conversion_chain as gpt_oss_chain
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain as inkling2_chain
@@ -361,31 +362,17 @@ def test_sharded_quantized_experts_read_only_local_experts(mesh, tmp_path, monke
 
 @pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
 def test_per_unit_fallback_keeps_healthy_units_fast(mesh, tmp_path, monkeypatch):
-    """When one unit needs an untraced companion key, only that unit falls back while experts stay sharded."""
+    """When one unit's row reads fail to convert, only that unit falls back while experts stay sharded."""
     ops, _, hf = make_case("laguna_stack")
-    ops = [*ops, Rename("model.layers.0.custom.weight", "model.layers.0.custom_out.weight")]
-    hf["model.layers.0.custom.weight"] = torch.randn(8, 16, generator=torch.Generator().manual_seed(3)).to(
-        torch.float8_e4m3fn
-    )
-    hf["model.layers.0.custom.inv_scale"] = torch.full((2, 2), 0.5, dtype=torch.float32)
+    ops = [
+        *ops,
+        FixedReshape("model.layers.0.custom.weight", (8, 16)),
+        Rename("model.layers.0.custom.weight", "model.layers.0.custom_out.weight"),
+    ]
+    hf["model.layers.0.custom.weight"] = torch.randn(8, 16, generator=torch.Generator().manual_seed(3))
 
-    def convert_to_prime(sd):
-        if "model.layers.0.custom.weight" in sd and "model.layers.0.custom.inv_scale" in sd:
-            inv = sd.pop("model.layers.0.custom.inv_scale")
-            w = sd["model.layers.0.custom.weight"].float()
-            scale = inv.repeat_interleave(w.shape[0] // inv.shape[0], dim=0).repeat_interleave(
-                w.shape[1] // inv.shape[1], dim=1
-            )
-            sd["model.layers.0.custom.weight"] = (w * scale).bfloat16()
-        return apply_hf_to_prime(sd, ops)
-
-    model = SimpleNamespace(
-        config=None,
-        conversion_chain=lambda config: ops,
-        convert_to_prime=convert_to_prime,
-        convert_to_hf=lambda sd: apply_prime_to_hf(sd, ops),
-    )
-    expected_full = convert_to_prime({k: v.clone() for k, v in hf.items()})
+    model = stub_model(ops)
+    expected_full = apply_hf_to_prime({k: v.clone() for k, v in hf.items()}, ops)
     save_shards(hf, tmp_path)
     state_dict = {key: sharded_zeros(value, mesh, 0) for key, value in expected_full.items()}
     reads = set()
@@ -403,6 +390,23 @@ def test_per_unit_fallback_keeps_healthy_units_fast(mesh, tmp_path, monkeypatch)
         for expert in (2 * rank, 2 * rank + 1)
         for proj in ("gate_proj", "up_proj", "down_proj")
     }
+    assert ("model.layers.0.custom.weight", None, None) in reads
+
+
+@dataclass
+class FixedReshape(ConvOp):
+    """Claims to preserve rows but reshapes to a fixed shape, so a row slice fails to convert."""
+
+    key: str
+    shape: tuple[int, ...]
+    preserves_rows = True
+
+    def hf_to_prime(self, sd):
+        if self.key in sd:
+            sd[self.key] = sd.pop(self.key).reshape(self.shape)
+
+    def prime_to_hf(self, sd):
+        return None
 
 
 class SpyHandle:
@@ -477,12 +481,7 @@ def sharded_zeros(tensor, mesh, shard_dim) -> DTensor:
 
 
 def stub_model(ops):
-    return SimpleNamespace(
-        config=None,
-        conversion_chain=lambda config: ops,
-        convert_to_prime=lambda state_dict: apply_hf_to_prime(state_dict, ops),
-        convert_to_hf=lambda state_dict: apply_prime_to_hf(state_dict, ops),
-    )
+    return SimpleNamespace(config=None, conversion_chain=lambda config: ops)
 
 
 def truncate(path):
@@ -863,7 +862,9 @@ def test_all_supported_models_stream_bitwise_identical(arch, to_prime, tmp_path)
     seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
     if to_prime:
         source = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
-        expected = model.convert_to_prime({key: tensor.clone() for key, tensor in source.items()})
+        expected = apply_hf_to_prime(
+            {key: tensor.clone() for key, tensor in source.items()}, model.conversion_chain(model.config)
+        )
         assert set(expected) == set(seed_prime), f"{arch}: conversion dropped model weights"
     else:
         source = seed_prime
@@ -959,7 +960,9 @@ def test_fused_gate_up_proj_hf_source_streams_sharded(tmp_path, monkeypatch):
         gate = fused_hf.pop(f"{prefix}.experts.gate_proj")
         up = fused_hf.pop(f"{prefix}.experts.up_proj")
         fused_hf[f"{prefix}.experts.gate_up_proj"] = torch.cat([gate, up], dim=1)
-    expected = model.convert_to_prime({key: tensor.clone() for key, tensor in fused_hf.items()})
+    expected = apply_hf_to_prime(
+        {key: tensor.clone() for key, tensor in fused_hf.items()}, model.conversion_chain(model.config)
+    )
     save_shards(fused_hf, tmp_path)
 
     for rank in range(3):
@@ -1007,7 +1010,7 @@ def test_quantized_deepseek_v4_streams_only_local_experts_and_scales(mesh, tmp_p
         scale = torch.randint(125, 130, scale_shape, generator=generator, dtype=torch.uint8).view(torch.float8_e8m0fnu)
         dequantized[key] = dequantize_weight(weight, scale)
         hf[key], hf[key.removesuffix(".weight") + ".scale"] = weight, scale
-    expected = model.convert_to_prime(dequantized)
+    expected = apply_hf_to_prime(dequantized, model.conversion_chain(model.config))
     # The published checkpoint's multi-token-prediction heads are quantized too, and dropped.
     hf["mtp.0.attn.wq_a.weight"] = torch.zeros(4, 4).to(torch.float8_e4m3fn)
     hf["mtp.0.attn.wq_a.scale"] = torch.ones(1, 1).to(torch.float8_e8m0fnu)
@@ -1057,7 +1060,7 @@ def test_quantized_deepseek_v41_engram_tables_stream_only_local_rows(mesh, tmp_p
         )
         dequantized[key] = dequantize_weight(weight, scale)
         hf[key], hf[key.removesuffix(".weight") + ".scale"] = weight, scale
-    expected = model.convert_to_prime(dequantized)
+    expected = apply_hf_to_prime(dequantized, model.conversion_chain(model.config))
     save_shards(hf, tmp_path)
 
     reads = set()
@@ -1102,7 +1105,9 @@ def test_load_dcp_from_hf_streams_hf_snapshot_without_dcp_load(model, tmp_path, 
     generator = torch.Generator().manual_seed(0)
     seed_prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
     hf = model.convert_to_hf({key: tensor.clone() for key, tensor in seed_prime.items()})
-    expected = model.convert_to_prime({key: tensor.clone() for key, tensor in hf.items()})
+    expected = apply_hf_to_prime(
+        {key: tensor.clone() for key, tensor in hf.items()}, model.conversion_chain(model.config)
+    )
     save_shards(hf, tmp_path)
 
     orig_to_empty = model.to_empty
