@@ -8,16 +8,17 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex, TensorStorageMetadata
-from transformers import PretrainedConfig, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.trainer.model import get_model
+from prime_rl.trainer.model import freeze_engram_tables, get_model
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41ForCausalLM
 from prime_rl.trainer.models.layers.ngram import LAYOUT_BUFFERS
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextForCausalLM, Qwen3_8FlashNextTextConfig
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -61,7 +62,8 @@ def save_checkpoint(path: Path, state: dict[str, torch.Tensor], row_chunks: int)
 @pytest.mark.parametrize("tied", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("ngram_parts", [None, 3, 128])
-def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatch, tied, fp8, ngram_parts):
+@pytest.mark.parametrize("frozen", [False, True])
+def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatch, tied, fp8, ngram_parts, frozen):
     config_kwargs = dict(
         hidden_size=16,
         intermediate_size=16,
@@ -97,6 +99,8 @@ def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatc
             split_ngram_parts=ngram_parts,
         )
         model = Qwen3_8FlashNextForCausalLM(config)
+    if frozen:
+        freeze_engram_tables(model)
 
     # Build the source HF layout independently of the export conversion.
     original = {
@@ -164,13 +168,133 @@ def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatc
                 assert list(load_file(output / index[name])) == [name]
 
 
-def test_export_config_drops_source_quantization(exporter):
-    config = PretrainedConfig()
-    config.text_config = PretrainedConfig()
-    config.text_config.quantization_config = {"quant_method": "fp8"}
-    exporter._export_config(config)
-    assert config.dtype == config.text_config.dtype == "bfloat16"
-    assert not hasattr(config.text_config, "quantization_config")
+# A published DeepSeek-V4.1 layout at tiny widths: FP8 engram tables with scales, and the vision tower, aligner, image
+# vectors, vision routing bias and draft head that training drops. The tables train frozen.
+DSV41_SOURCE_CONFIG = {
+    "architectures": ["DeepseekV41ForCausalLM"],
+    "model_type": "deepseek_v41",
+    "image_token_id": 7,
+    "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32]},
+    "text_config": {
+        "model_type": "deepseek_v41_text",
+        "vocab_size": 151936,
+        "hidden_size": 256,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 6,
+        "q_lora_rank": 256,
+        "o_lora_rank": 128,
+        "max_position_embeddings": 4096,
+        "rope_scaling": {"rope_type": "yarn", "factor": 16, "original_max_position_embeddings": 256},
+        "sliding_window": 32,
+        "compress_ratios": [0, 2, 2, 1, 1, 1],
+        "kv_source_layer_ids": [1, 3],
+        "index_source_layer_ids": [1, 3, 5],
+        "candidate_source_layer_id": 3,
+        "candidate_topk_blocks": 4,
+        "candidate_block_size": 8,
+        "index_topk": 16,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "engram_layer_ids": [1, 4],
+        "engram_num_embeddings": [4062, 4152],
+        "engram_max_ngram_size": 3,
+        "engram_vocab_size": 1000,
+        "engram_n_heads": 2,
+        "engram_head_dim": 16,
+        "engram_pad_token_id": 151643,
+        "engram_compressed_vocab_size": 107457,
+        "dsa_backend": "tilelang",
+    },
+    "vision_config": {"model_type": "deepseek_v41_vision", "num_hidden_layers": 1, "hidden_size": 16},
+}
+
+
+def test_deepseek_v41_export_copies_untrained_tensors_from_the_source(tmp_path, exporter):
+    config = DeepseekV41Config(**DSV41_SOURCE_CONFIG)
+    model = DeepseekV41ForCausalLM.from_config(config, dtype=torch.bfloat16)
+    freeze_engram_tables(model)
+    state = {
+        name: torch.randn_like(tensor) if tensor.is_floating_point() else tensor
+        for name, tensor in model.state_dict().items()
+    }
+    dcp.save({"app": {"model": state}}, checkpoint_id=tmp_path / "trainer", no_dist=True)
+
+    source = tmp_path / "source"
+    tables = {}
+    for layer, rows in zip((1, 4), (4062, 4152)):
+        tables[f"layers.{layer}.engram.embed.weight"] = torch.randn(rows, 16).to(torch.float8_e4m3fn)
+        tables[f"layers.{layer}.engram.embed.scale"] = torch.randint(0, 255, (rows, 1), dtype=torch.uint8)
+    passthrough = {
+        "vision.norm.weight": torch.randn(16, dtype=torch.bfloat16),
+        "aligner.w1.weight": torch.randn(32, 16, dtype=torch.bfloat16),
+        "image_start": torch.randn(256, dtype=torch.bfloat16),
+        "layers.2.ffn.gate.bias_vl": torch.randn(8),
+    }
+    draft_head = {"mtp.0.norm.weight": torch.randn(256, dtype=torch.bfloat16)}
+    source.mkdir()
+    save_file(tables | passthrough | draft_head, source / "model-00001-of-00001.safetensors")
+    weight_map = dict.fromkeys(tables | passthrough | draft_head, "model-00001-of-00001.safetensors")
+    (source / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+
+    checkpoint = exporter.Checkpoint(
+        tmp_path / "trainer",
+        FileSystemReader(tmp_path / "trainer").read_metadata(),
+        model.to("meta"),
+        None,
+        None,
+        str(source),
+    )
+    output = tmp_path / "export"
+    written = exporter.write_weights(checkpoint, output, 2)
+    actual = {name: tensor for file in set(written.values()) for name, tensor in load_file(output / file).items()}
+
+    trained = model.convert_to_hf(
+        {name: tensor for name, tensor in state.items() if not name.startswith("model.ngram.")}
+    )
+    assert actual.keys() == trained.keys() | tables.keys() | passthrough.keys()
+    for name, tensor in (tables | passthrough).items():
+        assert actual[name].dtype == tensor.dtype and torch.equal(
+            actual[name].view(torch.uint8), tensor.view(torch.uint8)
+        )
+
+
+def test_a_deepseek_v41_run_from_a_step_dir_exports_the_source_config(tmp_path, exporter, monkeypatch):
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps(DSV41_SOURCE_CONFIG))
+    # The run started from a step directory, whose re-saved config lacks the vision config.
+    start = tmp_path / "start-run" / "checkpoints" / "step_5"
+    start.mkdir(parents=True)
+    start_config = {key: value for key, value in DSV41_SOURCE_CONFIG.items() if key != "vision_config"}
+    (start / "config.json").write_text(json.dumps(start_config))
+    tokenizer = Tokenizer(WordLevel({"<eos>": 0, "a": 1}, unk_token="<eos>"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="<eos>").save_pretrained(start)
+    run_dir = tmp_path / "run"
+    config_dir = run_dir / "configs" / "latest" / "resolved"
+    config_dir.mkdir(parents=True)
+    model = {"name": str(start), "freeze_engram_tables": True, "debug": {"num_layers": 5}}
+    (config_dir / "trainer.json").write_text(json.dumps({"model": model, "tokenizer": {"name": str(start)}}))
+    step_dir = run_dir / "checkpoints" / "step_1"
+    dcp.save({"app": {"model": {"unused": torch.ones(1)}}}, checkpoint_id=step_dir / "trainer", no_dist=True)
+
+    checkpoint = exporter.open_checkpoint(step_dir, str(source))
+    state = checkpoint.model.state_dict()
+    copied = state.keys() - exporter.streamed_state(checkpoint.model).keys()
+    assert copied == {"model.ngram.tables.1.weight", "model.ngram.tables.4.weight"}
+    with pytest.raises(ValueError, match="pass --source"):
+        exporter.source_weight_map(str(start))
+    exporter.save_model_assets(
+        checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, tmp_path / "out"
+    )
+
+    exported = json.loads((tmp_path / "out" / "config.json").read_text())
+    expected = json.loads(json.dumps(DSV41_SOURCE_CONFIG))
+    del expected["quantization_config"]
+    expected["text_config"]["num_hidden_layers"] = 5
+    for sub_config in (expected, expected["text_config"], expected["vision_config"]):
+        sub_config["dtype"] = "bfloat16"
+    assert exported == expected
 
 
 def test_only_the_default_output_dir_is_replaced_without_overwrite(tmp_path, exporter):
@@ -309,9 +433,8 @@ def test_model_assets_carry_the_source_generation_config(tmp_path, exporter, sou
     tokenizer = Tokenizer(WordLevel({"<eos>": 0, "a": 1}, unk_token="<eos>"))
     PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="<eos>").save_pretrained(model_dir)
     model_config = TrainerModelConfig(name=str(model_dir), attn="flash_attention_2")
-    model = get_model(model_config, dtype=torch.float32)
     output = tmp_path / "export"
-    exporter.save_model_assets(model, model_config, TokenizerConfig(), output)
+    exporter.save_model_assets(str(model_dir), model_config, TokenizerConfig(), output)
     assert (output / "config.json").is_file() and (output / "tokenizer.json").is_file()
     if source_has_generation_config:
         exported = json.loads((output / "generation_config.json").read_text())

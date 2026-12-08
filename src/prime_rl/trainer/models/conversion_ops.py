@@ -151,8 +151,11 @@ class Drop(ConvOp):
     name: str
     is_prefix: bool = False
 
+    def matches(self, key: str) -> bool:
+        return key.startswith(self.name) if self.is_prefix else key == self.name
+
     def _drop(self, sd: StateDict) -> None:
-        for key in [k for k in sd if (k.startswith(self.name) if self.is_prefix else k == self.name)]:
+        for key in [k for k in sd if self.matches(k)]:
             del sd[key]
 
     def hf_to_prime(self, sd: StateDict) -> None:
@@ -160,6 +163,12 @@ class Drop(ConvOp):
 
     def prime_to_hf(self, sd: StateDict) -> None:
         self._drop(sd)
+
+
+@dataclass
+class Passthrough(Drop):
+    """A :class:`Drop` of HF keys the trainer never holds but inference still loads (e.g. a frozen vision tower):
+    the weight export copies them unchanged from the source checkpoint."""
 
 
 # --------------------------------------------------------------------------- #
