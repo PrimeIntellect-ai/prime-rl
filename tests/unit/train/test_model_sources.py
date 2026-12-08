@@ -74,13 +74,22 @@ def test_a_run_from_a_checkpoint_resumes_with_the_files_of_its_own_checkpoint(tm
     assert model.name == tokenizer.name == str(step_dir)
 
 
-def _hide(path: Path) -> None:
-    exists, is_dir = Path.exists, Path.is_dir
-    Path.exists = lambda self, *args, **kwargs: self != path and exists(self, *args, **kwargs)
-    Path.is_dir = lambda self, *args, **kwargs: self != path and is_dir(self, *args, **kwargs)
+def _hide(path: Path, *, until_parent_opened: bool = False) -> None:
+    hidden = True
+    exists, is_dir, open_ = Path.exists, Path.is_dir, os.open
+
+    def reopen(file, flags: int, *args, **kwargs) -> int:
+        nonlocal hidden
+        if until_parent_opened and Path(file) == path.parent:
+            hidden = False
+        return open_(file, flags, *args, **kwargs)
+
+    Path.exists = lambda self, *args, **kwargs: not (hidden and self == path) and exists(self, *args, **kwargs)
+    Path.is_dir = lambda self, *args, **kwargs: not (hidden and self == path) and is_dir(self, *args, **kwargs)
+    os.open = reopen
 
 
-def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None) -> None:
+def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None, stale_for_node_1: str | None) -> None:
     os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1")
     dist.init_process_group("gloo", init_method=f"file://{tmp_dir}/rendezvous", rank=rank, world_size=2)
     source, ckpt_dir = Path(tmp_dir) / "source" / "step_7", Path(tmp_dir) / "run" / "checkpoints"
@@ -88,6 +97,8 @@ def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None) -> None:
         _hide(source / "trainer")
         if unseen_by_node_1 is not None:
             _hide(Path(tmp_dir) / unseen_by_node_1)
+        if stale_for_node_1 is not None:
+            _hide(Path(tmp_dir) / stale_for_node_1, until_parent_opened=True)
     model, tokenizer = TrainerModelConfig(name=str(source)), TokenizerConfig(name=str(source))
     try:
         init_ckpt = prepare_init_checkpoint(model, tokenizer)
@@ -103,8 +114,10 @@ def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None) -> None:
     (Path(tmp_dir) / f"rank_{rank}.json").write_text(json.dumps(result))
 
 
-def _run_on_two_nodes(tmp_path: Path, unseen_by_node_1: str | None) -> list[dict]:
-    context = mp.spawn(_start_rank, args=(str(tmp_path), unseen_by_node_1), nprocs=2, join=False)
+def _run_on_two_nodes(
+    tmp_path: Path, unseen_by_node_1: str | None = None, stale_for_node_1: str | None = None
+) -> list[dict]:
+    context = mp.spawn(_start_rank, args=(str(tmp_path), unseen_by_node_1, stale_for_node_1), nprocs=2, join=False)
     deadline = time.monotonic() + 120
     while not context.join(timeout=1):
         if time.monotonic() > deadline:
@@ -123,10 +136,11 @@ def run_from_checkpoint(tmp_path: Path) -> tuple[Path, Path]:
     return source, step_dir
 
 
-def test_every_rank_starts_from_what_rank_0_sees(tmp_path, run_from_checkpoint):
+@pytest.mark.parametrize("stale", [None, "source/step_7/config.json", "run/checkpoints/step_5/config.json"])
+def test_every_rank_starts_from_what_rank_0_sees(tmp_path, run_from_checkpoint, stale):
     source, step_dir = run_from_checkpoint
     expected = {"init_ckpt": str(source / "trainer"), "step": 5, "model": str(step_dir), "tokenizer": str(step_dir)}
-    assert _run_on_two_nodes(tmp_path, unseen_by_node_1=None) == [expected] * 2
+    assert _run_on_two_nodes(tmp_path, stale_for_node_1=stale) == [expected] * 2
 
 
 @pytest.mark.parametrize("unseen", ["source/step_7/config.json", "run/checkpoints/step_5/config.json"])
