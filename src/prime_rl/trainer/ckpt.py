@@ -1374,14 +1374,21 @@ def _all_ranks_see_master_file(path: Path) -> bool:
         return False
     world = get_world()
     deadline = time.monotonic() + NFS_WAIT_TIMEOUT_SECONDS
-    while not (visible := marker_exists(path)) and time.monotonic() < deadline:
-        time.sleep(1)
+    error: BaseException | None = None
+    try:
+        while not (visible := marker_exists(path)) and time.monotonic() < deadline:
+            time.sleep(1)
+    except BaseException as err:
+        error, visible = err, False
     first_blind_rank = torch.tensor([world.world_size if visible else world.rank], dtype=torch.int64)
     torch.distributed.all_reduce(first_blind_rank, op=torch.distributed.ReduceOp.MIN, group=get_dcp_group())
+    if error is not None:
+        raise error
     if first_blind_rank.item() < world.world_size:
         raise FileNotFoundError(
-            f"Rank 0 sees {path}, but rank {first_blind_rank.item()} still did not after {NFS_WAIT_TIMEOUT_SECONDS} s: "
-            "its node's view of the shared filesystem is stale (e.g. its NFS client cached the file as missing)"
+            f"Rank 0 sees {path}, but rank {first_blind_rank.item()} could not see it within {NFS_WAIT_TIMEOUT_SECONDS} s: "
+            "its node's view of the shared filesystem is stale (e.g. its NFS client cached the file as missing) or "
+            "failing (see that rank's error)"
         )
     return True
 

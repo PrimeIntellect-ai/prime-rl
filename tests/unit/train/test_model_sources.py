@@ -1,7 +1,9 @@
+import errno
 import json
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -103,8 +105,9 @@ def _start_rank(rank: int, worker: Callable[..., dict], tmp_dir: str, args: tupl
 
 def _make_stale(path: Path, *, revalidates: bool) -> None:
     """This process sees ``path`` as missing, as an NFS client that cached a lookup of it does, until it opens the
-    directory holding ``path`` if ``revalidates``."""
+    directory holding ``path`` a second time if ``revalidates``."""
     stale = True
+    directory_opens = 0
     exists, is_dir, open_ = Path.exists, Path.is_dir, os.open
 
     def stale_exists(self: Path, *args, **kwargs) -> bool:
@@ -114,18 +117,31 @@ def _make_stale(path: Path, *, revalidates: bool) -> None:
         return not (stale and self == path) and is_dir(self, *args, **kwargs)
 
     def revalidating_open(file, flags: int, *args, **kwargs) -> int:
-        nonlocal stale
+        nonlocal stale, directory_opens
         if revalidates and Path(file) == path.parent:
-            stale = False
+            directory_opens += 1
+            stale = directory_opens < 2
         return open_(file, flags, *args, **kwargs)
 
     Path.exists, Path.is_dir, os.open = stale_exists, stale_is_dir, revalidating_open
 
 
-def _resume_with_rank_1_stale(rank: int, tmp_path: Path, revalidates: bool) -> dict:
+def _make_unreadable(path: Path) -> None:
+    """This process gets an I/O error when it checks whether ``path`` exists, as on a failing NFS mount."""
+    exists = Path.exists
+
+    def failing_exists(self: Path, *args, **kwargs) -> bool:
+        if self == path:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return exists(self, *args, **kwargs)
+
+    Path.exists = failing_exists
+
+
+def _resume_with_rank_1_blind(rank: int, tmp_path: Path, blind: Callable[[Path], None]) -> dict:
     source, ckpt_dir = tmp_path / "source" / "step_7", tmp_path / "run" / "checkpoints"
     if rank == 1:
-        _make_stale(get_step_path(ckpt_dir, 5) / "config.json", revalidates=revalidates)
+        blind(get_step_path(ckpt_dir, 5) / "config.json")
     model, tokenizer = TrainerModelConfig(name=str(source)), TokenizerConfig(name=str(source))
     prepare_resumed_model_files(model, tokenizer, ckpt_dir, ResumeConfig(step=5), None, 5)
     return {"model": model.name, "tokenizer": tokenizer.name}
@@ -134,16 +150,24 @@ def _resume_with_rank_1_stale(rank: int, tmp_path: Path, revalidates: bool) -> d
 def test_a_rank_with_a_stale_view_waits_for_the_resumed_model_files(tmp_path):
     step_dir = get_step_path(tmp_path / "run" / "checkpoints", 5)
     Qwen3Config().save_pretrained(step_dir)
-    results = _run_on_two_nodes(_resume_with_rank_1_stale, tmp_path, True)
+    results = _run_on_two_nodes(_resume_with_rank_1_blind, tmp_path, partial(_make_stale, revalidates=True))
     assert results == [{"model": str(step_dir), "tokenizer": str(step_dir)}] * 2
 
 
 def test_every_rank_fails_when_a_rank_never_sees_the_resumed_model_files(tmp_path):
     step_dir = get_step_path(tmp_path / "run" / "checkpoints", 5)
     Qwen3Config().save_pretrained(step_dir)
-    results = _run_on_two_nodes(_resume_with_rank_1_stale, tmp_path, False)
+    results = _run_on_two_nodes(_resume_with_rank_1_blind, tmp_path, partial(_make_stale, revalidates=False))
     assert results[0] == results[1]
     assert results[0]["error"].startswith(f"FileNotFoundError: Rank 0 sees {step_dir / 'config.json'}, but rank 1 ")
+
+
+def test_every_rank_fails_when_a_rank_cannot_check_for_the_resumed_model_files(tmp_path):
+    config_json = get_step_path(tmp_path / "run" / "checkpoints", 5) / "config.json"
+    Qwen3Config().save_pretrained(config_json.parent)
+    results = _run_on_two_nodes(_resume_with_rank_1_blind, tmp_path, _make_unreadable)
+    assert results[0]["error"].startswith(f"FileNotFoundError: Rank 0 sees {config_json}, but rank 1 ")
+    assert results[1]["error"] == f"OSError: {OSError(errno.EIO, os.strerror(errno.EIO), str(config_json))}"
 
 
 def _start_with_split_views(rank: int, tmp_path: Path) -> dict:
