@@ -12,6 +12,11 @@ from torch import nn
 from prime_rl.configs.components.trainer.model import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDispatcher, FusedPerRankTokenDispatcher
+from prime_rl.trainer.distributed.per_rank.gathered import (
+    GatheredLocalTokenDispatcher,
+    GatheredPerRankTokenDispatcher,
+    gathered_experts,
+)
 from prime_rl.trainer.distributed.per_rank.ops import SlotMap, scatter_slots, sum_slots
 from prime_rl.trainer.distributed.token_dispatcher import LocalTokenDispatcher, TorchTokenDispatcher
 
@@ -208,3 +213,88 @@ def test_slot_kernels_match_reference(dtype):
         results.append([summed, scattered, t["rows"].grad, t["segments"].grad, t["weights"].grad])
     for expected, actual in zip(*results, strict=True):
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+HIDDEN = 4
+
+
+def _swiglu_weights(first_expert: int, num_local: int) -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(123)
+    w1 = torch.randn(NUM_EXPERTS, 2 * HIDDEN, DIM, generator=generator)[first_expert : first_expert + num_local]
+    w2 = torch.randn(NUM_EXPERTS, DIM, HIDDEN, generator=generator)[first_expert : first_expert + num_local]
+    return w1.clone().requires_grad_(), w2.clone().requires_grad_()
+
+
+def _run_swiglu(dispatcher, gathered, x, scores, selected, first_expert, num_local, grad_seed, compiled=False):
+    """Output and gradients (tokens, scores, both weights) of SwiGLU experts behind ``dispatcher``: on the grouped
+    expert input (rows after the last group give 0) or, ``gathered``, through the gathered experts' op."""
+    x, scores = x.clone().requires_grad_(), scores.clone().requires_grad_()
+    w1, w2 = _swiglu_weights(first_expert, num_local)
+
+    def grouped(x: torch.Tensor, counts: torch.Tensor, host_counts: torch.Tensor | None = None) -> torch.Tensor:
+        bounds = [0, *torch.cumsum(counts.long(), dim=0).tolist()]
+        outputs = []
+        for e in range(num_local):
+            gate, up = (x[bounds[e] : bounds[e + 1]] @ w1[e].t()).chunk(2, dim=-1)
+            outputs.append((torch.nn.functional.silu(gate) * up) @ w2[e].t())
+        return torch.cat(outputs + [x.new_zeros(x.shape[0] - bounds[-1], DIM)])
+
+    def experts(x: torch.Tensor, *routing: torch.Tensor) -> torch.Tensor:
+        return gathered_experts(x, w1, w2, *routing)
+
+    def forward(x: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        return dispatcher.run(x, scores, selected, experts if gathered else grouped, score_before_experts=False)
+
+    if compiled:
+        torch._dynamo.reset()
+        forward = torch.compile(forward, fullgraph=True, backend="aot_eager")
+    output = forward(x, scores)
+    weight = torch.randn(output.shape, generator=torch.Generator().manual_seed(grad_seed))
+    (output * weight).sum().backward()
+    return output.detach(), x.grad, scores.grad, w1.grad, w2.grad
+
+
+@pytest.mark.parametrize("num_tokens", [0, 3, 8])
+def test_gathered_local_dispatch_matches_reference(num_tokens):
+    x, scores, selected = _routing(0, num_tokens, False)
+    expected = _run_swiglu(LocalTokenDispatcher(NUM_EXPERTS, TOP_K, 8), False, x, scores, selected, 0, NUM_EXPERTS, 10)
+    gathered = GatheredLocalTokenDispatcher(NUM_EXPERTS, TOP_K, 1)
+    for compiled in (False, True):
+        actual = _run_swiglu(gathered, True, x, scores, selected, 0, NUM_EXPERTS, 10, compiled)
+        for a, e in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-5)
+
+
+def _gathered_worker(rank: int, world_size: int, store_path: str, result_path: str) -> None:
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+    torch._dynamo.config.capture_scalar_outputs = True
+    group = dist.group.WORLD
+    num_local = NUM_EXPERTS // world_size
+    first_expert = rank * num_local
+    results = []
+    for index, (num_tokens, local_only) in enumerate(
+        ((5 + 3 * rank, False), (0 if rank == 1 else 4, False), (6, True))
+    ):
+        x, scores, selected = _routing(rank, num_tokens, local_only)
+        args = (x, scores, selected, first_expert, num_local, rank + 10)
+        expected = _run_swiglu(TorchTokenDispatcher(NUM_EXPERTS, TOP_K, 4, group), False, *args)
+        gathered = GatheredPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, 1, group)
+        for compiled in (False, True) if index == 0 else (False,):
+            results.append((_run_swiglu(gathered, True, *args, compiled), expected))
+    torch.save(results, f"{result_path}.{rank}")
+    dist.destroy_process_group()
+
+
+def test_gathered_per_rank_dispatch_matches_per_expert_dispatch():
+    """The gathered experts behind the per-rank dispatch (2 ranks: spread routing, an empty rank, local experts only)
+    against SwiGLU experts behind the per-expert dispatch: outputs and the gradients of the tokens, the routing
+    weights and the expert weights."""
+    world_size = 2
+    with tempfile.TemporaryDirectory() as tmp:
+        store_path, result_path = os.path.join(tmp, "store"), os.path.join(tmp, "result")
+        mp.spawn(_gathered_worker, args=(world_size, store_path, result_path), nprocs=world_size)
+        for rank in range(world_size):
+            for actual, expected in torch.load(f"{result_path}.{rank}"):
+                for a, e in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-5)
