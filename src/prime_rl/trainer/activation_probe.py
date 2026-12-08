@@ -2,9 +2,9 @@
 
 Set ``PRIME_ACTIVATION_PROBE`` to the import path (``my_probes.refusal.RefusalProbe``) of an ``nn.Module``, or of a
 function or class that builds one, with
-- ``layers``: the decoder layers whose output it reads, i.e. the residual stream at the end of each (``-1`` is the last
-  layer). Layer ``i`` is HF ``hidden_states[i + 1]`` and vLLM aux hidden state ``i + 1``, except that the last layer's
-  output is read before the final norm, while HF ``hidden_states[-1]`` is after it.
+- ``layers``: indices into HF ``output_hidden_states``, so a probe fit on ``hidden_states[k]`` reads ``layers=[k]``:
+  ``0`` is the embeddings, ``k`` the residual stream at the end of decoder layer ``k - 1``, and the number of layers
+  (or ``-1``) the final, normed state the LM head reads.
 - ``forward(*hiddens, mask)``: called once per training sample (one packed sequence: a rollout branch, possibly
   several turns) with one fp32 ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after the model
   read token t) and the sample's bool ``[seq_len]`` loss mask (the model-written tokens it trains on). It may mix
@@ -30,19 +30,22 @@ from prime_rl.utils.cp import gather_for_cp_wo_grad
 from prime_rl.utils.utils import import_object
 
 
-def read_after(layer: nn.Module, read) -> None:
-    """Call ``read(output)`` eagerly after each call of ``layer``. A module hook would be traced into the layer's
-    compiled graph (``nn.Module.compile`` compiles ``_call_impl``, which runs the hooks) and recompile it once per hooked
-    layer, so this wraps the compiled call instead. On the outer, checkpoint-wrapped layer it never runs in the backward
-    recompute."""
-    call = layer._compiled_call_impl or layer._call_impl
+def read_around(module: nn.Module, before=None, after=None) -> None:
+    """Call ``before(args, kwargs)`` and ``after(output)`` eagerly around each call of ``module``. A module hook would be
+    traced into a layer's compiled graph (``nn.Module.compile`` compiles ``_call_impl``, which runs the hooks) and
+    recompile it once per hooked layer, so this wraps the compiled call instead. On the outer, checkpoint-wrapped layer
+    it never runs in the backward recompute."""
+    call = module._compiled_call_impl or module._call_impl
 
     def call_and_read(*args, **kwargs):
+        if before is not None:
+            before(args, kwargs)
         output = call(*args, **kwargs)
-        read(output)
+        if after is not None:
+            after(output)
         return output
 
-    layer._compiled_call_impl = call_and_read
+    module._compiled_call_impl = call_and_read
 
 
 def setup_activation_probe(model: nn.Module, device: str = "cuda"):
@@ -55,24 +58,31 @@ def setup_activation_probe(model: nn.Module, device: str = "cuda"):
     probe = (probe if isinstance(probe, nn.Module) else probe()).to(device, torch.float32).eval()
     language_model = get_language_model(model)
     layers, hidden_size = language_model.layers, language_model.config.hidden_size
-    if not probe.layers or not all(-len(layers) <= i < len(layers) for i in probe.layers):
-        raise ValueError(f"Activation probe layers {list(probe.layers)} must be non-empty and within the model")
-    taps = [i % len(layers) for i in probe.layers]
+    if not probe.layers or not all(-len(layers) - 1 <= k <= len(layers) for k in probe.layers):
+        raise ValueError(f"Activation probe layers {list(probe.layers)} must be non-empty hidden_states indices")
+    taps = [k % (len(layers) + 1) for k in probe.layers]
     names = list(getattr(probe, "names", None) or [])
     hiddens = {}
 
-    def read(i: int, output: torch.Tensor | tuple) -> None:
+    def read(k: int, value: torch.Tensor | tuple | None) -> None:
         # Some layers also return integer indices (glm_moe_dsa). Layers that also return float states (hyper-connection
         # streams, block residuals) have no single residual stream, so they are rejected rather than collapsed.
-        hidden, *rest = output if isinstance(output, tuple) else (output,)
+        hidden, *rest = value if isinstance(value, tuple) else (value,)
         if not (isinstance(hidden, torch.Tensor) and hidden.ndim == 3 and hidden.shape[-1] == hidden_size) or any(
             isinstance(t, torch.Tensor) and t.is_floating_point() for t in rest
         ):
-            raise ValueError(f"Activation probe layer {i} does not return one residual stream")
-        hiddens[i] = hidden
+            raise ValueError(f"Activation probe cannot read one residual stream at hidden_states[{k}]")
+        hiddens[k] = hidden
 
-    for i in set(taps):
-        read_after(layers[i], lambda output, i=i: read(i, output))
+    for k in set(taps):
+        if k == 0:  # the embeddings: the first layer's input
+            read_around(
+                layers[0], before=lambda args, kwargs: read(0, args[0] if args else kwargs.get("hidden_states"))
+            )
+        elif k == len(layers):  # the final, normed state: the LM head's input
+            read_around(model.lm_head, before=lambda args, kwargs, k=k: read(k, args[0]))
+        else:  # the residual stream at the end of decoder layer k - 1
+            read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
 
     @torch.no_grad()
     def score(sequence_lengths, loss_mask, env_ids, padding: int = 0, cp_size: int = 1, cp_group=None):
