@@ -195,7 +195,7 @@ class TrainerModelConfig(BaseModelConfig):
     """VLM configuration. Setting this enables vision-language model support."""
 
     conversion_dir: Path | None = None
-    """Directory for the auto-converted weights (written to a `prime`/`hf` subdirectory). If not set, we write into the model snapshot directory."""
+    """Ignored. Weights in the other format (HF or PrimeRL) convert in memory while loading, so nothing is written."""
 
     init: InitConfig = PretrainedInit()
     """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""

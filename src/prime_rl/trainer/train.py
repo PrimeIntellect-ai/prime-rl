@@ -17,7 +17,6 @@ from prime_rl.trainer.ckpt import Progress, prepare_resumed_model_files, setup_c
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
-    get_step_path,
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
 )
@@ -50,7 +49,6 @@ from prime_rl.trainer.pretrain.data import (
     TokenDataset,
     check_ranks_see_same_data,
     detect_separator,
-    saved_data_state,
     setup_token_dataset,
     warn_if_no_document_separator,
 )
@@ -127,7 +125,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
-    checkpoint_step, resume_step_dir, remote_steps = prepare_resumed_model_files(
+    checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model, config.tokenizer, ckpt_dir, config.resume, config.ckpt, checkpoint_step
     )
     # Configurable to support ROCm/AMD GPUs where reduced precision
@@ -177,11 +175,15 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     )
     control_server.start()
 
-    # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
+    # Register a remote-only checkpoint for streaming directly from object storage during load.
+    external_local_path = (
+        config.resume.local_dir / "trainer"
+        if config.resume is not None and config.resume.local_dir is not None
+        else None
+    )
     if config.resume is not None and (resume_url := config.resume.remote_url) is not None:
-        resume_step_dir = ckpt_manager.prefetch_remote_dir(resume_url)
+        ckpt_manager.prefetch_remote_dir(resume_url)
     elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
-        resume_step_dir = get_step_path(ckpt_dir, checkpoint_step)
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
@@ -225,15 +227,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         # A resume sizes the subsets from the checkpoint's data state.
         resume = None
         if checkpoint_step is not None and not (config.ckpt and config.ckpt.skip_dataloader):
-            ckpt_manager.finish_pull()
-            path = (
-                (resume_step_dir / "trainer")
-                if resume_step_dir is not None
-                else ckpt_manager.get_ckpt_path(checkpoint_step)
-            )
             # Without the files, loading the checkpoint fails with its own error.
-            if (path / "dataloader" / "rank_0.pt").exists():
-                resume = (saved_data_state(path / "dataloader"), checkpoint_step)
+            if (
+                data_state := ckpt_manager.load_saved_data_state(checkpoint_step, path=external_local_path)
+            ) is not None:
+                resume = (data_state, checkpoint_step)
 
         def setup_dataset() -> TokenDataset:
             return setup_token_dataset(
@@ -291,11 +289,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     progress = Progress()
 
     if checkpoint_step is not None:
-        external_path = (
-            resume_step_dir / "trainer"
-            if config.resume is not None and config.resume.dir is not None and resume_step_dir is not None
-            else None
-        )
         skip = config.ckpt or TrainerCheckpointConfig()
         ckpt_manager.load(
             checkpoint_step,
@@ -303,13 +296,13 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             [optimizer],
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
-            path=external_path,
+            path=external_local_path,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         if isinstance(dataset, SFTDataset) and not skip.skip_dataloader:
-            path = external_path if external_path is not None else ckpt_manager.get_ckpt_path(checkpoint_step)
-            view = dataset.saved_view(dataloader, path / "dataloader", world.rank, world.world_size)
+            read_rank_state = ckpt_manager.dataloader_state_reader(checkpoint_step, path=external_local_path)
+            view = dataset.saved_view(dataloader, None, world.rank, world.world_size, read_rank_state=read_rank_state)
             views = [json.loads(saved) for saved in all_gather_bytes(json.dumps(view).encode())]
             if (start := dataset.start_together(dataloader, views)) is not None:
                 draw, skipped = start

@@ -101,7 +101,6 @@ from prime_rl.utils.worker_pool import WorkerPool
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
-    get_step_path,
     is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
     resolve_latest_trainer_ckpt_step,
@@ -197,7 +196,7 @@ def train(config: TrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
-    checkpoint_step, resume_step_dir, remote_steps = prepare_resumed_model_files(
+    checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model,
         config.tokenizer,
         ckpt_dir,
@@ -241,11 +240,15 @@ def train(config: TrainerConfig):
     )
     control_server.start()
 
-    # The remote may hold a later step than the disk, and a remote-only step downloads while the trainer starts up
+    # Register a remote-only checkpoint for streaming directly from object storage during load.
+    external_local_path = (
+        config.resume.local_dir / "trainer"
+        if config.resume is not None and config.resume.local_dir is not None
+        else None
+    )
     if config.resume is not None and (resume_url := config.resume.remote_url) is not None:
-        resume_step_dir = ckpt_manager.prefetch_remote_dir(resume_url)
+        ckpt_manager.prefetch_remote_dir(resume_url)
     elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
-        resume_step_dir = get_step_path(ckpt_dir, checkpoint_step)
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
@@ -314,17 +317,12 @@ def train(config: TrainerConfig):
     # Optionally, resume training from a checkpoint
     progress = Progress()
     if checkpoint_step is not None:
-        external_path = (
-            resume_step_dir / "trainer"
-            if config.resume is not None and config.resume.dir is not None and resume_step_dir is not None
-            else None
-        )
         ckpt_manager.load(
             checkpoint_step,
             model,
             [optimizer],
             progress,
-            path=external_path,
+            path=external_local_path,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
