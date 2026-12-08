@@ -1,5 +1,6 @@
 # Adapted/copied from https://github.com/meta-pytorch/torchtune/blob/10c31c0abadf51dfa2bf606637cd81e812e3f8c9/torchtune/training/_activation_offloading.py
 
+from collections import defaultdict
 from contextlib import nullcontext
 
 import psutil
@@ -58,6 +59,12 @@ class OffloadActivations(saved_tensors_hooks):
         >>> loss = ...
         >>> loss.backward()
     """
+
+    # Pinned storages reused across micro-batches, by power-of-two size, and the event after the last copy through each
+    # (by address). A storage is free once nothing else references it, and its next copy waits for that event on the GPU,
+    # so reuse never depends on how far the CPU runs ahead. Storages are never freed: each size keeps its peak in use.
+    pinned_storages: defaultdict[int, list[torch.UntypedStorage]] = defaultdict(list)
+    pinned_events: dict[int, torch.Event] = {}
 
     def __init__(
         self,
@@ -132,6 +139,26 @@ class OffloadActivations(saved_tensors_hooks):
             # get the number of bytes in a tensor, for memory management purposes
             return x.element_size() * x.nelement()  # x.element_size() * x._base_storage().nbytes()
 
+        def empty_cpu_like(activation: torch.Tensor, num_bytes: int) -> torch.Tensor:
+            if not self.use_pin_memory:
+                return torch.empty_like(activation, device="cpu")
+            size = 1 << (num_bytes - 1).bit_length()
+            storages = self.pinned_storages[size]
+            for i, storage in enumerate(storages):
+                if torch._C._storage_Use_Count(storage._cdata) == 1:
+                    torch.accelerator.current_stream().wait_event(self.pinned_events[storage.data_ptr()])
+                    storages.append(storages.pop(i))
+                    break
+            else:
+                storage = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True).untyped_storage()
+                storages.append(storage)
+            layout = torch.empty_like(activation, device="meta")
+            return torch.empty(0, dtype=activation.dtype).set_(storage, 0, layout.size(), layout.stride())
+
+        def record_copy(cpu_tensor: torch.Tensor) -> None:
+            if self.use_pin_memory:
+                self.pinned_events[cpu_tensor.data_ptr()] = torch.accelerator.current_stream().record_event()
+
         # -------- core pack / unpack work -------- #
         def pack_tensor(activation: torch.Tensor) -> int:
             # activations are passed in during forward pass - from here we take over and return a unique id
@@ -187,11 +214,9 @@ class OffloadActivations(saved_tensors_hooks):
 
                 stream = self.s1 if self.use_streams else self.s0
                 with stream:
-                    try:
-                        cpu_tensor = torch.empty_like(activation, pin_memory=self.use_pin_memory, device="cpu")
-                    except NotImplementedError as e:
-                        raise e
+                    cpu_tensor = empty_cpu_like(activation, num_bytes)
                     cpu_tensor.copy_(activation, non_blocking=True)
+                    record_copy(cpu_tensor)
                     self.tracker[tensor_id] = (
                         cpu_tensor,
                         True,
@@ -234,6 +259,7 @@ class OffloadActivations(saved_tensors_hooks):
                     gpu_tensor = shared[1].view(maybe_gpu_tensor.shape)
                 else:
                     gpu_tensor = maybe_gpu_tensor.to(torch.accelerator.current_accelerator(), non_blocking=True)
+                    record_copy(maybe_gpu_tensor)
                 if shared is not None:
                     shared[0] -= 1
                     shared[1] = gpu_tensor
@@ -290,6 +316,7 @@ class OffloadActivations(saved_tensors_hooks):
                     # Kick off the process to bring tensors back
                     with self.s1:
                         gpu_tensor = maybe_gpu_tensor.to(torch.accelerator.current_accelerator(), non_blocking=True)
+                        record_copy(maybe_gpu_tensor)
                         maybe_gpu_tensor = gpu_tensor
 
                     # Tell comp stream to wait for the info to be loaded before executing
