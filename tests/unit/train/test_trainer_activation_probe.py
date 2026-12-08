@@ -7,10 +7,12 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.utils.checkpoint import set_checkpoint_early_stop
 
-from prime_rl.trainer import activation_probe
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
+LENGTHS = [3, 4, 2]  # three packed sequences; the last has no model-written tokens
+MASK = torch.tensor([[False, True, True, False, True, False, True, False, False]])
+ENV_IDS = torch.tensor([0, 0, 0, 1, 1, 1, 1, 0, 0])
 
 
 class Layer(nn.Module):
@@ -23,18 +25,32 @@ class Layer(nn.Module):
         return hidden_states if self.extra is None else (hidden_states, self.extra)
 
 
-class CosineProbe(nn.Module):
-    """Cosine similarity to two directions of the residual stream after the last, the first and the middle layer."""
+class AttentionPoolingProbe(nn.Module):
+    """Attends over the written tokens with a query read at the first layer, pools the last layer's residual stream
+    and scores the pooled state by cosine similarity to two directions: one score per sequence."""
 
-    layers = [-1, 0, 1]
+    layers = [-1, 0]
 
     def __init__(self):
         super().__init__()
-        self.register_buffer("directions", torch.randn(2, H, generator=torch.Generator().manual_seed(0)))
+        generator = torch.Generator().manual_seed(0)
+        self.register_buffer("query", torch.randn(H, generator=generator))
+        self.register_buffer("directions", torch.randn(2, H, generator=generator))
 
-    def forward(self, *hiddens):
-        directions = F.normalize(self.directions, dim=-1)
-        return torch.cat([F.normalize(hidden, dim=-1) @ directions.T for hidden in hiddens], dim=-1)
+    def forward(self, last, first, mask):
+        weights = (first @ self.query).masked_fill(~mask, -torch.inf).softmax(0).nan_to_num()
+        return F.normalize(weights @ last, dim=-1) @ F.normalize(self.directions, dim=-1).T
+
+
+class TokenProbe(nn.Module):
+    """One cosine score per token against the middle layer, and the change across it."""
+
+    layers = [1, 0]
+    names = ["cosine", "update"]
+
+    def forward(self, middle, first, mask):
+        direction = torch.ones(H)
+        return torch.stack([F.cosine_similarity(middle, direction, dim=-1), (middle - first).norm(dim=-1)], dim=-1)
 
 
 def make_model(extra: torch.Tensor | None = None) -> nn.Module:
@@ -56,37 +72,55 @@ def layer_outputs(model: nn.Module, hidden: torch.Tensor) -> list[torch.Tensor]:
 
 
 @pytest.mark.parametrize("extra", [None, torch.zeros(1, dtype=torch.long)])
-def test_probe_scores_the_residual_stream_once_per_forward(monkeypatch, extra):
-    """Without the env var nothing is wrapped. With it, a cosine probe over several layers scores their output residual
-    streams once per forward, chunk by chunk: after a compiled layer, after a checkpointed one (not again in its backward
-    recompute), and past the integer indices some layers also return."""
+def test_probe_scores_whole_sequences_across_layers_and_tokens(monkeypatch, extra):
+    """Without the env var nothing is wrapped. With it, the probe gets each packed sequence's residual streams at its
+    layers, in its order, and pools over tokens; sequences without written tokens are masked out. The layers are read
+    once per forward: after a compiled layer, after a checkpointed one (not again in its backward recompute), and past
+    the integer indices some layers also return."""
     model = make_model(extra)
     model.model.layers[1].compile(backend="eager", fullgraph=True)
     model.model.layers[2] = checkpoint_wrapper(model.model.layers[2])
     monkeypatch.delenv("PRIME_ACTIVATION_PROBE", raising=False)
     assert setup_activation_probe(model, device="cpu") is None
 
-    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.CosineProbe")
-    monkeypatch.setattr(activation_probe, "CHUNK_SIZE", 3)  # several chunks per forward
-    probe = setup_activation_probe(model, device="cpu")
-    for seq_len in (5, 7):
-        with set_checkpoint_early_stop(False):  # the recompute runs the whole checkpointed layer
-            outputs = layer_outputs(model, torch.randn(1, seq_len, H, requires_grad=True))
-            scores = probe.pop("scores")
-            outputs[-1].sum().backward()
-        assert "scores" not in probe
-        expected = CosineProbe()(*(outputs[i].detach() for i in CosineProbe.layers))
-        torch.testing.assert_close(scores, expected)
-        assert scores.shape == (1, seq_len, 6) and not scores.requires_grad
+    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.AttentionPoolingProbe")
+    score = setup_activation_probe(model, device="cpu")
+    with set_checkpoint_early_stop(False):  # the recompute runs the whole checkpointed layer
+        outputs = layer_outputs(model, torch.randn(1, sum(LENGTHS), H, requires_grad=True))
+        stats = score(LENGTHS, MASK, ENV_IDS)
+        outputs[-1].sum().backward()
+    with pytest.raises(KeyError):  # nothing was read again in the backward recompute
+        score(LENGTHS, MASK, ENV_IDS)
+
+    probe, last, first = AttentionPoolingProbe(), outputs[-1][0].detach(), outputs[0][0].detach()
+    expected = [probe(last[s:e], first[s:e], mask=MASK[0, s:e]) for s, e in [(0, 3), (3, 7), (7, 9)]]
+    assert stats.keys() == {"activation_probe/0", "activation_probe/1"}
+    for k in range(2):
+        values, mask, env_ids = stats[f"activation_probe/{k}"]
+        torch.testing.assert_close(values, torch.stack([e[k] for e in expected]))
+        assert mask.tolist() == [True, True, False] and env_ids.tolist() == [0, 1, 0]
+
+
+def test_probe_scores_tokens_under_its_names(monkeypatch):
+    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.TokenProbe")
+    model = make_model()
+    score = setup_activation_probe(model, device="cpu")
+    outputs = layer_outputs(model, torch.randn(1, sum(LENGTHS), H))
+    stats = score(LENGTHS, MASK, ENV_IDS)
+    expected = TokenProbe()(outputs[1][0], outputs[0][0], mask=MASK[0])
+    for k, name in enumerate(TokenProbe.names):
+        values, mask, env_ids = stats[f"activation_probe/{name}"]
+        torch.testing.assert_close(values, expected[:, k])
+        assert torch.equal(mask, MASK[0]) and torch.equal(env_ids, ENV_IDS)
 
 
 def test_probe_rejects_bad_layers_and_layers_without_one_residual_stream(monkeypatch):
-    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.CosineProbe")
-    monkeypatch.setattr(CosineProbe, "layers", [3])
+    monkeypatch.setenv("PRIME_ACTIVATION_PROBE", f"{__name__}.TokenProbe")
+    monkeypatch.setattr(TokenProbe, "layers", [3])
     with pytest.raises(ValueError, match="layers"):
         setup_activation_probe(make_model(), device="cpu")
 
-    monkeypatch.setattr(CosineProbe, "layers", [0])
+    monkeypatch.setattr(TokenProbe, "layers", [0])
     model = make_model(extra=torch.zeros(1, 5, 2, H))  # float states next to the residual, like block residuals
     setup_activation_probe(model, device="cpu")
     with pytest.raises(ValueError, match="residual stream"):
