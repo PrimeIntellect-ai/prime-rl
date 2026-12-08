@@ -87,14 +87,14 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
             selected_experts_indices,
             score_before_experts=score_before_experts,
         )
-        host_num_tokens_per_expert = self.host_num_tokens_per_expert(state)
-        if host_num_tokens_per_expert is None:
+        host_aligned_rows_per_expert = self.host_aligned_rows_per_expert(state)
+        if host_aligned_rows_per_expert is None:
             routed_output = experts(routed_input, num_tokens_per_expert)
         else:
-            routed_output = experts(routed_input, num_tokens_per_expert, host_num_tokens_per_expert)
+            routed_output = experts(routed_input, num_tokens_per_expert, host_aligned_rows_per_expert)
         return self.combine(routed_output, state)
 
-    def host_num_tokens_per_expert(self, state: DispatchState) -> torch.Tensor | None:
+    def host_aligned_rows_per_expert(self, state: DispatchState) -> torch.Tensor | None:
         """The dispatch's ``num_tokens_per_expert`` as a CPU tensor, if it copies the counts to the host anyway; the
         experts then get it as a second routing tensor."""
         return None
@@ -119,7 +119,7 @@ class TorchDispatchState(LocalDispatchState):
     input_splits: torch.Tensor
     output_splits: torch.Tensor
     num_routed_tokens: int
-    host_num_tokens_per_expert: torch.Tensor
+    host_aligned_rows_per_expert: torch.Tensor
 
 
 def aligned_rows_per_expert(counts: torch.Tensor, alignment: int) -> torch.Tensor:
@@ -373,7 +373,7 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
             ).cpu()
         input_splits = host[:ep_degree]
         output_splits = host[ep_degree : 2 * ep_degree]
-        host_num_tokens_per_expert = host[2 * ep_degree :]
+        host_aligned_rows_per_expert = host[2 * ep_degree :]
 
         num_routed_tokens = routed_input.shape[0]
         num_received_tokens = int(output_splits.sum())
@@ -394,12 +394,12 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
             input_splits=input_splits,
             output_splits=output_splits,
             num_routed_tokens=num_routed_tokens,
-            host_num_tokens_per_expert=host_num_tokens_per_expert,
+            host_aligned_rows_per_expert=host_aligned_rows_per_expert,
         )
         return routed_input, num_tokens_per_expert, state
 
-    def host_num_tokens_per_expert(self, state: TorchDispatchState) -> torch.Tensor:
-        return state.host_num_tokens_per_expert
+    def host_aligned_rows_per_expert(self, state: TorchDispatchState) -> torch.Tensor:
+        return state.host_aligned_rows_per_expert
 
     def combine(self, routed_output: torch.Tensor, state: TorchDispatchState) -> torch.Tensor:
         routed_output = unpermute_from_grouped_gemm(routed_output, state.permutation)

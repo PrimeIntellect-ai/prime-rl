@@ -21,8 +21,9 @@ def to_local(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class ExpertCompute(Protocol):
-    """Expert compute on dispatched tokens grouped by expert. ``host_num_tokens_per_expert`` is
-    ``num_tokens_per_expert`` as a CPU tensor when the dispatch has copied it to the host."""
+    """Expert compute on dispatched tokens grouped by expert. ``host_aligned_rows_per_expert`` is
+    ``num_tokens_per_expert`` (the expert input's rows per expert, alignment included) as a CPU tensor when the
+    dispatch has copied it to the host."""
 
     token_group_alignment: int
 
@@ -33,7 +34,7 @@ class ExpertCompute(Protocol):
         experts: "GroupedExperts",
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None = None,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor: ...
 
 
@@ -88,7 +89,7 @@ class GroupedGemmExpertCompute:
         experts: "GroupedExperts",
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None = None,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert x.dim() == 2
 
@@ -97,15 +98,15 @@ class GroupedGemmExpertCompute:
 
         if experts.gate_up_proj is None:
             up_proj = to_local(experts.up_proj).transpose(-2, -1)
-            up = self._grouped_mm(x_bf16, up_proj.bfloat16(), offsets, host_num_tokens_per_expert)
+            up = self._grouped_mm(x_bf16, up_proj.bfloat16(), offsets, host_aligned_rows_per_expert)
 
             gate = None
             if experts.gate_proj is not None:
                 gate_proj = to_local(experts.gate_proj).transpose(-2, -1)
-                gate = self._grouped_mm(x_bf16, gate_proj.bfloat16(), offsets, host_num_tokens_per_expert)
+                gate = self._grouped_mm(x_bf16, gate_proj.bfloat16(), offsets, host_aligned_rows_per_expert)
         else:
             gate_up_proj = to_local(experts.gate_up_proj).transpose(-2, -1)
-            gate_up = self._grouped_mm(x_bf16, gate_up_proj.bfloat16(), offsets, host_num_tokens_per_expert)
+            gate_up = self._grouped_mm(x_bf16, gate_up_proj.bfloat16(), offsets, host_aligned_rows_per_expert)
             gate, up = gate_up.chunk(2, dim=-1)
 
         if experts.up_proj_bias is not None:
@@ -118,7 +119,7 @@ class GroupedGemmExpertCompute:
 
         hidden = experts.activation.apply(gate, up)
         down_proj = to_local(experts.down_proj).transpose(-2, -1)
-        output = self._grouped_mm(hidden, down_proj.bfloat16(), offsets, host_num_tokens_per_expert)
+        output = self._grouped_mm(hidden, down_proj.bfloat16(), offsets, host_aligned_rows_per_expert)
         if experts.down_proj_bias is not None:
             down_proj_bias = to_local(experts.down_proj_bias)
             output = output + broadcast_expert_bias(down_proj_bias, num_tokens_per_expert, output.shape[0]).bfloat16()
@@ -129,7 +130,7 @@ class GroupedGemmExpertCompute:
         x: torch.Tensor,
         weight: torch.Tensor,
         offsets: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None,
+        host_aligned_rows_per_expert: torch.Tensor | None,
     ) -> torch.Tensor:
         return self.gemm(x, weight, offsets)
 
@@ -151,10 +152,10 @@ class DeepGemmFP8ExpertCompute(GroupedGemmExpertCompute):
         x: torch.Tensor,
         weight: torch.Tensor,
         offsets: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None,
+        host_aligned_rows_per_expert: torch.Tensor | None,
     ) -> torch.Tensor:
         # The weight gradient's grouped GEMM takes the rows per expert on the host.
-        return self.gemm(x, weight, offsets, host_num_tokens_per_expert)
+        return self.gemm(x, weight, offsets, host_aligned_rows_per_expert)
 
 
 class MXFP8ExpertCompute(GroupedGemmExpertCompute):

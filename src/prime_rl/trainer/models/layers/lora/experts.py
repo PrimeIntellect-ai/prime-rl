@@ -67,7 +67,7 @@ class LoRAGroupedExperts(LoRAModule):
         self,
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None = None,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         lora_x = self.lora_dropout(x)
@@ -122,7 +122,7 @@ class LoRAGptOssGroupedExperts(LoRAModule):
         self,
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None = None,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor:
         base = self.base_layer
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)

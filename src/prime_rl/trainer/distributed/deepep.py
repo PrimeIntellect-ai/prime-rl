@@ -65,13 +65,13 @@ def _dispatch(
     num_local_experts = len(recv_num_tokens_per_expert)
     expert_keys = recv_topk_idx.flatten().masked_fill(recv_topk_idx.flatten() < 0, num_local_experts)
     expert_order = torch.argsort(expert_keys, stable=True)[: sum(recv_num_tokens_per_expert)]
-    host_num_tokens_per_expert = torch.tensor(recv_num_tokens_per_expert, pin_memory=True)
+    host_recv_counts = torch.tensor(recv_num_tokens_per_expert, pin_memory=True)
     return (
         recv_x,
         recv_topk_weights,
         expert_order,
-        host_num_tokens_per_expert.to(x.device, non_blocking=True),
-        aligned_rows_per_expert(host_num_tokens_per_expert, alignment),
+        host_recv_counts.to(x.device, non_blocking=True),
+        aligned_rows_per_expert(host_recv_counts, alignment),
         _store_handle(handle),
     )
 
@@ -205,7 +205,7 @@ class DeepEPDispatchState:
     permutation: PermutationState
     num_input_tokens: int
     handle_id: torch.Tensor
-    host_num_tokens_per_expert: torch.Tensor
+    host_aligned_rows_per_expert: torch.Tensor
 
 
 class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
@@ -236,7 +236,7 @@ class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
         assert x.dtype == torch.bfloat16, f"DeepEP dispatch takes bf16 hidden states, got {x.dtype}"
         top_scores = top_scores.float().contiguous()
         selected_experts_indices = selected_experts_indices.masked_fill(top_scores == 0, -1).contiguous()
-        recv_x, recv_scores, expert_order, num_tokens_per_expert, host_num_tokens_per_expert, handle_id = (
+        recv_x, recv_scores, expert_order, num_tokens_per_expert, host_aligned_rows_per_expert, handle_id = (
             torch.ops.deepep.dispatch(
                 x, selected_experts_indices, top_scores, self.num_experts, self.token_group_alignment
             )
@@ -269,12 +269,12 @@ class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
             permutation=permutation,
             num_input_tokens=x.shape[0],
             handle_id=handle_id,
-            host_num_tokens_per_expert=host_num_tokens_per_expert,
+            host_aligned_rows_per_expert=host_aligned_rows_per_expert,
         )
         return routed_input, num_tokens_per_expert, state
 
-    def host_num_tokens_per_expert(self, state: DeepEPDispatchState) -> torch.Tensor:
-        return state.host_num_tokens_per_expert
+    def host_aligned_rows_per_expert(self, state: DeepEPDispatchState) -> torch.Tensor:
+        return state.host_aligned_rows_per_expert
 
     def combine(self, routed_output: torch.Tensor, state: DeepEPDispatchState) -> torch.Tensor:
         output_dtype = routed_output.dtype

@@ -31,7 +31,7 @@ class SonicMoEExpertCompute:
         experts: "GroupedExperts",
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
-        host_num_tokens_per_expert: torch.Tensor | None = None,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor:
         gate_up = to_local(experts.gate_up_proj)
         down = to_local(experts.down_proj)
