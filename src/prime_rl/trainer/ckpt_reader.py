@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import pickle
 import queue
 import threading
 from collections.abc import Callable
@@ -30,6 +29,7 @@ from torch.distributed.checkpoint.planner import LoadItemType, ReadItem
 from torch.futures import Future
 
 from prime_rl.trainer.ckpt_sync import SyncProgressReporter
+from prime_rl.trainer.dcp_safety import load_dcp_metadata
 from prime_rl.utils.ckpt_store import TRAINER_METADATA_FILE as METADATA_FILE
 from prime_rl.utils.logger import get_logger
 
@@ -261,7 +261,7 @@ class StreamingObjectStoreReader(StorageReader):
     def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
         if self._metadata is None:
             raw = bytes(obstore.get(self.remote, self._object_key(METADATA_FILE)).bytes())
-            self._metadata = pickle.loads(raw)
+            self._metadata = load_dcp_metadata(raw)
         if getattr(self._metadata, "storage_meta", None) is None:
             self._metadata.storage_meta = StorageMeta()
         self._metadata.storage_meta.load_id = self.load_id
