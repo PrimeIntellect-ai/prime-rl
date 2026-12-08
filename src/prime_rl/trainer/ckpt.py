@@ -91,7 +91,7 @@ from prime_rl.utils.utils import register_exit_callback
 EXIT_WAIT_TIMEOUT_SECONDS = 600
 """How long an exiting trainer waits for a pending async checkpoint write."""
 
-TRASH_PREFIX = ".deleting-"
+TRASH_DIR = ".trash"
 """Prefix of a past checkpoint's step directory, renamed so while the master removes it."""
 
 
@@ -677,6 +677,8 @@ class CheckpointManager:
         self.pending: PendingSave | None = None
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
+        # The deleter runs in order, so the last deletion's future covers all earlier ones
+        self.deleting: Future | None = None
         # The prime -> HF mapping of the saved weights depends only on the model's structure, so it is built once
         self.mapping: dict[str, Any] | None = None
         self.mapping_built = False
@@ -690,8 +692,8 @@ class CheckpointManager:
             self.ckpt_steps = all_steps
         # Past checkpoints an earlier process was still removing when it exited
         if self.world.is_master:
-            for trash_path in self.ckpt_dir.glob(f"{TRASH_PREFIX}step_*"):
-                self._deleter().submit(try_rmtree, trash_path)
+            for trash_path in (self.ckpt_dir / TRASH_DIR).glob("*"):
+                self.deleting = self._deleter().submit(try_rmtree, trash_path)
 
         # With a remote, a sync process per node moves the checkpoints (see ckpt_sync). The remote's committed steps
         # are cut at the resume step like the disk's; the ones past it are another timeline's, removed if this run
@@ -746,6 +748,7 @@ class CheckpointManager:
         if self.deleter is not None:
             self.deleter.shutdown(wait=True)
             self.deleter = None
+            self.deleting = None
         if self.sync is not None:
             self._stop_sync()
         if self.remote is not None:
@@ -1235,8 +1238,8 @@ class CheckpointManager:
         self._register(pending.step)
 
     def wait_before_exit(self) -> bool:
-        """Let a pending async write finish before the process exits (on a failure or Ctrl-C), so its step is not
-        lost. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
+        """Let a pending async write finish before the process exits on a failure, so its step is kept on local disk.
+        Ctrl-C, SIGTERM and SIGKILL end every rank without reaching this wait. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
         failed or unfinished write is logged, not raised, so it does not replace the error the process exits with.
         Returns whether the write is still running, inside the write group's collectives."""
         if self.pending is None:
@@ -1248,24 +1251,26 @@ class CheckpointManager:
         )
         try:
             self.wait(timeout=EXIT_WAIT_TIMEOUT_SECONDS)
-        except TimeoutError:
-            self.logger.error(f"The checkpoint of step {step} was not written in time; a resume skips it")
-            return True
         except Exception:
+            # Decided by the write's state, so a write that itself failed with a TimeoutError is reported as failed
+            if self.pending is not None and not self.pending.write.done():
+                self.logger.error(f"The checkpoint of step {step} was not written in time; a resume skips it")
+                return True
             self.logger.opt(exception=True).error("The checkpoint write failed")
         return False
 
     def _delete_in_background(self, step_path: Path) -> None:
         """Rename a step directory out of the step names, then remove it in the deleter thread. The rename is atomic,
-        so a process killed mid-removal leaves a trash directory that no step listing reads (removed at the next
-        start), never a partial step that a resume could pick."""
-        trash_path = step_path.with_name(f"{TRASH_PREFIX}{step_path.name}-{time.time_ns()}")
+        so a process killed mid-removal leaves an entry of the trash directory that no step listing reads (removed at
+        the next start), never a partial step that a resume could pick."""
+        trash_path = self.ckpt_dir / TRASH_DIR / f"{step_path.name}-{time.time_ns()}"
         try:
+            trash_path.parent.mkdir(exist_ok=True)
             step_path.rename(trash_path)
         except OSError as error:
             self.logger.warning(f"Failed to move {step_path} out of the checkpoints: {error}, skipping cleanup")
             return
-        self._deleter().submit(try_rmtree, trash_path)
+        self.deleting = self._deleter().submit(try_rmtree, trash_path)
 
     def _deleter(self) -> ThreadPoolExecutor:
         if self.deleter is None:
@@ -1285,6 +1290,11 @@ class CheckpointManager:
         # can take minutes on a parallel FS, so it runs in the background; with one, node 0's sync process (the
         # master's) deletes it after its upload.
         if self.world.is_master:
+            if self.deleting is not None and not self.deleting.done():
+                self.logger.warning(
+                    "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
+                )
+                self.deleting.result()
             for step in self.ckpt_steps:
                 if step in steps_to_keep:
                     continue
