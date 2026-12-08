@@ -117,6 +117,7 @@ class ModelFiles:
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
+NFS_WAIT_TIMEOUT_SECONDS = 120
 MODEL_STATE_PREFIX = "app.model."
 _LAYER_INDEX = re.compile(r"\.(?:layers|blocks)\.(\d+)\.")
 
@@ -1244,8 +1245,10 @@ def prepare_resumed_model_files(
     *,
     require_orchestrator: bool = False,
 ) -> tuple[int | None, Path | None, RemoteSteps | None]:
-    """List the remote store once on rank 0, broadcast the resolved resume step and remote summary to all ranks,
-    and fetch remote ``ModelFiles`` (``config.json``, tokenizer) before ``use_resumed_model_files``."""
+    """Broadcast rank 0's resolved resume step (and, with a remote, its one listing of the store) to all ranks, and when
+    ``model.name`` is named like a checkpoint step directory (it may no longer exist), fetch the resumed step's remote
+    ``ModelFiles`` (``config.json``, tokenizer) on each node's local rank 0 and switch every rank to them if rank 0
+    sees them."""
     from prime_rl.trainer.model import use_resumed_model_files
 
     world = get_world()
@@ -1276,6 +1279,8 @@ def prepare_resumed_model_files(
             raise RuntimeError("Rank 0 failed while listing remote checkpoints; see rank 0 logs")
         remote_steps = payload[0]  # type: ignore[assignment]
         checkpoint_step = payload[1]  # type: ignore[assignment]
+    else:
+        checkpoint_step = _master_step(checkpoint_step)
 
     if resume is None:
         return None, None, remote_steps
@@ -1293,21 +1298,21 @@ def prepare_resumed_model_files(
             return None, None, remote_steps
         step_dir = get_step_path(ckpt_dir, checkpoint_step)
 
-    if has_step_dir_name(model.name) and remote_parent_url is not None:
-        if world.is_master:
-            pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir)
-        torch.distributed.barrier(group=get_dcp_group())
-    use_resumed_model_files(model, tokenizer, step_dir)
+    if has_step_dir_name(model.name):
+        if remote_parent_url is not None:
+            _run_on_local_master(lambda: pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir))
+        if _all_ranks_see_master_file(step_dir / "config.json"):
+            use_resumed_model_files(model, tokenizer, step_dir)
     return checkpoint_step, step_dir, remote_steps
 
 
 def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfig) -> Path | str | None:
     """The trainer checkpoint a fresh run initializes its weights from: ``model.name``'s ``trainer/`` when it is a
-    checkpoint step directory and ``model.init`` is ``pretrained``. A remote step directory's ``ModelFiles`` are
-    fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
-    then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
+    checkpoint step directory (as rank 0 sees it) and ``model.init`` is ``pretrained``. A remote step directory's
+    ``ModelFiles`` are fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset
+    ``tokenizer.name`` then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
     step_dir = model.name
-    if not is_checkpoint_step_dir(step_dir):
+    if not _master_flag(lambda: is_checkpoint_step_dir(step_dir), error_context=f"checking model.name {step_dir}"):
         return None
     if is_remote_url(step_dir):
         _run_on_local_master(lambda: fetch_remote_model_files(step_dir))
@@ -1332,6 +1337,53 @@ def _run_on_local_master(fn: Callable[[], Any]) -> None:
         raise error
     if failed.item():
         raise RuntimeError("A local rank 0 failed to fetch the remote model files; see its logs")
+
+
+def _master_flag(fn: Callable[[], bool], *, error_context: str) -> bool:
+    """``fn()`` on rank 0, broadcast over ``get_dcp_group()`` so that every rank acts on rank 0's view of the files,
+    failing every rank if rank 0 raised."""
+    code = torch.zeros(1, dtype=torch.int32)
+    master_error: BaseException | None = None
+    if get_world().is_master:
+        try:
+            code[0] = int(fn())
+        except BaseException as err:
+            master_error = err
+            code[0] = -1
+    torch.distributed.broadcast(code, src=0, group=get_dcp_group())
+    if master_error is not None:
+        raise master_error
+    if code.item() == -1:
+        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
+    return bool(code.item())
+
+
+def _master_step(step: int | None) -> int | None:
+    """Rank 0's ``step`` on every rank, broadcast over ``get_dcp_group()``."""
+    code = torch.tensor([-1 if step is None else step], dtype=torch.int64)
+    torch.distributed.broadcast(code, src=0, group=get_dcp_group())
+    return None if code.item() == -1 else int(code.item())
+
+
+def _all_ranks_see_master_file(path: Path) -> bool:
+    """Whether rank 0 sees ``path``; if it does, every rank waits up to ``NFS_WAIT_TIMEOUT_SECONDS`` to see it too, since
+    another node's NFS client may still cache it as missing, and all ranks fail if one does not."""
+    from prime_rl.transports.weights.base import marker_exists
+
+    if not _master_flag(lambda: marker_exists(path), error_context=f"checking for {path}"):
+        return False
+    world = get_world()
+    deadline = time.monotonic() + NFS_WAIT_TIMEOUT_SECONDS
+    while not (visible := marker_exists(path)) and time.monotonic() < deadline:
+        time.sleep(1)
+    first_blind_rank = torch.tensor([world.world_size if visible else world.rank], dtype=torch.int64)
+    torch.distributed.all_reduce(first_blind_rank, op=torch.distributed.ReduceOp.MIN, group=get_dcp_group())
+    if first_blind_rank.item() < world.world_size:
+        raise FileNotFoundError(
+            f"Rank 0 sees {path}, but rank {first_blind_rank.item()} still did not after {NFS_WAIT_TIMEOUT_SECONDS} s: "
+            "its node's view of the shared filesystem is stale (e.g. its NFS client cached the file as missing)"
+        )
+    return True
 
 
 def setup_ckpt_manager(
