@@ -114,18 +114,18 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `gpt-oss-20b` | [✓](gpt-oss-20b/gpu/sft/h100.toml) |  |  |  | [✓](gpt-oss-20b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `gpt-oss-20b` |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `nemotron-3.5-lightning` | [✓](nemotron-3.5-lightning/gpu/sft/h100.toml) | [✓](nemotron-3.5-lightning/gpu/sft/h200.toml) |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h100.toml) | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-lightning` |  |  |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h100.toml) | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
-| `qwen3.5-0.8b` | [✓](qwen3.5-0.8b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-0.8b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
-| `qwen3.5-2b` | [✓](qwen3.5-2b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-2b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
-| `qwen3.5-4b` | [✓](qwen3.5-4b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-4b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-0.8b` |  |  |  |  | [✓](qwen3.5-0.8b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-2b` |  |  |  |  | [✓](qwen3.5-2b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-4b` |  |  |  |  | [✓](qwen3.5-4b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.5-9b` | [✓](qwen3.5-9b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-9b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
