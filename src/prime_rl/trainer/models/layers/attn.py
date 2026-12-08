@@ -136,6 +136,7 @@ def _flash_attn_4_varlen_setup_context(ctx, inputs, output) -> None:
         learnable_sink,
     ) = inputs
     out, lse = output
+    ctx.mark_non_differentiable(lse)
     ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, learnable_sink)
     ctx.max_seqlen = (max_seqlen_q, max_seqlen_k)
     ctx.causal = causal
@@ -386,6 +387,7 @@ def _(dout, q, k, v, *args):
 def _flash_attn_varlen_setup_context(ctx, inputs, output) -> None:
     q, k, v, cu_seqlens_q, cu_seqlens_k, *scalar_args = inputs
     out, lse = output
+    ctx.mark_non_differentiable(lse)
     ctx.save_for_backward(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k)
     ctx.scalar_args = scalar_args
 
