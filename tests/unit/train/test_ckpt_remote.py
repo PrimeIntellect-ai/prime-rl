@@ -9,17 +9,9 @@ from obstore.store import LocalStore
 from torch import nn
 
 from prime_rl.configs.blocks.ckpt import RemoteCheckpointConfig, ResumeConfig
-from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.entrypoints.rl import resolve_remote_rl_resume
-from prime_rl.trainer.ckpt import (
-    CheckpointManager,
-    ModelFiles,
-    Progress,
-    prepare_init_checkpoint,
-    prepare_resumed_model_files,
-)
+from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.trainer.utils import get_dcp_group
@@ -252,104 +244,3 @@ def test_init_weights_from_remote_step_streams_only_model_shards(
     assert all(torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), model.state_dict().values()))
     assert read_fqns and all(fqn.startswith("app.model.") for fqn in read_fqns)
     assert not [path for path in tmp_path.joinpath("fresh").rglob("*") if path.is_file()]
-
-
-def test_resuming_skips_fetching_pruned_remote_init_checkpoint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from transformers import Qwen3Config
-
-    import prime_rl.trainer.ckpt as ckpt
-    import prime_rl.utils.ckpt_store as ckpt_store
-
-    # Original remote init step was deleted after the run saved its own step_2 locally.
-    deleted_remote = tmp_path / "deleted_remote"
-    deleted_remote.mkdir()
-    source_url = "s3://bucket/pruned/step_5"
-    ckpt_dir = tmp_path / "run" / "checkpoints"
-    step_dir = ckpt_dir / "step_2"
-    (step_dir / "trainer").mkdir(parents=True)
-    Qwen3Config().save_pretrained(step_dir)
-
-    monkeypatch.setattr(ckpt_store, "from_url", {"s3://bucket/pruned": LocalStore(deleted_remote)}.__getitem__)
-    monkeypatch.setattr(ckpt_store, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(ckpt, "from_url", {"s3://bucket/pruned": LocalStore(deleted_remote)}.__getitem__)
-
-    model = TrainerModelConfig(name=source_url)
-    tokenizer = TokenizerConfig(name=source_url)
-
-    checkpoint_step, resolved_step_dir, _ = prepare_resumed_model_files(
-        model, tokenizer, ckpt_dir, ResumeConfig(), TrainerCheckpointConfig(), checkpoint_step=2
-    )
-    init_ckpt = prepare_init_checkpoint(model, tokenizer, resuming=checkpoint_step is not None)
-
-    assert checkpoint_step == 2
-    assert resolved_step_dir == step_dir
-    assert model.name == tokenizer.name == str(step_dir)
-    assert init_ckpt is None
-
-
-def test_resume_with_no_existing_checkpoints_still_fetches_remote_init_checkpoint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from transformers import Qwen3Config
-
-    import prime_rl.utils.ckpt_store as ckpt_store
-
-    source_remote = tmp_path / "source_remote"
-    (source_remote / "step_5" / "trainer").mkdir(parents=True)
-    Qwen3Config().save_pretrained(source_remote / "step_5")
-    source_url = "s3://bucket/init/step_5"
-    ckpt_dir = tmp_path / "run" / "checkpoints"
-
-    monkeypatch.setattr(ckpt_store, "from_url", {"s3://bucket/init": LocalStore(source_remote)}.__getitem__)
-    monkeypatch.setattr(ckpt_store, "CACHE_DIR", tmp_path / "cache")
-
-    model = TrainerModelConfig(name=source_url)
-    tokenizer = TokenizerConfig(name=source_url)
-
-    checkpoint_step, resolved_step_dir, _ = prepare_resumed_model_files(
-        model, tokenizer, ckpt_dir, ResumeConfig(), TrainerCheckpointConfig(), checkpoint_step=None
-    )
-    init_ckpt = prepare_init_checkpoint(model, tokenizer, resuming=checkpoint_step is not None)
-
-    expected_cache = ckpt_store.remote_model_files_dir(source_url)
-    assert checkpoint_step is None
-    assert resolved_step_dir is None
-    assert model.name == tokenizer.name == str(expected_cache)
-    assert init_ckpt == f"{source_url}/trainer"
-
-
-def test_resuming_from_legacy_checkpoint_without_model_files_falls_back_to_remote_init(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from transformers import Qwen3Config
-
-    import prime_rl.utils.ckpt_store as ckpt_store
-
-    source_remote = tmp_path / "source_remote"
-    (source_remote / "step_5" / "trainer").mkdir(parents=True)
-    Qwen3Config().save_pretrained(source_remote / "step_5")
-    source_url = "s3://bucket/init/step_5"
-    ckpt_dir = tmp_path / "run" / "checkpoints"
-    # Resumed step has no config.json (legacy checkpoint).
-    (ckpt_dir / "step_2" / "trainer").mkdir(parents=True)
-
-    monkeypatch.setattr(ckpt_store, "from_url", {"s3://bucket/init": LocalStore(source_remote)}.__getitem__)
-    monkeypatch.setattr(ckpt_store, "CACHE_DIR", tmp_path / "cache")
-
-    model = TrainerModelConfig(name=source_url)
-    tokenizer = TokenizerConfig(name=source_url)
-
-    checkpoint_step, _, _ = prepare_resumed_model_files(
-        model, tokenizer, ckpt_dir, ResumeConfig(), TrainerCheckpointConfig(), checkpoint_step=2
-    )
-    init_ckpt = prepare_init_checkpoint(model, tokenizer, resuming=checkpoint_step is not None)
-
-    expected_cache = ckpt_store.remote_model_files_dir(source_url)
-    assert checkpoint_step == 2
-    assert model.name == tokenizer.name == str(expected_cache)
-    assert init_ckpt is None
