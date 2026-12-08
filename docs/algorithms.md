@@ -180,9 +180,9 @@ Long rollouts span several weight updates, and finished rollouts can wait in the
 - **Token staleness** is the policy version a batch trains on ($n-1$ at step $n$) minus the policy version that sampled the token. Engines label each sampled token with that version. Tokens without a label (Dynamo engines) take their rollout's dispatch version.
 - **Rollout staleness** is the max token staleness of the rollout. It splits into **in-flight** staleness (weight updates between the rollout's oldest token and its completion) and **in-queue** staleness (weight updates while the rollout waits to ship).
 
-`orchestrator.max_staleness` (default 8) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train. By default, rollouts are never cancelled for staleness.
+`orchestrator.max_staleness` (default 16) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train.
 
-A fresh token still attends to the KVs of every earlier token, and the oldest of those KVs come from the rollout's dispatch version. Set `orchestrator.strict_staleness = true` to bound that KV staleness too. A rollout then counts as old as its dispatch version. The orchestrator drops queued rollouts past `max_staleness` whole, and cancels in-flight groups past it before each weight update. No trained token attends to a KV older than `max_staleness`.
+A fresh token still attends to the KVs of every earlier token, and the oldest of those KVs come from the rollout's dispatch version. `orchestrator.strict_staleness` (default `true`) bounds that KV staleness too. A rollout then counts as old as its dispatch version. The orchestrator drops queued rollouts past `max_staleness` whole, and cancels in-flight groups past it before each weight update. No trained token attends to a KV older than `max_staleness`.
 
 The orchestrator ships each sample's per-token staleness to the trainer. The trainer logs the mismatch KL per log2 staleness bin (`0`, `1`, `2-3`, `4-7`, …, `64+`) as `mismatch_kl_by_staleness/{bin}/{mean,std,max}`. Use these metrics to separate the drift that staleness causes from the trainer–inference numerical mismatch: bin `0` holds only the numerical mismatch.
 
