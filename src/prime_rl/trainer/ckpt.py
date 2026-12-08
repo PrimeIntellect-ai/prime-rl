@@ -1388,7 +1388,8 @@ def _all_ranks_see_master_file(path: Path) -> bool:
         raise FileNotFoundError(
             f"Rank 0 sees {path}, but rank {first_blind_rank.item()} could not see it within {NFS_WAIT_TIMEOUT_SECONDS} s: "
             "its node's view of the shared filesystem is stale (e.g. its NFS client cached the file as missing) or "
-            "failing (see that rank's error)"
+            "failing (see that rank's error), or the checkpoint directory is not shared across nodes (then set "
+            "ckpt.remote.dir to resume through an object store)"
         )
     return True
 
