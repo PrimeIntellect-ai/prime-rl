@@ -2,8 +2,8 @@
 # Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
 # `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h100.toml @ recipes/data/rl/math.toml
-#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h100.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
 seq_len = 65536
 

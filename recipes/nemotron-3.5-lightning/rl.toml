@@ -2,7 +2,7 @@
 # Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
 # `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/nemotron-3.5-lightning/rl.toml @ recipes/nemotron-3.5-lightning/gpu/rl/h100.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/nemotron-3.5-lightning/rl.toml @ recipes/nemotron-3.5-lightning/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 #   uv run rl @ recipes/nemotron-3.5-lightning/rl.toml @ recipes/nemotron-3.5-lightning/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144

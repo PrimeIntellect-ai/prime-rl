@@ -14,7 +14,7 @@ name = "Qwen/Qwen3.5-2B"
 
 [trainer.optim]
 type = "adamw"
-lr = 2e-6
+lr = 1e-6
 
 [inference.vllm]
 max_model_len = 65536
