@@ -318,6 +318,7 @@ def test_backward_with_host_counts_does_not_sync_with_the_host():
     """Given the counts per expert on the host (as the EP dispatchers pass them), the backward launches without a
     device-to-host sync, and its gradients are the same bytes as when it copies the counts from the device."""
     x, weight, offs, _, probe = _inputs(COUNTS["ragged"], 512, 256, "align128")
+    used_rows = int(offs[-1])
     expected = _run_op(x, weight, offs, probe)
     x_leaf = x.clone().requires_grad_(True)
     weight_leaf = weight.clone().requires_grad_(True)
@@ -328,5 +329,7 @@ def test_backward_with_host_counts_does_not_sync_with_the_host():
     with _forbid_device_to_host_sync():
         loss.backward()
 
-    for actual, reference, label in zip((out.detach(), x_leaf.grad, weight_leaf.grad), expected, ("out", "x", "w")):
-        _assert_bitwise(actual, reference, label)
+    # The op leaves the rows of `out` and `grad_x` past `offs[-1]` unwritten
+    _assert_bitwise(out.detach()[:used_rows], expected[0][:used_rows], "out")
+    _assert_bitwise(x_leaf.grad[:used_rows], expected[1][:used_rows], "grad_x")
+    _assert_bitwise(weight_leaf.grad, expected[2], "grad_weight")
