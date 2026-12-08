@@ -3,11 +3,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from pydantic import ValidationError
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.utils.checkpoint import set_checkpoint_early_stop
 
-from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig, check_probe_names
+from prime_rl.trainer import activation_probe
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
@@ -70,8 +72,9 @@ class TokenProbe(nn.Module):
 
 
 class NormProbe(nn.Module):
-    """One unnamed score per sequence: the mean norm of the written tokens' embeddings."""
+    """One unnamed score per sequence: the mean norm of the written tokens' embeddings, under the probe's own name."""
 
+    name = "norm"
     layers = [0]
 
     def forward(self, embeddings, mask):
@@ -150,13 +153,20 @@ def test_probe_scores_tokens_under_its_names(monkeypatch, layers):
         assert values.shape == (n,) and torch.equal(mask, MASK[0, :n]) and torch.equal(env_ids, ENV_IDS[:n])
 
 
-def test_several_probes_share_reads_and_get_distinct_names():
-    """Each probe is keyed by its entry's name, else its class name; a single unnamed output is the probe's own key.
-    Probes reading the same hidden state share one read. Colliding names are rejected."""
+def test_several_probes_share_reads_and_get_distinct_names(monkeypatch):
+    """Each probe is keyed by its entry's name, else its own ``name``, else its class name; a single unnamed output is
+    the probe's own key. Each hidden state is read once however many probes read it, and each probe is scored on its
+    own. Colliding names are rejected."""
+    wraps = []
+    read_around = activation_probe.read_around
+    monkeypatch.setattr(
+        activation_probe, "read_around", lambda *args, **kwargs: wraps.append(1) or read_around(*args, **kwargs)
+    )
     model = make_model()
     score = setup_activation_probe(
         model, probes("AttentionPoolingProbe", "TokenProbe", "NormProbe", TokenProbe="tok"), device="cpu"
     )
+    assert len(wraps) == 4  # hidden_states[0] (read by all three), [1], [2] and [3]
     states = [state[0] for state in hidden_states(model, torch.randn(1, sum(LENGTHS), H))]
     stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
     assert stats.keys() == {
@@ -164,15 +174,31 @@ def test_several_probes_share_reads_and_get_distinct_names():
         "activation_probe/AttentionPoolingProbe/1",
         "activation_probe/tok/cosine",
         "activation_probe/tok/update",
-        "activation_probe/NormProbe",
+        "activation_probe/norm",
     }
-    values, mask, _ = stats["activation_probe/NormProbe"]
-    expected = [NormProbe()(states[0][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]
-    torch.testing.assert_close(values[:2], torch.stack(expected))
+    values, mask, _ = stats["activation_probe/norm"]
+    torch.testing.assert_close(
+        values[:2], torch.stack([NormProbe()(states[0][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]])
+    )
     assert mask.tolist() == [True, True, False]
+    values, mask, _ = stats["activation_probe/tok/cosine"]
+    expected = torch.cat([TokenProbe()(states[1][s:e], states[0][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]])
+    torch.testing.assert_close(values[:7], expected[:, 0])
+    assert torch.equal(mask, MASK[0, : sum(LENGTHS) - PADDING])
 
     with pytest.raises(ValueError, match="collide"):
-        setup_activation_probe(make_model(), probes("NormProbe", "NormProbe"), device="cpu")
+        setup_activation_probe(
+            make_model(), probes("NormProbe", "AttentionPoolingProbe", AttentionPoolingProbe="norm"), device="cpu"
+        )
+
+
+def test_probe_configs_reject_names_that_would_collide():
+    with pytest.raises(ValidationError):
+        ActivationProbeConfig(import_path="my_probes.RefusalProbe", name="a/b")
+    with pytest.raises(ValueError, match="collide"):
+        check_probe_names(probes("NormProbe", "NormProbe"))
+    other = ActivationProbeConfig(import_path=f"{__name__}.NormProbe", name="other")
+    check_probe_names([other, *probes("NormProbe")])  # the same probe twice under distinct names is fine
 
 
 def test_probe_rejects_bad_layers_outputs_and_layers_without_one_residual_stream(monkeypatch):

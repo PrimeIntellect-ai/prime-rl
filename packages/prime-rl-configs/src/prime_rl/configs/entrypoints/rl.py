@@ -426,7 +426,7 @@ class RLConfig(EntrypointConfig):
             ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
             weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
-            activation_probe=self.activation_probe,
+            activation_probe=[dump_resolved_config(probe) for probe in self.activation_probe],
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:

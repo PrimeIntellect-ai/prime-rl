@@ -97,7 +97,12 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         if not probe.layers or not all(-len(layers) - 1 <= k <= len(layers) for k in probe.layers):
             raise ValueError(f"Activation probe {name}'s layers {list(probe.layers)} must be hidden_states indices")
         taps = [k % (len(layers) + 1) for k in probe.layers]
-        probes.append((name, probe, taps, list(getattr(probe, "names", None) or [])))
+        names = [str(n) for n in getattr(probe, "names", None) or []]
+        if any("/" in n or not n for n in [name, *names]):
+            raise ValueError(
+                f"Activation probe {name!r} and its output names {names} must be non-empty and without '/'"
+            )
+        probes.append((name, probe, taps, names))
     if len({p[0] for p in probes}) != len(probes):
         raise ValueError(f"Activation probe names {[p[0] for p in probes]} collide; set `name` on the entries")
     hiddens = {}
