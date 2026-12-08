@@ -1,0 +1,85 @@
+EP8 CP8, 2 nodes (base = main c437ee6a1, fix = 9dda941ff); rounds 1-2 base, fix, fix, base on one node pair; round 3 (base, fix) on that pair and round 4 (fix, base) on a second pair, run in parallel
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp8-r1-base                     15    5.012     5.011   4.986   5.056       3269      47.63     48.25     8.84  True    {6: 16}
+cp8-r1-fix                      15    5.016     5.017   4.997   5.047       3266      44.75     45.37     5.96  False   {4: 16}
+cp8-r2-fix                      15    5.023     5.019   5.000   5.051       3264      44.75     45.37     5.96  False   {4: 16}
+cp8-r2-base                     15    5.016     5.012   4.994   5.044       3269      47.63     48.25     8.84  False   {6: 16}
+cp8-r3-base                     15    4.968     4.967   4.953   4.985       3298      47.63     48.25     8.84  False   {6: 16}
+cp8-r3-fix                      15    4.976     4.979   4.964   4.990       3291      44.75     45.37     5.96  False   {4: 16}
+cp8-r4-fix                      15    5.006     5.008   4.972   5.022       3271      44.75     45.37     5.96  False   {4: 16}
+cp8-r4-base                     15    5.018     5.017   4.995   5.034       3266      47.63     48.25     8.84  False   {6: 16}
+
+against cp8-r1-base: steps whose loss or grad norm differ, and the largest relative differences
+cp8-r1-fix                   20/20 steps, loss 1.32e-03, grad norm 1.30e-02
+cp8-r2-fix                   20/20 steps, loss 2.27e-03, grad norm 1.27e-02
+cp8-r2-base                  20/20 steps, loss 1.59e-03, grad norm 1.05e-02
+cp8-r3-base                  20/20 steps, loss 2.15e-03, grad norm 8.74e-03
+cp8-r3-fix                   20/20 steps, loss 1.94e-03, grad norm 7.56e-03
+cp8-r4-fix                   20/20 steps, loss 2.11e-03, grad norm 9.38e-03
+cp8-r4-base                  20/20 steps, loss 1.42e-03, grad norm 6.10e-03
+against cp8-r1-fix: steps whose loss or grad norm differ, and the largest relative differences
+cp8-r2-fix                   20/20 steps, loss 2.22e-03, grad norm 6.26e-03
+
+cp8: fix minus base per round, steps > 5, in ms and percent of base
+round  base median  fix median  d median    d mean
+    1       5.0114      5.0167   +5.3 ms   +4.4 ms (+0.11%, +0.09%)
+    2       5.0125      5.0189   +6.5 ms   +7.3 ms (+0.13%, +0.15%)
+    3       4.9672      4.9785  +11.3 ms   +8.2 ms (+0.23%, +0.16%)
+    4       5.0170      5.0081   -8.9 ms  -12.0 ms (-0.18%, -0.24%)
+median delta over 4 rounds: +3.54 ms, 95% t interval [-10.30, +17.37] ms (+0.071% [-0.206%, +0.347%])
+mean delta over 4 rounds: +1.99 ms, 95% t interval [-13.05, +17.03] ms (+0.040% [-0.261%, +0.340%])
+base median over rounds: 5.0020 s, range 49.8 ms, stdev 23.3 ms
+fix median over rounds: 5.0056 s, range 40.4 ms, stdev 18.6 ms
+
+EP8 CP1, 2 nodes; rounds base, fix, fix, base
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp1-r1-base                     15    2.277     2.271   2.255   2.307       7216      44.98     45.60     6.19  True    {5: 16}
+cp1-r1-fix                      15    2.281     2.274   2.250   2.326       7204      44.75     45.37     5.96  False   {4: 16}
+cp1-r2-fix                      15    2.279     2.274   2.257   2.303       7205      44.75     45.37     5.96  False   {4: 16}
+cp1-r2-base                     15    2.281     2.277   2.263   2.316       7196      44.98     45.60     6.19  False   {5: 16}
+
+against cp1-r1-base: steps whose loss or grad norm differ, and the largest relative differences
+cp1-r1-fix                   20/20 steps, loss 1.06e-03, grad norm 1.25e-02
+cp1-r2-fix                   20/20 steps, loss 8.13e-04, grad norm 1.05e-02
+cp1-r2-base                  20/20 steps, loss 6.60e-04, grad norm 2.20e-02
+against cp1-r1-fix: steps whose loss or grad norm differ, and the largest relative differences
+cp1-r2-fix                   20/20 steps, loss 9.65e-04, grad norm 1.99e-02
+
+EP8 CP1, base twice with one shared compile cache (SHARED_CACHE): same-code runs still differ
+timing over steps > 5; memory in GiB, max over ranks; outside = perf/non_torch_memory at the last step
+run                          steps   mean s  median s   min s   max s  tok/s/GPU peak alloc  peak rsv  outside  parity  communicators (count: processes)
+cp1-det-base-a                  15    2.280     2.288   2.239   2.311       7162      44.98     45.60     6.19  True    {5: 16}
+cp1-det-base-b                  15    2.275     2.277   2.241   2.310       7194      44.98     45.60     6.19  False   {5: 16}
+
+against cp1-det-base-a: steps whose loss or grad norm differ, and the largest relative differences
+cp1-det-base-b               20/20 steps, loss 1.42e-03, grad norm 2.24e-02
+
+EP8 CP8 traces, one run per arm (trace.sh, 8 steps, profiler on), analyzed over the last step on every rank of the first node
+per step: rank 0, with the range over the first node's 8 ranks in brackets; ms on the compute stream inside the collective
+communicator  arm   collectives (per step)                        where           ms per step
+mesh_cp       base  CP all-to-all: 384 forward, 768 backward      compute stream  357.1 [216.3, 401.2]
+mesh_ep       base  EP all-to-all: 288 forward, 384 backward      compute stream  492.2 [453.2, 498.3]
+mesh_cp       fix   CP all-to-all: 384 forward, 768 backward      compute stream  351.4 [301.1, 400.8]
+mesh_cp       fix   EP all-to-all: 288 forward, 384 backward      compute stream  491.8 [486.4, 503.3]
+backward counts include the activation-checkpoint recompute; EP forward counts include the 96 token-count exchanges
+no kernel of mesh_cp or mesh_ep ran on any other stream in either arm, so no CP or EP collective queued behind another one
+compute-stream wait just before a CP or EP collective, booked to another stream's work: base 0.17 ms, fix 0.04 ms (max over ranks)
+the compute stream waited on side-stream collectives only of FSDP (default_pg, mesh_dp_shard_mod_ep), in both arms
+
+analysis commands (profiling scripts: stream_stalls.py, timeline_figure.py), per arm and rank r:
+stream_stalls.py traces/cp8-trace-<arm>/trace_<r>.json.gz --annotation forward --annotation-index -2 \
+    --end-annotation '^Optimizer\.step' --steps 1 --cause-group --queueing --ops-total '> prime_rl_collectives::'
+timeline_figure.py --out layer-forward-streams.png --window -0.5 12.6 --step-marker forward --step-index -1 \
+    --comm-step-marker forward --anchor-annotation "FSDP::all_gather_copy_out (model.layers.24) [pg=16]" \
+    --anchor-label "the start of layer 24's forward" --no-delta \
+    --trace "Before: main (c437ee6a1), EP and CP on separate communicators=traces/cp8-trace-base/trace_0.json.gz" \
+    --trace "After: this PR (9dda941ff), EP reuses CP's communicator=traces/cp8-trace-fix/trace_0.json.gz" \
+    --category "NCCL all-to-all:^ncclDevKernel:#d55e00" --category "attention:flash|fmha:#009e73" \
+    --category "GEMM:nvjet|gemm|cutlass|sm90:#0072b2" \
+    --comm-kernel "^ncclDevKernel" --launch-annotation "^prime_rl_collectives::|^FSDP::all_gather \(" \
+    --comm-label "CP all-to-all:all_to_all_single_equal:#cc79a7" \
+    --comm-label "EP all-to-all:all_to_all_(single|counts)$:#e69f00" \
+    --comm-label "FSDP all-gather:^FSDP::all_gather:#56b4e9" --comm-rows stream --comm-legend-suffix "" \
+    --title "Qwen3-30B-A3B SFT, EP8 CP8 on 2x8 H100, 16k tokens per GPU, rank 0, last step's second micro-batch"

@@ -1,0 +1,22 @@
+# Qwen3-30B-A3B SFT on fake fixed-length data with balanced routing, EP8 on two 8-GPU nodes, compiled, no
+# offloading and no checkpoints. The layout overlays set CP and the batch shape.
+max_steps = 20
+
+[model]
+name = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+ep = 8
+offload = "none"
+ac_offloading = "None"
+
+[model.debug]
+force_balanced_routing = true
+
+[data]
+micro_batch_size = 1
+
+[data.fake]
+length = "fixed"
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 2
