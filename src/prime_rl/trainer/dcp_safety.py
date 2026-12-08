@@ -1,5 +1,6 @@
-"""Load DCP checkpoints without running code from them: ``.metadata`` and the non-tensor items are pickles, which are
-decoded into a fixed set of types."""
+"""Load DCP checkpoints without running code from them: ``.metadata`` and the non-tensor items are pickles, so they
+are decoded by unpicklers that build only allowlisted types (DCP metadata classes and dtypes; tensors and plain
+containers) and refuse every other global."""
 
 import io
 import pickle
