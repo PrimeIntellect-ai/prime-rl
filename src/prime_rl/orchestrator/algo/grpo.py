@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
@@ -62,6 +63,7 @@ class GRPOAlgorithm(Algorithm):
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
+        self.binary_on_full_pass = config.binary_on_full_pass
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
@@ -72,7 +74,14 @@ class GRPOAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        scores = [trace.reward for trace in traces]
+        if self.binary_on_full_pass:
+            if not all(math.isfinite(score) for score in scores):
+                raise ValueError("Non-finite training reward")
+            passes = [math.isclose(score, 1.0, rel_tol=0.0, abs_tol=1e-12) for score in scores]
+            if any(passes):
+                scores = [float(passed) for passed in passes]
+        rewards = torch.tensor(scores, dtype=torch.float32)
         length_penalty = self.length_penalty
         if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
             # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
