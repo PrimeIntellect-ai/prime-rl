@@ -12,7 +12,7 @@ function or class that builds one, with
   without masked-in tokens are skipped.
 - ``names`` (optional): one distinct metric name per output.
 
-The read only keeps references to the tapped layers' outputs, and the probe runs after the backward, under no_grad.
+The read only keeps references to the tapped hidden states, and the probe runs after the backward, under no_grad.
 Autograd holds those outputs until the backward anyway, except with activation offloading, where holding them keeps
 ``len(layers) x tokens per rank x hidden`` bf16 on the GPU through the backward. Under CP each rank gathers the
 tapped layers for the whole micro batch. The probe stays outside the module tree, so FSDP, the optimizer and
@@ -79,15 +79,20 @@ def setup_activation_probe(model: nn.Module, device: str = "cuda"):
             read_around(
                 layers[0], before=lambda args, kwargs: read(0, args[0] if args else kwargs.get("hidden_states"))
             )
-        elif k == len(layers):  # the final, normed state: the LM head's input
-            read_around(model.lm_head, before=lambda args, kwargs, k=k: read(k, args[0]))
+        elif k == len(
+            layers
+        ):  # the final, normed state: the LM head's input, without a logit scale folded into the norm
+            scale = getattr(getattr(language_model, "norm", None), "output_scale", 1.0)  # muse_glimmer
+            read_around(
+                model.lm_head, before=lambda args, kwargs, k=k: read(k, args[0] if scale == 1 else args[0] / scale)
+            )
         else:  # the residual stream at the end of decoder layer k - 1
             read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
 
     @torch.no_grad()
     def score(sequence_lengths, loss_mask, env_ids, padding: int = 0, cp_size: int = 1, cp_group=None):
         """``loss_mask`` and ``env_ids`` cover the whole micro batch. Under CP the read rows are this rank's shard, so
-        the tapped layers are gathered first. The trailing ``padding`` rows (folded into the last sequence's length)
+        the tapped hidden states are gathered first. The trailing ``padding`` rows (folded into the last sequence's length)
         are never shown to the probe, and sequences without tokens to score are skipped."""
         gathered = {i: gather_for_cp_wo_grad(h, cp_size, cp_group) if cp_size > 1 else h for i, h in hiddens.items()}
         hiddens.clear()
