@@ -51,18 +51,15 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
     }
 )
 
-DEFAULT_SELECTIVE_SAVE_NAMESPACES = frozenset(
+ATTENTION_SELECTIVE_SAVE_NAMESPACES = frozenset(
     {
-        "_c10d_functional",
-        "deepep",
         "flash_attn",
         "flash_attn_3",
         "prime_rl_attn",
-        "prime_rl_collectives",
         "prime_rl_ring",
     }
 )
-DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
+ATTENTION_SELECTIVE_SAVE_OPERATIONS = frozenset(
     {
         "aten::_efficient_attention_forward",
         "aten::_flash_attention_forward",
@@ -72,6 +69,22 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "aten::_scaled_dot_product_flash_attention",
         "aten::_scaled_dot_product_flash_attention_for_cpu",
         "aten::_scaled_dot_product_fused_attention_overrideable",
+        "prime_rl::dsv4_sparse_attn",
+        "prime_rl::sparse_mla",
+        "prime_kernels::indexed_attention_forward",
+    }
+)
+ATTENTION_SELECTIVE_TARGETS = ATTENTION_SELECTIVE_SAVE_NAMESPACES | ATTENTION_SELECTIVE_SAVE_OPERATIONS
+
+DEFAULT_SELECTIVE_SAVE_NAMESPACES = ATTENTION_SELECTIVE_SAVE_NAMESPACES | frozenset(
+    {
+        "_c10d_functional",
+        "deepep",
+        "prime_rl_collectives",
+    }
+)
+DEFAULT_SELECTIVE_SAVE_OPERATIONS = ATTENTION_SELECTIVE_SAVE_OPERATIONS | frozenset(
+    {
         "aten::_scaled_grouped_mm",
         "aten::_scaled_mm",
         "aten::_scaled_mm_v2",
@@ -81,18 +94,15 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "aten::convolution",
         "aten::linear",
         "aten::mm",
-        "prime_rl::dsv4_sparse_attn",
         "prime_rl::fp8_blockwise_bmm",
         "prime_rl::fp8_blockwise_mm",
         "prime_rl::mega_moe_forward",
         "prime_rl::llep_mega_moe_forward",
         "prime_rl::llep_plan",
         "prime_rl::grouped_fp8_gemm",
-        "prime_rl::sparse_mla",
         "quack::gemm_act_out",
         "quack::gemm_gated_out",
         "quack::gemm_out",
-        "prime_kernels::indexed_attention_forward",
     }
 )
 # An operation target matches one qualified operator name, while a namespace
@@ -251,9 +261,12 @@ def get_activation_checkpoint_wrapper(
     if config.mode == "full":
         policy = _mandatory_checkpoint_policy
     else:
-        targets, module_targets = _split_targets(
-            DEFAULT_SELECTIVE_TARGETS if config.targets is None else config.targets
-        )
+        if config.mode == "attn":
+            targets, module_targets = ATTENTION_SELECTIVE_TARGETS, ()
+        else:
+            targets, module_targets = _split_targets(
+                DEFAULT_SELECTIVE_TARGETS if config.targets is None else config.targets
+            )
         if matched_module_targets is None:
             matched_module_targets = set()
 
@@ -291,6 +304,9 @@ def get_activation_checkpoint_wrapper(
 
 
 __all__ = [
+    "ATTENTION_SELECTIVE_SAVE_NAMESPACES",
+    "ATTENTION_SELECTIVE_SAVE_OPERATIONS",
+    "ATTENTION_SELECTIVE_TARGETS",
     "DEFAULT_SELECTIVE_SAVE_NAMESPACES",
     "DEFAULT_SELECTIVE_SAVE_OPERATIONS",
     "DEFAULT_SELECTIVE_TARGETS",
