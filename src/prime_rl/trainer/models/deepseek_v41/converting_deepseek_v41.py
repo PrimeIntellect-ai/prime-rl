@@ -18,7 +18,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, PrefixRename, Rename, routed_experts_op
-from prime_rl.trainer.models.dequantize import Dequantize, RejectQuantized
+from prime_rl.trainer.models.dequantize import dequantize_ops
 
 BF16_CHECKPOINT_HINT = "load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
 
@@ -75,7 +75,7 @@ def _layer_ops(config, layer_idx: int) -> list[ConvOp]:
         ]
     if layer_idx in config.engram_layer_ids:
         # The tables live in the model's shared n-gram embeddings, outside the decoder layers' FSDP units.
-        ops.append(Rename(f"{p}.engram.embed.weight", f"ngram.tables.{layer_idx}.weight"))
+        ops += [Rename(f"{p}.engram.embed.weight", f"ngram.tables.{layer_idx}.weight")]
     return ops
 
 
@@ -91,7 +91,7 @@ def conversion_chain(config) -> list[ConvOp]:
         Rename("head.weight", "lm_head.weight"),
     ]
     for layer_idx in range(text_config.num_hidden_layers):
-        ops.extend(_layer_ops(text_config, layer_idx))
+        ops += _layer_ops(text_config, layer_idx)
     # Every op above is written in the bare on-disk spelling, so the `model.` prefix goes on last.
     ops += [
         Rename("embed.weight", "model.embed_tokens.weight"),
@@ -99,11 +99,8 @@ def conversion_chain(config) -> list[ConvOp]:
         PrefixRename("layers.", "model.layers."),
         PrefixRename("ngram.", "model.ngram."),
     ]
-    return [
-        *(Dequantize(f"layers.{layer_idx}.engram.embed.weight") for layer_idx in text_config.engram_layer_ids),
-        RejectQuantized(BF16_CHECKPOINT_HINT),
-        *ops,
-    ]
+    engram_tables = [f"layers.{layer_idx}.engram.embed.weight" for layer_idx in text_config.engram_layer_ids]
+    return [*dequantize_ops(engram_tables, BF16_CHECKPOINT_HINT), *ops]
 
 
 def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:

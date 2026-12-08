@@ -24,7 +24,9 @@ from prime_rl.trainer.models.conversion_ops import (
     Rename,
     routed_experts_op,
 )
-from prime_rl.trainer.models.dequantize import Dequantize, RejectQuantized, published_weights
+from prime_rl.trainer.models.dequantize import dequantize_ops, published_weights
+
+UNCOVERED_WEIGHT_HINT = "no Dequantize op in the DeepSeek-V4 conversion chain covers it"
 
 
 def _layer_ops(layer_idx: int, layer_type: str) -> list[ConvOp]:
@@ -91,7 +93,7 @@ def _layer_ops(layer_idx: int, layer_type: str) -> list[ConvOp]:
 def conversion_chain(config) -> list[ConvOp]:
     ops: list[ConvOp] = [Rename("head.weight", "lm_head.weight")]
     for layer_idx in range(config.num_hidden_layers):
-        ops.extend(_layer_ops(layer_idx, config.layer_types[layer_idx]))
+        ops += _layer_ops(layer_idx, config.layer_types[layer_idx])
     # Every op above is written in the bare on-disk spelling, so the `model.` prefix that
     # prime-rl's module tree carries goes on last: the non-layer parameters individually, and
     # everything under `layers.` in one reparenting pass.
@@ -106,9 +108,4 @@ def conversion_chain(config) -> list[ConvOp]:
     # Neither HF nor prime-rl instantiates the multi-token-prediction heads a V4 checkpoint
     # ships. They sit at the top level (`mtp.0.hc_attn_base`, ...), never nested inside a layer,
     # and ship quantized, so they are dropped before the check for weights left quantized.
-    return [
-        Drop("mtp.", is_prefix=True),
-        *(Dequantize(weight) for weight in published_weights(ops)),
-        RejectQuantized("no Dequantize op in the DeepSeek-V4 conversion chain covers it"),
-        *ops,
-    ]
+    return [Drop("mtp.", is_prefix=True), *dequantize_ops(published_weights(ops), UNCOVERED_WEIGHT_HINT), *ops]

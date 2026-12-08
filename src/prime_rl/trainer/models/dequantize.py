@@ -16,6 +16,7 @@ weight still quantized. Converting back emits the bf16 weights.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import count
 
@@ -125,3 +126,8 @@ class RejectQuantized(ConvOp):
 
     def prime_to_hf(self, sd: StateDict) -> None:
         return None
+
+
+def dequantize_ops(weights: Iterable[str], hint: str) -> list[ConvOp]:
+    """A `Dequantize` per published weight, then a `RejectQuantized` raising with `hint` on any weight left quantized."""
+    return [*(Dequantize(weight) for weight in weights), RejectQuantized(hint)]
