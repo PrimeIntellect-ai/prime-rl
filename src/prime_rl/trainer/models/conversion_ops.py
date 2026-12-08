@@ -30,6 +30,7 @@ Design constraints:
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -153,6 +154,26 @@ class Drop(ConvOp):
 
     def _drop(self, sd: StateDict) -> None:
         for key in [k for k in sd if (k.startswith(self.name) if self.is_prefix else k == self.name)]:
+            del sd[key]
+
+    def hf_to_prime(self, sd: StateDict) -> None:
+        self._drop(sd)
+
+    def prime_to_hf(self, sd: StateDict) -> None:
+        self._drop(sd)
+
+
+LAYER_INDEX = re.compile(r"layers\.(\d+)\.")
+
+
+@dataclass
+class DropLayersFrom(ConvOp):
+    """Drop every ``layers.{i}.*`` key with ``i >= first``: the checkpoint layers a model truncated to ``first`` lacks."""
+
+    first: int
+
+    def _drop(self, sd: StateDict) -> None:
+        for key in [k for k in sd if (match := LAYER_INDEX.match(k)) and int(match.group(1)) >= self.first]:
             del sd[key]
 
     def hf_to_prime(self, sd: StateDict) -> None:

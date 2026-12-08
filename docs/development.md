@@ -83,7 +83,7 @@ Drop the modeling code under `src/prime_rl/trainer/models/<arch>/`, mirroring an
 - **Conversion**: `conversion_chain`, `is_hf_state_dict` and `is_prime_state_dict`, which map between the HF checkpoint and the training layout. The streaming loader (`utils/hf_loading.py`) traces `conversion_chain` on meta tensors so each rank reads only its own shard slice:
   - Set `preserves_rows = True` on a custom `ConvOp` only if converting inputs sliced to `[a:b]` along dim 0 yields outputs sliced to `[a:b]` along dim 0 (leaving it `False` is always safe and reads whole tensors; a wrong `True` silently loads wrong values).
   - For a `ChunkedConvOp` that concatenates HF shards along dim 0, implement `source_shard_keys()` returning the exact ordered keys used by `hf_to_prime` so each rank slices only overlapping shards.
-  - Keep conversion inside `conversion_chain`: work done in `convert_to_prime` outside the chain is not traced by the planner and falls back to whole-layer reads (logged as a warning at load time).
+  - Each `conversion_chain` op call forms one read unit (everything it reads or creates is read together), so write ops that act per weight or per expert projection, not one op that sweeps a whole layer.
 - **Registration**: the config class / model class pair in `_CUSTOM_CAUSAL_LM_MODELS` (`models/__init__.py`), and the config class with `AutoConfig.register`. A VLM family also registers its composite `model_type` in `_CUSTOM_VLM_MAPPING`.
 
 ### Register a Mini Preset

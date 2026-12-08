@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -23,7 +24,16 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
-from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Conditional, ConvOp, Sequence, Stack, StateDict
+from prime_rl.trainer.models.conversion_ops import (
+    ChunkedConvOp,
+    Conditional,
+    ConvOp,
+    Sequence,
+    Stack,
+    StateDict,
+    apply_hf_to_prime,
+    apply_prime_to_hf,
+)
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.weights import group_by_layer, safetensors_paths
 
@@ -59,8 +69,8 @@ def load_converted_state_dict(
     Raises when a weight is missing from the snapshot or its converted shape differs from the model's.
     """
     index = _index_safetensors(snapshot_path)
-    convert = model.convert_to_prime if to_prime else model.convert_to_hf
     ops = model.conversion_chain(model.config)
+    convert = partial(apply_hf_to_prime if to_prime else apply_prime_to_hf, ops=ops)
     covered: set[str] = set()
     fallbacks: list[str] = []
     plans: list[_GroupPlan] = []
@@ -72,7 +82,7 @@ def load_converted_state_dict(
     _check_coverage(covered, state_dict)
     if fallbacks:
         get_logger().warning(
-            f"{len(fallbacks)} layers have no partial read plan and are read whole, e.g. {fallbacks[0]}"
+            f"{len(fallbacks)} layers read some units whole for lack of a partial read plan, e.g. {fallbacks[0]}"
         )
     cuda_device = next((_local(tensor).device for tensor in state_dict.values() if _local(tensor).is_cuda), None)
     pin = cuda_device is not None
@@ -365,16 +375,13 @@ def _plan_group(
     if not targets:
         return covered, None
     final, components = _trace(ops, to_prime, sources)
-    units = _units(sources, final, components, targets, to_prime)
+    units = _units(sources, final, components, targets)
 
     unit_plans = [_unit_plan(unit, index, state_dict, to_prime, fast=True) for unit in units]
     claimed = {key for unit in units for key in unit.sources}
     unclaimed = [key for key in keys if key not in claimed]
-    traced_targets = {key for unit in units for key in unit.targets}
-    untraced = [key for key in targets if key not in traced_targets]
-    extra = _full_plan(unclaimed, untraced, state_dict) if untraced else _GroupPlan({}, {})
 
-    plan = _merge_plans([*unit_plans, extra])
+    plan = _merge_plans(unit_plans)
     converted = _run_meta(plan, index, convert)
     if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
         return covered, plan
@@ -395,14 +402,14 @@ def _plan_group(
     if failed_units:
         for i in failed_units:
             unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
-        plan = _merge_plans([*unit_plans, extra])
+        plan = _merge_plans(unit_plans)
         converted = _run_meta(plan, index, convert)
         if converted is not None and not _failed_targets(plan, converted, reference, state_dict):
             return covered, plan
 
     if unclaimed:
-        extra_all = _full_plan(unclaimed, untraced, state_dict)
-        plan = _merge_plans([*unit_plans, extra_all])
+        unclaimed_reads = _full_plan(unclaimed, [], state_dict)
+        plan = _merge_plans([*unit_plans, unclaimed_reads])
         converted = _run_meta(plan, index, convert)
         if converted is not None:
             bad = _failed_targets(plan, converted, reference, state_dict)
@@ -412,7 +419,7 @@ def _plan_group(
             if more_failed:
                 for i in more_failed:
                     unit_plans[i] = _unit_plan(units[i], index, state_dict, to_prime, fast=False)
-                plan = _merge_plans([*unit_plans, extra_all])
+                plan = _merge_plans([*unit_plans, unclaimed_reads])
                 if _validates(plan, index, reference, state_dict, convert):
                     return covered, plan
 
@@ -517,29 +524,15 @@ def _unit_plan(
     return _GroupPlan(reads, dict.fromkeys(unit.targets))
 
 
-def _units(
-    sources: StateDict, final: StateDict, components: _Components, targets: list[str], to_prime: bool
-) -> list[_Unit]:
+def _units(sources: StateDict, final: StateDict, components: _Components, targets: list[str]) -> list[_Unit]:
     units: dict[int, _Unit] = {}
     for key in targets:
-        if key not in final:
-            continue
         root = components.root(final[key])
         units.setdefault(root, _Unit([], [], components.ops.get(root, []))).targets.append(key)
     for key, tensor in sources.items():
         root = components.root(tensor)
         if root in units:
             units[root].sources.append(key)
-    if to_prime:
-        for key in sources:
-            weight = key.removesuffix(".scale") + ".weight"
-            if (
-                key.endswith(".scale")
-                and weight in sources
-                and components.root(sources[key]) not in units
-                and (root := components.root(sources[weight])) in units
-            ):
-                units[root].sources.append(key)
     return list(units.values())
 
 
