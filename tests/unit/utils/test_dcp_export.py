@@ -463,6 +463,7 @@ def test_a_run_from_a_checkpoint_exports_without_its_source_step_dir(tmp_path, e
 
 def test_open_checkpoint_runs_no_custom_code_that_only_the_run_config_trusts(tmp_path, exporter, monkeypatch):
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("transformers.dynamic_module_utils.HF_MODULES_CACHE", str(tmp_path / "hf_modules"))
     marker = tmp_path / "payload_ran"
     run_dir = tmp_path / "run"
     step_dir = run_dir / "checkpoints" / "step_1"
