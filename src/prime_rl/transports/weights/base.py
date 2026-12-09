@@ -13,7 +13,7 @@ from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
+from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path, marker_exists
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
@@ -30,20 +30,6 @@ FINISHED_MARKER = ".finished"
 def resolve_weight_broadcast_host(host: str) -> str:
     """Allow an external orchestrator to wire the weight broadcast peer host via env."""
     return os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or host
-
-
-def marker_exists(marker: Path) -> bool:
-    """``marker.exists()`` that sees a marker the other host just created on a
-    shared NFS mount. NFS clients cache "not found" answers for the attribute
-    timeout (30 s by default); opening a directory forces the client to
-    revalidate it (close-to-open). The step dir may not exist yet, so the
-    broadcast dir above it is opened too."""
-    for directory in (marker.parent.parent, marker.parent):
-        try:
-            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
-        except FileNotFoundError:
-            pass
-    return marker.exists()
 
 
 def prune_broadcasts_beyond(output_dir: Path, step: int) -> None:

@@ -10,6 +10,7 @@ from verifiers.v1.configs.client import EvalClientConfig
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
     AdminPlane,
+    InferenceClient,
     _is_retryable_lora_error,
     _pause_engines,
     check_health,
@@ -282,3 +283,38 @@ def test_setup_client_preserves_chat_client_defaults():
         base_url="http://worker-a:8000/v1",
         headers={},
     )
+
+
+@pytest.mark.parametrize(
+    ("train_client_type", "renderer_model_name", "expected_renderer_model_name"),
+    [
+        ("renderer", "/tmp/cache/step_5", "/tmp/cache/step_5"),
+        ("renderer", None, "s3://bucket/run/step_5"),
+        ("openai_chat_completions", "/tmp/cache/step_5", None),
+    ],
+)
+def test_inference_client_keeps_model_name_and_passes_renderer_model_name(
+    monkeypatch,
+    train_client_type: str,
+    renderer_model_name: str | None,
+    expected_renderer_model_name: str | None,
+):
+    calls: list[dict] = []
+
+    def fake_setup_client(client_config, **kwargs):
+        calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("prime_rl.orchestrator.clients.setup_client", fake_setup_client)
+    client_config = ClientConfig(base_url="http://localhost:8000/v1")
+
+    client = InferenceClient(
+        client_config,
+        model_name="s3://bucket/run/step_5",
+        train_client_type=train_client_type,
+        renderer_model_name=renderer_model_name,
+    )
+
+    assert client.model_name == "s3://bucket/run/step_5"
+    assert calls[0]["client_type"] == train_client_type
+    assert calls[0]["renderer_model_name"] == expected_renderer_model_name

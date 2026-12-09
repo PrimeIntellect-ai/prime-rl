@@ -129,10 +129,12 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
-    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer)
+    # Retain the configured model identifier before resume/init redirects config.model.name to local model files.
+    source_model_name = config.model.name
     checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model, config.tokenizer, ckpt_dir, config.resume, config.ckpt, checkpoint_step
     )
+    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer, resuming=checkpoint_step is not None)
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
@@ -471,7 +473,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             config.run_dir,
             config.weight_broadcast,
             config.model.lora,
-            model_name=config.model.name,
+            model_name=source_model_name,
         )
         # Startup broadcast of the incoming policy: fails fast on a broken
         # transport and lets the evals process re-trigger at the resume step
