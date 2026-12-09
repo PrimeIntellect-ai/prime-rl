@@ -400,6 +400,7 @@ def _mhc_sinkhorn_backward_fake(
 
 def _mhc_sinkhorn_setup_context(ctx, inputs, output) -> None:
     _, num_iterations, eps = inputs
+    ctx.mark_non_differentiable(output[1])
     ctx.save_for_backward(output[1])
     ctx.num_iterations = num_iterations
     ctx.eps = eps
