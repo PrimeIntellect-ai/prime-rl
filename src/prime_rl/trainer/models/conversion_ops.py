@@ -30,6 +30,7 @@ Design constraints:
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -169,6 +170,26 @@ class Drop(ConvOp):
 class Passthrough(Drop):
     """A :class:`Drop` of HF keys the trainer never holds but inference still loads (e.g. a frozen vision tower):
     the weight export copies them unchanged from the source checkpoint."""
+
+
+LAYER_INDEX = re.compile(r"layers\.(\d+)\.")
+
+
+@dataclass
+class DropLayersFrom(ConvOp):
+    """Drop every ``layers.{i}.*`` key with ``i >= first``: the checkpoint layers a model truncated to ``first`` lacks."""
+
+    first: int
+
+    def _drop(self, sd: StateDict) -> None:
+        for key in [k for k in sd if (match := LAYER_INDEX.match(k)) and int(match.group(1)) >= self.first]:
+            del sd[key]
+
+    def hf_to_prime(self, sd: StateDict) -> None:
+        self._drop(sd)
+
+    def prime_to_hf(self, sd: StateDict) -> None:
+        self._drop(sd)
 
 
 # --------------------------------------------------------------------------- #

@@ -6,7 +6,6 @@ from functools import partial
 import time
 import asyncio
 from datetime import timedelta
-from pathlib import Path
 from typing import NamedTuple
 
 # Import environment before any other imports
@@ -18,7 +17,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
-from prime_rl.trainer.ckpt import Progress, prepare_resumed_model_files, setup_ckpt_manager, setup_model_files
+from prime_rl.trainer.ckpt import (
+    Progress,
+    prepare_init_checkpoint,
+    prepare_resumed_model_files,
+    setup_ckpt_manager,
+    setup_model_files,
+)
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.configs.components.trainer import TrainerConfig
@@ -101,7 +106,6 @@ from prime_rl.utils.worker_pool import WorkerPool
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
-    is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
     resolve_latest_trainer_ckpt_step,
     write_resolved_config,
@@ -196,6 +200,7 @@ def train(config: TrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
+    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer)
     checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model,
         config.tokenizer,
@@ -254,7 +259,7 @@ def train(config: TrainerConfig):
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
-    from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
+    from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
@@ -331,7 +336,7 @@ def train(config: TrainerConfig):
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
     elif from_checkpoint:
-        ckpt_manager.load_weights(Path(config.model.name) / "trainer", model, [optimizer])
+        ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
 

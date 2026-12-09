@@ -1,0 +1,28 @@
+# Qwen3.5 2B (dense hybrid Gated DeltaNet) RL at 64k context.
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/qwen3.5-2b/rl.toml @ recipes/qwen3.5-2b/gpu/rl/h100.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/qwen3.5-2b/rl.toml @ recipes/qwen3.5-2b/gpu/rl/h100.toml @ recipes/data/rl/swe.toml
+
+seq_len = 65536
+
+[slurm]
+
+[model]
+name = "Qwen/Qwen3.5-2B"
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+
+[inference.vllm]
+max_model_len = 65536
+enable_prefix_caching = true
+mamba_cache_dtype = "float32"
+tool_call_parser = "qwen3_coder"
+reasoning_parser = "qwen3"
+
+[inference.vllm.limit_mm_per_prompt]
+image = 0
+video = 0

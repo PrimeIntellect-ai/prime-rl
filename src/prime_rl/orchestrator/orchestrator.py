@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
 from prime_rl.configs.base import dump_resolved_config
-from prime_rl.configs.blocks.ckpt import split_remote_step_url
+from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import ControlServer
@@ -105,6 +105,7 @@ from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.ckpt_store import (
     RemoteSteps,
+    fetch_remote_model_files,
     list_remote_steps,
     prune_empty_parents,
     remote_resume_cache_dir,
@@ -118,6 +119,7 @@ from prime_rl.utils.pathing import (
     get_broadcast_dir,
     get_config_dir,
     get_step_path,
+    is_checkpoint_step_dir,
     kept_ckpt_steps,
     write_resolved_config,
 )
@@ -270,12 +272,21 @@ class Orchestrator:
         # references are external endpoints — each env's Algorithm builds its
         # own pools in ``setup()`` below.
         get_logger().info(f"Initializing policy inference pool ({config.model})")
+        # Inference serves a remote checkpoint step under its URL, but the renderer loads the tokenizer from a local copy.
+        # Assumes env workers can read this local cache path (co-located host, shared $HOME, or SLURM where inference
+        # fetches the same path); separate env-worker pods would need to fetch the model files themselves.
+        renderer_model_name = (
+            str(fetch_remote_model_files(config.model.name))
+            if is_remote_url(config.model.name) and is_checkpoint_step_dir(config.model.name)
+            else None
+        )
         self.clients = InferenceClient(
             config.model.client,
             model_name=config.model.name,
             train_client_type="renderer",
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
+            renderer_model_name=renderer_model_name,
         )
         self.admin_plane = setup_admin_plane(
             config.model.client, config.model.name, roles=config.inference_metrics_roles

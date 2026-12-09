@@ -1,10 +1,12 @@
+from pathlib import Path
+
 import pytest
 from transformers import AutoTokenizer, Qwen3Config
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import check_ckpt_dir, setup_tokenizer, use_resumed_model_files
-from prime_rl.utils.pathing import is_checkpoint_step_dir
+from prime_rl.utils.pathing import get_step_trainer_dir, is_checkpoint_step_dir
 
 
 def test_a_checkpoint_step_dir_is_recognized_and_needs_a_config_json(tmp_path):
@@ -17,6 +19,35 @@ def test_a_checkpoint_step_dir_is_recognized_and_needs_a_config_json(tmp_path):
         check_ckpt_dir(TrainerModelConfig(name=str(step_dir)))
     Qwen3Config().save_pretrained(step_dir)
     check_ckpt_dir(TrainerModelConfig(name=str(step_dir)))
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("s3://bucket/run/checkpoints/step_100", True),
+        ("s3://bucket/run/checkpoints/step_100/", True),
+        ("file:///data/checkpoints/step_3", True),
+        ("s3://bucket/run/checkpoints", False),
+        ("s3://bucket/run/checkpoints/step_100/trainer", False),
+        ("s3://bucket/run/step_latest", False),
+        ("Qwen/Qwen3-0.6B", False),
+        ("org/step_5", False),
+    ],
+)
+def test_a_remote_checkpoint_step_dir_is_recognized_by_its_name(path: str, expected: bool):
+    assert is_checkpoint_step_dir(path) is expected
+
+
+@pytest.mark.parametrize(
+    ("step_dir", "expected"),
+    [
+        ("s3://bucket/run/step_100", "s3://bucket/run/step_100/trainer"),
+        ("s3://bucket/run/step_100/", "s3://bucket/run/step_100/trainer"),
+        ("/data/run/step_100", Path("/data/run/step_100/trainer")),
+    ],
+)
+def test_the_trainer_dir_of_a_remote_step_keeps_its_url(step_dir: str, expected: str | Path):
+    assert get_step_trainer_dir(step_dir) == expected
 
 
 def test_a_model_name_without_a_tokenizer_asks_for_tokenizer_name(tmp_path):

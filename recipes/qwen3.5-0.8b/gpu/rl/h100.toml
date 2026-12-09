@@ -1,0 +1,11 @@
+# H100 80GB overlay for rl.toml: single-node 2 GPUs (1 trainer + 1 inference).
+#
+#   uv run rl @ recipes/qwen3.5-0.8b/rl.toml @ recipes/qwen3.5-0.8b/gpu/rl/h100.toml @ recipes/data/rl/math.toml
+
+[deployment]
+type = "single_node"
+num_train_gpus = 1
+num_infer_gpus = 1
+
+[inference.vllm]
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
