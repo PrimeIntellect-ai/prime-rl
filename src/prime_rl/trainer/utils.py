@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -306,12 +306,12 @@ def get_dcp_group() -> dist.ProcessGroup:
     return dist.new_group(backend="gloo", timeout=DCP_TIMEOUT)
 
 
-def run_on_local_master(fn: Callable[[], None], *, error_context: str) -> None:
-    """Run ``fn`` on each node's local rank 0, and fail every rank if any of them raised."""
+def run_on_local_master(fn: Callable[..., None], *args: Any, error_context: str) -> None:
+    """Run ``fn(*args)`` on each node's local rank 0, and fail every rank if any of them raised."""
     error: BaseException | None = None
     if get_world().local_rank == 0:
         try:
-            fn()
+            fn(*args)
         except BaseException as err:
             error = err
     failed = torch.tensor([int(error is not None)], dtype=torch.int32)
@@ -326,14 +326,14 @@ _MASTER_RETURNED_NONE = -1
 _MASTER_RAISED = -2
 
 
-def master_value(fn: Callable[[], int | None], *, error_context: str) -> int | None:
-    """``fn()`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every rank
-    acts on rank 0's view of the files, failing every rank if rank 0 raised."""
+def master_value(fn: Callable[..., int | None], *args: Any, error_context: str) -> int | None:
+    """``fn(*args)`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every
+    rank acts on rank 0's view of the files, failing every rank if rank 0 raised."""
     code = torch.tensor([_MASTER_RAISED], dtype=torch.int64)
     master_error: BaseException | None = None
     if get_world().is_master:
         try:
-            code[0] = _MASTER_RETURNED_NONE if (value := fn()) is None else value
+            code[0] = _MASTER_RETURNED_NONE if (value := fn(*args)) is None else value
         except BaseException as err:
             master_error = err
     dist.broadcast(code, src=0, group=get_dcp_group())

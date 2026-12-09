@@ -1299,7 +1299,10 @@ def prepare_resumed_model_files(
     if has_step_dir_name(model.name):
         if remote_parent_url is not None:
             run_on_local_master(
-                lambda: pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir),
+                pull_model_files,
+                from_url(remote_parent_url),
+                checkpoint_step,
+                step_dir,
                 error_context=f"pulling the model files of {step_dir}",
             )
         if _check_every_node_sees(step_dir / "config.json"):
@@ -1313,11 +1316,11 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
     fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
     then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
     step_dir = model.name
-    if not master_value(lambda: is_checkpoint_step_dir(step_dir), error_context=f"checking model.name {step_dir}"):
+    if not master_value(is_checkpoint_step_dir, step_dir, error_context=f"checking model.name {step_dir}"):
         return None
     if is_remote_url(step_dir):
         run_on_local_master(
-            lambda: fetch_remote_model_files(step_dir), error_context=f"fetching the remote model files of {step_dir}"
+            fetch_remote_model_files, step_dir, error_context=f"fetching the remote model files of {step_dir}"
         )
         local_dir = remote_model_files_dir(step_dir)
         if tokenizer.name == model.name:
@@ -1340,7 +1343,7 @@ def _check_every_node_sees(path: Path) -> bool:
                 "directory is not shared across nodes (then set ckpt.remote.dir to resume through an object store)"
             )
 
-    if not master_value(lambda: marker_exists(path), error_context=f"checking for {path}"):
+    if not master_value(marker_exists, path, error_context=f"checking for {path}"):
         return False
     run_on_local_master(check_this_node, error_context=f"checking for {path}")
     return True
