@@ -1305,7 +1305,7 @@ def prepare_resumed_model_files(
                 step_dir,
                 error_context=f"pulling the model files of {step_dir}",
             )
-        if _every_node_sees(step_dir / "config.json"):
+        if _exists_on_every_node(step_dir / "config.json"):
             use_resumed_model_files(model, tokenizer, step_dir)
     return checkpoint_step, step_dir, remote_steps
 
@@ -1327,12 +1327,12 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
             tokenizer.name = str(local_dir)
         model.name = str(local_dir)
     else:
-        _every_node_sees(Path(step_dir) / "config.json")
+        _exists_on_every_node(Path(step_dir) / "config.json")
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
 
 
-def _every_node_sees(path: Path) -> bool:
-    """Whether rank 0 sees ``path``; if it does, every rank fails unless every node's local rank 0 sees it too."""
+def _exists_on_every_node(path: Path) -> bool:
+    """False if rank 0 does not see ``path``; else True, unless some node does not see it, which fails every rank."""
     if not master_value(marker_exists, path, error_context=f"checking for {path}"):
         return False
     run_on_local_master(_require_visible, path, error_context=f"checking for {path}")
