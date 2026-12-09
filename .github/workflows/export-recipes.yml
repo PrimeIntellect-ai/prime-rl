@@ -1,0 +1,31 @@
+name: Export Compiled Recipes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "recipes/**"
+      - "packages/prime-rl-configs/**"
+      - "scripts/export_recipe_components.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Export recipes/compiled.json
+        run: uv run --project packages/prime-rl-configs python scripts/export_recipe_components.py
+      - name: Commit updated compiled.json
+        run: |
+          if [ -n "$(git status --porcelain recipes/compiled.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add recipes/compiled.json
+            git commit -m "chore(recipes): refresh compiled recipe components"
+            git push
+          fi
