@@ -25,3 +25,7 @@ enable_expert_parallel = true
 enable_prefix_caching = true
 tool_call_parser = "qwen3_coder"
 reasoning_parser = "nemotron_v3"
+
+[ckpt]
+interval = 10
+keep_last = 3

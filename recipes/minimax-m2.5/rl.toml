@@ -20,3 +20,7 @@ name = "minimax-m2"
 
 [inference.vllm]
 max_model_len = 196608
+
+[ckpt]
+interval = 10
+keep_last = 3
