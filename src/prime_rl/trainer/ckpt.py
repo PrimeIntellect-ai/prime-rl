@@ -1305,7 +1305,7 @@ def prepare_resumed_model_files(
                 step_dir,
                 error_context=f"pulling the model files of {step_dir}",
             )
-        if _check_every_node_sees(step_dir / "config.json"):
+        if _every_node_sees(step_dir / "config.json"):
             use_resumed_model_files(model, tokenizer, step_dir)
     return checkpoint_step, step_dir, remote_steps
 
@@ -1327,26 +1327,25 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
             tokenizer.name = str(local_dir)
         model.name = str(local_dir)
     else:
-        _check_every_node_sees(Path(step_dir) / "config.json")
+        _every_node_sees(Path(step_dir) / "config.json")
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
 
 
-def _check_every_node_sees(path: Path) -> bool:
-    """Whether rank 0 sees ``path``; if it does, every node's local rank 0 checks it once with ``marker_exists``, whose
-    reopening of the parent directories makes NFS revalidate a cached "not found", and every rank fails if one does
-    not see it."""
-
-    def check_this_node() -> None:
-        if not marker_exists(path):
-            raise FileNotFoundError(
-                f"Rank 0 sees {path}, but this node does not: its mount of the checkpoint directory is broken, or the "
-                "directory is not shared across nodes (then set ckpt.remote.dir to resume through an object store)"
-            )
-
+def _every_node_sees(path: Path) -> bool:
+    """Whether rank 0 sees ``path``; if it does, every rank fails unless every node's local rank 0 sees it too."""
     if not master_value(marker_exists, path, error_context=f"checking for {path}"):
         return False
-    run_on_local_master(check_this_node, error_context=f"checking for {path}")
+    run_on_local_master(_require_visible, path, error_context=f"checking for {path}")
     return True
+
+
+def _require_visible(path: Path) -> None:
+    """Fail unless this node sees ``path``, with ``marker_exists``, which makes NFS revalidate a cached "not found"."""
+    if not marker_exists(path):
+        raise FileNotFoundError(
+            f"Rank 0 sees {path}, but this node does not: its mount of the checkpoint directory is broken, or the "
+            "directory is not shared across nodes (then set ckpt.remote.dir to resume through an object store)"
+        )
 
 
 def setup_ckpt_manager(
