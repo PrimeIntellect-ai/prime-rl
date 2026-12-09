@@ -28,7 +28,7 @@ from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.transports.batch import MMImageRef, MMRefs
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.utils import default_dtype
-from prime_rl.utils.weights import load_state_dict_keys, save_state_dict
+from prime_rl.utils.weights import save_state_dict
 
 IMAGE_TOKEN_ID = 18
 
@@ -125,7 +125,8 @@ def test_omni_vision_conversion_roundtrip():
         model = NemotronHForCausalLM(config)
     assert model.is_vlm and model.supports_packed_multimodal_training
     original = {key: torch.randn(value.shape) for key, value in model.state_dict().items()}
-    assert "model.visual.vision_model.radio_model.model.blocks.1.ls2" in original
+    assert "model.visual.vision_model.radio_model.model.blocks.1.attn.qkv.weight" in original
+    assert not any(key.endswith((".ls1", ".ls2")) for key in original)
 
     hf = model.convert_to_hf(dict(original))
     vision = {key for key in hf if not key.startswith("language_model.")}
@@ -137,7 +138,6 @@ def test_omni_vision_conversion_roundtrip():
         "vision_model.radio_model.model.patch_generator.pos_embed",
         "vision_model.radio_model.model.patch_generator.cls_token.token",
         "vision_model.radio_model.model.blocks.0.attn.qkv.weight",
-        "vision_model.radio_model.model.blocks.0.ls1",
         "vision_projector.vision_final_layernorm.weight",
         "mlp1.0.weight",
         "mlp1.1.weight",
@@ -303,23 +303,14 @@ def test_vision_checkpoint_restores_the_tower(tmp_path, process_group):
         torch.testing.assert_close(resumed.state_dict()[key], value, rtol=0, atol=0)
 
 
-def test_hf_snapshot_loads_the_tower_with_unit_layerscale(tmp_path):
-    # The HF checkpoint carries the tower but not RADIO's LayerScale gains: everything else loads from it and the
-    # gains are left to the loader to set to 1, as load_dcp_from_hf does.
+def test_hf_snapshot_loads_the_whole_model(tmp_path):
+    # An HF snapshot holds the language model, the tower and the projector: every weight of the model loads from it.
     source = _randomized(NemotronHForCausalLM(_omni_config()), seed=3)
     reference = {key: value.clone() for key, value in source.state_dict().items()}
-    hf = source.convert_to_hf({key: value.clone() for key, value in reference.items()})
-    hf = {key: value for key, value in hf.items() if not key.endswith((".ls1", ".ls2"))}
-    save_state_dict(hf, tmp_path)
+    save_state_dict(source.convert_to_hf({key: value.clone() for key, value in reference.items()}), tmp_path)
 
     model = _randomized(NemotronHForCausalLM(_omni_config()), seed=4)
-    snapshot_keys = dict.fromkeys(load_state_dict_keys(tmp_path))
-    unit_keys = model.unit_weights_absent_from(snapshot_keys)
-    assert unit_keys and all(key.startswith("model.visual.") for key in unit_keys)
-    assert model.unit_weights_absent_from(dict.fromkeys(source.convert_to_hf(dict(reference)))) == []
-    state_dict = model.state_dict()
-    for key in unit_keys:
-        state_dict.pop(key)
-    load_converted_state_dict(model, state_dict, tmp_path, to_prime=True)
-    for key in state_dict:
-        torch.testing.assert_close(model.state_dict()[key], reference[key], rtol=0, atol=0)
+    assert any(key.startswith("model.visual.") for key in reference)
+    load_converted_state_dict(model, model.state_dict(), tmp_path, to_prime=True)
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(value, reference[key], rtol=0, atol=0)

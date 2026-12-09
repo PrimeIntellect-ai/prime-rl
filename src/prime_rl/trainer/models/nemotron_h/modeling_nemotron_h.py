@@ -20,7 +20,6 @@ from prime_rl.trainer.models.nemotron_h.converting_nemotron_h import (
 from prime_rl.trainer.models.nemotron_h.mamba import NemotronHMamba2
 from prime_rl.trainer.models.nemotron_h.vision import (
     NemotronHOmniVisionModel,
-    RadioBlock,
     RadioClsToken,
     RadioPatchGenerator,
     RadioSpec,
@@ -175,9 +174,6 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
             nn.init.normal_(module.pos_embed, std=0.02)
         elif isinstance(module, RadioClsToken):
             nn.init.normal_(module.token, std=0.02)
-        elif isinstance(module, RadioBlock):
-            nn.init.ones_(module.ls1)
-            nn.init.ones_(module.ls2)
 
     @classmethod
     def convert_adapter_to_hf(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
@@ -328,14 +324,6 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel):
         self.model = NemotronHModel(text_config, omni_config=config if self.is_vlm else None)
         self.lm_head = VanillaOutputLinear(text_config.hidden_size, text_config.vocab_size)
         self.supports_packed_multimodal_training = self.is_vlm
-
-    def unit_weights_absent_from(self, snapshot_keys) -> list[str]:
-        """RADIO's LayerScale gains when the snapshot lacks them, as the HF checkpoint does (they are 1): the loader
-        sets these to 1 instead of reading them. A snapshot the trainer saved holds them and loads them as usual."""
-        is_gain = lambda key: key.endswith((".ls1", ".ls2"))  # noqa: E731
-        if not self.is_vlm or any(is_gain(key) for key in snapshot_keys):
-            return []
-        return [key for key in self.state_dict() if key.startswith("model.visual.") and is_gain(key)]
 
     def materialize_images(self, refs: MMRefs, processor=None) -> dict[str, torch.Tensor]:
         """Decode a micro batch's image refs exactly as vLLM preprocessed them at rollout time."""

@@ -769,13 +769,8 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     if config.conversion_dir is not None:
         logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
-    snapshot_keys = dict.fromkeys(load_state_dict_keys(snapshot_path))
-    to_prime = snapshot_converts_to_prime(model, snapshot_keys, model_state_dict)
+    to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
-    # Weights the snapshot may omit because they are 1 (e.g. RADIO's LayerScale gains): set, not read
-    unit_keys = model.unit_weights_absent_from(snapshot_keys) if hasattr(model, "unit_weights_absent_from") else []
-    for key in unit_keys:
-        state_dict.pop(key)
     if model.config.tie_word_embeddings:
         # Tied checkpoints ship no lm_head weight: the head loads through the input embedding it shares.
         assert model.lm_head.weight is model.get_input_embeddings().weight, (
@@ -799,11 +794,6 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=get_dcp_group())
     write_back_loaded_packed_parameters(model, state_dict)
-    if unit_keys:
-        with torch.no_grad():
-            for key in unit_keys:
-                model_state_dict[key].fill_(1.0)
-        logger.info(f"Set {len(unit_keys)} weights the snapshot omits to 1")
 
     logger.debug(f"Loaded weights in {format_time(time.perf_counter() - load_start_time)}")
 

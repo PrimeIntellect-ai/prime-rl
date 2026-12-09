@@ -10,9 +10,8 @@ normalization), so the embeddings scattered into the ``<image>`` positions are t
   RADIO with cropped position embeddings and per-image varlen attention, and projects the pixel-shuffled features.
 
 Module names mirror the HF checkpoint keys (``vision_model.radio_model.model.*``, ``vision_projector.*``,
-``mlp1.*``) under ``model.visual.``, so the weight conversion is a prefix rename. The LayerScale gains ``ls1``/``ls2``
-are not in the checkpoint (they are 1); they are parameters so the weight broadcast sets vLLM's ``lambda1``, which a
-dummy-weight inference boot would otherwise leave random.
+``mlp1.*``) under ``model.visual.``, so the weight conversion is a prefix rename. RADIO's LayerScale gains are 1
+(``layerscale_value``) and absent from the checkpoint, so the blocks apply none.
 """
 
 from __future__ import annotations
@@ -74,6 +73,10 @@ class RadioSpec:
         image_size = int(_get(vision, "image_size", 224))
         if image_size == max_img_size:
             raise NotImplementedError("Only RADIO checkpoints with cropped position embeddings (CPE) are supported")
+        if float(_get(vision, "layerscale_value", args.get("layerscale_value", 1.0))) != 1.0:
+            raise NotImplementedError(
+                "Only RADIO checkpoints with unit LayerScale gains (layerscale_value 1.0) are supported"
+            )
         self.pos_side: int = math.ceil(max_img_size / self.patch_size)
         self.min_num_patches: int = int(args.get("min_num_patches", _get(vision, "min_num_patches", 1024)))
         self.max_num_patches: int = int(args.get("max_num_patches", _get(vision, "max_num_patches", 13312)))
@@ -295,14 +298,12 @@ class RadioBlock(nn.Module):
         super().__init__()
         self.norm1 = nn.LayerNorm(spec.hidden_size, eps=spec.layer_norm_eps)
         self.attn = RadioAttention(spec)
-        self.ls1 = nn.Parameter(torch.ones(spec.hidden_size))
         self.norm2 = nn.LayerNorm(spec.hidden_size, eps=spec.layer_norm_eps)
         self.mlp = RadioMLP(spec)
-        self.ls2 = nn.Parameter(torch.ones(spec.hidden_size))
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor, seq_lens: list[int]) -> torch.Tensor:
-        hidden_states = self.attn(self.norm1(hidden_states), cu_seqlens, seq_lens) * self.ls1 + hidden_states
-        return self.mlp(self.norm2(hidden_states)) * self.ls2 + hidden_states
+        hidden_states = self.attn(self.norm1(hidden_states), cu_seqlens, seq_lens) + hidden_states
+        return self.mlp(self.norm2(hidden_states)) + hidden_states
 
 
 class RadioViT(nn.Module):

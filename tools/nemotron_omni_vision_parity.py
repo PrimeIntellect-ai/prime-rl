@@ -327,7 +327,8 @@ def run_vllm(tiny: Path, work: Path, max_model_len: int) -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Dummy boot + reload with the trainer's prime -> HF conversion (what the startup weight broadcast does).
+    # Dummy boot + reload with the trainer's prime -> HF conversion (what the startup weight broadcast does). The
+    # checkpoint has no LayerScale gains; prime-rl's vLLM plugin loads them on the reload.
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     from prime_rl.inference.vllm.worker.weight_transfer import load_weights_checkpoint_layerwise
@@ -349,9 +350,6 @@ def run_vllm(tiny: Path, work: Path, max_model_len: int) -> None:
         prime_model = NemotronHForCausalLM(prime_config)
     state = load_state_dict(tiny)
     state = apply_hf_to_prime(state, prime_model.conversion_chain(prime_model.config))
-    for key in prime_model.state_dict():
-        if key.endswith((".ls1", ".ls2")):
-            state[key] = torch.ones(prime_model.state_dict()[key].shape, dtype=torch.bfloat16)
     assert state.keys() == prime_model.state_dict().keys(), set(state) ^ set(prime_model.state_dict())
     hf_state = prime_model.convert_to_hf(state)
     layer_prefix = "language_model.backbone.layers."
@@ -398,12 +396,7 @@ def _trainer_model(tiny: Path, attn: str):
         model = NemotronHForCausalLM(config)
     state = apply_hf_to_prime(load_state_dict(tiny), model.conversion_chain(model.config))
     missing, unexpected = model.load_state_dict(state, strict=False)
-    missing = [key for key in missing if not key.endswith((".ls1", ".ls2"))]
     assert not missing and not unexpected, (missing, unexpected)
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if name.endswith((".ls1", ".ls2")):
-                param.fill_(1.0)
     model.init_buffers_post_meta()
     inject_prime_lm_head(model)
     model.eval()
