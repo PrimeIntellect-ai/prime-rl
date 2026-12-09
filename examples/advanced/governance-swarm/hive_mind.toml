@@ -47,7 +47,7 @@ name = "scaleswe-hive"
 ratio = 2.0
 env.taskset.id = "primeintellect/scaleswe@0.1.4"
 env.timeout.episode = 3600
-env.agent.harness = { id = "rlm", version = "178659a", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts, and agents message each other with rlm.agent.dm; divide the work on the shared board instead of repeating it.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 3600, scored_on = "workspace", max_agent_turns = 80 } }
+env.agent.harness = { id = "rlm", version = "178659ad303089bb3282858c5f26d7a2005a8448", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts, and agents message each other with rlm.agent.dm; divide the work on the shared board instead of repeating it.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 3600, scored_on = "workspace", max_agent_turns = 80 } }
 env.agent.runtime = { type = "prime", cpu = 4, memory = 8, disk = 20, block = ["github.com", "githubusercontent.com"] }
 env.agent.timeout.rollout = 3600
 env.agent.timeout.scoring = 600
@@ -61,7 +61,7 @@ name = "tblite-hive"
 ratio = 1.0
 env.taskset.id = "primeintellect/openthoughts-tblite@0.1.1"
 env.timeout.episode = 2400
-env.agent.harness = { id = "rlm", version = "178659a", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts, and agents message each other with rlm.agent.dm; divide the work on the shared board instead of repeating it.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 2400, scored_on = "workspace", max_agent_turns = 60 } }
+env.agent.harness = { id = "rlm", version = "178659ad303089bb3282858c5f26d7a2005a8448", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts, and agents message each other with rlm.agent.dm; divide the work on the shared board instead of repeating it.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 2400, scored_on = "workspace", max_agent_turns = 60 } }
 env.agent.runtime = { type = "prime", cpu = 4, memory = 8, disk = 20 }
 env.agent.timeout.rollout = 2400
 env.agent.timeout.scoring = 600
@@ -84,7 +84,7 @@ name = "swebench-verified-50-hive"
 env.taskset.id = "primeintellect/swebench-verified@0.1.0"
 select = { shuffle = true, seed = 7, limit = 50 }
 env.timeout.episode = 3600
-env.agent.harness = { id = "rlm", version = "178659a", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Divide independent work on the shared board and coordinate with peers via rlm.agent.dm.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 3600, scored_on = "workspace", max_agent_turns = 80 } }
+env.agent.harness = { id = "rlm", version = "178659ad303089bb3282858c5f26d7a2005a8448", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Divide independent work on the shared board and coordinate with peers via rlm.agent.dm.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 3600, scored_on = "workspace", max_agent_turns = 80 } }
 env.agent.runtime = { type = "prime", cpu = 4, memory = 8, disk = 20, block = ["github.com", "githubusercontent.com"] }
 env.agent.timeout.rollout = 3600
 env.agent.timeout.scoring = 600
@@ -94,7 +94,7 @@ name = "terminal-bench-2-hive"
 env.taskset.id = "primeintellect/terminal-bench-2@0.1.0.post1"
 select = { shuffle = true, seed = 7, limit = 50 }
 env.timeout.episode = 2400
-env.agent.harness = { id = "rlm", version = "178659a", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Divide independent work on the shared board and coordinate with peers via rlm.agent.dm.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 2400, scored_on = "workspace", max_agent_turns = 60 } }
+env.agent.harness = { id = "rlm", version = "178659ad303089bb3282858c5f26d7a2005a8448", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Divide independent work on the shared board and coordinate with peers via rlm.agent.dm.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, message_delivery = "push", allow_agent_lookup_agent_history = true, max_seconds = 2400, scored_on = "workspace", max_agent_turns = 60 } }
 env.agent.runtime = { type = "prime", cpu = 4, memory = 8, disk = 20 }
 env.agent.timeout.rollout = 2400
 env.agent.timeout.scoring = 600
