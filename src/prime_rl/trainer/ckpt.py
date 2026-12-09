@@ -57,7 +57,7 @@ from prime_rl.trainer.models.fusions import (
     split_packed_optimizer_state_for_checkpoint,
     write_back_loaded_packed_optimizer_state,
 )
-from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
+from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike, initialize_optimizer_state
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
@@ -1404,6 +1404,8 @@ def _load_app_state(
         saved_keys = set(reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
+        for optimizer in optimizers:
+            initialize_optimizer_state(optimizer)
     app_state = AppState(
         model,
         optimizers,
@@ -1416,9 +1418,9 @@ def _load_app_state(
         dcp_load(state_dict={"app": app_state}, storage_reader=storage_reader, process_group=get_dcp_group())
     else:
         dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
-    # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
-    # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
-    # reserves on top of them instead of reusing them.
+    # DCP materializes the state of an optimizer that has none yet (SignSGD) with a zero-grad step,
+    # which allocates a full set of gradients. Left in the allocator cache, those blocks fragment the
+    # pool and the first step reserves on top of them instead of reusing them.
     gc.collect()
     torch.cuda.empty_cache()
     if model_only:
