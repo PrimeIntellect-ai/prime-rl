@@ -134,6 +134,9 @@ def open_checkpoint(ckpt_dir: Path, source: str | None = None) -> Checkpoint:
     if model_config.attn == "auto":
         # attn=auto resolves on the training GPU; any flash backend builds the same meta model.
         model_config.attn = "flash_attention_2"
+    # cudnn_flashmla and fp8 KV check the local GPU at model init; the meta model does not run them.
+    model_config.dsa_backend = "tilelang"
+    model_config.dsv4_kv_precision = "bf16"
     logger.info(f"Building {model_config.name} on the meta device for its conversion rules")
     model = get_model(model_config, dtype=torch.bfloat16)
     if model_config.freeze_engram_tables:
