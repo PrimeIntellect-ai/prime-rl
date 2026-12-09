@@ -2,7 +2,12 @@ import pytest
 import torch
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
+    GRAD_AMAX_FLOOR,
+    build_grouped_layout,
     grouped_per_block_cast_to_fp8_triton,
+    grouped_per_channel_cast_to_fp8_rowmajor_triton,
+    grouped_per_channel_cast_to_fp8_sm90_kmajor_triton,
+    grouped_per_token_cast_to_fp8_triton,
     per_block_cast_to_fp8_tp_triton,
     per_block_cast_to_fp8_triton,
     per_token_cast_to_fp8_tp_triton,
@@ -96,3 +101,114 @@ def test_block_cast_matches_vllm_online_quant(rows, cols, input_scale, transpose
         assert s[group].shape == ref_s.shape
         assert torch.equal(s[group], ref_s)
         assert torch.equal(q[group].view(torch.uint8), ref_q.view(torch.uint8))
+
+
+def _per_channel_cast_reference(x: torch.Tensor, offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every 128-row block of every group cast per column (scale amax / 448), the values K-major within a group."""
+    values, scales = [], []
+    start = 0
+    for end in offs.tolist():
+        blocks = x[start:end].float().view(-1, 128, x.shape[1])
+        amax = blocks.abs().amax(dim=1).clamp_min(1e-10)
+        # A tensor divisor: CUDA divides by a Python scalar as a multiply by its reciprocal, an ulp off at times.
+        scale = amax / torch.full_like(amax, 448.0)
+        # The cast multiplies by the correctly rounded reciprocal of the scale (vllm-project/vllm#61343).
+        reciprocal = torch.ones_like(scale) / scale
+        quantized = (blocks * reciprocal[:, None, :]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        values.append(quantized.reshape(-1, x.shape[1]).T.reshape(-1))
+        scales.append(scale)
+        start = end
+    return torch.cat(values), torch.cat(scales).T
+
+
+@pytest.mark.parametrize("cols", [640, 1280, 2560, 200], ids=["h", "dy_gate_up", "x_routed_dy_down", "ragged"])
+def test_grouped_per_channel_cast_matches_the_reference(cols):
+    """The weight gradient's K-major cast of x and grad_output is *bit-identical* to casting each column of each
+    128-row block on its own."""
+    torch.manual_seed(cols)
+    offs = torch.tensor([256, 256, 640, 1024], dtype=torch.int32, device="cuda")  # an empty group
+    rows = int(offs[-1])
+    _, block_to_group, ks, starts, actual_ms, block_starts = build_grouped_layout(offs, rows)
+    x = (torch.randn(rows, cols, device="cuda") * torch.rand(rows, 1, device="cuda") * 3).to(torch.bfloat16)
+
+    q, s = grouped_per_channel_cast_to_fp8_sm90_kmajor_triton(
+        x, rows, block_to_group, starts, actual_ms, ks, block_starts, False
+    )
+    ref_q, ref_s = _per_channel_cast_reference(x, offs)
+
+    assert torch.equal(s, ref_s)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+
+
+def _floor_casts():
+    """The per-token, grouped per-token and grouped per-channel casts of a [256, 256] input in one group, each taking
+    an amax floor."""
+    offs = torch.tensor([256], device="cuda", dtype=torch.int32)
+    _, block_to_group, ks, starts, actual_ms, block_starts = build_grouped_layout(offs, 256)
+    return {
+        "per_token": lambda t, ue8m0, **floor: per_token_cast_to_fp8_triton(t, ue8m0, **floor),
+        "grouped_per_token": lambda t, ue8m0, **floor: grouped_per_token_cast_to_fp8_triton(
+            t, 256, block_to_group, starts, actual_ms, block_starts, ue8m0, **floor
+        ),
+        "grouped_per_channel": lambda t, ue8m0, **floor: grouped_per_channel_cast_to_fp8_rowmajor_triton(
+            t, 256, block_to_group, starts, actual_ms, ks, block_starts, ue8m0, **floor
+        ),
+    }
+
+
+@pytest.mark.parametrize("cast", ["per_token", "grouped_per_token", "grouped_per_channel"])
+@pytest.mark.parametrize("use_ue8m0", [False, True])
+def test_grad_floor_keeps_tiny_gradients_exact(cast, use_ue8m0):
+    """Scaled by 2**-40, every group's amax is below the activation floor (1e-10) but above the gradient floor
+    (1e-30): the gradient cast gives the same fp8 bytes with scales exactly 2**-40 times smaller, the activation cast
+    does not."""
+    torch.manual_seed(0)
+    fn = _floor_casts()[cast]
+    x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    q, s = fn(x, use_ue8m0)
+    tiny = x * 2.0**-40
+    q_grad, s_grad = fn(tiny, use_ue8m0, amax_floor=GRAD_AMAX_FLOOR)
+    assert torch.equal(q_grad.view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(s_grad, s * 2.0**-40)
+    q_act, _ = fn(tiny, use_ue8m0)
+    assert not torch.equal(q_act.view(torch.uint8), q.view(torch.uint8))
+
+
+@pytest.mark.parametrize("use_ue8m0", [False, True])
+def test_token_and_channel_casts_propagate_nan(use_ue8m0):
+    """A NaN makes its group's scale and every value of the group NaN instead of clamping to -448, and leaves the
+    other groups unchanged."""
+    torch.manual_seed(0)
+    x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    nan_x = x.clone()
+    nan_x[3, 5] = float("nan")
+    offs = torch.tensor([256], device="cuda", dtype=torch.int32)
+    _, block_to_group, ks, starts, actual_ms, block_starts = build_grouped_layout(offs, 256)
+    # Each cast, and the NaN's group: its values and its scale.
+    per_token_group = ((3, slice(0, 128)), (3, 0))
+    casts = [
+        (lambda t: per_token_cast_to_fp8_triton(t, use_ue8m0), per_token_group),
+        (
+            lambda t: grouped_per_token_cast_to_fp8_triton(
+                t, 256, block_to_group, starts, actual_ms, block_starts, use_ue8m0
+            ),
+            per_token_group,
+        ),
+        (
+            lambda t: grouped_per_channel_cast_to_fp8_rowmajor_triton(
+                t, 256, block_to_group, starts, actual_ms, ks, block_starts, use_ue8m0
+            ),
+            ((slice(0, 128), 5), (0, 5)),
+        ),
+    ]
+    for cast, (values, scale) in casts:
+        q, s = cast(x)
+        nan_q, nan_s = cast(nan_x)
+        in_group = torch.zeros_like(q, dtype=torch.bool)
+        in_group[values] = True
+        scale_in_group = torch.zeros_like(s, dtype=torch.bool)
+        scale_in_group[scale] = True
+        assert nan_s[scale_in_group].isnan().all()
+        assert torch.equal(nan_s[~scale_in_group], s[~scale_in_group])
+        assert nan_q[in_group].float().isnan().all()
+        assert torch.equal(nan_q.view(torch.uint8)[~in_group], q.view(torch.uint8)[~in_group])

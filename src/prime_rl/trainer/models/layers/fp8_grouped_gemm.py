@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
+    GRAD_AMAX_FLOOR,
     GROUP_ALIGNMENT,
     build_grouped_layout,
     grouped_per_block_cast_to_fp8_triton,
@@ -67,6 +68,7 @@ def _compute_grad_weight(
             block_starts_tensor,
             True,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         grouped_weight_grad = deep_gemm.k_grouped_fp8_gemm_tn_contiguous
     else:
@@ -91,6 +93,7 @@ def _compute_grad_weight(
             block_starts_tensor,
             False,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         grouped_weight_grad = deep_gemm.k_grouped_fp8_gemm_nt_contiguous
 
@@ -218,6 +221,7 @@ def _grouped_fp8_gemm_backward(
             block_starts_tensor,
             use_ue8m0,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         weight_dx_fp8 = grouped_per_block_cast_to_fp8_triton(weight, use_ue8m0, GROUP_ALIGNMENT)
         grad_x = torch.empty(x.shape, device=grad_output.device, dtype=grad_output.dtype)
