@@ -3,7 +3,8 @@
 The published `deepseek-ai/DeepSeek-V4.1-Flash` keys use V4's compact naming (`attn`, `ffn`, `wkv`,
 `wq_a`, `hc_attn_fn`, per-expert `w1`/`w2`/`w3`) with no `model.` prefix, plus the engram tables
 (`layers.{i}.engram.*`). The vision tower, its aligner and the DSpark draft head (`mtp.*`) are not
-trained and are dropped, as is the gate's vision-token routing bias.
+trained and are dropped, as is the gate's vision-token routing bias. The weight export copies all but the
+draft head back from the source checkpoint, so its output carries no draft weights for speculative decoding.
 
 The chain expects the bf16 checkpoint (`PrimeIntellect/DeepSeek-V4.1-Flash-bf16`), where everything
 except the engram tables is bf16. The tables stay fp8 there because vLLM serves them only in fp8, so
@@ -17,7 +18,7 @@ from __future__ import annotations
 
 from torch import Tensor
 
-from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, PrefixRename, Rename, routed_experts_op
+from prime_rl.trainer.models.conversion_ops import ConvOp, Drop, Passthrough, PrefixRename, Rename, routed_experts_op
 from prime_rl.trainer.models.dequantize import dequantize_ops
 
 BF16_CHECKPOINT_HINT = "load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
@@ -47,7 +48,7 @@ def _layer_ops(config, layer_idx: int) -> list[ConvOp]:
         Rename(f"{attn}.attn_sink", f"{prime_attn}.sinks"),
         Rename(f"{moe}.gate.weight", f"{prime_moe}.router.gate.weight"),
         Rename(f"{moe}.gate.bias", f"{prime_moe}.router.selection_bias"),
-        Drop(f"{moe}.gate.bias_vl"),
+        Passthrough(f"{moe}.gate.bias_vl"),
         Rename(f"{moe}.shared_experts.w1.weight", f"{prime_moe}.shared_expert.gate_proj.weight"),
         Rename(f"{moe}.shared_experts.w2.weight", f"{prime_moe}.shared_expert.down_proj.weight"),
         Rename(f"{moe}.shared_experts.w3.weight", f"{prime_moe}.shared_expert.up_proj.weight"),
@@ -83,11 +84,11 @@ def conversion_chain(config) -> list[ConvOp]:
     text_config = config.get_text_config()
     ops: list[ConvOp] = [
         Drop("mtp.", is_prefix=True),
-        Drop("vision.", is_prefix=True),
-        Drop("aligner.", is_prefix=True),
-        Drop("image_start"),
-        Drop("image_end"),
-        Drop("image_newline"),
+        Passthrough("vision.", is_prefix=True),
+        Passthrough("aligner.", is_prefix=True),
+        Passthrough("image_start"),
+        Passthrough("image_end"),
+        Passthrough("image_newline"),
         Rename("head.weight", "lm_head.weight"),
     ]
     for layer_idx in range(text_config.num_hidden_layers):
