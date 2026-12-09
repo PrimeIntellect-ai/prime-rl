@@ -564,8 +564,8 @@ def marker_exists(marker: Path) -> bool:
     """``marker.exists()`` that sees a marker the other host just created on a
     shared NFS mount. NFS clients cache "not found" answers for the attribute
     timeout (30 s by default); opening a directory forces the client to
-    revalidate it (close-to-open). The step dir may not exist yet, so the
-    broadcast dir above it is opened too."""
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
     for directory in (marker.parent.parent, marker.parent):
         try:
             os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
