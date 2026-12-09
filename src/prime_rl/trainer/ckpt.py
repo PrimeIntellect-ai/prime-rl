@@ -1307,6 +1307,8 @@ def prepare_resumed_model_files(
             )
         if _exists_on_every_node(step_dir / "config.json"):
             use_resumed_model_files(model, tokenizer, step_dir)
+        else:
+            get_logger().warning(f"{step_dir} has no config.json; resuming with model.name={model.name}")
     return checkpoint_step, step_dir, remote_steps
 
 
