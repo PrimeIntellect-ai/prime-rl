@@ -328,8 +328,14 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel):
         self.model = NemotronHModel(text_config, omni_config=config if self.is_vlm else None)
         self.lm_head = VanillaOutputLinear(text_config.hidden_size, text_config.vocab_size)
         self.supports_packed_multimodal_training = self.is_vlm
-        # The vision weights come from the base HF checkpoint ([model.vlm] vision_weights), not the LM checkpoint.
-        self.loads_vision_weights_separately = self.is_vlm
+
+    def unit_weights_absent_from(self, snapshot_keys) -> list[str]:
+        """RADIO's LayerScale gains when the snapshot lacks them, as the HF checkpoint does (they are 1): the loader
+        sets these to 1 instead of reading them. A snapshot the trainer saved holds them and loads them as usual."""
+        is_gain = lambda key: key.endswith((".ls1", ".ls2"))  # noqa: E731
+        if not self.is_vlm or any(is_gain(key) for key in snapshot_keys):
+            return []
+        return [key for key in self.state_dict() if key.startswith("model.visual.") and is_gain(key)]
 
     def materialize_images(self, refs: MMRefs, processor=None) -> dict[str, torch.Tensor]:
         """Decode a micro batch's image refs exactly as vLLM preprocessed them at rollout time."""

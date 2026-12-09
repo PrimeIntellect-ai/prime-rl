@@ -71,12 +71,7 @@ from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
-from prime_rl.trainer.vlm import (
-    SEPARATE_VISION_PREFIX,
-    get_language_model,
-    get_vision_encoder,
-    separately_loaded_vision_keys,
-)
+from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -774,10 +769,12 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     if config.conversion_dir is not None:
         logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
-    to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
+    snapshot_keys = dict.fromkeys(load_state_dict_keys(snapshot_path))
+    to_prime = snapshot_converts_to_prime(model, snapshot_keys, model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
-    # A vision encoder loaded on its own (load_vision_weights) is not read from the language model weights
-    for key in separately_loaded_vision_keys(model):
+    # Weights the snapshot may omit because they are 1 (e.g. RADIO's LayerScale gains): set, not read
+    unit_keys = model.unit_weights_absent_from(snapshot_keys) if hasattr(model, "unit_weights_absent_from") else []
+    for key in unit_keys:
         state_dict.pop(key)
     if model.config.tie_word_embeddings:
         # Tied checkpoints ship no lm_head weight: the head loads through the input embedding it shares.
@@ -802,6 +799,11 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=get_dcp_group())
     write_back_loaded_packed_parameters(model, state_dict)
+    if unit_keys:
+        with torch.no_grad():
+            for key in unit_keys:
+                model_state_dict[key].fill_(1.0)
+        logger.info(f"Set {len(unit_keys)} weights the snapshot omits to 1")
 
     logger.debug(f"Loaded weights in {format_time(time.perf_counter() - load_start_time)}")
 
@@ -815,51 +817,6 @@ def snapshot_converts_to_prime(model: nn.Module, snapshot_keys: dict, model_keys
     if snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
         return False
     return None
-
-
-def resolve_vision_weights_path(config: TrainerModelConfig) -> Path:
-    """The HF checkpoint holding the vision encoder weights: ``[model.vlm] vision_weights``, else the model."""
-    assert config.vlm is not None
-    name = config.vlm.vision_weights or config.name
-    if is_checkpoint_step_dir(name):
-        raise ValueError(
-            f"{name} is a checkpoint step directory, whose weights may hold only the language model: set "
-            "[model.vlm] vision_weights to the base HF model whose vision encoder to use"
-        )
-    if Path(name).exists():
-        return Path(name)
-    return Path(snapshot_download(repo_id=name, repo_type="model"))
-
-
-def load_vision_weights(model: nn.Module, config: TrainerModelConfig) -> None:
-    """Load a separately loaded vision encoder (``model.visual.*``, HF keys under that prefix) from its HF checkpoint.
-    A checkpoint loaded later overwrites it when it holds the encoder (an RL resume) and keeps it otherwise (an SFT
-    checkpoint of the language model). RADIO's LayerScale gains, absent from the HF checkpoint, are 1."""
-    keys = separately_loaded_vision_keys(model)
-    if not keys:
-        return
-    logger = get_logger()
-    path = resolve_vision_weights_path(config)
-    available = set(load_state_dict_keys(path))
-    state_dict = model.state_dict()
-    to_load, unit_gains = {}, []
-    for key in keys:
-        hf_key = key.removeprefix(SEPARATE_VISION_PREFIX)
-        if hf_key in available:
-            to_load[hf_key] = state_dict[key]
-        elif key.endswith((".ls1", ".ls2")):
-            unit_gains.append(key)
-        else:
-            raise ValueError(f"The vision weights at {path} have no {hf_key}")
-    start_time = time.perf_counter()
-    dcp_load(to_load, storage_reader=HuggingFaceStorageReader(path=path.as_posix()), process_group=get_dcp_group())
-    with torch.no_grad():
-        for key in unit_gains:
-            state_dict[key].fill_(1.0)
-    logger.info(
-        f"Loaded {len(to_load)} vision encoder tensors from {path} in {format_time(time.perf_counter() - start_time)}"
-        f" ({len(unit_gains)} LayerScale gains set to 1)"
-    )
 
 
 def reshard_module(model: nn.Module):
@@ -1195,9 +1152,6 @@ def setup_model(
         initialize_from_scratch(model, config.init.seed)
     else:
         load_dcp_from_hf(model, config)
-
-    if config.vlm is not None and config.init.type != "scratch":
-        load_vision_weights(model, config)
 
     _reset_runtime_moe_buffers(model)
     return model

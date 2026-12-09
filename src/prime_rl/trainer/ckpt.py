@@ -27,7 +27,6 @@ from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
-    StateDictOptions,
     get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
@@ -61,7 +60,6 @@ from prime_rl.trainer.models.fusions import (
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
-from prime_rl.trainer.vlm import separately_loaded_vision_keys
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
     TRAINER_METADATA_FILE as METADATA_FILE,
@@ -478,12 +476,8 @@ class AppState(Stateful):
         optimizer_state: bool = True,
         masters_in_optimizer_state: bool = False,
         saved_keys: set[str] | None = None,
-        skip_model_keys: set[str] | None = None,
     ):
         self.model = model
-        self.skip_model_keys = skip_model_keys or set()
-        """Model weights a load leaves as they are because the checkpoint lacks them: a vision encoder loaded from its
-        HF checkpoint (``load_vision_weights``) when the checkpoint holds only the language model."""
         self.progress = progress
         self.optimizer_state = optimizer_state
         """False leaves the optimizer state out (``ckpt.skip_optimizer``, ``model.init`` from a step directory). The
@@ -511,8 +505,6 @@ class AppState(Stateful):
         # Automatically manages FSDP FQN's, as well as sets the default state dict type to FSDP.SHARDED_STATE_DICT
         checkpoint_optimizers = self._get_checkpoint_optimizers()
         model_state_dict, optimizer_state_dict = get_state_dict(self.model, checkpoint_optimizers)
-        for key in self.skip_model_keys:
-            del model_state_dict[key]
         if cpu_optimizer_state:
             optimizer_state_dict = _copy_cpu_state_split_on_sharded_dim_to_gpu(self.model, optimizer_state_dict)
         # Runtime fusions own one physical state tensor per fused parameter; the checkpoint
@@ -559,7 +551,6 @@ class AppState(Stateful):
 
     def load_state_dict(self, state_dict: dict[str, Any]):
         checkpoint_optimizers = self._get_checkpoint_optimizers()
-        options = StateDictOptions(strict=False) if self.skip_model_keys else None
         has_cpu_offload = self._has_cpu_offload()
         # Full offload's masters load as model weights. A packed parameter's master is aliased only where the packing
         # dimension is unsharded, so they rejoin the optimizer state that the write-back below packs.
@@ -568,7 +559,7 @@ class AppState(Stateful):
             optimizer_state_dict["state"].setdefault(fqn, {})[key] = state_dict["model"][fqn]
 
         if not self.optimizer_state:
-            set_model_state_dict(self.model, model_state_dict=state_dict["model"], options=options)
+            set_model_state_dict(self.model, model_state_dict=state_dict["model"])
             write_back_loaded_packed_optimizer_state(self.model, checkpoint_optimizers, optimizer_state_dict)
         elif has_cpu_offload:
             # When CPU offload is on, the optimizer is already loaded by the time we
@@ -582,7 +573,7 @@ class AppState(Stateful):
             # detaching optim.state from the tensors we just populated. So we only
             # apply the model side here and flip the wrappers to initialized so
             # subsequent steps take the steady-state path.
-            set_model_state_dict(self.model, model_state_dict=state_dict["model"], options=options)
+            set_model_state_dict(self.model, model_state_dict=state_dict["model"])
             # The template only aliases a packed parameter's state where the packing
             # dimension is unsharded, so the loaded logical entries are packed back in.
             write_back_loaded_packed_optimizer_state(self.model, checkpoint_optimizers, optimizer_state_dict)
@@ -619,7 +610,6 @@ class AppState(Stateful):
                 checkpoint_optimizers,
                 model_state_dict=state_dict["model"],
                 optim_state_dict=optimizer_state_dict,
-                options=options,
             )
 
         if self.progress is not None:
@@ -1536,21 +1526,6 @@ def _load_app_state(
         saved_keys = set(reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
-    skip_model_keys = set()
-    if vision_keys := separately_loaded_vision_keys(model):
-        if saved_keys is not None:
-            checkpoint_keys = saved_keys
-        elif metadata is not None:
-            checkpoint_keys = set(metadata.state_dict_metadata)
-        else:
-            reader = storage_reader if storage_reader is not None else FileSystemReader(path)
-            checkpoint_keys = set(reader.read_metadata().state_dict_metadata)
-        skip_model_keys = {key for key in vision_keys if f"{MODEL_STATE_PREFIX}{key}" not in checkpoint_keys}
-        if skip_model_keys:
-            get_logger().warning(
-                f"The checkpoint at {path} has no weights for {len(skip_model_keys)} of the {len(vision_keys)} vision "
-                "encoder tensors; they keep the values loaded from [model.vlm] vision_weights"
-            )
     app_state = AppState(
         model,
         optimizers,
@@ -1558,7 +1533,6 @@ def _load_app_state(
         optimizer_state=not model_only,
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
-        skip_model_keys=skip_model_keys,
     )
     if storage_reader is not None:
         dcp_load(state_dict={"app": app_state}, storage_reader=storage_reader, process_group=get_dcp_group())
