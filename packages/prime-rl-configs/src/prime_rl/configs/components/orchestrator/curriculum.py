@@ -1,3 +1,4 @@
+import math
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, model_validator
@@ -22,9 +23,11 @@ class DifficultyPoolConfig(BaseConfig):
 
 
 def default_difficulty_pools() -> dict[str, DifficultyPoolConfig]:
+    """Resample every task until a group solves it fully. ``normal`` ends at the largest float below 1,
+    so only a group mean of 1 (every rollout solved, for rewards in [0, 1]) lands in ``easy``."""
     return {
         "hard": DifficultyPoolConfig(threshold=0.25, weight=1.0),
-        "normal": DifficultyPoolConfig(threshold=0.75, weight=1.0),
+        "normal": DifficultyPoolConfig(threshold=math.nextafter(1.0, 0.0), weight=1.0),
         "easy": DifficultyPoolConfig(threshold=1.0, weight=0.0),
     }
 
