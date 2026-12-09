@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces, pass_rate
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -151,6 +151,29 @@ def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
                 lost.append(trace)
                 break
     return lost
+
+
+SKIP_REASONS = ("solved all", "solved none", "below min_pass_rate", "above max_pass_rate")
+"""Why a finalized group with trainable traces is skipped: the solved-all and solved-none skip
+of RL algorithms, then the source's pass-rate window."""
+
+
+def skip_reason(
+    survivors: list[TraceHead], *, skip_solved: bool, min_pass_rate: float, max_pass_rate: float
+) -> str | None:
+    """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
+    window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends; groups the solved-all and
+    solved-none skip drops count under that skip, not the window."""
+    if skip_solved and is_solved_all(survivors):
+        return "solved all"
+    if skip_solved and is_solved_none(survivors):
+        return "solved none"
+    rate = pass_rate(survivors)
+    if rate < min_pass_rate:
+        return "below min_pass_rate"
+    if rate > max_pass_rate:
+        return "above max_pass_rate"
+    return None
 
 
 class TrainSink(Reconfigurable):
@@ -416,11 +439,17 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
-        if survivors and env.algorithm.skip_solved_all_and_none:
-            if is_solved_all(survivors):
-                skipped_outcome = "solved all"
-            elif is_solved_none(survivors):
-                skipped_outcome = "solved none"
+        if survivors:
+            skipped_outcome = skip_reason(
+                survivors,
+                skip_solved=env.algorithm.skip_solved_all_and_none,
+                min_pass_rate=env.config.min_pass_rate,
+                max_pass_rate=env.config.max_pass_rate,
+            )
+            for prefix in ("train/agg", f"train/{env_name}"):
+                for reason in SKIP_REASONS:
+                    key = f"{prefix}/all/skipped_groups/{reason.replace(' ', '_')}"
+                    self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False

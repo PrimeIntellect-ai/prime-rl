@@ -375,6 +375,22 @@ The default advantage is per-group reward minus per-group baseline (DR-GRPO with
 
 This is intentionally simple — it does the right thing for most envs. Write a named algorithm class when you need group-aware shaping that depends on trajectory metadata (sub-agent rollouts, relative-rank shaping, …) — see [Authoring an Algorithm](#authoring-an-algorithm).
 
+RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
+
+A training source can narrow this further with a **pass-rate window**: `min_pass_rate` and `max_pass_rate` (per source, or as defaults on `[orchestrator.train]`). A group's pass rate is the fraction of its trainable rollouts with `reward >= 1` (the solved-all success definition), so it is a fraction even when errored rollouts make groups smaller than `group_size`. A group trains only if `min_pass_rate <= pass_rate <= max_pass_rate` (both bounds inclusive); a group outside the window is handled exactly like a solved-all or solved-none group: the curriculum observes it, but it is not scored, trained on, or charged a length penalty, and it adds nothing toward `batch_size`, so more groups are drawn to fill the batch. The default window `[0, 1]` filters nothing, which leaves only the solved-all/solved-none skip above. The window applies to every algorithm, so a distillation source can opt in too.
+
+```toml
+[[orchestrator.train.source]]
+env = { taskset = { id = "my-taskset" } }
+group_size = 16
+min_pass_rate = 0.2  # 16 rollouts: train groups with 4-12 passes
+max_pass_rate = 0.8
+```
+
+Each finalized group with trainable rollouts adds to `train/{agg,<env>}/all/skipped_groups/{solved_all,solved_none,below_min_pass_rate,above_max_pass_rate}`, the number of groups skipped for each reason in the step's window (a group the solved-all/solved-none skip drops counts there, not under the window). Effective metrics cover only the groups that trained.
+
+Filtering on a group's own outcome biases the policy gradient: 0/n and n/n groups have zero advantage (without a length penalty), but a partially solved group such as 14/16 carries real signal, and dropping it removes it. To spend fewer rollouts on easy or hard tasks without discarding their signal, select tasks by their past pass rate instead, with the `difficulty_pool` curriculum sampler (`curriculum.sampler = { type = "difficulty_pool" }`, see `curriculum.sampler.pools`).
+
 A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
 
 ```toml
