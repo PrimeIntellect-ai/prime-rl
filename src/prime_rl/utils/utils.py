@@ -23,9 +23,9 @@ _exit_callbacks: list[Callable[[], bool]] = []
 
 
 def register_exit_callback(callback: Callable[[], bool]) -> None:
-    """Run ``callback`` once when a ``clean_exit`` function returns or fails, before the process group is
-    destroyed. It returns whether a background thread is still inside a collective, in which case the process exits
-    without destroying the process group."""
+    """Run ``callback`` once when a ``clean_exit`` function returns or fails (not on ``KeyboardInterrupt``), before
+    the process group is destroyed. It returns whether a background thread is still inside a collective, in which
+    case the process exits without destroying the process group."""
     _exit_callbacks.append(callback)
 
 
@@ -46,10 +46,23 @@ def _exit_now(code: int) -> None:
     os._exit(code)
 
 
+def _process_group_initialized() -> bool:
+    dist = sys.modules.get("torch.distributed")
+    return dist is not None and dist.is_initialized()
+
+
 def _finish_exit() -> None:
     if _run_exit_callbacks():
         _exit_now(1)
     destroy_process_group()
+
+
+def _handle_keyboard_interrupt() -> None:
+    """Exit immediately without waiting on exit callbacks, process-group teardown, or background threads when
+    distributed is initialized (those can block on in-flight collectives)."""
+    _exit_callbacks.clear()
+    if _process_group_initialized():
+        _exit_now(130)
 
 
 def destroy_process_group() -> None:
@@ -68,10 +81,15 @@ def clean_exit(func: Callable) -> Callable:
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
+            interrupted = False
             try:
                 ret = await func(*args, **kwargs)
                 wandb.finish()
                 return ret
+            except KeyboardInterrupt:
+                interrupted = True
+                _handle_keyboard_interrupt()
+                raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
                 wandb.finish(exit_code=1)
@@ -80,25 +98,30 @@ def clean_exit(func: Callable) -> Callable:
                 # the event loop swallows it and the process hangs indefinitely.
                 sys.exit(1)
             finally:
-                _finish_exit()
+                if not interrupted:
+                    _finish_exit()
 
         return async_wrapper
     else:
 
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
+            interrupted = False
             try:
                 ret = func(*args, **kwargs)
                 wandb.finish()
                 return ret
+            except KeyboardInterrupt:
+                interrupted = True
+                _handle_keyboard_interrupt()
+                raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
                 wandb.finish(exit_code=1)
                 # Before the exit below skips the finally block. A callback may wait on other ranks' background
                 # threads (an async checkpoint write), which keep running while their main threads are stuck.
                 _run_exit_callbacks()
-                dist = sys.modules.get("torch.distributed")
-                if dist is not None and dist.is_initialized():
+                if _process_group_initialized():
                     # A failed rank exits now, so the launcher tears the job down: destroying the process group
                     # (and joining background threads at exit) waits for collectives the other ranks may never
                     # join, until the NCCL watchdog fires.
@@ -106,7 +129,8 @@ def clean_exit(func: Callable) -> Callable:
                 # sys.exit raises SystemExit so the finally block still runs.
                 sys.exit(1)
             finally:
-                _finish_exit()
+                if not interrupted:
+                    _finish_exit()
 
         return sync_wrapper
 
