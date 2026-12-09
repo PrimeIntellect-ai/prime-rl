@@ -52,6 +52,18 @@ class FusedDispatchPlan:
     host: Tensor
 
 
+def route_words(route_ranks: Tensor, selected_experts_indices: Tensor, num_experts: int) -> Tensor:
+    """Every route as one int32 word, ``rank * num_experts + expert``, with ``rank`` its rank among the routes to its
+    expert (``route_ranks``, below the token count). Raises if a word could pass int32."""
+    num_tokens = selected_experts_indices.shape[0]
+    if num_tokens * num_experts > torch.iinfo(torch.int32).max:
+        raise ValueError(
+            f"the per-rank dispatch packs routes into int32 words: {num_tokens} tokens on one rank with "
+            f"{num_experts} experts can pass it, use fewer tokens per micro-batch"
+        )
+    return route_ranks.view_as(selected_experts_indices) * num_experts + selected_experts_indices
+
+
 def _send_buffer_rows(sends: Tensor) -> tuple[Tensor, Tensor]:
     """The pairs per destination rank (``[ranks]``) and every token's row in the send buffer per destination rank, -1
     where it is not sent (int32, ``[tokens, ranks]``). The send buffer is rank-major, with the tokens in order within a
@@ -143,7 +155,7 @@ class FusedPerRankTokenDispatcher(PerRankTorchTokenDispatcher):
             sends.scatter_(1, selected_experts_indices // experts_per_rank, True)
             pairs, home_rows = _send_buffer_rows(sends)
             routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.view(-1), num_experts)
-            travelling_routes = route_ranks.view_as(selected_experts_indices) * num_experts + selected_experts_indices
+            travelling_routes = route_words(route_ranks, selected_experts_indices, num_experts)
             # Per destination rank: the pairs sent there, then the routes per local expert.
             counts = torch.cat((pairs.unsqueeze(1), routes_per_expert.view(ranks, experts_per_rank)), dim=1)
             received = all_to_all_counts(counts.reshape(-1), self.group).view(counts.shape)
