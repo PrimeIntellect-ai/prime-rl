@@ -325,15 +325,15 @@ def run_on_local_master(fn: Callable[..., None], *args: Any, error_context: str)
 def master_value(fn: Callable[..., int | None], *args: Any, error_context: str) -> int | None:
     """``fn(*args)`` (a bool, an int or None) on rank 0, sent to every rank as JSON over ``get_dcp_group()`` so that
     every rank acts on rank 0's view of the files, failing every rank if rank 0 raised."""
-    reply: dict[str, Any] = {}
+    payload: bytes | None = None
     master_error: BaseException | None = None
     if get_world().is_master:
         try:
-            reply["value"] = fn(*args)
+            payload = json.dumps({"value": fn(*args)}).encode()
         except BaseException as err:
             master_error = err
-            reply["error"] = f"{type(err).__name__}: {err}"
-    reply = json.loads(broadcast_bytes(json.dumps(reply).encode(), group=get_dcp_group()))
+            payload = json.dumps({"error": f"{type(err).__name__}: {err}"}).encode()
+    reply = json.loads(broadcast_bytes(payload, group=get_dcp_group()))
     if master_error is not None:
         raise master_error
     if "error" in reply:
