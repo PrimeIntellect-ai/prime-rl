@@ -59,7 +59,7 @@ from prime_rl.trainer.models.fusions import (
 )
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
-from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group
+from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
     TRAINER_METADATA_FILE as METADATA_FILE,
@@ -84,6 +84,7 @@ from prime_rl.utils.pathing import (
     has_step_dir_name,
     is_checkpoint_step_dir,
     kept_ckpt_steps,
+    marker_exists,
     try_rmtree,
 )
 
@@ -1245,7 +1246,7 @@ def prepare_resumed_model_files(
     require_orchestrator: bool = False,
 ) -> tuple[int | None, Path | None, RemoteSteps | None]:
     """List the remote store once on rank 0, broadcast the resolved resume step and remote summary to all ranks,
-    and fetch remote ``ModelFiles`` (``config.json``, tokenizer) before ``use_resumed_model_files``."""
+    and fetch remote ``ModelFiles`` (``config.json``, tokenizer) on every node before ``use_resumed_model_files``."""
     from prime_rl.trainer.model import use_resumed_model_files
 
     world = get_world()
@@ -1276,6 +1277,8 @@ def prepare_resumed_model_files(
             raise RuntimeError("Rank 0 failed while listing remote checkpoints; see rank 0 logs")
         remote_steps = payload[0]  # type: ignore[assignment]
         checkpoint_step = payload[1]  # type: ignore[assignment]
+    else:
+        checkpoint_step = master_value(lambda: checkpoint_step, error_context="resolving the resume step")
 
     if resume is None:
         return None, None, remote_steps
@@ -1293,11 +1296,25 @@ def prepare_resumed_model_files(
             return None, None, remote_steps
         step_dir = get_step_path(ckpt_dir, checkpoint_step)
 
-    if has_step_dir_name(model.name) and remote_parent_url is not None:
-        if world.is_master:
-            pull_model_files(from_url(remote_parent_url), checkpoint_step, step_dir)
-        torch.distributed.barrier(group=get_dcp_group())
-    use_resumed_model_files(model, tokenizer, step_dir)
+    if has_step_dir_name(model.name):
+        if remote_parent_url is not None and master_value(
+            pull_model_files,
+            remote_parent_url,
+            checkpoint_step,
+            step_dir,
+            error_context=f"pulling the model files of {step_dir} on rank 0",
+        ):
+            run_on_local_master(
+                pull_model_files,
+                remote_parent_url,
+                checkpoint_step,
+                step_dir,
+                error_context=f"pulling the model files of {step_dir}",
+            )
+        if _exists_on_every_node(step_dir / "config.json"):
+            use_resumed_model_files(model, tokenizer, step_dir)
+        else:
+            get_logger().warning(f"{step_dir} has no config.json; resuming with model.name={model.name}")
     return checkpoint_step, step_dir, remote_steps
 
 
@@ -1305,33 +1322,40 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
     """The trainer checkpoint a fresh run initializes its weights from: ``model.name``'s ``trainer/`` when it is a
     checkpoint step directory and ``model.init`` is ``pretrained``. A remote step directory's ``ModelFiles`` are
     fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
-    then point at; its weights stream from the remote in ``CheckpointManager.load_weights``."""
+    then point at for local config/tokenizer loading; callers needing the configured model identifier (e.g. weight
+    broadcast) should retain ``model.name`` beforehand. Its weights stream from the remote in
+    ``CheckpointManager.load_weights``."""
     step_dir = model.name
-    if not is_checkpoint_step_dir(step_dir):
+    if not master_value(is_checkpoint_step_dir, step_dir, error_context=f"checking model.name {step_dir}"):
         return None
     if is_remote_url(step_dir):
-        _run_on_local_master(lambda: fetch_remote_model_files(step_dir))
+        run_on_local_master(
+            fetch_remote_model_files, step_dir, error_context=f"fetching the remote model files of {step_dir}"
+        )
         local_dir = remote_model_files_dir(step_dir)
-        if tokenizer.name == model.name:
+        if tokenizer.name in (None, model.name):
             tokenizer.name = str(local_dir)
         model.name = str(local_dir)
+    else:
+        _exists_on_every_node(Path(step_dir) / "config.json")
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
 
 
-def _run_on_local_master(fn: Callable[[], Any]) -> None:
-    """Run ``fn`` on each node's local rank 0, and fail every rank if any of them raised."""
-    error: BaseException | None = None
-    if get_world().local_rank == 0:
-        try:
-            fn()
-        except BaseException as err:
-            error = err
-    failed = torch.tensor([int(error is not None)], dtype=torch.int32)
-    torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX, group=get_dcp_group())
-    if error is not None:
-        raise error
-    if failed.item():
-        raise RuntimeError("A local rank 0 failed to fetch the remote model files; see its logs")
+def _exists_on_every_node(path: Path) -> bool:
+    """False if rank 0 does not see ``path``; else True, unless some node does not see it, which fails every rank."""
+    if not master_value(marker_exists, path, error_context=f"checking for {path}"):
+        return False
+    run_on_local_master(_require_visible, path, error_context=f"checking for {path}")
+    return True
+
+
+def _require_visible(path: Path) -> None:
+    """Fail unless this node sees ``path``, with ``marker_exists``, which makes NFS revalidate a cached "not found"."""
+    if not marker_exists(path):
+        raise FileNotFoundError(
+            f"Rank 0 sees {path}, but this node does not: its mount of the checkpoint directory is broken, or the "
+            "directory is not shared across nodes (then set ckpt.remote.dir to resume through an object store)"
+        )
 
 
 def setup_ckpt_manager(
