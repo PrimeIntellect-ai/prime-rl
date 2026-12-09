@@ -13,24 +13,40 @@ Layout under a remote checkpoint root::
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import re
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import obstore
 from obstore.exceptions import BaseError, NotFoundError
-from obstore.store import ObjectStore
+from obstore.store import ObjectStore, from_url
 
+from prime_rl.configs.blocks.ckpt import split_remote_step_url
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
+from prime_rl.utils.pathing import CACHE_DIR, get_all_ckpt_steps, get_step_path
 
 TRAINER_METADATA_FILE = ".metadata"
 WEIGHTS_METADATA_FILE = "weights.metadata"
 UPLOADING_METADATA_FILE = ".metadata.uploading"
 ORCHESTRATOR_PROGRESS_FILE = "progress.pt"
 SNAPSHOTS_FILE = "rollout_snapshots.json"
+
+MODEL_FILE_PATTERNS = (
+    "*.json",
+    "*.jinja",
+    "*.txt",
+    "*.model",
+    "*.tiktoken",
+    "*.py",
+    "tokenizer*",
+    "vocab*",
+    "merges*",
+)
+WEIGHT_FILE_SUFFIXES = (".distcp", ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".ckpt", ".h5", ".msgpack")
 
 TRAINER_STEP_KEY = re.compile(r"step_(\d+)/trainer/")
 ORCHESTRATOR_STEP_KEY = re.compile(r"step_(\d+)/orchestrator/")
@@ -67,6 +83,64 @@ def remote_resume_cache_dir(ckpt_dir: Path, resume_url: str) -> Path:
     """Dedicated local cache root for pulling an external ``resume.dir`` URL without mixing it with this run's steps."""
     url_hash = hashlib.sha256(resume_url.rstrip("/").encode()).hexdigest()[:12]
     return ckpt_dir / "resumed_from" / url_hash
+
+
+def is_model_file(name: str) -> bool:
+    """Whether a top-level file of a step directory is one of its small ``ModelFiles`` (config.json, generation
+    config, tokenizer, processor, chat template, remote code), never weights or checkpoint state."""
+    if name.startswith(".") or name.endswith(".index.json") or name.endswith(WEIGHT_FILE_SUFFIXES):
+        return False
+    return any(fnmatch.fnmatch(name, pattern) for pattern in MODEL_FILE_PATTERNS)
+
+
+def download_model_files(remote: ObjectStore, prefix: str, dest_dir: Path) -> bool:
+    """Download the ``ModelFiles`` directly under ``prefix`` (one listing level, no ``trainer/`` or
+    ``orchestrator/``) into ``dest_dir``. Every file is written atomically and ``config.json`` last, so processes
+    sharing ``dest_dir`` never read a partial file. Returns whether ``config.json`` was downloaded."""
+    prefix = prefix.strip("/")
+    listing = obstore.list_with_delimiter(remote, prefix=prefix)
+    keys = sorted(meta["path"] for meta in listing["objects"] if is_model_file(meta["path"].removeprefix(f"{prefix}/")))
+    config_key = f"{prefix}/config.json"
+    for key in sorted(keys, key=lambda key: key == config_key):
+        write_bytes_atomic(dest_dir / key.removeprefix(f"{prefix}/"), bytes(obstore.get(remote, key).bytes()))
+    return config_key in keys
+
+
+def remote_model_files_dir(step_url: str, cache_dir: Path | None = None) -> Path:
+    """The deterministic local directory ``fetch_remote_model_files`` downloads ``step_url``'s ``ModelFiles`` to. It
+    keeps the ``step_<N>`` name, so it is still recognized as a checkpoint step's files."""
+    _, step = split_remote_step_url(step_url)
+    url_hash = hashlib.sha256(step_url.rstrip("/").encode()).hexdigest()[:16]
+    return (cache_dir or CACHE_DIR / "remote_checkpoints") / url_hash / f"step_{step}"
+
+
+def fetch_remote_model_files(step_url: str, cache_dir: Path | None = None) -> Path:
+    """Download the ``ModelFiles`` of a remote checkpoint step (``s3://bucket/.../step_<N>``) to a local directory that
+    ``AutoConfig`` and ``AutoTokenizer`` load from, and return it. No weights or ``.distcp`` shards touch the disk.
+
+    Downloads into a sibling staging directory and renames it into place atomically, reusing the cached directory on
+    later calls so concurrent processes never observe a half-written directory."""
+    parent_url, step = split_remote_step_url(step_url)
+    dest_dir = remote_model_files_dir(step_url, cache_dir)
+    if (dest_dir / "config.json").is_file():
+        get_logger().info(f"Using the model files of {step_url} cached at {dest_dir}")
+        return dest_dir
+    staging = dest_dir.with_name(f".{dest_dir.name}.{uuid.uuid4().hex[:12]}.partial")
+    try:
+        if not download_model_files(from_url(parent_url), f"step_{step}", staging):
+            raise FileNotFoundError(
+                f"Checkpoint step {step_url} has no config.json, so the architecture is unknown; copy the model's "
+                "config.json and tokenizer files into it"
+            )
+        try:
+            staging.rename(dest_dir)
+        except OSError:
+            if not (dest_dir / "config.json").is_file():
+                raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    get_logger().info(f"Fetched the model files of {step_url} to {dest_dir}")
+    return dest_dir
 
 
 def local_trainer_steps(ckpt_dir: Path) -> set[int]:

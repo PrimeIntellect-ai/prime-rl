@@ -74,7 +74,7 @@ from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import has_step_dir_name, is_checkpoint_step_dir
+from prime_rl.utils.pathing import is_checkpoint_step_dir
 from prime_rl.utils.weights import load_state_dict_keys
 
 DTYPE_MAP = {
@@ -460,10 +460,7 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
 
 def use_resumed_model_files(model: TrainerModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
     """A run started from a checkpoint step directory resumes with the config.json and tokenizer of the step directory
-    it resumes, which holds copies (``ModelFiles``), so the source may be gone by then. The source is recognized by its
-    name, since it may no longer exist."""
-    if not has_step_dir_name(model.name) or not (step_dir / "config.json").exists():
-        return
+    it resumes, which holds copies (``ModelFiles``), so the source may be gone by then."""
     if tokenizer.name == model.name:
         tokenizer.name = str(step_dir)
     model.name = str(step_dir)

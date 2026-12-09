@@ -13,6 +13,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.utils.logger import get_logger
 
@@ -376,8 +377,19 @@ def confined(path: str | Path) -> Path:
 
 
 def is_checkpoint_step_dir(path: str | Path) -> bool:
-    """Whether ``path`` is a local trainer checkpoint step directory, whose ``trainer/`` holds the weights."""
+    """Whether ``path`` is a trainer checkpoint step directory, whose ``trainer/`` holds the weights: a local one, or
+    an object store URL named like one (``s3://bucket/.../step_<N>``), which is not listed to check."""
+    if is_remote_url(path):
+        return re.fullmatch(r"step_\d+", str(path).rstrip("/").rpartition("/")[2]) is not None
     return (Path(path) / "trainer").is_dir()
+
+
+def get_step_trainer_dir(step_dir: str | Path) -> str | Path:
+    """The ``trainer/`` checkpoint of a step directory. An object store URL stays a string, since ``Path`` would
+    collapse its ``://``."""
+    if is_remote_url(step_dir):
+        return f"{str(step_dir).rstrip('/')}/trainer"
+    return Path(step_dir) / "trainer"
 
 
 def has_step_dir_name(path: str | Path) -> bool:
@@ -546,6 +558,20 @@ def try_rmtree(path: Path) -> None:
         shutil.rmtree(path)
     except OSError as error:
         get_logger().warning(f"Failed to remove {path}: {error}, skipping cleanup")
+
+
+def marker_exists(marker: Path) -> bool:
+    """``marker.exists()`` that sees a marker the other host just created on a
+    shared NFS mount. NFS clients cache "not found" answers for the attribute
+    timeout (30 s by default); opening a directory forces the client to
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
+    for directory in (marker.parent.parent, marker.parent):
+        try:
+            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            pass
+    return marker.exists()
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

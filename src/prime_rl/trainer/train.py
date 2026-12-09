@@ -5,7 +5,6 @@ import math
 import time
 import asyncio
 from datetime import timedelta
-from pathlib import Path
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -13,11 +12,16 @@ from pathlib import Path
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
-from prime_rl.trainer.ckpt import Progress, prepare_resumed_model_files, setup_ckpt_manager, setup_model_files
+from prime_rl.trainer.ckpt import (
+    Progress,
+    prepare_init_checkpoint,
+    prepare_resumed_model_files,
+    setup_ckpt_manager,
+    setup_model_files,
+)
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
-    is_checkpoint_step_dir,
     resolve_latest_ckpt_step,
 )
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
@@ -125,6 +129,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
+    # Retain the configured model identifier before resume/init redirects config.model.name to local model files.
+    source_model_name = config.model.name
+    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer)
     checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model, config.tokenizer, ckpt_dir, config.resume, config.ckpt, checkpoint_step
     )
@@ -188,7 +195,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Initialize the model
     logger.info(f"Initializing model ({config.model})")
-    from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
+    from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
 
@@ -315,7 +322,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             f"total_samples={progress.total_samples}, dataset_state={get_dataset_state(dataloader)})"
         )
     elif from_checkpoint:
-        ckpt_manager.load_weights(Path(config.model.name) / "trainer", model, [optimizer])
+        ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
 
@@ -466,7 +473,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             config.run_dir,
             config.weight_broadcast,
             config.model.lora,
-            model_name=config.model.name,
+            model_name=source_model_name,
         )
         # Startup broadcast of the incoming policy: fails fast on a broken
         # transport and lets the evals process re-trigger at the resume step

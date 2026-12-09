@@ -9,9 +9,12 @@ from obstore.store import LocalStore
 from torch import nn
 
 from prime_rl.configs.blocks.ckpt import RemoteCheckpointConfig, ResumeConfig
+from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.entrypoints.rl import resolve_remote_rl_resume
-from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
+from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress, prepare_init_checkpoint
+from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.trainer.utils import get_dcp_group
 
@@ -212,3 +215,82 @@ def test_resumes_from_external_remote_dir_streams_without_local_staging(
         torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), resumed_model.state_dict().values())
     )
     assert not (tmp_path / "child" / "checkpoints" / "resumed_from").exists()
+
+
+@pytest.mark.parametrize("url", ["s3://bucket/run/step_3/trainer", "s3://bucket/run/step_3"])
+def test_init_weights_from_remote_step_streams_only_model_shards(
+    tmp_path: Path,
+    config: TrainerCheckpointConfig,
+    remote_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    import prime_rl.trainer.ckpt as ckpt
+
+    parent_model, parent_optimizer = make_trained(seed=0)
+    save(make_manager(tmp_path / "parent", config), 3)
+    monkeypatch.setattr(ckpt, "from_url", {"s3://bucket/run": LocalStore(remote_dir)}.__getitem__)
+    read_fqns: list[str] = []
+    read_data = StreamingObjectStoreReader.read_data
+
+    def spy_read_data(self, plan, planner):
+        read_fqns.extend(item.dest_index.fqn for item in plan.items)
+        return read_data(self, plan, planner)
+
+    monkeypatch.setattr(StreamingObjectStoreReader, "read_data", spy_read_data)
+    model, optimizer = make_trained(seed=1)
+    manager = make_manager(tmp_path / "fresh", TrainerCheckpointConfig())
+
+    manager.load_weights(url, model, [optimizer])
+
+    assert all(torch.equal(a, b) for a, b in zip(parent_model.state_dict().values(), model.state_dict().values()))
+    assert read_fqns and all(fqn.startswith("app.model.") for fqn in read_fqns)
+    assert not [path for path in tmp_path.joinpath("fresh").rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("tokenizer_name", [None, "s3://bucket/run/step_5", "Qwen/Qwen3-0.6B"])
+@pytest.mark.parametrize("init_type", ["pretrained", "scratch"])
+def test_prepare_init_checkpoint_remote_step_fetches_model_files(
+    tmp_path: Path,
+    remote_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tokenizer_name: str | None,
+    init_type: str,
+) -> None:
+    from transformers import Qwen3Config
+
+    import prime_rl.utils.ckpt_store as ckpt_store
+
+    (remote_dir / "step_5" / "trainer").mkdir(parents=True)
+    (remote_dir / "step_5" / "trainer" / "__0_0.distcp").write_bytes(b"weights")
+    Qwen3Config().save_pretrained(remote_dir / "step_5")
+    monkeypatch.setattr(ckpt_store, "from_url", {"s3://bucket/run": LocalStore(remote_dir)}.__getitem__)
+    monkeypatch.setattr(ckpt_store, "CACHE_DIR", tmp_path / "cache")
+
+    step_url = "s3://bucket/run/step_5"
+    model_cfg = TrainerModelConfig(name=step_url, init={"type": init_type})
+    tok_cfg = TokenizerConfig(name=tokenizer_name)
+
+    init_ckpt = prepare_init_checkpoint(model_cfg, tok_cfg)
+
+    local_dir = ckpt_store.remote_model_files_dir(step_url)
+    assert model_cfg.name == str(local_dir)
+    assert tok_cfg.name == ("Qwen/Qwen3-0.6B" if tokenizer_name == "Qwen/Qwen3-0.6B" else str(local_dir))
+    assert (local_dir / "config.json").is_file()
+    assert init_ckpt == (f"{step_url}/trainer" if init_type == "pretrained" else None)
+
+
+def test_prepare_init_checkpoint_local_step_and_regular_model(tmp_path: Path) -> None:
+    step_dir = tmp_path / "checkpoints" / "step_4"
+    (step_dir / "trainer").mkdir(parents=True)
+
+    local_model = TrainerModelConfig(name=str(step_dir))
+    local_tok = TokenizerConfig(name=str(step_dir))
+    assert prepare_init_checkpoint(local_model, local_tok) == step_dir / "trainer"
+    assert local_model.name == str(step_dir)
+    assert local_tok.name == str(step_dir)
+
+    hf_model = TrainerModelConfig(name="Qwen/Qwen3-0.6B")
+    hf_tok = TokenizerConfig(name="Qwen/Qwen3-0.6B")
+    assert prepare_init_checkpoint(hf_model, hf_tok) is None
+    assert hf_model.name == "Qwen/Qwen3-0.6B"
