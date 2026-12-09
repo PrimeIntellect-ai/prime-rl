@@ -95,8 +95,8 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
         return self.combine(routed_output, state)
 
     def host_aligned_rows_per_expert(self, state: DispatchState) -> torch.Tensor | None:
-        """The dispatch's ``num_tokens_per_expert`` as a CPU tensor, if it copies the counts to the host anyway; the
-        experts then get it as a second routing tensor."""
+        """The per-expert row counts after alignment padding (``diff(offs)``) as a CPU tensor, if the dispatch copies
+        them to the host anyway; the experts then get it as a second routing tensor."""
         return None
 
 
