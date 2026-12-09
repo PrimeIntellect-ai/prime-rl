@@ -60,7 +60,9 @@ def setup_processor(config: TrainerModelConfig, required: bool = False):
             break
         except (ValueError, OSError, KeyError) as e:
             if not required:
-                logger.debug(f"No AutoProcessor available for {config.name} ({type(e).__name__}); treating as text-only.")
+                logger.debug(
+                    f"No AutoProcessor available for {config.name} ({type(e).__name__}); treating as text-only."
+                )
                 return None
             logger.warning(
                 f"Loading the AutoProcessor for {config.name} failed (attempt {attempt}/{attempts}): "

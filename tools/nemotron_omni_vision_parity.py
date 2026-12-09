@@ -333,6 +333,7 @@ def run_vllm(tiny: Path, work: Path, max_model_len: int) -> None:
     from prime_rl.inference.vllm.worker.weight_transfer import load_weights_checkpoint_layerwise
 
     registered = dict(CONFIG_MAPPING._extra_content)
+    from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
     from prime_rl.trainer.models.nemotron_h import NemotronHForCausalLM
     from prime_rl.trainer.models.nemotron_h.configuration_nemotron_h import NemotronHOmniConfig
     from prime_rl.utils.weights import load_state_dict
@@ -347,7 +348,7 @@ def run_vllm(tiny: Path, work: Path, max_model_len: int) -> None:
     with torch.device("meta"):
         prime_model = NemotronHForCausalLM(prime_config)
     state = load_state_dict(tiny)
-    state = prime_model.convert_to_prime(state)
+    state = apply_hf_to_prime(state, prime_model.conversion_chain(prime_model.config))
     for key in prime_model.state_dict():
         if key.endswith((".ls1", ".ls2")):
             state[key] = torch.ones(prime_model.state_dict()[key].shape, dtype=torch.bfloat16)
@@ -384,6 +385,7 @@ def _trainer_model(tiny: Path, attn: str):
     from transformers import AutoConfig
 
     import prime_rl.trainer.models  # noqa: F401  (registers the PrimeRL configs)
+    from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
     from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
     from prime_rl.trainer.models.nemotron_h import NemotronHForCausalLM
     from prime_rl.utils.utils import default_dtype
@@ -394,7 +396,7 @@ def _trainer_model(tiny: Path, attn: str):
     config.text_config._attn_implementation = attn
     with torch.device("cuda"), default_dtype(torch.bfloat16):
         model = NemotronHForCausalLM(config)
-    state = model.convert_to_prime(load_state_dict(tiny))
+    state = apply_hf_to_prime(load_state_dict(tiny), model.conversion_chain(model.config))
     missing, unexpected = model.load_state_dict(state, strict=False)
     missing = [key for key in missing if not key.endswith((".ls1", ".ls2"))]
     assert not missing and not unexpected, (missing, unexpected)

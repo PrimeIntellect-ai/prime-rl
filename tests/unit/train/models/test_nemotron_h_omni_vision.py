@@ -14,7 +14,7 @@ from PIL import Image
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
 from prime_rl.trainer.models import get_custom_vlm_cls
-from prime_rl.trainer.models.conversion_ops import view_mapping
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, view_mapping
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.nemotron_h import NemotronHForCausalLM, NemotronHOmniConfig
 from prime_rl.trainer.models.nemotron_h.vision import (
@@ -151,7 +151,7 @@ def test_omni_vision_conversion_roundtrip():
             "language_model.mtp.layers.0.norm.weight": torch.ones(1),
         }
     )
-    converted = model.convert_to_prime(hf)
+    converted = apply_hf_to_prime(hf, model.conversion_chain(model.config))
     assert converted.keys() == original.keys()
     for key, value in original.items():
         torch.testing.assert_close(converted[key], value, rtol=0, atol=0)
