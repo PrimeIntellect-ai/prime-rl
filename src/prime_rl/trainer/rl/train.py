@@ -228,7 +228,7 @@ def train(config: TrainerConfig):
     tokenizer = setup_tokenizer(config.tokenizer, config.model.name)
     processor = None
     if config.model.vlm is not None:
-        processor = setup_processor(config.model)
+        processor = setup_processor(config.model, required=True)
         if processor is None:
             raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
