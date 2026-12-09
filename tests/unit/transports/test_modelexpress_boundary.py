@@ -305,7 +305,7 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
 def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
-    from prime_rl.transports.weights.base import marker_exists
+    from prime_rl.utils.pathing import marker_exists
 
     source = ast.parse((ROOT / "src/prime_rl/transports/weights/modelexpress.py").read_text())
     sender = next(
