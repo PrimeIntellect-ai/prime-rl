@@ -1,0 +1,8 @@
+# H200 overlay for rl.toml: single-node 2 GPUs (1 trainer + 1 inference) with LoRA.
+#
+#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+
+[deployment]
+type = "single_node"
+num_train_gpus = 1
+num_infer_gpus = 1

@@ -11,7 +11,8 @@ sharding rather than going through `from_pretrained`, so the chain below is the 
 between the published checkpoint and prime-rl's module tree.
 
 It runs both ways: forward for `load_dcp_from_hf`, and reversed (`convert_to_hf`) for the weight
-broadcast, whose output vLLM's own loader reads back under the published names.
+broadcast, whose output vLLM's own loader reads back under the published names. Forward, it first
+dequantizes every published weight the checkpoint stores in fp8 or MXFP4 (`models/dequantize.py`).
 """
 
 from __future__ import annotations
@@ -19,10 +20,14 @@ from __future__ import annotations
 from prime_rl.trainer.models.conversion_ops import (
     ConvOp,
     Drop,
+    DropLayersFrom,
     PrefixRename,
     Rename,
     routed_experts_op,
 )
+from prime_rl.trainer.models.dequantize import dequantize_ops, published_weights
+
+UNCOVERED_WEIGHT_HINT = "no Dequantize op in the DeepSeek-V4 conversion chain covers it"
 
 
 def _layer_ops(layer_idx: int, layer_type: str) -> list[ConvOp]:
@@ -87,14 +92,9 @@ def _layer_ops(layer_idx: int, layer_type: str) -> list[ConvOp]:
 
 
 def conversion_chain(config) -> list[ConvOp]:
-    # Neither HF nor prime-rl instantiates the multi-token-prediction heads a V4 checkpoint
-    # ships. They sit at the top level (`mtp.0.hc_attn_base`, ...), never nested inside a layer.
-    ops: list[ConvOp] = [
-        Drop("mtp.", is_prefix=True),
-        Rename("head.weight", "lm_head.weight"),
-    ]
+    ops: list[ConvOp] = [Rename("head.weight", "lm_head.weight")]
     for layer_idx in range(config.num_hidden_layers):
-        ops.extend(_layer_ops(layer_idx, config.layer_types[layer_idx]))
+        ops += _layer_ops(layer_idx, config.layer_types[layer_idx])
     # Every op above is written in the bare on-disk spelling, so the `model.` prefix that
     # prime-rl's module tree carries goes on last: the non-layer parameters individually, and
     # everything under `layers.` in one reparenting pass.
@@ -106,4 +106,13 @@ def conversion_chain(config) -> list[ConvOp]:
         Rename("hc_head_scale", "model.hc_head.hc_scale"),
         PrefixRename("layers.", "model.layers."),
     ]
-    return ops
+    # Neither HF nor prime-rl instantiates the multi-token-prediction heads a V4 checkpoint
+    # ships. They sit at the top level (`mtp.0.hc_attn_base`, ...), never nested inside a layer,
+    # and ship quantized, so they are dropped before the check for weights left quantized, as are the
+    # checkpoint layers past a `num_hidden_layers` truncated with `model.debug.num_layers`.
+    return [
+        Drop("mtp.", is_prefix=True),
+        DropLayersFrom(config.num_hidden_layers),
+        *dequantize_ops(published_weights(ops), UNCOVERED_WEIGHT_HINT),
+        *ops,
+    ]

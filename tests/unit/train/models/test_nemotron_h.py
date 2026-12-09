@@ -5,7 +5,7 @@ import torch
 from transformers import AutoConfig
 
 from prime_rl.trainer.models import get_custom_causal_lm_cls
-from prime_rl.trainer.models.conversion_ops import view_mapping
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, view_mapping
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHForCausalLM, NemotronHOmniConfig
 from prime_rl.trainer.models.nemotron_h.mamba import NemotronHMamba2
@@ -86,7 +86,7 @@ def test_nemotron_h_weight_conversion_roundtrip():
     sd = model.state_dict()
     model.convert_to_hf(sd)
     assert NemotronHForCausalLM.is_hf_state_dict(sd)
-    model.convert_to_prime(sd)
+    apply_hf_to_prime(sd, model.conversion_chain(model.config))
     assert NemotronHForCausalLM.is_prime_state_dict(sd)
 
     for key in original_sd:
@@ -156,7 +156,7 @@ def test_nemotron_h_omni_conversion_roundtrip():
             "language_model.mtp.weight": torch.ones(1),
         }
     )
-    converted = model.convert_to_prime(hf)
+    converted = apply_hf_to_prime(hf, model.conversion_chain(model.config))
     assert converted.keys() == original.keys()
     for key, value in original.items():
         torch.testing.assert_close(converted[key], value, rtol=0, atol=0)
