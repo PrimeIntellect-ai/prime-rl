@@ -104,7 +104,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                     vllm_config=self.vllm_config,
                     convert_native_to_hf=(lambda tensors: apply_prime_to_hf(tensors, chain)) if chain else None,
                 ),
-                model_name=self.model_runner.model_config.model,
+                model_name=model_config.served_model_name,
                 server_url=f"{host}:{port}",
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,
