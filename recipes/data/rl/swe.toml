@@ -37,3 +37,7 @@ name = "swebench-verified"
 env.taskset.id = "swebench-verified"
 env.agent.harness.id = "bash"
 env.agent.timeout.rollout = 3600
+
+[ckpt]
+interval = 10
+keep_last = 3

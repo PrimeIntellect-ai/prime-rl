@@ -25,3 +25,7 @@ name = "gpt-oss"
 max_model_len = 65536
 enable_prefix_caching = true
 tool_call_parser = "openai"
+
+[ckpt]
+interval = 10
+keep_last = 3

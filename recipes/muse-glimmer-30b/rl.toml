@@ -21,3 +21,7 @@ max_model_len = 131072
 enable_prefix_caching = true
 # Text-only RL: skip the vision encoder.
 language_model_only = true
+
+[ckpt]
+interval = 10
+keep_last = 3
