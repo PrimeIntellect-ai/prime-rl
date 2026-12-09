@@ -19,6 +19,39 @@ def import_object(dotted_path: str) -> Any:
     return getattr(module, name)
 
 
+_exit_callbacks: list[Callable[[], bool]] = []
+
+
+def register_exit_callback(callback: Callable[[], bool]) -> None:
+    """Run ``callback`` once when a ``clean_exit`` function returns or fails, before the process group is
+    destroyed. It returns whether a background thread is still inside a collective, in which case the process exits
+    without destroying the process group."""
+    _exit_callbacks.append(callback)
+
+
+def _run_exit_callbacks() -> bool:
+    """Run the exit callbacks; returns whether any left a background thread inside a collective."""
+    in_collective = False
+    while _exit_callbacks:
+        in_collective |= _exit_callbacks.pop()()
+    return in_collective
+
+
+def _exit_now(code: int) -> None:
+    """Exit without destroying the process group or joining background threads, which would wait for collectives
+    other ranks may never join."""
+    get_logger().complete()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def _finish_exit() -> None:
+    if _run_exit_callbacks():
+        _exit_now(1)
+    destroy_process_group()
+
+
 def destroy_process_group() -> None:
     dist = sys.modules.get("torch.distributed")
     if dist is not None and dist.is_initialized():
@@ -47,7 +80,7 @@ def clean_exit(func: Callable) -> Callable:
                 # the event loop swallows it and the process hangs indefinitely.
                 sys.exit(1)
             finally:
-                destroy_process_group()
+                _finish_exit()
 
         return async_wrapper
     else:
@@ -61,19 +94,19 @@ def clean_exit(func: Callable) -> Callable:
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
                 wandb.finish(exit_code=1)
+                # Before the exit below skips the finally block. A callback may wait on other ranks' background
+                # threads (an async checkpoint write), which keep running while their main threads are stuck.
+                _run_exit_callbacks()
                 dist = sys.modules.get("torch.distributed")
                 if dist is not None and dist.is_initialized():
                     # A failed rank exits now, so the launcher tears the job down: destroying the process group
                     # (and joining background threads at exit) waits for collectives the other ranks may never
                     # join, until the NCCL watchdog fires.
-                    get_logger().complete()
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                    os._exit(1)
+                    _exit_now(1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 sys.exit(1)
             finally:
-                destroy_process_group()
+                _finish_exit()
 
         return sync_wrapper
 

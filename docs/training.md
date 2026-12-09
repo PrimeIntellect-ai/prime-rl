@@ -509,9 +509,11 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-last 3  # rolling window of 3
 uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus permanent every 100
 ```
 
+The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
+
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues, along with the model and tokenizer files, the dataloader state and `mapping.json`:
 
 ```bash
 uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
@@ -529,6 +531,7 @@ Some things to know:
 - **One save at a time.** A save first waits for the previous write to finish. If the checkpoint interval is shorter than a write takes, the trainer waits for the write.
 - **Completeness.** DCP writes `trainer/.metadata` after every rank has written its shards. A resume skips any step whose trainer checkpoint has no `.metadata`, for example one that was still being written when the job died. `keep_last` and `keep_interval` only count checkpoints that finished writing, so cleanup never deletes the newest finished checkpoint to make room for one that is still in flight.
 - **Failures.** If a background write fails, the trainer raises its error at the next optimizer step, the next save or the end of training, and stops. The final checkpoint, and any checkpoint requested through the control API, is written before the trainer exits or reports it as saved.
+- **Exiting during a write.** If the trainer fails while a write is in flight, it waits up to 10 minutes for the write to finish before it exits, so the step is kept on local disk. Ctrl-C, SIGTERM and SIGKILL end the trainer without waiting, and a resume skips the step that was being written.
 
 #### Remote Checkpoints
 

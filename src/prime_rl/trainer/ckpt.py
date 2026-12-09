@@ -87,6 +87,13 @@ from prime_rl.utils.pathing import (
     marker_exists,
     try_rmtree,
 )
+from prime_rl.utils.utils import register_exit_callback
+
+EXIT_WAIT_TIMEOUT_SECONDS = 600
+"""How long an exiting trainer waits for a pending async checkpoint write."""
+
+TRASH_DIR = ".trash"
+"""Prefix of a past checkpoint's step directory, renamed so while the master removes it."""
 
 
 @dataclass
@@ -669,6 +676,13 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
+        # The master deletes past checkpoints in its own thread
+        self.deleter: ThreadPoolExecutor | None = None
+        # The deleter runs in order, so the last deletion's future covers all earlier ones
+        self.deleting: Future | None = None
+        # The prime -> HF mapping of the saved weights depends only on the model's structure, so it is built once
+        self.mapping: dict[str, Any] | None = None
+        self.mapping_built = False
 
         # Only steps with a complete trainer/.metadata count toward keep_last and trainer resume:
         # an orchestrator-only step_<N>/ directory (no trainer/ subdir) is NOT a trainer checkpoint.
@@ -677,6 +691,10 @@ class CheckpointManager:
             self.ckpt_steps = [s for s in all_steps if s <= resume.step]
         else:
             self.ckpt_steps = all_steps
+        # Past checkpoints an earlier process was still removing when it exited
+        if self.world.is_master:
+            for trash_path in (self.ckpt_dir / TRASH_DIR).glob("*"):
+                self.deleting = self._deleter().submit(try_rmtree, trash_path)
 
         # With a remote, a sync process per node moves the checkpoints (see ckpt_sync). The remote's committed steps
         # are cut at the resume step like the disk's; the ones past it are another timeline's, removed if this run
@@ -725,8 +743,13 @@ class CheckpointManager:
         torch.distributed.barrier(group=get_dcp_group())
 
     def close(self) -> None:
-        """Wait for the pending save, then for the sync process to run its queued commands and exit."""
+        """Wait for the pending save and the deletions, then for the sync process to run its queued commands and
+        exit."""
         self.wait()
+        if self.deleter is not None:
+            self.deleter.shutdown(wait=True)
+            self.deleter = None
+            self.deleting = None
         if self.sync is not None:
             self._stop_sync()
         if self.remote is not None:
@@ -858,33 +881,66 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
+        stale_remote: tuple[int, str | None] | None = None,
     ) -> tuple[Staging | None, Future] | None:
-        """Save the trainer checkpoint to a given path. With ``async_save``, returns what ``_async_save`` does."""
+        """Save the trainer checkpoint to a given path. With ``async_save``, returns what ``_async_save`` does.
+        ``stale_remote`` is another timeline's step this save replaces in the remote, and the version of its
+        orchestrator checkpoint, if any (see ``_write_files``)."""
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
 
         app_state = AppState(model, optimizers, progress)
+        # A copy, so a background write holds this step's position of the local dataloader
+        dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
+        self._build_mapping(model)
 
-        # Checkpoint the local dataloader
-        if dataloader is not None:
-            dataloader_dir = path / "dataloader"
-            # Only the master creates the dir; the rest wait at a barrier. On a
-            # parallel FS (beegfs), concurrent mkdir from every rank can re-raise
-            # FileExistsError (EEXIST + stale is_dir() metadata).
-            if self.world.is_master:
-                dataloader_dir.mkdir(parents=True, exist_ok=True)
-            torch.distributed.barrier(group=get_dcp_group())
-            torch.save(dataloader.state_dict(), dataloader_dir / f"rank_{self.world.rank}.pt")
-
-        # Before the sharded state, so the mapping is in place once .metadata appears
-        self._save_mapping(path, model)
         if not self.config.async_save:
+            self._write_files(path, dataloader_state, get_dcp_group(), stale_remote)
             dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
-        return self._async_save(app_state, path, start_time)
+        return self._async_save(app_state, path, dataloader_state, stale_remote, start_time)
 
-    def _async_save(self, app_state: AppState, path: Path, start_time: float) -> tuple[Staging | None, Future]:
+    def _write_files(
+        self,
+        path: Path,
+        dataloader_state: dict[str, Any] | None,
+        group: torch.distributed.ProcessGroup,
+        stale_remote: tuple[int, str | None] | None,
+    ) -> None:
+        """Create the checkpoint directory and write the files next to the sharded state: the ``ModelFiles`` in the
+        step directory, ``mapping.json`` and this rank's dataloader state. They come before the sharded state, so they
+        are in place once ``.metadata`` appears. First the master removes ``stale_remote``'s step from the remote."""
+        # Only the master works here; the rest wait at the barrier below, on `group`, so a slow remote delete holds
+        # them there and not in a training collective. On a parallel FS (beegfs), concurrent mkdir from every rank
+        # can re-raise FileExistsError (EEXIST + stale is_dir() metadata). DCP's own mkdir of `path` on every rank
+        # then finds it in place.
+        if self.world.is_master:
+            if stale_remote is not None:
+                # Another timeline's trainer files of the step would pass for this save's in the remote; delete
+                # non-orchestrator keys plus any untouched old-timeline orchestrator checkpoint so a rewind never
+                # leaves a committed step mixing a new trainer with an old orchestrator.
+                step, orchestrator_version = stale_remote
+                remove_remote_trainer_step(self.remote, step)
+                if orchestrator_version:
+                    remove_stale_remote_orchestrator_step(self.remote, step, orchestrator_version)
+            # `trainer/` first: a step directory without it counts as complete (`is_ckpt_step_complete`)
+            (path / "dataloader" if dataloader_state is not None else path).mkdir(parents=True, exist_ok=True)
+            self.model_files.save(path.parent)
+            if self.mapping is not None:
+                (path / "mapping.json").write_text(json.dumps(self.mapping))
+        torch.distributed.barrier(group=group)
+        if dataloader_state is not None:
+            torch.save(dataloader_state, path / "dataloader" / f"rank_{self.world.rank}.pt")
+
+    def _async_save(
+        self,
+        app_state: AppState,
+        path: Path,
+        dataloader_state: dict[str, Any] | None,
+        stale_remote: tuple[int, str | None] | None,
+        start_time: float,
+    ) -> tuple[Staging | None, Future]:
         """Copy the state into pinned host buffers and write them from a background thread. Returns the copy (None
         once it is done) and the write future.
 
@@ -900,8 +956,9 @@ class CheckpointManager:
                 max_workers=1, initializer=torch.cuda.set_device, initargs=(torch.cuda.current_device(),)
             )
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
+            register_exit_callback(self.wait_before_exit)
         staging = self.stager.stage({"app": app_state.async_state_dict()})
-        write = self.writer.submit(self._write, staging, path)
+        write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
             staging.wait()
             staging = None
@@ -911,15 +968,25 @@ class CheckpointManager:
         )
         return staging, write
 
-    def _write(self, staging: Staging, path: Path) -> None:
+    def _write(
+        self,
+        staging: Staging,
+        path: Path,
+        dataloader_state: dict[str, Any] | None,
+        stale_remote: tuple[int, str | None] | None,
+    ) -> None:
+        self._write_files(path, dataloader_state, self.write_group, stale_remote)
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
         dcp_save(staging.wait(), storage_writer=writer, process_group=self.write_group)
 
-    def _save_mapping(self, path: Path, model: nn.Module) -> None:
-        """Write the prime -> HF conversion of the saved model weights as views, so a reader can
-        serve the checkpoint in HF names without converting it."""
+    def _build_mapping(self, model: nn.Module) -> None:
+        """Build the prime -> HF conversion of the saved model weights as views (``mapping.json``), so a reader can
+        serve the checkpoint in HF names without converting it. Only the first call builds it."""
+        if self.mapping_built:
+            return
+        self.mapping_built = True
         if not isinstance(model, PreTrainedModelPrimeRL) or has_lora_layers(model):
             self.logger.info("Not writing mapping.json: only full-weight PrimeRL models declare their HF conversion")
             return
@@ -928,9 +995,7 @@ class CheckpointManager:
         if tensors is None:
             self.logger.info("Not writing mapping.json: the conversion to HF is more than views")
             return
-        if self.world.is_master:
-            path.mkdir(parents=True, exist_ok=True)
-            (path / "mapping.json").write_text(json.dumps({"prefix": "app.model.", "tensors": tensors}))
+        self.mapping = {"prefix": "app.model.", "tensors": tensors}
 
     def load_from_path(
         self,
@@ -1109,22 +1174,10 @@ class CheckpointManager:
         self.wait()
         start_time = time.perf_counter()
         ckpt_path = self.get_ckpt_path(step)
-        # Master-only mkdir + barrier: concurrent mkdir from every rank can
-        # re-raise FileExistsError on a parallel FS (see save_to_path).
-        if self.world.is_master:
-            self.model_files.save(ckpt_path.parent)
-            # Another timeline's trainer files of the step would pass for this save's in the remote;
-            # delete non-orchestrator keys plus any untouched old-timeline orchestrator checkpoint so a rewind
-            # never leaves a committed step mixing a new trainer with an old orchestrator.
-            if step in self.stale_remote_steps:
-                remove_remote_trainer_step(self.remote, step)
-                if expected := self.stale_orchestrator_versions.pop(step, None):
-                    remove_stale_remote_orchestrator_step(self.remote, step, expected)
+        stale_remote = (step, self.stale_orchestrator_versions.get(step)) if step in self.stale_remote_steps else None
         self.stale_remote_steps.discard(step)
         self.stale_orchestrator_versions.pop(step, None)
-        torch.distributed.barrier(group=get_dcp_group())
-
-        futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader)
+        futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader, stale_remote=stale_remote)
         if futures is None:
             self._register(step)
         else:
@@ -1157,14 +1210,26 @@ class CheckpointManager:
         if self.pending.write.done():
             self.wait()
 
-    def wait(self) -> None:
-        """Block until the pending save is written to storage. Raises if the write failed."""
+    def wait(self, timeout: float | None = None) -> None:
+        """Block until the pending save is written to storage, or raise ``TimeoutError`` after ``timeout`` seconds.
+        Raises if the write failed."""
         if self.pending is None:
             return
-        pending, self.pending = self.pending, None
+        pending = self.pending
         wait_start_time = time.perf_counter()
-        # Raises the background writer's exception, so a failed write stops training instead of being lost
-        pending.write.result()
+        try:
+            try:
+                # Raises the background writer's exception, so a failed write stops training instead of being lost
+                pending.write.result(timeout=timeout)
+            except TimeoutError:
+                if not pending.write.done():
+                    raise
+                # The write finished after the timeout fired: take its result (or error) after all
+                pending.write.result()
+        finally:
+            # Kept while the write runs, so a wait that times out or is interrupted (Ctrl-C) leaves it pending
+            if pending.write.done():
+                self.pending = None
         # The done callback may still be running
         end_time = pending.end_time or time.perf_counter()
         self.logger.info(
@@ -1172,6 +1237,46 @@ class CheckpointManager:
             f"(waited {format_time(time.perf_counter() - wait_start_time)} for it now)"
         )
         self._register(pending.step)
+
+    def wait_before_exit(self) -> bool:
+        """Let a pending async write finish before the process exits on a failure, so its step is kept on local disk.
+        Ctrl-C, SIGTERM and SIGKILL end every rank without reaching this wait. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
+        failed or unfinished write is logged, not raised, so it does not replace the error the process exits with.
+        Returns whether the write is still running, inside the write group's collectives."""
+        if self.pending is None:
+            return False
+        step = self.pending.step
+        self.logger.info(
+            f"Waiting up to {format_time(EXIT_WAIT_TIMEOUT_SECONDS)} for the checkpoint write of step {step} "
+            "before exiting"
+        )
+        try:
+            self.wait(timeout=EXIT_WAIT_TIMEOUT_SECONDS)
+        except Exception:
+            # Decided by the write's state, so a write that itself failed with a TimeoutError is reported as failed
+            if self.pending is not None and not self.pending.write.done():
+                self.logger.error(f"The checkpoint of step {step} was not written in time; a resume skips it")
+                return True
+            self.logger.opt(exception=True).error("The checkpoint write failed")
+        return False
+
+    def _delete_in_background(self, step_path: Path) -> None:
+        """Rename a step directory out of the step names, then remove it in the deleter thread. The rename is atomic,
+        so a process killed mid-removal leaves an entry of the trash directory that no step listing reads (removed at
+        the next start), never a partial step that a resume could pick."""
+        trash_path = self.ckpt_dir / TRASH_DIR / f"{step_path.name}-{time.time_ns()}"
+        try:
+            trash_path.parent.mkdir(exist_ok=True)
+            step_path.rename(trash_path)
+        except OSError as error:
+            self.logger.warning(f"Failed to move {step_path} out of the checkpoints: {error}, skipping cleanup")
+            return
+        self.deleting = self._deleter().submit(try_rmtree, trash_path)
+
+    def _deleter(self) -> ThreadPoolExecutor:
+        if self.deleter is None:
+            self.deleter = ThreadPoolExecutor(max_workers=1)
+        return self.deleter
 
     def maybe_clean(self) -> None:
         """Delete past checkpoints by the disk's and the remote's keep_last and keep_interval policies. With a remote,
@@ -1182,13 +1287,20 @@ class CheckpointManager:
         remote_steps_to_keep = kept_ckpt_steps(
             self.remote_steps, remote and remote.keep_last, remote and remote.keep_interval
         )
-        # Only the master deletes, so ranks never race on a shared disk. It owns node 0's sync process
+        # Only the master deletes, so ranks never race on a shared disk. Without a remote, removing a large checkpoint
+        # can take minutes on a parallel FS, so it runs in the background; with one, node 0's sync process (the
+        # master's) deletes it after its upload.
         if self.world.is_master:
+            if self.deleting is not None and not self.deleting.done():
+                self.logger.warning(
+                    "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
+                )
+                self.deleting.result()
             for step in self.ckpt_steps:
                 if step in steps_to_keep:
                     continue
                 if remote is None:
-                    try_rmtree(get_step_path(self.ckpt_dir, step))
+                    self._delete_in_background(get_step_path(self.ckpt_dir, step))
                 else:
                     self._send(f"delete-local {step}")
             for step in self.remote_steps:
