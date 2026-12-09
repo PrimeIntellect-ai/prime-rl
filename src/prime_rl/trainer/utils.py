@@ -26,7 +26,7 @@ from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.control.controller import Controller
 from prime_rl.control.types import StepActionType
 from prime_rl.trainer.world import get_world
-from prime_rl.utils.distributed import all_gather_bytes
+from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir
 
@@ -322,26 +322,23 @@ def run_on_local_master(fn: Callable[..., None], *args: Any, error_context: str)
         raise RuntimeError(f"A local rank 0 failed while {error_context}; see its logs")
 
 
-_MASTER_RETURNED_NONE = -1
-_MASTER_RAISED = -2
-
-
 def master_value(fn: Callable[..., int | None], *args: Any, error_context: str) -> int | None:
-    """``fn(*args)`` (a bool, a non-negative int or None) on rank 0, broadcast over ``get_dcp_group()`` so that every
-    rank acts on rank 0's view of the files, failing every rank if rank 0 raised."""
-    code = torch.tensor([_MASTER_RAISED], dtype=torch.int64)
+    """``fn(*args)`` (a bool, an int or None) on rank 0, sent to every rank as JSON over ``get_dcp_group()`` so that
+    every rank acts on rank 0's view of the files, failing every rank if rank 0 raised."""
+    reply: dict[str, Any] = {}
     master_error: BaseException | None = None
     if get_world().is_master:
         try:
-            code[0] = _MASTER_RETURNED_NONE if (value := fn(*args)) is None else value
+            reply["value"] = fn(*args)
         except BaseException as err:
             master_error = err
-    dist.broadcast(code, src=0, group=get_dcp_group())
+            reply["error"] = f"{type(err).__name__}: {err}"
+    reply = json.loads(broadcast_bytes(json.dumps(reply).encode(), group=get_dcp_group()))
     if master_error is not None:
         raise master_error
-    if code.item() == _MASTER_RAISED:
-        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
-    return None if code.item() == _MASTER_RETURNED_NONE else int(code.item())
+    if "error" in reply:
+        raise RuntimeError(f"Rank 0 failed while {error_context}: {reply['error']}")
+    return reply["value"]
 
 
 def broadcast_step_action(controller: Controller, step: int) -> StepActionType | None:
