@@ -1,0 +1,45 @@
+# H100 80GB overlay for rl.toml: 6 trainer nodes + 12 one-node DEP8 inference replicas (1:2) at
+# 256k context with real Muon (default optimizer offload and activation offloading). 5 trainer nodes
+# OOM in warmup backward on 80 GB GPUs. Fake 256k trainer fit (3 steps, balanced routing): 72.38 GiB
+# peak allocated (79.18 GiB reserved), 32.3-35.9k tok/s (672-748 per GPU). Measured at 6+6 on
+# tool-use RL (data/rl/tool-use.toml, 5 steps, Model Factory): 69.3-69.5 GiB peak allocated
+# (~77.1 GiB incl. non-torch, ~2.1 GiB headroom), 38.5-44.0k tok/s (802-917 per GPU), steady steps
+# of 3.6-4.0 min with the trainer waiting 52-53% of each, mismatch KL 0.0062-0.0100; each DEP8 BF16
+# inference replica allocates 690k KV tokens per rank (5.52M per node, 2.63x concurrency at 256k)
+# with 0 preemptions at 512 episodes in flight. Scaled to 12 inference replicas (1,024 max_inflight)
+# to balance trainer and rollout step time.
+#
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h100.toml @ recipes/data/rl/tool-use.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 6
+num_infer_nodes = 1
+# 1:2 trainer:inference layout; measured at 6+6 (52-53% trainer wait), scaled to 12 inference
+# replicas to balance trainer and rollout step time.
+num_infer_replicas = 12
+
+[trainer]
+# Warmup and compilation take ~12 minutes on the first step.
+dist_timeout_seconds = 1800
+
+[trainer.model]
+cp = 8
+ep = 8
+
+# One DEP8 replica per node: attention data parallel, experts sharded 8 ways
+# (`enable_expert_parallel = true` is set in rl.toml). BF16 weights take ~37.6 GiB per GPU; 0.85
+# leaves ~21.7 GiB KV/Mamba cache per GPU (~690k tokens/rank, 5.52M/node, 530 Mamba cache blocks)
+# and max_num_seqs = 256 avoids startup CUDA graph OOM.
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+gpu_memory_utilization = 0.85
+max_num_seqs = 256
+# SM90 defaults to a 512-token prefill CUDA graph cap (vllm#65973); widen to 4096 and align DP prefill cadence.
+prefill_schedule_interval = 2
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
+
+# Scaled proportionally from 512 at 6 replicas (0 preemptions measured at 6+6) to 1,024 at 12 replicas.
+[orchestrator.concurrency]
+max_inflight = 1024
