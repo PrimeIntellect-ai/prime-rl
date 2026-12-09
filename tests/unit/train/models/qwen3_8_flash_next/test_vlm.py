@@ -10,7 +10,8 @@ from prime_rl.trainer.models.qwen3_8_flash_next import (
     Qwen3_8FlashNextTextConfig,
     Qwen3_8FlashNextVisionConfig,
 )
-from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import build_mrope_position_ids
+from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import RotaryEmbedding, build_mrope_position_ids
+from prime_rl.trainer.models.qwen3_8_flash_next.vision import VisionRotaryEmbedding
 
 
 def get_vlm_config():
@@ -225,6 +226,35 @@ def test_vlm_meta_device_and_buffer_reinit():
     assert vis_inv.device.type == "cuda"
     assert lm_inv.abs().sum() > 0
     assert vis_inv.abs().sum() > 0
+
+
+@pytest.fixture
+def bfloat16_default_dtype():
+    """`from_config(dtype=torch.bfloat16)` builds the model under this default dtype."""
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    yield
+    torch.set_default_dtype(previous)
+
+
+def test_vision_rotary_angles_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
+    patches_per_side = 120
+    rotary = VisionRotaryEmbedding(36)
+
+    angles = rotary(patches_per_side)
+
+    frequencies = 1.0 / (10_000.0 ** (torch.arange(0, 36, 2, dtype=torch.float64) / 36))
+    expected = torch.outer(torch.arange(patches_per_side, dtype=torch.float64), frequencies)
+    assert angles.dtype == torch.float32
+    torch.testing.assert_close(angles.double(), expected, rtol=0, atol=1e-4)
+
+
+def test_rotary_frequencies_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
+    rotary = RotaryEmbedding(head_dim=64, theta=10_000_000.0, partial_rotary_factor=0.25, mrope_section=(3, 3, 2))
+
+    expected = 1.0 / (10_000_000.0 ** (torch.arange(0, 16, 2, dtype=torch.float64) / 16))
+    assert rotary.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(rotary.inv_freq.double(), expected, rtol=1e-5, atol=0)
 
 
 def test_mrope_text_only_positions():

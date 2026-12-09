@@ -34,7 +34,10 @@ class RotaryEmbedding(nn.Module):
         self.rotary_dim = rotary_dim
         self.theta = theta
         self.mrope_section = mrope_section
-        self.register_buffer("inv_freq", torch.empty(rotary_dim // 2, device=device), persistent=False)
+        # float32 even when the model is built under a bfloat16 default dtype.
+        self.register_buffer(
+            "inv_freq", torch.empty(rotary_dim // 2, dtype=torch.float32, device=device), persistent=False
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
