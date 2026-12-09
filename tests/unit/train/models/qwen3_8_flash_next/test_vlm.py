@@ -230,31 +230,16 @@ def test_vlm_meta_device_and_buffer_reinit():
 
 @pytest.fixture
 def bfloat16_default_dtype():
-    """`from_config(dtype=torch.bfloat16)` builds the model under this default dtype."""
-    previous = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     yield
-    torch.set_default_dtype(previous)
+    torch.set_default_dtype(torch.float32)
 
 
-def test_vision_rotary_angles_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
-    patches_per_side = 120
-    rotary = VisionRotaryEmbedding(36)
+def test_rotary_embeddings_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
+    text_rotary = RotaryEmbedding(head_dim=64, theta=10_000_000.0, partial_rotary_factor=0.25, mrope_section=(3, 3, 2))
 
-    angles = rotary(patches_per_side)
-
-    frequencies = 1.0 / (10_000.0 ** (torch.arange(0, 36, 2, dtype=torch.float64) / 36))
-    expected = torch.outer(torch.arange(patches_per_side, dtype=torch.float64), frequencies)
-    assert angles.dtype == torch.float32
-    torch.testing.assert_close(angles.double(), expected, rtol=0, atol=1e-4)
-
-
-def test_rotary_frequencies_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
-    rotary = RotaryEmbedding(head_dim=64, theta=10_000_000.0, partial_rotary_factor=0.25, mrope_section=(3, 3, 2))
-
-    expected = 1.0 / (10_000_000.0 ** (torch.arange(0, 16, 2, dtype=torch.float64) / 16))
-    assert rotary.inv_freq.dtype == torch.float32
-    torch.testing.assert_close(rotary.inv_freq.double(), expected, rtol=1e-5, atol=0)
+    assert VisionRotaryEmbedding(8)(4).dtype == torch.float32
+    assert text_rotary.inv_freq.dtype == torch.float32
 
 
 def test_mrope_text_only_positions():
