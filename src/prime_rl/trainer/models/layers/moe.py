@@ -125,6 +125,15 @@ class GroupedExperts(nn.Module):
                 nn.init.zeros_(bias)
 
 
+def normalized_route_weights(top_scores: torch.Tensor) -> torch.Tensor:
+    """``top_scores`` (``[tokens, top_k]``) over their sum, added in a fixed order so that compiled weights do not
+    depend on Inductor's per-process autotuning."""
+    total = top_scores[:, 0]
+    for k in range(1, top_scores.shape[1]):
+        total = total + top_scores[:, k]
+    return top_scores / (total.unsqueeze(1) + 1e-20)
+
+
 class TokenChoiceTopKRouter(nn.Module):
     """Route each token to its top-k experts.
 
@@ -242,8 +251,7 @@ class TokenChoiceTopKRouter(nn.Module):
                 routing_confidence_sum = selected_probability_mass.sum()
 
         if self.route_norm:
-            denominator = top_scores.sum(dim=-1, keepdim=True) + 1e-20
-            top_scores = top_scores / denominator
+            top_scores = normalized_route_weights(top_scores)
         top_scores = top_scores * self.route_scale
 
         # group tokens together by expert indices from 0 to num_experts and pass that to experts forward
