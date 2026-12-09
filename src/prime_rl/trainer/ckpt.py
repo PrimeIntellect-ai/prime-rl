@@ -1297,14 +1297,13 @@ def prepare_resumed_model_files(
         step_dir = get_step_path(ckpt_dir, checkpoint_step)
 
     if has_step_dir_name(model.name):
-        if remote_parent_url is not None:
-            master_value(
-                pull_model_files,
-                remote_parent_url,
-                checkpoint_step,
-                step_dir,
-                error_context=f"pulling the model files of {step_dir} on rank 0",
-            )
+        if remote_parent_url is not None and master_value(
+            pull_model_files,
+            remote_parent_url,
+            checkpoint_step,
+            step_dir,
+            error_context=f"pulling the model files of {step_dir} on rank 0",
+        ):
             run_on_local_master(
                 pull_model_files,
                 remote_parent_url,
