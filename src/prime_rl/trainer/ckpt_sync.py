@@ -49,7 +49,7 @@ from prime_rl.utils.ckpt_store import (
     write_bytes_atomic,
 )
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_step_path, try_rmtree
+from prime_rl.utils.pathing import get_step_path, marker_exists, try_rmtree
 
 MODEL_FQN_PREFIX = "app.model."
 PROGRESS_FILE = ".sync_progress.json"
@@ -66,12 +66,12 @@ UPLOADS_LOG_SECONDS = 60
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
 
 
-def pull_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
-    """Download the ``ModelFiles`` of ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``) unless already on disk.
-    Returns whether ``config.json`` is on disk."""
-    if (dest_step_dir / "config.json").exists():
+def pull_model_files(remote_url: str, step: int, dest_step_dir: Path) -> bool:
+    """Download the ``ModelFiles`` of ``step_<step>/`` under ``remote_url`` (no ``trainer/`` or ``orchestrator/``)
+    unless already on disk. Returns whether ``config.json`` is on disk."""
+    if marker_exists(dest_step_dir / "config.json"):
         return True
-    return download_model_files(remote, f"step_{step}", dest_step_dir)
+    return download_model_files(from_url(remote_url), f"step_{step}", dest_step_dir)
 
 
 class SyncProgressReporter:
