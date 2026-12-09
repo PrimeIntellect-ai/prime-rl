@@ -1300,7 +1300,7 @@ def prepare_resumed_model_files(
         if remote_parent_url is not None:
             run_on_local_master(
                 pull_model_files,
-                from_url(remote_parent_url),
+                remote_parent_url,
                 checkpoint_step,
                 step_dir,
                 error_context=f"pulling the model files of {step_dir}",

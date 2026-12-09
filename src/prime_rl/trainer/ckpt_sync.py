@@ -66,12 +66,12 @@ UPLOADS_LOG_SECONDS = 60
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
 
 
-def pull_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
-    """Download the ``ModelFiles`` of ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``) unless already on disk.
-    Returns whether ``config.json`` is on disk."""
+def pull_model_files(remote_url: str, step: int, dest_step_dir: Path) -> bool:
+    """Download the ``ModelFiles`` of ``step_<step>/`` under ``remote_url`` (no ``trainer/`` or ``orchestrator/``)
+    unless already on disk. Returns whether ``config.json`` is on disk."""
     if (dest_step_dir / "config.json").exists():
         return True
-    return download_model_files(remote, f"step_{step}", dest_step_dir)
+    return download_model_files(from_url(remote_url), f"step_{step}", dest_step_dir)
 
 
 class SyncProgressReporter:
