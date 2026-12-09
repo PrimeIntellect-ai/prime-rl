@@ -1430,13 +1430,21 @@ def prepare_resumed_model_files(
     return checkpoint_step, step_dir, remote_steps
 
 
-def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfig) -> Path | str | None:
+def prepare_init_checkpoint(
+    model: TrainerModelConfig,
+    tokenizer: TokenizerConfig,
+    *,
+    resuming: bool = False,
+) -> Path | str | None:
     """The trainer checkpoint a fresh run initializes its weights from: ``model.name``'s ``trainer/`` when it is a
     checkpoint step directory and ``model.init`` is ``pretrained``. A remote step directory's ``ModelFiles`` are
     fetched to a local cache first (by each node's local rank 0), which ``model.name`` and an unset ``tokenizer.name``
     then point at for local config/tokenizer loading; callers needing the configured model identifier (e.g. weight
     broadcast) should retain ``model.name`` beforehand. Its weights stream from the remote in
-    ``CheckpointManager.load_weights``."""
+    ``CheckpointManager.load_weights``.
+
+    On resume, weights come from the resumed checkpoint. A legacy step without its own ``ModelFiles`` still
+    needs the config and tokenizer from the original ``model.name``."""
     step_dir = model.name
     if not master_value(is_checkpoint_step_dir, step_dir, error_context=f"checking model.name {step_dir}"):
         return None
@@ -1450,6 +1458,8 @@ def prepare_init_checkpoint(model: TrainerModelConfig, tokenizer: TokenizerConfi
         model.name = str(local_dir)
     else:
         _exists_on_every_node(Path(step_dir) / "config.json")
+    if resuming:
+        return None
     return get_step_trainer_dir(step_dir) if model.init.type == "pretrained" else None
 
 
