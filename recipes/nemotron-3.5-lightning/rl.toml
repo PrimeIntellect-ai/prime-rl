@@ -1,0 +1,27 @@
+# Nemotron 3.5 Lightning 30B-A3B (hybrid Mamba + MoE) RL at 256k context.
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/nemotron-3.5-lightning/rl.toml @ recipes/nemotron-3.5-lightning/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/nemotron-3.5-lightning/rl.toml @ recipes/nemotron-3.5-lightning/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+
+seq_len = 262144
+
+[slurm]
+
+[model]
+name = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+
+[orchestrator.renderer]
+name = "nemotron-3.5"
+
+[inference.vllm]
+max_model_len = 262144
+enable_expert_parallel = true
+enable_prefix_caching = true
+tool_call_parser = "qwen3_coder"
+reasoning_parser = "nemotron_v3"
