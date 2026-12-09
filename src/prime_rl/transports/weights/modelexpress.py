@@ -27,11 +27,10 @@ from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcast
 from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
-    marker_exists,
     resolve_weight_broadcast_host,
 )
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
-from prime_rl.utils.pathing import wait_for_path
+from prime_rl.utils.pathing import marker_exists, wait_for_path
 from prime_rl.utils.process import wait_for_port
 from prime_rl.utils.weights import get_chunked_conversion_ops
 

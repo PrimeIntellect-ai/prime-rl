@@ -84,6 +84,7 @@ from prime_rl.utils.pathing import (
     has_step_dir_name,
     is_checkpoint_step_dir,
     kept_ckpt_steps,
+    marker_exists,
     try_rmtree,
 )
 
@@ -1331,7 +1332,6 @@ def _check_every_node_sees(path: Path) -> bool:
     """Whether rank 0 sees ``path``; if it does, every node's local rank 0 checks it once with ``marker_exists``, whose
     reopening of the parent directories makes NFS revalidate a cached "not found", and every rank fails if one does
     not see it."""
-    from prime_rl.transports.weights.base import marker_exists
 
     def check_this_node() -> None:
         if not marker_exists(path):
