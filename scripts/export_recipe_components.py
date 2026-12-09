@@ -113,7 +113,7 @@ def _restore_environments(orch: dict[str, Any], saved: dict[str, Any]) -> None:
         orch["eval"] = saved["eval"]
 
 
-def _compile_stack(paths: list[Path], mode: str) -> dict[str, Any]:
+def _compile_stack(paths: list[Path], mode: str) -> dict[str, Any] | None:
     merged: dict[str, Any] = {}
     for path in paths:
         merged = _deep_merge(merged, tomllib.loads(path.read_text()))
@@ -149,6 +149,9 @@ def _compile_stack(paths: list[Path], mode: str) -> dict[str, Any]:
             if isinstance(comp.get("run"), dict):
                 comp["run"] = {"dir": "recipe", "name": "recipe"}
 
+    if "router" in components and "inference" not in components:
+        return None
+
     return {
         "mode": mode,
         "deployment": cfg.deployment.model_dump(mode="json"),
@@ -180,12 +183,12 @@ def build_compiled_recipes() -> dict[str, dict[str, Any]]:
                 if rl_data:
                     for data_key, data_path in rl_data:
                         variant_id = f"{data_key}-{key}" if multi_rl else data_key
-                        compiled[f"{name}/{variant_id}"] = _compile_stack(
-                            [rl_toml, gpu_file, data_path], "rl"
-                        )
+                        if (entry := _compile_stack([rl_toml, gpu_file, data_path], "rl")) is not None:
+                            compiled[f"{name}/{variant_id}"] = entry
                 else:
                     variant_id = f"rl-{key}" if multi_rl else "rl"
-                    compiled[f"{name}/{variant_id}"] = _compile_stack([rl_toml, gpu_file], "rl")
+                    if (entry := _compile_stack([rl_toml, gpu_file], "rl")) is not None:
+                        compiled[f"{name}/{variant_id}"] = entry
 
         if sft_toml.is_file():
             raw_sft_gpus = _discover_gpu_overlays(folder, "sft")
@@ -200,7 +203,8 @@ def build_compiled_recipes() -> dict[str, dict[str, Any]]:
                 gpu_file = _gpu_path(folder, key, "sft")
                 stack = [sft_toml, gpu_file] + ([sft_data_path] if sft_data_path else [])
                 variant_id = f"sft-{key}" if multi_sft else "sft"
-                compiled[f"{name}/{variant_id}"] = _compile_stack(stack, "sft")
+                if (entry := _compile_stack(stack, "sft")) is not None:
+                    compiled[f"{name}/{variant_id}"] = entry
 
     return compiled
 
