@@ -1,0 +1,15 @@
+# Compact 2-node H200 overlay (1 train + 1 infer = 16 H200s) for faster queue scheduling on research-main
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[orchestrator]
+batch_size = 64
+max_staleness = 32
+
+[orchestrator.concurrency]
+initial_inflight = 256
+min_inflight = 128
+max_inflight = 384

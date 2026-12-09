@@ -1,0 +1,205 @@
+# Democratic Governance Swarm RL on Model Factory Slurm (research-main, us-research-h200)
+# Mirrors Phi's r3 config (PrimeIntellect/INTELLECT-4-SFT-v8-nemotron-5000-bf16) with
+# PrimeIntellect-ai/nano-rlm feat/democratic-governance (d30136d) and
+# PrimeIntellect-ai/verifiers feat/rlm-democratic-governance (a0a220ce1).
+#
+# Launch (6 H200 nodes, exact r3 scale):
+#   uv run rl @ examples/advanced/governance-swarm/rl-swarm-slurm-r3-gov.toml \
+#     @ ../int4/cluster/nebius.toml @ ../int4/user/seth.toml --output-dir /home/outputs/swarm_rl_gov
+#
+# Launch (2 H200 nodes compact overlay: 1 train + 1 infer):
+#   uv run rl @ examples/advanced/governance-swarm/rl-swarm-slurm-r3-gov.toml \
+#     @ examples/advanced/governance-swarm/2node.toml \
+#     @ ../int4/cluster/nebius.toml @ ../int4/user/seth.toml --output-dir /home/outputs/swarm_rl_gov
+
+max_steps = 10000
+seq_len = 262144
+
+[run]
+name = "swarm-rl-nemotron-democratic-gov-r1"
+
+[model]
+name = "PrimeIntellect/INTELLECT-4-SFT-v8-nemotron-5000-bf16"
+
+[tokenizer]
+name = "../int4/renderer/nemotron"
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 5
+
+[slurm]
+pre_run_command = "(timeout 120 prime sandbox delete --label swarm-rl-nemotron-democratic-gov-r1 --only-mine -y || true)"
+
+[weight_broadcast]
+type = "nccl"
+
+[ckpt]
+interval = 10
+keep_last = 2
+
+[monitors.wandb]
+entity = "primeintellect"
+project = "swarm-rl"
+
+[monitors.prime]
+
+# --- Trainer ---
+
+[trainer]
+matmul_precision = "highest"
+dist_timeout_seconds = 14400
+
+[trainer.model]
+cp = 4
+ac_offloading = "None"
+offload = "none"
+
+[trainer.optim]
+type = "muon"
+
+[trainer.loss]
+type = "icepop"
+score_centering = true
+
+# --- Orchestrator ---
+
+[orchestrator]
+batch_size = 128
+max_staleness = 64
+
+[orchestrator.renderer]
+name = "custom"
+import_path = "../int4/renderer/renderer.py:Intellect4NemotronRenderer"
+
+[orchestrator.concurrency]
+initial_inflight = 1280
+min_inflight = 640
+max_inflight = 1920
+
+[orchestrator.train]
+group_size = 8
+select.shuffle = true
+
+[orchestrator.train.sampling]
+top_p = 0.95
+top_k = 128
+extra_body.chat_template_kwargs.depth = "high"
+
+[[orchestrator.train.source]]
+name = "scaleswe-solo"
+ratio = 2.0
+env.taskset.id = "scaleswe"
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts, and agents message each other with rlm.agent.dm; coordinate cleanly using rlm.board.claim, rlm.board.post, and rlm.board.vote.", population = { founders = 1, max_live_agents = 4, max_total_agents = 8, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 14400, scored_on = "workspace", max_agent_turns = 200, governance = { mode = "democratic", quorum = 1, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 4, memory = 8, disk = 10, block = ["github.com", "githubusercontent.com"] }
+env.agent.max_turn_tokens = 65536
+env.agent.scoring.skip_on_truncated = true
+env.agent.timeout.rollout = 18000
+env.agent.scoring.skip_on_timeout = true
+algo.length_penalty = { type = "linear-subagent", num_output_tokens_weight = 0.01, num_turns_weight = 0.01 }
+env.taskset.task.stops.format_violation = { fn = "../int4/rl/format_violation.py:format_violation_nemotron", skip_scoring = true }
+serve.pool = { type = "elastic", multiplex = 32 }
+
+[[orchestrator.train.source]]
+name = "scaleswe-founders3-gov"
+ratio = 1.0
+env.taskset.id = "scaleswe"
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You are a democratic peer swarm. Always claim files or subtasks with rlm.board.claim(key, ttl_s=300) before editing so peers never clobber edits. Post raw test results under topic='evidence' with rlm.board.post. Keep shared rules under the cap. Reach quorum approval via rlm.board.vote('done', 'approve') before finishing.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 14400, scored_on = "workspace", max_agent_turns = 200, governance = { mode = "democratic", quorum = 2, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 4, memory = 8, disk = 20, block = ["github.com", "githubusercontent.com"] }
+env.agent.max_turn_tokens = 65536
+env.agent.scoring.skip_on_truncated = true
+env.agent.timeout.rollout = 18000
+env.agent.scoring.skip_on_timeout = true
+algo.length_penalty = { type = "linear-subagent", num_output_tokens_weight = 0.01, num_turns_weight = 0.01 }
+env.taskset.task.stops.format_violation = { fn = "../int4/rl/format_violation.py:format_violation_nemotron", skip_scoring = true }
+serve.pool = { type = "elastic", multiplex = 32 }
+
+[[orchestrator.train.source]]
+name = "i3hard-solo"
+ratio = 1.0
+env.taskset.id = "i3-math"
+env.taskset.filter = { column = "avg@8_qwen3_4b_thinking_2507", min = 0.125, max = 0.5 }
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You may launch several sub-agents at once with rlm.agent.spawn when the work splits into independent parts. Post verified computations under topic='evidence'. The episode answer is scored exactly as submitted: submit as \\boxed{<answer>}; bare text scores zero.", population = { founders = 1, max_live_agents = 4, max_total_agents = 8, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 7200, max_agent_turns = 100, governance = { mode = "democratic", quorum = 1, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 2, memory = 8, allow = ["pypi.org", "files.pythonhosted.org"] }
+env.agent.max_turn_tokens = 65536
+env.agent.scoring.skip_on_truncated = true
+env.agent.timeout.rollout = 9000
+env.agent.scoring.skip_on_timeout = true
+sampling.extra_body.chat_template_kwargs.depth = "low"
+algo.length_penalty = { type = "linear-subagent", num_output_tokens_weight = 0.01, num_turns_weight = 0.01 }
+env.taskset.task.stops.format_violation = { fn = "../int4/rl/format_violation.py:format_violation_nemotron", skip_scoring = true }
+serve.pool = { type = "elastic", multiplex = 32 }
+
+[[orchestrator.train.source]]
+name = "i3hard-founders3-gov"
+ratio = 1.0
+env.taskset.id = "i3-math"
+env.taskset.filter = { column = "avg@8_qwen3_4b_thinking_2507", min = 0.125, max = 0.5 }
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "You are a democratic peer swarm. Divide independent checks via rlm.board.claim, post raw computations under topic='evidence', and vote via rlm.board.vote('done', 'approve') before submitting the \\boxed{<answer>} episode answer (quorum of 2 required to submit).", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 7200, max_agent_turns = 100, governance = { mode = "democratic", quorum = 2, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true, require_quorum_for_submit = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 2, memory = 8, allow = ["pypi.org", "files.pythonhosted.org"] }
+env.agent.max_turn_tokens = 65536
+env.agent.scoring.skip_on_truncated = true
+env.agent.timeout.rollout = 9000
+env.agent.scoring.skip_on_timeout = true
+sampling.extra_body.chat_template_kwargs.depth = "low"
+algo.length_penalty = { type = "linear-subagent", num_output_tokens_weight = 0.01, num_turns_weight = 0.01 }
+env.taskset.task.stops.format_violation = { fn = "../int4/rl/format_violation.py:format_violation_nemotron", skip_scoring = true }
+serve.pool = { type = "elastic", multiplex = 32 }
+
+# --- Eval: SWE-bench Verified (3-founder democratic swarm) and AIME 2026 every 50 steps ---
+
+[orchestrator.eval]
+interval = 50
+skip_first_step = true
+group_size = 1
+
+[orchestrator.eval.env.timeout]
+episode = 18000
+
+[orchestrator.eval.sampling]
+temperature = 1.0
+top_p = 0.95
+extra_body.chat_template_kwargs.depth = "high"
+
+[[orchestrator.eval.source]]
+name = "swebench-verified-gov-swarm"
+env.taskset.id = "swebench-verified"
+select = { shuffle = true, seed = 7, limit = 100 }
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Coordinate with rlm.board.claim, post verified outputs under topic='evidence', and vote 'approve' on proposal 'done' before finishing.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 14400, scored_on = "workspace", max_agent_turns = 200, governance = { mode = "democratic", quorum = 2, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 4, memory = 8, disk = 20, block = ["github.com", "githubusercontent.com"] }
+env.agent.max_turn_tokens = 65536
+
+[[orchestrator.eval.source]]
+name = "aime26-gov-swarm"
+env.taskset.id = "aime26"
+group_size = 4
+sampling.extra_body.chat_template_kwargs.depth = "low"
+env.agent.harness = { id = "rlm", version = "d30136d", compaction = { summarize_at_tokens = 196608 }, max_total_tokens = 0, append_to_system_prompt = "Coordinate via rlm.board.claim, post raw computations under topic='evidence', and reach quorum via rlm.board.vote('done', 'approve') before submitting \\boxed{<answer>}.", population = { founders = 3, max_live_agents = 6, max_total_agents = 12, idle_grace_seconds = 30, allow_agent_lookup_agent_history = true, max_seconds = 7200, max_agent_turns = 100, governance = { mode = "democratic", quorum = 2, claim_ttl_s = 300.0, max_rules = 8, evidence_only_posts = true, require_quorum_for_submit = true } } }
+env.agent.runtime = { type = "prime", creates_per_min = 512, cpu = 2, memory = 8, allow = ["pypi.org", "files.pythonhosted.org"] }
+env.agent.max_turn_tokens = 65536
+
+# --- Inference ---
+
+[inference.router]
+type = "vllm-router"
+
+[inference.vllm]
+tokenizer = "../int4/renderer/nemotron"
+tool_parser_plugin = "../int4/renderer/intellect4_nemotron_vllm.py"
+tool_call_parser = "intellect4"
+generation_config = "../int4/renderer/nemotron"
+dtype = "bfloat16"
+tensor_parallel_size = 1
+data_parallel_size = 8
+enable_expert_parallel = true
+max_model_len = 262144
+enable_prefix_caching = true
+gpu_memory_utilization = 0.85
+max_num_seqs = 256
+max_num_batched_tokens = 16384
+compilation_config = { cudagraph_mode = "FULL_AND_PIECEWISE", max_cudagraph_capture_size = 512 }
+
+[env_vars]
+NUMPY_MADVISE_HUGEPAGE = "0"
