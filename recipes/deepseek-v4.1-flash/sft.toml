@@ -1,0 +1,29 @@
+# SFT for DeepSeek-V4.1-Flash at 256k context. Model settings only: compose it with a compute
+# overlay from `gpu/sft/` and a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/deepseek-v4.1-flash/sft.toml @ recipes/deepseek-v4.1-flash/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+#
+# The trainer loads a PrimeRL-format copy of PrimeIntellect/DeepSeek-V4.1-Flash-bf16, written once by
+# `uv run python tools/convert_deepseek_v41_to_prime.py`: point `--model.name` at that copy.
+
+[model]
+name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
+# Required by V4.1; see rl.toml.
+freeze_engram_tables = true
+
+[optim]
+type = "sign_sgd"
+weight_decay = 0.01
+
+[data]
+seq_len = 262144
+
+# The bf16 re-export is not in the renderer map; same renderer as rl.toml.
+[renderer]
+name = "deepseek-v4.1"
+
+[slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

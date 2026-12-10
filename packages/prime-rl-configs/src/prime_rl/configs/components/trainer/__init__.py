@@ -11,7 +11,7 @@ from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerR
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 
 
@@ -99,6 +99,12 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
                 "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
                 "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_frozen_engram_tables_broadcast(self):
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         return self
 
     @model_validator(mode="after")

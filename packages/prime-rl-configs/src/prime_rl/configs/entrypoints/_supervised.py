@@ -31,6 +31,7 @@ from prime_rl.configs.components.modelexpress_server import ModelExpressServerCo
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
 from prime_rl.configs.entrypoints.inference import ServingSection
 from prime_rl.utils.config import find_package_resource
 
@@ -290,6 +291,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "LoRA training is not yet supported with in-memory weight broadcast. "
                 "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
             )
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,

@@ -15,8 +15,8 @@ from prime_rl.transports.weights.base import (
     SENDER_READY_MARKER,
     WeightReceiver,
     WeightSender,
-    marker_exists,
 )
+from prime_rl.utils.pathing import marker_exists
 from prime_rl.utils.weights import (
     convert_state_dict_to_hf,
     gather_weights_parallel,

@@ -66,3 +66,34 @@ def test_files_are_sized_by_the_shard_a_rank_writes():
     )
     item = WriteItem(index=MetadataIndex("w"), type=WriteItemType.SHARD, tensor_data=shard)
     assert _write_item_bytes(item) == 128 * 1024 * 2
+
+
+def test_writer_separates_model_weights_from_optimizer_in_layer_order(tmp_path):
+    from torch.distributed.checkpoint import FileSystemReader
+
+    state = {
+        "app.optimizer.state.0": torch.randn(32, 32),
+        "app.model.lm_head.weight": torch.randn(32, 32),
+        "app.model.model.layers.2.mlp.weight": torch.randn(32, 32),
+        "app.model.model.layers.0.attn.weight": torch.randn(32, 32),
+        "app.model.model.embed_tokens.weight": torch.randn(32, 32),
+    }
+    # Force one tensor per file so shard order directly reflects write order.
+    dcp_save(state, storage_writer=CheckpointWriter(tmp_path, max_file_bytes=32 * 32 * 4), no_dist=True)
+    storage = FileSystemReader(tmp_path).read_metadata().storage_data
+    by_fqn = {idx.fqn: info.relative_path for idx, info in storage.items()}
+
+    model_shards = {by_fqn[k] for k in state if k.startswith("app.model.")}
+    optim_shards = {by_fqn[k] for k in state if not k.startswith("app.model.")}
+    assert model_shards.isdisjoint(optim_shards)
+
+    ordered_model_fqns = sorted(
+        (k for k in state if k.startswith("app.model.")),
+        key=lambda k: int(by_fqn[k].removeprefix("__0_").removesuffix(".distcp")),
+    )
+    assert ordered_model_fqns == [
+        "app.model.model.embed_tokens.weight",
+        "app.model.model.layers.0.attn.weight",
+        "app.model.model.layers.2.mlp.weight",
+        "app.model.lm_head.weight",
+    ]

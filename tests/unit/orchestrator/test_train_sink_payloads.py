@@ -39,7 +39,6 @@ def payload_sink(*, constant=True, batch_size=100) -> TrainSink:
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env),
         progress=Progress(),
         batch_size=batch_size,

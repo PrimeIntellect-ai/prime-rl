@@ -74,7 +74,12 @@ class LoRAGroupedExperts(LoRAModule):
         )
         return base + self.scaling * lora
 
-    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         lora_x = self.lora_dropout(x)
         gate = self._project("gate_proj", x, lora_x, offsets) if "gate_proj" in self.projections else None
@@ -133,7 +138,12 @@ class LoRAGptOssGroupedExperts(LoRAModule):
             "down_proj": merge_lora_weight(base.down_proj, self.down_lora_A, self.down_lora_B, self.scaling),
         }
 
-    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         base = self.base_layer
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
 

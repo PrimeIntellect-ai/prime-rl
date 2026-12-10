@@ -38,6 +38,8 @@ from prime_rl.trainer.model import forward, get_model, resolve_auto_attn
 from prime_rl.trainer.models.afmoe import AfmoeConfig
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4HashRouter
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
+from prime_rl.trainer.models.dequantize import dequantize_weight
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
@@ -46,6 +48,7 @@ from prime_rl.trainer.models.gpt_oss import GptOssConfig
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
+from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerTextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig
@@ -110,6 +113,8 @@ class Case:
     """vLLM engine arguments on top of ENGINE_ARGS."""
     post_init: Callable[[torch.nn.Module], None] | None = None
     """Runs after `randomize`, for weights and buffers whose random values need a structure or scale."""
+    serve_format: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+    """Rewrites the broadcast HF weights for weights vLLM loads only in its checkpoint's format."""
     min_route_agreement: float = MIN_ROUTE_AGREEMENT
     """Share of (token, MoE layer visit) pairs that must pick the same top-k experts."""
     tiny: bool = False
@@ -124,6 +129,36 @@ def hash_routing_table(model: torch.nn.Module) -> None:
         if isinstance(module, DeepseekV4HashRouter):
             vocab_size, top_k = module.tid2eid.shape
             module.tid2eid.copy_(torch.rand(vocab_size, module.num_experts, device="cuda").argsort(dim=-1)[:, :top_k])
+
+
+ENGRAM_QUANT_BLOCK = 32
+
+
+def quantize_engram_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """An engram table as the DeepSeek-V4.1 checkpoint stores it: fp8 e4m3 rows with a power-of-two (e8m0) scale per
+    block of 32 channels."""
+    blocks = table.float().unflatten(-1, (-1, ENGRAM_QUANT_BLOCK))
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / torch.finfo(torch.float8_e4m3fn).max)))
+    weight = (blocks / scale).to(torch.float8_e4m3fn).flatten(-2)
+    return weight, scale.squeeze(-1).to(torch.float8_e8m0fnu)
+
+
+@torch.no_grad()
+def fp8_engram_tables(model: torch.nn.Module) -> None:
+    """At std 0.02, DeepSeek-V4.1's engram rows barely move the output, so that rows looked up from the wrong hash
+    buckets would pass. Draw them at unit scale. vLLM serves the tables in fp8, so the trainer reads the same values,
+    dequantized as from the checkpoint."""
+    for module in model.modules():
+        if isinstance(module, NGramTable):
+            module.weight.normal_(0.0, 1.0)
+            module.weight.copy_(dequantize_weight(*quantize_engram_table(module.weight)))
+
+
+def serve_engram_tables_in_fp8(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    for key in [key for key in state_dict if key.endswith(".engram.embed.weight")]:
+        state_dict[key], state_dict[key.removesuffix(".weight") + ".scale"] = quantize_engram_table(state_dict[key])
+    return state_dict
 
 
 @torch.no_grad()
@@ -395,6 +430,55 @@ CASES = [
         max_abs=0.06,
         mismatch_kl=7e-5,
         post_init=hash_routing_table,
+    ),
+    Case(
+        "deepseek_v41",
+        # One layer of each kind: sliding window, a ratio-2 KV and index source behind an engram, a ratio-2 consumer, a
+        # ratio-1 source that ranks candidate blocks, a second engram, and a ratio-1 index source scoring inside those
+        # candidates. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads and the index head_dim 128, and the
+        # fp8 engram rows a multiple of 32 channels. index_topk is below the entries a row has, and the candidate
+        # blocks hold fewer entries than a row, so the indexers select and the candidate filter binds.
+        DeepseekV41Config(
+            text_config=DeepseekV41TextConfig(
+                vocab_size=151936,
+                hidden_size=256,
+                moe_intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=64,
+                head_dim=512,
+                q_lora_rank=128,
+                o_lora_rank=128,
+                max_position_embeddings=512,
+                sliding_window=64,
+                compress_ratios=[0, 2, 2, 1, 1, 1],
+                kv_source_layer_ids=[1, 3],
+                index_source_layer_ids=[1, 3, 5],
+                candidate_source_layer_id=3,
+                candidate_topk_blocks=4,
+                candidate_block_size=8,
+                index_head_dim=128,
+                index_topk=16,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                engram_layer_ids=[1, 4],
+                engram_num_embeddings=[4062, 4152],
+                engram_max_ngram_size=3,
+                engram_vocab_size=1000,
+                engram_n_heads=2,
+                engram_head_dim=64,
+                engram_pad_token_id=151643,
+                # TOKENIZER's ids, normalized
+                engram_compressed_vocab_size=107457,
+            ),
+            architectures=["DeepseekV41ForCausalLM"],
+        ),
+        max_abs=0.08,
+        mismatch_kl=5e-5,
+        model={"freeze_engram_tables": True},
+        # The checkpoint's architecture is multimodal; without a tokenizer vLLM cannot build its image processor
+        engine={"language_model_only": True},
+        post_init=fp8_engram_tables,
+        serve_format=serve_engram_tables_in_fp8,
     ),
     Case(
         "glm_moe_dsa",
@@ -834,8 +918,12 @@ def test_matches_vllm(
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
     case.config.save_pretrained(tmp_path)
+    # Beside the config, as in a published checkpoint: DeepSeek-V4.1's engram hash reads it from there on both sides
+    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(tmp_path)
     model = build_trainer_model(tmp_path, case)
     state_dict = broadcast_state_dict(model)
+    if case.serve_format is not None:
+        state_dict = case.serve_format(state_dict)
     # FSDP computes in bf16 from the fp32 master weights, except in the model's fp32 modules
     fp32_params = {param for module in model.fp32_modules() for param in module.parameters()}
     for param in model.parameters():

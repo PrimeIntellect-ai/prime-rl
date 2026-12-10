@@ -1343,7 +1343,6 @@ def test_shared_model_name_propagates_to_subconfigs():
     assert config.orchestrator.model.name == model_name
     assert config.inference is not None and config.inference.vllm.model == model_name
     assert config.trainer.tokenizer.name == model_name
-    assert config.orchestrator.tokenizer.name == model_name
 
 
 def test_shared_tokenizer_propagates_when_subconfigs_unset():
@@ -1356,7 +1355,6 @@ def test_shared_tokenizer_propagates_when_subconfigs_unset():
         }
     )
     assert config.trainer.tokenizer.name == "my-tokenizer"
-    assert config.orchestrator.tokenizer.name == "my-tokenizer"
 
 
 def test_shared_and_sub_tokenizer_name_conflict_raises():
@@ -1384,42 +1382,22 @@ def test_tokenizer_name_falls_back_to_model_name_when_unset():
         }
     )
     assert config.trainer.tokenizer.name == "my-model"
-    assert config.orchestrator.tokenizer.name == "my-model"
     assert config.trainer.tokenizer.trust_remote_code is True
-    assert config.orchestrator.tokenizer.trust_remote_code is True
 
 
 def test_explicit_subconfig_tokenizer_name_survives_shared_model_propagation():
-    """Regression: shared ``[model] name = "M"`` must propagate model names but
-    must NOT clobber an explicit ``[orchestrator.tokenizer] name = "T"``.
-
-    This is the case that the old RL-level ``auto_setup_tokenizer`` fix-up got
-    wrong: it unconditionally re-derived ``orchestrator.tokenizer.name`` from
-    ``orchestrator.model.name`` after propagation, silently overriding
-    the user's explicit value. The ``mode="before"`` ``auto_setup_shared_configs``
-    propagator fixes this because it propagates the model name into the raw
-    dict before sub-configs are built, so ``OrchestratorConfig``'s own
-    ``auto_setup_tokenizer`` (mode=after) sees the resolved name *and* the
-    explicit user-set tokenizer name, and the ``fill``-if-absent semantic
-    leaves the explicit value alone.
-    """
+    """Shared ``[model] name = "M"`` must not clobber an explicit
+    ``[trainer.tokenizer] name = "T"``: the propagator fills only absent values."""
     config = RLConfig.model_validate(
         {
             "model": {"name": "M"},
-            "trainer": {},
-            "orchestrator": {
-                "renderer": {"name": "default"},
-                "tokenizer": {"name": "explicit-orch-tok"},
-            },
+            "trainer": {"tokenizer": {"name": "explicit-trainer-tok"}},
+            "orchestrator": {"renderer": {"name": "default"}},
         }
     )
-    # Shared model.name reached every sub-config that didn't override it.
     assert config.trainer.model.name == "M"
     assert config.orchestrator.model.name == "M"
-    # Trainer didn't specify a tokenizer, so it falls back to the propagated model name.
-    assert config.trainer.tokenizer.name == "M"
-    # Orchestrator's explicit tokenizer name survived.
-    assert config.orchestrator.tokenizer.name == "explicit-orch-tok"
+    assert config.trainer.tokenizer.name == "explicit-trainer-tok"
 
 
 def test_tokenizer_chat_template_mismatch_raises():
@@ -1427,7 +1405,8 @@ def test_tokenizer_chat_template_mismatch_raises():
         RLConfig.model_validate(
             {
                 "trainer": {"tokenizer": {"chat_template": "A"}},
-                "orchestrator": {"renderer": {"name": "default"}, "tokenizer": {"chat_template": "B"}},
+                "orchestrator": {"renderer": {"name": "default"}},
+                "inference": {"vllm": {"chat_template": "B"}},
             }
         )
 
@@ -1517,12 +1496,11 @@ def test_trainer_chat_template_cascades_to_inference():
         {
             "model": {"name": "Qwen/Qwen3-0.6B"},
             "trainer": {"tokenizer": {"chat_template": "TPL"}},
-            "orchestrator": {"renderer": {"name": "default"}, "tokenizer": {"chat_template": "TPL"}},
+            "orchestrator": {"renderer": {"name": "default"}},
             "inference": {},
         }
     )
     assert config.trainer.tokenizer.chat_template == "TPL"
-    assert config.orchestrator.tokenizer.chat_template == "TPL"
     assert config.inference is not None
     assert config.inference.vllm.chat_template == "TPL"
 

@@ -1932,10 +1932,11 @@ dependencies = [
 
 [[package]]
 name = "flash-linear-attention"
-version = "0.6.0"
-source = { git = "https://github.com/fla-org/flash-linear-attention#413ad2c655ece57b94bc9ddc51fdbd43cf09d984" }
+version = "0.6.1"
+source = { git = "https://github.com/fla-org/flash-linear-attention?rev=d753aa9#d753aa91fb11db903a9ccd8fda490a9c2c3ba9f3" }
 dependencies = [
     { name = "einops" },
+    { name = "packaging" },
     { name = "transformers" },
 ]
 
@@ -5403,7 +5404,7 @@ dev = [
 
 [[package]]
 name = "prime-rl"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
@@ -5599,7 +5600,7 @@ requires-dist = [
     { name = "flash-attn", marker = "platform_machine == 'x86_64' and extra == 'flash-attn'", url = "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl" },
     { name = "flash-attn-3", marker = "sys_platform == 'linux' and extra == 'flash-attn-3'", index = "https://download.pytorch.org/whl/test/cu130" },
     { name = "flash-attn-4", marker = "sys_platform == 'linux' and extra == 'flash-attn-cute'", git = "https://github.com/Dao-AILab/flash-attention.git?subdirectory=flash_attn%2Fcute&rev=0251105" },
-    { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/fla-org/flash-linear-attention" },
+    { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/fla-org/flash-linear-attention?rev=d753aa9" },
     { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.3", index = "https://flashinfer.ai/whl" },
     { name = "flashinfer-jit-cache", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl" },
     { name = "flashinfer-jit-cache", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.3+cu130" },
@@ -5706,7 +5707,7 @@ requires-dist = [
     { name = "renderers", specifier = ">=0.1.11" },
     { name = "tomli", specifier = ">=2.2.1" },
     { name = "tomli-w", specifier = ">=1.2.0" },
-    { name = "verifiers", specifier = ">=0.4.1" },
+    { name = "verifiers", specifier = ">=0.5.0" },
 ]
 
 [[package]]
@@ -8372,7 +8373,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.2.1.dev17" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },

@@ -16,7 +16,6 @@ from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Attention, PackedContext
 from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.converting_deepseek_v4 import conversion_chain
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_state_dict_
 from prime_rl.trainer.models.deepseek_v4.hyperconnections import (
     DeepseekV4HyperConnection,
     DeepseekV4HyperHead,
@@ -138,16 +137,6 @@ class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
     @classmethod
     def conversion_chain(cls, config):
         return conversion_chain(config)
-
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Convert a HuggingFace state dict to PrimeRL format in-place.
-
-        Dequantizes the real checkpoint's fp8/MXFP4 weights to `bfloat16` first, on the raw
-        on-disk key names: a no-op for any snapshot that doesn't carry `.scale` siblings
-        (e.g. the plain-`bfloat16` mini test checkpoint).
-        """
-        dequantize_state_dict_(state_dict)
-        return super().convert_to_prime(state_dict)
 
     def init_buffers_post_meta(self) -> None:
         # `to_empty()` leaves every buffer uninitialized and this runs before `dcp_load`, so a

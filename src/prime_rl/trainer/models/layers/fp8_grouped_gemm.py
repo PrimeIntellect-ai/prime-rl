@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
+    GRAD_AMAX_FLOOR,
     GROUP_ALIGNMENT,
     build_grouped_layout,
     grouped_per_block_cast_to_fp8_triton,
@@ -67,6 +68,7 @@ def _compute_grad_weight(
             block_starts_tensor,
             True,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         grouped_weight_grad = deep_gemm.k_grouped_fp8_gemm_tn_contiguous
     else:
@@ -91,6 +93,7 @@ def _compute_grad_weight(
             block_starts_tensor,
             False,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         grouped_weight_grad = deep_gemm.k_grouped_fp8_gemm_nt_contiguous
 
@@ -112,7 +115,9 @@ def _compute_grad_weight(
 
 
 @torch.library.custom_op("prime_rl::grouped_fp8_gemm", mutates_args=())
-def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+def _grouped_fp8_gemm(
+    x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, host_aligned_rows_per_expert: torch.Tensor | None
+) -> torch.Tensor:
     from vllm.third_party import deep_gemm
 
     (
@@ -153,7 +158,9 @@ def _grouped_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor)
 
 
 @_grouped_fp8_gemm.register_fake
-def _grouped_fp8_gemm_fake(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+def _grouped_fp8_gemm_fake(
+    x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, host_aligned_rows_per_expert: torch.Tensor | None
+) -> torch.Tensor:
     return x.new_empty((x.shape[0], weight.shape[2]))
 
 
@@ -163,6 +170,7 @@ def _grouped_fp8_gemm_backward(
     x: torch.Tensor,
     weight: torch.Tensor,
     offs: torch.Tensor,
+    host_aligned_rows_per_expert: torch.Tensor | None,
     needs_grad_x: bool,
     needs_grad_weight: bool,
     grad_weight_transposed: bool,
@@ -178,8 +186,12 @@ def _grouped_fp8_gemm_backward(
     grad_output = grad_output.contiguous()
 
     if needs_grad_weight:
-        aligned_ms = ks_tensor.tolist()
+        # The host needs every group's rows: from the dispatch's host copy if it has one, otherwise a device sync.
+        aligned_ms = (host_aligned_rows_per_expert if host_aligned_rows_per_expert is not None else ks_tensor).tolist()
         grouped_total_m = sum(aligned_ms)
+        # Host sizes that are not diff(offs) (raw token counts, a different rounding) would give a wrong weight
+        # gradient: check their total on the device, without a sync.
+        torch._assert_async(offs[-1] == grouped_total_m)
         grad_weight = _compute_grad_weight(
             x,
             grad_output,
@@ -209,6 +221,7 @@ def _grouped_fp8_gemm_backward(
             block_starts_tensor,
             use_ue8m0,
             GROUP_ALIGNMENT,
+            amax_floor=GRAD_AMAX_FLOOR,
         )
         weight_dx_fp8 = grouped_per_block_cast_to_fp8_triton(weight, use_ue8m0, GROUP_ALIGNMENT)
         grad_x = torch.empty(x.shape, device=grad_output.device, dtype=grad_output.dtype)
@@ -231,6 +244,7 @@ def _grouped_fp8_gemm_backward_fake(
     x: torch.Tensor,
     weight: torch.Tensor,
     offs: torch.Tensor,
+    host_aligned_rows_per_expert: torch.Tensor | None,
     needs_grad_x: bool,
     needs_grad_weight: bool,
     grad_weight_transposed: bool,
@@ -239,24 +253,25 @@ def _grouped_fp8_gemm_backward_fake(
 
 
 def _grouped_fp8_gemm_setup_context(ctx, inputs, output) -> None:
-    x, weight, offs = inputs
-    ctx.save_for_backward(x, weight, offs)
+    x, weight, offs, host_aligned_rows_per_expert = inputs
+    ctx.save_for_backward(x, weight, offs, host_aligned_rows_per_expert)
     ctx.grad_weight_transposed = _is_transposed_contiguous(weight)
 
 
 def _grouped_fp8_gemm_autograd_backward(ctx, grad_output: torch.Tensor):
-    x, weight, offs = ctx.saved_tensors
-    needs_grad_x, needs_grad_weight, _ = ctx.needs_input_grad
+    x, weight, offs, host_aligned_rows_per_expert = ctx.saved_tensors
+    needs_grad_x, needs_grad_weight, _, _ = ctx.needs_input_grad
     grad_x, grad_weight = _grouped_fp8_gemm_backward(
         grad_output,
         x.detach(),
         weight.detach(),
         offs,
+        host_aligned_rows_per_expert,
         needs_grad_x,
         needs_grad_weight,
         ctx.grad_weight_transposed,
     )
-    return grad_x if needs_grad_x else None, grad_weight if needs_grad_weight else None, None
+    return grad_x if needs_grad_x else None, grad_weight if needs_grad_weight else None, None, None
 
 
 _grouped_fp8_gemm.register_autograd(
@@ -269,6 +284,7 @@ def grouped_fp8_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     offs: torch.Tensor,
+    host_aligned_rows_per_expert: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FP8 grouped GEMM, drop-in replacement for torch._grouped_mm.
 
@@ -276,8 +292,11 @@ def grouped_fp8_gemm(
         x: (M, K) concatenated token activations in bfloat16, M a multiple of 128.
         weight: (G, K, N) expert weights in bfloat16.
         offs: (G,) int32 cumulative token counts per expert, each group a multiple of 128 rows.
+        host_aligned_rows_per_expert: ``diff(offs)`` as a CPU tensor (each a multiple of 128), if the caller has it on
+            the host. The weight gradient's grouped GEMM takes the sizes per group on the host; without them the
+            backward copies them there and waits.
 
     Returns:
         (M, N) output tensor in bfloat16. Rows past offs[-1] are left uninitialized.
     """
-    return _grouped_fp8_gemm(x, weight, offs)
+    return _grouped_fp8_gemm(x, weight, offs, host_aligned_rows_per_expert)

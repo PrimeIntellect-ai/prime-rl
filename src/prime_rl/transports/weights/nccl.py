@@ -22,7 +22,11 @@ from prime_rl.utils.nccl import (
     encode_tensor_metadata,
     iter_tensor_buckets,
 )
-from prime_rl.utils.weights import get_chunked_conversion_ops, resolve_wire_dtype
+from prime_rl.utils.weights import (
+    drop_frozen_ngram_tables,
+    get_chunked_conversion_ops,
+    resolve_wire_dtype,
+)
 
 
 def _gather_row_chunk_to_master(value: Tensor, start: int, stop: int, dtype: torch.dtype) -> Tensor | None:
@@ -185,7 +189,7 @@ class NCCLBroadcaster:
     @torch.no_grad()
     def send(self, model: nn.Module) -> None:
         """Broadcast the state dict of a model into the inference pool using NCCL."""
-        state_dict = policy_state_dict(model)
+        state_dict = drop_frozen_ngram_tables(model, policy_state_dict(model))
         layer_prefix = get_layer_prefix(model)
         num_layers = get_max_layer_num(state_dict, layer_prefix)
         chunked_ops = get_chunked_conversion_ops(model, state_dict)

@@ -184,6 +184,13 @@ class PretrainedInit(BaseConfig):
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
 
 
+FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
+    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
+    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
+    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
+)
+
+
 class TrainerModelConfig(BaseModelConfig):
     """The model to train, its parallelism, precision and kernels."""
 
@@ -191,7 +198,7 @@ class TrainerModelConfig(BaseModelConfig):
     """VLM configuration. Setting this enables vision-language model support."""
 
     conversion_dir: Path | None = None
-    """Directory for the auto-converted weights (written to a `prime`/`hf` subdirectory). If not set, we write into the model snapshot directory."""
+    """Ignored. Weights in the other format (HF or PrimeRL) convert in memory while loading, so nothing is written."""
 
     init: InitConfig = PretrainedInit()
     """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
@@ -245,16 +252,19 @@ class TrainerModelConfig(BaseModelConfig):
     """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 
     dsa_backend: DSABackend = "cudnn_flashmla"
-    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5) and ``deepseek_v4``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
+    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5), ``deepseek_v4`` and ``deepseek_v41``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
 
     dsv4_kv_precision: Literal["bf16", "fp8"] = "fp8"
-    """Precision DeepSeek V4 attention reads keys and values at. ``fp8`` rounds them as vLLM's ``fp8_ds_mla`` KV cache stores them, with a straight-through gradient."""
+    """Precision DeepSeek V4 and V4.1 attention read keys and values at. ``fp8`` rounds them as vLLM's ``fp8_ds_mla`` KV cache stores them, with a straight-through gradient."""
 
     dsv4_compressor_backend: Literal["cudnn", "torch"] = "cudnn"
     """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
 
     freeze_moe_router: bool | Literal["auto"] = "auto"
     """Freeze MoE router gate parameters. ``auto``: ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
+
+    freeze_engram_tables: bool = False
+    """Freeze the hashed n-gram tables (DeepSeek-V4.1's engram tables, ~98B parameters each), so they carry no gradient or optimizer state, stay out of FSDP and are stored in bf16. The layers reading them still train. Required by DeepSeek-V4.1, which fails at setup without it; a no-op on models without n-gram tables."""
 
     lora: LoRAConfig | None = None
     """LoRA configuration. If None, LoRA is disabled."""
