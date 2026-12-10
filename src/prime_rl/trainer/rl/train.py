@@ -226,11 +226,9 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     check_ckpt_dir(config.model)
     tokenizer = setup_tokenizer(config.tokenizer, config.model.name)
-    processor = None
-    if config.model.vlm is not None:
-        processor = setup_processor(config.model)
-        if processor is None:
-            raise ValueError("Multimodal training requires a model image processor")
+    processor = setup_processor(config.model)
+    if config.model.vlm is not None and processor is None:
+        raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
     ckpt_manager = setup_ckpt_manager(
         config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
