@@ -368,9 +368,11 @@ class PrimeMonitor(Monitor):
 
 
 class _RunInfo:
-    def __init__(self, id: str, type: str) -> None:
+    def __init__(self, id: str, type: str, work: Any = None, name: Any = None) -> None:
         self.id = id
         self.type = type
+        self.work = work
+        self.name = name
 
 
 def _stamp_json_run(raw: bytes, run_id: str, run_type: str) -> bytes:
@@ -414,7 +416,12 @@ class RecordUpload:
             and run_type is not None
             and (getattr(episode.run, "id", None) != run_id or getattr(episode.run, "type", None) != run_type)
         ):
-            self.run: Any = _RunInfo(run_id, run_type)
+            self.run: Any = _RunInfo(
+                run_id,
+                run_type,
+                work=getattr(episode.run, "work", None),
+                name=getattr(episode.run, "name", None),
+            )
             self._restamp: tuple[str, str] | None = (run_id, run_type)
         else:
             self.run = episode.run

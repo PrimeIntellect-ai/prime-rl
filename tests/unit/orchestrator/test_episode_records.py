@@ -121,9 +121,12 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     assert msgspec.json.decode(_encode_record(stamp_run(to_mapping(upload), "other", "train"), 1)) == (
         msgspec.json.decode(_encode_record(stamp_run(to_mapping(source), "other", "train"), 1))
     )
-    # Restamping onto a different run matches the SDK's `stamp_run` without decoding every field.
+    # Restamping onto a different run matches the SDK's `stamp_run` without decoding every field,
+    # and preserves `run.work` so `RftSamplesSink` still keys the episode to its dispatch step.
     restamped = RecordUpload(received, record, run_id="other", run_type="train")
     assert names_run(restamped, "other", "train")
+    assert restamped.run.work == received.run.work
+    assert [t.run.work for t in restamped.traces] == [received.run.work, received.run.work]
     assert msgspec.json.decode(restamped.to_json()) == msgspec.json.decode(
         _encode_record(stamp_run(to_mapping(source), "other", "train"), 1)
     )
