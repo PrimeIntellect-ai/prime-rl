@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from verifiers.v1.configs.client import BaseClientConfig
 
@@ -33,6 +35,9 @@ class ClientConfig(BaseClientConfig):
 
     admin_token_var: str | None = None
     """Name of the environment variable holding the admin token of the inference servers. When it is set and non-empty, engine admin requests carry it in the ``X-Prime-Admin-Token`` header."""
+
+    cache_retention: Literal["none", "short", "long"] | None = None
+    """Anthropic prompt-cache lifetime for gateway eval requests. ``None`` follows ``PI_CACHE_RETENTION`` (short by default); ``long`` emits ``ttl: "1h"``; ``none`` disables markers."""
 
 
 class VLLMClientConfig(ClientConfig):

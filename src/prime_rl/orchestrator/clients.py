@@ -430,13 +430,15 @@ def setup_client(
     default renderer); otherwise plain chat-completions (``EvalClientConfig``)."""
     is_renderer = client_type == "renderer"
     config_cls = TrainClientConfig if is_renderer else EvalClientConfig
-    renderer_extra: dict = {}
-    if is_renderer:
-        renderer_extra = {
+    extra: dict = (
+        {
             "renderer": renderer_config,
             "renderer_model_name": renderer_model_name,
         }
-    return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **renderer_extra)
+        if is_renderer
+        else {"cache_retention": client_config.cache_retention}
+    )
+    return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **extra)
 
 
 def _setup_session_client(client_config: ClientConfig) -> AsyncClient:

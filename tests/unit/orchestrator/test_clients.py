@@ -220,6 +220,7 @@ def test_setup_client_creates_renderer_client():
         headers={"X-Test": "test"},
         headers_from_env={"X-Token": "PROVIDER_TOKEN"},
         timeout={"read": 12},
+        cache_retention="long",
     )
 
     renderer_settings = Qwen3VLRendererConfig()
@@ -283,6 +284,15 @@ def test_setup_client_preserves_chat_client_defaults():
         base_url="http://worker-a:8000/v1",
         headers={},
     )
+
+    cached = setup_client(
+        ClientConfig(
+            base_url="http://worker-a:8000/v1",
+            api_key_var="PRIME_API_KEY",
+            cache_retention="long",
+        )
+    )
+    assert cached.cache_retention == "long"
 
 
 @pytest.mark.parametrize(
