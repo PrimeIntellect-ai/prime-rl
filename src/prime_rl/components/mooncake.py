@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
@@ -314,10 +315,25 @@ def plan_mooncake_clients(
     return plans, effective_device
 
 
+class MooncakeClientConfig(EngineConfig):
+    """CLI config for ``mooncake-client``, pairing an ``EngineConfig`` JSON with the master host."""
+
+    master_host: str
+    """Hostname or IP of the run's Mooncake master + HTTP metadata server."""
+
+    local_ip: str | None = None
+    """Address this node's ``mooncake_client`` binds to."""
+
+    config_path: Path | None = None
+    """Where to write the vLLM ``standalone-store`` JSON (defaults to ``MOONCAKE_CONFIG_PATH``)."""
+
+
 def setup_mooncake_client(
     offload: MooncakeKVCacheOffloadConfig,
     *,
     master_host: str,
+    local_ip: str | None = None,
+    config_path: Path | None = None,
 ) -> list[subprocess.Popen]:
     """Wait for the shared Mooncake master, start local ``mooncake_client`` process(es) if this
     node contributes DRAM capacity, and write the standalone-store JSON for vLLM.
@@ -358,8 +374,9 @@ def setup_mooncake_client(
 
     client_procs: list[subprocess.Popen] = []
     if offload.cpu.num_bytes > 0:
-        local_ip = (
-            os.environ.get("PRL_INFERENCE_HOST")
+        resolved_local_ip = (
+            local_ip
+            or os.environ.get("PRL_INFERENCE_HOST")
             or os.environ.get("POD_IP")
             or socket.gethostbyname(socket.gethostname())
         )
@@ -375,7 +392,7 @@ def setup_mooncake_client(
             for port, client_devices, shard_bytes, numa_node in plans:
                 client_cmd = build_mooncake_client_cmd(
                     offload,
-                    local_ip=local_ip,
+                    local_ip=resolved_local_ip,
                     master_host=master_host,
                     device_name=client_devices,
                     port=port,
@@ -400,14 +417,14 @@ def setup_mooncake_client(
                         "MOONCAKE_OFFLOAD_FILE_STORAGE_PATH": str(shard_disk),
                     }
                 logger.info(
-                    f"Starting mooncake_client on {local_ip}:{port} "
+                    f"Starting mooncake_client on {resolved_local_ip}:{port} "
                     f"(master={master_host}:{MOONCAKE_RPC_PORT}, contributed_bytes={shard_bytes}, "
                     f"devices={client_devices or 'auto'}, numa={numa_node})"
                 )
                 proc = subprocess.Popen(launch_cmd, env=proc_env)
                 client_procs.append(proc)
                 wait_for_port(
-                    local_ip,
+                    resolved_local_ip,
                     port,
                     name="mooncake_client",
                     timeout=MOONCAKE_CLIENT_WAIT_TIMEOUT_S,
@@ -419,13 +436,13 @@ def setup_mooncake_client(
             raise
 
     store_config = build_standalone_store_config(offload, master_host=master_host, device_name=store_device_name)
-    config_path = Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(store_config))
-    os.environ["MOONCAKE_CONFIG_PATH"] = str(config_path)
+    resolved_config_path = config_path or Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
+    resolved_config_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_config_path.write_text(json.dumps(store_config))
+    os.environ["MOONCAKE_CONFIG_PATH"] = str(resolved_config_path)
     os.environ.setdefault("PYTHONHASHSEED", "0")
     logger.info(
-        f"Configured Mooncake standalone-store at {config_path} "
+        f"Configured Mooncake standalone-store at {resolved_config_path} "
         f"(master={master_host}:{MOONCAKE_RPC_PORT}, contributed_bytes={offload.cpu.num_bytes}, "
         f"devices={store_device_name or 'auto'})"
     )
@@ -465,8 +482,42 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
             cleanup_processes(client_procs)
 
 
+def run_mooncake_client(config: MooncakeClientConfig) -> None:
+    if not isinstance(config.kv_cache_offload, MooncakeKVCacheOffloadConfig):
+        raise ValueError("mooncake-client requires a Mooncake kv_cache_offload config.")
+    client_procs = setup_mooncake_client(
+        config.kv_cache_offload,
+        master_host=config.master_host,
+        local_ip=config.local_ip,
+        config_path=config.config_path,
+    )
+    if not client_procs:
+        return
+    stopping = Event()
+
+    def _handle_stop(_signum: int, _frame: object) -> None:
+        stopping.set()
+        cleanup_processes(client_procs)
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    while not stopping.is_set():
+        for proc in client_procs:
+            rc = proc.poll()
+            if rc is not None:
+                if stopping.is_set():
+                    return
+                cleanup_processes(client_procs)
+                raise SystemExit(rc or 1)
+        stopping.wait(timeout=0.5)
+
+
 def main() -> None:
     run_mooncake_master(cli(MooncakeMasterConfig))
+
+
+def client_main() -> None:
+    run_mooncake_client(cli(MooncakeClientConfig))
 
 
 if __name__ == "__main__":

@@ -543,3 +543,46 @@ def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
         (50053, "mlx5_4,mlx5_5,mlx5_6,mlx5_7", gib4 // 2, 1),
     ]
     assert store_dev_8gpu == ",".join(all_8)
+
+
+def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):
+    """SLURM templates launch ``mooncake @ mooncake.json`` and ``mooncake-client @ engine[-role].json``."""
+    from prime_rl.components.mooncake import MooncakeClientConfig
+
+    offload = {"type": "mooncake", "cpu": {"num_bytes": 2**30}}
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 2},
+        slurm={},
+        output_dir=tmp_path,
+        kv_cache_offload=offload,
+    )
+    write_component_configs(tmp_path, config.components())
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert 'uv run mooncake @ "$CONFIG_DIR/mooncake.json"' in script
+    assert 'uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG"' in script
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine.json"' in script
+    assert "mooncake_master -rpc_port" not in script
+    assert "MOONCAKE_JSON" not in script
+
+    pd_config = InferenceConfig(
+        deployment={"type": "disaggregated"},
+        slurm={},
+        output_dir=tmp_path / "pd",
+        kv_cache_offload=offload,
+    )
+    pd_script_path = tmp_path / "pd-inference.sbatch"
+    write_slurm_script(pd_config, tmp_path / "pd/engine.json", tmp_path / "pd/logs", pd_script_path)
+    pd_script = pd_script_path.read_text()
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-prefill.json"' in pd_script
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-decode.json"' in pd_script
+
+    parsed = cli(
+        MooncakeClientConfig,
+        args=["@", (tmp_path / "engine.json").as_posix(), "--master-host", "mc-head", "--local-ip", "10.0.0.2"],
+    )
+    assert parsed.master_host == "mc-head"
+    assert parsed.local_ip == "10.0.0.2"
+    assert parsed.kv_cache_offload is not None
+    assert parsed.kv_cache_offload.type == "mooncake"
