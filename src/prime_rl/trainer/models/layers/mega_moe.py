@@ -91,8 +91,29 @@ def default_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
     check_nccl_max_ctas(num_reserved_sms, num_concurrent)
 
 
+NCCL_SYSTEM_CONF_FILE = "/etc/nccl.conf"
+
+
+def nccl_setting(name: str) -> str | None:
+    """``name`` as NCCL reads it: from the environment, else from ``NCCL_CONF_FILE`` (``~/.nccl.conf`` if that is
+    unset), else from ``/etc/nccl.conf``. The files hold ``NAME=VALUE`` lines and ``#`` comments."""
+    if (value := os.environ.get(name)) is not None:
+        return value
+    user_file = os.environ.get("NCCL_CONF_FILE") or os.path.expanduser("~/.nccl.conf")
+    for path in (user_file, NCCL_SYSTEM_CONF_FILE):
+        if not os.path.isfile(path):
+            continue
+        with open(path) as file:
+            for line in file:
+                key, separator, value = line.strip().partition("=")
+                if separator and not key.startswith("#") and key.strip() == name:
+                    return value.strip()
+    return None
+
+
 def check_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
-    """Raise unless ``num_concurrent`` NCCL kernels of ``NCCL_MAX_CTAS`` CTAs fit in the reserved SMs."""
+    """Raise unless ``num_concurrent`` NCCL kernels of ``NCCL_MAX_CTAS`` CTAs fit in the reserved SMs and no NCCL
+    minimum (``NCCL_MIN_CTAS``, ``NCCL_MIN_NCHANNELS``) is above ``NCCL_MAX_CTAS``."""
     nccl_max_ctas = os.environ.get("NCCL_MAX_CTAS")
     max_ctas = num_reserved_sms // num_concurrent
     if max_ctas < 1 or nccl_max_ctas is None or not nccl_max_ctas.isdigit() or not 1 <= int(nccl_max_ctas) <= max_ctas:
@@ -101,6 +122,15 @@ def check_nccl_max_ctas(num_reserved_sms: int, num_concurrent: int) -> None:
             f"kernels, so `NCCL_MAX_CTAS` must be an integer in [1, {max_ctas}] (got {nccl_max_ctas!r}); unset it "
             f"to use {max_ctas} or raise `num_reserved_sms`."
         )
+    # NCCL's minimum channel count wins over NCCL_MAX_CTAS
+    for name in ("NCCL_MIN_CTAS", "NCCL_MIN_NCHANNELS"):
+        value = nccl_setting(name)
+        if value is not None and (not value.isdigit() or int(value) > int(nccl_max_ctas)):
+            raise ValueError(
+                f"`{name}={value}` makes NCCL kernels launch more than `NCCL_MAX_CTAS={nccl_max_ctas}` CTAs, so they "
+                f"do not fit in the {num_reserved_sms} SMs Mega MoE reserves for NCCL and can deadlock against its "
+                f"grids; set it to at most {nccl_max_ctas} or unset it."
+            )
 
 
 def reserve_sms_for_comm(num_reserved_sms: int, num_concurrent: int) -> int:
