@@ -1,3 +1,6 @@
+import io
+import os
+import pickle
 import socket
 from contextlib import nullcontext
 from pathlib import Path
@@ -8,6 +11,8 @@ import torch
 import torch.distributed as dist
 from obstore.store import LocalStore
 from torch import nn
+from torch.distributed.checkpoint.filesystem import _StorageInfo
+from torch.distributed.checkpoint.metadata import BytesStorageMetadata, MetadataIndex
 
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.components.trainer.ckpt import RemoteCheckpointConfig, TrainerCheckpointConfig
@@ -155,3 +160,71 @@ def test_rl_resume_fails_fast_when_remote_is_ahead_of_disk(
 
     with expectation:
         validate_remote_resume(config, disk_step)
+
+
+class MkdirOnUnpickle:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __reduce__(self):
+        return (os.mkdir, (str(self.path),))
+
+
+@pytest.fixture
+def saved_step(tmp_path: Path) -> Path:
+    save(make_manager(tmp_path / "run", TrainerCheckpointConfig()), 3)
+    return tmp_path / "run" / "checkpoints" / "step_3"
+
+
+def store_as_bytes(trainer_dir: Path, fqn: str, value: object) -> None:
+    """Rewrite the checkpoint in ``trainer_dir`` so that it stores ``value`` at ``fqn`` as bytes."""
+    buffer = io.BytesIO()
+    torch.save(value, buffer)
+    (trainer_dir / "forged.distcp").write_bytes(buffer.getvalue())
+    metadata = pickle.loads((trainer_dir / ".metadata").read_bytes())
+    metadata.state_dict_metadata[fqn] = BytesStorageMetadata()
+    metadata.storage_data[MetadataIndex(fqn)] = _StorageInfo("forged.distcp", 0, len(buffer.getvalue()))
+    (trainer_dir / ".metadata").write_bytes(pickle.dumps(metadata))
+
+
+LOADS = ["local resume", "local weights"]
+
+
+def load(how: str, step_dir: Path, manager: CheckpointManager) -> None:
+    model, optimizer = make_trained(seed=1)
+    if how == "local resume":
+        manager.load(3, model, [optimizer], Progress())
+    else:
+        manager.load_weights(step_dir / "trainer", model, [optimizer])
+
+
+@pytest.mark.parametrize("how", LOADS)
+def test_load_refuses_metadata_that_runs_code(tmp_path: Path, saved_step: Path, how: str) -> None:
+    marker = tmp_path / "payload_ran"
+    (saved_step / "trainer" / ".metadata").write_bytes(pickle.dumps(MkdirOnUnpickle(marker)))
+
+    with pytest.raises(BaseException, match="which is not a DCP metadata type"):
+        load(how, saved_step, make_manager(tmp_path / "run", TrainerCheckpointConfig()))
+
+    assert not marker.exists()
+
+
+def test_resume_refuses_a_bytes_item_that_runs_code(tmp_path: Path, saved_step: Path) -> None:
+    marker = tmp_path / "payload_ran"
+    store_as_bytes(saved_step / "trainer", "app.progress.step", MkdirOnUnpickle(marker))
+
+    with pytest.raises(BaseException, match="Weights only load failed"):
+        load("local resume", saved_step, make_manager(tmp_path / "run", TrainerCheckpointConfig()))
+
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("how", LOADS)
+def test_load_refuses_a_tensor_stored_as_bytes(tmp_path: Path, saved_step: Path, how: str) -> None:
+    marker = tmp_path / "payload_ran"
+    store_as_bytes(saved_step / "trainer", "app.model.weight", MkdirOnUnpickle(marker))
+
+    with pytest.raises(BaseException, match="stores app.model.weight as bytes, but it is a tensor"):
+        load(how, saved_step, make_manager(tmp_path / "run", TrainerCheckpointConfig()))
+
+    assert not marker.exists()

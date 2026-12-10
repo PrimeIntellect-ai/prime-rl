@@ -440,9 +440,9 @@ def _shard_sort_key(relative_path: str) -> tuple[int, int, str]:
 def _split_rank_files(path: Path, ranks: range) -> tuple[list[Path], list[Path]]:
     """Split ``ranks``'s files into (model_weight_shards, optimizer_and_dataloader_files), ordered by shard index
     so early decoder layers upload first."""
-    from torch.distributed.checkpoint import FileSystemReader
+    from prime_rl.trainer.dcp_safety import SafeFileSystemReader
 
-    storage = FileSystemReader(path).read_metadata().storage_data
+    storage = SafeFileSystemReader(path).read_metadata().storage_data
     model_shards: set[str] = set()
     all_shards: set[str] = set()
     for index, info in storage.items():

@@ -17,7 +17,7 @@ from typing import Any
 import torch
 from obstore.store import from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
+from torch.distributed.checkpoint import FileSystemWriter
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
@@ -40,6 +40,7 @@ from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt_sync import METADATA_FILE, get_remote_steps, remove_remote_step
 from prime_rl.trainer.data import load_dataloader_state, with_workers
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -994,7 +995,8 @@ def _load_app_state(
     *,
     model_only: bool,
 ) -> None:
-    saved_keys = None if model_only else set(FileSystemReader(path).read_metadata().state_dict_metadata)
+    storage_reader = SafeFileSystemReader(path)
+    saved_keys = None if model_only else set(storage_reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
     app_state = AppState(
@@ -1005,7 +1007,12 @@ def _load_app_state(
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
     )
-    dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
+    dcp_load(
+        state_dict={"app": app_state},
+        storage_reader=storage_reader,
+        planner=SafeLoadPlanner(),
+        process_group=get_dcp_group(),
+    )
     # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
     # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
     # reserves on top of them instead of reusing them.
