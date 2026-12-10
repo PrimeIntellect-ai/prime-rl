@@ -352,6 +352,9 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
 
     if config.vlm is not None:
         logger.info(f"Detected vision-language model: {config.name}")
+        if model_config.model_type == "nemotron_h_omni":
+            # Nemotron-H Omni trains text-only by default; the vision tower exists only for [model.vlm] runs.
+            model_config.language_model_only = False
 
     for subconfig_key in getattr(model_config, "sub_configs", {}):
         subconfig = getattr(model_config, subconfig_key, None)

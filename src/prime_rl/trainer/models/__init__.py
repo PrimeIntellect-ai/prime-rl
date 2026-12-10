@@ -149,6 +149,8 @@ def supports_custom_impl(model_config: PretrainedConfig) -> bool:
 # Used by get_model() to dispatch VLMs that have a custom text model implementation.
 # Points to the same unified class — the config drives text-only vs VLM behavior.
 _CUSTOM_VLM_MAPPING: dict[str, type] = {
+    # Text-only unless [model.vlm] is set: get_model then builds the frozen RADIO tower (language_model_only = False).
+    "nemotron_h_omni": NemotronHForCausalLM,
     "qwen3_5": Qwen3_5ForCausalLM,
     "qwen3_5_moe": Qwen3_5ForCausalLM,
     "qwen4_exp": Qwen3_8FlashNextForCausalLM,

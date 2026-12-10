@@ -35,6 +35,8 @@ def apply_shared_vllm_patches():
     monkey_patch_dp_coordinator_startup_timeout()
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
+    monkey_patch_nano_nemotron_vl_reloadable_projector()
+    monkey_patch_radio_loads_unit_layerscale()
     monkey_patch_moe_runner_loads_score_correction_bias()
     monkey_patch_packed_sampling_masks()
     monkey_patch_engine_gc()
@@ -1518,6 +1520,68 @@ def monkey_patch_dp_coordinator_startup_timeout():
             zmq_addr_pipe.close()
 
     DPCoordinator._wait_for_zmq_addrs = _patched_wait_for_zmq_addrs
+
+
+def monkey_patch_nano_nemotron_vl_reloadable_projector():
+    """INTERIM workaround for a vLLM bug; remove once ``NemotronH_Nano_VL_V2.load_weights`` loads every weight through
+    its parameter's ``weight_loader``.
+
+    ``NemotronH_Nano_VL_V2.load_weights`` copies the projector (``mlp1.*``) and ``vision_final_layernorm`` with a direct
+    ``default_weight_loader`` call. vLLM's layerwise reload (every in-place weight update: NCCL, filesystem and
+    ModelExpress alike) moves parameters to meta and only sees loads through ``param.weight_loader``, so it drops those
+    copies and puts the previous tensors back: an engine that boots with dummy weights keeps a random projector and
+    embeds every image wrong. Routing the module's ``default_weight_loader`` through each parameter's own loader fixes
+    the reload and leaves a regular load unchanged.
+    """
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from vllm.model_executor.models import nano_nemotron_vl
+
+    if getattr(nano_nemotron_vl.default_weight_loader, "_prime_param_loader", False):
+        return
+
+    def param_weight_loader(param, loaded_weight):
+        loader = getattr(param, "weight_loader", default_weight_loader)
+        if getattr(loader, "_prime_param_loader", False):
+            loader = default_weight_loader
+        loader(param, loaded_weight)
+
+    param_weight_loader._prime_param_loader = True
+    nano_nemotron_vl.default_weight_loader = param_weight_loader
+
+
+def monkey_patch_radio_loads_unit_layerscale():
+    """INTERIM workaround for a vLLM bug; remove once ``RadioModel.load_weights`` loads the LayerScale gains a RADIO
+    checkpoint leaves out.
+
+    RADIO checkpoints whose LayerScale gains equal ``layerscale_value`` (the Nemotron VL ones: 1.0) store no
+    ``ls1``/``ls2`` tensors, so ``RadioLayerScale.lambda1`` keeps its constructor value. An engine that boots with
+    dummy weights randomizes it, and vLLM's layerwise reload (every in-place weight update: NCCL, filesystem and
+    ModelExpress alike) puts the previous tensors back for every parameter no load reaches: the tower keeps random
+    residual gains and embeds every image wrong. When a load carries RADIO weights but no gains, this loads every
+    ``lambda1`` with ``layerscale_value`` through its parameter's ``weight_loader``, which a regular load and the
+    reload both see.
+    """
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from vllm.model_executor.models import radio
+
+    if getattr(radio.RadioModel.load_weights, "_prime_unit_layerscale", False):
+        return
+    original_load_weights = radio.RadioModel.load_weights
+
+    def load_weights(self, weights):
+        loaded = original_load_weights(self, weights)
+        if not loaded or any(".layer_scale" in name for name in loaded):
+            return loaded
+        for name, module in self.named_modules():
+            if isinstance(module, radio.RadioLayerScale):
+                param = module.lambda1
+                gains = torch.full(param.shape, float(self.config.layerscale_value), dtype=param.dtype)
+                getattr(param, "weight_loader", default_weight_loader)(param, gains)
+                loaded.add(f"{name}.lambda1")
+        return loaded
+
+    load_weights._prime_unit_layerscale = True
+    radio.RadioModel.load_weights = load_weights
 
 
 def monkey_patch_minimax_m2_named_norm_loaders():

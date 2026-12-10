@@ -1,7 +1,10 @@
+import itertools
+
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 
-from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
+from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput, count_active_params
 from prime_rl.trainer.models.layers.attn import ATTN_IMPL2CLASS, AttentionConfig
 from prime_rl.trainer.models.layers.fla_ops import prepare_chunk_indices
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, TokenSupport, VanillaOutputLinear
@@ -15,6 +18,15 @@ from prime_rl.trainer.models.nemotron_h.converting_nemotron_h import (
     is_prime_state_dict,
 )
 from prime_rl.trainer.models.nemotron_h.mamba import NemotronHMamba2
+from prime_rl.trainer.models.nemotron_h.vision import (
+    NemotronHOmniVisionModel,
+    RadioClsToken,
+    RadioPatchGenerator,
+    RadioSpec,
+    materialize_nemotron_omni_images,
+)
+from prime_rl.transports.batch import MMRefs
+from prime_rl.utils.cp import shard_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
 
@@ -158,6 +170,10 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2):
             module.reset_parameters()
+        elif isinstance(module, RadioPatchGenerator):
+            nn.init.normal_(module.pos_embed, std=0.02)
+        elif isinstance(module, RadioClsToken):
+            nn.init.normal_(module.token, std=0.02)
 
     @classmethod
     def convert_adapter_to_hf(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
@@ -171,24 +187,109 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
 
 
 class NemotronHModel(NemotronHPreTrainedModel):
-    def __init__(self, config: NemotronHConfig) -> None:
+    def __init__(self, config: NemotronHConfig, omni_config: NemotronHOmniConfig | None = None) -> None:
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             NemotronHDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(RMSNormConfig(hidden_size=config.hidden_size, eps=config.layer_norm_epsilon))
+        if omni_config is not None:
+            # The frozen RADIO tower and its projector, built only for an omni config with vision on (`model.visual`
+            # is where the trainer looks for the encoder). It lives here, not on the causal LM, because the injected
+            # prime LM head forward calls this module directly. Text-only models have no `visual` attribute.
+            self.visual = NemotronHOmniVisionModel(omni_config)
+
+    def embed_images(
+        self,
+        input_ids: torch.LongTensor,
+        pixel_values: torch.Tensor | None,
+        image_grid_hw: torch.Tensor | None,
+        image_positions: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Token embeddings with each image's embeddings at its ``<image>`` positions. Every rank runs the vision
+        tower for every micro batch, a dummy image for text-only ones, so the encoder's FSDP collectives match."""
+        visual = self.visual
+        inputs_embeds = self.embed_tokens(input_ids)
+        has_images = pixel_values is not None and pixel_values.shape[0] > 0
+        if not has_images:
+            pixel_values, image_grid_hw = visual.dummy_inputs(inputs_embeds.device)
+        trainable = torch.is_grad_enabled() and any(param.requires_grad for param in visual.parameters())
+        if has_images and not trainable and self.cp_context.cp_enabled:
+            # Every CP rank holds the whole multimodal micro batch: each encodes a share of its images.
+            image_embeds = self._encode_images_across_cp(visual, pixel_values, image_grid_hw).to(inputs_embeds.dtype)
+        else:
+            with torch.set_grad_enabled(trainable):
+                image_embeds = visual(pixel_values, image_grid_hw).to(inputs_embeds.dtype)
+        if not has_images:
+            return inputs_embeds + image_embeds.sum() * 0.0 if trainable else inputs_embeds
+        if image_positions.numel() != image_embeds.shape[0]:
+            raise ValueError(f"{image_positions.numel()} image positions for {image_embeds.shape[0]} image embeddings")
+        torch._assert_async((input_ids[0, image_positions] == visual.spec.image_token_id).all())
+        return inputs_embeds.index_put((torch.zeros_like(image_positions), image_positions), image_embeds)
+
+    @torch.no_grad()
+    def _encode_images_across_cp(
+        self, visual: NemotronHOmniVisionModel, pixel_values: torch.Tensor, image_grid_hw: torch.Tensor
+    ) -> torch.Tensor:
+        """The frozen tower's embeddings of all images, each CP rank encoding a patch-balanced share and all-gathering
+        the rest. Every rank calls the tower once (a dummy image when it has no share), so its collectives match."""
+        rank, world_size, group = self.cp_context.cp_rank, self.cp_context.cp_world_size, self.cp_context.cp_group
+        grids = image_grid_hw.tolist()
+        patches = [rows * cols for rows, cols in grids]
+        tokens = [count // visual.spec.shuffle**2 for count in patches]
+        starts = [0, *itertools.accumulate(patches)]
+        owner, load = [0] * len(grids), [0] * world_size
+        for index in sorted(range(len(grids)), key=lambda i: -patches[i]):
+            owner[index] = min(range(world_size), key=load.__getitem__)
+            load[owner[index]] += patches[index]
+        owned = [[index for index in range(len(grids)) if owner[index] == r] for r in range(world_size)]
+        mine = owned[rank]
+        if mine:
+            local = visual(torch.cat([pixel_values[starts[i] : starts[i + 1]] for i in mine]), [grids[i] for i in mine])
+        else:
+            local = visual(*visual.dummy_inputs(pixel_values.device))[:0]
+        sizes = [sum(tokens[i] for i in owned[r]) for r in range(world_size)]
+        padded = local.new_zeros(max(sizes), local.shape[-1])
+        padded[: local.shape[0]] = local
+        gathered = local.new_empty(world_size * padded.shape[0], local.shape[-1])
+        dist.all_gather_into_tensor(gathered, padded, group=group)
+        gathered = gathered.view(world_size, padded.shape[0], -1)
+        embeds: list[torch.Tensor | None] = [None] * len(grids)
+        for r in range(world_size):
+            offset = 0
+            for index in owned[r]:
+                embeds[index] = gathered[r, offset : offset + tokens[index]]
+                offset += tokens[index]
+        return torch.cat(embeds)
 
     def forward(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
         routed_experts: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_hw: torch.Tensor | None = None,
+        image_positions: torch.Tensor | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
         *,
         seq_lens: torch.LongTensor,
         seq_lens_are_pre_shard: bool = False,
     ) -> TextModelOutput:
-        hidden_states = self.embed_tokens(input_ids)
+        if getattr(self, "visual", None) is not None and inputs_embeds is None:
+            inputs_embeds = self.embed_images(input_ids, pixel_values, image_grid_hw, image_positions)
+            # The trainer leaves a multimodal micro batch unsharded under context parallelism (image positions index
+            # the full row), so its embeddings and routing replay are sharded here; a text-only one arrives sharded.
+            if pixel_values is not None and self.cp_context.cp_enabled:
+                rank, world_size = self.cp_context.cp_rank, self.cp_context.cp_world_size
+                inputs_embeds = shard_for_cp(inputs_embeds, cp_rank=rank, cp_world_size=world_size)
+                if routed_experts is not None:
+                    routed_experts = shard_for_cp(routed_experts, cp_rank=rank, cp_world_size=world_size)
+                seq_lens_are_pre_shard = True
+        elif pixel_values is not None:
+            raise ValueError("Image inputs need the vision tower ([model.vlm])")
+        hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
 
         cu_seqlens, max_seqlen = get_cu_seqlens_from_seq_lens(
             seq_lens.to(device=hidden_states.device),
@@ -209,12 +310,30 @@ class NemotronHModel(NemotronHPreTrainedModel):
         return TextModelOutput(last_hidden_state=self.norm(hidden_states))
 
 
+def is_omni_vision_config(config: NemotronHConfig | NemotronHOmniConfig) -> bool:
+    """An omni config builds the vision path only when the trainer asks for it (``[model.vlm]`` sets
+    ``language_model_only = False`` on the loaded config); otherwise the model is the text-only one."""
+    return config.model_type == "nemotron_h_omni" and not getattr(config, "language_model_only", True)
+
+
 class NemotronHForCausalLM(NemotronHPreTrainedModel):
     def __init__(self, config: NemotronHConfig | NemotronHOmniConfig) -> None:
         super().__init__(config)
         text_config = getattr(config, "text_config", config)
-        self.model = NemotronHModel(text_config)
+        self.is_vlm = is_omni_vision_config(config)
+        self.model = NemotronHModel(text_config, omni_config=config if self.is_vlm else None)
         self.lm_head = VanillaOutputLinear(text_config.hidden_size, text_config.vocab_size)
+        self.supports_packed_multimodal_training = self.is_vlm
+
+    def materialize_images(self, refs: MMRefs, processor=None) -> dict[str, torch.Tensor]:
+        """Decode a micro batch's image refs exactly as vLLM preprocessed them at rollout time."""
+        return materialize_nemotron_omni_images(refs, RadioSpec(self.config))
+
+    def num_active_params(self) -> int:
+        # The vision encoder runs per image, not per text token.
+        if not self.is_vlm:
+            return super().num_active_params()
+        return super().num_active_params() - count_active_params(self, self.model.visual.parameters())
 
     def forward(
         self,
@@ -224,6 +343,10 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel):
         temperature: torch.Tensor | None = None,
         support: TokenSupport | None = None,
         routed_experts: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_hw: torch.Tensor | None = None,
+        image_positions: torch.Tensor | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
         *,
         seq_lens: torch.LongTensor,
         seq_lens_are_pre_shard: bool = False,
@@ -231,6 +354,9 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel):
         outputs = self.model(
             input_ids=input_ids,
             routed_experts=routed_experts,
+            pixel_values=pixel_values,
+            image_grid_hw=image_grid_hw,
+            image_positions=image_positions,
             seq_lens=seq_lens,
             seq_lens_are_pre_shard=seq_lens_are_pre_shard,
         )
@@ -250,6 +376,7 @@ class NemotronHForCausalLM(NemotronHPreTrainedModel):
 
 __all__ = [
     "NemotronHDecoderLayer",
+    "is_omni_vision_config",
     "NemotronHForCausalLM",
     "NemotronHMoE",
     "NemotronHModel",

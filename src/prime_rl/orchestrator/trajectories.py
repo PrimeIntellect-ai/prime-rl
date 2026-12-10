@@ -62,6 +62,22 @@ def _build_mm_refs(urls: list[str], token_types: list[int]) -> MMRefs | None:
     )
 
 
+def _branch_mm(branch: vf.Branch) -> tuple[np.ndarray | None, MMRefs | None]:
+    """The branch's ``mm_token_type_ids`` and image refs: each inline image paired with its expanded placeholder run.
+
+    A branch whose prompt has image placeholder runs but no ``image_url`` part (an image the renderer expanded but
+    that arrived in another part type) fails here instead of training as text: the trainer would embed the
+    placeholders as text tokens where vLLM used image features, a silent logprob mismatch."""
+    image_urls = _image_urls(branch)
+    token_types = branch.mm_token_type_ids
+    has_runs = token_types is not None and bool((np.asarray(token_types) == 1).any())
+    if not image_urls and not has_runs:
+        return None, None
+    if token_types is None:
+        raise ValueError("Inline images have no expanded multimodal prompt tokens")
+    return token_types, _build_mm_refs(image_urls, token_types)
+
+
 def iter_trainable_branches(trace: vf.Trace) -> Iterator[tuple[vf.Branch, np.ndarray]]:
     """Yield each branch that yields a training sample, with its trainable-token mask.
 
@@ -173,14 +189,7 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
     samples: list[BranchSample] = []
     trained_loss_nodes: dict[str, set[int]] = {"rl": set(), "ce": set(), "ref_kl": set()}
     for branch, mask in iter_trainable_branches(trace):
-        mm_token_type_ids: np.ndarray | None = None
-        mm_refs: MMRefs | None = None
-        image_urls = _image_urls(branch)
-        if image_urls:
-            mm_token_type_ids = branch.mm_token_type_ids
-            if mm_token_type_ids is None:
-                raise ValueError("Inline images have no expanded multimodal prompt tokens")
-            mm_refs = _build_mm_refs(image_urls, mm_token_type_ids)
+        mm_token_type_ids, mm_refs = _branch_mm(branch)
         samples.append(
             BranchSample(
                 branch=branch,
