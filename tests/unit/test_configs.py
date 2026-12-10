@@ -2078,6 +2078,31 @@ def test_model_init_scratch_rejects_lora():
         SFTConfig.model_validate({"model": {"init": {"type": "scratch"}, "lora": {}}})
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
+    config = RLConfig.model_validate(
+        {
+            "trainer": {"model": {"lora": {"merge_for_inference": merge}}},
+            "orchestrator": {},
+            "inference": {"vllm": {"tensor_parallel_size": 1}},
+            "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
+        }
+    )
+
+    assert config.weight_broadcast.type == ("nccl" if merge else "filesystem")
+    assert config.resolved_inference().vllm.enable_lora is not merge
+
+
+def test_merged_lora_rejects_modelexpress_in_place_staging():
+    with pytest.raises(ValidationError, match="IN_PLACE"):
+        TrainerConfig.model_validate(
+            {
+                "model": {"lora": {"merge_for_inference": True}},
+                "weight_broadcast": {"type": "modelexpress", "staging_mode": "IN_PLACE"},
+            }
+        )
+
+
 @pytest.mark.parametrize("tokenizer", [None, "Qwen/Qwen3-0.6B"])
 def test_inference_parsers_resolve_from_the_tokenizer_name(tokenizer: str | None):
     data = {
