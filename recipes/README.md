@@ -112,7 +112,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3` | [✓](glm-5.3/gpu/sft/h100.toml) | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -282,6 +282,10 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
   SFT run. `gpu/sft/b200.toml` and `gpu/sft/b300.toml` use the trainer of `gpu/rl/b200.toml` (one
   8-node island, MXFP8) and are not tested as SFT.
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
+- `glm-5.3/gpu/sft/h100.toml`: 8 H100 nodes at 128k (cp 8, ep 8, full offload, activation
+  offloading capped at 1, FP8 dense layers and routed experts, 2048-token chunked fused lm_head,
+  Sign-SGD); verified on 128k fake samples (65.80 GiB peak allocated, 73.17 GiB reserved,
+  13.0-13.9k tok/s, 203-218 per GPU, 6.08-6.50% MFU).
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).
 
