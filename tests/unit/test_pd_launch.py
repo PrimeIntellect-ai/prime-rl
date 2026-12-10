@@ -249,11 +249,13 @@ def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path)
     assert "pd-sidecar --" not in script
 
 
-@pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
-def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str], exit_code: int | None):
-    """A sidecar that exits stops the engine with a non-zero exit; the engine stops its sidecar when it shuts down."""
+@pytest.mark.parametrize(("sidecar", "sidecar_failed"), [(["false"], True), (["sleep", "60"], False)])
+def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str], sidecar_failed: bool):
+    """A sidecar that exits stops the engine with a non-zero exit; the engine also exits 1 and stops its sidecar when the server returns."""
+    import subprocess
+
     stopped = threading.Event()
-    sidecar_failed = exit_code is not None
+    started: list[subprocess.Popen] = []
 
     def server(config):
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
@@ -264,13 +266,17 @@ def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str],
     monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=server))
     monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
     monkeypatch.setattr(engine_module, "pd_sidecar_command", lambda config: sidecar)
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        engine_module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: started.append(real_popen(*args, **kwargs)) or started[-1],
+    )
     config = EngineConfig(pd_sidecar={"port_offset": 100})
     try:
-        if sidecar_failed:
-            with pytest.raises(SystemExit) as exc:
-                engine_module.engine(config)
-            assert exc.value.code == exit_code
-        else:
+        with pytest.raises(SystemExit) as exc:
             engine_module.engine(config)
+        assert exc.value.code == 1
+        assert started and started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
