@@ -86,6 +86,11 @@ class TraceHead(BaseModel):
     """The orchestrator's advantages of a trace credited per token, by branch index, one
     float32 per trainable token (`assign_advantages`). Never serialized."""
     length_tokens: LengthTokens = Field(default_factory=LengthTokens)
+    span: float = 0.0
+    """Seconds from the first model call's start to the last one's end, all agents together, less the time the
+    rollout sat checkpointed before a restore (`call_span`)."""
+    call_time: float = 0.0
+    """Summed duration of the model calls, in seconds: over ``span``, how many calls ran at once on average."""
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
 
@@ -183,6 +188,21 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     return counts
 
 
+def call_span(trace: vf.Trace) -> float:
+    """Seconds from the trace's first model call to the end of its last, less each restored checkpoint's pause: the
+    wait from its capture to the first call after it."""
+    times = [call.time for call in trace.calls if call.time.end]
+    if not times:
+        return 0.0
+    span = max(time.end for time in times) - min(time.start for time in times)
+    for checkpoint in trace.checkpoints:
+        if checkpoint.restored:
+            resumed = min((time.start for time in times if time.start >= checkpoint.captured), default=None)
+            if resumed is not None:
+                span -= resumed - checkpoint.captured
+    return max(0.0, span)
+
+
 def trace_head(trace: vf.Trace) -> TraceHead:
     from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
@@ -222,6 +242,8 @@ def trace_head(trace: vf.Trace) -> TraceHead:
         length_tokens=LengthTokens(
             output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
         ),
+        span=call_span(trace),
+        call_time=sum(call.time.duration for call in trace.calls),
         versions=_versions(trace),
     )
 

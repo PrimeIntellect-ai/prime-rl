@@ -63,7 +63,29 @@ class CostLengthPenaltyConfig(BaseConfig):
     default, since they bound every rollout alike."""
 
 
-class BudgetLengthPenaltyConfig(BaseConfig):
+class RuleBreakPenaltyConfig(BaseConfig):
+    """A charge per rule break, added to a length cost inside its clip."""
+
+    penalty_metrics: list[str] = Field(default_factory=list)
+    """Trace metrics that count a rollout's rule breaks, such as a task metric counting its malformed tool calls.
+    Their sum, capped at ``max_penalty`` and scaled by ``penalty_weight``, adds to the length cost inside the same
+    clip: the rollout keeps running and scoring, and pays per break. A metric the trace lacks counts 0."""
+
+    penalty_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Penalty per unit of the summed ``penalty_metrics`` (gamma). 0 disables the term."""
+
+    max_penalty: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Cap on the summed ``penalty_metrics`` before ``penalty_weight`` scales it. None leaves it uncapped (the clip
+    to 1 still bounds the whole penalty)."""
+
+    @model_validator(mode="after")
+    def penalty_weight_needs_metrics(self):
+        if self.penalty_weight > 0 and not self.penalty_metrics:
+            raise ValueError("length_penalty.penalty_weight is set but penalty_metrics is empty")
+        return self
+
+
+class BudgetLengthPenaltyConfig(RuleBreakPenaltyConfig):
     """Penalty against a token budget, subtracted from each charged rollout's reward before the GRPO baseline:
     ``r - clip(weight * (num_total_tokens / budget) ** alpha + penalty_weight * min(max_penalty, breaks), 0, 1)``,
     where ``breaks`` sums the ``penalty_metrics`` of the trace. It neither scales with the group's pass rate nor
@@ -85,18 +107,6 @@ class BudgetLengthPenaltyConfig(BaseConfig):
     """The length cost at the budget (lambda), before the clip to 1. 0 disables the length term. Each source sets
     its own, so sources sampled at different reasoning efforts can weigh length differently."""
 
-    penalty_metrics: list[str] = Field(default_factory=list)
-    """Trace metrics that count a rollout's rule breaks, such as a task metric counting its malformed tool calls.
-    Their sum, capped at ``max_penalty`` and scaled by ``penalty_weight``, adds to the length cost inside the same
-    clip: the rollout keeps running and scoring, and pays per break. A metric the trace lacks counts 0."""
-
-    penalty_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """Penalty per unit of the summed ``penalty_metrics`` (gamma). 0 disables the term."""
-
-    max_penalty: float | None = Field(None, gt=0, allow_inf_nan=False)
-    """Cap on the summed ``penalty_metrics`` before ``penalty_weight`` scales it. None leaves it uncapped (the clip
-    to 1 still bounds the whole penalty)."""
-
     apply_to: Literal["all", "solved"] = "all"
     """Which rollouts are charged. ``"all"`` charges every rollout of a group that has a success. ``"solved"``
     charges only rollouts with reward >= 1, so a failed rollout keeps its reward whatever its length."""
@@ -106,14 +116,35 @@ class BudgetLengthPenaltyConfig(BaseConfig):
     is, for example a stop the env gives a fixed reward (``scoring.skip``). Empty by default: a rollout that hits a
     limit is scored as usual and then pays its length cost."""
 
-    @model_validator(mode="after")
-    def penalty_weight_needs_metrics(self):
-        if self.penalty_weight > 0 and not self.penalty_metrics:
-            raise ValueError("length_penalty.penalty_weight is set but penalty_metrics is empty")
-        return self
+
+class TimeLengthPenaltyConfig(RuleBreakPenaltyConfig):
+    """Penalty on a solved rollout's time against its group's typical time, subtracted before the GRPO baseline:
+    ``r - clip(weight * span / median + penalty_weight * min(max_penalty, breaks), 0, 1)`` on each rollout with reward
+    >= 1. ``span`` runs from the rollout's first model call to the end of its last, all agents together, less the time
+    it sat checkpointed before a restore; ``median`` is the median span of the group's finished rollouts. Dividing by
+    the group's own median cancels the task's length and the serving speed, which the rollouts of a group share. Failed
+    rollouts keep their reward."""
+
+    type: Literal["time"] = "time"
+
+    weight: float = Field(0.2, ge=0, allow_inf_nan=False)
+    """The penalty of a solve that takes the group's median time, before the clip to 1. It grows linearly with the
+    span, so a solve twice as fast pays half."""
+
+    finished_stop_conditions: list[str] = ["agent_completed"]
+    """Stop conditions (``Trace.stop_condition``) of finished rollouts, whose spans set the group's median. Limits and
+    violations leave a rollout out."""
+
+    unfinished_metrics: list[str] = Field(default_factory=list)
+    """Trace metrics that leave a finished rollout out of the median when positive, such as one counting agents a
+    turn cap stopped. A group with no other finished rollout takes the median over the ones they left out."""
 
 
 LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig | BudgetLengthPenaltyConfig,
+    LinearLengthPenaltyConfig
+    | LinearSubagentLengthPenaltyConfig
+    | CostLengthPenaltyConfig
+    | BudgetLengthPenaltyConfig
+    | TimeLengthPenaltyConfig,
     Field(discriminator="type"),
 ]

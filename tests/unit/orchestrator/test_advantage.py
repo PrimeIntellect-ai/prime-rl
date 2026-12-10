@@ -3,6 +3,7 @@ import asyncio
 import numpy as np
 import pytest
 import verifiers.v1 as vf
+from verifiers.v1.trace import Checkpoint, TimeSpan
 
 from prime_rl.configs.blocks.algorithm import (
     DebugAlgoConfig,
@@ -16,8 +17,9 @@ from prime_rl.configs.blocks.length_penalty import (
     CostLengthPenaltyConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
+    TimeLengthPenaltyConfig,
 )
-from prime_rl.env.heads import EpisodeHead, episode_head
+from prime_rl.env.heads import EpisodeHead, call_span, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
@@ -346,6 +348,44 @@ def test_budget_penalty_charges_budget_share_and_rule_breaks():
     )
     failed = [_make_episode(0.0, 99), _make_episode(0.0, 399)]
     assert _grpo(failed, length_penalty=cfg) == pytest.approx([0.0, 0.0], abs=1e-6)
+
+
+def test_time_penalty_charges_solves_against_the_group_median_span():
+    def episode(reward, span, stop="agent_completed", metrics=None):
+        ep = _make_episode(reward, 10, metrics=metrics)
+        ep.traces[0].calls[0].time = TimeSpan(start=1000.0, end=1000.0 + span)
+        ep.traces[0].stop(stop)
+        return ep
+
+    cfg = TimeLengthPenaltyConfig(
+        weight=0.2, unfinished_metrics=["capped"], penalty_metrics=["breaks"], penalty_weight=0.04
+    )
+    group = [
+        episode(1.0, 600),
+        episode(1.0, 1200, metrics={"breaks": 3.0}),
+        episode(0.0, 900),
+        episode(0.0, 3000, stop="max_turn_tokens"),
+        episode(0.0, 300, metrics={"capped": 1.0}),
+    ]
+    # the median (900 s) comes from finished rollouts no turn cap stopped; failures keep their reward
+    shaped = [1 - 0.2 * 600 / 900, 1 - 0.2 * 1200 / 900 - 0.04 * 3, 0.0, 0.0, 0.0]
+    assert _shaped(_grpo_heads(group, length_penalty=cfg)) == pytest.approx(shaped)
+
+    # with no other finished rollout, the turn-capped ones set the median (1200 s)
+    capped = [episode(1.0, 600, metrics={"capped": 1.0}), episode(0.0, 1800, metrics={"capped": 1.0})]
+    assert _shaped(_grpo_heads(capped, length_penalty=cfg))[0] == pytest.approx(1 - 0.2 * 600 / 1200)
+
+    # the wait from a restored checkpoint's capture to the next call is not counted
+    trace = episode(1.0, 100).traces[0]
+    trace.calls.append(
+        vf.ModelCall(
+            node=trace.calls[0].node,
+            usage=vf.Usage(prompt_tokens=0, completion_tokens=0),
+            time=TimeSpan(start=2000.0, end=2100.0),
+        )
+    )
+    trace.checkpoints.append(Checkpoint(id="c", snapshots={}, captured=1150.0, restored=True))
+    assert call_span(trace) == pytest.approx(2100 - 1000 - 850)
 
 
 def test_max_rl_mean_normalized():

@@ -203,12 +203,22 @@ class TimingMetrics(StatGroup):
     def total(self) -> Stat:
         return Stat([sum(getattr(trace.timing, phase).duration for phase in self.PHASES) for trace in self.traces])
 
+    @property
+    def span(self) -> Stat:
+        return Stat([trace.span for trace in self.traces])
+
+    @property
+    def concurrency(self) -> Stat:
+        return Stat([trace.call_time / trace.span for trace in self.traces if trace.span > 0])
+
     def stats(self) -> dict[str, Stat]:
         return {
             **{phase: getattr(self, phase) for phase in self.PHASES},
             "agent/model": self.agent_model,
             "agent/harness": self.agent_harness,
             "total": self.total,
+            "span": self.span,
+            "concurrency": self.concurrency,
         }
 
 
