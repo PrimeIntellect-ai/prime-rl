@@ -51,6 +51,13 @@ def is_solved_none(traces: Iterable[TraceHead]) -> bool:
     return bool(items) and all(trace.reward <= 0.0 for trace in items)
 
 
+def pass_rate(traces: Iterable[TraceHead]) -> float:
+    """Fraction of the group's traces that solved the task (``reward >= 1``, as in
+    :func:`is_solved_all`)."""
+    items = list(traces)
+    return sum(trace.reward >= 1.0 for trace in items) / len(items)
+
+
 class Algorithm:
     """An algorithm's training signal, computed where each part's data lives.
 
