@@ -4,7 +4,6 @@ import gc
 import io
 import json
 import math
-import pickle
 import queue
 import re
 import subprocess
@@ -22,7 +21,7 @@ import torch
 from obstore.exceptions import NotFoundError
 from obstore.store import ObjectStore, from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter, StorageReader
+from torch.distributed.checkpoint import FileSystemWriter, StorageReader
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
@@ -48,6 +47,7 @@ from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import pull_model_files
 from prime_rl.trainer.data import load_dataloader_state, with_workers
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner, load_dcp_metadata
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -1105,7 +1105,7 @@ class CheckpointManager:
         saved_config = json.loads(config_bytes.decode()) if config_bytes is not None else None
         check_model_config_dict(self.model_files.config, saved_config, remote_source.label)
 
-        metadata = pickle.loads(metadata_bytes)
+        metadata = load_dcp_metadata(metadata_bytes)
         reader = self._streaming_reader(remote_source, metadata)
         _load_app_state(
             None,
@@ -1152,7 +1152,7 @@ class CheckpointManager:
             )
             if metadata_bytes is None:
                 raise FileNotFoundError(f"No committed trainer checkpoint at {step_url}")
-            metadata = pickle.loads(metadata_bytes)
+            metadata = load_dcp_metadata(metadata_bytes)
             reader = self._streaming_reader(remote_source, metadata)
             _load_app_state(
                 None, model, optimizers, progress=None, model_only=True, storage_reader=reader, metadata=metadata
@@ -1550,13 +1550,14 @@ def _load_app_state(
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
 ) -> None:
+    if storage_reader is None:
+        storage_reader = SafeFileSystemReader(path)
     if model_only:
         saved_keys = None
     elif metadata is not None:
         saved_keys = set(metadata.state_dict_metadata)
     else:
-        reader = storage_reader if storage_reader is not None else FileSystemReader(path)
-        saved_keys = set(reader.read_metadata().state_dict_metadata)
+        saved_keys = set(storage_reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
     app_state = AppState(
@@ -1567,10 +1568,12 @@ def _load_app_state(
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
     )
-    if storage_reader is not None:
-        dcp_load(state_dict={"app": app_state}, storage_reader=storage_reader, process_group=get_dcp_group())
-    else:
-        dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
+    dcp_load(
+        state_dict={"app": app_state},
+        storage_reader=storage_reader,
+        planner=SafeLoadPlanner(),
+        process_group=get_dcp_group(),
+    )
     # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
     # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
     # reserves on top of them instead of reusing them.

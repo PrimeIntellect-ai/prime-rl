@@ -15,7 +15,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor, nn
-from torch.distributed.checkpoint import DefaultLoadPlanner, FileSystemReader, Metadata
+from torch.distributed.checkpoint import FileSystemReader, Metadata
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex
 from torch.distributed.checkpoint.planner import LoadPlan
 from torch.distributed.checkpoint.planner_helpers import create_read_items_for_chunk_list
@@ -25,6 +25,7 @@ from transformers.utils import CONFIG_NAME, SAFE_WEIGHTS_INDEX_NAME, cached_file
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import load_generation_config
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner
 from prime_rl.trainer.model import freeze_engram_tables, get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Passthrough
@@ -104,7 +105,7 @@ class MetadataReader(FileSystemReader):
         return self.metadata
 
 
-class RowSlicePlanner(DefaultLoadPlanner):
+class RowSlicePlanner(SafeLoadPlanner):
     """Read a row interval directly into a shard-sized CPU tensor."""
 
     def __init__(self, start: int):
@@ -128,7 +129,7 @@ def open_checkpoint(ckpt_dir: Path, source: str | None = None) -> Checkpoint:
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("CPU export requires one process; use --workers instead of torchrun")
     dcp_dir = resolve_dcp_dir(ckpt_dir)
-    metadata = FileSystemReader(dcp_dir).read_metadata()
+    metadata = SafeFileSystemReader(dcp_dir).read_metadata()
     model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent)
     check_not_lora(model_config, metadata)
     if model_config.attn == "auto":
@@ -217,6 +218,7 @@ def load_layer(checkpoint: Checkpoint, keys: list[str]) -> dict[str, Tensor]:
     dcp_load(
         {"app": {"model": state_dict}},
         storage_reader=MetadataReader(checkpoint.dcp_dir, checkpoint.metadata),
+        planner=SafeLoadPlanner(),
         no_dist=True,
     )
     return convert_state_dict_to_hf(model, state_dict)
