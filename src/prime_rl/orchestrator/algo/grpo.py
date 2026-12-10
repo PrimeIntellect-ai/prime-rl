@@ -131,7 +131,7 @@ class GRPOAlgorithm(Algorithm):
             penalty = cost.clamp(0, 1).masked_fill(~charged, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         elif isinstance(length_penalty, TimeLengthPenaltyConfig):
-            # A solve pays its span relative to the median span of the group's finished rollouts.
+            # A solve pays (or gains) its span's distance from the median span of the group's finished rollouts.
             finished = [trace for trace in traces if trace.stop_condition in length_penalty.finished_stop_conditions]
             complete = [
                 trace
@@ -141,10 +141,10 @@ class GRPOAlgorithm(Algorithm):
             spans = [trace.span for trace in complete or finished]
             median = statistics.median(spans) if spans else None
             cost = torch.tensor(
-                [length_penalty.weight * trace.span / median if median else 0.0 for trace in traces],
+                [length_penalty.weight * (trace.span / median - 1) if median else 0.0 for trace in traces],
                 dtype=torch.float64,
             ) + rule_break_cost(length_penalty, traces)
-            penalty = cost.clamp(0, 1).masked_fill(rewards < 1.0, 0.0)
+            penalty = cost.clamp(max=1).masked_fill(rewards < 1.0, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
             for trace in traces:
                 trace.info[LENGTH_PENALTY_KEY] = {"span": trace.span, "median": median}

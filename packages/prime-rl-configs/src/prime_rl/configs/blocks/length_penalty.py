@@ -119,17 +119,18 @@ class BudgetLengthPenaltyConfig(RuleBreakPenaltyConfig):
 
 class TimeLengthPenaltyConfig(RuleBreakPenaltyConfig):
     """Penalty on a solved rollout's time against its group's typical time, subtracted before the GRPO baseline:
-    ``r - clip(weight * span / median + penalty_weight * min(max_penalty, breaks), 0, 1)`` on each rollout with reward
+    ``r - min(1, weight * (span / median - 1) + penalty_weight * min(max_penalty, breaks))`` on each rollout with reward
     >= 1. ``span`` runs from the rollout's first model call to the end of its last, all agents together, less the time
-    it sat checkpointed before a restore; ``median`` is the median span of the group's finished rollouts. Dividing by
-    the group's own median cancels the task's length and the serving speed, which the rollouts of a group share. Failed
-    rollouts keep their reward."""
+    it sat checkpointed before a restore; ``median`` is the median span of the group's finished rollouts. A solve at the
+    group's median keeps its reward, a slower one pays and a faster one gains, so the charge ranks solves by time
+    without shrinking what a solve is worth against a failure. Dividing by the group's own median cancels the task's
+    length and the serving speed, which the rollouts of a group share. Failed rollouts keep their reward."""
 
     type: Literal["time"] = "time"
 
-    weight: float = Field(0.5, ge=0, allow_inf_nan=False)
-    """The penalty of a solve that takes the group's median time, before the clip to 1. It grows linearly with the
-    span, so a solve twice as fast pays half, and one ``1 / weight`` times the median keeps no reward."""
+    weight: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Reward per group median of time: a solve at ``1 + 1 / weight`` times the median keeps no reward, and one with
+    no time at all gains ``weight``."""
 
     finished_stop_conditions: list[str] = ["agent_completed"]
     """Stop conditions (``Trace.stop_condition``) of finished rollouts, whose spans set the group's median. Limits and
