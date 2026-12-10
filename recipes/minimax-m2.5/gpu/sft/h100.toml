@@ -1,0 +1,21 @@
+# H100 80GB overlay for sft.toml: 4 trainer nodes, cp 8, ep 8, full offload (CPU AdamW) and default
+# activation offloading. 3 nodes host-RAM OOM under full offload; 6 nodes GPU-OOM under default
+# optimizer offload. Verified on 192k fake samples (balanced routing: 37.1-43.9 GiB peak allocated,
+# 47.7 GiB reserved) and real math SFT (5 steps: 43.8-49.1 GiB peak allocated, 57.8 GiB reserved,
+# 23.6-29.9k tok/s, 737-935 per GPU, 10.4-13.2% MFU).
+#
+#   uv run sft @ recipes/minimax-m2.5/sft.toml @ recipes/minimax-m2.5/gpu/sft/h100.toml @ recipes/data/sft/math.toml
+
+[model]
+cp = 8
+ep = 8
+offload = "full"
+
+[data]
+# Two packed rows per data-parallel rank per step (4 ranks at cp 8).
+batch_size = 8
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4

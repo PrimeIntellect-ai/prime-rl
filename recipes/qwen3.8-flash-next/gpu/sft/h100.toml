@@ -1,0 +1,21 @@
+# H100 80GB overlay for sft.toml: 6 trainer nodes, cp 8, ep 8, default optimizer offload and
+# activation offloading. 5 nodes OOM. Verified on 256k fake samples (balanced routing: 72.38 GiB
+# peak allocated, 79.18 GiB reserved, 32.3-35.9k tok/s, 673-748 per GPU).
+#
+#   uv run sft @ recipes/qwen3.8-flash-next/sft.toml @ recipes/qwen3.8-flash-next/gpu/sft/h100.toml @ recipes/data/sft/math.toml
+
+# The first step compiles for ~23 minutes.
+dist_timeout_seconds = 1800
+
+[model]
+cp = 8
+ep = 8
+
+[data]
+# Two packed rows per data-parallel rank per step (6 ranks at cp 8).
+batch_size = 12
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 6
