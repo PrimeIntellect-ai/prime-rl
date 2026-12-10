@@ -189,17 +189,20 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 
 def call_span(trace: vf.Trace) -> float:
-    """Seconds from the trace's first model call to the end of its last, less each restored checkpoint's pause: the
-    wait from its capture to the first call after it."""
+    """Seconds from the trace's first model call to the end of its last, less each restored checkpoint's pause: from
+    its capture to the restore, which is when the trace's agent span restarted for the last restore and the first call
+    after it for an earlier one."""
     times = [call.time for call in trace.calls if call.time.end]
     if not times:
         return 0.0
     span = max(time.end for time in times) - min(time.start for time in times)
-    for checkpoint in trace.checkpoints:
-        if checkpoint.restored:
-            resumed = min((time.start for time in times if time.start >= checkpoint.captured), default=None)
-            if resumed is not None:
-                span -= resumed - checkpoint.captured
+    restored = [checkpoint.captured for checkpoint in trace.checkpoints if checkpoint.restored]
+    for captured in restored:
+        if captured == max(restored) and trace.timing.agent.start >= captured:
+            resumed = trace.timing.agent.start
+        else:
+            resumed = min((time.start for time in times if time.start >= captured), default=captured)
+        span -= resumed - captured
     return max(0.0, span)
 
 

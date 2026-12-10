@@ -402,6 +402,9 @@ def test_time_penalty_charges_solves_against_the_group_median_span():
     )
     trace.checkpoints.append(Checkpoint(id="c", snapshots={}, captured=1150.0, restored=True))
     assert call_span(trace) == pytest.approx(2100 - 1000 - 850)
+    # once the restored attempt's start is known, the time from it to the next call (a tool still running) counts
+    trace.timing.agent.start = 1900.0
+    assert call_span(trace) == pytest.approx(2100 - 1000 - 750)
 
 
 def test_max_rl_mean_normalized():
