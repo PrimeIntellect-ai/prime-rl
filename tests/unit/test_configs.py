@@ -2575,8 +2575,16 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
         ({"num_train_gpus": 2, "num_infer_gpus": 6}, {"vllm": {"tensor_parallel_size": 2}}, (3, None, 3), {}),
         # Each inference node runs an engine of its own.
         (MULTI_NODE_TP2, {"vllm": {"tensor_parallel_size": 2}}, (4, 4, 4), {}),
-        # An expert-parallel engine spans the inference nodes.
-        (MULTI_NODE_TP2, {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True}}, (8, 4, 4), {}),
+        # An expert-parallel engine spans the replica's inference nodes.
+        (
+            MULTI_NODE_TP2,
+            {
+                "deployment": {"type": "multi_node", "num_nodes": 2},
+                "vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True},
+            },
+            (8, 4, 4),
+            {},
+        ),
         # LoRA runs one API server, also when the trainer turns it on.
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"enable_lora": True}}, (4, None, 1), {}),
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"trainer": {"model": {"lora": {"rank": 8}}}}),
@@ -3001,3 +3009,39 @@ def test_pd_role_overrides_pass_the_vllm_validators():
     prefill = config.engine_configs()["engine-prefill"]
     assert prefill.vllm.max_lora_rank == 32
     assert prefill.vllm.api_server_count == 1
+
+
+@pytest.mark.parametrize("vllm", [{"enable_expert_parallel": True}, {"tensor_parallel_size": 8}])
+def test_num_infer_nodes_total_scales_single_node_replicas(vllm):
+    from prime_rl.configs.base import Placement
+
+    cfg = rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 12}, inference={"vllm": vllm}, slurm={})
+    assert (cfg.deployment.total_infer_nodes, cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (12, 1, 12)
+    assert cfg.placement()["engine"] == Placement(replicas=12, nodes=1, gpus_per_node=8)
+
+
+def test_num_infer_nodes_total_disaggregated_zero_and_legacy():
+    from prime_rl.configs.base import Placement
+
+    pd3 = {"deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 2}}
+    cfg = rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 6}, inference=pd3, slurm={})
+    assert (cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (3, 2)
+    assert cfg.placement()["engine-prefill"] == Placement(replicas=2, nodes=1, gpus_per_node=8)
+    assert cfg.placement()["engine-decode"] == Placement(replicas=4, nodes=1, gpus_per_node=8)
+    assert len(cfg.orchestrator_config().inference_metrics_roles) == 48
+
+    with pytest.raises(ValidationError, match="divisible"):
+        rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 5}, inference=pd3, slurm={})
+    with pytest.raises(ValidationError, match="divisible"):
+        mn2 = {"deployment": {"type": "multi_node", "num_nodes": 2}}
+        rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 3}, inference=mn2, slurm={})
+
+    z = rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 0}, trainer={"data": {"fake": {}}}, slurm={})
+    assert (z.deployment.total_infer_nodes, z.infer_nodes_per_replica, z.num_infer_replicas) == (0, 0, 0)
+    assert not z.launches_orchestrator and list(z.placement()) == ["trainer"]
+
+    dep_legacy = {**MULTI_NODE_RL, "num_infer_nodes": 2, "num_infer_replicas": 3}
+    ep2 = {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True}}
+    legacy = rl_config(deployment=dep_legacy, inference=ep2, slurm={})
+    assert (legacy.deployment.total_infer_nodes, legacy.infer_nodes_per_replica, legacy.num_infer_replicas) == (6, 2, 3)
+    assert legacy.placement()["engine"] == Placement(replicas=3, nodes=2, gpus_per_node=8)
