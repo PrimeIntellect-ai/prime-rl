@@ -70,7 +70,7 @@ def method_ep(ctx, x, scores, topk):
         x,
         scores,
         topk,
-        lambda xr, n: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit),
+        lambda xr, n, *_: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit),
         score_before_experts=False,
     )
 
@@ -83,7 +83,11 @@ def method_ep_mxfp8(ctx, x, scores, topk):
         "ep_mxfp8", MXFP8TorchTokenDispatcher(ctx.num_experts, ctx.top_k, token_group_alignment=8, group=ctx.group)
     )
     return dispatcher.run(
-        x, scores, topk, lambda xr, n: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit), score_before_experts=False
+        x,
+        scores,
+        topk,
+        lambda xr, n, *_: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit),
+        score_before_experts=False,
     )
 
 
@@ -96,7 +100,11 @@ def method_deepep(ctx, x, scores, topk):
         )
     dispatcher = ctx.cache["deepep"]
     out = dispatcher.run(
-        x, scores, topk, lambda xr, n: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit), score_before_experts=False
+        x,
+        scores,
+        topk,
+        lambda xr, n, *_: expert_ffn(xr, n, ctx.gate_up, ctx.down, ctx.limit),
+        score_before_experts=False,
     )
     dispatcher.synchronize()
     return out
@@ -119,7 +127,7 @@ def method_llep_torch(ctx, x, scores, topk):
         x,
         scores,
         plan.vids,
-        lambda xr, n: expert_ffn(xr, n, gate_up, down, ctx.limit),
+        lambda xr, n, *_: expert_ffn(xr, n, gate_up, down, ctx.limit),
         score_before_experts=False,
     )
 
