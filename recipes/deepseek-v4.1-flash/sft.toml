@@ -23,3 +23,7 @@ seq_len = 262144
 name = "deepseek-v4.1"
 
 [slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

@@ -202,7 +202,6 @@ def train(config: TrainerConfig):
     setup_cpu_offload(config.model)
     # Retain the configured model identifier before resume/init redirects config.model.name to local model files.
     source_model_name = config.model.name
-    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer)
     checkpoint_step, _, remote_steps = prepare_resumed_model_files(
         config.model,
         config.tokenizer,
@@ -212,6 +211,7 @@ def train(config: TrainerConfig):
         checkpoint_step,
         require_orchestrator=require_orchestrator,
     )
+    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer, resuming=checkpoint_step is not None)
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
