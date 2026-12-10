@@ -274,23 +274,21 @@ class AdminPlane:
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
-        """Update every inference engine through its configured weight transport."""
+        """Update every inference engine through its configured weight transport; keep engines paused on failure."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
         pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
-        try:
-            if on_paused is not None:
-                on_paused()
-            transfer_times = await _post_all(
-                self.clients,
-                "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step},
-                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-            )
-            if self.after_transfer is not None:
-                await self.after_transfer()
-        finally:
-            resume_times = await _resume_engines(self.clients)
+        if on_paused is not None:
+            on_paused()
+        transfer_times = await _post_all(
+            self.clients,
+            "/update_weights",
+            json={"weight_dir": weight_dir_posix, "weight_version": step},
+            timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+        )
+        if self.after_transfer is not None:
+            await self.after_transfer()
+        resume_times = await _resume_engines(self.clients)
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def update_draft_weights(self, weight_dir: Path) -> None:
@@ -604,7 +602,19 @@ async def _post_all(admin_clients: list[AsyncClient], path: str, **kwargs) -> li
         await _admin_post(client, path, **kwargs)
         return time.perf_counter() - start
 
-    return await asyncio.gather(*[post(client) for client in admin_clients])
+    results = await asyncio.gather(*[post(client) for client in admin_clients], return_exceptions=True)
+    first_error: BaseException | None = None
+    times: list[float] = []
+    for client, result in zip(admin_clients, results, strict=True):
+        if isinstance(result, BaseException):
+            get_logger().error(f"Admin POST {path} failed on {client.base_url}: {type(result).__name__}: {result}")
+            if first_error is None:
+                first_error = result
+        else:
+            times.append(result)
+    if first_error is not None:
+        raise first_error
+    return times
 
 
 async def _pause_engines(
