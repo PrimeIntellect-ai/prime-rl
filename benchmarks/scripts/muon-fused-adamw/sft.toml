@@ -1,0 +1,27 @@
+# Muon AdamW timing workload: Qwen3.8-27B at full depth (64 layers, 307 AdamW tensors per rank) on one 8-GPU node,
+# scratch init and fake data, so no weights or dataset download. No offloading and no checkpoints, so the optimizer
+# step and the training step are timed on their own.
+
+max_steps = 50
+
+[model]
+name = "Qwen/Qwen3.8-27B"
+offload = "none"
+ac_offloading = "None"
+
+[model.init]
+type = "scratch"
+
+[optim]
+type = "muon"
+
+[data]
+seq_len = 16384
+batch_size = 8
+micro_batch_size = 1
+
+[data.fake]
+
+[deployment]
+num_train_gpus = 8
+num_infer_gpus = 0
