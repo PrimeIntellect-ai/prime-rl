@@ -247,8 +247,12 @@ def test_boolean_rates_and_error_breakdown_all_only():
     assert len(rc.effective.records) == 1
 
 
-def test_solve_rates():
-    groups = {"A": [1.0, 1.0], "B": [0.0, 0.0], "C": [1.0, 0.0], "D": [1.0, 0.0]}  # all / none / some / some
+@pytest.mark.parametrize(
+    "none, some",
+    [([0, 0], [1, 0]), ([0, -1], [1, 0]), ([-1, -1], [1, 0]), ([0, 0], [1, -1])],
+)
+def test_solve_rates(none, some):
+    groups = {"A": [1.0, 1.0], "B": none, "C": some, "D": [1.0, 0.0]}
     out = train_wandb([mk(reward=r, group_id=g) for g, rs in groups.items() for r in rs])
     rates = (
         out["train/agg/all/agent/solved_all"],
@@ -391,7 +395,7 @@ def test_eval_accumulator_matches_eval_episodes():
     episodes = [
         mk(reward=1.0, group_id="g0", metrics={"acc": 1.0}, rewards={"correct": vf.Reward(score=1.0)}),
         mk(reward=0.0, group_id="g0", is_truncated=True, stop_condition="length", metrics={"acc": 0.0}),
-        mk(reward=0.0, group_id="g1", has_error=True, error_type="TimeoutError", is_timeout=True),
+        mk(reward=-1.0, group_id="g1", has_error=True, error_type="TimeoutError", is_timeout=True),
         mk(reward=1.0, group_id="g1", dropped="task_defect"),
         combine(
             mk(reward=1.0, group_id="g2", agent_name="solver"),
@@ -433,6 +437,7 @@ def test_eval_accumulator_matches_eval_episodes():
     )
 
     got = acc.to_wandb()
+    assert got["eval/x/all/agent/solved_none"] == 0.0
     assert set(got) == set(expected)
     for key, value in expected.items():
         assert got[key] == pytest.approx(value)

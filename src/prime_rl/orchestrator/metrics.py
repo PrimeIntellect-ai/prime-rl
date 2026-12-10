@@ -297,7 +297,7 @@ class TraceMetrics(StatGroup):
         for record in self.records:
             groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
         num_groups = len(groups)
-        solved_none = sum(sum(trace.reward for trace in group) == 0 for group in groups.values())
+        solved_none = sum(all(trace.reward <= 0.0 for trace in group) for group in groups.values())
         solved_all = sum(all(trace.reward == 1.0 for trace in group) for group in groups.values())
         return {
             "solved_none": solved_none / num_groups,
@@ -806,7 +806,7 @@ class EvalAccumulator:
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
             if groups := self._all_groups.get(agent):
                 num_groups = len(groups)
-                solved_none = sum(sum(rs) == 0 for rs in groups.values())
+                solved_none = sum(all(r <= 0.0 for r in rs) for rs in groups.values())
                 solved_all = sum(all(r == 1.0 for r in rs) for rs in groups.values())
                 out[f"{prefix}/solved_none"] = solved_none / num_groups
                 out[f"{prefix}/solved_all"] = solved_all / num_groups
