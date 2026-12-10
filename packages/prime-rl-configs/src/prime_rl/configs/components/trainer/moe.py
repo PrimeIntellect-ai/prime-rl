@@ -94,28 +94,15 @@ class TorchMoEDispatchConfig(BaseConfig):
     token_copies: Literal["per_expert", "per_rank"] = "per_expert"
     """``per_expert`` sends a token to each of its selected experts. ``per_rank`` sends it once to every EP rank that
     holds one of its experts and sums its weighted expert outputs on that rank before the combine, so both all-to-alls
-    move fewer bytes (top-8 of 256 experts on 8 ranks reaches 5.25 ranks per token) and activation checkpointing does
-    not replay the combine; the partial sums travel in bf16. Applies to the ``bf16`` transport."""
-
-    fused: bool = False
-    """Run the ``per_rank`` dispatch with fused kernels: its indices built without sorting on the receiving rank, and
-    one Triton pass per direction for each scatter and sum of routed rows, the routing weights read and their gradient
-    computed in the expert-side sum. Without expert parallelism (EP 1), the local dispatch uses the same kernels: one
-    scatter of the tokens into the expert input and one weighted sum per token, with no count read on the host.
-    Requires ``token_copies = "per_rank"``."""
-
-    async_counts: bool = False
-    """With ``fused`` and expert parallelism, start copying the dispatch's split sizes to the host right after the
-    routing, queue the experts' input projection and the shared expert, then wait for that copy alone: the host no
-    longer waits for the GPU to drain at every MoE layer, and the GPU has work queued when the host resumes. The same
-    operations, in another order."""
+    move fewer bytes when a token's experts share ranks (top-8 of 256 experts on 8 ranks reaches 5.25 ranks per token)
+    and, under torch.compile, activation checkpointing does not recompute the combine; the partial sums travel in bf16.
+    Without expert parallelism, ``per_rank`` runs the local dispatch on the same kernels. Requires the ``bf16``
+    transport."""
 
     @model_validator(mode="after")
-    def fused_requires_per_rank(self):
-        if self.fused and (self.token_copies != "per_rank" or self.transport != "bf16"):
-            raise ValueError('model.moe.dispatch.fused requires token_copies = "per_rank" and transport = "bf16".')
-        if self.async_counts and not self.fused:
-            raise ValueError("model.moe.dispatch.async_counts requires model.moe.dispatch.fused.")
+    def per_rank_requires_bf16_transport(self):
+        if self.token_copies == "per_rank" and self.transport != "bf16":
+            raise ValueError('model.moe.dispatch.token_copies = "per_rank" is not implemented for transport = "mxfp8".')
         return self
 
 

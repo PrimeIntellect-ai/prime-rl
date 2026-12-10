@@ -661,8 +661,8 @@ def test_moe_compute_apply_to_cli(selection, selected):
             "llep requires",
         ),
         (
-            {"ep": 2, "moe": {"dispatch": {"type": "torch", "fused": True}}},
-            'fused requires token_copies = "per_rank"',
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "transport": "mxfp8", "token_copies": "per_rank"}}},
+            'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
         ),
     ],
 )

@@ -1,6 +1,5 @@
-"""The fused per-rank dispatch (``model.moe.dispatch.fused``): `PerRankTorchTokenDispatcher` with its indices built
-without sorting the routes on the receiving rank and its rows moved by the slot-map ops, one pass per direction, and
-its single-rank counterpart without expert parallelism."""
+"""The per-rank dispatch (``model.moe.dispatch.token_copies = "per_rank"``), with its rows moved by the slot-map ops,
+one pass per direction, and its single-rank counterpart without expert parallelism."""
 
 from dataclasses import dataclass
 
@@ -10,7 +9,11 @@ from torch import Tensor
 from prime_rl.trainer.distributed.collectives import all_to_all_counts, all_to_all_single
 from prime_rl.trainer.distributed.host_copy import host_copy_start, host_copy_wait
 from prime_rl.trainer.distributed.per_rank.ops import SlotMap, scatter_slots, sum_slots
-from prime_rl.trainer.distributed.token_dispatcher import PerRankTorchTokenDispatcher, TokenDispatcherBase
+from prime_rl.trainer.distributed.token_dispatcher import (
+    TokenDispatcherBase,
+    aligned_rows_per_expert,
+    stable_argsort,
+)
 
 
 @dataclass(frozen=True)
@@ -78,44 +81,44 @@ def _rank_by_key(keys: Tensor, num_keys: int) -> tuple[Tensor, Tensor]:
     sort)."""
     # histc has a static output size; bincount's depends on the largest key.
     counts = torch.histc(keys.float(), bins=num_keys, min=0, max=num_keys).to(torch.int64)
-    order = torch.argsort(keys.to(torch.int32), stable=True)
+    order = stable_argsort(keys.to(torch.int32))
     ranks = torch.empty_like(keys)
     ranks[order] = torch.arange(keys.numel(), device=keys.device) - (torch.cumsum(counts, dim=0) - counts)[keys[order]]
     return counts, ranks
 
 
-class FusedPerRankTokenDispatcher(PerRankTorchTokenDispatcher):
-    """``token_copies = "per_rank"`` with the slot-map kernels. Home slots: token t's slot r owns its row in the send
-    buffer to rank r, so the send buffer is a scatter of the tokens and the final combine a sum over their slots.
-    Expert slots: received token q's slot k owns the expert-input row of its k-th selected expert if that expert is
-    local, so the routing weights are read by slot. Every route travels as ``rank * num_experts + expert`` (int32), with
-    its rank among the sending rank's routes to the same expert, in token order; the receiving rank places it in its
-    expert's group after the routes from lower ranks, the same order as the reference `PerRankTorchTokenDispatcher`.
+class FusedPerRankTokenDispatcher(TokenDispatcherBase[FusedDispatchState]):
+    """Expert-parallel dispatch that sends each token once to every rank holding one of its experts, with its
+    routing, instead of once per selected expert. The receiving rank applies the routing weights and sums the token's
+    expert outputs before the combine, which therefore returns one row per token and rank as well.
 
-    With ``async_counts``, `plan` computes the counts and starts their copy to the host before the experts' input
-    exists, and the dispatch waits for that copy alone (`host_copy_wait`): the work queued in between (the experts'
-    input projection, the shared expert) runs while the host waits, so the GPU still has work queued when the host
-    resumes."""
+    Home slots: token t's slot r owns its row in the send buffer to rank r, so the send buffer is a scatter of the
+    tokens and the final combine a sum over their slots. Expert slots: received token q's slot k owns the expert-input
+    row of its k-th selected expert if that expert is local, so the routing weights are read by slot. Every route
+    travels as ``rank * num_experts + expert`` (int32), with its rank among the sending rank's routes to the same
+    expert, in token order; the receiving rank places it in its expert's group after the routes from lower ranks, so
+    its indices need no sort.
+
+    `plan` computes the counts and starts their copy to the host before the experts' input exists, and the dispatch
+    waits for that copy alone (`host_copy_wait`): the work queued in between (the experts' input projection, the shared
+    expert) runs while the host waits, so the GPU still has work queued when the host resumes."""
 
     # The expert input's rows: aligned groups, or each local expert's routes back to back.
     packed_rows = False
 
-    def __init__(
-        self, num_experts: int, top_k: int, token_group_alignment: int, group, async_counts: bool = False
-    ) -> None:
-        super().__init__(num_experts, top_k, token_group_alignment, group)
-        self.async_counts = async_counts
+    def __init__(self, num_experts: int, top_k: int, token_group_alignment: int, group) -> None:
+        super().__init__(num_experts, token_group_alignment)
+        self.top_k = top_k
+        self.group = group
 
-    def plan(self, selected_experts_indices: Tensor) -> FusedDispatchPlan | None:
-        if not self.async_counts:
-            return None
+    def plan(self, selected_experts_indices: Tensor) -> FusedDispatchPlan:
         *counts, host = self._counts(selected_experts_indices, self.packed_rows)
         return FusedDispatchPlan(*counts, host_copy_start(host))
 
     def dispatch_planned(
         self, plan: FusedDispatchPlan, x: Tensor, top_scores: Tensor, *, score_before_experts: bool
     ) -> tuple[Tensor, Tensor, FusedDispatchState]:
-        return self._dispatch(self._receive(x, top_scores, None, plan=plan), score_before_experts)
+        return self._dispatch(self._receive(x, top_scores, plan), score_before_experts)
 
     def dispatch(
         self,
@@ -125,7 +128,11 @@ class FusedPerRankTokenDispatcher(PerRankTorchTokenDispatcher):
         *,
         score_before_experts: bool,
     ) -> tuple[Tensor, Tensor, FusedDispatchState]:
-        return self._dispatch(self._receive(x, top_scores, selected_experts_indices), score_before_experts)
+        plan = self.plan(selected_experts_indices)
+        return self.dispatch_planned(plan, x, top_scores, score_before_experts=score_before_experts)
+
+    def host_aligned_rows_per_expert(self, state: FusedDispatchState) -> Tensor:
+        return state.host_aligned_rows_per_expert
 
     def _dispatch(
         self, received: "ReceivedTokens", score_before_experts: bool
@@ -163,47 +170,38 @@ class FusedPerRankTokenDispatcher(PerRankTorchTokenDispatcher):
             if packed:
                 rows_per_expert = routes_per_local_expert
             else:
-                rows_per_expert = ((routes_per_local_expert + alignment - 1) // alignment).clamp(min=1) * alignment
+                rows_per_expert = aligned_rows_per_expert(routes_per_local_expert, alignment)
             # One transfer: the split sizes and the expert input's rows per local expert.
             host = torch.cat((pairs, received[:, 0], rows_per_expert))
         return home_rows, travelling_routes, received, rows_per_expert, host
 
-    def _receive(
-        self,
-        x: Tensor,
-        top_scores: Tensor,
-        selected_experts_indices: Tensor | None,
-        *,
-        packed: bool = False,
-        plan: FusedDispatchPlan | None = None,
-    ) -> ReceivedTokens:
-        """Sends the tokens with their routing and lays out the received routes' expert-input rows: aligned groups or,
-        with ``packed``, each local expert's routes back to back. With ``plan`` (`plan`), the counts are the plan's."""
-        if plan is None:
-            home_rows, travelling_routes, received, rows_per_expert, host = self._counts(
-                selected_experts_indices, packed
-            )
-            host = host.cpu()
-        else:
-            home_rows, travelling_routes, received, rows_per_expert = (
-                plan.home_rows,
-                plan.travelling_routes,
-                plan.received,
-                plan.rows_per_expert,
-            )
-            host = host_copy_wait(plan.host)
-        ranks = self.group.size()
+    def _receive(self, x: Tensor, top_scores: Tensor, plan: FusedDispatchPlan) -> ReceivedTokens:
+        """Sends the tokens with their routing and lays out the received routes' expert-input rows, as `plan` counted
+        them."""
+        home_rows, travelling_routes, received, rows_per_expert = (
+            plan.home_rows,
+            plan.travelling_routes,
+            plan.received,
+            plan.rows_per_expert,
+        )
+        host = host_copy_wait(plan.host)
+        ranks, top_k = self.group.size(), self.top_k
         input_splits, output_splits, host_rows_per_expert = host[:ranks], host[ranks : 2 * ranks], host[2 * ranks :]
         num_received = int(output_splits.sum())
 
         home = SlotMap(home_rows, int(input_splits.sum()))
         tokens_send = scatter_slots(x, home)
-        scores_send = scatter_slots(top_scores, home)
         received_tokens = all_to_all_single(tokens_send, output_splits, input_splits, self.group, num_received)
-        received_scores = all_to_all_single(scores_send, output_splits, input_splits, self.group, num_received)
+        # The routing weights (fp32) and the routes (int32) travel in one all-to-all, differentiable in the weights.
+        scores_send = scatter_slots(top_scores.float(), home)
         with torch.no_grad():
-            routes_send = scatter_slots(travelling_routes.to(torch.int32), home)
-            received_routes = all_to_all_single(routes_send, output_splits, input_splits, self.group, num_received)
+            routes_send = scatter_slots(travelling_routes.to(torch.int32), home).view(torch.float32)
+        routing = all_to_all_single(
+            torch.cat((scores_send, routes_send), dim=1), output_splits, input_splits, self.group, num_received
+        )
+        received_scores = routing[:, :top_k].contiguous().to(top_scores.dtype)
+        with torch.no_grad():
+            received_routes = routing[:, top_k:].detach().contiguous().view(torch.int32)
             expert = self._expert_slots(received_routes, received, rows_per_expert, int(host_rows_per_expert.sum()))
         return ReceivedTokens(
             input_splits=input_splits,
@@ -276,7 +274,7 @@ class FusedLocalTokenDispatcher(TokenDispatcherBase[FusedLocalDispatchState]):
         num_experts, alignment = self.num_experts, self.token_group_alignment
         with torch.no_grad():
             routes_per_expert, route_ranks = _rank_by_key(selected_experts_indices.view(-1), num_experts)
-            aligned_counts = ((routes_per_expert + alignment - 1) // alignment).clamp(min=1) * alignment
+            aligned_counts = aligned_rows_per_expert(routes_per_expert, alignment)
             group_start = torch.cumsum(aligned_counts, dim=0) - aligned_counts
             rows = group_start[selected_experts_indices] + route_ranks.view_as(selected_experts_indices)
             offset = routes_per_expert.unsqueeze(1) + torch.arange(alignment, device=x.device)

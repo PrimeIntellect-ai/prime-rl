@@ -1,4 +1,4 @@
-"""Expert-parallel token dispatchers on CPU (gloo): one copy per rank (reference and fused) vs one copy per expert."""
+"""Expert-parallel token dispatchers on CPU (gloo): one copy per rank vs one copy per expert."""
 
 import os
 import tempfile
@@ -13,11 +13,7 @@ from prime_rl.configs.components.trainer.model import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDispatcher, FusedPerRankTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.ops import SlotMap, scatter_slots, sum_slots
-from prime_rl.trainer.distributed.token_dispatcher import (
-    LocalTokenDispatcher,
-    PerRankTorchTokenDispatcher,
-    TorchTokenDispatcher,
-)
+from prime_rl.trainer.distributed.token_dispatcher import LocalTokenDispatcher, TorchTokenDispatcher
 
 NUM_EXPERTS, TOP_K, DIM = 16, 3, 6
 
@@ -115,14 +111,9 @@ def _worker(rank: int, world_size: int, store_path: str, result_path: str) -> No
                 # Compiling takes most of the time: on two ranks, the compiled dispatch runs every routing (an empty
                 # rank, local experts only) once, and both scoring orders, with one alignment.
                 compile_too = world_size == 2 and alignment == 4 and (not score_before_experts or index == 0)
-                per_rank_dispatchers = (
-                    PerRankTorchTokenDispatcher(NUM_EXPERTS, TOP_K, alignment, group),
-                    FusedPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, alignment, group),
-                    FusedPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, alignment, group, async_counts=True),
-                )
-                for per_rank in per_rank_dispatchers:
-                    for compiled in (False, True) if compile_too else (False,):
-                        results.append((_run(per_rank, *args, compiled), expected))
+                per_rank = FusedPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, alignment, group)
+                for compiled in (False, True) if compile_too else (False,):
+                    results.append((_run(per_rank, *args, compiled), expected))
     torch.save(results, f"{result_path}.{rank}")
     dist.destroy_process_group()
 
@@ -165,31 +156,27 @@ def _checkpointed_dispatch_worker(
     dist.all_to_all_single = counting_all_to_all_single
     experts = _scaled_square_experts(rank * (NUM_EXPERTS // world_size))
     wrap = get_activation_checkpoint_wrapper(ActivationCheckpointConfig(mode="full"))
-    results = []
-    for async_counts in (False, True):
-        dispatcher = FusedPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, 4, dist.group.WORLD, async_counts=async_counts)
-        x, scores, selected = _routing(rank, 5 + 3 * rank, False)
-        block = wrap(_DispatchBlock(dispatcher, experts))
-        if compiled:  # the compiled backward is AOTAutograd's partition, which recomputes what the policy does not save
-            torch._dynamo.reset()
-            block = torch.compile(block, fullgraph=True, backend="aot_eager")
-        equal_split_all_to_alls = 0
-        block(x.requires_grad_(), scores, selected).sum().backward()
-        results.append(equal_split_all_to_alls)
-    torch.save(results, f"{result_path}.{rank}")
+    dispatcher = FusedPerRankTokenDispatcher(NUM_EXPERTS, TOP_K, 4, dist.group.WORLD)
+    x, scores, selected = _routing(rank, 5 + 3 * rank, False)
+    block = wrap(_DispatchBlock(dispatcher, experts))
+    if compiled:  # the compiled backward is AOTAutograd's partition, which recomputes what the policy does not save
+        torch._dynamo.reset()
+        block = torch.compile(block, fullgraph=True, backend="aot_eager")
+    block(x.requires_grad_(), scores, selected).sum().backward()
+    torch.save(equal_split_all_to_alls, f"{result_path}.{rank}")
     dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_checkpoint_recompute_does_not_replay_the_counts_exchange(compiled):
-    """Under full activation checkpointing, eager or compiled, the fused per-rank dispatch's counts all-to-all runs in
+    """Under full activation checkpointing, eager or compiled, the per-rank dispatch's counts all-to-all runs in
     the forward only."""
     world_size = 2
     with tempfile.TemporaryDirectory() as tmp:
         store_path, result_path = os.path.join(tmp, "store"), os.path.join(tmp, "result")
         mp.spawn(_checkpointed_dispatch_worker, args=(world_size, store_path, result_path, compiled), nprocs=world_size)
         for rank in range(world_size):
-            assert torch.load(f"{result_path}.{rank}") == [1, 1]
+            assert torch.load(f"{result_path}.{rank}") == 1
 
 
 @pytest.mark.gpu

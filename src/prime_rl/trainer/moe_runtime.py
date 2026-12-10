@@ -22,7 +22,6 @@ from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
     LocalTokenDispatcher,
     MXFP8TorchTokenDispatcher,
-    PerRankTorchTokenDispatcher,
     TorchTokenDispatcher,
 )
 from prime_rl.trainer.models.layers.expert_compute import (
@@ -162,8 +161,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         compute = selected_compute if moe in selected_moes else bf16_compute
         moe.experts.set_compute(compute)
         if ep_mesh is None:
-            fused_local = isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.fused
-            token_dispatcher = (FusedLocalTokenDispatcher if fused_local else LocalTokenDispatcher)(
+            per_rank = isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.token_copies == "per_rank"
+            token_dispatcher = (FusedLocalTokenDispatcher if per_rank else LocalTokenDispatcher)(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 token_group_alignment=compute.token_group_alignment,
@@ -177,18 +176,12 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                     group=ep_mesh.get_group(),
                 )
             else:
-                dispatcher_cls = TorchTokenDispatcher
-                options = {}
-                if dispatch.transport == "bf16" and dispatch.token_copies == "per_rank":
-                    dispatcher_cls = FusedPerRankTokenDispatcher if dispatch.fused else PerRankTorchTokenDispatcher
-                    if dispatch.fused:
-                        options["async_counts"] = dispatch.async_counts
-                token_dispatcher = dispatcher_cls(
+                per_rank = dispatch.token_copies == "per_rank"
+                token_dispatcher = (FusedPerRankTokenDispatcher if per_rank else TorchTokenDispatcher)(
                     num_experts=moe.experts.num_experts,
                     top_k=moe.router.top_k,
                     token_group_alignment=compute.token_group_alignment,
                     group=ep_mesh.get_group(),
-                    **options,
                 )
         elif isinstance(dispatch, DeepEPMoEDispatchConfig):
             from prime_rl.trainer.distributed.deepep import DeepEPTokenDispatcher
