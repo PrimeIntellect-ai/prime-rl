@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import iter_trainable_traces
+from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -413,13 +413,24 @@ class TrainSink(Reconfigurable):
             return
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
-        if survivors:
+        skipped_outcome: str | None = None
+        if survivors and env.algorithm.skip_solved_all_and_none:
+            if is_solved_all(survivors):
+                skipped_outcome = "solved all"
+            elif is_solved_none(survivors):
+                skipped_outcome = "solved none"
+        if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
-        if not survivors or not admitted:
+        if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])
-            self._record_group(group, failures, cancellation, env_name, admitted=admitted)
-            reason = "no trainable survivors" if not survivors else "rejected by curriculum"
+            self._record_group(group, failures, cancellation, env_name, admitted=admitted and skipped_outcome is None)
+            if not survivors:
+                reason = "no trainable survivors"
+            elif skipped_outcome is not None:
+                reason = skipped_outcome
+            else:
+                reason = "rejected by curriculum"
             self._record_zero_output(group, survivors, n_owed, reason=reason)
             get_logger().debug(
                 f"Dropped group | env={env_name} task_idx={task_idx} | "

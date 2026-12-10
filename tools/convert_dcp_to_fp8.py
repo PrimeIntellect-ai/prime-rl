@@ -14,6 +14,7 @@ from convert_dcp_to_bf16 import (
     write_weights,
 )
 
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.utils.logger import get_logger, setup_logger
 
 
@@ -31,6 +32,8 @@ def convert(
     if block_size <= 0:
         raise ValueError("block_size must be positive")
     checkpoint = open_checkpoint(ckpt_dir)
+    if isinstance(checkpoint.model, DeepseekV41ForCausalLM):
+        raise ValueError("FP8 export is not supported for DeepSeek-V4.1; use convert_dcp_to_bf16.py with --source")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
     modules_to_not_convert: list[str] = []
 
@@ -42,7 +45,7 @@ def convert(
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
         logger.info(f"Saving model assets to {staging_dir}")
-        save_model_assets(checkpoint.model, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
+        save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
         logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU and quantizing on {device}")
         weight_map = write_weights(checkpoint, staging_dir, workers, transform=quantize)
         num_scales = sum(name.endswith("_scale_inv") for name in weight_map)

@@ -5,11 +5,16 @@ from __future__ import annotations
 import random
 import uuid
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
+from prime_rl.configs.components.orchestrator.curriculum import (
+    CurriculumConfig,
+    DifficultyPoolSamplerConfig,
+    StandardSamplerConfig,
+)
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
@@ -41,7 +46,18 @@ class TrainSource(Reconfigurable):
             if env.tasks is None:
                 raise RuntimeError(f"env {env.name} not started")
             tasks = env.tasks if env.num_tasks is None else list(env.tasks)
-            self.curricula[env.name] = Curriculum(env.config.curriculum, tasks)
+            curriculum_config = env.config.curriculum
+            if curriculum_config is None or curriculum_config.sampler is None:
+                use_pool = isinstance(tasks, Sequence) and getattr(
+                    getattr(env, "algorithm", None), "skip_solved_all_and_none", True
+                )
+                default_sampler = DifficultyPoolSamplerConfig() if use_pool else StandardSamplerConfig()
+                curriculum_config = (
+                    CurriculumConfig(sampler=default_sampler)
+                    if curriculum_config is None
+                    else curriculum_config.model_copy(update={"sampler": default_sampler})
+                )
+            self.curricula[env.name] = Curriculum(curriculum_config, tasks)
 
         self.streaming = {env.name for env in self.envs if env.num_tasks is None}
         self.env_names = [env.name for env in self.envs]
