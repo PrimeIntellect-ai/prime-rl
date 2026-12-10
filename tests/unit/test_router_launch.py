@@ -183,3 +183,35 @@ def test_vllm_router_exits_143_on_sigterm_and_1_on_clean_exit(monkeypatch):
     rc = run_vllm_router(cfg)
     t.join()
     assert rc == 128 + signal.SIGTERM
+
+
+def test_engine_exits_nonzero_when_server_returns(monkeypatch):
+    import sys
+    import types
+
+    from prime_rl.components import engine as engine_module
+    from prime_rl.configs.components.engine import EngineConfig
+
+    monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
+    monkeypatch.setitem(
+        sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=lambda config: None)
+    )
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 1
+
+    def exit_zero(_config):
+        sys.exit(0)
+
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=exit_zero))
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 1
+
+    def exit_two(_config):
+        sys.exit(2)
+
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=exit_two))
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 2

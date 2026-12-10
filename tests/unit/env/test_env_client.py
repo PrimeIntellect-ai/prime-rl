@@ -61,6 +61,7 @@ async def fake_server() -> AsyncIterator[tuple[zmq.asyncio.Socket, EnvClient]]:
     ctx = zmq.asyncio.Context()
     router = ctx.socket(zmq.ROUTER)
     router.setsockopt(zmq.LINGER, 0)
+    router.setsockopt(zmq.SNDHWM, 0)
     port = router.bind_to_random_port("tcp://127.0.0.1")
     client = EnvClient(f"tcp://127.0.0.1:{port}")
     try:
