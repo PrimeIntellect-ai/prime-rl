@@ -139,7 +139,9 @@ class GRPOAlgorithm(Algorithm):
                 if not any((trace.metrics.get(name) or 0.0) > 0 for name in length_penalty.unfinished_metrics)
             ]
             spans = [trace.span for trace in complete or finished]
-            median = statistics.median(spans) if spans else None
+            # A trace scored without its span (a head kept from before spans were recorded) leaves the group uncharged.
+            known = all(trace.span > 0 for trace in traces)
+            median = statistics.median(spans) if spans and known else None
             cost = torch.tensor(
                 [length_penalty.weight * (trace.span / median - 1) if median else 0.0 for trace in traces],
                 dtype=torch.float64,
