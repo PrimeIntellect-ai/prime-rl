@@ -319,10 +319,10 @@ def store_as_bytes(trainer_dir: Path, fqn: str, value: object) -> None:
     """Rewrite the checkpoint in ``trainer_dir`` so that it stores ``value`` at ``fqn`` as bytes."""
     buffer = io.BytesIO()
     torch.save(value, buffer)
-    (trainer_dir / "forged.distcp").write_bytes(buffer.getvalue())
+    (trainer_dir / "__0_99.distcp").write_bytes(buffer.getvalue())
     metadata = pickle.loads((trainer_dir / ".metadata").read_bytes())
     metadata.state_dict_metadata[fqn] = BytesStorageMetadata()
-    metadata.storage_data[MetadataIndex(fqn)] = _StorageInfo("forged.distcp", 0, len(buffer.getvalue()))
+    metadata.storage_data[MetadataIndex(fqn)] = _StorageInfo("__0_99.distcp", 0, len(buffer.getvalue()))
     (trainer_dir / ".metadata").write_bytes(pickle.dumps(metadata))
 
 
@@ -374,3 +374,20 @@ def test_load_refuses_a_tensor_stored_as_bytes(tmp_path: Path, saved_step: Path,
         load(how, saved_step, make_manager(tmp_path / "run", TrainerCheckpointConfig()))
 
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("how", LOADS)
+def test_load_refuses_a_storage_file_outside_the_checkpoint(tmp_path: Path, saved_step: Path, how: str) -> None:
+    trainer_dir = saved_step / "trainer"
+    metadata = pickle.loads((trainer_dir / ".metadata").read_bytes())
+    index, info = next(
+        (index, info) for index, info in metadata.storage_data.items() if index.fqn == "app.model.weight"
+    )
+    outside = f"../../step_2/trainer/{info.relative_path}"
+    (trainer_dir / outside).parent.mkdir(parents=True)
+    (trainer_dir / outside).write_bytes((trainer_dir / info.relative_path).read_bytes())
+    metadata.storage_data[index] = _StorageInfo(outside, info.offset, info.length)
+    (trainer_dir / ".metadata").write_bytes(pickle.dumps(metadata))
+
+    with pytest.raises(BaseException, match="as a storage file, which is not a shard file name"):
+        load(how, saved_step, make_manager(tmp_path / "run", TrainerCheckpointConfig()))
