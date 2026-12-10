@@ -180,9 +180,7 @@ def test_sample_server_crash_exits_1_not_143(tmp_path: Path) -> None:
     try:
         children = psutil.Process(pool.pid).children(recursive=True)
         (sample_server,) = [
-            child
-            for child in children
-            if "SampleServer" in " ".join(child.cmdline()) or "SampleServer" in child.name()
+            child for child in children if "SampleServer" in " ".join(child.cmdline()) or "SampleServer" in child.name()
         ]
         sample_server.send_signal(signal.SIGKILL)
         assert pool.wait(timeout=30) == 1
