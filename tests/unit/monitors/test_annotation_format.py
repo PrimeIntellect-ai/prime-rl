@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import orjson
 
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.dashboard.server import trace_updates
@@ -15,6 +14,7 @@ from prime_rl.monitors.file.monitor import FileMonitor
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path
 from prime_rl.monitors.file.traces.chunks import ChunkedJsonl
 from prime_rl.monitors.file.traces.update import make_update, update_index_row
+from prime_rl.utils.json_codec import encode_line
 
 
 def _stream_values(update: dict, field: str) -> np.ndarray:
@@ -28,8 +28,8 @@ def _write_records(stream: Path, records: list[dict[str, Any]]) -> None:
     jsonl = ChunkedJsonl(stream, 1 << 30, False)
     with open(get_index_path(stream), "ab") as index:
         for record in records:
-            chunk, offset = jsonl.append(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
-            index.write(orjson.dumps(update_index_row(record, chunk, offset), option=orjson.OPT_APPEND_NEWLINE))
+            chunk, offset = jsonl.append(encode_line(record))
+            index.write(encode_line(update_index_row(record, chunk, offset)))
         jsonl.flush()
 
 

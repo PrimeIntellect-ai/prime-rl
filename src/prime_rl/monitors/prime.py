@@ -399,4 +399,5 @@ class _TraceRun:
 
 def _field(key: str, value: msgspec.Raw) -> Any:
     """A record field as the SDK reads it: the run decoded, anything else as its JSON."""
-    return orjson.loads(bytes(value)) if key == "run" else orjson.Fragment(bytes(value))
+    # prime-traces encodes this mapping with orjson, which only accepts its own Fragment as raw JSON
+    return msgspec.json.decode(value) if key == "run" else orjson.Fragment(bytes(value))

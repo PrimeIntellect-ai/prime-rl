@@ -6,7 +6,6 @@ the same ones in the episode stream, the live traces and the orchestrator's anno
 
 import asyncio
 
-import orjson
 import pytest
 
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
@@ -16,6 +15,7 @@ from prime_rl.monitors.file.traces import get_annotations_dir, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_path
 from prime_rl.monitors.file.traces.live import get_live_dir, get_pending_dir
 from prime_rl.orchestrator.annotations import stamp_batch
+from prime_rl.utils.json_codec import decode
 from tests.unit.orchestrator.test_episode_records import _over_the_wire
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
 
@@ -50,7 +50,7 @@ def _live_events(group: str) -> tuple[str, list[dict]]:
 
 def _stream_records(tmp_path) -> list[dict]:
     path = chunk_path(get_trace_stream(tmp_path), 0)
-    return [orjson.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    return [decode(line) for line in path.read_bytes().splitlines()] if path.exists() else []
 
 
 def _group_pair(fraction: float) -> tuple[str, str]:
@@ -96,7 +96,7 @@ def test_annotations_follow_the_written_traces(tmp_path):
     asyncio.run(monitor.log_annotations(stamp_batch(episodes, step=1)))
 
     stream = chunk_path(get_annotations_dir(tmp_path) / "unknown", 0)
-    annotated = [orjson.loads(line)["trace_id"] for line in stream.read_bytes().splitlines()]
+    annotated = [decode(line)["trace_id"] for line in stream.read_bytes().splitlines()]
     assert annotated == [episodes[0].traces[0].id]
 
 

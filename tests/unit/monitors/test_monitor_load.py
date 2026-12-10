@@ -12,7 +12,6 @@ import threading
 import time
 
 import numpy as np
-import orjson
 import pytest
 import verifiers.v1 as vf
 import wandb
@@ -33,6 +32,7 @@ from prime_rl.monitors.file.traces.chunks import chunk_numbers, open_chunk
 from prime_rl.monitors.prime import PrimeMonitor
 from prime_rl.monitors.wandb import WandbMonitor
 from prime_rl.orchestrator.gc import GarbageCollector
+from prime_rl.utils.json_codec import decode
 from prime_rl.utils.pathing import get_file_monitor_dir
 
 TOKENS_PER_MESSAGE = 500
@@ -247,7 +247,7 @@ async def _file(tmp_path, monkeypatch):
             with open_chunk(stream, number) as chunk:
                 episodes += sum(1 for _ in chunk)
         rows = (get_file_monitor_dir(tmp_path) / "metrics.jsonl").read_bytes().splitlines()
-        return episodes, [orjson.loads(row)["step"] for row in rows]
+        return episodes, [decode(row)["step"] for row in rows]
 
     return monitor, delivered
 

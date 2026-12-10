@@ -23,7 +23,6 @@ from itertools import groupby
 from pathlib import Path
 
 import numpy as np
-import orjson
 
 from prime_rl.configs.base import default_output_dir
 from prime_rl.entrypoints.dashboard import DAEMON_FILE, DIRS_FILE, STATE_DIR, register_dirs, registry_lock
@@ -32,6 +31,7 @@ from prime_rl.monitors.file.traces.chunks import open_chunk
 from prime_rl.monitors.file.traces.index import summarize_episode
 from prime_rl.monitors.file.traces.live import LiveFolds, live_etag, live_path, live_rows, stage
 from prime_rl.monitors.file.traces.update import STREAM_FIELDS, branch_node_paths, fold_trace_updates
+from prime_rl.utils.json_codec import decode, encode
 from prime_rl.utils.pathing import get_eval_plan_path, get_file_monitor_dir, get_platform_run_path
 from prime_rl.utils.process import set_proc_title
 
@@ -109,7 +109,7 @@ def registered_dirs() -> list[Path]:
         return []
     if mtime != _dirs_file_state[0]:
         try:
-            dirs = [Path(d) for d in orjson.loads(DIRS_FILE.read_bytes())]
+            dirs = [Path(d) for d in decode(DIRS_FILE.read_bytes())]
         except (OSError, ValueError):
             dirs = []
         _dirs_file_state = (mtime, dirs)
@@ -177,7 +177,7 @@ def read_json(path: Path) -> dict:
         if cached and cached[0] == key:
             return cached[1]
     try:
-        data = orjson.loads(path.read_bytes())
+        data = decode(path.read_bytes())
     except (OSError, ValueError):
         data = {}
     with _lock:
@@ -309,8 +309,8 @@ def run_meta(run_dir: Path) -> dict:
         # first-row time from the previous run makes the duration absurd
         with metrics_path.open("rb") as f:
             try:
-                started = orjson.loads(f.readline()).get("time")
-            except orjson.JSONDecodeError:
+                started = decode(f.readline()).get("time")
+            except ValueError:
                 started = None
     # Liveness reads every artifact the processes touch: an eval ships its metrics at
     # epoch end and its first episode can take minutes, but its log ticks every few
@@ -334,9 +334,9 @@ def run_meta(run_dir: Path) -> dict:
     # only a clean exit does: the stream's live chunk is sealed and nothing plain is left.
     finished = run_type == "eval" and stream is not None and stream.is_dir() and not any(stream.glob("*.jsonl"))
     plan_path = get_eval_plan_path(run_dir)
-    eval_plan = orjson.loads(plan_path.read_bytes()) if plan_path.is_file() else {}
+    eval_plan = decode(plan_path.read_bytes()) if plan_path.is_file() else {}
     platform_path = get_platform_run_path(run_dir)
-    platform = orjson.loads(platform_path.read_bytes()) if platform_path.is_file() else None
+    platform = decode(platform_path.read_bytes()) if platform_path.is_file() else None
     return {
         "name": run_dir.name,
         "type": run_type,
@@ -494,7 +494,7 @@ def read_config(run: str, file: str, attempt: str = "latest") -> dict:
         base = resolved_config_dir(run_dir, attempt)
         names = sorted((str(p.relative_to(base).with_suffix("")) for p in base.rglob("*.json")), key=config_rank)
         doc = {name: read_json(base / f"{name}.json") for name in names}
-        return {"file": file, "content": orjson.dumps(doc).decode()}
+        return {"file": file, "content": encode(doc).decode()}
     configs_dir, _ = config_attempt_dir(run_dir, attempt)
     path = safe_child(configs_dir, file, suffix=".txt" if file == "command.txt" else ".toml")
     return {"file": file, "content": path.read_text()}
@@ -570,8 +570,8 @@ def read_metrics(run: str, offset: int = 0) -> dict:
     consumed = data.rfind(b"\n") + 1  # leave a partially-written last line for the next poll
     for line in data[:consumed].splitlines():
         try:
-            rows.append(orjson.loads(line))
-        except orjson.JSONDecodeError:
+            rows.append(decode(line))
+        except ValueError:
             continue
     return {"rows": rows, "offset": offset + consumed, "size": size}
 
@@ -692,8 +692,8 @@ def episode_summaries(path: Path) -> list[dict]:
         for line_no in range(cached_count, len(offsets)):
             raw = f.readline()
             try:
-                summaries.append(summarize_episode(line_no + 1, orjson.loads(raw)))
-            except orjson.JSONDecodeError:
+                summaries.append(summarize_episode(line_no + 1, decode(raw)))
+            except ValueError:
                 summaries.append({"line": line_no + 1, "id": None, "error": "unparseable"})
     with _lock:
         _lru_put(_summaries_cache, path, (len(offsets), summaries))
@@ -725,8 +725,8 @@ def chunked_summaries(stream: Path) -> list[dict]:
             for row in chunk_rows:
                 f.seek(row.get("offset", 0))
                 try:
-                    summaries.append(summarize_episode(row["line"], orjson.loads(f.readline())))
-                except orjson.JSONDecodeError:
+                    summaries.append(summarize_episode(row["line"], decode(f.readline())))
+                except ValueError:
                     summaries.append({"line": row["line"], "id": None, "error": "unparseable"})
     with _lock:
         _lru_put(_summaries_cache, stream, (len(rows), summaries))
@@ -793,7 +793,7 @@ def write_sidecar(path: Path, summaries: list[dict]) -> None:
     }
     target = sidecar_path(path)
     tmp = target.with_suffix(".tmp")
-    tmp.write_bytes(orjson.dumps(payload))
+    tmp.write_bytes(encode(payload))
     tmp.replace(target)
 
 
@@ -890,7 +890,7 @@ def resolve_stream_refs(stream: Path, update: dict) -> None:
                 branch[field] = None
                 continue
             values = np.frombuffer(data, dtype=np.float32)
-            branch[field] = orjson.loads(orjson.dumps(values, option=orjson.OPT_SERIALIZE_NUMPY))
+            branch[field] = decode(encode(values))
 
 
 def trace_updates(run_dir: Path, trace_id: str) -> list[dict]:
@@ -901,10 +901,10 @@ def trace_updates(run_dir: Path, trace_id: str) -> list[dict]:
         try:
             with open_chunk(stream, chunk) as f:
                 f.seek(offset)
-                update = orjson.loads(f.readline())
+                update = decode(f.readline())
             resolve_stream_refs(stream, update)
             updates.append(update)
-        except (OSError, orjson.JSONDecodeError):
+        except (OSError, ValueError):
             continue
     return updates
 
@@ -1495,8 +1495,8 @@ def index_rows(path: Path) -> list[dict] | None:
             if not raw.endswith(b"\n"):
                 break  # a torn tail line: the writer is mid-append
             try:
-                rows.append(orjson.loads(raw))
-            except orjson.JSONDecodeError:
+                rows.append(decode(raw))
+            except ValueError:
                 break
             read_from += len(raw)
     with _lock:
@@ -1910,8 +1910,8 @@ def read_episode_at(path: Path, line: int, at: tuple[int, int] | None = None) ->
     with f:
         f.seek(offset)
         try:
-            return orjson.loads(f.readline())
-        except orjson.JSONDecodeError as error:
+            return decode(f.readline())
+        except ValueError as error:
             # a record torn by a crash, or the stream's last line caught mid-append
             raise HTTPException(422, f"episode {line} is unparseable") from error
 
@@ -2096,7 +2096,7 @@ def validate_view_command(cmd: dict) -> dict:
 
 
 def _view_event(cmd: dict) -> str:
-    return f"data: {orjson.dumps(cmd).decode()}\n\n"
+    return f"data: {encode(cmd).decode()}\n\n"
 
 
 @app.post("/api/view")
@@ -2225,7 +2225,7 @@ def claim_daemon(url: str) -> bool:
             except OSError:
                 pass  # stale file from a dead daemon
         tmp = DAEMON_FILE.with_suffix(".tmp")
-        tmp.write_bytes(orjson.dumps({"pid": os.getpid(), "url": url, "started": time.time()}))
+        tmp.write_bytes(encode({"pid": os.getpid(), "url": url, "started": time.time()}))
         tmp.replace(DAEMON_FILE)
         return True
 

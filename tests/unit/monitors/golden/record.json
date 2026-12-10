@@ -1,0 +1,16 @@
+{
+  "info": {
+    "reward": 0.1,
+    "small": 1e-7,
+    "big": 9223372036854775807,
+    "negative": -1.5,
+    "nan": null,
+    "text": "é😀 \"quoted\" </script>\n ",
+    "nested": {
+      "empty": {},
+      "list": [],
+      "none": null,
+      "flag": true
+    }
+  }
+}

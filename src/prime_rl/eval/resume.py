@@ -16,12 +16,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
-import orjson
 import verifiers.v1 as vf
 
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_numbers, open_chunk
+from prime_rl.utils.json_codec import decode, encode_indented
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import get_file_monitor_dir
 
@@ -34,7 +34,7 @@ measured with."""
 def stamp_config(run_dir: Path, config: dict) -> None:
     directory = get_file_monitor_dir(run_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / CONFIG_NAME).write_bytes(orjson.dumps(config, option=orjson.OPT_INDENT_2))
+    (directory / CONFIG_NAME).write_bytes(encode_indented(config))
 
 
 def read_records(stream: Path) -> Iterator[dict]:
@@ -44,8 +44,8 @@ def read_records(stream: Path) -> Iterator[dict]:
         with open_chunk(stream, number) as chunk:
             for line in chunk:
                 try:
-                    yield orjson.loads(line)
-                except orjson.JSONDecodeError:
+                    yield decode(line)
+                except ValueError:
                     return
 
 
@@ -82,7 +82,7 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[vf.WireEpisode]:
                     "Set --resume.skip-checks to reuse episodes without a saved config."
                 )
             # Snapshots are resolved configs: re-validating would fill missing fields with new defaults.
-            previous = orjson.loads(saved_path.read_bytes())
+            previous = decode(saved_path.read_bytes())
             previous.pop("resume", None)
             changed = sorted(
                 key
