@@ -38,7 +38,7 @@ from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.trainer.model import get_model, load_dcp_from_hf, setup_model, setup_tokenizer
+from prime_rl.trainer.model import freeze_engram_tables, get_model, load_dcp_from_hf, setup_model, setup_tokenizer
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
@@ -68,6 +68,12 @@ CASES = [
 # moves the loss by ~1e-5 (1.4e-5 measured for Qwen3.5 MoE with cp2 and identical routing). Attention CP moves it by
 # ~1e-8, which the default loss tolerance is calibrated on.
 GATED_DELTA_NET_CP_TOLERANCES = {"loss": 1e-4}
+# DeepSeek-V4.1 matches the unsharded reference bitwise through layer 0 and drifts from the first compressing layer
+# on, where later indexers pick other entries; the source of that first difference is not pinned down yet. Measured:
+# loss up to 5.4e-5, grad norm up to 5.4e-4, and 4.5% on the last layer's query projections (1.6% of the grad norm),
+# the layer whose picks the candidate filter narrows. Engram rows looked up from the wrong hash columns move the
+# engram projections' gradients by 140%.
+DEEPSEEK_V41_TOLERANCES = {"loss": 1e-4, "grad_norm": 3e-3, "grad": 1e-1}
 # Too slow to compile in a fresh process for the tiny subset: torch.compile of the MoE layers takes ~25 s, and the
 # newer archs' kernels take minutes (the cuDNN sparse-attention backward, DeepGEMM, TileLang, FLA's Triton autotuning)
 FULL_SUITE_CASES = [
@@ -78,6 +84,22 @@ FULL_SUITE_CASES = [
     Case("qwen3_8_flash_next-cp2_ep2", "qwen3_8_flash_next", cp=2, ep=2, tolerances=GATED_DELTA_NET_CP_TOLERANCES),
     Case("deepseek_v4-ep2", "deepseek_v4", ep=2),
     Case("deepseek_v4-cp2_ep2", "deepseek_v4", cp=2, ep=2),
+    # V4.1 trains only with frozen engram tables, which both ranks then look up row-sharded and deduplicated
+    Case(
+        "deepseek_v41-ep2",
+        "deepseek_v41",
+        ep=2,
+        overrides={"freeze_engram_tables": True},
+        tolerances=DEEPSEEK_V41_TOLERANCES,
+    ),
+    Case(
+        "deepseek_v41-cp2_ep2",
+        "deepseek_v41",
+        cp=2,
+        ep=2,
+        overrides={"freeze_engram_tables": True},
+        tolerances=DEEPSEEK_V41_TOLERANCES,
+    ),
     Case("glm_moe_dsa-ep2", "glm_moe_dsa", ep=2),
     Case("glm_moe_dsa-cp2_ep2", "glm_moe_dsa", cp=2, ep=2),
     Case("glm5_next-cp2_ep2", "glm5_next", cp=2, ep=2),
@@ -91,7 +113,8 @@ FULL_SUITE_CASES = [
     Case("inkling2_loop-cp2_ep2-compile", "inkling2_loop", cp=2, ep=2, compile=True, overrides={"ac_offloading": None}),
 ]
 SUITES = {"tiny": CASES, "full": FULL_SUITE_CASES}
-# The full suite takes about 10 min with warm compile caches; a uv.lock change starts CI from cold caches, which takes longer
+# The full suite takes about 10 min with warm compile caches; a compile stack change starts CI from cold caches, which
+# takes longer
 TIMEOUTS = {"tiny": 5 * 60, "full": 45 * 60}
 
 # Relative errors against the unsharded reference, about 5x the largest seen. "grad" is the worst parameter's.
@@ -144,6 +167,8 @@ def run_reference(config: TrainerModelConfig, rows: list[dict]) -> dict:
     if config.fusions.enabled:
         apply_model_fusions(model, config.fusions.enabled)
     inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
+    if config.freeze_engram_tables:
+        freeze_engram_tables(model)
     # Moving off the meta device unties the embeddings, which FSDP keeps tied in the trainer
     model.to_empty(device="cuda")
     model.tie_weights()

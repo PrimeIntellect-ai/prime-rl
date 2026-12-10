@@ -24,3 +24,7 @@ enable_prefix_caching = true
 [inference.vllm.limit_mm_per_prompt]
 image = 0
 video = 0
+
+[ckpt]
+interval = 10
+keep_last = 3

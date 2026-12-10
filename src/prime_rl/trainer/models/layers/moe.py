@@ -112,8 +112,9 @@ class GroupedExperts(nn.Module):
         return self.compute.token_group_alignment
 
     def forward(self, x: torch.Tensor, *routing: torch.Tensor) -> torch.Tensor:
-        """``routing`` is ``num_tokens_per_expert`` for dispatched tokens grouped by expert, or
-        ``top_scores, selected_experts_indices`` for undispatched tokens when the compute fuses dispatch."""
+        """``routing`` is ``num_tokens_per_expert`` for dispatched tokens grouped by expert, optionally followed by the
+        same counts on the host, or ``top_scores, selected_experts_indices`` for undispatched tokens when the compute
+        fuses dispatch."""
         return self.compute(self, x, *routing)
 
     def init_weights(self, init_std: float):

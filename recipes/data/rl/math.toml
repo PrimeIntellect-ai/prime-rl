@@ -32,3 +32,7 @@ name = "aime2025"
 env.taskset.id = "aime25"
 env.agent.harness.id = "null"
 group_size = 8
+
+[ckpt]
+interval = 10
+keep_last = 3

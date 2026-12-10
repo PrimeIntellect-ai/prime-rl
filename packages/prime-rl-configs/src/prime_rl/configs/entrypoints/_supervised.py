@@ -31,6 +31,7 @@ from prime_rl.configs.components.modelexpress_server import ModelExpressServerCo
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
 from prime_rl.configs.entrypoints.inference import ServingSection
 from prime_rl.utils.config import find_package_resource
 
@@ -145,10 +146,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         inference = self.inference.model_copy(deep=True)
         # A scratch init reaches the server with the trainer's startup broadcast.
         setup_dummy_load(inference, self.model.init.type == "scratch")
-        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
-        if self.model.lora is not None:
+        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter, unless it is merged
+        lora = self.model.lora
+        if lora is not None and not lora.merge_for_inference:
             inference.vllm.enable_lora = True
-            set_max_lora_rank(inference.vllm, self.model.lora.rank)
+            set_max_lora_rank(inference.vllm, lora.rank)
         inference = copy_validated(inference)
         if self.deployment.type == "multi_node":
             inference.fit_engines()
@@ -270,7 +272,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        if self.model.lora is not None and self.inference is None:
+        lora = self.model.lora
+        sends_adapter = lora is not None and not lora.merge_for_inference
+        if sends_adapter and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
@@ -278,15 +282,17 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         if self.weight_broadcast is None:
-            if self.model.lora is not None or self.inference is None:
+            if sends_adapter or self.inference is None:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and self.model.lora is not None:
+        if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
-                "Set weight_broadcast.type = 'filesystem'."
+                "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
             )
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,

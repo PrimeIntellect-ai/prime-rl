@@ -17,3 +17,7 @@ seq_len = 262144
 name = "nemotron-3.5"
 
 [slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

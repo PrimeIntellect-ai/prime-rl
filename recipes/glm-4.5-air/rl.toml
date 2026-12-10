@@ -19,3 +19,7 @@ thinking_retention = "all"
 
 [inference.vllm]
 max_model_len = 131072
+
+[ckpt]
+interval = 10
+keep_last = 3

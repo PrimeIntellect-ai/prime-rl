@@ -72,6 +72,8 @@ class PreTrainedModelPrimeRL(nn.Module):
 
     cp_context: CPContext = CPContext()
     supports_tied_word_embeddings: ClassVar[bool] = False
+    # Whether the model's n-gram tables must be frozen (`model.freeze_engram_tables`) to train.
+    requires_frozen_engram_tables: ClassVar[bool] = False
 
     def __init__(self, config) -> None:
         super().__init__()
@@ -205,12 +207,6 @@ class PreTrainedModelPrimeRL(nn.Module):
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
         return apply_prime_to_hf(state_dict, self.conversion_chain(self.config))
-
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Convert a HuggingFace state dict to PrimeRL format in-place."""
-        from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
-
-        return apply_hf_to_prime(state_dict, self.conversion_chain(self.config))
 
     def convert_layer_to_hf(self, state_dict: dict[str, Tensor], layer_idx: int) -> dict[str, Tensor]:
         """Convert one layer from PrimeRL to HuggingFace format in-place."""

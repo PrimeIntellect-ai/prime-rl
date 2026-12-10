@@ -1,6 +1,7 @@
 max_steps = 10
 
 [ckpt]
+async_save = true
 
 [resume]
 step = 5

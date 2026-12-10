@@ -1,27 +1,9 @@
-from pydantic import Field
-
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig
 
 
-class RemoteCheckpointConfig(BaseConfig):
-    """Object store that the trainer mirrors its checkpoints to."""
-
-    dir: str
-    """Object store URL checkpoints are mirrored to, e.g. ``s3://bucket/run/checkpoints`` (credentials and endpoint from the ``AWS_*`` environment)."""
-
-    keep_last: int | None = Field(None, ge=1)
-    """Keep at most this many recent step checkpoints in the remote. If None, never clean old remote checkpoints based on recency."""
-
-    keep_interval: int | None = Field(None, ge=1)
-    """Keep remote checkpoints at every N steps permanently. If None, no interval-based keeping."""
-
-
 class TrainerCheckpointSection(BaseConfig):
-    """The checkpoint settings that only the trainer reads: how it saves, mirrors and loads its state."""
-
-    remote: RemoteCheckpointConfig | None = None
-    """Mirror checkpoints to an object store. A sync process per node uploads each step once it is on disk, with ``.metadata`` last; ``keep_last``/``keep_interval`` apply to the disk and ``remote.keep_last``/``remote.keep_interval`` to the remote. Resume pulls a step that is not complete on disk while the trainer starts up."""
+    """The checkpoint settings that only the trainer reads: how it saves and loads its state."""
 
     skip_dataloader: bool = False
     """Skip loading the dataloader from checkpoint."""
@@ -40,3 +22,6 @@ class TrainerCheckpointSection(BaseConfig):
 
 class TrainerCheckpointConfig(TrainerCheckpointSection, BaseCheckpointConfig):
     """Trainer checkpoints: the model, optimizer, scheduler and dataloader state of a step."""
+
+
+__all__ = ["TrainerCheckpointConfig", "TrainerCheckpointSection"]

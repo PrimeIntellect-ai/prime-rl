@@ -14,6 +14,7 @@ def apply_shared_vllm_patches():
     """
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
+    from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
 
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
@@ -24,7 +25,9 @@ def apply_shared_vllm_patches():
     monkey_patch_aux_output_pd_backport()
     monkey_patch_routed_experts_with_pd_connectors()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
-    monkey_patch_routed_experts_cut_loaded_prefix_hits()
+    if not routes_in_kv_enabled():
+        # Routes in the KV cache cap prefix hits at the emit start under a KV connector instead.
+        monkey_patch_routed_experts_cut_loaded_prefix_hits()
     monkey_patch_routed_experts_layer_visits()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     monkey_patch_strip_routed_experts_from_chat()
@@ -37,6 +40,9 @@ def apply_shared_vllm_patches():
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
     monkey_patch_aux_output_store()
+    if routes_in_kv_enabled():
+        # Replaces vLLM's routed-experts connectors, which the patches above modify.
+        monkey_patch_routed_experts_in_kv_cache()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()

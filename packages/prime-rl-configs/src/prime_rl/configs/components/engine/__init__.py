@@ -57,6 +57,9 @@ class EngineSection(BaseConfig):
     sampling_support_capacity: int = Field(16 * 2**20, ge=1)
     """Entries (8 bytes each) in the per-step device buffer that holds captured sampling supports: the kept ids of every replayed request in one sampling step, plus sampler rows. Requests whose supports do not fit fail with an explicit error instead of being truncated; the server logs the maximum per-step total every minute."""
 
+    routed_experts_in_kv_cache: bool = False
+    """When routed experts are returned (``vllm.enable_return_routed_experts``, which ``trainer.enable_router_replay`` turns on), keep them in a GPU table indexed by KV-cache slot, written by the MoE layers inside the CUDA graphs, and gather each request's rows once when it finishes, instead of vLLM's per-step capture, host copy and block store. This removes most of the per-step host cost of returning routed experts. Requests with stop strings stream their rows, one step behind their tokens. The table takes ``num_moe_layers * experts_per_token`` bytes per KV-cache token (258 B for DeepSeek-V4-Flash, about 6% of its KV cache). With vLLM's extensible KV cache it comes out of ``gpu_memory_utilization`` (raise it by as much to keep the KV cache size); otherwise it is allocated on top of it. The engine logs the table's size at startup. Under P/D, prefill and decode each return the rows of the tokens they compute; with a KV connector, prefix-cache and loaded hits stop at the request's ``routed_experts_prompt_start``. Requires at most 256 experts and no pipeline or context parallelism or micro-batching, and refuses models whose prefix-cache hits can end inside a KV-cache block (Mamba 'align' hybrids)."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 
@@ -74,6 +77,15 @@ class EngineSection(BaseConfig):
             if self.vllm.enable_prefix_caching is None:
                 self.vllm.enable_prefix_caching = True
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_swa_bounded_replay(self):
+        if (self.vllm.model_extra or {}).get("swa_bounded_replay"):
+            raise ValueError(
+                "vllm.swa_bounded_replay is not supported: it gives the first tokens of each request's last sliding "
+                "window approximate states the trainer never computes."
+            )
         return self
 
     @model_validator(mode="after")
@@ -252,6 +264,11 @@ class EngineConfig(EngineSection, ComponentConfig):
         # cache-discount billing counters parse them off /inference/v1/generate.
         if "enable_prompt_tokens_details" not in extra_fields:
             namespace.enable_prompt_tokens_details = True
+
+        # vLLM's SWA bounded replay (DeepSeek-V4.1) prefills later layers on each request's last
+        # window only, so the first tokens of that window get approximate states the trainer
+        # never computes. Always compute every window exactly.
+        namespace.swa_bounded_replay = False
 
         # The orchestrator generates through /inference/v1/generate, a scale-out
         # endpoint that vLLM registers only with `--enable-scale-out`.
