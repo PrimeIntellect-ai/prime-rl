@@ -93,7 +93,8 @@ def _gemm(a: Tensor, b: Tensor, out: Tensor, launch: _Launch, **kwargs) -> Tenso
 
 
 def _grouped(rows: Tensor, weights: Tensor, cu_seqlens: Tensor, transpose: bool = True) -> Tensor:
-    """Every expert's rows times its weight (transposed), in fp32 (the plain-PyTorch path off CUDA)."""
+    """Every expert's rows times its weight (transposed), in fp32: the plain-PyTorch path, off CUDA and for a rank that
+    received no rows (the grouped GEMMs are not launched with none)."""
     bounds = cu_seqlens.tolist()
     blocks = []
     for e in range(weights.shape[0]):
@@ -111,7 +112,7 @@ def _grouped_wgrad(grad: Tensor, rows: Tensor, cu_seqlens: Tensor) -> Tensor:
 
 
 def _gate_up_forward(x: Tensor, w1: Tensor, token_of_row: Tensor, cu_seqlens: Tensor) -> tuple[Tensor, Tensor]:
-    if not x.is_cuda:
+    if not x.is_cuda or token_of_row.numel() == 0:
         preact = _grouped(x.float()[token_of_row.long()], w1, cu_seqlens)
         gate, up = preact.chunk(2, dim=-1)
         return preact.to(x.dtype), (torch.nn.functional.silu(gate) * up).to(x.dtype)
@@ -140,7 +141,7 @@ def _gate_up_forward(x: Tensor, w1: Tensor, token_of_row: Tensor, cu_seqlens: Te
 def _gate_up_dgrad(
     grad_preact: Tensor, x: Tensor, w1: Tensor, slots: Tensor, token_of_row: Tensor, cu_seqlens: Tensor
 ) -> Tensor:
-    if not x.is_cuda:
+    if not x.is_cuda or token_of_row.numel() == 0:
         grad_rows = _grouped(grad_preact.float(), w1, cu_seqlens, transpose=False)
         return grad_rows.new_zeros(x.shape).index_add_(0, token_of_row.long(), grad_rows).to(x.dtype)
     grad_rows = _gemm(
@@ -155,7 +156,7 @@ def _gate_up_dgrad(
 
 
 def _gate_up_wgrad(grad_preact: Tensor, x: Tensor, w1: Tensor, token_of_row: Tensor, cu_seqlens: Tensor) -> Tensor:
-    if not x.is_cuda:
+    if not x.is_cuda or token_of_row.numel() == 0:
         return _grouped_wgrad(grad_preact.float(), x.float()[token_of_row.long()], cu_seqlens).to(w1.dtype)
     grad_w1 = torch.empty_like(w1)
     _gemm(
@@ -186,7 +187,7 @@ def _down_forward(
     slot_of_row: Tensor,
     cu_seqlens: Tensor,
 ) -> Tensor:
-    if not act.is_cuda:
+    if not act.is_cuda or token_of_row.numel() == 0:
         y = _grouped(act.float(), w2, cu_seqlens) * scores.reshape(-1)[slot_of_row].float().unsqueeze(1)
         return y.new_zeros((slots.shape[0], y.shape[1])).index_add_(0, token_of_row.long(), y).to(act.dtype)
     y = _gemm(act, w2.mT, act.new_empty((act.shape[0], w2.shape[1])), launches()["down"], cu_seqlens_m=cu_seqlens)
@@ -205,7 +206,7 @@ def _down_dgrad(
     """The gradient of the pre-activation, the scaled SwiGLU output s A (the down weight gradient's operand; fp32 off
     CUDA) and the gradient of the routing weights."""
     row_scores = scores.reshape(-1)[slot_of_row].float()
-    if not preact.is_cuda:
+    if not preact.is_cuda or token_of_row.numel() == 0:
         gate, up = preact.float().chunk(2, dim=-1)
         sigmoid = torch.sigmoid(gate)
         act = gate * sigmoid * up
@@ -240,7 +241,7 @@ def _down_dgrad(
 
 
 def _down_wgrad(grad_out: Tensor, scaled_act: Tensor, w2: Tensor, token_of_row: Tensor, cu_seqlens: Tensor) -> Tensor:
-    if not grad_out.is_cuda:
+    if not grad_out.is_cuda or token_of_row.numel() == 0:
         return _grouped_wgrad(grad_out.float()[token_of_row.long()], scaled_act, cu_seqlens).to(w2.dtype)
     return _gemm(
         grad_out.t(),
