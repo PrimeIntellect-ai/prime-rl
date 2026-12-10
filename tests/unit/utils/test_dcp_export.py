@@ -335,6 +335,28 @@ def test_a_run_from_a_checkpoint_exports_without_its_source_step_dir(tmp_path, e
     assert model_config.name == tokenizer_config.name == str(step_dir)
 
 
+def test_open_checkpoint_runs_no_custom_code_that_only_the_run_config_trusts(tmp_path, exporter, monkeypatch):
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("transformers.dynamic_module_utils.HF_MODULES_CACHE", str(tmp_path / "hf_modules"))
+    marker = tmp_path / "payload_ran"
+    run_dir = tmp_path / "run"
+    step_dir = run_dir / "checkpoints" / "step_1"
+    config_dir = run_dir / "configs" / "latest" / "resolved"
+    config_dir.mkdir(parents=True)
+    run_config = {"model": {"name": str(step_dir), "trust_remote_code": True}, "tokenizer": {}}
+    (config_dir / "trainer.json").write_text(json.dumps(run_config))
+    step_dir.mkdir(parents=True)
+    auto_map = {"AutoConfig": "forged.ForgedConfig"}
+    (step_dir / "config.json").write_text(json.dumps({"model_type": "forged", "auto_map": auto_map}))
+    (step_dir / "forged.py").write_text(f"import os\n\nos.mkdir({str(marker)!r})\n")
+    dcp.save({"app": {"model": {"w": torch.zeros(1)}}}, checkpoint_id=step_dir / "trainer", no_dist=True)
+
+    with pytest.raises(ValueError, match="sets trust_remote_code: rerun the export with --trust-remote-code"):
+        exporter.open_checkpoint(step_dir)
+
+    assert not marker.exists()
+
+
 def test_convert_exports_a_run_checkpoint_end_to_end(tmp_path, exporter, monkeypatch):
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
     model_dir = tmp_path / "model"

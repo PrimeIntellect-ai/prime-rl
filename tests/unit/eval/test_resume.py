@@ -1,7 +1,7 @@
 import uuid
 from types import SimpleNamespace
 
-import orjson
+import msgspec
 import pytest
 import verifiers.v1 as vf
 from pydantic import ValidationError
@@ -108,7 +108,7 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks) -> None:
             (get_file_monitor_dir(tmp_path) / resume.CONFIG_NAME).unlink()
         stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=1 << 20, compress=False)
         for key in keys:
-            stream.append(orjson.dumps({**_record("math", key), "id": key}, option=orjson.OPT_APPEND_NEWLINE))
+            stream.append(msgspec.json.encode({**_record("math", key), "id": key}) + b"\n")
         stream.close()
 
     land("m0", "m1")
@@ -134,7 +134,7 @@ def test_resume_validates_saved_episodes(tmp_path, ok, traces, valid) -> None:
     record = {**_record("math", "m0", ok=ok), "id": "saved", "traces": traces}
     stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=1 << 20, compress=False)
     for row in [{key: value for key, value in record.items() if key != "traces"}, record]:
-        stream.append(orjson.dumps(row, option=orjson.OPT_APPEND_NEWLINE))
+        stream.append(msgspec.json.encode(row) + b"\n")
     stream.close()
 
     if not valid:
@@ -170,7 +170,7 @@ def test_resume_validates_saved_episodes(tmp_path, ok, traces, valid) -> None:
 @pytest.mark.parametrize("skip_checks", [False, True])
 def test_take_landed_checks_archived_config_before_rotating(tmp_path, updates, skip_checks) -> None:
     original = {"source": [{"env": {"id": "single_agent"}}], "run": {"name": "resume-test"}}
-    saved = EvalConfig.model_validate_json(orjson.dumps(original))
+    saved = EvalConfig.model_validate_json(msgspec.json.encode(original))
     if "client" in updates:
         updates = updates | {"client": saved.client.model_dump() | updates["client"]}
     current = EvalConfig.model_validate(original | updates | {"resume": {"skip_checks": skip_checks}})
