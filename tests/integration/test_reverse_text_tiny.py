@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Callable
 
-import orjson
+import msgspec
 import pytest
 
 from prime_rl.monitors.file.traces import get_index_path, get_trace_stream
@@ -67,7 +67,7 @@ def test_mismatch_kl_in_range(rl_process: ProcessResult, test_no_error, run_dir:
 
 def test_trace_records_name_their_source_and_group(rl_process: ProcessResult, test_no_error, run_dir: Path):
     """Env workers write the records: each names the source and the rollout group it was dispatched for."""
-    rows = [orjson.loads(line) for line in get_index_path(get_trace_stream(run_dir)).read_bytes().splitlines()]
+    rows = [msgspec.json.decode(line) for line in get_index_path(get_trace_stream(run_dir)).read_bytes().splitlines()]
     assert rows
     assert {row["env"] for row in rows} == {"reverse-text"}
     assert all(row["group"] for row in rows)

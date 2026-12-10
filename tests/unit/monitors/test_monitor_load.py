@@ -11,8 +11,8 @@ import statistics
 import threading
 import time
 
+import msgspec
 import numpy as np
-import orjson
 import pytest
 import verifiers.v1 as vf
 import wandb
@@ -247,7 +247,7 @@ async def _file(tmp_path, monkeypatch):
             with open_chunk(stream, number) as chunk:
                 episodes += sum(1 for _ in chunk)
         rows = (get_file_monitor_dir(tmp_path) / "metrics.jsonl").read_bytes().splitlines()
-        return episodes, [orjson.loads(row)["step"] for row in rows]
+        return episodes, [msgspec.json.decode(row)["step"] for row in rows]
 
     return monitor, delivered
 

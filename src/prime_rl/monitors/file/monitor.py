@@ -8,8 +8,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
+import msgspec
 import numpy as np
-import orjson
 from verifiers.v1.trace import EXCLUDE_FIELDS
 from verifiers.v1.types import decode_ndarray
 
@@ -26,7 +26,18 @@ from prime_rl.utils.utils import sanitize
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
 
-OPTS = orjson.OPT_APPEND_NEWLINE | orjson.OPT_SERIALIZE_NUMPY
+
+def _json_enc_hook(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return str(obj)
+
+
+def _dump_jsonl(value: Any) -> bytes:
+    return msgspec.json.encode(value, enc_hook=_json_enc_hook) + b"\n"
+
 
 LIVE_NODE_EXCLUDE = frozenset(EXCLUDE_FIELDS["nodes"]["__all__"])
 """Node fields that stay on the wire but out of live trace files: expensive per-token information
@@ -35,11 +46,11 @@ only the trainer needs."""
 
 def _live_value(value: Any) -> Any:
     """A node field for a live trace file: per-token streams arrive as raw-bytes `__nd__` dicts
-    (a dict of them for `loss_weights`), which orjson writes as lists once decoded."""
+    (a dict of them for `loss_weights`), which the JSON encoder writes as lists once decoded."""
     if isinstance(value, dict):
         if value.get("__nd__"):
             return decode_ndarray(value)
-        return {key: _live_value(item) for key, item in value.items()}
+        return {str(key): _live_value(item) for key, item in value.items()}
     return value
 
 
@@ -132,10 +143,10 @@ class FileMonitor(Monitor):
     async def log_eval_plan(self, env_name: str, step: int, expected: int) -> None:
         """Merge the epoch's expected count into ``plan.json`` (atomic replace)."""
         path = get_eval_plan_path(self.output_dir)
-        plan = orjson.loads(path.read_bytes()) if path.is_file() else {}
+        plan = msgspec.json.decode(path.read_bytes()) if path.is_file() else {}
         plan.setdefault(env_name, {})[str(step)] = expected
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_bytes(orjson.dumps(plan))
+        tmp.write_bytes(msgspec.json.encode(plan))
         tmp.replace(path)
 
     async def log_live(self, events: list[dict[str, Any]]) -> None:
@@ -174,7 +185,7 @@ class FileMonitor(Monitor):
                         self._pending.add(event["pending"])
                     path = pending_dir / f"{event['pending']}.json"
                     tmp = path.with_suffix(".json.tmp")
-                    tmp.write_bytes(orjson.dumps(dispatch))
+                    tmp.write_bytes(msgspec.json.encode(dispatch))
                     tmp.replace(path)
                     continue
                 if "dispatched" in event:
@@ -202,9 +213,7 @@ class FileMonitor(Monitor):
                 if "open" in delta:
                     line["dispatch"] = event["dispatch"]
                 # env-defined dicts (`info`, `metrics`, task data) may be keyed by int
-                appends.setdefault(path, []).append(
-                    orjson.dumps(line, default=str, option=OPTS | orjson.OPT_NON_STR_KEYS)
-                )
+                appends.setdefault(path, []).append(msgspec.json.encode(line, enc_hook=_json_enc_hook))
             # one open per file per batch: a trace's deltas of the last half second land together
             for path, lines in appends.items():
                 with path.open("ab") as f:
@@ -259,7 +268,7 @@ class FileMonitor(Monitor):
                 chunk, offset = stream.append(record.json, b"\n")
                 self._logged += 1
                 row = index_row(self._logged, record.index, chunk, offset)
-                index.write(orjson.dumps(row, default=str, option=OPTS))
+                index.write(_dump_jsonl(row))
             stream.flush()
             index.flush()
 
@@ -285,8 +294,8 @@ class FileMonitor(Monitor):
                 line = dict(update)
                 line["branches"] = [_write_streams(branch, value_stream) for branch in update.get("branches") or []]
                 value_stream.flush()
-                chunk, offset = stream.append(orjson.dumps(line, option=OPTS))
-                index.write(orjson.dumps(update_index_row(update, chunk, offset), option=OPTS))
+                chunk, offset = stream.append(_dump_jsonl(line))
+                index.write(_dump_jsonl(update_index_row(update, chunk, offset)))
             stream.flush()
             index.flush()
 
