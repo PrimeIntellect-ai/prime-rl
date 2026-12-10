@@ -22,7 +22,7 @@ import torch
 from obstore.exceptions import NotFoundError
 from obstore.store import ObjectStore, from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter, StorageReader
+from torch.distributed.checkpoint import DefaultSavePlanner, FileSystemReader, FileSystemWriter, StorageReader
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
@@ -923,7 +923,12 @@ class CheckpointManager:
 
         if not self.config.async_save:
             self._write_files(path, dataloader_state, get_dcp_group(), stale_remote)
-            dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            dcp_save(
+                {"app": app_state},
+                storage_writer=CheckpointWriter(path),
+                planner=DefaultSavePlanner(enable_plan_caching=True),
+                process_group=get_dcp_group(),
+            )
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, dataloader_state, stale_remote, start_time)
@@ -1006,7 +1011,12 @@ class CheckpointManager:
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
-        dcp_save(staging.wait(), storage_writer=writer, process_group=self.write_group)
+        dcp_save(
+            staging.wait(),
+            storage_writer=writer,
+            planner=DefaultSavePlanner(enable_plan_caching=True),
+            process_group=self.write_group,
+        )
 
     def _build_mapping(self, model: nn.Module) -> None:
         """Build the prime -> HF conversion of the saved model weights (``mapping.json``), so a reader can
