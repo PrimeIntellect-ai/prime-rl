@@ -16,6 +16,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
+from prime_rl.orchestrator.credit import LENGTH_PENALTY_KEY
 
 if TYPE_CHECKING:
     import torch
@@ -138,13 +139,15 @@ class GRPOAlgorithm(Algorithm):
                 if not any((trace.metrics.get(name) or 0.0) > 0 for name in length_penalty.unfinished_metrics)
             ]
             spans = [trace.span for trace in complete or finished]
-            median = statistics.median(spans) if spans else 0.0
+            median = statistics.median(spans) if spans else None
             cost = torch.tensor(
-                [length_penalty.weight * trace.span / median if median > 0 else 0.0 for trace in traces],
+                [length_penalty.weight * trace.span / median if median else 0.0 for trace in traces],
                 dtype=torch.float64,
             ) + rule_break_cost(length_penalty, traces)
             penalty = cost.clamp(0, 1).masked_fill(rewards < 1.0, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
+            for trace in traces:
+                trace.info[LENGTH_PENALTY_KEY] = {"span": trace.span, "median": median}
         else:
             subagent_weight = (
                 length_penalty.subagent_token_weight
@@ -166,6 +169,9 @@ class GRPOAlgorithm(Algorithm):
             )
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty
+        if length_penalty is not None:
+            for trace, taken in zip(traces, (rewards - shaped_rewards).tolist(), strict=True):
+                trace.info[LENGTH_PENALTY_KEY] = {"penalty": taken, **trace.info.get(LENGTH_PENALTY_KEY, {})}
         baseline = shaped_rewards.mean()
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)

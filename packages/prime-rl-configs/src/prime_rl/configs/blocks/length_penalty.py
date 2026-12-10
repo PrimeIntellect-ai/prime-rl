@@ -127,9 +127,9 @@ class TimeLengthPenaltyConfig(RuleBreakPenaltyConfig):
 
     type: Literal["time"] = "time"
 
-    weight: float = Field(0.2, ge=0, allow_inf_nan=False)
+    weight: float = Field(0.5, ge=0, allow_inf_nan=False)
     """The penalty of a solve that takes the group's median time, before the clip to 1. It grows linearly with the
-    span, so a solve twice as fast pays half."""
+    span, so a solve twice as fast pays half, and one ``1 / weight`` times the median keeps no reward."""
 
     finished_stop_conditions: list[str] = ["agent_completed"]
     """Stop conditions (``Trace.stop_condition``) of finished rollouts, whose spans set the group's median. Limits and

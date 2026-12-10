@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any
 from prime_rl import monitors
 from prime_rl.monitors.base import Kind
 from prime_rl.monitors.file.traces.update import make_update
-from prime_rl.orchestrator.credit import branch_token_advantages, trace_advantage
+from prime_rl.orchestrator.credit import (
+    branch_token_advantages,
+    trace_advantage,
+    trace_length_penalty,
+    trace_shaped_reward,
+)
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
@@ -27,7 +32,10 @@ def stamp_arrival(episode: EpisodeHead, record: EpisodeRecord | None, kind: Kind
     if record is not None:
         for trace in record.index.get("traces") or []:
             trace["info"] = {**(trace.get("info") or {}), **arrival}
-    return [make_update(trace.id, info={"kind": kind, **arrival}) for trace in episode.traces]
+    return [
+        make_update(trace.id, info={"kind": kind, **arrival, "span": trace.span, "call_time": trace.call_time})
+        for trace in episode.traces
+    ]
 
 
 async def log_arrival(episode: EpisodeHead, kind: Kind, step: int) -> None:
@@ -64,5 +72,9 @@ def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
                 info["advantage_branches"] = trace.trainable_branches
                 if (values := branch_token_advantages(trace)) is not None:
                     branches = {branch: {"token_advantages": v} for branch, v in values.items()}
+            if (shaped_reward := trace_shaped_reward(trace)) is not None:
+                info["shaped_reward"] = shaped_reward
+            if (length_penalty := trace_length_penalty(trace)) is not None:
+                info["length_penalty"] = length_penalty
             updates.append(make_update(trace.id, info=info, branches=branches))
     return updates

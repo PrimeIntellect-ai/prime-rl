@@ -24,7 +24,7 @@ from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
-from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
+from prime_rl.orchestrator.credit import LENGTH_PENALTY_KEY, trace_advantage, trace_shaped_reward
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -369,7 +369,23 @@ def test_time_penalty_charges_solves_against_the_group_median_span():
     ]
     # the median (900 s) comes from finished rollouts no turn cap stopped; failures keep their reward
     shaped = [1 - 0.2 * 600 / 900, 1 - 0.2 * 1200 / 900 - 0.04 * 3, 0.0, 0.0, 0.0]
-    assert _shaped(_grpo_heads(group, length_penalty=cfg)) == pytest.approx(shaped)
+    heads = _grpo_heads(group, length_penalty=cfg)
+    assert _shaped(heads) == pytest.approx(shaped)
+    # each trace keeps what was taken, its span and the group median
+    taken = [head.traces[0].info[LENGTH_PENALTY_KEY] for head in heads]
+    assert [entry["penalty"] for entry in taken] == pytest.approx([1 - r for r in shaped[:2]] + [0.0] * 3)
+    assert [entry["span"] for entry in taken] == pytest.approx([600, 1200, 900, 3000, 300])
+    assert {entry["median"] for entry in taken} == {900}
+
+    # past 1 / weight times the median, a solve's penalty is clipped to its whole reward
+    slow = [episode(1.0, 9000), episode(0.0, 900), episode(0.0, 900)]
+    assert _shaped(_grpo_heads(slow, length_penalty=TimeLengthPenaltyConfig(weight=0.5)))[0] == pytest.approx(0.0)
+
+    # with no finished rollout there is no median and no time charge
+    unfinished = [episode(1.0, 600, stop="max_seconds"), episode(0.0, 900, stop="max_turn_tokens")]
+    heads = _grpo_heads(unfinished, length_penalty=cfg)
+    assert _shaped(heads)[0] == pytest.approx(1.0)
+    assert heads[0].traces[0].info[LENGTH_PENALTY_KEY]["median"] is None
 
     # with no other finished rollout, the turn-capped ones set the median (1200 s)
     capped = [episode(1.0, 600, metrics={"capped": 1.0}), episode(0.0, 1800, metrics={"capped": 1.0})]

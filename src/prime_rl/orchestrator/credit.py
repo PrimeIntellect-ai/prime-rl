@@ -27,6 +27,12 @@ shaping: ``advantage = shaped_reward - baseline``. Unset where the advantage is 
 baseline."""
 
 
+LENGTH_PENALTY_KEY = "length_penalty"
+"""``trace.info`` key of what the algorithm's length penalty took from the trace's reward: ``penalty``, and for the
+``time`` penalty the trace's ``span`` and the group ``median`` it was measured against (None when the group had no
+finished rollout). Unset when no length penalty ran."""
+
+
 def branch_token_advantages(trace: TraceHead) -> dict[int, np.ndarray] | None:
     """The advantages of a trace credited per token, by branch index: one per trainable token
     of each training sample, in order (0.0 on a branch assigned none); None for a trace
@@ -73,3 +79,8 @@ def trace_rl_weight(trace: TraceHead) -> float | None:
 def trace_shaped_reward(trace: TraceHead) -> float | None:
     """The reward the trace's advantage derives from, or None if it was assigned none."""
     return trace.info.get(SHAPED_REWARD_KEY)
+
+
+def trace_length_penalty(trace: TraceHead) -> dict | None:
+    """What the length penalty took from the trace's reward, or None if no length penalty ran."""
+    return trace.info.get(LENGTH_PENALTY_KEY)
