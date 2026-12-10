@@ -413,6 +413,7 @@ class Orchestrator:
             config.weight_broadcast,
             admin_plane=self.admin_plane,
             model_name=config.model.name,
+            retain=config.rollout_transport.retain,
         )
         await self.receiver.initialize()
         get_logger().debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")

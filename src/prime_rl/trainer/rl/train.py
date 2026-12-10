@@ -401,6 +401,8 @@ def train(config: TrainerConfig):
         published = latest_finished_broadcast(config.output_dir)
         logger.info(f"Policies up to v{published} are published; not broadcasting them again")
     max_peak_memory = 0.0
+    # The newest step a commit released, with retained rollouts.
+    committed_step = None
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
@@ -881,10 +883,17 @@ def train(config: TrainerConfig):
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
-            elif config.rollout_transport.retain:
-                # Releasing retained rollouts needs the checkpoint on storage.
+            elif config.rollout_transport.retain and not config.ckpt.async_save:
                 ckpt_manager.wait()
-            dataloader.commit(progress.step, release=is_data_master)
+            if config.rollout_transport.retain:
+                # Releasing retained rollouts needs the checkpoint on storage. With async_save the write of this
+                # step may still run: commit the newest written one, and this step once a later save waited for it.
+                written = ckpt_manager.written_step
+                if written is not None and written != committed_step:
+                    dataloader.commit(written, release=is_data_master)
+                    committed_step = written
+            else:
+                dataloader.commit(progress.step, release=is_data_master)
             if step_action == "checkpoint":
                 controller.mark_saved(progress.step)
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time

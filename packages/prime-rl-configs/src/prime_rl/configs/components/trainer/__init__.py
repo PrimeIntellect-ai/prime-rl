@@ -5,7 +5,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.base import ComponentConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
-from prime_rl.configs.blocks.transport import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import RETAIN_NCCL_ERROR, ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
@@ -113,10 +113,6 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
             return self
         if not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
+        if self.weight_broadcast.type == "nccl":
+            raise ValueError(RETAIN_NCCL_ERROR)
         return self

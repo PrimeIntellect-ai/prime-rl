@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import contextlib
 import json
 import os
 import time
@@ -26,12 +27,14 @@ from torch import nn
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import (
+    RECEIVER_READY_MARKER,
+    SENDER_READY_MARKER,
     WeightReceiver,
     WeightSender,
     resolve_weight_broadcast_host,
 )
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
-from prime_rl.utils.pathing import marker_exists, wait_for_path
+from prime_rl.utils.pathing import marker_exists
 from prime_rl.utils.process import wait_for_port
 from prime_rl.utils.weights import get_chunked_conversion_ops
 
@@ -181,23 +184,75 @@ class ModelExpressWeightReceiver(WeightReceiver):
         )
 
     async def receive(self, step: int) -> None:
-        self._ack(step)
-        marker = self.step_dir(step) / VERSION_MARKER
-        await asyncio.wait_for(wait_for_path(marker, interval=0.01), timeout=self.config.timeout)
-        uid = marker.read_text()
+        step_dir = self.step_dir(step)
         deadline = time.monotonic() + self.config.timeout
+        while True:
+            uid = await self._offered_version(step, deadline)
+            try:
+                await self._wait_ready(step_dir, uid, deadline)
+                await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
+                break
+            except _Reoffered:
+                continue
+            except Exception as exc:
+                if not self.retain:
+                    raise
+                # A trainer that died mid-broadcast took its MX source with it. Its replacement resets the step
+                # directory and offers the version again; inference stays paused until that one is installed.
+                self.logger.warning(
+                    f"Installing policy v{step} (MX version {uid}) failed: {exc!r}. "
+                    "Waiting for the restarted trainer to offer it again"
+                )
+                deadline = time.monotonic() + self.config.timeout
+                await self._wait_for_reoffer(step_dir, uid, deadline)
+        await asyncio.to_thread(self._control.delete_weight_version, uid)
+        installed = step_dir / INSTALLED_MARKER
+        pending = installed.with_suffix(".pending")
+        pending.write_text(uid)
+        pending.replace(installed)
+
+    async def _offered_version(self, step: int, deadline: float) -> str:
+        """Acknowledge every offer of the step and return the MX version of the newest one. A trainer restarted
+        mid-broadcast resets the directory and offers the version again, which needs another acknowledgement."""
+        step_dir = self.step_dir(step)
+        marker = step_dir / VERSION_MARKER
+        while True:
+            if marker_exists(step_dir / SENDER_READY_MARKER) and not marker_exists(step_dir / RECEIVER_READY_MARKER):
+                with contextlib.suppress(FileNotFoundError):
+                    self._ack(step)
+            with contextlib.suppress(FileNotFoundError):
+                return marker.read_text()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"No weight version was offered at {step_dir} within {self.config.timeout}s")
+            await asyncio.sleep(0.01)
+
+    async def _wait_ready(self, step_dir: Path, uid: str, deadline: float) -> None:
         while True:
             version = await asyncio.to_thread(self._control.get_weight_version, uid)
             if version.state is WeightVersionState.READY:
-                break
+                return
+            if self.retain and self._reoffered(step_dir, uid):
+                raise _Reoffered
             if version.state is WeightVersionState.RELEASING:
                 raise RuntimeError(f"Weight version {uid} was retired before installation")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Weight version {uid} was not ready within {self.config.timeout}s")
             await asyncio.sleep(0.1)
-        await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-        await asyncio.to_thread(self._control.delete_weight_version, uid)
-        installed = self.step_dir(step) / INSTALLED_MARKER
-        pending = installed.with_suffix(".pending")
-        pending.write_text(uid)
-        pending.replace(installed)
+
+    async def _wait_for_reoffer(self, step_dir: Path, uid: str, deadline: float) -> None:
+        while not self._reoffered(step_dir, uid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"The trainer did not offer {step_dir.name} again within {self.config.timeout}s")
+            await asyncio.sleep(0.1)
+
+    @staticmethod
+    def _reoffered(step_dir: Path, uid: str) -> bool:
+        """Whether the step's offer was replaced: the trainer resets the directory for every offer."""
+        try:
+            return (step_dir / VERSION_MARKER).read_text() != uid
+        except FileNotFoundError:
+            return True
+
+
+class _Reoffered(Exception):
+    """The version being installed was offered again by a restarted trainer."""
