@@ -2,10 +2,19 @@
 `model_dump` and `resolve_env_config` rebuilds the env's own config class, role-typed seats
 included."""
 
+import asyncio
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
 import msgpack
+import psutil
 import pytest
 from verifiers.v1.utils.loaders import resolve_env_config
 
+from prime_rl.env.client import EnvClient
 from prime_rl.env.pool import merge_replies
 
 
@@ -113,3 +122,73 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
             await task
         except asyncio.CancelledError:
             pass
+
+
+def _spawn_pool(tmp_path: Path) -> tuple[subprocess.Popen, Path]:
+    address_file = tmp_path / "pool.address"
+    pool = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "prime_rl.components.env_worker_pool",
+            "--env.taskset.id",
+            "harbor",
+            "--address-file",
+            str(address_file),
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    deadline = time.monotonic() + 60
+    while not address_file.exists():
+        assert pool.poll() is None and time.monotonic() < deadline, "env worker pool did not start"
+        time.sleep(0.1)
+    return pool, address_file
+
+
+def test_sigterm_exits_143_after_teardown(tmp_path: Path) -> None:
+    pool, address_file = _spawn_pool(tmp_path)
+    try:
+        address = address_file.read_text().strip()
+
+        async def check_health() -> str | None:
+            client = EnvClient(address)
+            try:
+                assert await client.health(timeout=5.0)
+                return client._broker_instance_id
+            finally:
+                await client.close()
+
+        instance_id = asyncio.run(check_health())
+        assert instance_id
+
+        children = psutil.Process(pool.pid).children(recursive=True)
+        assert children
+
+        pool.send_signal(signal.SIGTERM)
+        assert pool.wait(timeout=30) == 128 + signal.SIGTERM
+        _, alive = psutil.wait_procs(children, timeout=5)
+        assert alive == []
+    finally:
+        if pool.poll() is None:
+            pool.kill()
+            pool.wait(timeout=5)
+
+
+def test_sample_server_crash_exits_1_not_143(tmp_path: Path) -> None:
+    pool, _ = _spawn_pool(tmp_path)
+    try:
+        children = psutil.Process(pool.pid).children(recursive=True)
+        (sample_server,) = [
+            child
+            for child in children
+            if "SampleServer" in " ".join(child.cmdline()) or "SampleServer" in child.name()
+        ]
+        sample_server.send_signal(signal.SIGKILL)
+        assert pool.wait(timeout=30) == 1
+        _, alive = psutil.wait_procs(children, timeout=5)
+        assert alive == []
+    finally:
+        if pool.poll() is None:
+            pool.kill()
+            pool.wait(timeout=5)

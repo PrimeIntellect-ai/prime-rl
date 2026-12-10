@@ -53,6 +53,9 @@ MAX_BATCH_BYTES = 16 << 20
 INLINE_DECODE_BYTES = 1 << 20
 """A batch with fewer delta bytes decodes on the loop: unpacking a turn's delta takes
 microseconds, less than a worker-thread round trip on a busy loop."""
+WATCHDOG_INTERVAL_S = 5.0
+WATCHDOG_HEALTH_TIMEOUT_S = 5.0
+ENV_POOL_UNREACHABLE_TIMEOUT_S = 180.0
 
 
 def _unpack_all(payloads: list[memoryview]) -> list[object]:
@@ -76,18 +79,96 @@ class EnvClient:
         self.socket.setsockopt(zmq.LINGER, 0)
         self.socket.setsockopt(zmq.SNDHWM, 0)
         self.socket.setsockopt(zmq.RCVHWM, 0)
+        self.socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
+        self.socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
+        self.socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 10)
+        self.socket.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
+        self.socket.setsockopt(zmq.HEARTBEAT_IVL, 5_000)
+        self.socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, 15_000)
+        self.socket.setsockopt(zmq.HEARTBEAT_TTL, 30_000)
+        self.socket.setsockopt(zmq.RECONNECT_IVL, 500)
+        self.socket.setsockopt(zmq.RECONNECT_IVL_MAX, 5_000)
         self.socket.connect(address)
         self._pending: dict[str, asyncio.Future[bytes]] = {}
+        # Non-health requests -> broker instance_id active when sent; used by the watchdog to
+        # fail requests stranded on a dead broker after a reconnect.
+        self._watched: dict[str, str | None] = {}
+        self._has_watched = asyncio.Event()
+        self._broker_instance_id: str | None = None
         self._deltas: dict[str, Callable[[dict], None]] = {}
         # Strong refs to in-flight fire-and-forget cancels: the loop only
         # holds weak references to tasks, so an unreferenced one can be
         # garbage-collected before it ever sends
         self._cancel_tasks: set[asyncio.Task] = set()
         self._receiver: asyncio.Task | None = None
+        self._watchdog: asyncio.Task | None = None
 
     def _ensure_receiver(self) -> None:
         if self._receiver is None:
             self._receiver = asyncio.create_task(self._receive_loop())
+        if self._watchdog is None:
+            self._watchdog = asyncio.create_task(self._watchdog_loop())
+
+    def _fail_requests(self, request_ids: list[str], message: str) -> None:
+        for request_id in request_ids:
+            self._watched.pop(request_id, None)
+            self._deltas.pop(request_id, None)
+            future = self._pending.pop(request_id, None)
+            if future is not None and not future.done():
+                future.set_exception(RuntimeError(message))
+
+    def _record_broker_instance(self, instance_id: str | None) -> None:
+        if instance_id is None:
+            return
+        previous = self._broker_instance_id
+        self._broker_instance_id = instance_id
+        if previous is None or previous == instance_id:
+            return
+        stale = [rid for rid, sent_id in self._watched.items() if sent_id != instance_id]
+        if not stale:
+            return
+        get_logger().warning(
+            f"Env worker pool at {self.address} restarted ({previous[:8]} -> {instance_id[:8]}); "
+            f"failing {len(stale)} in-flight request(s) from previous broker"
+        )
+        self._fail_requests(
+            stale,
+            f"env worker pool restarted while request was in flight ({previous[:8]} -> {instance_id[:8]})",
+        )
+
+    async def _watchdog_loop(self) -> None:
+        unhealthy_since: float | None = None
+        while True:
+            try:
+                if not self._watched:
+                    unhealthy_since = None
+                    self._has_watched.clear()
+                    await self._has_watched.wait()
+                await asyncio.sleep(WATCHDOG_INTERVAL_S)
+                if not self._watched:
+                    continue
+                probe_started = time.monotonic()
+                response = await self._probe_health(timeout=WATCHDOG_HEALTH_TIMEOUT_S)
+                if response is None or not response.success:
+                    if unhealthy_since is None:
+                        unhealthy_since = probe_started
+                    elapsed = time.monotonic() - unhealthy_since
+                    if elapsed >= ENV_POOL_UNREACHABLE_TIMEOUT_S and self._watched:
+                        stale = list(self._watched)
+                        get_logger().warning(
+                            f"Env worker pool at {self.address} unreachable for {elapsed:.0f}s; "
+                            f"failing {len(stale)} in-flight request(s)"
+                        )
+                        self._fail_requests(
+                            stale,
+                            f"env worker pool at {self.address} unreachable for {elapsed:.0f}s while request was in flight",
+                        )
+                        unhealthy_since = None
+                    continue
+                unhealthy_since = None
+                self._record_broker_instance(response.instance_id)
+            except asyncio.CancelledError:
+                break
 
     async def _receive_loop(self) -> None:
         # The one receiver serves every in-flight request. Awaiting each frame would
@@ -177,21 +258,22 @@ class EnvClient:
         request_id = request_id or uuid.uuid4().hex
         future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        if request.method != HealthRequest.method:
+            self._watched[request_id] = self._broker_instance_id
+            self._has_watched.set()
         if on_delta is not None:
             self._deltas[request_id] = on_delta
         payload = msgpack.packb(request.model_dump(mode="json"), use_bin_type=True)
         await self.socket.send_multipart([request_id.encode(), request.method.encode(), payload])
         try:
             data = await asyncio.wait_for(future, timeout)
-        except TimeoutError:
-            self._pending.pop(request_id, None)
-            raise
         except asyncio.CancelledError:
-            self._pending.pop(request_id, None)
             if request.method == RunRequest.method:
                 self._cancel_run(request_id)
             raise
         finally:
+            self._pending.pop(request_id, None)
+            self._watched.pop(request_id, None)
             self._deltas.pop(request_id, None)
         response = response_type.model_validate(unpack(data))
         if check and not response.success:
@@ -215,11 +297,18 @@ class EnvClient:
             )
             await self.socket.send_multipart([uuid.uuid4().hex.encode(), CancelRequest.method.encode(), payload])
 
-    async def health(self, timeout: float = 2.0) -> bool:
+    async def _probe_health(self, timeout: float) -> HealthResponse | None:
         try:
-            return (await self._request(HealthRequest(), HealthResponse, timeout=timeout)).success
+            return await self._request(HealthRequest(), HealthResponse, timeout=timeout, check=False)
         except TimeoutError:
+            return None
+
+    async def health(self, timeout: float = 2.0) -> bool:
+        response = await self._probe_health(timeout=timeout)
+        if response is None or not response.success:
             return False
+        self._record_broker_instance(response.instance_id)
+        return True
 
     async def wait_for_pool_startup(self, timeout: float = 120.0, interval: float = 1.0) -> None:
         """Poll `health` until the broker answers or `timeout` elapses."""
@@ -310,6 +399,11 @@ class EnvClient:
         return response.deleted
 
     async def close(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watchdog
+            self._watchdog = None
         if self._receiver is not None:
             self._receiver.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -24,9 +24,11 @@ import contextlib
 import multiprocessing as mp
 import os
 import signal
+import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 
 import msgpack
@@ -40,7 +42,6 @@ from prime_rl.env.worker import LATE_CANCEL_SECONDS, EnvWorker
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import set_proc_title
 
-_HEALTH = msgpack.packb(HealthResponse().model_dump(mode="json"), use_bin_type=True)
 _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="json"), use_bin_type=True)
 
 BROADCAST = (b"save", b"release")
@@ -72,15 +73,17 @@ def _arm_teardown(death_pipe=None) -> None:
     teardown: it inherits no signal handlers, so by default SIGTERM kills it abruptly, skipping
     asyncio.run()'s serving() cleanup and orphaning host tunnels (and sandboxes).
 
-    - SIGTERM -> KeyboardInterrupt so the event loop runs its finallys (run_env_worker_pool swallows it);
+    - SIGTERM/SIGINT -> KeyboardInterrupt(signum) so the event loop runs its finallys before exiting;
     - with `death_pipe`, a worker self-SIGTERMs when the broker dies (pipe EOF, even on
       SIGKILL) so the worker is not orphaned."""
 
-    def on_sigterm(*_) -> None:
+    def on_signal(signum: int, _frame) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise KeyboardInterrupt
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise KeyboardInterrupt(signum)
 
-    signal.signal(signal.SIGTERM, on_sigterm)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
     if death_pipe is None:
         return
 
@@ -127,6 +130,11 @@ class EnvWorkerPool:
         self.frontend.setsockopt(zmq.LINGER, 0)
         self.frontend.bind(address)
         self.address = self.frontend.getsockopt_string(zmq.LAST_ENDPOINT)
+        self.instance_id = uuid.uuid4().hex
+        self._health = msgpack.packb(
+            HealthResponse(instance_id=self.instance_id).model_dump(mode="json"),
+            use_bin_type=True,
+        )
 
     def _worker_path(self, i: int) -> str:
         return f"{self._ipc_dir}/{i}"
@@ -215,7 +223,7 @@ class EnvWorkerPool:
                     else:
                         client_id, request_id, method, payload = frames
                         if method == b"health":
-                            await self.frontend.send_multipart([client_id, request_id, b"reply", _HEALTH])
+                            await self.frontend.send_multipart([client_id, request_id, b"reply", self._health])
                         elif method == b"cancel":
                             # Route the cancel to the worker holding the target run,
                             # or to the one that replied to it within
@@ -348,7 +356,7 @@ class EnvWorkerPool:
                                     await self.frontend.send_multipart(
                                         [broadcast["client_id"], req_id, b"reply", merge_replies(broadcast["replies"])]
                                     )
-        except (asyncio.CancelledError, KeyboardInterrupt):
+        except asyncio.CancelledError:
             pass
         finally:
             self._shutdown()
@@ -416,8 +424,8 @@ def run_env_worker_pool(
 
     `worker_setup` (a picklable callable) runs in this process and every spawned worker —
     without it a spawned worker inherits no log handlers and its logs are silently dropped."""
-    # Graceful SIGTERM (run asyncio teardown). The re-raised KeyboardInterrupt is swallowed
-    # below for a clean exit (no spurious traceback).
+    # Graceful SIGTERM/SIGINT: run asyncio teardown, then exit 128 + signum so orchestrators
+    # (Kubernetes, SLURM) treat a terminated serving pool as interrupted rather than completed.
     set_proc_title("EnvBroker")
     _arm_teardown()
     if worker_setup is not None:
@@ -427,8 +435,10 @@ def run_env_worker_pool(
         if address_queue is not None:
             address_queue.put(broker.address)
         asyncio.run(broker.run())
-    except KeyboardInterrupt:
-        pass
+    except KeyboardInterrupt as exc:
+        signum = exc.args[0] if exc.args and isinstance(exc.args[0], int) else signal.SIGINT
+        get_logger().info(f"Env worker pool stopped by signal {signal.Signals(signum).name} ({signum})")
+        sys.exit(128 + signum)
     except Exception:
         get_logger().opt(exception=True).error("Failed to run env worker pool")
         raise

@@ -171,23 +171,28 @@ def run_pool(config: EnvWorkerPoolConfig):
         store = StoreWriter(directory, store_url) if directory is not None else StoreClient(store_url)
         # Apply logging, sandbox labels, the payload hook and the sample server's address in
         # the broker and every env worker.
-        run_env_worker_pool(
-            pool=config.serve.pool,
-            address=bind_address(config) or "tcp://127.0.0.1:0",
-            address_queue=addresses,
-            worker_setup=partial(
-                setup_worker,
-                config.log.level,
-                config.log.json_logging,
-                sandbox_labels,
-                store,
-                sample_server_address,
-                config.output_dir,
-            ),
-            config_data=config.env.model_dump(mode="json"),
-            max_concurrent=config.serve.max_concurrent,
-        )
-        # The pool stops on the SIGTERM a crash sends, as on a clean shutdown; only this tells them apart.
+        try:
+            run_env_worker_pool(
+                pool=config.serve.pool,
+                address=bind_address(config) or "tcp://127.0.0.1:0",
+                address_queue=addresses,
+                worker_setup=partial(
+                    setup_worker,
+                    config.log.level,
+                    config.log.json_logging,
+                    sandbox_labels,
+                    store,
+                    sample_server_address,
+                    config.output_dir,
+                ),
+                config_data=config.env.model_dump(mode="json"),
+                max_concurrent=config.serve.max_concurrent,
+            )
+        except SystemExit:
+            # The pool stops on the SIGTERM a crash sends, as on an external signal; only this tells them apart.
+            if crashed.is_set():
+                raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})") from None
+            raise
         if crashed.is_set():
             raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})")
 

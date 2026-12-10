@@ -31,6 +31,7 @@ Nothing here imports torch: every env worker imports this module.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -599,18 +600,34 @@ def sample_payload_urls(refs: Iterable[SampleRef]) -> list[str]:
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+_FETCH_TIMEOUT_S = 15
+_UNREACHABLE_ERRNOS = frozenset({errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH})
+
+
 def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
     """The body at `url`, or None if it is gone (404) or every attempt failed."""
+    timed_out = 0
     for attempt in range(attempts):
         try:
-            with _opener.open(url, timeout=60) as response:
+            with _opener.open(url, timeout=_FETCH_TIMEOUT_S) as response:
                 return _decoder.decode(response.read())
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
         except urllib.error.URLError as error:
-            # A `file://` blob that its checkpoint does not hold.
-            if isinstance(error.reason, FileNotFoundError):
+            reason = error.reason
+            # A `file://` blob that its checkpoint does not hold, or a dead env pod.
+            if isinstance(reason, FileNotFoundError):
+                return None
+            if isinstance(reason, OSError) and reason.errno in _UNREACHABLE_ERRNOS:
+                return None
+            if isinstance(reason, TimeoutError):
+                timed_out += 1
+                if timed_out >= 2:
+                    return None
+        except TimeoutError:
+            timed_out += 1
+            if timed_out >= 2:
                 return None
         except Exception:
             pass
@@ -682,7 +699,7 @@ def write_advantages(url: str, values: np.ndarray) -> bool:
         return True
     request = urllib.request.Request(url, data=data, method="PATCH")
     try:
-        _opener.open(request, timeout=60).close()
+        _opener.open(request, timeout=_FETCH_TIMEOUT_S).close()
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False

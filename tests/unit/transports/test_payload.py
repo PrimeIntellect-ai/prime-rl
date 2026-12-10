@@ -566,3 +566,26 @@ def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst", "src"]
     assert link_or_copy(tmp_path / "missing", tmp_path / "dst2") is False
     assert not (tmp_path / "dst2").exists()
+
+
+def test_fetch_bounds_dead_pod_retries(monkeypatch):
+    import errno
+    import time
+    import urllib.error
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    for reason, expected_calls in [
+        (ConnectionRefusedError(errno.ECONNREFUSED, "refused"), 1),
+        (OSError(errno.EHOSTUNREACH, "no route"), 1),
+        (TimeoutError("timed out"), 2),
+    ]:
+        calls: list[float] = []
+
+        def fake_open(url, timeout=None, *, _reason=reason, _calls=calls):
+            _calls.append(timeout)
+            raise urllib.error.URLError(_reason)
+
+        monkeypatch.setattr(payload._opener, "open", fake_open)
+        assert payload._fetch("http://10.0.0.1:9999/sample") is None
+        assert calls == [payload._FETCH_TIMEOUT_S] * expected_calls

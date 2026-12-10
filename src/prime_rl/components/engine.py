@@ -1,6 +1,7 @@
 import os
 import resource
 import subprocess
+import sys
 
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
@@ -73,13 +74,19 @@ def engine(config: EngineConfig) -> None:
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    if config.pd_sidecar is None:
-        server(config)
-        return
-    cmd = pd_sidecar_command(config)
-    logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
-    with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
-        server(config)
+    try:
+        if config.pd_sidecar is None:
+            server(config)
+        else:
+            cmd = pd_sidecar_command(config)
+            logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
+            with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
+                server(config)
+    except SystemExit as exc:
+        if exc.code:
+            raise
+    # A serving engine never finishes on its own (vLLM traps SIGTERM/SIGINT and returns normally).
+    sys.exit(1)
 
 
 def main():
