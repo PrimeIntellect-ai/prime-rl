@@ -1,0 +1,41 @@
+# H100 80GB overlay for rl.toml: 4 trainer nodes + 8 one-node DEP8 inference replicas (1:2) at 256k
+# context with real AdamW (default optimizer offload and activation offloading). 3 trainer nodes OOM
+# on 80 GB GPUs. Measured at 4+4 on tool-use RL (data/rl/tool-use.toml, 5 steps, Model Factory):
+# 66.82 GiB peak allocated (69.34 GiB reserved, ~10 GiB headroom), 30.9-37.8k tok/s (964-1,180 per
+# GPU), steady steps of 3.9-4.4 min with the trainer waiting 59-63% of each, mismatch KL
+# 0.0016-0.0019; each DEP8 BF16 inference replica allocates 1.15M KV tokens per rank (9.21M per node,
+# 4.39x concurrency at 256k) with 0 preemptions at 512 episodes in flight. Scaled to 8 inference
+# replicas (1,024 max_inflight) to balance trainer and rollout step time.
+#
+#   uv run rl @ recipes/nemotron-3.5-super/rl.toml @ recipes/nemotron-3.5-super/gpu/rl/h100.toml @ recipes/data/rl/tool-use.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+num_infer_nodes = 1
+# 1:2 trainer:inference layout; measured at 4+4 (59-63% trainer wait), scaled to 8 inference
+# replicas to balance trainer and rollout step time.
+num_infer_replicas = 8
+
+[trainer]
+# Warmup and compilation take several minutes on the first step.
+dist_timeout_seconds = 1800
+
+[trainer.model]
+# The Mamba layers split their 8 groups across CP ranks, so cp is at most 8.
+cp = 8
+ep = 8
+
+# One DEP8 replica per node: attention data parallel, experts sharded 8 ways
+# (`enable_expert_parallel = true` is set in rl.toml). BF16 weights take ~41 GiB per GPU; 0.88
+# leaves ~11 GiB KV cache per GPU (~1.15M tokens/rank, 9.21M/node) and max_num_seqs = 256 avoids
+# startup CUDA graph OOM.
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+gpu_memory_utilization = 0.88
+max_num_seqs = 256
+
+# Scaled proportionally from 512 at 4 replicas (0 preemptions measured at 4+4) to 1,024 at 8 replicas.
+[orchestrator.concurrency]
+max_inflight = 1024
