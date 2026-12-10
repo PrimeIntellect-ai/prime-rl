@@ -68,11 +68,16 @@ H100 80GB RL and SFT overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3
 Mini; the SFT overlays reuse the RL trainer layout and are not tested as SFT.
 They keep the 1+1 node count, use cp 8 on the trainer (with activation offloading except Inkling 2
 Mini, which keeps it off), and fit inference in 80 GB (Inkling 2 Mini uses TP2 × DP4 instead of DP8
-to leave KV headroom). Measured runs: Qwen3.6-35B-A3B (math, 5 steps, Model Factory): 61.9 GiB peak
-allocated, 2.0-2.3k tok/s per GPU; Inkling 2 Mini (math, H200 SM90 with inference capped at
-`gpu_memory_utilization = 0.50` to simulate 80 GB): 71.2 GiB peak allocated (77.8 GiB reserved),
-17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per
-inference node.
+to leave KV headroom). An H100 80GB RL overlay also exists for Qwen3.8 Flash Next (6+12 nodes, cp 8,
+ep 8, real Muon, DEP8 BF16 inference with SM90 prefill tuning; 5 trainer nodes OOM). Measured runs:
+Qwen3.6-35B-A3B (math, 5 steps, Model Factory): 61.9 GiB peak allocated, 2.0-2.3k tok/s per GPU;
+Inkling 2 Mini (math, H200 SM90 with inference capped at `gpu_memory_utilization = 0.50` to simulate
+80 GB): 71.2 GiB peak allocated (77.8 GiB reserved), 17.1k tok/s (2.1k per GPU), mismatch KL 0.0012
+without router replay, ~5.1-5.5k decode tok/s per inference node; Qwen3.8 Flash Next (tool-use, 5
+steps, measured at 6+6 H100s on Model Factory; overlay scaled to 6+12): 69.3-69.5 GiB peak allocated
+(~77.1 GiB incl. non-torch), 38.5-44.0k tok/s (802-917 per GPU), steady steps of 3.6-4.0 min with
+52-53% trainer wait at 6+6, mismatch KL 0.0062-0.0100, 5.52M KV tokens per DEP8 inference node
+(0 preemptions).
 
 ## Verified Platform Runs
 
@@ -129,7 +134,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.5-9b` | [✓](qwen3.5-9b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-9b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-flash-next/gpu/rl/h100.toml) | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
 GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16
 trainer, 16 inference), and `gpu/rl/h200_10nodes.toml` is the measured 10-node layout (6 trainer, 4
