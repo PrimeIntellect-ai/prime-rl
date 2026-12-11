@@ -8,7 +8,7 @@ from torch.distributed.tensor import DTensor
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.orchestrator.clients import load_lora_adapter
-from prime_rl.trainer.lora import get_lora_state, save_lora_config
+from prime_rl.trainer.lora import get_lora_state, policy_state_dict, save_lora_config
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
     RECEIVER_READY_MARKER,
@@ -59,7 +59,7 @@ class FileSystemWeightSender(WeightSender):
                     dropout=self.lora_config.dropout,
                 )
         else:
-            state_dict = gather_weights_parallel(model)
+            state_dict = gather_weights_parallel(model, policy_state_dict(model))
             state_dict = convert_state_dict_to_hf(model, state_dict)
             self.logger.debug(f"Saving weights to {step_dir}")
             save_state_dict_parallel(state_dict, step_dir)

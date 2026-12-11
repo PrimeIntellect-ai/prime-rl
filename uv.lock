@@ -5418,7 +5418,6 @@ dependencies = [
     { name = "numpy" },
     { name = "obstore" },
     { name = "openai" },
-    { name = "orjson" },
     { name = "pillow" },
     { name = "prime-pydantic-config" },
     { name = "prime-rl-configs" },
@@ -5622,7 +5621,6 @@ requires-dist = [
     { name = "nvidia-ml-py", marker = "sys_platform == 'linux' and extra == 'train'", specifier = ">=12.575.51" },
     { name = "obstore", specifier = ">=0.12.0" },
     { name = "openai", specifier = ">=1.106.1" },
-    { name = "orjson", specifier = ">=3.11.0" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "prime-kernels", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'kernels'", url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/prime_kernels-0.1.0+cu130torch2.14.0-cp312-cp312-linux_aarch64.whl" },
     { name = "prime-kernels", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'kernels'" },
@@ -5707,7 +5705,7 @@ requires-dist = [
     { name = "renderers", specifier = ">=0.1.11" },
     { name = "tomli", specifier = ">=2.2.1" },
     { name = "tomli-w", specifier = ">=1.2.0" },
-    { name = "verifiers", specifier = ">=0.5.0" },
+    { name = "verifiers", specifier = ">=0.5.1" },
 ]
 
 [[package]]
@@ -8332,7 +8330,6 @@ dependencies = [
     { name = "mcp" },
     { name = "numpy" },
     { name = "openai" },
-    { name = "orjson" },
     { name = "prime-pydantic-config", extra = ["toml"] },
     { name = "prime-sandboxes" },
     { name = "prime-tunnel" },
@@ -8368,7 +8365,6 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.1.0" },
     { name = "openai", specifier = ">=2.54.0,<3.0.0" },
     { name = "openenv", marker = "extra == 'openenv'", specifier = ">=0.4.1" },
-    { name = "orjson", specifier = ">=3.10.0" },
     { name = "prime-pydantic-config", extras = ["toml"], specifier = ">=0.4.3" },
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },

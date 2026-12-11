@@ -1,0 +1,18 @@
+# SFT for qwen4-35b-a3b. Model settings only: compose it with a compute overlay from `gpu/sft/`
+# and a data config from `recipes/data/sft/`:
+#
+#   uv run sft @ recipes/qwen4-35b-a3b/sft.toml @ recipes/qwen4-35b-a3b/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+[model]
+name = "Qwen/Qwen4-35B-A3B"
+
+[tokenizer]
+trust_remote_code = true
+
+[optim]
+type = "muon"
+
+[data]
+seq_len = 262144
+
+[slurm]

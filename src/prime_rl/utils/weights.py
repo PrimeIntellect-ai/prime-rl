@@ -214,8 +214,10 @@ def drop_frozen_ngram_tables(model: nn.Module, state_dict: dict[str, Tensor]) ->
     return {key: value for key, value in state_dict.items() if resolve_fqn(model, key) not in frozen}
 
 
-def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> dict[str, Tensor]:
-    """Gather distributed weights cooperatively, each rank keeping a slice on CPU.
+def gather_weights_parallel(
+    model: nn.Module, state_dict: dict[str, Tensor], dtype: torch.dtype = torch.bfloat16
+) -> dict[str, Tensor]:
+    """Gather ``model``'s weights in ``state_dict`` cooperatively, each rank keeping a slice on CPU.
 
     Every rank participates in the per-tensor all-gathers (a ``full_tensor`` call is
     collective and materializes the full tensor on all ranks anyway), but instead of
@@ -232,7 +234,7 @@ def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat1
     """
     keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
     world = get_world()
-    state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+    state_dict = drop_frozen_ngram_tables(model, state_dict)
     # A trainable n-gram table would be gathered whole on every rank; reject one that no chunked conversion splits.
     get_chunked_conversion_ops(model, state_dict)
     owners = partition_weights(state_dict, world.world_size, dtype)

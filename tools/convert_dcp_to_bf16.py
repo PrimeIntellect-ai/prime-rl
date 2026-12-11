@@ -15,7 +15,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor, nn
-from torch.distributed.checkpoint import DefaultLoadPlanner, FileSystemReader, Metadata
+from torch.distributed.checkpoint import FileSystemReader, Metadata
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex
 from torch.distributed.checkpoint.planner import LoadPlan
 from torch.distributed.checkpoint.planner_helpers import create_read_items_for_chunk_list
@@ -25,6 +25,7 @@ from transformers.utils import CONFIG_NAME, SAFE_WEIGHTS_INDEX_NAME, cached_file
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import load_generation_config
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner
 from prime_rl.trainer.model import freeze_engram_tables, get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Passthrough
@@ -49,7 +50,9 @@ def resolve_dcp_dir(ckpt_dir: Path) -> Path:
     raise FileNotFoundError(f"No DCP checkpoint found at {ckpt_dir}")
 
 
-def resolve_run_configs(step_dir: Path) -> tuple[TrainerModelConfig, TokenizerConfig]:
+def resolve_run_configs(
+    step_dir: Path, *, trust_remote_code: bool = False
+) -> tuple[TrainerModelConfig, TokenizerConfig]:
     logger = get_logger()
     config_dir = get_config_dir(step_dir.parent.parent)
     for name in RUN_CONFIG_NAMES:
@@ -69,6 +72,12 @@ def resolve_run_configs(step_dir: Path) -> tuple[TrainerModelConfig, TokenizerCo
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
+            if not trust_remote_code and (model.get("trust_remote_code") or tokenizer.get("trust_remote_code")):
+                raise ValueError(
+                    f"The run config {path} sets trust_remote_code: rerun the export with --trust-remote-code to run "
+                    "the model's custom code"
+                )
+            model["trust_remote_code"] = tokenizer["trust_remote_code"] = trust_remote_code
             return TrainerModelConfig(**model), TokenizerConfig(**tokenizer)
     raise FileNotFoundError(f"No resolved run config ({' or '.join(RUN_CONFIG_NAMES)}) found under {config_dir}")
 
@@ -104,7 +113,7 @@ class MetadataReader(FileSystemReader):
         return self.metadata
 
 
-class RowSlicePlanner(DefaultLoadPlanner):
+class RowSlicePlanner(SafeLoadPlanner):
     """Read a row interval directly into a shard-sized CPU tensor."""
 
     def __init__(self, start: int):
@@ -123,13 +132,13 @@ class RowSlicePlanner(DefaultLoadPlanner):
         return self.state_dict[index.fqn]
 
 
-def open_checkpoint(ckpt_dir: Path, source: str | None = None) -> Checkpoint:
+def open_checkpoint(ckpt_dir: Path, source: str | None = None, *, trust_remote_code: bool = False) -> Checkpoint:
     logger = get_logger()
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("CPU export requires one process; use --workers instead of torchrun")
     dcp_dir = resolve_dcp_dir(ckpt_dir)
-    metadata = FileSystemReader(dcp_dir).read_metadata()
-    model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent)
+    metadata = SafeFileSystemReader(dcp_dir).read_metadata()
+    model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent, trust_remote_code=trust_remote_code)
     check_not_lora(model_config, metadata)
     if model_config.attn == "auto":
         # attn=auto resolves on the training GPU; any flash backend builds the same meta model.
@@ -217,6 +226,7 @@ def load_layer(checkpoint: Checkpoint, keys: list[str]) -> dict[str, Tensor]:
     dcp_load(
         {"app": {"model": state_dict}},
         storage_reader=MetadataReader(checkpoint.dcp_dir, checkpoint.metadata),
+        planner=SafeLoadPlanner(),
         no_dist=True,
     )
     return convert_state_dict_to_hf(model, state_dict)
@@ -416,10 +426,11 @@ def convert(
     workers: int = 1,
     overwrite: bool = False,
     source: str | None = None,
+    trust_remote_code: bool = False,
 ) -> Path:
     """Export a full trainer checkpoint with CPU streaming only."""
     logger = get_logger()
-    checkpoint = open_checkpoint(ckpt_dir, source)
+    checkpoint = open_checkpoint(ckpt_dir, source, trust_remote_code=trust_remote_code)
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights", overwrite)
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
@@ -449,9 +460,21 @@ def main() -> None:
         default=None,
         help="HF checkpoint (dir or repo) to copy untrained tensors from, e.g. frozen n-gram tables (default: the run's model)",
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run custom code that the model or tokenizer names (default: off, whatever the run config sets)",
+    )
     args = parser.parse_args()
     setup_logger("info")
-    convert(args.ckpt_dir, args.output_dir, workers=args.workers, overwrite=args.overwrite, source=args.source)
+    convert(
+        args.ckpt_dir,
+        args.output_dir,
+        workers=args.workers,
+        overwrite=args.overwrite,
+        source=args.source,
+        trust_remote_code=args.trust_remote_code,
+    )
 
 
 if __name__ == "__main__":

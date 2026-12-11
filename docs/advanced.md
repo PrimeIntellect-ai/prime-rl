@@ -28,6 +28,7 @@ The trainer only runs `prime-rl`'s own model implementations, selected from the 
 | Qwen3.5 MoE | `Qwen/Qwen3.5-35B-A3B`, … | ✅ | ✅ |
 | Qwen3.5 VLMs | see [Multimodal training](#multimodal-training) | MoE only | ✅ |
 | Qwen3.8 Flash Next VLM | `Qwen/Qwen3.8-Flash-Next` | ✅ | ✅ |
+| Qwen4 MoE VLM | `Qwen/Qwen4-35B-A3B` | ✅ | ✅ |
 | Laguna | `poolside/Laguna-XS.2` | ✅ | ✅ |
 | MiniMax M2 | `MiniMax/MiniMax-M2` | ✅ | ✅ |
 | Muse Glimmer (text only) | `meta-models/Muse-Glimmer-30B` | — | ✅ |
@@ -192,6 +193,7 @@ The built-in VLM registry covers:
 | Qwen3.5 | `qwen3_5` |
 | Qwen3.5-MoE | `qwen3_5_moe` |
 | Qwen3.8 Flash Next | `qwen4_exp` |
+| Qwen4 MoE | `qwen4_moe` |
 
 The trainer finds the vision encoder at `model.visual` and the language model at `model.language_model`.
 
@@ -233,7 +235,9 @@ dropout = 0.0
 
 `target_modules` defaults to a reasonable cross-family set (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `experts`, plus a few latent-projection names for Nemotron). Unknown names are silently ignored, so the defaults work across architectures. Add architecture-specific names to extend coverage (e.g. `in_proj` / `out_proj` for Mamba).
 
-LoRA is supported across SFT and RL. NCCL weight broadcast is **not** supported with LoRA — the default NCCL transport automatically falls back to filesystem when LoRA is enabled. Broadcast dirs of LoRA runs contain the raw adapter (`adapter_model.safetensors` + `adapter_config.json`). With LoRA on, the inference server registers the adapter under the model name and serves the base model as `<model>-base`.
+LoRA is supported across SFT and RL. By default the trainer sends only the adapter, which in-memory transports cannot carry, so the default NCCL transport automatically falls back to filesystem when LoRA is enabled. Broadcast dirs of these runs contain the raw adapter (`adapter_model.safetensors` + `adapter_config.json`), and the inference server registers the adapter under the model name and serves the base model as `<model>-base`.
+
+With `merge_for_inference = true`, the trainer merges the adapter into the base weights at every broadcast and sends full weights, as for full fine-tuning: every transport works (NCCL by default), and inference serves a plain model under its own name, without LoRA. Each broadcast then moves the whole model instead of the adapter, and each trainer GPU holds a copy of its shards of the adapted weights while it runs. With ModelExpress, keep a copying `staging_mode` (`COPY_TO_HOST`, the default).
 
 ## Disaggregated Prefill/Decode Inference
 
