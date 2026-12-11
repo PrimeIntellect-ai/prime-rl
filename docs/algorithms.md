@@ -423,6 +423,18 @@ max_penalty = 10             # cap on the counted breaks (M)
 apply_to = "all"
 ```
 
+The `time` penalty ranks solved rollouts by their time against their group's: a rollout with reward $\geq 1$ becomes $r - \min(1, \lambda (t / \tilde t - 1) + \gamma \min(M, K))$, where $t$ is its span, from its first model call to the end of its last with all agents together and less the time it sat checkpointed before a restore, $\tilde t$ the median span of the group's finished rollouts, $\lambda$ the `weight`, and $K$, $M$, $\gamma$ the rule-break charge of `budget`. A solve at the group's median keeps its reward, a slower one pays and a faster one gains up to $\lambda$, so a solve stays worth about 1 against a failure whatever the task's length. With `one_sided = true` a faster solve keeps its reward instead of gaining, so the penalty only trims solves slower than the group's typical time. A rollout is finished when its stop condition is in `finished_stop_conditions` and none of its `unfinished_metrics` is positive; if no rollout qualifies, the median falls back to the finished ones those metrics left out. The median of the group's own rollouts cancels how long the task takes and how fast it was served, which a group shares. Agents working at once count once, so splitting work across concurrent agents lowers the span while repeating it does not. Failed rollouts keep their reward. Each trace's span and its concurrency (summed model-call time over span) are logged under `timing`, and every length penalty logs what it took (negative for a gain) as `length_penalty` and, for `time`, each trace's span over its group median as `span_ratio`. The trace stream keeps them too: a trace's arrival annotation carries its `span` and `call_time`, and its ship annotation its `shaped_reward` and `length_penalty` (`penalty`, plus `span` and `median` for `time`).
+
+```toml
+[orchestrator.train.source.algo.length_penalty]
+type = "time"
+weight = 1.0                 # reward per group median of time (lambda)
+unfinished_metrics = ["population_agents_turn_capped"]
+penalty_metrics = ["format_violations"]
+penalty_weight = 0.04
+max_penalty = 10
+```
+
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.

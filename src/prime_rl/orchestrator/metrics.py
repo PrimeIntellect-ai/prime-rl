@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.credit import trace_shaped_reward
+from prime_rl.orchestrator.credit import trace_length_penalty, trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
 from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id, eval_work
 
@@ -203,12 +203,22 @@ class TimingMetrics(StatGroup):
     def total(self) -> Stat:
         return Stat([sum(getattr(trace.timing, phase).duration for phase in self.PHASES) for trace in self.traces])
 
+    @property
+    def span(self) -> Stat:
+        return Stat([trace.span for trace in self.traces])
+
+    @property
+    def concurrency(self) -> Stat:
+        return Stat([trace.call_time / trace.span for trace in self.traces if trace.span > 0])
+
     def stats(self) -> dict[str, Stat]:
         return {
             **{phase: getattr(self, phase) for phase in self.PHASES},
             "agent/model": self.agent_model,
             "agent/harness": self.agent_harness,
             "total": self.total,
+            "span": self.span,
+            "concurrency": self.concurrency,
         }
 
 
@@ -258,6 +268,22 @@ class TraceMetrics(StatGroup):
     def shaped_reward(self) -> Stat:
         """The rewards the traces' advantages derive from, over the traces that have one."""
         return Stat([value for trace in self.traces if (value := trace_shaped_reward(trace)) is not None])
+
+    @property
+    def length_penalty(self) -> Stat:
+        """What the length penalty took from the rewards, over the traces it ran on."""
+        return Stat([value["penalty"] for trace in self.traces if (value := trace_length_penalty(trace))])
+
+    @property
+    def span_ratio(self) -> Stat:
+        """Each trace's span over its group's median span, over the traces the ``time`` penalty measured."""
+        return Stat(
+            [
+                value["span"] / value["median"]
+                for trace in self.traces
+                if (value := trace_length_penalty(trace)) and value.get("median")
+            ]
+        )
 
     @property
     def timing(self) -> TimingMetrics:
@@ -311,6 +337,8 @@ class TraceMetrics(StatGroup):
         for name in self.DISTRIBUTIONS:
             out.distribution(f"{prefix}/{name}", stats[name])
         out.distribution(f"{prefix}/shaped_reward", self.shaped_reward)
+        out.distribution(f"{prefix}/length_penalty", self.length_penalty)
+        out.distribution(f"{prefix}/span_ratio", self.span_ratio)
         for name in self.RATES:
             out.rate(f"{prefix}/{name}", {"mean": sum(stats[name].values)}, len(stats[name].values))
         for name, group in (("timing", self.timing), ("metrics", self.metrics), ("rewards", self.rewards)):

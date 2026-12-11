@@ -5,6 +5,7 @@ lists, and the orchestrator writes the worker's bytes as they are."""
 import asyncio
 
 import orjson
+import pytest
 import verifiers.v1 as vf
 from prime_runs.sinks.base import stamp_run, to_mapping
 from prime_runs.sinks.traces import names_run
@@ -23,8 +24,9 @@ from prime_rl.monitors.file.traces.index import index_record, index_row
 from prime_rl.monitors.file.traces.live import get_live_dir, read_live
 from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
-from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages
+from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages, assign_reward_advantage
 from prime_rl.orchestrator.annotations import log_arrival, stamp_arrival, stamp_batch
+from prime_rl.orchestrator.credit import LENGTH_PENALTY_KEY
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
 
 
@@ -49,7 +51,8 @@ def _assert_plain_streams(node: dict) -> None:
 def test_received_episode_writes_plain_records(tmp_path):
     received, deltas = _over_the_wire(whole_episode([trace()]))
     record = received.take_record()
-    assign_advantage(received.traces[0], 0.7)
+    assign_reward_advantage(received.traces[0], 0.9, 0.2)
+    received.traces[0].info[LENGTH_PENALTY_KEY] = {"penalty": 0.1, "span": 600.0, "median": 900.0}
 
     monitor = FileMonitor(FileMonitorConfig())
     asyncio.run(monitor.init(tmp_path))
@@ -81,10 +84,14 @@ def test_received_episode_writes_plain_records(tmp_path):
     stream = get_annotations_dir(tmp_path) / "unknown"
     arrival, shipped = (orjson.loads(line) for line in chunk_path(stream, 0).read_bytes().splitlines())
     assert arrival["info"]["arrival"]["step"] == 1 and arrival["info"]["kind"] == "train"
-    assert shipped["info"]["advantage"] == 0.7 and shipped["info"]["effective"]
+    assert arrival["info"]["span"] == received.traces[0].span
+    assert shipped["info"]["advantage"] == pytest.approx(0.7) and shipped["info"]["effective"]
+    # with what the length penalty took and the shaped reward the advantage derives from
+    assert shipped["info"]["shaped_reward"] == 0.9
+    assert shipped["info"]["length_penalty"] == {"penalty": 0.1, "span": 600.0, "median": 900.0}
     # A reader folding the updates onto the record sees the advantage on every sampled token
     fold_trace_updates(written["traces"][0], [arrival, shipped])
-    assert [node.get("advantages") for node in written["traces"][0]["nodes"]] == [None, None, [0.7, 0.7]]
+    assert [node.get("advantages") for node in written["traces"][0]["nodes"]] == [None, None, [pytest.approx(0.7)] * 2]
 
 
 def test_received_episode_encodes_as_its_record_did(tmp_path):

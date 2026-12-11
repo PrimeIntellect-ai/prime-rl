@@ -76,6 +76,8 @@ def mk(
         nodes=[SimpleNamespace(advantages=None, sampler_support=None)],
         branch_advantages={},
         calls=[],
+        span=0.0,
+        call_time=0.0,
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
             agent=SimpleNamespace(
