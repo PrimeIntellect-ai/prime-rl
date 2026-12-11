@@ -436,7 +436,7 @@ def setup_client(
             "renderer_model_name": renderer_model_name,
         }
         if is_renderer
-        else {"cache_retention": client_config.cache_retention}
+        else {"cache_retention": "long"}
     )
     return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **extra)
 
