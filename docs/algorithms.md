@@ -548,7 +548,7 @@ Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `
 
 Three small implementations are included:
 
-- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (`<= 0.75`) have weight `1.0`, and `easy` (`<= 1.0`) has weight `0.0` so easy tasks are never resampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (below `1.0`) have weight `1.0`, and `easy` (`1.0`) has weight `0.0`: a task is no longer resampled once a group solves it fully (every rollout has reward `1.0`), while tasks that are partly solved or never solved keep being sampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
 - `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
 
@@ -561,7 +561,7 @@ threshold = 0.25
 weight = 1.0
 
 [orchestrator.train.source.curriculum.sampler.pools.normal]
-threshold = 0.75
+threshold = 0.9999999999999999  # largest float below 1.0
 weight = 1.0
 
 [orchestrator.train.source.curriculum.sampler.pools.easy]
