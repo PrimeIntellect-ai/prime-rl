@@ -85,6 +85,29 @@ class AdvRangeGateConfig(BaseConfig):
 AdmissionGateConfig: TypeAlias = AdvRangeGateConfig
 
 
+class HardTaskGroupSizeConfig(BaseConfig):
+    """Sample tasks with a low recent pass rate at a larger group size."""
+
+    multiplier: int = Field(2, ge=1)
+    """A hard task's group has ``group_size * multiplier`` rollouts."""
+
+    max_pass_rate: float = Field(1 / 16, ge=0, le=1)
+    """A task is hard when its pass rate (mean reward of its trainable rollouts) over its
+    last ``window`` groups is at most this."""
+
+    min_sightings: int = Field(1, ge=1)
+    """Groups a task must have finalized before it can count as hard."""
+
+    window: int = Field(4, ge=1)
+    """Most recent finalized groups per task that make up its pass rate."""
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if self.min_sightings > self.window:
+            raise ValueError("min_sightings must be at most window")
+        return self
+
+
 class CurriculumConfig(BaseConfig):
     """Task sampler and admission gates of a training source."""
 
@@ -96,3 +119,7 @@ class CurriculumConfig(BaseConfig):
     gates: dict[str, AdmissionGateConfig] = Field(default_factory=dict)
     """Named admission policies. Every gate observes every finalized group,
     and a group trains only when every gate admits it."""
+
+    hard_tasks: HardTaskGroupSizeConfig | None = None
+    """Draw hard tasks (low recent pass rate) with a larger group. None draws every
+    group at the source's ``group_size``."""
