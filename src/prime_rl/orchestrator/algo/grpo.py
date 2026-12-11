@@ -145,7 +145,10 @@ class GRPOAlgorithm(Algorithm):
             cost = torch.tensor(
                 [length_penalty.weight * (trace.span / median - 1) if median else 0.0 for trace in traces],
                 dtype=torch.float64,
-            ) + rule_break_cost(length_penalty, traces)
+            )
+            if length_penalty.one_sided:
+                cost = cost.clamp(min=0)
+            cost = cost + rule_break_cost(length_penalty, traces)
             penalty = cost.clamp(max=1).masked_fill(rewards < 1.0, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
             for trace in traces:

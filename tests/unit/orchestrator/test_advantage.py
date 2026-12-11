@@ -386,6 +386,14 @@ def test_time_penalty_charges_solves_against_the_group_median_span():
     slow = [episode(1.0, 1800), episode(1.0, 9000), episode(0.0, 900), episode(0.0, 900), episode(0.0, 900)]
     assert _shaped(_grpo_heads(slow, length_penalty=TimeLengthPenaltyConfig()))[:2] == pytest.approx([0.0, 0.0])
 
+    # one-sided: the faster solve keeps 1 instead of gaining, the slower one pays as before
+    one_sided = TimeLengthPenaltyConfig(
+        weight=0.2, one_sided=True, unfinished_metrics=["capped"], penalty_metrics=["breaks"], penalty_weight=0.04
+    )
+    assert _shaped(_grpo_heads(group, length_penalty=one_sided))[:2] == pytest.approx(
+        [1.0, 1 - 0.2 * (1200 / 900 - 1) - 0.04 * 3]
+    )
+
     # a rollout without a span leaves its group uncharged
     unknown = [episode(1.0, 600), episode(1.0, 1200), episode(0.0, 900)]
     unknown[0].traces[0].calls[0].time = TimeSpan()

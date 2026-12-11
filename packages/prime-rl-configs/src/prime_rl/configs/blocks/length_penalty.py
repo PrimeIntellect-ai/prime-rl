@@ -132,6 +132,10 @@ class TimeLengthPenaltyConfig(RuleBreakPenaltyConfig):
     """Reward per group median of time: a solve at ``1 + 1 / weight`` times the median keeps no reward, and one with
     no time at all gains ``weight``."""
 
+    one_sided: bool = False
+    """Charge only solves slower than the group median: a faster solve keeps its reward instead of gaining up to
+    ``weight``. The penalty then trims slow solves without rewarding speed past the group's typical time."""
+
     finished_stop_conditions: list[str] = ["agent_completed"]
     """Stop conditions (``Trace.stop_condition``) of finished rollouts, whose spans set the group's median. Limits and
     violations leave a rollout out."""
