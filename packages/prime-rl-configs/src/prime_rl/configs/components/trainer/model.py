@@ -246,6 +246,9 @@ class TrainerModelConfig(BaseModelConfig):
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for gradient/parameter reductions."""
 
+    bf16_grad_transport: bool = False
+    """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"``."""
+
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
@@ -280,6 +283,12 @@ class TrainerModelConfig(BaseModelConfig):
     def validate_scratch_lora(self):
         if self.init.type == "scratch" and self.lora is not None:
             raise ValueError('model.lora adapts pretrained weights, which model.init.type = "scratch" does not load')
+        return self
+
+    @model_validator(mode="after")
+    def bf16_grad_transport_requires_fp32_reduce(self):
+        if self.bf16_grad_transport and self.reduce_dtype != "float32":
+            raise ValueError('model.bf16_grad_transport sums in FP32, so it needs model.reduce_dtype = "float32"')
         return self
 
     @model_validator(mode="after")
