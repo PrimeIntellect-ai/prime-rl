@@ -117,29 +117,38 @@ def _patch_qwen4_config_loading() -> None:
         return
 
     def parse(self, model, trust_remote_code, revision=None, code_revision=None, **kwargs):
-        peek_kwargs = {
+        clean_kwargs = {
             **vllm_config_utils.without_trust_remote_code(kwargs),
             "local_files_only": huggingface_hub.constants.HF_HUB_OFFLINE,
         }
-        peek_kwargs.pop("hf_overrides", None)
+        hf_overrides = clean_kwargs.pop("hf_overrides", None)
         config_dict, _ = PreTrainedConfig.get_config_dict(
             model,
             revision=revision,
             code_revision=code_revision,
-            **peek_kwargs,
+            **clean_kwargs,
         )
         model_type = config_dict.get("model_type")
         if model_type in ("qwen4_moe", "qwen4_moe_text"):
             adapted = copy.deepcopy(config_dict)
+            from_dict_kwargs = dict(clean_kwargs)
+            from_dict_kwargs.setdefault("name_or_path", str(model))
             if model_type == "qwen4_moe":
                 for section in ("text", "vision"):
                     if f"{section}_config" in adapted:
                         adapted[f"{section}_config"]["model_type"] = f"qwen4_exp_{section}"
                 adapted["model_type"] = "qwen4_exp"
-                config = Qwen4ExpConfig.from_dict(adapted, name_or_path=str(model))
+                config = Qwen4ExpConfig.from_dict(adapted, **from_dict_kwargs)
             else:
                 adapted["model_type"] = "qwen4_exp_text"
-                config = Qwen4ExpTextConfig.from_dict(adapted, name_or_path=str(model))
+                config = Qwen4ExpTextConfig.from_dict(adapted, **from_dict_kwargs)
+            if hf_overrides is not None:
+                if callable(hf_overrides):
+                    config = hf_overrides(config)
+                elif isinstance(hf_overrides, dict):
+                    for k, v in hf_overrides.items():
+                        setattr(config, k, v)
+            config = vllm_config_utils._maybe_remap_hf_config_attrs(config)
             return adapted, config
         return original_parse(
             self,
@@ -158,6 +167,7 @@ def patch_qwen4_moe() -> None:
     """Register Qwen4 MoE (``Qwen4MoeForConditionalGeneration``) and ``qwen4`` parsers on vLLM 0.34."""
     from vllm.config import engram as engram_cfg
     from vllm.config import vllm as vllm_cfg
+    from vllm.model_executor.models import config as model_configs
     from vllm.model_executor.models.registry import ModelRegistry
 
     supported = ModelRegistry.get_supported_archs()
@@ -172,6 +182,10 @@ def patch_qwen4_moe() -> None:
     ModelRegistry.register_model(
         "Qwen4MoeForConditionalGeneration",
         "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
+    )
+    model_configs.MODELS_CONFIG_MAP.setdefault("Qwen4MoeForCausalLM", model_configs.Qwen4ExpForCausalLMConfig)
+    model_configs.MODELS_CONFIG_MAP.setdefault(
+        "Qwen4MoeForConditionalGeneration", model_configs.Qwen4ExpForConditionalGenerationConfig
     )
     for arch in _QWEN4_MOE_ARCHS:
         engram_cfg._NGRAM_LAYER_FIELDS.setdefault(arch, "ple_layer_ids")

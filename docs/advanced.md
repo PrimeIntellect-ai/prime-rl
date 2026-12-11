@@ -28,6 +28,7 @@ The trainer only runs `prime-rl`'s own model implementations, selected from the 
 | Qwen3.5 MoE | `Qwen/Qwen3.5-35B-A3B`, … | ✅ | ✅ |
 | Qwen3.5 VLMs | see [Multimodal training](#multimodal-training) | MoE only | ✅ |
 | Qwen3.8 Flash Next VLM | `Qwen/Qwen3.8-Flash-Next` | ✅ | ✅ |
+| Qwen4 MoE VLM | `Qwen/Qwen4-35B-A3B` | ✅ | ✅ |
 | Laguna | `poolside/Laguna-XS.2` | ✅ | ✅ |
 | MiniMax M2 | `MiniMax/MiniMax-M2` | ✅ | ✅ |
 | Muse Glimmer (text only) | `meta-models/Muse-Glimmer-30B` | — | ✅ |
@@ -190,6 +191,7 @@ The built-in VLM registry covers:
 | Qwen3.5 | `qwen3_5` |
 | Qwen3.5-MoE | `qwen3_5_moe` |
 | Qwen3.8 Flash Next | `qwen4_exp` |
+| Qwen4 MoE | `qwen4_moe` |
 
 The trainer finds the vision encoder at `model.visual` and the language model at `model.language_model`.
 

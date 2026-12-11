@@ -20,3 +20,5 @@ ep = 8
 [inference.vllm]
 tensor_parallel_size = 1
 data_parallel_size = 8
+prefill_schedule_interval = 2
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }

@@ -21,7 +21,6 @@ lr = 1e-6
 
 [inference]
 enable_fp32_lm_head = true
-enable_fp32_router_logits = true
 
 [inference.vllm]
 max_model_len = 262144
