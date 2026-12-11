@@ -45,9 +45,11 @@ def apply_shared_vllm_patches():
     if routes_in_kv_enabled():
         # Replaces vLLM's routed-experts connectors, which the patches above modify.
         monkey_patch_routed_experts_in_kv_cache()
+    from prime_rl.inference.vllm.activation_probe import patch_activation_probe
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
+    patch_activation_probe()
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
