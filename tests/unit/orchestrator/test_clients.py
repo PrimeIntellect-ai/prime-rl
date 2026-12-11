@@ -283,16 +283,17 @@ def test_setup_client_preserves_chat_client_defaults():
         api_key_var="PRIME_API_KEY",
         base_url="http://worker-a:8000/v1",
         headers={},
+        cache_retention="long",
     )
 
-    cached = setup_client(
+    short = setup_client(
         ClientConfig(
             base_url="http://worker-a:8000/v1",
             api_key_var="PRIME_API_KEY",
-            cache_retention="long",
+            cache_retention="short",
         )
     )
-    assert cached.cache_retention == "long"
+    assert short.cache_retention == "short"
 
 
 @pytest.mark.parametrize(
