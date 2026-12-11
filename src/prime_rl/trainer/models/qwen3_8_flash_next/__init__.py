@@ -3,6 +3,9 @@ from prime_rl.trainer.models.qwen3_8_flash_next.configuration_qwen3_8_flash_next
     Qwen3_8FlashNextConfig,
     Qwen3_8FlashNextTextConfig,
     Qwen3_8FlashNextVisionConfig,
+    Qwen4MoeConfig,
+    Qwen4MoeTextConfig,
+    Qwen4MoeVisionConfig,
 )
 from prime_rl.trainer.models.qwen3_8_flash_next.hyper_connection import ExpandedRMSNorm, HyperConnection
 from prime_rl.trainer.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import (
@@ -30,5 +33,8 @@ __all__ = [
     "Qwen3_8FlashNextVisionConfig",
     "Qwen3_8FlashNextVisionModel",
     "Qwen3_8FlashNextVLMModel",
+    "Qwen4MoeConfig",
+    "Qwen4MoeTextConfig",
+    "Qwen4MoeVisionConfig",
     "RotaryEmbedding",
 ]

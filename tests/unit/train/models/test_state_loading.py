@@ -45,6 +45,8 @@ from prime_rl.trainer.models import (
     Qwen3_8FlashNextConfig,
     Qwen3_8FlashNextTextConfig,
     Qwen3MoeConfig,
+    Qwen4MoeConfig,
+    Qwen4MoeTextConfig,
     custom_causal_lm_from_config,
 )
 from prime_rl.trainer.models.conversion_ops import ConvOp, Rename, Stack, apply_hf_to_prime, apply_prime_to_hf
@@ -602,6 +604,30 @@ SUPPORTED_MODEL_CONFIGS = {
         make_ngram_vocab_size_divisible_by=8,
         split_ngram_parts=3,
     ),
+    "qwen4_moe": lambda: Qwen4MoeTextConfig(
+        vocab_size=32,
+        bos_token_id=31,
+        eos_token_id=31,
+        hidden_size=16,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=1,
+        linear_num_value_heads=1,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        hc_count=2,
+        hc_lowrank=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=16,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=17,
+        make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=3,
+    ),
     "afmoe": lambda: AfmoeConfig(
         vocab_size=64,
         hidden_size=32,
@@ -832,6 +858,9 @@ SUPPORTED_MODEL_CONFIGS = {
     ),
     "qwen3_8_flash_next_composite": lambda: Qwen3_8FlashNextConfig(
         text_config=SUPPORTED_MODEL_CONFIGS["qwen3_8_flash_next"](), language_model_only=True
+    ),
+    "qwen4_moe_composite": lambda: Qwen4MoeConfig(
+        text_config=SUPPORTED_MODEL_CONFIGS["qwen4_moe"](), language_model_only=True
     ),
     "inkling2_text": lambda: Inkling2TextConfig(**_inkling2_text_config()),
     "inkling2_loop_text": lambda: Inkling2LoopTextConfig(
