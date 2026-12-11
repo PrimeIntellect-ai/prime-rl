@@ -1,19 +1,32 @@
-# H200 overlay for sft.toml: 7 trainer nodes, ep 8, cp 8, the RL overlay's trainer.
+# H200 overlay for sft.toml: 8 trainer nodes at 131k, cp 8, ep 8, bf16 with Muon, optimizer
+# offload, full activation checkpointing, and single-inflight activation offloading.
 #
 #   uv run sft @ recipes/deepseek-v4.1-flash/sft.toml @ recipes/deepseek-v4.1-flash/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+#
+# Measured on 8x H200 with real variable-length 131k traces (`pad_to_seq_len = false`, the default):
+# - `reduce_dtype = "bfloat16"` lifts throughput ~25% over fp32 reductions (36.0 -> 28.7 s/step,
+#   65k -> 82k tok/s, MFU 10.0% -> 12.6%) and trims peak memory (129.0 -> 127.4 GiB), with matching
+#   loss and zero NaNs.
+# - `max_inflight_activations = 1` keeps steady-state peak memory at ~126.3 GiB / 139.8 GiB (90.3%)
+#   at 26.4-27.4 s/step (2 packed rows per DP rank, ~1.64M tokens/step).
 
 [model]
 ep = 8
 cp = 8
+offload = "optimizer"
+reduce_dtype = "bfloat16"
 
-[model.moe.compute]
-type = "deepgemm_fp8"
+[model.ac]
+freq = 1
+
+[model.ac_offloading]
+max_inflight_activations = 1
 
 [data]
-# batch_size * cp must divide by world_size * micro_batch_size: 7 * 8 by 56.
-batch_size = 7
+# batch_size * cp must divide by world_size * micro_batch_size: 16 * 8 by 64 (2 rows per DP rank).
+batch_size = 16
 micro_batch_size = 1
 
 [deployment]
 type = "multi_node"
-num_train_nodes = 7
+num_train_nodes = 8
