@@ -75,16 +75,20 @@ class TrainSource(Reconfigurable):
         self.weights = [float(ratios[name]) for name in self.env_names]
 
     def next_task(self, *, step: int) -> TaskRequest:
+        group_id = str(uuid.uuid4())
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
             env_name, task, group_size = self.reopened.popleft()
+            self.curricula[env_name].sampler.on_group_opened(
+                group_id, task_key=task.key, rollouts=group_size, step=step
+            )
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task, group_size = self.curricula[env_name].sampler.next_with_rollouts(
                 step=step,
                 default_group_size=self.envs_by_name[env_name].config.group_size,
+                group_id=group_id,
             )
-        group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
         return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
 
@@ -96,7 +100,10 @@ class TrainSource(Reconfigurable):
     def close_groups(self, group_ids: Iterable[str]) -> None:
         """Close groups that shipped samples or finalized without training."""
         for group_id in group_ids:
-            self.open_groups.pop(group_id, None)
+            closed = self.open_groups.pop(group_id, None)
+            if closed is not None:
+                env_name, task_key, group_size = closed
+                self.curricula[env_name].sampler.on_group_closed(group_id, task_key=task_key, rollouts=group_size)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Report a finalized group and return whether it should train."""
@@ -161,6 +168,8 @@ class TrainSource(Reconfigurable):
         """Take over a rollout checkpoint's open groups as they were: ``open_groups``
         stay open under their ids and sizes, and ``reopened`` still wait to re-run."""
         self.open_groups = {group_id: group for group_id, group in open_groups.items() if group[0] in self.curricula}
+        for group_id, (env_name, task_key, group_size) in self.open_groups.items():
+            self.curricula[env_name].sampler.on_group_opened(group_id, task_key=task_key, rollouts=group_size)
         self._reopen(reopened)
 
     def _reopen(self, open_groups: list[tuple[str, str] | tuple[str, str, int]]) -> None:

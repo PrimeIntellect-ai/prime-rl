@@ -20,9 +20,28 @@ class TaskSampler(Iterator[vf.Task], ABC):
         """Choose the next task."""
         raise NotImplementedError
 
-    def next_with_rollouts(self, *, step: int, default_group_size: int) -> tuple[vf.Task, int]:
+    def next_with_rollouts(
+        self,
+        *,
+        step: int,
+        default_group_size: int,
+        group_id: str | None = None,
+    ) -> tuple[vf.Task, int]:
         """Choose the next task and its rollout count."""
         return next(self), default_group_size
+
+    def on_group_opened(
+        self,
+        group_id: str,
+        *,
+        task_key: str | None,
+        rollouts: int,
+        step: int | None = None,
+    ) -> None:
+        """Record an already-selected group (e.g. reopened or adopted on resume)."""
+
+    def on_group_closed(self, group_id: str, *, task_key: str | None, rollouts: int) -> None:
+        """Release any per-group state when a group closes (shipped, dropped, or cancelled)."""
 
     def find_task(self, key: str) -> vf.Task | None:
         """Return the task with this key, or ``None`` if the sampler cannot find it by key."""

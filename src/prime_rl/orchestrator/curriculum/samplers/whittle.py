@@ -19,7 +19,7 @@ from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.configs.components.orchestrator.curriculum import WhittleSamplerConfig
-    from prime_rl.env.heads import EpisodeHead
+    from prime_rl.env.heads import EpisodeHead, TraceHead
 
 _RHO_INIT = 0.85
 _ALPHA_0 = 1.0
@@ -118,9 +118,13 @@ class WhittleSampler(TaskSampler):
         self.token_obs = np.zeros(self.num_tasks, dtype=np.int64)
 
         self._step_count = 0
+        self._last_step: int | None = None
         self._pkpo_scale_ema: float | None = None
-        self._plan_queue: deque[tuple[int, int, dict[str, float | bool]]] = deque()
-        self._prior_snapshots: dict[int, deque[dict[str, float | bool]]] = {}
+        self._plan_queue: deque[tuple[int, int, float]] = deque()
+        self._prior_snapshots: dict[str, dict[str, float | bool]] = {}
+        self._unkeyed_snapshots: dict[int, deque[dict[str, float | bool]]] = {}
+        self._inflight_groups: dict[str, tuple[int, int]] = {}
+        self._inflight_k = np.zeros(self.num_tasks, dtype=np.int64)
 
         # Windowed metrics cleared on metrics() read.
         self._win_groups = 0
@@ -157,6 +161,24 @@ class WhittleSampler(TaskSampler):
             self.alpha = alpha_disc
             self.beta = beta_disc
 
+    def _advance_to_step(self, step: int) -> None:
+        if self._last_step is None:
+            self._last_step = step
+            return
+        if step > self._last_step:
+            for _ in range(step - self._last_step):
+                self._predict_step()
+            self._last_step = step
+            self._plan_queue.clear()
+
+    def _release_inflight(self, group_id: str | None) -> None:
+        if group_id is None:
+            return
+        entry = self._inflight_groups.pop(group_id, None)
+        if entry is not None:
+            idx, rollouts = entry
+            self._inflight_k[idx] = max(0, int(self._inflight_k[idx]) - rollouts)
+
     def _snapshot_prior(self, idx: int) -> dict[str, float | bool]:
         r = float(self.rho[idx])
         a = float(self.alpha[idx])
@@ -190,16 +212,79 @@ class WhittleSampler(TaskSampler):
         med = max(float(np.median(self.mean_tokens)), 1.0)
         return np.maximum(self.mean_tokens / med, 0.25) ** self.config.cost_exponent
 
-    def _plan_batch(self) -> None:
-        if self._step_count > 0:
-            self._predict_step()
-        else:
-            self._step_count = 1
-
-        budget = self.config.budget
-        k_min = self.config.k_min
+    def _build_plan_heap(
+        self,
+        snaps: list[dict[str, float | bool]],
+        r_tables: list[list[float]],
+        k_los: list[int],
+        pri_costs: np.ndarray | None,
+        budget: int,
+        *,
+        respect_inflight: bool,
+    ) -> tuple[list[tuple[float, int, int, int]], list[int]]:
         k_max = self.config.k_max
         eps = self.config.wakeup_prob
+        heap: list[tuple[float, int, int, int]] = []
+        base_ks = [0] * self.num_tasks
+
+        for idx in range(self.num_tasks):
+            snap = snaps[idx]
+            r_i = float(snap["rho"])
+            if r_i <= 1e-12:
+                continue
+
+            in_k = int(self._inflight_k[idx]) if respect_inflight else 0
+            if in_k >= k_max:
+                continue
+            base_ks[idx] = in_k
+
+            k_lo = k_los[idx]
+            rem_cap = min(k_max - in_k, budget)
+            if rem_cap < k_lo:
+                continue
+
+            r_vals = r_tables[idx]
+            pri_c = float(pri_costs[idx]) if pri_costs is not None else 1.0
+            best_add = k_lo
+            best_rate = -1.0
+
+            if in_k == 0:
+                a_i = float(snap["alpha"])
+                b_i = float(snap["beta"])
+                ab = a_i + b_i
+                l0 = 1.0
+                for k in range(1, rem_cap + 1):
+                    l0 *= (b_i + k - 1.0) / (ab + k - 1.0)
+                    if k < k_lo:
+                        continue
+                    rk = r_vals[k]
+                    if rk <= 1e-15:
+                        continue
+                    rho_eff = _whittle_eff_rho(r_i, l0, eps, _DELTA)
+                    rate = (rho_eff * rk) / (k * pri_c)
+                    if rate > best_rate:
+                        best_rate = rate
+                        best_add = k
+            else:
+                r_base = r_vals[in_k]
+                for add_k in range(k_lo, rem_cap + 1):
+                    gain = r_vals[in_k + add_k] - r_base
+                    if gain <= 1e-15:
+                        continue
+                    rate = (r_i * gain) / (add_k * pri_c)
+                    if rate > best_rate:
+                        best_rate = rate
+                        best_add = add_k
+
+            if best_rate > 1e-12 and best_add <= budget:
+                heapq.heappush(heap, (-best_rate, idx, in_k, in_k + best_add))
+
+        return heap, base_ks
+
+    def _plan_batch(self) -> None:
+        k_min = self.config.k_min
+        k_max = self.config.k_max
+        budget = min(self.config.budget, self.num_tasks * k_max)
         target_k = self.config.target_k
         pass1_mix = self.config.pass1_mix
         pri_costs = self._priority_costs()
@@ -207,14 +292,12 @@ class WhittleSampler(TaskSampler):
 
         snaps: list[dict[str, float | bool]] = []
         r_tables: list[list[float]] = []
-        heap: list[tuple[float, int, int, int]] = []
+        k_los: list[int] = []
 
         for idx in range(self.num_tasks):
             snap = self._snapshot_prior(idx)
             snaps.append(snap)
             r_i = float(snap["rho"])
-            a_i = float(snap["alpha"])
-            b_i = float(snap["beta"])
             mu1 = float(snap["mu1"])
             confirmed = bool(snap["confirmed"])
             n_hat = float(snap["n_hat"])
@@ -222,40 +305,20 @@ class WhittleSampler(TaskSampler):
             # Single-rollout groups require prior confirmation and advantage overrides.
             allow_k1 = confirmed and n_hat > 0.0 and k_min <= 1 and self.config.override_advantages
             k_lo = 1 if allow_k1 else max(2, k_min)
+            k_los.append(k_lo)
 
             w_alloc = r_i * (target_k * ((1.0 - mu1) ** (target_k - 1)) + pass1_mix)
             jit = float(jitters[idx])
+            n_virt = n_hat if self.config.override_advantages else 0.0
             r_vals = [0.0] * (k_max + 1)
-            for k in range(k_lo, k_max + 1):
-                r_vals[k] = _r_quad_pkpo(mu1, k, n_hat if self.config.override_advantages else 0.0, w_alloc) * jit
+            for k in range(1, k_max + 1):
+                r_vals[k] = _r_quad_pkpo(mu1, k, n_virt, w_alloc) * jit
             r_tables.append(r_vals)
-            if r_i <= 1e-12:
-                continue
 
-            pri_c = float(pri_costs[idx]) if pri_costs is not None else 1.0
-            k_hi = min(k_max, budget)
-            if k_hi < k_lo:
-                continue
-
-            l0 = 1.0
-            ab = a_i + b_i
-            best_k = k_lo
-            best_rate = -1.0
-            for k in range(1, k_hi + 1):
-                l0 *= (b_i + k - 1.0) / (ab + k - 1.0)
-                if k < k_lo:
-                    continue
-                rk = r_vals[k]
-                if rk <= 1e-15:
-                    continue
-                rho_eff = _whittle_eff_rho(r_i, l0, eps, _DELTA)
-                rate = (rho_eff * rk) / (k * pri_c)
-                if rate > best_rate:
-                    best_rate = rate
-                    best_k = k
-
-            if best_rate > 1e-12 and best_k <= budget:
-                heapq.heappush(heap, (-best_rate, idx, 0, best_k))
+        heap, base_ks = self._build_plan_heap(snaps, r_tables, k_los, pri_costs, budget, respect_inflight=True)
+        if not heap:
+            # Every task already has >= k_max rollouts in flight (e.g. tiny tasksets under high concurrency).
+            heap, base_ks = self._build_plan_heap(snaps, r_tables, k_los, pri_costs, budget, respect_inflight=False)
 
         alloc: dict[int, int] = {}
         remaining = budget
@@ -264,7 +327,7 @@ class WhittleSampler(TaskSampler):
             cost = nxt_k - cur_k
             if cost > remaining:
                 continue
-            alloc[idx] = nxt_k
+            alloc[idx] = nxt_k - base_ks[idx]
             remaining -= cost
             if nxt_k < k_max and remaining >= 1:
                 r_vals = r_tables[idx]
@@ -287,22 +350,61 @@ class WhittleSampler(TaskSampler):
                 self._pkpo_scale_ema = (
                     _WEIGHT_EMA_DECAY * self._pkpo_scale_ema + (1.0 - _WEIGHT_EMA_DECAY) * plan_mean_w
                 )
-            scale_now = self._current_pkpo_scale()
-            for idx in alloc:
-                snaps[idx]["pkpo_scale"] = scale_now
-
+        scale_now = self._current_pkpo_scale()
         for idx, k_i in alloc.items():
-            self._plan_queue.append((idx, k_i, snaps[idx]))
+            self._plan_queue.append((idx, k_i, scale_now))
 
-    def next_with_rollouts(self, *, step: int, default_group_size: int) -> tuple[vf.Task, int]:
+    def next_with_rollouts(
+        self,
+        *,
+        step: int,
+        default_group_size: int,
+        group_id: str | None = None,
+    ) -> tuple[vf.Task, int]:
+        self._advance_to_step(step)
         if not self._plan_queue:
             self._plan_batch()
-        idx, k_i, snap = self._plan_queue.popleft()
-        self._prior_snapshots.setdefault(idx, deque()).append(snap)
+        idx, k_i, pkpo_scale = self._plan_queue.popleft()
+        snap = self._snapshot_prior(idx)
+        snap["pkpo_scale"] = pkpo_scale
+        if group_id is not None:
+            self._prior_snapshots[group_id] = snap
+            self._inflight_groups[group_id] = (idx, k_i)
+            self._inflight_k[idx] += k_i
+        else:
+            self._unkeyed_snapshots.setdefault(idx, deque()).append(snap)
         return self.tasks[idx], k_i
 
+    def on_group_opened(
+        self,
+        group_id: str,
+        *,
+        task_key: str | None,
+        rollouts: int,
+        step: int | None = None,
+    ) -> None:
+        if step is not None:
+            self._advance_to_step(step)
+        if task_key is None or group_id in self._inflight_groups:
+            return
+        idx = self.key_to_idx.get(task_key)
+        if idx is None:
+            return
+        self._prior_snapshots[group_id] = self._snapshot_prior(idx)
+        self._inflight_groups[group_id] = (idx, rollouts)
+        self._inflight_k[idx] += rollouts
+
+    def on_group_closed(self, group_id: str, *, task_key: str | None, rollouts: int) -> None:
+        self._prior_snapshots.pop(group_id, None)
+        self._release_inflight(group_id)
+
     def __next__(self) -> vf.Task:
-        task, _ = self.next_with_rollouts(step=self._step_count, default_group_size=self.config.k_min)
+        next_step = (
+            self._last_step
+            if self._plan_queue and self._last_step is not None
+            else (0 if self._last_step is None else self._last_step + 1)
+        )
+        task, _ = self.next_with_rollouts(step=next_step, default_group_size=self.config.k_min)
         return task
 
     def find_task(self, key: str) -> vf.Task | None:
@@ -361,27 +463,50 @@ class WhittleSampler(TaskSampler):
         task = group[0].task
         if task.key is None:
             raise ValueError("A finalized group is missing Task.key")
+        group_id = group[0].group.id if group[0].group is not None else None
         idx = self.key_to_idx.get(task.key)
         if idx is None:
+            self._prior_snapshots.pop(group_id, None) if group_id is not None else None
+            self._release_inflight(group_id)
             return
 
-        q_snaps = self._prior_snapshots.get(idx)
-        snap = q_snaps.popleft() if q_snaps else self._snapshot_prior(idx)
+        snap = self._prior_snapshots.pop(group_id, None) if group_id is not None else None
+        self._release_inflight(group_id)
+        if snap is None:
+            q_snaps = self._unkeyed_snapshots.get(idx)
+            snap = q_snaps.popleft() if q_snaps else self._snapshot_prior(idx)
 
-        traces = [trace for _, trace in iter_trainable_traces(group)]
-        k = len(traces)
+        # Aggregate per episode so multi-trace episodes do not double-count Beta updates
+        # or leak an episode's own reward into its leave-one-out baseline.
+        by_episode: dict[str, list[TraceHead]] = {}
+        for episode, trace in iter_trainable_traces(group):
+            by_episode.setdefault(episode.id, []).append(trace)
+        ep_trace_groups = list(by_episode.values())
+        k = len(ep_trace_groups)
         if k == 0:
             return
 
-        raw_rewards = np.clip(np.asarray([float(trace.reward) for trace in traces], dtype=np.float64), 0.0, 1.0)
+        raw_rewards = np.clip(
+            np.asarray(
+                [float(np.mean([float(t.reward) for t in ep_traces])) for ep_traces in ep_trace_groups],
+                dtype=np.float64,
+            ),
+            0.0,
+            1.0,
+        )
         shaped_rewards = np.asarray(
-            [float(trace.info.get(SHAPED_REWARD_KEY, trace.reward)) for trace in traces], dtype=np.float64
+            [
+                float(np.mean([float(t.info.get(SHAPED_REWARD_KEY, t.reward)) for t in ep_traces]))
+                for ep_traces in ep_trace_groups
+            ],
+            dtype=np.float64,
         )
 
         if self.config.override_advantages:
             advs, mean_w = self._compute_advantages(shaped_rewards, raw_rewards, snap)
-            for trace, adv in zip(traces, advs):
-                assign_advantage(trace, adv)
+            for ep_traces, adv in zip(ep_trace_groups, advs, strict=True):
+                for trace in ep_traces:
+                    assign_advantage(trace, adv)
             self._win_weight_sum += mean_w
             self._win_weight_cnt += 1
 
@@ -403,7 +528,10 @@ class WhittleSampler(TaskSampler):
             self.beta[idx] = b + k
 
         # Track per-task completion token EMA for optional cost weighting.
-        tok_sum = sum(trace.num_output_tokens or trace.trainable_tokens for trace in traces)
+        tok_sum = sum(
+            sum(trace.num_output_tokens or trace.trainable_tokens for trace in ep_traces)
+            for ep_traces in ep_trace_groups
+        )
         if tok_sum > 0:
             avg_tok = max(1.0, float(tok_sum) / float(k))
             if self.token_obs[idx] == 0:
@@ -432,6 +560,7 @@ class WhittleSampler(TaskSampler):
         return {
             "rng": self.rng.bit_generator.state,
             "step_count": self._step_count,
+            "last_step": self._last_step,
             "pkpo_scale_ema": self._pkpo_scale_ema,
             "beliefs": beliefs,
         }
@@ -439,9 +568,13 @@ class WhittleSampler(TaskSampler):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self.rng.bit_generator.state = state_dict["rng"]
         self._step_count = int(state_dict["step_count"])
+        self._last_step = state_dict.get("last_step")
         self._pkpo_scale_ema = state_dict["pkpo_scale_ema"]
         self._plan_queue.clear()
         self._prior_snapshots.clear()
+        self._unkeyed_snapshots.clear()
+        self._inflight_groups.clear()
+        self._inflight_k.fill(0)
 
         saved_beliefs: dict[str, tuple[float, float, float, float, float, int]] = state_dict["beliefs"]
         restored = 0
