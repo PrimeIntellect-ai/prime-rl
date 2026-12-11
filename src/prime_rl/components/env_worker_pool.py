@@ -188,13 +188,10 @@ def run_pool(config: EnvWorkerPoolConfig):
                 config_data=config.env.model_dump(mode="json"),
                 max_concurrent=config.serve.max_concurrent,
             )
-        except SystemExit:
+        finally:
             # The pool stops on the SIGTERM a crash sends, as on an external signal; only this tells them apart.
             if crashed.is_set():
-                raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})") from None
-            raise
-        if crashed.is_set():
-            raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})")
+                raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})")
 
 
 def main():
