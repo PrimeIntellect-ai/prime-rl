@@ -1,18 +1,19 @@
 """Activation probes on the model's hidden states, read out in the trainer's forward pass.
 
-Each ``[[activation_probe]]`` entry names (``import_path``) an ``nn.Module``, or a function or class that builds one,
-with
+Each ``[[activation_probe]]`` entry names (``import_path``) an ``nn.Module``, or a function or class that builds one
+from the entry's ``kwargs``, with
 - ``layers``: indices into HF ``output_hidden_states``, so a probe fit on ``hidden_states[k]`` reads ``layers=[k]``:
   ``0`` is the embeddings, ``k`` the residual stream at the end of decoder layer ``k - 1``, and the number of layers
   (or ``-1``) the final, normed state the LM head reads.
 - ``forward(*hiddens, mask, tokens, turns)``: called once per training sample (one packed sequence: a rollout branch,
-  possibly several turns) with one fp32 ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after
-  the model read token t) and, by keyword, the sample's bool ``[seq_len]`` loss mask (the model-written tokens it
-  trains on). If ``forward`` takes them (or ``**kwargs``), it also gets the sample's token ids ``tokens`` and
-  ``turns``, the int ``[seq_len]`` turn index of each token: turn t runs from the token after the model's reply t - 1
-  through the end of its reply t (the user or tool messages, then the reply), and context after the last reply opens
-  the next index. It may mix tokens and layers freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]``
-  (one per token). Samples without masked-in tokens are skipped.
+  possibly several turns) with one ``[seq_len, hidden]`` tensor per entry of ``layers`` (row t is the state after
+  the model read token t), in the model's own dtype for the probe to upcast or keep as it sees fit, and, by keyword,
+  the sample's bool ``[seq_len]`` loss mask (the model-written tokens it trains on). If ``forward`` takes them (or
+  ``**kwargs``), it also gets the sample's token ids ``tokens`` and ``turns``, the int ``[seq_len]`` turn index of
+  each token: turn t runs from the token after the model's reply t - 1 through the end of its reply t (the user or
+  tool messages, then the reply), and context after the last reply opens the next index. It may mix tokens and layers
+  freely, and returns ``[K]`` (one score per sequence) or ``[seq_len, K]`` (one per token). Samples without
+  masked-in tokens are skipped.
 - ``names`` (optional): one distinct metric name per output.
 
 The probe's metrics are ``activation_probe/<probe>`` for a single unnamed output, ``activation_probe/<probe>/<k>`` for
@@ -64,10 +65,7 @@ def turn_ids(written: torch.Tensor) -> torch.Tensor:
 
 def score_probe(name, probe, names, sequences, contexts, scored, mask, env_ids, starts):
     """Run one probe on the micro batch's sequences and return its ``{key: (values, mask, env_ids)}``."""
-    outputs = [
-        probe(*(h.float() for h in seq), **context).float() if s else None
-        for seq, context, s in zip(sequences, contexts, scored)
-    ]
+    outputs = [probe(*seq, **context).float() if s else None for seq, context, s in zip(sequences, contexts, scored)]
     first = next(o for o in outputs if o is not None)
     per_sequence = first.ndim < 2
     num_outputs = first.numel() if per_sequence else first.shape[-1]
@@ -104,7 +102,10 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
     probes = []  # (name, probe, taps, output names)
     for config in configs:
         probe = import_object(config.import_path)
-        probe = (probe if isinstance(probe, nn.Module) else probe()).to(device, torch.float32).eval()
+        if isinstance(probe, nn.Module) and config.kwargs:
+            raise ValueError(f"Activation probe {config.import_path} is a module instance and takes no kwargs")
+        # Moved to the device only: the probe keeps its own dtype and casts its inputs as it needs
+        probe = (probe if isinstance(probe, nn.Module) else probe(**config.kwargs)).to(device).eval()
         name = config.name or getattr(probe, "name", None) or config.import_path.rpartition(".")[2]
         if not probe.layers or not all(-len(layers) - 1 <= k <= len(layers) for k in probe.layers):
             raise ValueError(f"Activation probe {name}'s layers {list(probe.layers)} must be hidden_states indices")

@@ -82,13 +82,38 @@ class ContextProbe(nn.Module):
 
 
 class NormProbe(nn.Module):
-    """One unnamed score per sequence: the mean norm of the written tokens' embeddings, under the probe's own name."""
+    """One unnamed score per sequence: the scaled mean norm of the written tokens' embeddings, under the probe's own
+    name."""
 
     name = "norm"
     layers = [0]
 
+    def __init__(self, scale: float = 1.0):
+        super().__init__()
+        self.scale = scale
+
     def forward(self, embeddings, mask):
-        return embeddings[mask].norm(dim=-1).mean()
+        return embeddings[mask].norm(dim=-1).mean() * self.scale
+
+
+NORM_PROBE = NormProbe()
+
+
+class HalfProbe(nn.Module):
+    """A probe kept in bf16, which takes the activations in the model's own dtype."""
+
+    layers = [1]
+
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(H, 1)
+        nn.init.constant_(self.linear.weight, 0.5)
+        nn.init.zeros_(self.linear.bias)
+        self.linear.to(torch.bfloat16)
+
+    def forward(self, hidden, mask):
+        assert hidden.dtype == torch.bfloat16
+        return self.linear(hidden[mask]).mean()
 
 
 def probes(*paths: str, **names: str) -> list[ActivationProbeConfig]:
@@ -231,6 +256,29 @@ def test_several_probes_share_reads_and_get_distinct_names(monkeypatch):
         setup_activation_probe(
             make_model(), probes("NormProbe", "AttentionPoolingProbe", AttentionPoolingProbe="norm"), device="cpu"
         )
+
+
+def test_probe_gets_activations_in_the_models_dtype_and_keeps_its_own():
+    model = make_model().to(torch.bfloat16)
+    score = setup_activation_probe(model, probes("HalfProbe"), device="cpu")
+    states = [state[0] for state in hidden_states(model, torch.randn(1, sum(LENGTHS), H, dtype=torch.bfloat16))]
+    values, _, _ = score(LENGTHS, MASK, ENV_IDS, PADDING)["activation_probe/HalfProbe"]
+    expected = torch.stack([HalfProbe()(states[1][s:e], mask=MASK[0, s:e]) for s, e in SPANS[:2]]).float()
+    torch.testing.assert_close(values[:2], expected)
+
+
+def test_probe_entries_pass_kwargs_to_the_probe_builder():
+    """The same probe runs twice, built with different kwargs under distinct names; an instance takes no kwargs."""
+    model = make_model()
+    config = ActivationProbeConfig(import_path=f"{__name__}.NormProbe", name="norm2", kwargs={"scale": 2.0})
+    score = setup_activation_probe(model, [*probes("NormProbe"), config], device="cpu")
+    hidden_states(model, torch.randn(1, sum(LENGTHS), H))
+    stats = score(LENGTHS, MASK, ENV_IDS, PADDING)
+    torch.testing.assert_close(stats["activation_probe/norm2"][0], 2 * stats["activation_probe/norm"][0])
+
+    instance = ActivationProbeConfig(import_path=f"{__name__}.NORM_PROBE", kwargs={"scale": 2.0})
+    with pytest.raises(ValueError, match="takes no kwargs"):
+        setup_activation_probe(make_model(), [instance], device="cpu")
 
 
 def test_probe_configs_reject_names_that_would_collide():
