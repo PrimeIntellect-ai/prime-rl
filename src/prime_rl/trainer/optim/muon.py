@@ -30,6 +30,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
+from torch.optim.adamw import adamw
 
 from prime_rl.utils.logger import get_logger
 
@@ -335,7 +336,7 @@ class _Bucket:
 @dataclass(frozen=True)
 class _Plan:
     """The work of one step, in units that update together: buckets of sharded matrices, chunks of local
-    matrices orthogonalized as one batch, and AdamW groups, each one compiled update."""
+    matrices orthogonalized as one batch, and AdamW groups, each one fused update."""
 
     buckets: list[_Bucket]
     local: list[list[_Matrix]]
@@ -393,37 +394,12 @@ def _muon_update_(X: Tensor, U: Tensor, lr: Tensor, adjusted_lr: Tensor, weight_
     X.sub_(U * adjusted_lr)
 
 
-@torch.compile(dynamic=True)
-def _adamw_(
-    X: list[Tensor],
-    G: list[Tensor],
-    M: list[Tensor],
-    V: list[Tensor],
-    lr: Tensor,
-    beta1: Tensor,
-    beta2: Tensor,
-    weight_decay: Tensor,
-    step: Tensor,
-    epsilon: Tensor,
-) -> None:
-    """AdamW: X <- (1 - lr·λ)X - lr/(1 - β1ᵗ) · M / (√V / √(1 - β2ᵗ) + ε)."""
-    G = [g.to(M[0].dtype) for g in G]
-    torch._foreach_lerp_(M, G, [1 - beta1] * len(X))
-    torch._foreach_lerp_(V, [g.to(V[0].dtype) for g in torch._foreach_mul(G, G)], [1 - beta2] * len(X))
-    denom = torch._foreach_sqrt(V)
-    torch._foreach_div_(denom, (1 - beta2**step).sqrt())
-    torch._foreach_add_(denom, [epsilon] * len(X))
-    torch._foreach_mul_(X, 1 - lr * weight_decay)
-    update = torch._foreach_div(M, denom)
-    torch._foreach_mul_(update, lr / (1 - beta1**step))
-    torch._foreach_sub_(X, update)
-
-
 def _hyperparameters(group: dict) -> dict:
+    if group["algorithm"] == "adamw":
+        return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
     # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr. Newton-Schulz
     # takes its epsilon as a float, which keys its batches.
-    keys = ("lr", "mu", "beta1", "beta2", "weight_decay", "epsilon", "step")
-    tensors = {key: torch.tensor(group[key]) for key in keys}
+    tensors = {key: torch.tensor(group[key]) for key in ("lr", "mu", "weight_decay")}
     return tensors | {"nesterov": group["nesterov"], "ns_epsilon": group["epsilon"]}
 
 
@@ -491,6 +467,7 @@ class Muon(Optimizer):
         self.schedule = NEWTON_SCHULZ[newton_schulz]
         self.bucket_bytes = bucket_bytes
         self._plans: dict[tuple[int, ...], _Plan] = {}
+        self._adamw_steps: dict[tuple[int, ...], tuple[Tensor, list[Tensor]]] = {}
 
         partitions = {param: tuple(sizes) for param, sizes in (matrix_partitions or {}).items()}
         self._matrices: dict[Tensor, _Matrix] = {}
@@ -714,7 +691,33 @@ class Muon(Optimizer):
         return [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
 
     def _adamw(self, params: list[Tensor], h: dict, grads: dict[Tensor, Tensor]) -> None:
-        """One AdamW over the whole group: the compiled update rounds differently for other lists."""
+        """torch's fused AdamW over the whole group."""
         M, V = zip(*(self._state(param, "momentum", "variance") for param in params))
         X, G = [_local(param) for param in params], [grads[param] for param in params]
-        _adamw_(X, G, list(M), list(V), h["lr"], h["beta1"], h["beta2"], h["weight_decay"], h["step"], h["epsilon"])
+        adamw(
+            X,
+            G,
+            list(M),
+            list(V),
+            [],
+            self._adamw_step_counts(params, h["step"]),
+            fused=True,
+            amsgrad=False,
+            beta1=h["beta1"],
+            beta2=h["beta2"],
+            lr=h["lr"],
+            weight_decay=h["weight_decay"],
+            eps=h["epsilon"],
+            maximize=False,
+        )
+
+    def _adamw_step_counts(self, params: list[Tensor], step: int) -> list[Tensor]:
+        """Fused AdamW's per-parameter step counts: views of one device buffer, set to ``step - 1`` for AdamW to
+        increment."""
+        key = tuple(map(id, params))
+        if key not in self._adamw_steps:
+            buffer = torch.empty(len(params), dtype=torch.float32, device=_local(params[0]).device)
+            self._adamw_steps[key] = (buffer, list(buffer.unbind()))
+        buffer, steps = self._adamw_steps[key]
+        buffer.fill_(step - 1)
+        return steps

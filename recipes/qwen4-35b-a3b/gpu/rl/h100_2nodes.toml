@@ -1,0 +1,32 @@
+# H100 80GB 2-node overlay for rl.toml: 1 trainer node with full CPU offload + AdamW, and 1 one-node
+# DEP8 inference replica. Full offload does not support Muon yet, so this overlay overrides rl.toml's
+# optimizer with AdamW. ScaleSWE RL (2 steps on H200 SM90 with vLLM capped to an 80 GB KV budget):
+# steps of 11.5-13.5 min, mismatch KL 0.0058-0.0064, 18.9-19.7k tok/s, 53.1-53.7 GiB peak allocated.
+# Trainer fit on fake 256k samples: 1 node, ep 8, cp 8, full offload, AdamW: 18.0k tok/s (2,253 per
+# GPU), 50.0-50.4 GiB steady peak allocated (53.1 GiB on step 1). See gpu/rl/h100.toml for the
+# 4-node Muon layout without full offload.
+#
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h100_2nodes.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[trainer.model]
+cp = 8
+ep = 8
+offload = "full"
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+
+# One DEP8 replica per node: attention data parallel, experts sharded 8 ways (~12.9 GiB weights/GPU).
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+gpu_memory_utilization = 0.85
+prefill_schedule_interval = 2
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
