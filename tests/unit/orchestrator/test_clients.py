@@ -13,6 +13,7 @@ from prime_rl.orchestrator.clients import (
     InferenceClient,
     _is_retryable_lora_error,
     _pause_engines,
+    _post_all,
     check_health,
     load_lora_adapter,
     setup_client,
@@ -318,3 +319,103 @@ def test_inference_client_keeps_model_name_and_passes_renderer_model_name(
     assert client.model_name == "s3://bucket/run/step_5"
     assert calls[0]["client_type"] == train_client_type
     assert calls[0]["renderer_model_name"] == expected_renderer_model_name
+
+
+def test_update_weights_does_not_call_resume_when_transfer_fails(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.clients.wait_exponential", lambda **_: lambda _: 0)
+    calls: list[tuple[str, str]] = []
+
+    def make_client(url: str, *, fail_update: bool = False):
+        client = create_autospec(httpx.AsyncClient, instance=True)
+        client.base_url = httpx.URL(url)
+
+        async def post(path: str, **kwargs):
+            calls.append((url, path))
+            if fail_update and path == "/update_weights":
+                request = httpx.Request("POST", f"{url}{path}")
+                response = MagicMock()
+                response.raise_for_status.side_effect = httpx.HTTPStatusError(
+                    "OOM during reload", request=request, response=httpx.Response(500, request=request)
+                )
+                return response
+            return MagicMock()
+
+        client.post.side_effect = post
+        return client
+
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.clients = [
+        make_client("http://engine-0:8000"),
+        make_client("http://engine-1:8000", fail_update=True),
+    ]
+
+    with pytest.raises(httpx.HTTPStatusError, match="OOM during reload"):
+        asyncio.run(admin_plane.update_weights(Path("/weights/step_1"), transport="filesystem", step=1))
+
+    assert all(path != "/resume" for _, path in calls)
+    asyncio.run(admin_plane.aclose())
+
+
+def test_update_weights_does_not_call_resume_when_after_transfer_fails():
+    calls: list[str] = []
+
+    client = create_autospec(httpx.AsyncClient, instance=True)
+    client.base_url = httpx.URL("http://engine-0:8000")
+
+    async def post(path: str, **kwargs):
+        calls.append(path)
+        return MagicMock()
+
+    async def fail_after_transfer():
+        calls.append("after_transfer")
+        raise RuntimeError("draft swap failed")
+
+    client.post.side_effect = post
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.clients = [client]
+    admin_plane.after_transfer = fail_after_transfer
+
+    with pytest.raises(RuntimeError, match="draft swap failed"):
+        asyncio.run(admin_plane.update_weights(Path("/weights/step_2"), transport="filesystem", step=2))
+
+    assert calls == ["/pause", "/update_weights", "after_transfer"]
+    asyncio.run(admin_plane.aclose())
+
+
+def test_post_all_logs_failing_engine_urls_and_raises_first_error(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.clients.wait_exponential", lambda **_: lambda _: 0)
+    errors: list[str] = []
+    monkeypatch.setattr("prime_rl.orchestrator.clients.get_logger", lambda: MagicMock(error=errors.append))
+    settled: list[str] = []
+
+    def make_client(url: str, exc: BaseException | None = None):
+        client = create_autospec(httpx.AsyncClient, instance=True)
+        client.base_url = httpx.URL(url)
+
+        async def post(path: str, **kwargs):
+            await asyncio.sleep(0)
+            if exc is not None:
+                raise exc
+            settled.append(url)
+            return MagicMock()
+
+        client.post.side_effect = post
+        return client
+
+    bad_req = httpx.Request("POST", "http://engine-2:8000/update_weights")
+    clients = [
+        make_client("http://engine-0:8000"),
+        make_client("http://engine-1:8000", httpx.ReadTimeout("read timed out")),
+        make_client(
+            "http://engine-2:8000",
+            httpx.HTTPStatusError("bad request", request=bad_req, response=httpx.Response(400, request=bad_req)),
+        ),
+    ]
+
+    with pytest.raises(httpx.ReadTimeout, match="read timed out"):
+        asyncio.run(_post_all(clients, "/update_weights"))
+
+    assert settled == ["http://engine-0:8000"]
+    assert len(errors) == 2
+    assert "http://engine-1:8000" in errors[0] and "ReadTimeout" in errors[0]
+    assert "http://engine-2:8000" in errors[1] and "HTTPStatusError" in errors[1]

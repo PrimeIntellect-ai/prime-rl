@@ -59,6 +59,7 @@ def apply_shared_vllm_patches():
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
+    monkey_patch_dp_resume_scheduler_idempotent()
     monkey_patch_drop_reservation_of_failed_kv_load()
     monkey_patch_skip_store_lookup_after_match()
     monkey_patch_release_failed_kv_loads()
@@ -319,6 +320,53 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
 
     resume_scheduler._prime_rl_freeze_leases = True
     EngineCore.resume_scheduler = resume_scheduler
+
+
+def monkey_patch_dp_resume_scheduler_idempotent():
+    """Make ``DPEngineCoreProc.resume_scheduler`` idempotent when idle and bound its DP all-reduce.
+
+    vLLM 0.34.0 guards ``DPEngineCoreProc.resume_scheduler`` with ``if self.engines_running: return``. When no DP
+    rank has unfinished requests (such as during the initial v0 weight broadcast or after draining),
+    ``engines_running`` stays ``False`` after unpausing. A retried ``POST /resume`` on a single rank then re-enters
+    the ``dp_group`` all-reduce alone and deadlocks until ``ADMIN_TIMEOUT_S``. Guarding on
+    ``not self.is_scheduler_paused()`` makes retries a no-op, and using ``cpu_all_reduce_`` with
+    ``effective_cpu_distributed_timeout`` bounds the barrier instead of using an unbounded 30-minute Gloo
+    ``all_reduce``.
+    """
+    import vllm.distributed.utils as vllm_dist_utils
+    from vllm.logger import init_logger
+    from vllm.v1.engine.core import DPEngineCoreProc
+
+    original = DPEngineCoreProc.resume_scheduler
+    if getattr(original, "_prime_rl_idempotent_dp_resume", False):
+        return
+
+    logger = init_logger("vllm.v1.engine.core")
+
+    def resume_scheduler(self) -> None:
+        if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
+            raise RuntimeError(
+                "resume_scheduler called while pause is still in "
+                "flight. Wait for the pause future to resolve before "
+                "resuming."
+            )
+        if self.engines_running or not self.is_scheduler_paused():
+            logger.debug("Resume called while engines are not paused, ignoring.")
+            return
+
+        super(DPEngineCoreProc, self).resume_scheduler()
+        self.ignore_start_dp_wave = False
+
+        tensor = torch.tensor([int(self.scheduler.has_unfinished_requests())], dtype=torch.int32, device="cpu")
+        timeout = self.vllm_config.parallel_config.effective_cpu_distributed_timeout
+        vllm_dist_utils.cpu_all_reduce_(tensor, self.dp_group, timeout=timeout)
+        has_global_unfinished = bool(tensor.item())
+
+        if has_global_unfinished or (self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled):
+            self.engines_running = True
+
+    resume_scheduler._prime_rl_idempotent_dp_resume = True
+    DPEngineCoreProc.resume_scheduler = resume_scheduler
 
 
 def monkey_patch_release_failed_kv_loads():
