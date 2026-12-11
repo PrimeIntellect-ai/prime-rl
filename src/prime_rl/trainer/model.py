@@ -4,7 +4,7 @@ import os
 import sys
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -58,6 +58,7 @@ from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
+    get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
 from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
@@ -498,18 +499,18 @@ def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedToken
     return tokenizer
 
 
-def _even_expert_shard_placement(parameter: nn.Parameter, shard_size: int) -> Shard | None:
-    """Shard an expert parameter on its last dimension that splits evenly when its local experts do not.
+def even_expert_shard_dim(local_shape: Sequence[int], shard_size: int, packing_dim: int | None) -> int | None:
+    """The last dimension of an expert parameter that splits evenly over ``shard_size`` ranks when its local experts
+    (dim 0) do not, never a fused parameter's packing dimension.
 
     FSDP shards dim 0 in ``torch.chunk`` sizes, so e.g. 32 local experts over 6 ranks shard 6/6/6/6/6/2 and five of
-    the six ranks hold 12.5% more than an even share, on the GPU and in the CPU offload alike.
+    the six ranks hold 12.5% more than an even share of the CPU offload's host RAM.
     """
-    local_shape = parameter.to_local().shape
     if local_shape[0] % shard_size == 0:
         return None
     for dim in reversed(range(1, len(local_shape))):
-        if local_shape[dim] % shard_size == 0:
-            return Shard(dim)
+        if dim != packing_dim and local_shape[dim] % shard_size == 0:
+            return dim
     return None
 
 
@@ -517,15 +518,20 @@ def _expert_shard_placement_fn(
     experts: nn.Module,
     expert_mesh_info: FSDPMeshInfo,
     shard_placement_fn: Callable[[nn.Parameter], Shard | None],
+    packing_dims: dict[int, int] | None,
 ) -> Callable[[nn.Parameter], ShardPlacementResult | Shard | None]:
-    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh."""
+    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh. With
+    ``packing_dims`` (each packed parameter's packing dim, by id), uneven local experts shard on an even dim."""
     expert_params = set(experts.parameters())
 
     def placement_fn(parameter: nn.Parameter) -> ShardPlacementResult | Shard | None:
         placement = shard_placement_fn(parameter)
         if parameter in expert_params:
-            if placement is None:
-                placement = _even_expert_shard_placement(parameter, expert_mesh_info.shard_mesh_size)
+            if placement is None and packing_dims is not None:
+                dim = even_expert_shard_dim(
+                    parameter.to_local().shape, expert_mesh_info.shard_mesh_size, packing_dims.get(id(parameter))
+                )
+                placement = None if dim is None else Shard(dim)
             return ShardPlacementResult(placement=placement, mesh_info=expert_mesh_info)
         return placement
 
@@ -619,6 +625,13 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         language_model.register_forward_pre_hook(unshard_fp32_modules)
         language_model.register_forward_hook(reshard_fp32_modules)
 
+    # Only full offload keeps the expert masters and Muon state in host RAM, where an uneven share caps the fit; other
+    # modes keep FSDP's dim-0 layout, which on-GPU Muon orthogonalizes in place and HF loading reads by row windows.
+    packing_dims = (
+        {id(info.parameter): info.spec.dim for info in get_model_packed_parameters(model)}
+        if config.offload == "full"
+        else None
+    )
     for transformer_block in transformer_layers:
         block_mlp = getattr(transformer_block, "mlp", None)
         block_fsdp_config = fsdp_config
@@ -628,7 +641,7 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
             block_fsdp_config = {
                 **fsdp_config,
                 "shard_placement_fn": _expert_shard_placement_fn(
-                    block_mlp.experts, expert_mesh_info, shard_placement_fn
+                    block_mlp.experts, expert_mesh_info, shard_placement_fn, packing_dims
                 ),
             }
 
