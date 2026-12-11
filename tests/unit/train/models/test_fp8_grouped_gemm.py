@@ -333,3 +333,37 @@ def test_backward_with_host_counts_does_not_sync_with_the_host():
     _assert_bitwise(out.detach()[:used_rows], expected[0][:used_rows], "out")
     _assert_bitwise(x_leaf.grad[:used_rows], expected[1][:used_rows], "grad_x")
     _assert_bitwise(weight_leaf.grad, expected[2], "grad_weight")
+
+
+@pytest.mark.parametrize("counts", COUNTS.values(), ids=COUNTS.keys())
+def test_fp8_all_gathered_weight_matches_the_op_bitwise(counts):
+    """The GEMM on a weight cast once by FSDP's FP8 all-gather (from the fp32 master on SM90, here one that bf16
+    represents exactly) gives the op's output and gradients exactly."""
+    from prime_rl.trainer.models.layers.fp8_expert_weights import (
+        Fp8ExpertMaster,
+        Fp8ExpertWeight,
+        prequantized_grouped_fp8_gemm,
+    )
+
+    torch.manual_seed(0)
+    in_features, out_features = SHAPES[0]
+    # The parameter layout: [experts, out, in]; the GEMM takes its [experts, in, out] view.
+    weight = (torch.randn(NUM_EXPERTS, out_features, in_features, device="cuda") * WEIGHT_STD).bfloat16()
+    tokens = torch.randn(sum(counts), in_features, device="cuda", dtype=torch.bfloat16)
+    x, offs, _ = _dispatch(tokens, counts, "align128")
+    grad_output = torch.randn(x.shape[0], out_features, device="cuda", dtype=torch.bfloat16)
+
+    reference_weight = weight.clone().requires_grad_()
+    reference_x = x.clone().requires_grad_()
+    reference = grouped_fp8_gemm(reference_x, reference_weight.transpose(1, 2), offs)
+    reference.backward(grad_output)
+
+    data, scale = Fp8ExpertMaster(weight.float())._blocks(torch.bfloat16)
+    fp8_weight = Fp8ExpertWeight(data, scale, torch.bfloat16).requires_grad_()
+    fp8_x = x.clone().requires_grad_()
+    out = prequantized_grouped_fp8_gemm(fp8_x, fp8_weight.transpose(1, 2), offs)
+    out.backward(grad_output)
+
+    _assert_bitwise(out, reference, "output")
+    _assert_bitwise(fp8_x.grad, reference_x.grad, "input gradient")
+    _assert_bitwise(fp8_weight.grad, reference_weight.grad, "weight gradient")
