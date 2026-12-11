@@ -3,7 +3,9 @@ and returns a ticket, and the caller waits for it where its result is first need
 group of its tensors early). The dispatcher makes the same calls in the same order on every transport:
 
 - `LocalTransport`, without expert parallelism: the rows are written straight to their destination;
-- `NcclTransport`: a blocking all-to-all per tensor at the start, so the wait returns at once.
+- `NcclTransport`: a blocking all-to-all per tensor at the start, so the wait returns at once;
+- `copy_engine_transport.CopyEngineTransport`: peer-to-peer copies on copy engines, which take no SMs, waited for
+  where the result is needed, so that compute runs while the rows travel.
 
 A transfer's rows are laid out by `Splits`. A sender writes the rows it sends (destination-major) through a `Writer`,
 which receives one ``[send rows, C]`` tensor per payload and, where the transport delivers them directly, the rows the

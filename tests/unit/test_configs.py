@@ -665,6 +665,10 @@ def test_moe_compute_apply_to_cli(selection, selected):
             'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
         ),
         (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True}}},
+            'copy_engine requires model.moe.compute.backend = "gathered" on every layer',
+        ),
+        (
             {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
             'requires model.moe.dispatch.token_copies = "per_rank"',
         ),

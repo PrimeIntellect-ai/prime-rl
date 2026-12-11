@@ -18,6 +18,7 @@ from prime_rl.configs.components.trainer.moe import (
 )
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
 from prime_rl.trainer.distributed.per_rank.compute import GatheredCompute
+from prime_rl.trainer.distributed.per_rank.copy_engine_transport import copy_engine_transport
 from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDispatcher, FusedPerRankTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.gathered import GatheredBf16Compute
 from prime_rl.trainer.distributed.per_rank.gathered_dispatcher import GatheredTokenDispatcher
@@ -179,11 +180,25 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                     "score_before_experts=False."
                 )
             group = None if ep_mesh is None else ep_mesh.get_group()
+            if group is None:
+                transport = local_transport()
+            elif isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.copy_engine:
+                if parallel_dims.ep > torch.cuda.device_count():
+                    raise ValueError(
+                        f"model.moe.dispatch.copy_engine needs the expert-parallel group inside one node (model.ep = "
+                        f"{parallel_dims.ep}, {torch.cuda.device_count()} GPUs per node)."
+                    )
+                # Inductor's peak-memory reordering moves the shared expert's backward ahead of the start of the
+                # combine gradient's transfer, which then runs beside nothing.
+                torch._inductor.config.reorder_for_peak_memory = False
+                transport = copy_engine_transport(group)
+            else:
+                transport = nccl_transport(group)
             token_dispatcher = GatheredTokenDispatcher(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 group=group,
-                transport=local_transport() if group is None else nccl_transport(group),
+                transport=transport,
                 compute=compute,
             )
         elif ep_mesh is None:
