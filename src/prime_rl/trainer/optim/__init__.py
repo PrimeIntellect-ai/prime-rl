@@ -31,7 +31,7 @@ def setup_optimizer(
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
-    # Muon's offloaded step runs at optimizer.step(), after backward, so it can clip gradients.
+    # Muon's offloaded step redoes clipped updates after backward, so it keeps gradient clipping.
     if full_offload and config.type != "muon" and config.max_norm is not None:
         get_logger().warning("Disabling gradient clipping because CPU optimizer offload updates during backward")
         config.max_norm = None
@@ -65,7 +65,7 @@ def setup_optimizer(
                 if group["algorithm"] == "muon"
                 for param in group["params"]
             }
-            matrix_partitions = _matrix_partitions(model, named_params, muon_params)
+            matrix_partitions = _matrix_partitions(model, muon_params)
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
@@ -125,11 +125,13 @@ def _create_muon_optimizer(
     lr: float | None = None,
     cpu_masters: bool = False,
 ) -> Optimizer:
-    ngram_table_params = set()
+    # By name: under full offload, ``named_params`` holds the CPU masters, which carry the model parameters' names
+    ngram_table_names = set()
     if model is not None:
         ngram_table_params = {
             p for module in model.modules() if isinstance(module, NGramTable) for p in module.parameters()
         }
+        ngram_table_names = {n for n, p in model.named_parameters() if p in ngram_table_params}
 
     def muon_enabled(n, p):
         if p.ndim < 2:
@@ -138,7 +140,7 @@ def _create_muon_optimizer(
             return False
         if "embed_tokens" in n:
             return False
-        if p in ngram_table_params:
+        if n in ngram_table_names:
             return False
         # Expert biases should not go to Muon (and would also raise under EP).
         if "mlp.experts" in n and n.endswith("_bias"):
@@ -174,7 +176,7 @@ def _create_muon_optimizer(
     partitions = {}
     if model is not None and not cpu_masters:
         muon_params = {p for group in param_groups if group["algorithm"] == "muon" for p in group["params"]}
-        partitions = _matrix_partitions(model, named_params, muon_params)
+        partitions = _matrix_partitions(model, muon_params)
 
     # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
     return (CPUMasterMuon if cpu_masters else Muon)(
@@ -191,19 +193,15 @@ def _create_muon_optimizer(
     )
 
 
-def _matrix_partitions(
-    model: nn.Module, named_params: list[tuple[str, nn.Parameter]], params: set[nn.Parameter]
-) -> dict[nn.Parameter, tuple[int, ...]]:
+def _matrix_partitions(model: nn.Module, params: set[nn.Parameter]) -> dict[nn.Parameter, tuple[int, ...]]:
     """The row counts of the matrices packed into each of ``params``, by parameter.
 
     Runtime fusions pack several logical matrices into one physical parameter. Muon orthogonalizes each of them
     separately, so a packed parameter trains exactly as the matrices it replaces would. Packed biases and frozen
     parameters are not Muon's."""
     partitions = {}
-    params_by_name = dict(named_params)
     for packed_info in get_model_packed_parameters(model):
         sizes = packed_info.spec.muon_matrix_partitions(packed_info.parameter)
-        param = params_by_name.get(packed_info.fqn)
-        if sizes is not None and param in params:
-            partitions[param] = tuple(sizes)
+        if sizes is not None and packed_info.parameter in params:
+            partitions[packed_info.parameter] = tuple(sizes)
     return partitions
