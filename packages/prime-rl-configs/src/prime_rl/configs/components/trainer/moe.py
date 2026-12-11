@@ -103,10 +103,21 @@ class TorchMoEDispatchConfig(BaseConfig):
     Without expert parallelism, ``per_rank`` runs the local dispatch on the same kernels. Requires the ``bf16``
     transport."""
 
+    copy_engine: bool = False
+    """With the gathered expert compute and expert parallelism inside one node, move the dispatch's and the combine's
+    rows (and their gradients) with peer-to-peer copies on copy engines, which take no SMs, on a stream of their own,
+    signaled by stream memory operations, and wait for each transfer where its result is first needed: the shared
+    expert's forward runs while the combine's rows travel, its backward while the combine's gradient travels, and the
+    gate_up weight gradient while the dispatch's gradient travels. The same rows, kernels and sums. Every GPU holds
+    two send buffers of the largest transfer in symmetric memory (8 ranks x 8,192 tokens of a 1,792-wide model:
+    2 x 243 MB). Needs a CUDA 13.0 driver."""
+
     @model_validator(mode="after")
     def per_rank_requires_bf16_transport(self):
         if self.token_copies == "per_rank" and self.transport != "bf16":
             raise ValueError('model.moe.dispatch.token_copies = "per_rank" is not implemented for transport = "mxfp8".')
+        if self.copy_engine and self.token_copies != "per_rank":
+            raise ValueError('model.moe.dispatch.copy_engine requires model.moe.dispatch.token_copies = "per_rank".')
         return self
 
 
@@ -239,5 +250,10 @@ class MoERuntimeConfig(BaseConfig):
         if gathered and not per_rank:
             raise ValueError(
                 'model.moe.compute.backend = "gathered" requires model.moe.dispatch.token_copies = "per_rank".'
+            )
+        copy_engine = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.copy_engine
+        if copy_engine and not (gathered and self.compute.apply_to == "all"):
+            raise ValueError(
+                'model.moe.dispatch.copy_engine requires model.moe.compute.backend = "gathered" on every layer.'
             )
         return self
