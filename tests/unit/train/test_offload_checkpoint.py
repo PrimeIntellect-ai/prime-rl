@@ -47,7 +47,12 @@ from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import ActivationOffloadingConfig, OffloadMode, TrainerModelConfig
+from prime_rl.configs.components.trainer.model import (
+    ActivationOffloadingConfig,
+    FusionsConfig,
+    OffloadMode,
+    TrainerModelConfig,
+)
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
@@ -58,6 +63,7 @@ from prime_rl.configs.components.trainer.optim import (
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, Progress, setup_model_files
 from prime_rl.trainer.micro_batches import run_micro_batches
 from prime_rl.trainer.model import get_full_offload_dtype_policy, resolve_auto_attn, setup_model, setup_tokenizer
+from prime_rl.trainer.models.fusions import get_model_packed_parameters
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.parallel_dims import ParallelDims, get_parallel_dims
 from prime_rl.trainer.perf import FlopCounter
@@ -80,8 +86,12 @@ HYPERPARAMETERS = ("lr", "initial_lr", "betas", "eps", "weight_decay")
 # Full offload against no offloading: about 3x the worst relative errors measured, 3.6e-2 for a norm weight's update
 # and 6.9e-3 for an optimizer state
 TOLERANCES = {"update": 1e-1, "state": 2e-2}
-# Muon's Newton-Schulz amplifies the BF16 gradient sums' rounding in small matrices: 0.24 for a router gate's update
-MUON_TOLERANCES = {"update": 5e-1, "state": 2e-2}
+# Muon's Newton-Schulz amplifies the BF16 gradient sums' rounding in small matrices: up to 0.21 for a router gate's
+# update and 0.14 for an expert stack's
+MUON_TOLERANCES = {"update": 3e-1, "router_update": 5e-1, "state": 2e-2}
+# Fused against unfused GEMMs: up to 0.09 for an expert stack's update and 0.19 for a router gate's. Treating a fused
+# parameter as one matrix moves its updates by about 0.56.
+FUSION_TOLERANCES = {"update": 2.5e-1, "router_update": 5e-1}
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,7 @@ class Setup:
     weight_decay: float = 0.01
     freeze_moe_router: bool = False
     async_save: bool = False
+    fusions: bool = True
 
     def model_config(self, models_dir: Path) -> TrainerModelConfig:
         config = TrainerModelConfig(
@@ -114,6 +125,7 @@ class Setup:
             offload=self.offload,
             ac_offloading=ActivationOffloadingConfig() if self.ac_offloading else None,
             freeze_moe_router=self.freeze_moe_router,
+            fusions=FusionsConfig() if self.fusions else FusionsConfig(enabled=[]),
         )
         resolve_auto_attn(config)
         return config
@@ -126,6 +138,23 @@ class Offload:
     name: str
     setup: Setup
     reference: Setup
+
+
+@dataclass(frozen=True)
+class Partitions:
+    """Build `setup` and check that Muon orthogonalizes each matrix packed into a fused parameter on its own."""
+
+    name: str
+    setup: Setup
+
+
+@dataclass(frozen=True)
+class Fusions:
+    """Train `setup` with and without runtime fusions and compare the weight updates. Muon splits fused parameters
+    into the matrices they pack, so fusions change training only by the rounding of the fused GEMMs."""
+
+    name: str
+    setup: Setup
 
 
 @dataclass(frozen=True)
@@ -167,11 +196,22 @@ CASES = [
     Resume("resume-qwen3-dp2-optimizer-ac_offloading-async", replace(OPTIMIZER, ac_offloading=True, async_save=True)),
     # Muon keeps gradient clipping under full offload, so its reference clips too
     Offload("qwen3-dp2-muon-full", replace(FULL, optimizer="muon"), replace(DENSE, optimizer="muon")),
+    *(
+        Partitions(f"partitions-qwen3-dp2-muon-{offload}", replace(DENSE, offload=offload, optimizer="muon"))
+        for offload in ("none", "optimizer", "full")
+    ),
 ]
 FULL_SUITE_CASES = [
     Offload("qwen3-cp2-ac_offloading", replace(DENSE_CP2, ac_offloading=True), DENSE_CP2),
     Offload("qwen3-cp2-full", replace(DENSE_CP2, offload="full"), replace(DENSE_CP2, max_norm=None)),
     Offload("qwen3_moe-ep2-optimizer", replace(MOE_EP2, offload="optimizer"), replace(MOE_EP2, fused_adamw=False)),
+    *(
+        Partitions(f"partitions-qwen3_moe-ep2-muon-{offload}", replace(MOE_EP2, offload=offload, optimizer="muon"))
+        for offload in ("none", "full")
+    ),
+    Fusions("fusions-qwen3-dp2-muon", replace(DENSE, optimizer="muon")),
+    Fusions("fusions-qwen3_moe-ep2-muon", replace(MOE_EP2, optimizer="muon")),
+    Fusions("fusions-qwen3_moe-ep2-muon-full", replace(MOE_EP2, offload="full", optimizer="muon")),
     Offload(
         "qwen3_moe-ep2-muon-optimizer",
         replace(MOE_EP2, offload="optimizer", optimizer="muon"),
@@ -193,6 +233,12 @@ FULL_SUITE_CASES = [
         "qwen3_moe-ep2-muon-full-step_after_backward",
         replace(MOE_EP2, offload="full", optimizer="muon", step_during_backward=False),
         replace(MOE_EP2, optimizer="muon"),
+    ),
+    # A clip factor of ~0.02: the momentum's correction with the BF16 gradient sums must be exact
+    Offload(
+        "qwen3_moe-ep2-muon-full-clipped_hard",
+        replace(MOE_EP2, offload="full", optimizer="muon", max_norm=0.1),
+        replace(MOE_EP2, optimizer="muon", max_norm=0.1),
     ),
     # The tiny models' gradients are clipped every step, so the step during backward takes back its unclipped
     # updates; without clipping it keeps them
@@ -535,18 +581,21 @@ def relative_error(value: torch.Tensor, reference: torch.Tensor) -> float:
 def tolerance_errors(state: dict, reference: dict, initial_weights: dict, tolerances: dict[str, float]) -> dict:
     """The worst relative errors of the weight updates and of the optimizer state tensors, which must stay within the
     tolerances. The other entries (step counters, learning rates, progress) must be equal."""
-    errors = {"update": {}, "state": {}}
+    errors = {kind: {} for kind in tolerances}
     unequal = sorted(state.keys() ^ reference.keys())
     for key in sorted(state.keys() & reference.keys()):
         value, ref = state[key], reference[key]
         if key.startswith("weights/"):
             initial = initial_weights[key.removeprefix("weights/")]
-            errors["update"][key] = relative_error(value - initial, ref - initial)
+            kind = "router_update" if ".mlp.router." in key and "router_update" in tolerances else "update"
+            errors[kind][key] = relative_error(value - initial, ref - initial)
         elif isinstance(value, torch.Tensor) and value.is_floating_point() and not key.endswith("/step"):
             errors["state"][key] = relative_error(value, ref)
         elif sha256(value) != sha256(ref):
             unequal.append(key)
-    worst = {kind: max(kind_errors.items(), key=lambda item: item[1]) for kind, kind_errors in errors.items()}
+    worst = {
+        kind: max(kind_errors.items(), key=lambda item: item[1]) for kind, kind_errors in errors.items() if kind_errors
+    }
     unequal += [f"{key}: {kind} error {error:.1e}" for kind, (key, error) in worst.items() if error > tolerances[kind]]
     return {"differing": unequal, "worst": worst}
 
@@ -558,6 +607,43 @@ def run_offload(case: Offload, env: Env) -> dict:
         tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
         return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
+
+
+def muon_matrices(optimizer) -> dict:
+    """The matrices Muon steps, by model parameter, under each offloading."""
+    offloaded = getattr(optimizer, "_offloaded_muon", None)
+    if offloaded is not None:
+        return offloaded._planner._matrices
+    return getattr(optimizer, "optimizer", optimizer)._matrices
+
+
+def run_partitions(case: Partitions, env: Env) -> dict:
+    run = Run(case.setup, env)
+    matrices = muon_matrices(run.optimizer)
+    differing, checked = [], 0
+    for info in get_model_packed_parameters(run.model):
+        sizes = info.spec.muon_matrix_partitions(info.parameter)
+        if sizes is None or not info.parameter.requires_grad:
+            continue
+        checked += 1
+        if info.parameter not in matrices:
+            differing.append(f"{info.fqn}: not a Muon matrix")
+        elif matrices[info.parameter].partitions != tuple(sizes):
+            differing.append(f"{info.fqn}: partitions {matrices[info.parameter].partitions}, expected {tuple(sizes)}")
+    run.close()
+    return {"differing": differing if checked else ["no packed Muon matrices"]}
+
+
+def run_fusions(case: Fusions, env: Env) -> dict:
+    fused, unfused = (
+        {
+            f"weights/{key.removeprefix('model/')}": value
+            for key, value in env.train(setup).items()
+            if key.startswith("model/")
+        }
+        for setup in (replace(case.setup, fusions=True), replace(case.setup, fusions=False))
+    )
+    return tolerance_errors(fused, unfused, env.initial_weights[case.setup.model], FUSION_TOLERANCES)
 
 
 def run_resume(case: Resume, env: Env) -> dict:
@@ -618,7 +704,14 @@ def run_reconfigure(case: Reconfigure, env: Env) -> dict:
     }
 
 
-RUNNERS = {Offload: run_offload, Resume: run_resume, Load: run_load, Reconfigure: run_reconfigure}
+RUNNERS = {
+    Offload: run_offload,
+    Partitions: run_partitions,
+    Fusions: run_fusions,
+    Resume: run_resume,
+    Load: run_load,
+    Reconfigure: run_reconfigure,
+}
 
 
 def isolated(run, *args) -> dict:
