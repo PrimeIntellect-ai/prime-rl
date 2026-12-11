@@ -22,7 +22,7 @@ class HealthRequest(BaseRequest):
 
 
 class HealthResponse(BaseResponse):
-    pass
+    instance_id: str | None = None
 
 
 class CancelRequest(BaseRequest):

@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from prime_rl.components.engine import setup_engine_process
@@ -155,8 +156,14 @@ def inference_local(config: InferenceConfig):
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    with companion(router_process, "Router"):
-        server(engine)
+    try:
+        with companion(router_process, "Router"):
+            server(engine)
+    except SystemExit as exc:
+        if exc.code:
+            raise
+    # A serving inference process never finishes on its own (vLLM traps SIGTERM/SIGINT and returns normally).
+    sys.exit(1)
 
 
 def inference(config: InferenceConfig):
