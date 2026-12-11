@@ -70,7 +70,7 @@ Both skip `lm_head`, the router and a few gate/projection modules by default (`i
 
 `[trainer.model.moe.compute]` selects routed-expert compute independently:
 
-- `type = "bf16"` (default), with `backend = "torch"` (default) or `"sonicmoe"`.
+- `type = "bf16"` (default), with `backend = "torch"` (default), `"sonicmoe"` or `"gathered"`. `gathered` runs SwiGLU experts (with the gate_up fusion, no biases, `score_before_experts = false`) on the per-rank dispatch's received tokens in place, on quack's grouped GEMMs: the gate_up GEMM gathers its rows from the received tokens and applies the SwiGLU in its epilogue, the routing-weighted sum follows the down GEMM, and the backward keeps only the gate_up pre-activation besides the received tokens. It needs SM90 and `[trainer.model.moe.dispatch]` with `token_copies = "per_rank"`.
 - `type = "deepgemm_fp8"` (uses the DeepGEMM bundled with vLLM, `vllm.third_party.deep_gemm`; requires SM90 or SM100)
 - `type = "mxfp8"` (requires `prime-kernels`, torchao, and SM100)
 - `type = "nvfp4"`: the numerics of vLLM's online `nvfp4_per_token` experts (SM100). The forward quantizes with the engines' own quantizers (FlashInfer's per-token activation quantizer, vLLM's load-time weight quantizer) and runs the GEMMs on the FP4 tensor cores with FP32 output; the backward requantizes the NVFP4 operands to MXFP8 and runs MXFP8 gradient GEMMs. `four_over_six` picks each activation block's scale with 4/6, on the trainer and, in `rl`, on the engines. `rl` requires engines with `quantization = "online"`, `quantization_config.moe = "nvfp4_per_token"` and the `flashinfer_trtllm` MoE backend.

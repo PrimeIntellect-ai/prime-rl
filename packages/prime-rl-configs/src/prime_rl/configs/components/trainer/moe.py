@@ -41,8 +41,12 @@ class BF16MoEComputeConfig(MoEComputeConfigBase):
     """Run routed experts in bfloat16."""
 
     type: Literal["bf16"] = "bf16"
-    backend: Literal["torch", "sonicmoe"] = "torch"
-    """Expert compute implementation."""
+    backend: Literal["torch", "sonicmoe", "gathered"] = "torch"
+    """Expert compute implementation. ``gathered`` runs the experts on the per-rank dispatch's received tokens in place
+    (SonicMoE's dataflow on quack's grouped GEMMs): the gate_up GEMM gathers its rows from them and applies the SwiGLU
+    in its epilogue, the routing-weighted sum follows the down GEMM, and the backward keeps only the gate_up
+    pre-activation besides the received tokens, recomputing the SwiGLU and the routing weights' gradient in the down
+    GEMM's dgrad. Needs ``model.moe.dispatch.token_copies = "per_rank"`` and SwiGLU experts with the gate_up fusion."""
 
 
 class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
@@ -227,3 +231,13 @@ class MoERuntimeConfig(BaseConfig):
 
     dispatch: MoEDispatchConfig = TorchMoEDispatchConfig()
     """How routed tokens move to and from the expert-parallel ranks."""
+
+    @model_validator(mode="after")
+    def gathered_requires_fused_dispatch(self):
+        gathered = isinstance(self.compute, BF16MoEComputeConfig) and self.compute.backend == "gathered"
+        per_rank = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.token_copies == "per_rank"
+        if gathered and not per_rank:
+            raise ValueError(
+                'model.moe.compute.backend = "gathered" requires model.moe.dispatch.token_copies = "per_rank".'
+            )
+        return self

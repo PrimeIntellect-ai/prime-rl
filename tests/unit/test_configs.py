@@ -664,6 +664,10 @@ def test_moe_compute_apply_to_cli(selection, selected):
             {"ep": 2, "moe": {"dispatch": {"type": "torch", "transport": "mxfp8", "token_copies": "per_rank"}}},
             'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
         ),
+        (
+            {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
+            'requires model.moe.dispatch.token_copies = "per_rank"',
+        ),
     ],
 )
 def test_invalid_moe_runtime_configs_fail(model, message):
