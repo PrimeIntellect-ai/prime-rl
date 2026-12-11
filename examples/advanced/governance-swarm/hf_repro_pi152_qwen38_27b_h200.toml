@@ -1,0 +1,153 @@
+# Exact Hugging Face harness-adapters-at-scale reproduction on 1x8 H200 node (research-main Slurm)
+# Qwen/Qwen3.8-27B LoRA r=32 + pi 1.5.2 + lr=2e-5 + 128k context + 80 turns + 0.1 efficiency penalty
+# Train: ScaleSWE (2.5) + ai-and/termgrade-environments (1.0) | Eval: Terminal-Bench 2.1 (50) + SWE-bench Pro V2 (30)
+
+max_steps = 160
+seq_len = 131072
+
+[run]
+name = "hf-repro-qwen38-27b-pi152-h200-v1"
+
+[slurm]
+
+[ckpt]
+interval = 20
+keep_last = 2
+
+[model]
+name = "Qwen/Qwen3.8-27B"
+
+[deployment]
+type = "single_node"
+num_train_gpus = 4
+num_infer_gpus = 4
+
+[trainer.model]
+cp = 4
+
+[trainer.model.lora]
+rank = 32
+alpha = 64
+dropout = 0.0
+
+[trainer.optim]
+type = "adamw"
+lr = 2e-5
+
+[orchestrator]
+batch_size = 64
+max_staleness = 8
+
+[orchestrator.concurrency]
+max_inflight = 64
+
+[orchestrator.renderer]
+name = "qwen3.8"
+enable_thinking = false
+
+[orchestrator.train]
+group_size = 8
+
+[orchestrator.train.algo]
+type = "grpo"
+
+[orchestrator.train.algo.length_penalty]
+type = "linear"
+num_output_tokens_weight = 0.05
+num_input_tokens_weight = 0.0
+num_turns_weight = 0.05
+
+[orchestrator.train.sampling]
+temperature = 1.0
+max_completion_tokens = 32768
+
+[orchestrator.train.sampling.extra_body.chat_template_kwargs]
+enable_thinking = false
+
+[[orchestrator.train.source]]
+name = "scaleswe"
+ratio = 2.5
+env.taskset.id = "primeintellect/scaleswe@0.1.4"
+env.timeout.episode = 2400
+env.agent.harness.id = "pi"
+env.agent.harness.version = "1.5.2"
+env.agent.runtime.type = "prime"
+env.agent.max_turns = 80
+env.agent.timeout.rollout = 1800
+env.agent.timeout.scoring = 300
+env.agent.retries.rules = [
+  { type = "ProviderError", max_retries = 2 },
+  { type = "SandboxError", max_retries = 2 },
+]
+select.shuffle = true
+
+[[orchestrator.train.source]]
+name = "hf-termgrade"
+ratio = 1.0
+env.taskset.id = "primeintellect/hf-termgrade@0.1.2"
+env.timeout.episode = 1200
+env.agent.harness.id = "pi"
+env.agent.harness.version = "1.5.2"
+env.agent.runtime.type = "prime"
+env.agent.max_turns = 80
+env.agent.timeout.rollout = 900
+env.agent.timeout.scoring = 180
+env.agent.retries.rules = [
+  { type = "ProviderError", max_retries = 2 },
+  { type = "SandboxError", max_retries = 2 },
+]
+select.shuffle = true
+
+[orchestrator.eval]
+interval = 20
+group_size = 1
+
+[orchestrator.eval.sampling]
+temperature = 0.6
+max_completion_tokens = 32768
+
+[orchestrator.eval.sampling.extra_body.chat_template_kwargs]
+enable_thinking = false
+
+[[orchestrator.eval.source]]
+name = "tb21-pilot-50"
+env.taskset.id = "primeintellect/hlb-tb21-pilot@0.3.0"
+env.timeout.episode = 1800
+env.agent.harness.id = "pi"
+env.agent.harness.version = "1.5.2"
+env.agent.runtime.type = "prime"
+env.agent.max_turns = 80
+env.agent.timeout.rollout = 1200
+env.agent.timeout.scoring = 300
+env.agent.retries.rules = [
+  { type = "ProviderError", max_retries = 2 },
+  { type = "SandboxError", max_retries = 2 },
+]
+
+[[orchestrator.eval.source]]
+name = "swebench-pro-eval30"
+env.taskset.id = "primeintellect/swebench-pro-eval30@0.1.0"
+env.timeout.episode = 2400
+env.agent.harness.id = "pi"
+env.agent.harness.version = "1.5.2"
+env.agent.runtime.type = "prime"
+env.agent.max_turns = 80
+env.agent.timeout.rollout = 1800
+env.agent.timeout.scoring = 300
+env.agent.retries.rules = [
+  { type = "ProviderError", max_retries = 2 },
+  { type = "SandboxError", max_retries = 2 },
+]
+
+[inference.vllm]
+tensor_parallel_size = 2
+data_parallel_size = 2
+max_model_len = 131072
+gpu_memory_utilization = 0.85
+mamba_cache_dtype = "float32"
+tool_call_parser = "qwen3_coder"
+reasoning_parser = "None"
+
+[inference.vllm.limit_mm_per_prompt]
+image = 0
+video = 0
