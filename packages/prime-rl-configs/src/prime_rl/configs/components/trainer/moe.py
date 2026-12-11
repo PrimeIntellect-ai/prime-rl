@@ -54,6 +54,38 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
 
     type: Literal["deepgemm_fp8"] = "deepgemm_fp8"
 
+    backend: Literal["grouped", "gathered"] = "grouped"
+    """``grouped`` runs the expert GEMMs, weight gradients included, in blockwise FP8 on the dispatch's BF16 expert
+    input and keeps BF16 activations for the backward. ``gathered`` keeps the BF16 ``gathered`` backend's dataflow
+    (rows read in place from the received tokens, the routing-weighted sum after the down GEMM) with every GEMM in
+    blockwise FP8, and keeps the pre-activation in FP8 for the backward. ``gathered`` runs on every transport of the
+    per-rank dispatch (NCCL, the copy engines, one rank) and needs ``fp8_all_gather`` and SM90; the switches below are
+    on with it unless set false. Under ``grouped``, the switches below that are not set are off."""
+
+    fp8_all_gather: bool = True
+    """FSDP all-gathers the routed experts' weights as the GEMM's 128 x 128-block FP8 casts: half the all-gather bytes,
+    and the GEMMs one all-gather serves (forward, activation-checkpoint recompute, backward) share its cast; every
+    all-gather casts again, from the bf16 rounding of the master weight, as the grouped GEMMs cast a bf16 weight. Needs FSDP to shard the expert weights on the expert dimension into equal shards (no
+    ``fusions.shard_fused_on_dim1``) and no LoRA. Checkpoints hold plain tensors either way. Required by
+    ``gathered``."""
+
+    fp8_dispatch: bool = True
+    """With ``gathered``, send the dispatch's tokens in FP8 with 1x128 scales (about half the bytes), cast as the
+    dispatch's scatter writes them, and feed them to the gate_up GEMM without a cast on the receiving rank. The forward
+    reads the same FP8 values; the gate_up weight gradient re-casts the FP8 tokens instead of casting the BF16 ones."""
+
+    @model_validator(mode="after")
+    def resolve_backend_switches(self):
+        gathered_only = ("fp8_dispatch",)
+        if self.backend == "grouped":
+            for name in gathered_only:
+                if name in self.model_fields_set and getattr(self, name):
+                    raise ValueError(f'model.moe.compute.{name} requires backend = "gathered".')
+            for name in (*gathered_only, "fp8_all_gather"):
+                if name not in self.model_fields_set:
+                    setattr(self, name, False)
+        return self
+
 
 class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     """Run routed-expert grouped GEMMs with Prime's vendored MXFP8 implementation."""
@@ -244,8 +276,21 @@ class MoERuntimeConfig(BaseConfig):
     """How routed tokens move to and from the expert-parallel ranks."""
 
     @model_validator(mode="after")
+    def fp8_gathered_requirements(self):
+        if not (isinstance(self.compute, DeepGemmFP8MoEComputeConfig) and self.compute.backend == "gathered"):
+            return self
+        if not self.compute.fp8_all_gather:
+            raise ValueError(
+                'model.moe.compute.backend = "gathered" with deepgemm_fp8 requires model.moe.compute.fp8_all_gather.'
+            )
+        return self
+
+    @model_validator(mode="after")
     def gathered_requires_fused_dispatch(self):
-        gathered = isinstance(self.compute, BF16MoEComputeConfig) and self.compute.backend == "gathered"
+        gathered = (
+            isinstance(self.compute, (BF16MoEComputeConfig, DeepGemmFP8MoEComputeConfig))
+            and self.compute.backend == "gathered"
+        )
         per_rank = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.token_copies == "per_rank"
         if gathered and not per_rank:
             raise ValueError(
