@@ -94,6 +94,9 @@ class WhittleSamplerConfig(BaseConfig):
     override_advantages: bool = True
     """Overwrite group advantages with prior-anchored pass@K advantages (required for k_min = 1)."""
 
+    unseen_probe_frac: float = Field(0.35, ge=0.0, le=1.0)
+    """Fraction of each planned batch reserved to probe never-observed tasks when both seen and unseen tasks exist."""
+
     seed: int = 42
     """Seed of the sampler's random number generator."""
 

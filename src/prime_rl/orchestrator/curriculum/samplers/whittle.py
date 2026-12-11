@@ -315,13 +315,63 @@ class WhittleSampler(TaskSampler):
                 r_vals[k] = _r_quad_pkpo(mu1, k, n_virt, w_alloc) * jit
             r_tables.append(r_vals)
 
-        heap, base_ks = self._build_plan_heap(snaps, r_tables, k_los, pri_costs, budget, respect_inflight=True)
-        if not heap:
-            # Every task already has >= k_max rollouts in flight (e.g. tiny tasksets under high concurrency).
-            heap, base_ks = self._build_plan_heap(snaps, r_tables, k_los, pri_costs, budget, respect_inflight=False)
-
         alloc: dict[int, int] = {}
         remaining = budget
+
+        # When both observed and never-observed tasks exist, reserve part of the batch to probe
+        # unseen tasks so confirmed frontier tasks cannot permanently starve newly added tasks.
+        if self.config.unseen_probe_frac > 0.0 and bool(np.any(self.token_obs > 0)):
+            unseen = [
+                idx
+                for idx in range(self.num_tasks)
+                if self.token_obs[idx] == 0 and self._inflight_k[idx] == 0 and float(snaps[idx]["rho"]) > 1e-12
+            ]
+            if unseen:
+                probe_rem = min(remaining, int(round(budget * self.config.unseen_probe_frac)))
+                eps = self.config.wakeup_prob
+                for idx_raw in self.rng.permutation(unseen):
+                    idx = int(idx_raw)
+                    k_lo = k_los[idx]
+                    k_hi = min(k_max, probe_rem)
+                    if k_hi < k_lo:
+                        break
+                    snap = snaps[idx]
+                    r_i = float(snap["rho"])
+                    a_i = float(snap["alpha"])
+                    b_i = float(snap["beta"])
+                    ab = a_i + b_i
+                    pri_c = float(pri_costs[idx]) if pri_costs is not None else 1.0
+                    r_vals = r_tables[idx]
+                    l0 = 1.0
+                    best_k = k_lo
+                    best_rate = -1.0
+                    for k in range(1, k_hi + 1):
+                        l0 *= (b_i + k - 1.0) / (ab + k - 1.0)
+                        if k < k_lo:
+                            continue
+                        rk = r_vals[k]
+                        if rk <= 1e-15:
+                            continue
+                        rate = (_whittle_eff_rho(r_i, l0, eps, _DELTA) * rk) / (k * pri_c)
+                        if rate > best_rate:
+                            best_rate = rate
+                            best_k = k
+                    alloc[idx] = best_k
+                    probe_rem -= best_k
+                    remaining -= best_k
+
+        heap, base_ks = self._build_plan_heap(
+            snaps, r_tables, k_los, pri_costs, max(remaining, 1), respect_inflight=True
+        )
+        if not heap:
+            # Every task already has >= k_max rollouts in flight (e.g. tiny tasksets under high concurrency).
+            heap, base_ks = self._build_plan_heap(
+                snaps, r_tables, k_los, pri_costs, max(remaining, 1), respect_inflight=False
+            )
+        if alloc:
+            heap = [item for item in heap if item[1] not in alloc]
+            heapq.heapify(heap)
+
         while heap and remaining > 0:
             _, idx, cur_k, nxt_k = heapq.heappop(heap)
             cost = nxt_k - cur_k
