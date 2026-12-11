@@ -139,6 +139,12 @@ CASES = [
         requirement=needs_sm100,
     ),
     CompileCase(
+        "qwen3_moe-ep2-torch-per_rank",
+        "qwen3_moe",
+        ep=2,
+        overrides={"moe": {"dispatch": {"type": "torch", "token_copies": "per_rank"}}},
+    ),
+    CompileCase(
         "qwen3_moe-ep2-deepep-bf16",
         "qwen3_moe",
         ep=2,

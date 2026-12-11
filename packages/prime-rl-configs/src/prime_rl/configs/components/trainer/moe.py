@@ -91,6 +91,20 @@ class TorchMoEDispatchConfig(BaseConfig):
     transport: Literal["bf16", "mxfp8"] = "bf16"
     """Wire format for routed activations and their reverse-path gradients."""
 
+    token_copies: Literal["per_expert", "per_rank"] = "per_expert"
+    """``per_expert`` sends a token to each of its selected experts. ``per_rank`` sends it once to every EP rank that
+    holds one of its experts and sums its weighted expert outputs on that rank before the combine, so both all-to-alls
+    move fewer bytes when a token's experts share ranks (top-8 of 256 experts on 8 ranks reaches 5.25 ranks per token)
+    and, under torch.compile, activation checkpointing does not recompute the combine; the partial sums travel in bf16.
+    Without expert parallelism, ``per_rank`` runs the local dispatch on the same kernels. Requires the ``bf16``
+    transport."""
+
+    @model_validator(mode="after")
+    def per_rank_requires_bf16_transport(self):
+        if self.token_copies == "per_rank" and self.transport != "bf16":
+            raise ValueError('model.moe.dispatch.token_copies = "per_rank" is not implemented for transport = "mxfp8".')
+        return self
+
 
 class DeepEPMoEDispatchConfig(BaseConfig):
     """Dispatch and combine routed tokens with DeepEP."""

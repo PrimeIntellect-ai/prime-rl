@@ -17,6 +17,7 @@ from prime_rl.configs.components.trainer.moe import (
     TorchMoEDispatchConfig,
 )
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
+from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDispatcher, FusedPerRankTokenDispatcher
 from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
     LocalTokenDispatcher,
@@ -160,7 +161,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         compute = selected_compute if moe in selected_moes else bf16_compute
         moe.experts.set_compute(compute)
         if ep_mesh is None:
-            token_dispatcher = LocalTokenDispatcher(
+            per_rank = isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.token_copies == "per_rank"
+            token_dispatcher = (FusedLocalTokenDispatcher if per_rank else LocalTokenDispatcher)(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 token_group_alignment=compute.token_group_alignment,
@@ -174,7 +176,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                     group=ep_mesh.get_group(),
                 )
             else:
-                token_dispatcher = TorchTokenDispatcher(
+                per_rank = dispatch.token_copies == "per_rank"
+                token_dispatcher = (FusedPerRankTokenDispatcher if per_rank else TorchTokenDispatcher)(
                     num_experts=moe.experts.num_experts,
                     top_k=moe.router.top_k,
                     token_group_alignment=compute.token_group_alignment,
