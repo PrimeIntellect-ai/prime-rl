@@ -350,10 +350,12 @@ class OffloadedMuon:
     """
 
     LAUNCH_LAG = 96
-    # Launched units whose orthogonalized matrices wait on the GPU to be applied, at most
+    # Launched units whose orthogonalized matrices wait on the GPU to be applied, at most. Input buffers are not
+    # counted: a unit's is allocated when its first Newton-Schulz input is staged and freed at its launch, at least
+    # LAUNCH_LAG gradients later.
     MAX_IN_FLIGHT = 3
-    # Whole matrices each rank receives per bucket: smaller than the native step's, since up to MAX_IN_FLIGHT + 1
-    # units hold GPU memory next to the backward's
+    # Whole matrices each rank receives per bucket: smaller than the native step's, since several units hold GPU
+    # memory next to the backward's
     BUCKET_BYTES = 64 * 2**20
 
     def __init__(
@@ -624,8 +626,12 @@ class OffloadedMuon:
             ):
                 break
             wait_start = time.perf_counter()
-            if not state.prepared.wait(timeout=self._timeout):
-                raise TimeoutError(f"A Muon unit was not prepared within {self._timeout:.0f} s")
+            deadline = wait_start + self._timeout
+            # A failed gradient pipeline never completes the unit's gradients
+            while not state.prepared.wait(timeout=1.0):
+                manager._raise_worker_error()
+                if time.perf_counter() > deadline:
+                    raise TimeoutError(f"A Muon unit was not prepared within {self._timeout:.0f} s")
             prepared = time.perf_counter()
             timings["muon_launch_wait_prepare"] += prepared - wait_start
             with self._condition:
@@ -671,7 +677,7 @@ class OffloadedMuon:
             unit = state.unit
             with self._condition:
                 while not unit.param_ids <= hidden.ready:
-                    if hidden.error is not None:
+                    if hidden.error is not None or manager._worker_error is not None:
                         return
                     self._condition.wait(timeout=1.0)
             gradients = {}
@@ -681,6 +687,8 @@ class OffloadedMuon:
                     gradients[id(self._masters[param_id])] = gradient
             if self._gradients(unit, gradients) is None:
                 state.skipped = True
+                with self._condition:
+                    self._buffers.pop(index, None)
             else:
                 with self._condition:
                     buffer, _ = self._buffers.pop(index, (None, None))

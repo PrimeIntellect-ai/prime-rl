@@ -273,11 +273,13 @@ def test_native_cpu_muon_kernels_match_python_reference():
                 nesterov=[True, False, True] if write else None,
             )
             for index, (grad, mu) in enumerate(zip(originals, mus)):
-                if update_momentum:
-                    decay = mu if micro_step == 0 else 1.0
-                    expected_momentums[index] = expected_momentums[index] * decay + grad.float() * 0.37
-                previous = expected_sums[index].float() if micro_step else 0.0
+                previous = expected_sums[index].float() if micro_step else torch.zeros(shapes[index])
                 expected_sums[index] = (previous + grad.float()).bfloat16()
+                if update_momentum:
+                    # The momentum takes the BF16 sum's increment
+                    decay = mu if micro_step == 0 else 1.0
+                    increment = expected_sums[index].float() - previous
+                    expected_momentums[index] = expected_momentums[index] * decay + increment * 0.37
         for actual, expected in zip(momentums + sums, expected_momentums + expected_sums):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         expected_norms = torch.tensor(

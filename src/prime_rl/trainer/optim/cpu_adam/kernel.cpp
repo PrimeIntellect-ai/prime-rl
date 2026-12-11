@@ -617,23 +617,25 @@ double muon_accumulate_span(
       grad0 = Vec::loadu(float_grad + i, count0);
       grad1 = Vec::loadu(float_grad + i + Vec::size(), count1);
     }
+    Vec old0(0.0f);
+    Vec old1(0.0f);
+    if (!span.first) {
+      std::tie(old0, old1) = at::vec::convert_to_float<at::BFloat16>(BVec::loadu(gradient_sum + i, count));
+    }
+    const BVec sum = at::vec::convert_from_float<at::BFloat16>(grad0 + old0, grad1 + old1);
+    sum.store(gradient_sum + i, count);
+    auto [rounded0, rounded1] = at::vec::convert_to_float<at::BFloat16>(sum);
+    // The momentum takes the BF16 sum's increment, so it holds mu * M + scale * sum exactly and a clipped step can
+    // correct it with the sum for any clip factor.
     Vec momentum0;
     Vec momentum1;
     if (update_momentum) {
-      momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + grad0 * gradient_scale_vec;
-      momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + grad1 * gradient_scale_vec;
+      momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + (rounded0 - old0) * gradient_scale_vec;
+      momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + (rounded1 - old1) * gradient_scale_vec;
       momentum0.store(momentum + i, count0);
       momentum1.store(momentum + i + Vec::size(), count1);
     }
-    if (!span.first) {
-      auto [sum0, sum1] = at::vec::convert_to_float<at::BFloat16>(BVec::loadu(gradient_sum + i, count));
-      grad0 = grad0 + sum0;
-      grad1 = grad1 + sum1;
-    }
-    const BVec sum = at::vec::convert_from_float<at::BFloat16>(grad0, grad1);
-    sum.store(gradient_sum + i, count);
     if (span.squared_norm != nullptr || span.update != nullptr) {
-      auto [rounded0, rounded1] = at::vec::convert_to_float<at::BFloat16>(sum);
       if (span.squared_norm != nullptr) {
         norm0 = norm0 + rounded0 * rounded0;
         norm1 = norm1 + rounded1 * rounded1;
