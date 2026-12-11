@@ -598,6 +598,27 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        # The FP8 gathered experts run on every transport of the per-rank dispatch.
+        {
+            "ep": 8,
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank"},
+            },
+        },
+        {
+            "ep": 8,
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+            },
+        },
+        {
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+            }
+        },
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -659,6 +680,36 @@ def test_moe_compute_apply_to_cli(selection, selected):
         (
             {"ep": 8, "moe": {"dispatch": {"type": "mega_moe", "precision": "fp8", "llep": {}}}},
             "llep requires",
+        ),
+        (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "transport": "mxfp8", "token_copies": "per_rank"}}},
+            'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
+        ),
+        (
+            {"moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "fp8_all_gather": True}}, "lora": {}},
+            "fp8_all_gather does not support LoRA",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "fp8_all_gather": False},
+                    "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+                },
+            },
+            "requires model.moe.compute.fp8_all_gather",
+        ),
+        (
+            {"ep": 8, "moe": {"compute": {"type": "deepgemm_fp8", "fp8_dispatch": True}}},
+            'fp8_dispatch requires backend = "gathered"',
+        ),
+        (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True}}},
+            'copy_engine requires model.moe.compute.backend = "gathered" on every layer',
+        ),
+        (
+            {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
+            'requires model.moe.dispatch.token_copies = "per_rank"',
         ),
     ],
 )

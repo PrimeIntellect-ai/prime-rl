@@ -14,6 +14,8 @@ GROUP_ALIGNMENT = 128
 # gradients far below the loss's scale keep exact scales down to 1e-30 instead of flushing toward zero.
 ACTIVATION_AMAX_FLOOR = 1e-10
 GRAD_AMAX_FLOOR = 1e-30
+# For the jitted functions: Triton reads only constexpr globals.
+_ACTIVATION_AMAX_FLOOR = tl.constexpr(ACTIVATION_AMAX_FLOOR)
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -120,9 +122,38 @@ def _nan_max(a, b):
 
 
 @triton.jit
+def _pow2_ceil(scale):
+    """``scale`` rounded up to a power of two, exactly; NaN stays NaN."""
+    bits = scale.to(tl.int32, bitcast=True)
+    up = ((bits & 0x7F800000) + 0x800000).to(tl.float32, bitcast=True)
+    return tl.where(((bits & 0x7FFFFF) != 0) & (scale == scale), up, scale)
+
+
+@triton.jit
 def _amax(x, axis: tl.constexpr):
-    """``max |x|`` along ``axis``, NaN if any element is NaN."""
-    return tl.reduce(tl.abs(x), axis, _nan_max)
+    """``max |x|`` along ``axis`` in fp32, NaN if any element is NaN."""
+    return tl.reduce(tl.abs(x).to(tl.float32), axis, _nan_max)
+
+
+@triton.jit
+def _fp8_scale_floored(amax, USE_UE8M0: tl.constexpr, AMAX_FLOOR: tl.constexpr):
+    scale = tl.math.div_rn(_nan_max(amax.to(tl.float32), AMAX_FLOOR), FP8_MAX)
+    if USE_UE8M0:
+        scale = tl.exp2(tl.ceil(tl.log2(scale)))
+    return scale
+
+
+@triton.jit
+def _fp8_scale(amax, USE_UE8M0: tl.constexpr):
+    return _fp8_scale_floored(amax, USE_UE8M0, _ACTIVATION_AMAX_FLOOR)
+
+
+@triton.jit
+def _fp8_quantize(x, scale):
+    """``x`` times the correctly rounded reciprocal of ``scale``, clamped to [-448, 448] and rounded to e4m3: vLLM's
+    per-token-group quant (vllm-project/vllm#61343), so the trainer's casts match the rollouts' bit for bit."""
+    scaled = x * tl.math.div_rn(1.0, scale)
+    return tl.clamp(scaled, FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL).to(tl.float8e4nv)
 
 
 @triton.jit

@@ -44,6 +44,9 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",
+        # The per-rank dispatch's asynchronous host copy of its counts (`model.moe.dispatch.token_copies`).
+        "prime_rl::host_copy_start",
+        "prime_rl::host_copy_wait",
         # The EP dispatch splits are a saved CUDA-to-CPU copy of these counts. Replayed under torch.compile, the
         # counts exchange would no longer feed the dispatch all-to-all, so inductor could order the two differently
         # on ranks with different sequence lengths, leaving the ranks in mismatched collectives.
@@ -88,6 +91,7 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::llep_mega_moe_forward",
         "prime_rl::llep_plan",
         "prime_rl::grouped_fp8_gemm",
+        "prime_rl::grouped_fp8_gemm_prequantized",
         "prime_rl::sparse_mla",
         "quack::gemm_act_out",
         "quack::gemm_gated_out",
@@ -113,8 +117,22 @@ def _split_targets(targets: Iterable[str]) -> tuple[frozenset[str], tuple[tuple[
     return frozenset(operation_targets), tuple(module_targets)
 
 
+# The gathered dispatch's operations that start a transfer and the ones that take it (by its ticket,
+# `per_rank/gathered_ops.py`): saved or replayed together, since a replayed start whose taker is saved leaves its
+# transfer pending, and a replayed taker whose start is saved waits for a transfer the forward already took.
+TRANSFER_GROUPS = (
+    ("prime_rl_moe::dispatch", "prime_rl_moe::dispatch_routes", "prime_rl_moe::up"),
+    ("prime_rl_moe::down", "prime_rl_moe::combine"),
+)
+_TRANSFER_GROUP = {name: group for group in TRANSFER_GROUPS for name in group}
+
+
+def _matches_name(name: str, targets) -> bool:
+    return any(member in targets or member.split("::")[0] in targets for member in _TRANSFER_GROUP.get(name, (name,)))
+
+
 def _matches_operation(operation: torch._ops.OpOverload | torch._ops.HigherOrderOperator, targets) -> bool:
-    return operation.namespace in targets or operation.name() in targets
+    return operation.namespace in targets or _matches_name(operation.name(), targets)
 
 
 def _traced_block_module_paths() -> list[str]:

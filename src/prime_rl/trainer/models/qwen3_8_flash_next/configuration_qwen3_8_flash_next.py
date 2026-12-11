@@ -177,12 +177,14 @@ class Qwen3_8FlashNextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs,
     ) -> None:
+        text_config_cls = self.sub_configs["text_config"]
+        vision_config_cls = self.sub_configs["vision_config"]
         if isinstance(text_config, dict):
-            text_config = Qwen3_8FlashNextTextConfig(**text_config)
-        self.text_config = text_config or Qwen3_8FlashNextTextConfig()
+            text_config = text_config_cls(**text_config)
+        self.text_config = text_config or text_config_cls()
         if isinstance(vision_config, dict):
-            vision_config = Qwen3_8FlashNextVisionConfig(**vision_config)
-        self.vision_config = vision_config or Qwen3_8FlashNextVisionConfig()
+            vision_config = vision_config_cls(**vision_config)
+        self.vision_config = vision_config or vision_config_cls()
         self.image_token_id = image_token_id
         self.vision_start_token_id = vision_start_token_id
         self.vision_end_token_id = vision_end_token_id
@@ -195,4 +197,35 @@ class Qwen3_8FlashNextConfig(PretrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
-__all__ = ["Qwen3_8FlashNextConfig", "Qwen3_8FlashNextTextConfig", "Qwen3_8FlashNextVisionConfig"]
+class Qwen4MoeTextConfig(Qwen3_8FlashNextTextConfig):
+    model_type = "qwen4_moe_text"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+
+class Qwen4MoeVisionConfig(Qwen3_8FlashNextVisionConfig):
+    model_type = "qwen4_moe_vision"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+
+class Qwen4MoeConfig(Qwen3_8FlashNextConfig):
+    """Vision-language composite for Qwen4 MoE (identical architecture to Qwen3.8 Flash Next)."""
+
+    model_type = "qwen4_moe"
+    sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+
+
+__all__ = [
+    "Qwen3_8FlashNextConfig",
+    "Qwen3_8FlashNextTextConfig",
+    "Qwen3_8FlashNextVisionConfig",
+    "Qwen4MoeConfig",
+    "Qwen4MoeTextConfig",
+    "Qwen4MoeVisionConfig",
+]

@@ -6,6 +6,7 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
+    DeepGemmFP8MoEComputeConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
@@ -314,6 +315,23 @@ class TrainerModelConfig(BaseModelConfig):
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):
                 raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_deepgemm_fp8(self):
+        compute = self.moe.compute
+        if not isinstance(compute, DeepGemmFP8MoEComputeConfig):
+            return self
+        if compute.fp8_all_gather and self.fusions.shard_fused_on_dim1:
+            raise ValueError(
+                "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
+                "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+            )
+        if compute.fp8_all_gather and self.lora is not None:
+            raise ValueError(
+                "model.moe.compute.fp8_all_gather does not support LoRA: LoRA experts hold their adapters, "
+                "not the expert weights, as their parameters."
+            )
         return self
 
 
