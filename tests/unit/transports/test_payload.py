@@ -215,21 +215,21 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
         )
 
     head = wire.SamplerSupport(
-        ids=np.array([3, 7, 4], np.int32).tobytes(),
+        ids=bytearray(np.array([3, 7, 4], np.int32)),
         counts=np.array([0, 0, 2, 1], np.int32).tobytes(),
-        replayed=bytes(4),
-        logprobs=np.array([-0.3, -1.8, -0.2], np.float32).tobytes(),
+        replayed=bytearray(4),
+        logprobs=bytearray(np.array([-0.3, -1.8, -0.2], np.float32)),
     )
     replayed = wire.SamplerSupport(
-        ids=np.array([5, 6, 8], np.int32).tobytes(),
+        ids=bytearray(np.array([5, 6, 8], np.int32)),
         counts=np.array([0, 0, 1, 2], np.int32).tobytes(),
-        replayed=np.array([False, False, True, True]).tobytes(),
-        logprobs=np.log(np.array([1.0, 0.75, 0.25], np.float32)).tobytes(),
+        replayed=bytearray(np.array([False, False, True, True])),
+        logprobs=bytearray(np.log(np.array([1.0, 0.75, 0.25], np.float32))),
     )
     plain = wire.SamplerSupport(
-        ids=np.array([9], np.int32).tobytes(),
+        ids=bytearray(np.array([9], np.int32)),
         counts=np.array([0, 0, 0, 1], np.int32).tobytes(),
-        replayed=np.array([False, False, False, True]).tobytes(),
+        replayed=bytearray(np.array([False, False, False, True])),
     )
     with ThreadPoolExecutor(2) as pool:
         [[plan]] = _plans([sample("head", head, seq_len=3)], seq_len=3, num_data_ranks=1, bin_cost=sum)
@@ -257,6 +257,13 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
     tensor = DataLoader._micro_batch_to_tensor(None, packed)
     offsets, ids, values = tensor["support_offsets"], tensor["support_ids"], tensor["support_logprobs"]
     assert ids.shape == values.shape
+    for tensor_view, storage in (
+        (ids, packed.sampler_support.ids),
+        (values, packed.sampler_support.logprobs),
+        (tensor["support_replayed"], packed.sampler_support.replayed),
+    ):
+        assert isinstance(storage, bytearray)
+        assert np.shares_memory(tensor_view.numpy(), np.frombuffer(storage, dtype=np.uint8))
     assert offsets.shape[0] == sum(packed.sequence_lengths) + 1
     rows = {
         tuple(ids[start:end].tolist()): values[start:end].tolist()
@@ -290,8 +297,10 @@ def test_unfetchable_micro_batches_are_reported():
     # Still replayable: the model's routing shape, every top-k slot a different expert.
     routed = micro_batch.routed_experts
     assert routed.shape == [16, 3, 2]
+    assert isinstance(routed.data, bytearray)
     rows = np.frombuffer(routed.data, dtype=routed.dtype).reshape(routed.shape)
-    assert (rows[..., 0] != rows[..., 1]).all()
+    assert rows.flags.writeable
+    assert (rows == [0, 1]).all()
 
 
 def _two_trace_episode(rng: np.random.Generator) -> Episode:
@@ -364,7 +373,7 @@ def test_short_routing_rows_fail_the_alignment_check():
         temperatures=np.ones(4, np.float32),
         env_name="env",
         advantages=np.ones(4, np.float32),
-        routed_experts=wire.RoutedExperts(data=bytes(3 * 2 * 2), shape=[4, 2, 2], dtype="uint8"),
+        routed_experts=wire.RoutedExperts(data=bytearray(3 * 2 * 2), shape=[4, 2, 2], dtype="uint8"),
     )
     with pytest.raises(AssertionError, match="bytes"):
         assert_token_arrays_aligned(materialize_bin([prepare_sample(sample)]))
