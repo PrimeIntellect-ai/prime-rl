@@ -647,3 +647,12 @@ def test_split_to_align_splits_multimodal_bins():
     batches = _flatten_batches(batches_per_gpu)
     assert len(batches) == 2
     assert all(_has_loss_tokens(batch) and batch.mm_refs is not None for batch in batches)
+
+
+def test_tied_extremes_and_first_improving_swap():
+    ranks = [[0, 1], [2, 3], [4, 5], [6, 7]]
+    # Several equal maxima and minima cannot improve in one swap.
+    assert planner._refine_by_swapping([4, 4, 4, 4, 2, 2, 2, 2], ranks) == ranks
+    # The first positions win when all four swaps have the same load.
+    assert planner._refine_by_swapping([4, 4, 2, 2], ranks[:2]) == [[2, 1], [0, 3]]
+    assert planner.balanced_partition([4, 2, 4, 2], 1) == [[0, 1, 2, 3]]
