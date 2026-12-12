@@ -17,7 +17,7 @@ import asyncio
 import os
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import verifiers.v1 as vf
@@ -194,9 +194,26 @@ class EvalRunner:
 
     async def restore(self, restored: list[vf.Episode | resume.ArchivedEpisode], pending: set[str]) -> None:
         """Read and rebuild archived heads off the event loop while new episodes run."""
-        heads = (restored_head(episode) for episode in resume.restored_episodes(restored))
-        while (head := await asyncio.to_thread(next, heads, None)) is not None:
-            await self.land(head, pending)
+
+        def read_batches() -> Iterator[list[EpisodeHead]]:
+            # Amortize thread handoffs for small traces. A large or unsized
+            # record ends the batch, and the monitor still receives one at a time.
+            batch = []
+            size = 0
+            for episode, length in resume.restored_episodes(restored):
+                batch.append(restored_head(episode))
+                size += length or 0
+                if length is None or size >= 1 << 20 or len(batch) == 32:
+                    yield batch
+                    batch = []
+                    size = 0
+            if batch:
+                yield batch
+
+        batches = read_batches()
+        while batch := await asyncio.to_thread(next, batches, None):
+            for head in batch:
+                await self.land(head, pending)
 
     async def start(self) -> None:
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")

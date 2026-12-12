@@ -158,7 +158,8 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks, compress) -
     assert [episode.id for episode in landed] == ["m0", "m1", "m2"]
     source = EvalSource([_env("math", ["m2", "m0", "m1"], group_size=2)])
     _, kept = source.trigger(0, completed=landed)
-    restored = list(resume.restored_episodes(kept))
+    restored, sizes = zip(*resume.restored_episodes(kept), strict=True)
+    assert all(size > 0 for size in sizes)
     assert [e.id for e in restored] == ["m2", "m0", "m1"]
     assert [e.task.data.prompt for e in restored] == ["m2 from attempt 1", "m0 from attempt 0", "m1 from attempt 0"]
     requests = list(iter(source.next_task, None))
