@@ -566,3 +566,53 @@ def test_link_or_copy_fallback_copies_atomically(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst", "src"]
     assert link_or_copy(tmp_path / "missing", tmp_path / "dst2") is False
     assert not (tmp_path / "dst2").exists()
+
+
+def test_step_reuses_connections_and_duplicate_bodies(monkeypatch):
+    server = PayloadServer("127.0.0.1")
+    connections = []
+    original = payload.HTTPConnection.connect
+
+    def connect(conn):
+        connections.append(conn)
+        original(conn)
+
+    monkeypatch.setattr(payload.HTTPConnection, "connect", connect)
+    n = 16
+    mask = bytes([1]) * n
+    refs = []
+    for i in range(80):
+        body = wire.SampleBody(np.full(n, i, np.int32).tobytes(), mask, mask, bytes(n * 4), bytes(n * 4))
+        server.put(str(i), msgspec.msgpack.encode(body))
+        refs.append(SampleRef(server.url, str(i), n, "test", str(i), i, 1.0, 1.0, policy_start=0))
+    refs.append(refs[0])
+    plans = [wire.MicroBatchPlan([ref], 0, 0) for ref in refs]
+    with ThreadPoolExecutor(1) as pool:
+        data = materialize_micro_batches(plans, pool)
+    assert len(data.urls) == 80 and not data.failed
+    assert len(connections) == 1 and connections[0].sock is None
+    assert [row.input_ids[0] for row in data.micro_batches] == [*range(80), 0]
+    server.http.shutdown()
+    server.http.server_close()
+
+
+def test_fetch_retries_with_a_fresh_connection_after_idle_sockets_expire():
+    server = PayloadServer("127.0.0.1")
+    connections = payload._Connections(capacity=3)
+    try:
+        body = wire.SampleBody(bytes(4), b"\x01", b"\x01", bytes(4), bytes(4))
+        server.put("sample", msgspec.msgpack.encode(body))
+        # Leave a closed socket on each connection, as if the server timed out the whole pool.
+        host = payload.urlparse(server.url).netloc
+        connections.idle[host] = [payload.HTTPConnection(host) for _ in range(3)]
+        connections.opened = len(connections.idle[host])
+        for conn in connections.idle[host]:
+            conn.connect()
+            conn.sock.close()
+
+        assert payload._fetch(f"{server.url}/sample", connections=connections) == body
+        assert connections.opened == 3
+    finally:
+        connections.close()
+        server.http.shutdown()
+        server.http.server_close()
