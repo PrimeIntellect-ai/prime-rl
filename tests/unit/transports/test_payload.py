@@ -5,6 +5,7 @@ planned, and the store must serve and free the bodies."""
 import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from types import SimpleNamespace
 
 import msgspec
@@ -358,6 +359,22 @@ def test_fetches_bypass_http_proxies(monkeypatch):
     body = wire.SampleBody(token_ids=b"", mask=b"", sampled=b"", logprobs=b"", versions=b"")
     server.put("a", payload._encoder.encode(body))
     assert payload._fetch(f"{server.url}/a") == body
+    connections = {}
+    assert payload._fetch(f"{server.url}/a", connections=connections) == body
+    [cache] = connections.values()
+    [connection] = cache.values()
+    with closing(connection):
+        sock = connection.sock
+        assert sock is not None
+        assert payload._fetch(f"{server.url}/missing", connections=connections) is None
+        other = PayloadServer("127.0.0.1")
+        other.put("b", payload._encoder.encode(body))
+        assert payload._fetch(f"{other.url}/b", connections=connections) == body
+        [_, second] = cache.values()
+        with closing(second):
+            assert payload._fetch(f"{server.url}/a", connections=connections) == body
+            assert list(cache.values()) == [second, connection]
+            assert connection.sock is sock
 
 
 def test_short_routing_rows_fail_the_alignment_check():
