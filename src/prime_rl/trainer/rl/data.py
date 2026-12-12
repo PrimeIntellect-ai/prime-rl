@@ -29,6 +29,7 @@ from prime_rl.transports.payload import (
     mark_trained,
     require_rollout_store,
 )
+from prime_rl.utils.cp import slice_for_cp
 from prime_rl.utils.logger import format_time, get_logger
 
 
@@ -226,6 +227,33 @@ def prepare_micro_batch(
         micro_batch["mm_kwargs"] = materialize_images(mm_refs)
         micro_batch["mm_refs"] = None
     return micro_batch
+
+
+def stage_micro_batch(
+    batch: TensorMicroBatch, *, cp_rank: int, cp_size: int, router_replay: bool, pin_memory: bool
+) -> tuple[TensorMicroBatch, list[str], Tensor]:
+    """Prepare the host inputs for one transfer, within the worker pool's lookahead window."""
+    env_names = sorted(set(batch["env_names"]))
+    env_index = {name: i for i, name in enumerate(env_names)}
+    env_ids = torch.from_numpy(np.repeat([env_index[name] for name in batch["env_names"]], batch["sequence_lengths"]))
+
+    # Keep routing in its compact wire dtype. Only pin this rank's rows unless the vision model shards them.
+    if not router_replay:
+        batch["routed_experts"] = None
+    if cp_size > 1:
+        batch["temperatures"] = slice_for_cp(batch["temperatures"], cp_rank, cp_size)
+        if batch["routed_experts"] is not None and batch["mm_kwargs"] is None:
+            batch["routed_experts"] = slice_for_cp(batch["routed_experts"], cp_rank, cp_size)
+
+    if pin_memory:
+        env_ids = env_ids.pin_memory()
+        for key, value in batch.items():
+            # TokenSupport slices its rows on the host.
+            if isinstance(value, Tensor) and key != "support_offsets":
+                batch[key] = value.pin_memory()
+        if batch["mm_kwargs"] is not None:
+            batch["mm_kwargs"] = {key: value.pin_memory() for key, value in batch["mm_kwargs"].items()}
+    return batch, env_names, env_ids
 
 
 def drop_micro_batches(micro_batches: list[TensorMicroBatch], indices: list[int]) -> None:

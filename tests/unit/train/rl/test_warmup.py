@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE, TokenChoiceTopKRouter
+from prime_rl.trainer.rl.data import stage_micro_batch
 from prime_rl.trainer.rl.warmup import synthetic_micro_batch, warmup_micro_batches, warmup_routed_experts
 
 
@@ -64,3 +65,24 @@ def test_synthetic_micro_batch(score_centering: bool) -> None:
     assert int(rows.max()) < 1000
     assert (micro_batch["support_logprobs"] <= 0).all()
     assert not micro_batch["support_replayed"].any()
+
+
+def test_stage_micro_batch_shards_routing_before_transfer():
+    model = SimpleNamespace(config=SimpleNamespace(vocab_size=1000))
+    config = SimpleNamespace(enable_router_replay=False, loss=SimpleNamespace(type="ipo"))
+    batch = synthetic_micro_batch([2, 3, 3], model, config, torch.Generator().manual_seed(0))
+    batch["env_names"] = ["b", "a", "b"]
+    batch["temperatures"] = torch.arange(8, dtype=torch.float32).view(1, 8)
+    batch["routed_experts"] = torch.arange(16, dtype=torch.uint8).view(1, 8, 1, 2)
+    for multimodal, replay in [(False, True), (True, True), (False, False)]:
+        inputs = dict(batch)
+        inputs["mm_kwargs"] = {"pixel_values": torch.ones(2, 3)} if multimodal else None
+        staged, names, ids = stage_micro_batch(inputs, cp_rank=1, cp_size=2, router_replay=replay, pin_memory=False)
+        assert names == ["a", "b"]
+        assert ids.tolist() == [1, 1, 0, 0, 0, 1, 1, 1]
+        assert torch.equal(staged["temperatures"], batch["temperatures"][:, 4:])
+        if replay:
+            expected = batch["routed_experts"] if multimodal else batch["routed_experts"][:, 4:]
+            assert torch.equal(staged["routed_experts"], expected)
+        else:
+            assert staged["routed_experts"] is None
