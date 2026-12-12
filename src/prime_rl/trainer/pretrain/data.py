@@ -178,10 +178,15 @@ class Step(NamedTuple):
     units: np.ndarray
     pieces: np.ndarray
     row_starts: np.ndarray
+    shuffle_keys: np.ndarray
 
     def row_segments(self, row: int) -> np.ndarray:
         """The row's pieces as units, one per line."""
-        unit, offset, length = self.pieces[self.row_starts[row] : self.row_starts[row + 1]].T
+        start, end = self.row_starts[row : row + 2]
+        pieces = self.pieces[start:end]
+        if len(pieces) > 1:
+            pieces = pieces[np.argsort(self.shuffle_keys[start:end], kind="stable")]
+        unit, offset, length = pieces.T
         segments = self.units[unit]
         segments[:, 2] += offset
         segments[:, 3] = segments[:, 2] + length
@@ -389,29 +394,48 @@ class TokenSampler:
         units_before, offered = self.offered
         if units_before != cursor["units"]:
             offered = np.empty((0, 6), dtype=np.int64)
-        while True:
-            have = np.bincount(offered[:, 0], minlength=len(weights))[sources]
-            new = np.maximum(wanted - have, 0)
-            firsts = np.repeat(reads[sources] + have, new)
-            within = np.arange(new.sum()) - np.repeat(np.cumsum(new) - new, new)
-            offered = np.concatenate([offered, self.locate(np.repeat(sources, new), firsts + within)])
-            offered = offered[np.argsort(offered[:, 0], kind="stable")]
-            owners, lengths = offered[:, 0], offered[:, 3] - offered[:, 2]
-            counts = have + new
-            before = np.cumsum(lengths) - lengths
-            before -= np.repeat(before[np.cumsum(counts) - counts], counts)
-            order = np.argsort(due(tokens[owners] + before, mix_start[owners], weights[owners]), kind="stable")
-            ends = np.cumsum(lengths[order])
-            taken = order[: np.searchsorted(ends, budget) + 1]
-            exhausted = np.bincount(owners[taken], minlength=len(weights))[sources] == counts
-            if not exhausted.any():
-                break
-            wanted = np.where(exhausted, 2 * counts, counts)
-        reads += np.bincount(owners[taken], minlength=len(weights))
-        self.offered = (reads.tolist(), np.delete(offered, taken, axis=0))
+        if len(sources) == 1:
+            source = sources[0]
+            count = int(wanted[0])
+            while True:
+                if count > len(offered):
+                    first = reads[source] + len(offered)
+                    new = count - len(offered)
+                    extra = self.locate(np.full(new, source), np.arange(first, first + new))
+                    offered = np.concatenate([offered, extra]) if len(offered) else extra
+                ends = np.cumsum(offered[:, 3] - offered[:, 2])
+                num_taken = int(np.searchsorted(ends, budget)) + 1
+                if num_taken < len(offered):
+                    break
+                count *= 2
+            reads[source] += num_taken
+            self.offered = (reads.tolist(), offered[num_taken:].copy())
+            chosen = offered[:num_taken]
+        else:
+            while True:
+                have = np.bincount(offered[:, 0], minlength=len(weights))[sources]
+                new = np.maximum(wanted - have, 0)
+                if new.any():
+                    firsts = np.repeat(reads[sources] + have, new)
+                    within = np.arange(new.sum()) - np.repeat(np.cumsum(new) - new, new)
+                    offered = np.concatenate([offered, self.locate(np.repeat(sources, new), firsts + within)])
+                    offered = offered[np.argsort(offered[:, 0], kind="stable")]
+                owners, lengths = offered[:, 0], offered[:, 3] - offered[:, 2]
+                counts = have + new
+                before = np.cumsum(lengths) - lengths
+                before -= np.repeat(before[np.cumsum(counts) - counts], counts)
+                order = np.argsort(due(tokens[owners] + before, mix_start[owners], weights[owners]), kind="stable")
+                ends = np.cumsum(lengths[order])
+                taken = order[: np.searchsorted(ends, budget) + 1]
+                exhausted = np.bincount(owners[taken], minlength=len(weights))[sources] == counts
+                if not exhausted.any():
+                    break
+                wanted = np.where(exhausted, 2 * counts, counts)
+            reads += np.bincount(owners[taken], minlength=len(weights))
+            self.offered = (reads.tolist(), np.delete(offered, taken, axis=0))
+            chosen = offered[taken]
         # The last unit is cut at the step's end; its rest starts the next step. Empty units take no place.
-        chosen = offered[taken]
-        cut = int(ends[len(taken) - 1]) - budget
+        cut = int(ends[len(chosen) - 1]) - budget
         next_rest = chosen[-1].copy()
         next_rest[2] = next_rest[3] - cut
         next_rest[1] -= self.first_files[next_rest[0]]
@@ -420,9 +444,10 @@ class TokenSampler:
         np.add.at(tokens, chosen[:, 0], chosen[:, 3] - chosen[:, 2])
         units = np.concatenate([rest, chosen])
         pieces = fill_rows(units[:, 3] - units[:, 2], self.batch_size, self.seq_len)
-        # The pieces of every row in a random order.
-        shuffled = pieces[np.lexsort((np.random.default_rng([self.seed, rows, 1]).random(len(pieces)), pieces[:, 0]))]
-        row_starts = np.searchsorted(shuffled[:, 0], np.arange(self.batch_size + 1))
+        # fill_rows already groups the pieces by row. Draw the global keys in that order for
+        # reproducibility, but sort only the rows this worker actually reads.
+        shuffle_keys = np.random.default_rng([self.seed, rows, 1]).random(len(pieces))
+        row_starts = np.searchsorted(pieces[:, 0], np.arange(self.batch_size + 1))
         # Every source's pieces in the step's rows and their tokens, for the step's metrics.
         piece_sources = units[pieces[:, 1], 0]
         cursor = {
@@ -434,7 +459,7 @@ class TokenSampler:
             "pieces": np.bincount(piece_sources, minlength=len(weights)).tolist(),
             "piece_tokens": np.bincount(piece_sources, pieces[:, 3], minlength=len(weights)).astype(int).tolist(),
         }
-        return Step(units, shuffled[:, 1:], row_starts), cursor
+        return Step(units, pieces[:, 1:], row_starts, shuffle_keys), cursor
 
     def progress(self, cursor: dict) -> dict[str, float]:
         """Every source's tokens read, the unique tokens among them (at most its set's), their repetitions, and the

@@ -31,15 +31,23 @@ def fill_rows(lengths: list[int] | np.ndarray, num_rows: int, capacity: int) -> 
 
     order = np.argsort(-lengths, kind="stable")
     rows, left = [], []  # the row of every item in order, -1 if it fits nowhere
-    for item, size in zip(order.tolist(), lengths[order].tolist()):
-        k = bisect.bisect_left(spaces, size)
-        if k == len(spaces):
-            rows.append(-1)
-            left.append(item)
-            continue
-        row, space = take(k)
-        rows.append(row)
-        give(row, space - size)
+    sizes = lengths[order]
+    ends = np.flatnonzero(np.diff(sizes, append=0)) + 1
+    start = 0
+    for size, end in zip(sizes[ends - 1].tolist(), ends.tolist()):
+        while start < end:
+            k = bisect.bisect_left(spaces, size)
+            if k == len(spaces):
+                rows.extend([-1] * (end - start))
+                left.extend(order[start:end].tolist())
+                break
+            # After one placement this row is still the fullest that fits another item of the same size.
+            row, space = take(k)
+            count = min(space // size, end - start)
+            rows.extend([row] * count)
+            start += count
+            give(row, space - count * size)
+        start = end
     cuts = []
     for item in left:
         offset, size = 0, int(lengths[item])
@@ -50,10 +58,11 @@ def fill_rows(lengths: list[int] | np.ndarray, num_rows: int, capacity: int) -> 
             give(row, space - length)
             offset += length
     rows = np.array(rows, dtype=np.int64)
-    whole = order[rows >= 0]
+    placed = np.flatnonzero(rows >= 0)
+    whole = order[placed]
     pieces = np.concatenate(
         [
-            np.stack([rows[rows >= 0], whole, np.zeros_like(whole), lengths[whole]], axis=1),
+            np.stack([rows[placed], whole, np.zeros_like(whole), lengths[whole]], axis=1),
             np.array(cuts, dtype=np.int64).reshape(-1, 4),
         ]
     )
