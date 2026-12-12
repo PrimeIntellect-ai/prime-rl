@@ -83,7 +83,7 @@ Each field a source sets in its `select` overrides the same field of the top-lev
 
 Every source's env worker pool is spawned by the eval process unless the source sets `serve.address`, in which case the pool is externally managed. A pool's broker binds an OS-assigned loopback port and publishes it to `configs/attempt_N/resolved/envs/eval/<name>.address`, which the eval process reads, so concurrent runs on one host never collide on a port.
 
-The evaluator packs selected task data once and reuses it across epochs. It divides 16 MiB of encoded rows among the sources. A source that exceeds its share or 4,096 rows spills to an anonymous temporary file. Set `TMPDIR` to a fast local filesystem with room for the selection. A shuffled stream can require space for all rows that pass the filters, even with a small `limit`. The limits exclude the dataset loader, row offsets, active rollouts and the filesystem cache.
+The evaluator packs selected task data once and reuses it across epochs. It divides 16 MiB of encoded rows among the sources. A source that exceeds its share or 4,096 rows spills to an anonymous temporary file. Set `TMPDIR` to a fast local filesystem with room for the selection. A shuffled stream can require space for all rows that pass the filters, even with a small `limit`. If a shuffled slice keeps at most a quarter of the rows and a third of the bytes of a spill of at least 64 MiB, the evaluator packs those rows into the front of the file and frees the remaining space before dispatch. The limits exclude the dataset loader, row offsets, active rollouts and the filesystem cache.
 
 ## Live Concurrency
 
