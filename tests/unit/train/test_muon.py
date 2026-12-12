@@ -10,7 +10,16 @@ from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, se
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
-from prime_rl.trainer.optim.muon import NEWTON_SCHULZ, Muon, newton_schulz, orthogonalize, plan_buckets
+from prime_rl.trainer.optim.muon import (
+    NEWTON_SCHULZ,
+    Muon,
+    _Matrix,
+    _Sharding,
+    newton_schulz,
+    orthogonalize,
+    plan_buckets,
+)
+from prime_rl.trainer.optim.offload_muon import _lr_ratios
 
 DEFAULT = NEWTON_SCHULZ["default"]
 
@@ -33,6 +42,21 @@ def newton_schulz_plain(G: torch.Tensor, schedule=DEFAULT) -> torch.Tensor:
         A = X @ X.mT
         X = a * X + (b * A + c * (A @ A)) @ X
     return X.mT if G.size(-2) > G.size(-1) else X
+
+
+def test_lr_ratios_scale_each_packed_matrix_of_a_row_shard():
+    # Packed QKV of 256 + 128 + 128 rows and 64 columns, sharded 200/128/184 along its rows: rank 1 holds rows
+    # 200-327, the last 56 rows of q and the first 72 of k
+    partitions, columns = (256, 128, 128), 64
+    shard = torch.empty(128, columns)
+    sharding = _Sharding(dim=0, group=None, rank=1, sizes=(200, 128, 184))
+    matrix = _Matrix(shard, partitions, sharding, lr_ratio=0.0)
+    q, k = (0.2 * math.sqrt(max(rows, columns)) for rows in partitions[:2])
+    assert _lr_ratios(matrix, update_rms=0.2) == [(0, 56 * columns, q), (56 * columns, 128 * columns, k)]
+    # One matrix, or equal scales, take one range over the whole shard
+    assert _lr_ratios(_Matrix(shard, (128,), None, lr_ratio=0.0), update_rms=0.2) == [
+        (0, 128 * columns, 0.2 * math.sqrt(128))
+    ]
 
 
 @pytest.mark.gpu

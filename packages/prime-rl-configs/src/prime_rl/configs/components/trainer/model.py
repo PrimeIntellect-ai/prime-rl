@@ -223,7 +223,7 @@ class TrainerModelConfig(BaseModelConfig):
     """Activation offloading configuration. If None, activation offloading is disabled."""
 
     offload: OffloadMode = "optimizer"
-    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
+    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW, SignSGD and Muon, and rounds each gradient to BF16 once before the FP32 CPU update. AdamW and SignSGD disable gradient clipping; Muon keeps it, orthogonalizing on the GPU during the final backward. ``none`` keeps everything on GPU."""
 
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""

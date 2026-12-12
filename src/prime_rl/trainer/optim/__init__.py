@@ -14,6 +14,7 @@ from prime_rl.trainer.optim.offload import (
     GradientOffloadManager,
     _create_cpu_master_weights,
 )
+from prime_rl.trainer.optim.offload_muon import CPUMasterMuon
 from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.parallel_dims import ParallelDims
@@ -30,9 +31,8 @@ def setup_optimizer(
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
-    if full_offload and config.type not in ("adamw", "sign_sgd"):
-        raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
-    if full_offload and config.max_norm is not None:
+    # Muon's offloaded step redoes clipped updates after backward, so it keeps gradient clipping.
+    if full_offload and config.type != "muon" and config.max_norm is not None:
         get_logger().warning("Disabling gradient clipping because CPU optimizer offload updates during backward")
         config.max_norm = None
     optimizer_named_params = named_params
@@ -51,15 +51,26 @@ def setup_optimizer(
         optimizer_named_params,
         fused_adamw=config.type == "adamw" and not cpu_offload,
         model=model,
+        cpu_masters=full_offload,
     )
 
     if full_offload:
         assert master_weights is not None
         get_logger().info("Using CPU offload for gradients and the optimizer step")
+        matrix_partitions = None
+        if config.type == "muon":
+            muon_params = {
+                master_weights[id(param)].model_param
+                for group in optimizer.param_groups
+                if group["algorithm"] == "muon"
+                for param in group["params"]
+            }
+            matrix_partitions = _matrix_partitions(model, muon_params)
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
             dp_replicate=parallel_dims.dp_replicate,
+            matrix_partitions=matrix_partitions,
         )
         return optimizer, optimizer._gradient_manager
 
@@ -76,8 +87,10 @@ def _create_optimizer(
     lr: float | None = None,
     fused_adamw: bool = False,
     model: nn.Module | None = None,
+    cpu_masters: bool = False,
 ) -> Optimizer:
-    """Create optimizer. If lr is None, uses config.lr."""
+    """Create optimizer. If lr is None, uses config.lr. ``cpu_masters``: ``named_params`` are full offload's CPU
+    masters."""
     if lr is None:
         lr = config.lr
     # Only hand trainable params to the optimizer. Frozen params (e.g. the DSA sparse
@@ -96,7 +109,7 @@ def _create_optimizer(
                 fused=fused_adamw,
             )
         case "muon":
-            return _create_muon_optimizer(config, named_params, model, lr)
+            return _create_muon_optimizer(config, named_params, model, lr, cpu_masters)
         case "sign_sgd":
             return SignSGD(
                 params=trainable_params,
@@ -110,12 +123,15 @@ def _create_muon_optimizer(
     named_params: list[tuple[str, nn.Parameter]],
     model: nn.Module | None,
     lr: float | None = None,
+    cpu_masters: bool = False,
 ) -> Optimizer:
-    ngram_table_params = set()
+    # By name: under full offload, ``named_params`` holds the CPU masters, which carry the model parameters' names
+    ngram_table_names = set()
     if model is not None:
         ngram_table_params = {
             p for module in model.modules() if isinstance(module, NGramTable) for p in module.parameters()
         }
+        ngram_table_names = {n for n, p in model.named_parameters() if p in ngram_table_params}
 
     def muon_enabled(n, p):
         if p.ndim < 2:
@@ -124,7 +140,7 @@ def _create_muon_optimizer(
             return False
         if "embed_tokens" in n:
             return False
-        if p in ngram_table_params:
+        if n in ngram_table_names:
             return False
         # Expert biases should not go to Muon (and would also raise under EP).
         if "mlp.experts" in n and n.endswith("_bias"):
@@ -157,18 +173,13 @@ def _create_muon_optimizer(
         param_groups.append(dict(params=router_params, algorithm="muon"))
     param_groups.append(dict(params=adamw_params, algorithm="adamw"))
 
-    # Runtime fusions pack several logical matrices into one physical parameter. Muon
-    # orthogonalizes each of them separately, so a packed parameter trains exactly as the
-    # matrices it replaces would. Packed biases and frozen parameters are not Muon's.
-    matrix_partitions = {}
-    if model is not None:
+    partitions = {}
+    if model is not None and not cpu_masters:
         muon_params = {p for group in param_groups if group["algorithm"] == "muon" for p in group["params"]}
-        for packed_info in get_model_packed_parameters(model):
-            partitions = packed_info.spec.muon_matrix_partitions(packed_info.parameter)
-            if partitions is not None and packed_info.parameter in muon_params:
-                matrix_partitions[packed_info.parameter] = partitions
+        partitions = _matrix_partitions(model, muon_params)
 
-    return Muon(
+    # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
+    return (CPUMasterMuon if cpu_masters else Muon)(
         param_groups,
         lr=lr,
         mu=config.mu,
@@ -178,5 +189,19 @@ def _create_muon_optimizer(
         nesterov=config.nesterov,
         update_rms=config.update_rms,
         newton_schulz=config.newton_schulz_schedule,
-        matrix_partitions=matrix_partitions,
+        matrix_partitions=partitions,
     )
+
+
+def _matrix_partitions(model: nn.Module, params: set[nn.Parameter]) -> dict[nn.Parameter, tuple[int, ...]]:
+    """The row counts of the matrices packed into each of ``params``, by parameter.
+
+    Runtime fusions pack several logical matrices into one physical parameter. Muon orthogonalizes each of them
+    separately, so a packed parameter trains exactly as the matrices it replaces would. Packed biases and frozen
+    parameters are not Muon's."""
+    partitions = {}
+    for packed_info in get_model_packed_parameters(model):
+        sizes = packed_info.spec.muon_matrix_partitions(packed_info.parameter)
+        if sizes is not None and packed_info.parameter in params:
+            partitions[packed_info.parameter] = tuple(sizes)
+    return partitions
