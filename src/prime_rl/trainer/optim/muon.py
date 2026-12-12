@@ -211,8 +211,13 @@ def _offsets(sizes: Sequence[int]) -> list[int]:
 
 
 def _local(tensor: Tensor) -> Tensor:
-    # The attribute, not to_local(): that is an autograd function, and the step reads thousands of local tensors
-    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+    # The attribute, not to_local(): that is an autograd function, and the step reads thousands of local tensors.
+    # Unwrap Fp8ExpertMaster so compiled updates (_muon_update_) see the plain tensor directly rather than a 1D view
+    # of a wrapper subclass, which trips Dynamo's root-tracer symbol assertion under dynamic=True.
+    local = tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+    if type(local) is not torch.Tensor and isinstance(getattr(local, "_tensor", None), torch.Tensor):
+        return local._tensor
+    return local
 
 
 def _shape_class(matrix: "_Matrix") -> tuple:

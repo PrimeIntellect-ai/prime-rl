@@ -203,7 +203,6 @@ _OPS_KEEPING_MASTER = {
     torch.ops.aten.empty_like.default,
     torch.ops.aten.new_zeros.default,
     torch.ops.aten.slice.Tensor,
-    torch.ops.aten.copy_.default,
     torch.ops.aten.view.default,
     torch.ops.aten.as_strided.default,
     torch.ops.aten._to_copy.default,
@@ -240,6 +239,11 @@ class Fp8ExpertMaster(torch.Tensor):
     def __torch_dispatch__(cls, func, types, args, kwargs=None):
         if func == torch.ops.aten.detach.default:
             return Fp8ExpertMaster(args[0]._tensor, args[0]._interleave_rows)
+        if func == torch.ops.aten.copy_.default:
+            orig_self = args[0]
+            args, kwargs = pytree.tree_map_only(Fp8ExpertMaster, lambda t: t._tensor, (args, kwargs or {}))
+            func(*args, **kwargs)
+            return orig_self
         interleave_rows = next(
             (t._interleave_rows for t in pytree.tree_leaves((args, kwargs)) if isinstance(t, Fp8ExpertMaster)), False
         )
