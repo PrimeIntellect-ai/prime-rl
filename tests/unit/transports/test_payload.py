@@ -297,8 +297,10 @@ def test_unfetchable_micro_batches_are_reported():
     # Still replayable: the model's routing shape, every top-k slot a different expert.
     routed = micro_batch.routed_experts
     assert routed.shape == [16, 3, 2]
+    assert isinstance(routed.data, bytearray)
     rows = np.frombuffer(routed.data, dtype=routed.dtype).reshape(routed.shape)
-    assert (rows[..., 0] != rows[..., 1]).all()
+    assert rows.flags.writeable
+    assert (rows == [0, 1]).all()
 
 
 def _two_trace_episode(rng: np.random.Generator) -> Episode:

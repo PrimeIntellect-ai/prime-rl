@@ -108,10 +108,12 @@ def fill_routing(num_tokens: int, shape: Sequence[int], dtype: str, rows: bytear
     """Routing rows for ``num_tokens`` tokens that have none: ``rows`` repeated, or, without
     any, distinct expert ids per token (every top-k slot routes to a different expert)."""
     np_dtype = np.dtype(dtype)
-    if not rows:
-        rows = bytearray(np.broadcast_to(np.arange(shape[-1], dtype=np_dtype), (1, *shape)))
-    row_size = int(np.prod(shape)) * np_dtype.itemsize
-    return RoutedExperts(data=_tile(rows, num_tokens * row_size), shape=[num_tokens, *shape], dtype=np_dtype.name)
+    layers, top_k = shape
+    if rows:
+        data = _tile(rows, num_tokens * layers * top_k * np_dtype.itemsize)
+    else:
+        data = bytearray(np.arange(top_k, dtype=np_dtype)) * (num_tokens * layers)
+    return RoutedExperts(data=data, shape=[num_tokens, layers, top_k], dtype=np_dtype.name)
 
 
 def _empty_sampler_support(num_tokens: int) -> SamplerSupport:
