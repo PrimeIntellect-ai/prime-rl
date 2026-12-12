@@ -11,7 +11,11 @@ from prime_rl.trainer.models.layers.fp8_linear import (
     Fp8LinearMaster,
     all_gather_linear_weight_in_fp8,
 )
-from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
+from prime_rl.trainer.models.layers.quantized_weights import (
+    cache_casts_per_optimizer_step,
+    num_masters,
+    state_dict_holds_masters,
+)
 from prime_rl.utils.weights import gather_weights_parallel
 
 pytestmark = [
@@ -57,7 +61,15 @@ class Block(nn.Module):
         return self.down(self.up(x))
 
 
-def run_steps(fp8_all_gather: bool, world_size: int, mesh, compiled: bool, steps: int = 2, micro_steps: int = 3):
+def run_steps(
+    fp8_all_gather: bool,
+    world_size: int,
+    mesh,
+    compiled: bool,
+    steps: int = 2,
+    micro_steps: int = 3,
+    cache_casts: bool = False,
+):
     """Outputs, gradients and transferred weights of a few optimizer steps of FSDP-sharded `Block` micro steps."""
     model = Block(fp8_all_gather, world_size)
     if compiled:
@@ -65,6 +77,8 @@ def run_steps(fp8_all_gather: bool, world_size: int, mesh, compiled: bool, steps
     num_wrapped = num_masters(model)
     fully_shard(model, mesh=mesh, mp_policy=BF16_PARAMS)
     state_dict_holds_masters(model, num_wrapped)
+    if cache_casts:
+        cache_casts_per_optimizer_step(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
     generator = torch.Generator(device="cuda").manual_seed(dist.get_rank())
     outputs, grads = [], []
@@ -119,3 +133,30 @@ def test_shards_without_whole_blocks_keep_the_bf16_all_gather():
     assert not all_gather_linear_weight_in_fp8(linear, 2)
     with pytest.raises(ValueError, match="whole 128-row blocks"):
         Fp8LinearMaster(linear.weight.data[:192]).cast(linear.weight.data[:192])
+
+
+def cast_once_per_step_worker(rank: int, world_size: int, init_file: str) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    mesh = init_device_mesh("cuda", (world_size,))
+    casts = []
+    cast = Fp8LinearMaster.cast
+    Fp8LinearMaster.cast = lambda self, shard: casts.append(1) or cast(self, shard)
+    recast = run_steps(True, world_size, mesh, compiled=False)
+    num_recasts = len(casts)
+    casts.clear()
+    cached = run_steps(True, world_size, mesh, compiled=False, cache_casts=True)
+    # Two linears, two optimizer steps: one cast each per step, against one per all-gather
+    assert len(casts) == 2 * 2 < num_recasts, (len(casts), num_recasts)
+    for a, b in zip(
+        recast[0] + [g for step in recast[1] for g in step], cached[0] + [g for step in cached[1] for g in step]
+    ):
+        assert torch.equal(bits(a), bits(b)), f"cached casts change the outputs or gradients on rank {rank}"
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [pytest.param(n, marks=needs_gpus(n)) for n in (1, 2)])
+def test_casts_cached_per_optimizer_step(tmp_path, world_size):
+    """With the casts cached per optimizer step, each weight is cast once per step, and the outputs and gradients
+    stay bitwise those of a cast per all-gather, across optimizer steps that change the masters."""
+    mp.spawn(cast_once_per_step_worker, args=(world_size, str(tmp_path / "init")), nprocs=world_size)

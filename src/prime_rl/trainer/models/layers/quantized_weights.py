@@ -3,7 +3,8 @@
 A weight's local master shard is wrapped in its format's `QuantizedMaster`. On every all-gather FSDP casts the shard
 (``cast``, from the master's rounding to the FSDP param dtype) and all-gathers the quantized operands instead of a
 bf16 copy, into the format's `QuantizedWeight`, which the format's GEMMs read: the forward, the activation-checkpoint
-recompute and the backward of one all-gather share one cast, and the all-gather moves the quantized bytes. Operands a
+recompute and the backward of one all-gather share one cast, and the all-gather moves the quantized bytes. With
+`cache_casts_per_optimizer_step`, every all-gather of an optimizer step shares one cast. Operands a
 GEMM derives from the gathered weight, such as the input-gradient GEMM's transposed blocks, are cached until the next
 all-gather (`cached_operand`). The model's state dict holds the plain masters (`state_dict_holds_masters`), so
 checkpoints and weight transfers never see the wrapper.
@@ -17,6 +18,7 @@ import torch
 import torch.utils._pytree as pytree
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 # FSDP pads and copies the local shard when it shards the parameter; these keep the master subclass.
 _OPS_KEEPING_MASTER = {
@@ -46,6 +48,28 @@ def cached_operand(key: tuple, make: Callable[[], tuple[Tensor, ...]]) -> tuple[
     if key not in _OPERANDS:
         _OPERANDS[key] = make()
     return _OPERANDS[key]
+
+
+# The casts of the current optimizer step, when `cache_casts_per_optimizer_step` turned the cache on (None: off).
+# Keyed by the master shard's address: FSDP and the optimizer wrap the same storage in new tensor objects.
+_STEP_CASTS: dict[tuple, object] | None = None
+
+
+def _clear_step_casts(*args) -> None:
+    if _STEP_CASTS is not None:
+        _STEP_CASTS.clear()
+
+
+def cache_casts_per_optimizer_step(model: nn.Module) -> None:
+    """Cast each quantized master once per optimizer step: its first all-gather of the step casts it, and every later
+    all-gather of the step (each micro step's forward, recompute and backward) reuses the cast, which holds one
+    quantized copy of each local shard until the step. Every optimizer step and every load into ``model`` drops the
+    casts, so the next all-gather casts the new masters."""
+    global _STEP_CASTS
+    if _STEP_CASTS is None:
+        _STEP_CASTS = {}
+        register_optimizer_step_pre_hook(_clear_step_casts)
+    model.register_load_state_dict_post_hook(_clear_step_casts)
 
 
 class QuantizedWeight(torch.Tensor):
@@ -180,6 +204,25 @@ class QuantizedMaster(torch.Tensor):
             )
         )
 
+    def cast_once(self, tag: tuple, make: Callable[[], object]) -> object:
+        """``make()``, the all-gather inputs (or a cast) of this shard named by ``tag``. With the casts cached per
+        optimizer step (`cache_casts_per_optimizer_step`), it is made on the step's first all-gather and reused until
+        the next optimizer step; otherwise on every call."""
+        if _STEP_CASTS is None:
+            return make()
+        key = (type(self), self._state(), tag, self._tensor.data_ptr(), self._tensor.shape)
+        if key not in _STEP_CASTS:
+            _STEP_CASTS[key] = make()
+        return _STEP_CASTS[key]
+
+    def _all_gather_inputs(self, mesh_size: int, dtype: torch.dtype) -> tuple[tuple[Tensor, ...], list | None]:
+        operands = self.cast(self._tensor.to(dtype))
+        if mesh_size == 1:  # FSDP copies a single input instead of all-gathering: pack all into one byte buffer
+            parts = [operand.contiguous().view(torch.uint8).flatten() for operand in operands]
+            packed = torch.cat([nn.functional.pad(part, (0, -part.numel() % _PACK_ALIGNMENT)) for part in parts])
+            return (packed,), [(operand.shape, operand.dtype) for operand in operands]
+        return operands, None
+
     def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
         # The same answer on every rank: FSDP gives the last rank of an uneven split a shorter shard
         if outer_size[0] % mesh.size() or self._tensor.shape != (outer_size[0] // mesh.size(), *outer_size[1:]):
@@ -187,12 +230,8 @@ class QuantizedMaster(torch.Tensor):
                 f"{type(self).__name__} needs FSDP to shard dim 0 evenly, got {outer_size[0]} rows over {mesh.size()} "
                 "ranks"
             )
-        operands = self.cast(self._tensor.to(mp_policy.param_dtype or self.dtype))
-        if mesh.size() == 1:  # FSDP copies a single input instead of all-gathering: pack all into one byte buffer
-            parts = [operand.contiguous().view(torch.uint8).flatten() for operand in operands]
-            packed = torch.cat([nn.functional.pad(part, (0, -part.numel() % _PACK_ALIGNMENT)) for part in parts])
-            return (packed,), [(operand.shape, operand.dtype) for operand in operands]
-        return operands, None
+        dtype = mp_policy.param_dtype or self.dtype
+        return self.cast_once(("all_gather", mesh.size(), dtype), lambda: self._all_gather_inputs(mesh.size(), dtype))
 
     def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
         _OPERANDS.clear()

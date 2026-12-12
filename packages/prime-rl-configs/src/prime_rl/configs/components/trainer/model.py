@@ -232,6 +232,11 @@ class TrainerModelConfig(BaseModelConfig):
     offload: OffloadMode = "optimizer"
     """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
 
+    cache_quantized_casts: bool = False
+    """Cast each weight that FSDP all-gathers quantized (the ``fp8_all_gather`` flags) once per optimizer step instead
+    of on every all-gather: every micro step's forward, recompute and backward reuse the step's first cast. Holds one
+    quantized copy of each local shard until the optimizer step."""
+
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""
 
@@ -346,6 +351,8 @@ class TrainerModelConfig(BaseModelConfig):
             # Full offload recasts the GPU parameters to their compute dtype after fully_shard, which drops the masters
             if self.offload == "full":
                 raise ValueError(f'{flag} does not support model.offload = "full".')
+        if self.cache_quantized_casts and not flags:
+            raise ValueError("model.cache_quantized_casts needs a quantized all-gather (an fp8_all_gather flag).")
         if "model.quantization.fp8_all_gather" in flags and self.fusions.shard_fused_on_dim1:
             raise ValueError(
                 "model.quantization.fp8_all_gather casts whole 128-row blocks of each FSDP shard, which "
