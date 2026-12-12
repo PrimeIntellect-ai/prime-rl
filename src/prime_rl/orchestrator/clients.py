@@ -126,6 +126,10 @@ class InferenceClient:
         if self._session_client is not None:
             await self._session_client.aclose()
 
+    @property
+    def has_session_router(self) -> bool:
+        return self._session_client is not None
+
     async def finish_sessions(self, session_ids: list[str]) -> None:
         """Release completed sessions when the client-facing router supports it."""
         if self._session_client is None or not session_ids:

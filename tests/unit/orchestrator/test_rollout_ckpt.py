@@ -310,10 +310,7 @@ class FakeEnv:
     def __init__(self) -> None:
         self.runs: list[dict] = []
 
-        async def finish_sessions(session_ids: list[str]) -> None:
-            pass
-
-        self.clients = SimpleNamespace(train_client=None, model_name="m", finish_sessions=finish_sessions)
+        self.clients = SimpleNamespace(train_client=None, model_name="m", has_session_router=False)
 
     def sampling_at(self, step: int) -> vf.SamplingConfig:
         return vf.SamplingConfig()

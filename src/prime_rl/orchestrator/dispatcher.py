@@ -683,11 +683,12 @@ class Dispatcher:
         session_ids: set[str] = set()
 
         def on_delta(delta: dict) -> None:
-            session_ids.add(delta["trace"])
-            # A recursive harness's sub-agents are routed as sessions of their own.
-            for call in delta.get("calls", ()):
-                if (acp := call.get("acp")) is not None:
-                    session_ids.add(routing_session_id(delta["trace"], acp.get("agent_session_id")))
+            if clients.has_session_router:
+                session_ids.add(delta["trace"])
+                # A recursive harness's sub-agents are routed as sessions of their own.
+                for call in delta.get("calls", ()):
+                    if (acp := call.get("acp")) is not None:
+                        session_ids.add(routing_session_id(delta["trace"], acp.get("agent_session_id")))
             first = not meta.live
             for context, call in live.apply(meta, delta):
                 if context and self.on_call is not None:
@@ -726,18 +727,20 @@ class Dispatcher:
                 )
                 del task_data
                 episode = await request
-                session_ids.update(trace.id for trace in episode.traces)
+                if clients.has_session_router:
+                    session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:
-                cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    if episode is not None:
-                        # Returned, but cancelled before it could be emitted.
-                        self._release_episodes([episode])
-                    await cleanup
-                    raise
+                if session_ids:
+                    cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        if episode is not None:
+                            # Returned, but cancelled before it could be emitted.
+                            self._release_episodes([episode])
+                        await cleanup
+                        raise
 
         task = asyncio.create_task(run_episode())
         self.inflight[task] = meta
