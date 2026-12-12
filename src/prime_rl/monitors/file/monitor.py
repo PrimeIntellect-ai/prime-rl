@@ -230,7 +230,9 @@ class FileMonitor(Monitor):
                 appends.setdefault(path, []).append(event)
             # Group references, then encode one line at a time into a buffered file.
             for path, changes in appends.items():
-                with path.open("ab") as f:
+                # Coalesce the lines and their newlines for long bursts on a shared filesystem.
+                buffering = 1 << 20 if len(changes) >= 16 else -1
+                with path.open("ab", buffering=buffering) as f:
                     for change in changes:
                         f.write(_live_line(change))
                         f.write(b"\n")
