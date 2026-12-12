@@ -31,15 +31,43 @@ def fill_rows(lengths: list[int] | np.ndarray, num_rows: int, capacity: int) -> 
 
     order = np.argsort(-lengths, kind="stable")
     rows, left = [], []  # the row of every item in order, -1 if it fits nowhere
-    for item, size in zip(order.tolist(), lengths[order].tolist()):
-        k = bisect.bisect_left(spaces, size)
-        if k == len(spaces):
-            rows.append(-1)
-            left.append(item)
-            continue
-        row, space = take(k)
-        rows.append(row)
-        give(row, space - size)
+    ordered = lengths[order]
+    # If many documents have the same length, place a run at a time. A row
+    # getting fuller remains the best fit until the next item no longer fits.
+    if len(order) >= 256 and ordered[-1] > 0 and np.count_nonzero(ordered[1:] != ordered[:-1]) < len(order) // 4:
+        stops = np.flatnonzero(ordered[1:] != ordered[:-1]) + 1
+        start = 0
+        for end in [*stops.tolist(), len(order)]:
+            size = int(ordered[start])
+            while start < end:
+                k = bisect.bisect_left(spaces, size)
+                if k == len(spaces):
+                    rows.extend([-1] * (end - start))
+                    left.extend(order[start:end].tolist())
+                    start = end
+                    break
+                row, space = take(k)
+                count = min(space // size, end - start)
+                rows.extend([row] * count)
+                start += count
+                give(row, space - count * size)
+    else:
+        # Consecutive short documents often go to the same row. Keep it out of the
+        # sorted buckets until another row wins. On equal space it wins the bucket's LIFO tie.
+        row, space = -1, 0
+        for item, size in zip(order.tolist(), ordered.tolist()):
+            k = bisect.bisect_left(spaces, size)
+            if not space or space < size or (k < len(spaces) and spaces[k] < space):
+                if k == len(spaces):
+                    rows.append(-1)
+                    left.append(item)
+                    continue
+                previous, remaining = row, space
+                row, space = take(k)
+                give(previous, remaining)
+            rows.append(row)
+            space -= size
+        give(row, space)
     cuts = []
     for item in left:
         offset, size = 0, int(lengths[item])
@@ -50,11 +78,14 @@ def fill_rows(lengths: list[int] | np.ndarray, num_rows: int, capacity: int) -> 
             give(row, space - length)
             offset += length
     rows = np.array(rows, dtype=np.int64)
-    whole = order[rows >= 0]
-    pieces = np.concatenate(
-        [
-            np.stack([rows[rows >= 0], whole, np.zeros_like(whole), lengths[whole]], axis=1),
-            np.array(cuts, dtype=np.int64).reshape(-1, 4),
-        ]
-    )
+    placed = rows >= 0
+    whole = order[placed]
+    n = len(whole)
+    pieces = np.empty((n + len(cuts), 4), dtype=np.int64)
+    pieces[:n, 0] = rows[placed]
+    pieces[:n, 1] = whole
+    pieces[:n, 2] = 0
+    pieces[:n, 3] = lengths[whole]
+    if cuts:
+        pieces[n:] = cuts
     return pieces[np.argsort(pieces[:, 0], kind="stable")]

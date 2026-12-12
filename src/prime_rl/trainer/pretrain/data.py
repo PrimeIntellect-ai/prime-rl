@@ -85,12 +85,19 @@ def permute(indices: np.ndarray, n: np.ndarray | int, key: np.ndarray | int) -> 
     A stored permutation (``rng.permutation(n)``) costs 8 bytes per unit in every dataloader worker: fine at 10B tokens,
     tens of GB at 10T. This one builds no table, and a unit's position is a pure function of (key, index)."""
     values = np.asarray(indices, dtype=np.uint64).copy()
-    n = np.broadcast_to(np.asarray(n, dtype=np.uint64), values.shape)
+    # Most batches use a single permutation. Keep the domain and the
+    # four round keys scalar instead of duplicating them on every walk.
+    scalar_n = np.ndim(n) == 0
+    scalar_key = np.ndim(key) == 0
+    n = np.asarray(n, dtype=np.uint64)
+    if not scalar_n:
+        n = np.broadcast_to(n, values.shape)
     # frexp's exponent of a positive integer below 2**53 is its bit length.
     half = np.maximum(1, (np.frexp((n - np.uint64(1)).astype(np.float64))[1] + 1) // 2).astype(np.uint64)
     mask = (np.uint64(1) << half) - np.uint64(1)
     round_keys = mix(np.asarray(key, dtype=np.uint64)[..., None] + np.arange(4, dtype=np.uint64))
-    round_keys = np.broadcast_to(round_keys, (*values.shape, 4))
+    if not scalar_key:
+        round_keys = np.broadcast_to(round_keys, (*values.shape, 4))
     walking, current = np.arange(len(values)), values
     while len(walking):
         left, right = current >> half, current & mask
@@ -99,7 +106,14 @@ def permute(indices: np.ndarray, n: np.ndarray | int, key: np.ndarray | int) -> 
         current = (left << half) | right
         done = current < n
         values[walking[done]] = current[done]
-        walking, current, n, half, mask, round_keys = (x[~done] for x in (walking, current, n, half, mask, round_keys))
+        if done.all():
+            break
+        pending = ~done
+        walking, current = walking[pending], current[pending]
+        if not scalar_n:
+            n, half, mask = n[pending], half[pending], mask[pending]
+        if not scalar_key:
+            round_keys = round_keys[pending]
     return values.astype(np.int64)
 
 
@@ -159,12 +173,18 @@ class TokenShards:
         for file_index, file in enumerate(self.files):
             # Read once, so not kept open.
             doc_ends = np.memmap(f"{file}.index", dtype="<u8", mode="r")
-            # In chunks of 2^24 documents, so the lengths never take more than 128 MB.
-            for begin in range(0, len(doc_ends), 1 << 24):
-                ends = doc_ends[begin : begin + (1 << 24)].astype(np.int64)
-                lengths = np.diff(ends, prepend=int(doc_ends[begin - 1]) if begin else 0)
+            # Bound temporary memory independently of shard size. Subtract
+            # adjacent offsets directly, including the previous chunk's end.
+            for begin in range(0, len(doc_ends), 1 << 20):
+                ends = doc_ends[begin : begin + (1 << 20)].view(np.ndarray)
+                lengths = np.empty(len(ends), dtype=np.int64)
+                lengths[0] = int(ends[0]) - (int(doc_ends[begin - 1]) if begin else 0)
+                np.subtract(ends[1:], ends[:-1], out=lengths[1:], casting="unsafe")
                 long = np.flatnonzero(lengths > seq_len)
-                found.append(np.stack([self.doc_offsets[file_index] + begin + long, (lengths[long] - 1) // seq_len]))
+                if len(long):
+                    found.append(
+                        np.stack([self.doc_offsets[file_index] + begin + long, (lengths[long] - 1) // seq_len])
+                    )
         documents, pieces = np.concatenate([np.empty((2, 0), dtype=np.int64), *found], axis=1)
         return documents, pieces
 
@@ -354,23 +374,52 @@ class TokenSampler:
     def locate(self, sources: np.ndarray, reads: np.ndarray) -> np.ndarray:
         """The unit that every read ``reads`` (counted over all passes) of sources ``sources`` reads, one per line (as
         `Step.units`)."""
-        passes, index = np.divmod(reads, self.set_units[sources])
-        units = permute(index, self.set_units[sources], mix(self.keys[sources] + passes.astype(np.uint64)))
-        subset = self.subsets[sources]
-        if subset.any():
-            units[subset] = permute(units[subset], self.num_units[sources[subset]], self.subset_keys[sources[subset]])
+        if not len(sources):
+            return np.empty((0, 6), dtype=np.int64)
+        first = sources[0]
+        if (sources == first).all():
+            size = int(self.set_units[first])
+            passes, index = np.divmod(reads, size)
+            if (passes == passes[0]).all():
+                key = int(mix(self.keys[first] + passes[:1].astype(np.uint64))[0])
+            else:
+                key = mix(self.keys[first] + passes.astype(np.uint64))
+            units = permute(index, size, key)
+            if self.subsets[first]:
+                units = permute(units, self.num_units[first], self.subset_keys[first])
+        else:
+            passes, index = np.divmod(reads, self.set_units[sources])
+            units = permute(index, self.set_units[sources], mix(self.keys[sources] + passes.astype(np.uint64)))
+            subset = self.subsets[sources]
+            if subset.any():
+                units[subset] = permute(
+                    units[subset], self.num_units[sources[subset]], self.subset_keys[sources[subset]]
+                )
         files, local, pieces = self.documents(sources, units)
-        files, local = files.tolist(), local.tolist()
-        indexes = {file: self.shards.index(file) for file in set(files)}
-        doc_ends = np.array([indexes[file][doc] for file, doc in zip(files, local)], dtype=np.int64)
-        doc_begins = np.array([indexes[file][doc - 1] if doc else 0 for file, doc in zip(files, local)], np.int64)
-        begins = doc_begins + pieces * self.seq_len
-        ends = np.minimum(begins + self.seq_len, doc_ends)
-        return np.stack([sources, files, begins, ends, doc_begins, doc_ends], axis=1)
+        # Fetch document bounds in bulk, once per shard. Avoid a Python
+        # object for each document number or offset.
+        result = np.empty((len(units), 6), dtype=np.int64)
+        result[:, 0], result[:, 1] = sources, files
+        if (files == files[0]).all():
+            ends = self.shards.index(int(files[0]))
+            result[:, 5] = ends[local]
+            result[:, 4] = ends[local - 1]
+        else:
+            order = np.argsort(files, kind="stable")
+            groups = np.split(order, np.flatnonzero(np.diff(files[order])) + 1)
+            for group in groups:
+                ends = self.shards.index(int(files[group[0]]))
+                docs = local[group]
+                result[group, 5] = ends[docs]
+                result[group, 4] = ends[docs - 1]
+        result[local == 0, 4] = 0
+        result[:, 2] = result[:, 4] + pieces * self.seq_len
+        result[:, 3] = np.minimum(result[:, 2] + self.seq_len, result[:, 5])
+        return result
 
-    def plan(self, cursor: dict) -> tuple["Step", dict]:
-        """The step that starts at ``cursor``, and the cursor at the start of the next step."""
-        rows, weights = cursor["rows"], self.weights
+    def _draw(self, cursor: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Choose units and release search buffers before packing the step."""
+        weights = self.weights
         reads, tokens, mix_start = (np.array(cursor[key]) for key in ("units", "tokens", "mix_start"))
         # The cursor numbers the rest's file within its source.
         rest = np.array(cursor["rest"] or [], dtype=np.int64).reshape(-1, 6)
@@ -392,6 +441,23 @@ class TokenSampler:
         while True:
             have = np.bincount(offered[:, 0], minlength=len(weights))[sources]
             new = np.maximum(wanted - have, 0)
+            if len(sources) == 1:
+                source = int(sources[0])
+                count = int(new[0])
+                if count:
+                    first = reads[source] + have[0]
+                    extra = self.locate(np.full(count, source, dtype=np.int64), np.arange(first, first + count))
+                    offered = np.concatenate([offered, extra]) if len(offered) else extra
+                ends = np.cumsum(offered[:, 3] - offered[:, 2])
+                count = int(np.searchsorted(ends, budget)) + 1
+                if count >= len(offered):
+                    wanted = 2 * (have + new)
+                    continue
+                reads[source] += count
+                self.offered = (reads.tolist(), offered[count:].copy())
+                chosen = offered[:count]
+                cut = int(ends[count - 1]) - budget
+                break
             firsts = np.repeat(reads[sources] + have, new)
             within = np.arange(new.sum()) - np.repeat(np.cumsum(new) - new, new)
             offered = np.concatenate([offered, self.locate(np.repeat(sources, new), firsts + within)])
@@ -405,20 +471,28 @@ class TokenSampler:
             taken = order[: np.searchsorted(ends, budget) + 1]
             exhausted = np.bincount(owners[taken], minlength=len(weights))[sources] == counts
             if not exhausted.any():
+                reads += np.bincount(owners[taken], minlength=len(weights))
+                self.offered = (reads.tolist(), np.delete(offered, taken, axis=0))
+                chosen = offered[taken]
+                cut = int(ends[len(taken) - 1]) - budget
                 break
             wanted = np.where(exhausted, 2 * counts, counts)
-        reads += np.bincount(owners[taken], minlength=len(weights))
-        self.offered = (reads.tolist(), np.delete(offered, taken, axis=0))
-        # The last unit is cut at the step's end; its rest starts the next step. Empty units take no place.
-        chosen = offered[taken]
-        cut = int(ends[len(taken) - 1]) - budget
+        # A partially used unit always begins the next step.
         next_rest = chosen[-1].copy()
         next_rest[2] = next_rest[3] - cut
         next_rest[1] -= self.first_files[next_rest[0]]
         chosen[-1, 3] -= cut
-        chosen = chosen[chosen[:, 3] > chosen[:, 2]]
+        nonempty = chosen[:, 3] > chosen[:, 2]
+        if not nonempty.all():
+            chosen = chosen[nonempty]
         np.add.at(tokens, chosen[:, 0], chosen[:, 3] - chosen[:, 2])
-        units = np.concatenate([rest, chosen])
+        units = np.concatenate([rest, chosen]) if len(rest) else chosen.copy()
+        return units, reads, tokens, next_rest if cut else None
+
+    def plan(self, cursor: dict) -> tuple["Step", dict]:
+        """The step that starts at ``cursor``, and the cursor at the start of the next step."""
+        rows, weights = cursor["rows"], self.weights
+        units, reads, tokens, next_rest = self._draw(cursor)
         pieces = fill_rows(units[:, 3] - units[:, 2], self.batch_size, self.seq_len)
         # The pieces of every row in a random order.
         shuffled = pieces[np.lexsort((np.random.default_rng([self.seed, rows, 1]).random(len(pieces)), pieces[:, 0]))]
@@ -430,7 +504,7 @@ class TokenSampler:
             "units": reads.tolist(),
             "tokens": tokens.tolist(),
             "mix_start": cursor["mix_start"],
-            "rest": next_rest.tolist() if cut else None,
+            "rest": next_rest.tolist() if next_rest is not None else None,
             "pieces": np.bincount(piece_sources, minlength=len(weights)).tolist(),
             "piece_tokens": np.bincount(piece_sources, pieces[:, 3], minlength=len(weights)).astype(int).tolist(),
         }
@@ -619,11 +693,17 @@ def document_edges(shards: TokenShards, n: int) -> dict[Path, tuple[list[int], l
         if len(lasts) >= n:
             continue
         tokens, doc_ends = shards.tokens(index), shards.index(index)
-        lengths = np.diff(doc_ends, prepend=0)
-        # Without empty documents: an empty first document ends at 0, and 0 - 1 would wrap around to the last token.
-        ends = doc_ends[lengths > 0][: n - len(lasts)].astype(np.int64)
-        firsts += tokens[ends - lengths[lengths > 0][: len(ends)].astype(np.int64)].tolist()
-        lasts += tokens[ends - 1].tolist()
+        # Skip empty documents, reading only as far as the requested prefix.
+        for start in range(0, len(doc_ends), 4096):
+            ends = doc_ends[start : start + 4096]
+            prev = int(doc_ends[start - 1]) if start else 0
+            lengths = np.diff(ends.astype(np.int64), prepend=prev)
+            keep = np.flatnonzero(lengths > 0)[: n - len(lasts)]
+            stops = ends[keep].astype(np.int64)
+            firsts += tokens[stops - lengths[keep]].tolist()
+            lasts += tokens[stops - 1].tolist()
+            if len(lasts) >= n:
+                break
     return {folder: (firsts, lasts) for folder, (firsts, lasts) in edges.items() if lasts}
 
 
