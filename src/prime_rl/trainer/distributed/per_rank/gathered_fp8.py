@@ -106,18 +106,19 @@ def gather_quant(x: Tensor, index: Tensor) -> tuple[Tensor, Tensor]:
     rows, cols = index.shape[0], x.shape[1]
     out = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x.device)
     buffer, scales = _scales(cols // GROUP_ALIGNMENT, rows, x.device)
-    _gather_quant_kernel[(triton.cdiv(rows, QUANT_BLOCK_M), cols // GROUP_ALIGNMENT)](
-        x,
-        index,
-        out,
-        buffer,
-        rows,
-        cols,
-        buffer.stride(0),
-        BLOCK_M=QUANT_BLOCK_M,
-        BLOCK_K=GROUP_ALIGNMENT,
-        num_warps=QUANT_NUM_WARPS,
-    )
+    if rows > 0:
+        _gather_quant_kernel[(triton.cdiv(rows, QUANT_BLOCK_M), cols // GROUP_ALIGNMENT)](
+            x,
+            index,
+            out,
+            buffer,
+            rows,
+            cols,
+            buffer.stride(0),
+            BLOCK_M=QUANT_BLOCK_M,
+            BLOCK_K=GROUP_ALIGNMENT,
+            num_warps=QUANT_NUM_WARPS,
+        )
     return out, scales
 
 
@@ -224,19 +225,20 @@ def gather_fp8(x: Tensor, x_scale: Tensor, index: Tensor) -> tuple[Tensor, Tenso
     rows, cols = index.shape[0], x.shape[1]
     out = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x.device)
     buffer, scales = _scales(cols // GROUP_ALIGNMENT, rows, x.device)
-    _gather_fp8_kernel[(triton.cdiv(rows, GATHER_FP8_BLOCK_M), cols // GROUP_ALIGNMENT)](
-        x,
-        x_scale,
-        index,
-        out,
-        buffer,
-        rows,
-        cols,
-        buffer.stride(0),
-        BLOCK_M=GATHER_FP8_BLOCK_M,
-        BLOCK_K=GROUP_ALIGNMENT,
-        num_warps=QUANT_NUM_WARPS,
-    )
+    if rows > 0:
+        _gather_fp8_kernel[(triton.cdiv(rows, GATHER_FP8_BLOCK_M), cols // GROUP_ALIGNMENT)](
+            x,
+            x_scale,
+            index,
+            out,
+            buffer,
+            rows,
+            cols,
+            buffer.stride(0),
+            BLOCK_M=GATHER_FP8_BLOCK_M,
+            BLOCK_K=GROUP_ALIGNMENT,
+            num_warps=QUANT_NUM_WARPS,
+        )
     return out, scales
 
 
@@ -287,19 +289,20 @@ def swiglu_quant(preact: Tensor) -> tuple[tuple[Tensor, Tensor], tuple[Tensor, T
     buffer, scales = _scales(cols // GROUP_ALIGNMENT, rows, preact.device)
     preact_q = torch.empty(preact.shape, dtype=torch.float8_e4m3fn, device=preact.device)
     preact_scale = torch.empty((rows, 2 * cols // GROUP_ALIGNMENT), dtype=torch.float32, device=preact.device)
-    _swiglu_quant_kernel[(triton.cdiv(rows, QUANT_BLOCK_M), cols // GROUP_ALIGNMENT)](
-        preact,
-        out,
-        buffer,
-        preact_q,
-        preact_scale,
-        rows,
-        cols,
-        buffer.stride(0),
-        BLOCK_M=QUANT_BLOCK_M,
-        BLOCK_K=GROUP_ALIGNMENT,
-        num_warps=QUANT_NUM_WARPS,
-    )
+    if rows > 0:
+        _swiglu_quant_kernel[(triton.cdiv(rows, QUANT_BLOCK_M), cols // GROUP_ALIGNMENT)](
+            preact,
+            out,
+            buffer,
+            preact_q,
+            preact_scale,
+            rows,
+            cols,
+            buffer.stride(0),
+            BLOCK_M=QUANT_BLOCK_M,
+            BLOCK_K=GROUP_ALIGNMENT,
+            num_warps=QUANT_NUM_WARPS,
+        )
     return (preact_q, preact_scale), (out, scales)
 
 
@@ -402,33 +405,36 @@ def pad_routes(routes: GatheredRoutes, num_padded: int) -> PaddedRoutes:
     )
     block = 1024
     slot_programs = triton.cdiv(flat.numel(), block)
-    _pad_routes_kernel[(slot_programs + triton.cdiv(num_padded, block),)](
-        routes.cu_seqlens,
-        cu_seqlens,
-        shift,
-        flat,
-        routes.token_of_row,
-        routes.slot_of_row,
-        slots,
-        token_of_row,
-        slot_of_row,
-        expert_of_row,
-        flat.numel(),
-        num_padded,
-        slot_programs,
-        experts,
-        LOG2_EXPERTS=experts_pow2.bit_length() - 1,
-        BLOCK=block,
-        num_warps=4,
-    )
+    programs = slot_programs + triton.cdiv(num_padded, block)
+    if programs > 0:
+        _pad_routes_kernel[(programs,)](
+            routes.cu_seqlens,
+            cu_seqlens,
+            shift,
+            flat,
+            routes.token_of_row,
+            routes.slot_of_row,
+            slots,
+            token_of_row,
+            slot_of_row,
+            expert_of_row,
+            flat.numel(),
+            num_padded,
+            slot_programs,
+            experts,
+            LOG2_EXPERTS=experts_pow2.bit_length() - 1,
+            BLOCK=block,
+            num_warps=4,
+        )
     return PaddedRoutes(slots.view_as(routes.slots), token_of_row, slot_of_row, cu_seqlens, expert_of_row)
 
 
 def _grouped_fp8(a: tuple[Tensor, Tensor], b: tuple[Tensor, Tensor], out_cols: int, expert_of_row: Tensor) -> Tensor:
-    from vllm.third_party import deep_gemm
-
     out = torch.empty((a[0].shape[0], out_cols), dtype=torch.bfloat16, device=a[0].device)
-    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(a, b, out, expert_of_row, use_psum_layout=False)
+    if a[0].shape[0] > 0:
+        from vllm.third_party import deep_gemm
+
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(a, b, out, expert_of_row, use_psum_layout=False)
     return out
 
 
