@@ -1,30 +1,25 @@
 """Activation probes: user modules that score the model's hidden states during RL training.
 
 A probe is an ``nn.Module`` with
-- ``layers``: the indices of HF ``output_hidden_states`` it reads. For L decoder layers, 0 is the embeddings, ``k``
-  (1 to L - 1) the output of decoder layer ``k - 1``, and L or -1 the final normed state (the LM head's input). Only
-  these are kept after the forward.
+- ``layers``: the indices of HF ``output_hidden_states`` it reads. For L decoder layers, ``k`` < L is the input of
+  decoder layer ``k`` (0 is the embeddings), and L or -1 the final normed state (the LM head's input). Only these are
+  kept.
 - ``forward(hidden_states, tokens, mask)``: called once per sample (one rollout branch, possibly several turns) with
   - ``hidden_states``: a tuple like HF's, with ``[seq_len, hidden]`` tensors in the model's dtype at ``layers`` and
     None elsewhere; row t is the state at token t;
   - ``tokens``: the token ids;
   - ``mask``: the loss mask, i.e. the tokens the model wrote and is trained on.
 
-  It returns ``[K]`` (per sample) or ``[seq_len, K]`` (per token); per-token scores outside ``mask`` are ignored.
-  Samples with an empty mask are skipped. Probes are not cast, so a probe casts its inputs itself.
+  It returns ``[K]`` (per sample) or ``[seq_len, K]`` (per token). Only samples and tokens in ``mask`` are counted, but
+  the probe also runs on samples with an empty mask, so it must not fail on one.
 - ``names`` (optional): one name per output.
 
-Metrics are ``activation_probe/<probe>`` for one unnamed output, ``activation_probe/<probe>/<i>`` for several, and
-``activation_probe/<probe>/<output name>`` with ``names``. ``<probe>`` is the entry's ``name``, else the probe's
-``name`` attribute, else the last part of ``import_path``.
+Metrics are ``activation_probe/<name>`` for one unnamed output, ``activation_probe/<name>/<i>`` for several, and
+``activation_probe/<name>/<output name>`` with ``names``.
 
-Probes reuse the hidden states of the training forward and run after the backward, without gradients. Keeping the hidden
-states until then costs extra GPU memory only with activation offloading (they stay on the GPU) or context
-parallelism (each rank gathers them for the whole micro batch). Probes are not part of the model, so FSDP, the
-optimizer and checkpoints never see them.
+Probes reuse the hidden states of the training forward and run after the backward, without gradients. Keeping the
+hidden states until then costs extra GPU memory only with activation offloading or context parallelism.
 """
-
-from itertools import accumulate
 
 import torch
 from torch import nn
@@ -35,33 +30,27 @@ from prime_rl.utils.cp import gather_for_cp_wo_grad
 from prime_rl.utils.utils import import_object
 
 
-def read_around(module: nn.Module, before=None, after=None) -> None:
-    """Call ``before(args, kwargs)`` and ``after(output)`` around each call of ``module``. This wraps the compiled call
-    instead of registering a hook, because ``layer.compile()`` compiles hooks into the layer's graph and would recompile
-    every hooked layer. On a checkpointed layer the wrap sits outside the checkpoint, so the backward recompute skips
-    it."""
+def read_input(module: nn.Module, read) -> None:
+    """Call ``read`` on the hidden states ``module`` receives. Wraps the compiled call, since ``layer.compile()`` would
+    compile a hook into the layer's graph and recompile it."""
     call = module._compiled_call_impl or module._call_impl
 
-    def call_and_read(*args, **kwargs):
-        if before is not None:
-            before(args, kwargs)
-        output = call(*args, **kwargs)
-        if after is not None:
-            after(output)
-        return output
+    def read_and_call(*args, **kwargs):
+        read(args[0] if args else kwargs["hidden_states"])
+        return call(*args, **kwargs)
 
-    module._compiled_call_impl = call_and_read
+    module._compiled_call_impl = read_and_call
 
 
-def score_probe(name, probe, names, inputs):
-    """Run one probe on each sample's ``(hidden_states, tokens, mask)`` and return its metrics as ``{key: (values,
-    mask)}``. Per-token values count only tokens in ``mask``."""
+def score_probe(name: str, probe: nn.Module, inputs: list[tuple]) -> dict:
+    """Run one probe on each sample's ``(hidden_states, tokens, mask)`` and return ``{metric: (values, mask)}``."""
     outputs = [probe(*args).float() for args in inputs]
+    masks = [mask for *_, mask in inputs]
     if outputs[0].ndim < 2:  # [K] per sample
-        values, mask = torch.stack([output.reshape(-1) for output in outputs]), None
+        values, mask = torch.stack([output.reshape(-1) for output in outputs]), torch.stack([m.any() for m in masks])
     else:  # [seq_len, K] per sample
-        values, mask = torch.cat(outputs), torch.cat([sample_mask for *_, sample_mask in inputs])
-    keys = names or (range(values.shape[1]) if values.shape[1] > 1 else [None])
+        values, mask = torch.cat(outputs), torch.cat(masks)
+    keys = getattr(probe, "names", None) or (range(values.shape[1]) if values.shape[1] > 1 else [None])
     return {
         f"activation_probe/{name}" + ("" if key is None else f"/{key}"): (column, mask)
         for key, column in zip(keys, values.T, strict=True)
@@ -69,83 +58,40 @@ def score_probe(name, probe, names, inputs):
 
 
 def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig], device: str = "cuda"):
-    """Load the probes and wrap the modules whose hidden states they read; call after ``setup_model`` has compiled and
-    wrapped them. Returns ``score``, to call once per micro batch after its backward, or None if there are no probes."""
+    """Load the probes and wrap the modules whose inputs they read; call after ``setup_model``. Returns ``score``, to
+    call once per micro batch after its backward, or None if there are no probes."""
     if not configs:
         return None
-    language_model = get_language_model(model)
-    layers, hidden_size = language_model.layers, language_model.config.hidden_size
-    num_states = len(layers) + 1  # entries of HF output_hidden_states
-    probes = []  # (name, probe, read indices, output names)
+    taps = [*get_language_model(model).layers, model.lm_head]  # the input of taps[k] is HF hidden_states[k]
+    probes = []
     for config in configs:
-        probe = import_object(config.import_path)
-        if isinstance(probe, nn.Module) and config.kwargs:
-            raise ValueError(f"Activation probe {config.import_path} is a module instance and takes no kwargs")
-        # Not cast: the probe keeps its own dtype and casts its inputs itself
-        probe = (probe if isinstance(probe, nn.Module) else probe(**config.kwargs)).to(device).eval()
-        name = config.name or getattr(probe, "name", None) or config.import_path.rpartition(".")[2]
-        if not probe.layers or not all(-num_states <= k < num_states for k in probe.layers):
-            raise ValueError(
-                f"Activation probe {name}'s layers {list(probe.layers)} must be non-empty, "
-                f"with indices in [-{num_states}, {num_states})"
-            )
-        names = [str(n) for n in getattr(probe, "names", None) or []]
-        if any("/" in n or not n for n in [name, *names]):
-            raise ValueError(
-                f"Activation probe {name!r} and its output names {names} must be non-empty and without '/'"
-            )
-        probes.append((name, probe, {k % num_states for k in probe.layers}, names))
-    if len({p[0] for p in probes}) != len(probes):
-        raise ValueError(f"Activation probe names {[p[0] for p in probes]} collide; set `name` on the entries")
+        probe = import_object(config.import_path)(**config.kwargs).to(device).eval()
+        probes.append((config.metric_name, probe, {range(len(taps))[k] for k in probe.layers}))
     hiddens = {}
-
-    def read(k: int, value: torch.Tensor | tuple | None) -> None:
-        # Integer side outputs (glm_moe_dsa's indices) are ignored. A layer that also returns float states
-        # (hyper-connections, block residuals) has no single residual stream, so it is rejected.
-        hidden, *rest = value if isinstance(value, tuple) else (value,)
-        if not (isinstance(hidden, torch.Tensor) and hidden.ndim == 3 and hidden.shape[-1] == hidden_size) or any(
-            isinstance(t, torch.Tensor) and t.is_floating_point() for t in rest
-        ):
-            raise ValueError(f"Activation probe: hidden_states[{k}] is not a single residual stream in this model")
-        hiddens[k] = hidden
-
-    # muse_glimmer folds a logit scale into its final norm; divide it out to match HF hidden_states[-1]
-    scale = getattr(getattr(language_model, "norm", None), "output_scale", 1.0)
-    for k in set().union(*(read_indices for _, _, read_indices, _ in probes)):
-        if k == 0:  # embeddings: the first layer's input
-            read_around(layers[0], before=lambda a, kw: read(0, a[0] if a else kw.get("hidden_states")))
-        elif k == len(layers):  # final normed state: the LM head's input
-            read_around(model.lm_head, before=lambda a, kw, k=k: read(k, a[0] if scale == 1 else a[0] / scale))
-        else:  # output of decoder layer k - 1
-            read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
+    for k in set().union(*(indices for *_, indices in probes)):
+        read_input(taps[k], lambda hidden, k=k: hiddens.__setitem__(k, hidden))
 
     @torch.no_grad()
     def score(sequence_lengths, loss_mask, input_ids, padding=0, cp_group=None):
-        """``loss_mask`` and ``input_ids`` cover the whole micro batch, unsharded; under CP, hidden states are
-        gathered to match. Trailing ``padding`` is trimmed, and samples with an empty mask are skipped."""
+        """``loss_mask`` and ``input_ids`` cover the whole micro batch, so under CP the hidden states are gathered
+        first. The trailing ``padding`` is trimmed."""
         lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
-        bounds = [0, *accumulate(lengths)]
-        rows = {}
-        for k, h in hiddens.items():
+        num_tokens = sum(lengths)
+        states = {}
+        for k, hidden in hiddens.items():
             if cp_group is not None:
-                h = gather_for_cp_wo_grad(h, cp_group.size(), cp_group)
-            rows[k] = h.flatten(0, 1)[: bounds[-1]]
+                hidden = gather_for_cp_wo_grad(hidden, cp_group.size(), cp_group)
+            states[k] = hidden.flatten(0, 1)[:num_tokens].split(lengths)
         hiddens.clear()
-        mask = loss_mask.reshape(-1)[: bounds[-1]]
-        masks = mask.split(lengths)
-        scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
-        if not any(scored):
-            return {}
-        samples = [i for i, s in enumerate(scored) if s]
-        tokens = input_ids.reshape(-1)[: bounds[-1]].to(mask.device).split(lengths)
-        sequences = {k: r.split(lengths) for k, r in rows.items()}
+        masks = loss_mask.reshape(-1)[:num_tokens].split(lengths)
+        tokens = input_ids.reshape(-1)[:num_tokens].to(loss_mask.device).split(lengths)
         stats = {}
-        for name, probe, read_indices, names in probes:
+        for name, probe, indices in probes:
             inputs = [
-                (tuple(sequences[k][i] if k in read_indices else None for k in range(num_states)), tokens[i], masks[i])
-                for i in samples
+                (tuple(states[k][i] if k in indices else None for k in range(len(taps))), tokens[i], masks[i])
+                for i in range(len(lengths))
             ]
-            stats |= score_probe(name, probe, names, inputs)
+            stats |= score_probe(name, probe, inputs)
         return stats
 
     return score
