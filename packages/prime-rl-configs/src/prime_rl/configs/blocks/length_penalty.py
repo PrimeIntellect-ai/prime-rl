@@ -13,7 +13,7 @@ class LinearLengthPenaltyConfig(BaseConfig):
     type: Literal["linear"] = "linear"
 
     num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
-    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before the GRPO baseline subtraction. 0 disables the term."""
+    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward, floored at 0 — before the GRPO baseline subtraction. 0 disables the term."""
 
     num_input_tokens_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
     """Scale on the input-token term — tokens the model conditioned on but did not generate (``num_total_tokens - num_output_tokens``: prompts, tool responses), as a fraction of the group's max input tokens. 0 disables the term."""

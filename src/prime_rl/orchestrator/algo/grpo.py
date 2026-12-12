@@ -114,7 +114,8 @@ class GRPOAlgorithm(Algorithm):
                 + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
                 + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
             )
-            penalty = rewards.mean() * penalty_frac
+            # A negative mean reward would turn the penalty into a bonus for length.
+            penalty = rewards.mean().clamp(min=0) * penalty_frac
             shaped_rewards = rewards - penalty
         baseline = shaped_rewards.mean()
         if self.length_weighted_baseline:

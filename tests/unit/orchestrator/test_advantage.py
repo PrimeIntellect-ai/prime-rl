@@ -634,3 +634,11 @@ def test_assign_advantage_zeros_non_trainable():
     [trace] = received(_build_episode(0.0, sampled_lengths=[1], obs_lengths=[1])).traces
     assign_advantage(trace, 0.7)
     assert train_trace(trace)[0].advantages == pytest.approx([0.0, 0.7, 0.0])
+
+
+def test_linear_penalty_never_rewards_length_when_mean_reward_is_negative():
+    """Signed rewards can give a trained group a negative mean; the penalty must not become a bonus for length."""
+    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+    lengths = [100, 400, 100, 400]
+    advs = _grpo(_make_group(rewards=[0.25, 0.25, -0.75, -0.75], completion_lengths=lengths), length_penalty=cfg)
+    assert advs == pytest.approx(_grpo(_make_group(rewards=[0.25, 0.25, -0.75, -0.75], completion_lengths=lengths)))
