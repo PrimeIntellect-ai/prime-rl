@@ -5,6 +5,8 @@ planned, and the store must serve and free the bodies."""
 import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
 from types import SimpleNamespace
 
 import msgspec
@@ -358,6 +360,46 @@ def test_fetches_bypass_http_proxies(monkeypatch):
     body = wire.SampleBody(token_ids=b"", mask=b"", sampled=b"", logprobs=b"", versions=b"")
     server.put("a", payload._encoder.encode(body))
     assert payload._fetch(f"{server.url}/a") == body
+    connections = {}
+    assert payload._fetch(f"{server.url}/a", connections=connections) == body
+    [cache] = connections.values()
+    [connection] = cache.values()
+    with closing(connection):
+        sock = connection.sock
+        assert sock is not None
+        assert payload._fetch(f"{server.url}/missing", connections=connections) is None
+        other = PayloadServer("127.0.0.1")
+        other.put("b", payload._encoder.encode(body))
+        assert payload._fetch(f"{other.url}/b", connections=connections) == body
+        [_, second] = cache.values()
+        with closing(second):
+            assert payload._fetch(f"{server.url}/a", connections=connections) == body
+            assert list(cache.values()) == [second, connection]
+            assert connection.sock is sock
+
+
+def test_failed_sample_waits_for_inflight_fetch_before_closing(monkeypatch):
+    started, closed = Event(), Event()
+    closed_during_fetch = []
+
+    def fetch(url, *, connections):
+        if url.endswith("/slow"):
+            connections[0] = {"store": SimpleNamespace(close=closed.set)}
+            started.set()
+            closed_during_fetch.append(closed.wait(0.1))
+        return object()
+
+    def fail_build(*args):
+        assert started.wait(5)
+        raise ValueError("invalid sample")
+
+    monkeypatch.setattr(payload, "_fetch", fetch)
+    monkeypatch.setattr(payload, "build_sample", fail_build)
+    refs = [SimpleNamespace(url="http://store", id=name, images=None) for name in ("bad", "slow")]
+    with ThreadPoolExecutor(2) as pool, pytest.raises(ValueError, match="invalid sample"):
+        materialize_micro_batches([SimpleNamespace(samples=refs)], pool)
+    assert closed_during_fetch == [False]
+    assert closed.is_set()
 
 
 def test_short_routing_rows_fail_the_alignment_check():

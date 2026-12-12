@@ -42,9 +42,12 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -95,6 +98,7 @@ arrays, so persisted blobs never replace the checkpoint's other files."""
 
 # Each response can contain a full trajectory's routing rows.
 PAYLOAD_WORKERS = 8
+CONNECTIONS_PER_WORKER = 2
 
 
 def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExperts | None:
@@ -207,6 +211,10 @@ class PayloadServer:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True  # Send each GET body immediately after its headers.
+            timeout = 60
+
             def do_GET(self) -> None:
                 blob = server.get(self.path.lstrip("/"))
                 self.send_response(200 if blob is not None else 404)
@@ -228,6 +236,8 @@ class PayloadServer:
                     self.send_error(400, str(error))
                     return
                 self.send_response(204 if kept else 404)
+                if not kept:
+                    self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_DELETE(self) -> None:
@@ -238,7 +248,10 @@ class PayloadServer:
             def do_POST(self) -> None:
                 data = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path != "/persist":
-                    self.send_response(204 if server.trained(_trained_decoder.decode(data)) else 501)
+                    trained = server.trained(_trained_decoder.decode(data))
+                    self.send_response(204 if trained else 501)
+                    if not trained:
+                        self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 try:
@@ -604,12 +617,38 @@ def sample_payload_urls(refs: Iterable[SampleRef]) -> list[str]:
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+def _fetch(
+    url: str, attempts: int = 3, *, connections: dict[int, dict[str, HTTPConnection]] | None = None
+) -> SampleBody | None:
     """The body at `url`, or None if it is gone (404) or every attempt failed."""
     for attempt in range(attempts):
+        connection = None
         try:
+            if url.startswith("file:///"):
+                path = Path(urllib.request.url2pathname(urlparse(url).path))
+                return _decoder.decode(path.read_bytes())
+            if connections is not None and url.startswith("http://"):
+                # Reuse connections across interleaved stores, with a small per-thread limit.
+                host, _, path = url.removeprefix("http://").partition("/")
+                cache = connections.setdefault(threading.get_ident(), {})
+                connection = cache.pop(host, None)
+                if connection is None:
+                    if len(cache) >= CONNECTIONS_PER_WORKER:
+                        cache.pop(next(iter(cache))).close()
+                    connection = HTTPConnection(host, timeout=60)
+                cache[host] = connection
+                connection.request("GET", "/" + path)
+                with connection.getresponse() as response:
+                    data = response.read()
+                    if response.status == 404:
+                        return None
+                    if response.status != 200:
+                        raise OSError(f"Payload GET returned HTTP {response.status}")
+                    return _decoder.decode(data)
             with _opener.open(url, timeout=60) as response:
                 return _decoder.decode(response.read())
+        except FileNotFoundError:
+            return None
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
@@ -618,7 +657,8 @@ def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
             if isinstance(error.reason, FileNotFoundError):
                 return None
         except Exception:
-            pass
+            if connection is not None:
+                connection.close()
         if attempt + 1 < attempts:
             time.sleep(0.5 * 2**attempt)
     return None
@@ -874,22 +914,31 @@ class Materialized[T]:
 
 def _fetch_samples(
     plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, remaining: Counter[str]
-) -> Iterator[list[TrainingSample | None]]:
+) -> Generator[list[TrainingSample | None], None, None]:
     """Build in plan order while later fetches run. Only repeated references need to keep their bodies."""
     # Counter preserves first-use order. A repeated URL (e.g. a dummy batch) consumes no further fetch.
-    bodies = bounded_map(pool, _fetch, remaining, 2 * PAYLOAD_WORKERS)
+    connections: dict[int, dict[str, HTTPConnection]] = {}
+    fetch = partial(_fetch, connections=connections)
+    bodies = bounded_map(pool, fetch, remaining, 2 * PAYLOAD_WORKERS, wait_on_close=True)
     reused: dict[str, SampleBody | None] = {}
-    for plan in plans:
-        samples = []
-        for ref in plan.samples:
-            url = sample_url(ref)
-            body = reused.pop(url) if url in reused else next(bodies)
-            remaining[url] -= 1
-            if remaining[url]:
-                reused[url] = body
-            samples.append(build_sample(body, ref, plan) if body is not None else None)
-            del body
-        yield samples
+    try:
+        for plan in plans:
+            samples = []
+            for ref in plan.samples:
+                url = sample_url(ref)
+                body = reused.pop(url) if url in reused else next(bodies)
+                remaining[url] -= 1
+                if remaining[url]:
+                    reused[url] = body
+                samples.append(build_sample(body, ref, plan) if body is not None else None)
+                del body
+            yield samples
+    finally:
+        # A failed build can leave other threads using or replacing their cached connections.
+        bodies.close()
+        for cache in connections.values():
+            for connection in cache.values():
+                connection.close()
 
 
 def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized[MicroBatch]:
@@ -903,8 +952,17 @@ def map_micro_batches[T](
     that could not be fetched: every data rank must reach the step's next collective.
     Convert each batch as soon as it is packed so only the converted form needs to stay resident."""
     remaining = Counter(sample_url(ref) for plan in plans for ref in plan.samples)
-    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=sorted(remaining))
-    batches = _fetch_samples(plans, pool, remaining)
+    with closing(_fetch_samples(plans, pool, remaining)) as batches:
+        return _pack_micro_batches(plans, batches, convert, sorted(remaining))
+
+
+def _pack_micro_batches[T](
+    plans: list[MicroBatchPlan],
+    batches: Iterator[list[TrainingSample | None]],
+    convert: Callable[[MicroBatch], T],
+    urls: list[str],
+) -> Materialized[T]:
+    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
     donors = []
     if any(ref.images for plan in plans for ref in plan.samples):
         # A missing image can borrow from a later micro batch on this rank.
