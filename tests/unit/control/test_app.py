@@ -40,6 +40,17 @@ def test_step_action_request(run, action_type):
     }
 
 
+def test_step_action_retries_return_the_same_receipt(run):
+    headers = {"Idempotency-Key": "pause-1"}
+    payload = {"type": "pause", "step": 3}
+    first = run.client.post("/v1/actions", headers=headers, json=payload)
+    assert first.status_code == 202
+    retry = run.client.post("/v1/actions", headers=headers, json=payload)
+    assert retry.json() == first.json()
+    conflict = run.client.post("/v1/actions", headers=headers, json=payload | {"step": 4})
+    assert conflict.status_code == 409
+
+
 def test_update_config_applied(run):
     response = run.client.post("/v1/actions", json=update_request(run.config, batch_size=128))
     assert response.status_code == 202

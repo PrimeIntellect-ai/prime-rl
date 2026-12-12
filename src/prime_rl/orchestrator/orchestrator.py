@@ -123,6 +123,7 @@ from prime_rl.utils.pathing import (
     kept_ckpt_steps,
     write_resolved_config,
 )
+from prime_rl.utils.progress import report_progress
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 from prime_rl.utils.utils import clean_exit
 
@@ -185,6 +186,7 @@ class Orchestrator:
         # Route the in-process v1 library logging through our handler. The env
         # worker pool runs in a child process and sets up its own at the same level.
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
+        report_progress("starting")
         get_logger().info("Starting orchestrator")
 
         self.progress = Progress()
@@ -357,12 +359,14 @@ class Orchestrator:
 
         # Wait phase: envs, then inference, then the trainer's startup broadcast —
         # the last things before the main loop starts.
+        report_progress("training_environments", total=len(self.train_envs))
         get_logger().info(f"Loading train environments ({', '.join(self.train_envs.names)})")
         t0 = time.perf_counter()
         await self.train_envs.start()
         get_logger().success(f"Train environments ready in {format_time(time.perf_counter() - t0)}")
 
         if self.eval_envs is not None:
+            report_progress("evaluation_environments", total=len(self.eval_envs))
             get_logger().info(f"Loading eval environments ({', '.join(self.eval_envs.names)})")
             t0 = time.perf_counter()
             await self.eval_envs.start()
@@ -396,9 +400,11 @@ class Orchestrator:
                 shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
                 prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
 
+        report_progress("waiting_inference")
         get_logger().info("Waiting for policy inference pool to be ready")
         t0 = time.perf_counter()
         await self.admin_plane.wait_for_ready(config.model.name)
+        report_progress("inference_ready")
         get_logger().success(f"Policy inference pool ready after {format_time(time.perf_counter() - t0)}")
         # Build + ready pools for each env's frozen generation source and the
         # algorithm's frozen reference model
@@ -523,6 +529,7 @@ class Orchestrator:
         if self.draft_loader is not None:
             self.reconfigurables.append(self.draft_loader)
 
+        report_progress("syncing_weights")
         get_logger().info(f"Syncing inference to the trainer's startup broadcast (v{sync_version})")
         t0 = time.perf_counter()
         await self.watcher.sync_startup(sync_version, timeout=config.weight_broadcast.timeout)
@@ -602,6 +609,7 @@ class Orchestrator:
                     )
                 if clean_exit:
                     await self.ckpt_manager.flush_remote()
+                    report_progress("finished")
                     get_logger().success(f"Orchestrator step loop done in {elapsed}")
                     # The background loggers write through the monitors, so they must
                     # stop before finalize marks the run finished
@@ -980,6 +988,7 @@ class Orchestrator:
     async def start_draining(self, reason: str) -> None:
         """Stop scheduling train work and let the pipeline empty; triggered
         eval epochs still run to completion."""
+        report_progress("finalizing", step=self.progress.step - 1)
         self.step_loop.move(Phase.DRAINING)
         self.train_sink.discard_queued()
         self.dispatcher.disable_train_scheduling()
@@ -1016,6 +1025,7 @@ class Orchestrator:
         }
         for env_name, expected in census.items():
             await monitors.log_eval_plan(env_name, step, expected)
+        report_progress("evaluating", step=step, total=sum(census.values()))
         get_logger().info(f"Starting evals in {', '.join(fired)} ({sum(census.values())} total rollouts)")
 
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:
@@ -1043,6 +1053,10 @@ class Orchestrator:
 
         # Train batch: finalized-group survivors only (0→target). Partial-group
         # arrivals are surfaced as a separate ``(+N buffered)`` addendum
+        if self.step_loop.phase != Phase.DRAINING:
+            report_progress("collecting", current=train_batch, total=train_target, step=self.progress.step)
+        for env, policy, done, expected in eval_batches:
+            report_progress("eval_batch", step=policy, name=env, current=done, total=expected)
         train_pct = train_batch / train_target if train_target else 0.0
         train_batch_part = f"Train batch {train_batch}/{train_target} ({train_pct:.1%})"
         if multi_train:
@@ -1163,6 +1177,7 @@ class Orchestrator:
     def log_eval_batch(self, batch: EvalBatch, *, policy_version: int, elapsed: float) -> None:
         """Success line — quality metrics over the effective set, error rate over the full returned
         cohort."""
+        report_progress("eval_complete", name=batch.env_name, step=policy_version)
         s = batch.accumulator.summary_means()
         get_logger().success(
             f"Evaluated {batch.env_name} | "

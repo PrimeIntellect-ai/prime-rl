@@ -38,6 +38,7 @@ from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
+from prime_rl.utils.progress import report_progress
 
 # Pool replicas start concurrently with the orchestrator. Health checks reach the
 # broker; a reply does not establish worker readiness.
@@ -131,6 +132,7 @@ class Env:
             self.tasks = iter(taskset)
             self.num_tasks = None
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
+        report_progress("eval_env_ready" if isinstance(self, EvalEnv) else "env_ready", name=self.name)
         get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
     def sampling_at(self, step: int) -> vf.SamplingConfig:

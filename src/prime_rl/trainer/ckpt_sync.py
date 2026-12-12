@@ -50,6 +50,7 @@ from prime_rl.utils.ckpt_store import (
 )
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_step_path, marker_exists, try_rmtree
+from prime_rl.utils.progress import report_progress
 
 MODEL_FQN_PREFIX = "app.model."
 PROGRESS_FILE = ".sync_progress.json"
@@ -110,6 +111,15 @@ class SyncProgressReporter:
             "eta_seconds": eta,
             "updated_at": time.time(),
         }
+        if self.direction == "upload":
+            report_progress(
+                "uploading",
+                component="uploader",
+                step=self.step,
+                current=self.bytes_transferred,
+                total=self.bytes_total,
+                rate=rate,
+            )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         partial = self.path.with_suffix(".json.tmp")
         partial.write_text(json.dumps(payload))
@@ -286,6 +296,7 @@ class CheckpointSync:
                 self.active_uploading_key = None
                 wrote_uploading = False
         except BaseException:
+            report_progress("upload_failed", component="uploader", step=step)
             if wrote_uploading:
                 _delete_best_effort(self.remote, [uploading_key])
                 self.active_uploading_key = None
@@ -293,6 +304,7 @@ class CheckpointSync:
         finally:
             self.active_uploading_key = None
             reporter.clear()
+        report_progress("uploaded", component="uploader", step=step)
         self.logger.info(f"Uploaded step {step} to the remote in {time.perf_counter() - start_time:.1f}s")
 
     async def _get(self, objects: list[dict], *, reporter: _ProgressReporter | None = None) -> None:

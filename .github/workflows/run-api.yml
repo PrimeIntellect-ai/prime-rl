@@ -1,0 +1,19 @@
+name: Run API
+on:
+  pull_request:
+    paths:
+      - packages/prime-run-api/**
+      - .github/workflows/run-api.yml
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/prime-run-api
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+      - run: uv run --frozen pytest -q
+      - run: docker build .

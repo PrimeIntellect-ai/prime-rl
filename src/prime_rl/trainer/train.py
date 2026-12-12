@@ -9,6 +9,7 @@ from datetime import timedelta
 # Import environment before any other imports
 # ruff: noqa: I001
 
+from prime_rl.utils.progress import report_progress
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
@@ -194,6 +195,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
+    report_progress("model_loading")
     logger.info(f"Initializing model ({config.model})")
     from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
@@ -206,6 +208,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         get_lora_state().reset_adapter_parameters()
 
     # Set up the optimizer
+    report_progress("optimizer_setup")
     logger.info(f"Initializing optimizer ({config.optim})")
     optimizer, gradient_manager = setup_optimizer(
         config.optim,
@@ -481,9 +484,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         startup_version = checkpoint_step or 0
         if world.is_master:
             prune_broadcasts_beyond(config.run_dir, startup_version)
+        report_progress("broadcasting_weights")
         logger.info(f"Broadcasting startup policy weights (v{startup_version}) for online evals")
         weight_sender.broadcast(model, startup_version)
 
+    report_progress("training_ready")
     logger.info(f"Starting training loop (max_steps={config.max_steps or 'infinite'})")
     max_memory = torch.cuda.mem_get_info()[1] / 1024**3  # GiB
     is_first_step = True
@@ -653,6 +658,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         ):
             if name in result.metrics and (value := result.metrics[name]) > 0:
                 step_message += f" | {label} {value:.4f}"
+        report_progress("step_complete", step=progress.step)
         logger.success(step_message)
 
         # Log progress metrics
@@ -755,6 +761,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        report_progress("saving_final", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
         ckpt_manager.wait()

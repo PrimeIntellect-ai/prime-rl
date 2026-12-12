@@ -1,7 +1,8 @@
 import asyncio
+import hashlib
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, status
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
@@ -32,6 +33,7 @@ def create_app(
     """``ckpt_dir`` is the trainer's checkpoint dir; without one, ``GET /v1/checkpoints`` answers 404.
     When ``remote`` is set, a step counts as complete once its ``.metadata`` is committed in the remote."""
     app = FastAPI(title="prime-rl control")
+    submissions: dict[str, tuple[bytes, str]] = {}
 
     @app.get("/v1/actions/{action_id}")
     async def get_action(action_id: str) -> Action:
@@ -41,11 +43,24 @@ def create_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
 
     @app.post("/v1/actions", status_code=status.HTTP_202_ACCEPTED)
-    async def submit_action(request: ActionRequest) -> Action:
+    async def submit_action(
+        request: ActionRequest, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128)
+    ) -> Action:
+        # A supervisor can restart between the component accepting a POST and persisting its receipt.
+        if idempotency_key:
+            digest = hashlib.sha256(request.model_dump_json().encode()).digest()
+            if previous := submissions.get(idempotency_key):
+                if previous[0] != digest:
+                    raise HTTPException(status.HTTP_409_CONFLICT, "Idempotency-Key reused with a different action")
+                return controller.get(previous[1])
         try:
             if isinstance(request, StepActionRequest):
-                return controller.submit(request.type, request.step)
-            return controller.submit_config(request)
+                action = controller.submit(request.type, request.step)
+            else:
+                action = controller.submit_config(request)
+            if idempotency_key:
+                submissions[idempotency_key] = digest, action.id
+            return action
         except ControlConflictError as error:
             raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
         except InvalidConfigError as error:

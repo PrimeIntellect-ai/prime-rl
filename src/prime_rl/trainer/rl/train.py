@@ -12,6 +12,7 @@ from typing import NamedTuple
 # ruff: noqa: I001
 
 from prime_rl.transports.weights import latest_finished_broadcast, prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.utils.progress import report_progress
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
@@ -257,6 +258,7 @@ def train(config: TrainerConfig):
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
+    report_progress("model_loading")
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
     from_checkpoint = init_ckpt is not None
@@ -292,6 +294,7 @@ def train(config: TrainerConfig):
     rl_loss_fn = setup_rl_loss_fn(config.loss)
 
     # Set up the optimizer
+    report_progress("optimizer_setup")
     logger.info(f"Initializing optimizer ({config.optim})")
     t0 = time.perf_counter()
     optimizer, gradient_manager = setup_optimizer(
@@ -385,6 +388,7 @@ def train(config: TrainerConfig):
 
     gc_handler = GarbageCollection(config.gc.interval) if config.gc else None
 
+    report_progress("training_ready")
     logger.info(f"Starting training loop (max_steps={config.max_steps or 'infinite'})")
     maybe_record_function = nullcontext
     if config.trace_path:
@@ -733,6 +737,7 @@ def train(config: TrainerConfig):
             startup_version = progress.step - 1
             if world.is_master:
                 prune_broadcasts_beyond(config.output_dir, startup_version)
+            report_progress("broadcasting_weights")
             logger.info(f"Broadcasting startup policy weights (v{startup_version}) to inference engines")
             t0 = time.perf_counter()
             weight_sender.broadcast(model, startup_version)
@@ -936,6 +941,7 @@ def train(config: TrainerConfig):
             step_message += f" | EP Imbalance {tensor_metrics['ep_imbalance/rank/mean']:.4f}"
         if "routing_confidence/mean" in tensor_metrics:
             step_message += f" | Routing Conf. {tensor_metrics['routing_confidence/mean']:.4f}"
+        report_progress("step_complete", step=progress.step)
         logger.success(step_message)
 
         # Log performance metrics
@@ -1008,6 +1014,7 @@ def train(config: TrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        report_progress("saving_final", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()

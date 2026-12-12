@@ -1,0 +1,35 @@
+[project]
+name = "prime-run-api"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "obstore>=0.7,<1",
+    "pyjwt>=2.10,<3",
+    "uvicorn>=0.35,<1",
+    "uvloop>=0.21,<1; sys_platform != 'win32'",
+]
+
+[project.scripts]
+prime-run-api = "prime_run_api.main:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.13"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.25", "ruff>=0.11"]
+
+[tool.uv]
+managed = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint.isort]
+known-third-party = ["prime_run_api"]
