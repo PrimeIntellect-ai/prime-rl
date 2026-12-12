@@ -1,0 +1,41 @@
+# H100 80GB overlay for rl.toml: 4 trainer nodes with full CPU offload + Muon, and 4 one-node
+# inference replicas (inference not fitted yet). Trainer fit on fake 256k samples, measured on H200
+# with PyTorch capped at 72 GiB to simulate an H100: 4 nodes, cp 8, ep 8, 2 micro-batches per rank:
+# 39.9k tok/s (1,247 per GPU), 69.4 GiB peak allocated, 78.9 GiB peak reserved; with a 68 GiB cap the
+# same speed at 74.9 GiB reserved. Both include 6.9 GiB outside PyTorch. Full offload keeps ~1.2 TiB of
+# host RAM per trainer node (FP32 masters, Muon momenta, BF16 gradient sums).
+#
+#   uv run rl @ recipes/glm-5.3-flash/rl.toml @ recipes/glm-5.3-flash/gpu/rl/h100.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 8
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+num_infer_nodes = 1
+# As many inference nodes as trainer nodes.
+num_infer_replicas = 4
+# Trainer nodes hold ~1.2 TiB of host RAM with full offload; keep the orchestrator off them.
+orchestrator_on_inference = true
+
+[trainer.model]
+cp = 8
+ep = 8
+offload = "full"
+
+# The bf16 checkpoint (~600 GiB) does not fit on one 8x80GB node, so vLLM quantizes the broadcast
+# bf16 weights to per-block FP8 online (~40 GiB per GPU at DEP8).
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+enable_expert_parallel = true
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+# vLLM sizes this hybrid model's pages at 640 tokens; DeepGEMM's k-pool indexer on SM90 needs a multiple of 256.
+block_size = 768
+gpu_memory_utilization = 0.85
+# Each sequence holds one linear-attention state block. Scaled down from the H200 overlay's 256 for
+# the smaller KV cache; not measured.
+max_num_seqs = 128
+
+# Scaled down from the H200 overlay's 600 for 4 replicas with a smaller KV cache; not measured.
+[orchestrator.concurrency]
+max_inflight = 256

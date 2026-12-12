@@ -65,6 +65,11 @@ ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
 
+GLM-5.3 Flash also has H100 overlays, on 4 trainer nodes with full CPU offload and Muon (~1.2 TiB of
+host RAM per trainer node). Its trainer fit ran on H200 with PyTorch capped at 72 GiB: 39.9k tok/s
+(1,247 per GPU), 78.9 GiB peak reserved. Its inference serves online FP8, since the bf16 checkpoint
+does not fit on one H100 node, and is not fitted yet.
+
 H100 80GB RL and SFT overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3.8 27B and Inkling 2
 Mini; the SFT overlays reuse the RL trainer layout and are not tested as SFT.
 They keep the 1+1 node count, use cp 8 on the trainer (with activation offloading except Inkling 2
@@ -114,7 +119,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
-| `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-5.3-flash` | [✓](glm-5.3-flash/gpu/sft/h100.toml) | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  | [✓](glm-5.3-flash/gpu/rl/h100.toml) | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
