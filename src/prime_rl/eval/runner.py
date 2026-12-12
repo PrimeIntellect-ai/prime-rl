@@ -84,7 +84,9 @@ class EvalRunner:
         self.periodic_logger: PeriodicLogger | None = None
         self.heart: Heartbeat | None = None
 
-    async def setup(self, *, skip_first_step: bool = False, is_resumed: bool = False) -> None:
+    async def setup(
+        self, *, skip_first_step: bool = False, is_resumed: bool = False, landed: Sequence[vf.WireEpisode] = ()
+    ) -> None:
         config = self.config
         set_default_executor()
 
@@ -108,6 +110,14 @@ class EvalRunner:
         self.eval_envs = EvalEnvs(
             config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
         )
+        if landed:
+            # Online evals reuse their selection after every weight update.
+            if not isinstance(config, EvalConfig):
+                raise ValueError("Only standalone eval can resume a partially completed epoch")
+            by_name = {env.name: env for env in self.eval_envs}
+            for episode in landed:
+                if (env := by_name.get(episode.env.name or episode.env.id)) is not None:
+                    env.landed.append(episode)
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 

@@ -362,3 +362,45 @@ def test_shuffled_slice_preserves_order_and_releases_unselected_rows(tmp_path, m
         selected.close()
     assert loads == [1]
     assert len(clones) == (20 if eager else 80)
+
+
+@pytest.mark.parametrize("capacity", [1, 3])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_standalone_resume_omits_only_complete_occurrences(monkeypatch, capacity, shuffle):
+    class Example(vf.Task[vf.TaskData]):
+        @property
+        def hash(self):
+            return self.data.name
+
+    class Problems(vf.Taskset[Example]):
+        def load(self):
+            rows = (Example(vf.TaskData(name=name), self.config.task) for name in ["a", "b", "a", "c", "b"])
+            return list(rows) if shuffle else rows
+
+    # Three saved rollouts of a fill the first pair and half the second.
+    saved = [vf.WireEpisode.model_validate(_record("math", key)) for key in ("a", "a", "a", "b", "b")]
+    env = _env("math", [], group_size=2)
+    monkeypatch.setattr(eval_tasks, "MAX_RESIDENT_TASKS", capacity)
+    selected = eval_tasks.load_eval_tasks(
+        Problems(vf.TasksetConfig(id="problems")),
+        # This permutation exchanges the two a's and b's while keeping their names in order.
+        vf.SelectConfig(shuffle=shuffle, seed=213),
+        "math",
+        landed=[saved[0], *saved],
+        group_size=2,
+    )
+    try:
+        assert selected.offsets[:3].tolist() == [0, 0, 0]
+        assert (selected.file is not None) == (capacity == 1)
+        with pytest.raises(RuntimeError, match="fully restored"):
+            _ = selected[0]
+        env.examples = selected
+        source = EvalSource([env])
+        _, kept = source.trigger(0)
+        assert kept == [saved[i] for i in (0, 1, 3, 4, 2)]
+        requests = list(iter(source.next_task, None))
+        expected = [(0, 1), (3, 2), (1, 2)] if shuffle else [(2, 1), (3, 2), (4, 2)]
+        assert [(r.task.data.idx, r.rollouts) for r in requests] == expected
+        assert requests[0].group_id == kept[-1].group.id
+    finally:
+        selected.close()

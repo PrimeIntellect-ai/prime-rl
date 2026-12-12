@@ -42,9 +42,9 @@ class Eval:
             overview_flavor="eval",
         )
         resume.stamp_config(config.run_dir, dump_resolved_config(config))
-        await self.runner.setup()
-        fired, restored = self.runner.eval_source.trigger(0, completed=landed)
+        await self.runner.setup(landed=landed)
         del landed
+        fired, restored = self.runner.eval_source.trigger(0)
         if config.resume:
             owed = sum(self.runner.eval_sink.batch_size_for(name) for name in fired) - len(restored)
             get_logger().info(

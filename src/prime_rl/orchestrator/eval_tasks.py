@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 from array import array
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from itertools import accumulate
 from tempfile import TemporaryFile
@@ -29,7 +30,9 @@ def shuffled_positions(count: int, select: vf.SelectConfig) -> array:
     return order[select.skip : stop]
 
 
-def _rows(taskset: vf.Taskset, select: vf.SelectConfig, name: str) -> tuple[Iterable[vf.Task], vf.SelectConfig | None]:
+def _rows(
+    taskset: vf.Taskset, select: vf.SelectConfig, name: str, *, restoring: bool
+) -> tuple[Iterable[vf.Task], vf.SelectConfig | None]:
     """Apply selection once, deferring a shuffle of streamed rows until after they are packed."""
     view = taskset.select(select)
     if not view.bounded:
@@ -44,7 +47,7 @@ def _rows(taskset: vf.Taskset, select: vf.SelectConfig, name: str) -> tuple[Iter
     # Apply include/exclude before permuting the positions. The original view
     # above also validates the bounds for shuffling an infinite taskset.
     view = taskset.select(select.model_copy(update={"shuffle": False, "skip": 0, "limit": None}))
-    if view.transform is not None or (not select.skip and select.limit is None):
+    if view.transform is not None or (not restoring and not select.skip and select.limit is None):
         return view, select
 
     # The default view clones each row to set its idx and system prompt.
@@ -65,7 +68,9 @@ class EvalTasks(Sequence[vf.Task]):
 
     def __init__(self, taskset: vf.Taskset, max_bytes: int) -> None:
         self.max_bytes = max_bytes
-        self._rows: list[bytes] = []
+        # A one-shot resume may leave gaps at completed positions.
+        self._rows: dict[int, bytes] = {}
+        self.restored: list[tuple[int, list[vf.WireEpisode]]] = []
         self.file: BinaryIO | None = None
         self.spooled_bytes = 0
         """Size of the initial spill before a shuffled slice can release it."""
@@ -83,10 +88,10 @@ class EvalTasks(Sequence[vf.Task]):
         if self.file is None and (len(self._rows) >= MAX_RESIDENT_TASKS or end > self.max_bytes):
             # Batch small writes without reserving a full buffer per source.
             self.file = TemporaryFile(buffering=min(self.max_bytes, 256 << 10))
-            self.file.writelines(self._rows)
+            self.file.writelines(self._rows.values())
             self._rows.clear()
         if self.file is None:
-            self._rows.append(data)
+            self._rows[len(self.offsets) - 1] = data
         else:
             self.file.write(data)
         self.offsets.append(end)
@@ -107,9 +112,9 @@ class EvalTasks(Sequence[vf.Task]):
             if self.file is not None:
                 self.file.close()
                 self.file = None
-            self._rows = selected
+            self._rows = dict(enumerate(selected))
             self.order = range(len(self._rows))
-            self.offsets = array("Q", accumulate(map(len, self._rows), initial=0))
+            self.offsets = array("Q", accumulate(map(len, selected), initial=0))
         elif (
             self.file is not None
             and self.spooled_bytes >= MIN_COMPACTION_BYTES
@@ -176,6 +181,8 @@ class EvalTasks(Sequence[vf.Task]):
     def _read(self, index: int) -> bytes:
         row = self.order[index]
         size = self._stored_size(row)
+        if not size:
+            raise RuntimeError("A fully restored task cannot be dispatched again")
         if self.file is None:
             return self._rows[row]
         data = os.pread(self.file.fileno(), size, self.offsets[row])
@@ -188,18 +195,69 @@ class EvalTasks(Sequence[vf.Task]):
             self.file.close()
             self.file = None
         self._rows.clear()
+        self.restored.clear()
         self.offsets = array("Q", [0])
         self.order = range(0)
 
 
-def load_eval_tasks(taskset: vf.Taskset, select: vf.SelectConfig, name: str, *, source_count: int = 1) -> EvalTasks:
-    """Load a fixed selection once for all epochs."""
-    entries, shuffle = _rows(taskset, select, name)
+def _saved_groups(landed: Sequence[vf.WireEpisode]) -> dict[str, list[vf.WireEpisode]]:
+    """Keep each ID once per source and pop the earliest accepted episode first."""
+    saved: dict[str, list[vf.WireEpisode]] = defaultdict(list)
+    seen = set()
+    for episode in landed:
+        if episode.id in seen:
+            continue
+        seen.add(episode.id)
+        key = episode.task.hash
+        if key is None:
+            key = vf.Task(episode.task.data).hash
+        saved[key].append(episode)
+    for group in saved.values():
+        group.reverse()
+    return saved
+
+
+def load_eval_tasks(
+    taskset: vf.Taskset,
+    select: vf.SelectConfig,
+    name: str,
+    *,
+    source_count: int = 1,
+    landed: Sequence[vf.WireEpisode] = (),
+    group_size: int = 1,
+) -> EvalTasks:
+    """A selection with landed episodes is for a single standalone epoch."""
+    entries, shuffle = _rows(taskset, select, name, restoring=bool(landed))
     tasks = EvalTasks(taskset, MAX_RESIDENT_BYTES // source_count)
+    saved = _saved_groups(landed)
+
+    def restore(position: int, task: vf.Task) -> bool:
+        if not saved:
+            return False
+        key = task.hash
+        group = saved.get(key)
+        if not group:
+            return False
+        kept = [group.pop() for _ in range(min(group_size, len(group)))]
+        if not group:
+            del saved[key]
+        tasks.restored.append((position, kept))
+        return len(kept) == group_size
+
     try:
-        for task in entries:
-            tasks.append(task)
+        for index, task in enumerate(entries):
+            if shuffle is None and restore(index, task):
+                # Keep the occurrence, but its data will never go to a worker.
+                tasks.offsets.append(tasks.offsets[-1])
+            else:
+                tasks.append(task)
         tasks.finish(shuffle)
+        if shuffle is not None and saved:
+            # Only the final permutation determines which duplicate gets each saved group.
+            for index, task in enumerate(tasks):
+                restore(index, task)
+                if not saved:
+                    break
     except BaseException:
         tasks.close()
         raise

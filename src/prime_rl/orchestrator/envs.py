@@ -318,14 +318,18 @@ class EvalEnv(Env):
         self.source_count = source_count
         self.sampling = config.sampling
         self.examples: Sequence[vf.Task] = ()
+        self.landed: list[vf.WireEpisode] = []
 
     async def _load_tasks(self) -> None:
+        landed, self.landed = self.landed, []
         self.examples = await asyncio.to_thread(
             load_eval_tasks,
             vf.load_taskset(self.config.env.taskset),
             self.config.select,
             self.name,
             source_count=self.source_count,
+            landed=landed,
+            group_size=self.config.group_size,
         )
         self.num_tasks = len(self.examples)
 

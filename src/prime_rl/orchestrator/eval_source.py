@@ -19,6 +19,7 @@ import verifiers.v1 as vf
 from verifiers.v1.utils.eval import plan_rollouts
 
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
+from prime_rl.orchestrator.eval_tasks import EvalTasks
 from prime_rl.orchestrator.types import TaskRequest
 
 if TYPE_CHECKING:
@@ -34,6 +35,13 @@ class _Epoch:
 
 
 def _resume_plan(name: str, tasks: Sequence[vf.Task], size: int, saved: list[vf.WireEpisode]):
+    if isinstance(tasks, EvalTasks) and tasks.restored:
+        matches, tasks.restored = tasks.restored, []
+        for index, kept in matches:
+            yield index, name, kept, size - len(kept)
+        return
+    if not saved:
+        return
     for index, (_, kept, missing) in enumerate(plan_rollouts(tasks, size, saved)):
         if kept:
             yield index, name, kept, missing
@@ -105,11 +113,7 @@ class EvalSource(Reconfigurable):
         # selections stay distinct and the queue never holds the saved episodes.
         skipped: dict[str, bytearray] = {}
         partial: dict[str, dict[int, tuple[str, int]]] = defaultdict(dict)
-        plans = [
-            _resume_plan(name, self.tasks_by_env[name], self.group_sizes[name], saved[name])
-            for name in fired
-            if name in saved
-        ]
+        plans = [_resume_plan(name, self.tasks_by_env[name], self.group_sizes[name], saved[name]) for name in fired]
         for index, name, kept, missing in merge(*plans, key=itemgetter(0)):
             group = vf.GroupInfo(id=str(uuid.uuid4()))
             for episode in kept:
