@@ -25,21 +25,28 @@
 {%- else %}
     MC_ROLE=all
 {%- endif %}
-{%- for role in mooncake_offloads %}
+{%- for role, offload in mooncake_offloads.items() %}
     if [ "$MC_ROLE" = "{{ role }}" ]; then
         MC_ENGINE_CONFIG="{% if role == "all" %}$CONFIG_DIR/engine.json{% else %}$CONFIG_DIR/engine-{{ role }}.json{% endif %}"
+{%- if offload.cpu.num_bytes > 0 %}
         uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG" --master-host "$MC_HEAD" --local-ip "$LOCAL_IP" --config-path "$MOONCAKE_CONFIG_PATH" > "$MC_DIR/client.log" 2>&1 &
         MC_CLIENT_PID=$!
         for _ in $(seq 1 3600); do
             [ -s "$MOONCAKE_CONFIG_PATH" ] && break
             if ! kill -0 "$MC_CLIENT_PID" 2>/dev/null; then
-                if wait "$MC_CLIENT_PID" && [ -s "$MOONCAKE_CONFIG_PATH" ]; then break; fi
-                cat "$MC_DIR/client.log" >&2
-                exit 1
+                wait "$MC_CLIENT_PID" || { cat "$MC_DIR/client.log" >&2; exit 1; }
+                break
             fi
             sleep 1
         done
         [ -s "$MOONCAKE_CONFIG_PATH" ] || { echo "Timed out waiting for $MOONCAKE_CONFIG_PATH" >&2; cat "$MC_DIR/client.log" >&2; exit 1; }
+{%- else %}
+        if ! uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG" --master-host "$MC_HEAD" --local-ip "$LOCAL_IP" --config-path "$MOONCAKE_CONFIG_PATH" > "$MC_DIR/client.log" 2>&1; then
+            cat "$MC_DIR/client.log" >&2
+            exit 1
+        fi
+        [ -s "$MOONCAKE_CONFIG_PATH" ] || { echo "Missing $MOONCAKE_CONFIG_PATH after mooncake_client setup" >&2; cat "$MC_DIR/client.log" >&2; exit 1; }
+{%- endif %}
         echo "[mooncake] node ${INFER_NODE_RANK} ($SLURMD_NODENAME) role=$MC_ROLE joined shared pool: master=$MC_HEAD"
     fi
 {%- endfor %}
