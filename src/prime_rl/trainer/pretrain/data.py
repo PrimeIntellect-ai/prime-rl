@@ -28,6 +28,7 @@ from prime_rl.utils.logger import get_logger
 MAX_OPEN_FILES = 32768
 # The dtype of the document indexes' end offsets.
 INDEX = np.dtype("<u8")
+INDEX_CHUNK = 1 << 16  # 512 KiB of document ends at a time
 # The memory maps of a process's token and index files, by path, shared by all its TokenShards and opened on first use.
 OPEN_FILES: OrderedDict[str, np.ndarray] = OrderedDict()
 
@@ -155,18 +156,26 @@ class TokenShards:
     def long_documents(self, seq_len: int) -> tuple[np.ndarray, np.ndarray]:
         """The documents longer than ``seq_len`` (their numbers) and their pieces of ``seq_len`` tokens beyond the
         first, read from every file's document index."""
-        found = []
+        # Grow two contiguous int64 buffers instead of retaining every chunk for a final copy.
+        documents, counts = bytearray(), bytearray()
         for file_index, file in enumerate(self.files):
-            # Read once, so not kept open.
-            doc_ends = np.memmap(f"{file}.index", dtype="<u8", mode="r")
-            # In chunks of 2^24 documents, so the lengths never take more than 128 MB.
-            for begin in range(0, len(doc_ends), 1 << 24):
-                ends = doc_ends[begin : begin + (1 << 24)].astype(np.int64)
-                lengths = np.diff(ends, prepend=int(doc_ends[begin - 1]) if begin else 0)
-                long = np.flatnonzero(lengths > seq_len)
-                found.append(np.stack([self.doc_offsets[file_index] + begin + long, (lengths[long] - 1) // seq_len]))
-        documents, pieces = np.concatenate([np.empty((2, 0), dtype=np.int64), *found], axis=1)
-        return documents, pieces
+            # Scan once without mapping the entire index into the trainer's resident set.
+            with open(f"{file}.index", "rb") as index:
+                previous = np.uint64(0)
+                begin = self.doc_offsets[file_index]
+                while (ends := np.fromfile(index, dtype=INDEX, count=INDEX_CHUNK)).size:
+                    lengths = np.diff(ends, prepend=previous)
+                    long = np.flatnonzero(lengths > seq_len).astype(np.int64, copy=False)
+                    if long.size:
+                        pieces = lengths[long].view(np.int64)
+                        pieces -= 1
+                        pieces //= seq_len
+                        long += begin
+                        documents.extend(memoryview(long).cast("B"))
+                        counts.extend(memoryview(pieces).cast("B"))
+                    previous = ends[-1]
+                    begin += len(ends)
+        return np.frombuffer(documents, dtype=np.int64), np.frombuffer(counts, dtype=np.int64)
 
 
 class Step(NamedTuple):
@@ -271,17 +280,26 @@ class TokenSampler:
         sources, and the further pieces of all sources before each one's (and in all, at the end). With ``cache_dir``,
         the table is kept there under a hash of ``seq_len`` and every index file's path, size and modification time:
         a later start (or rank) maps it instead of reading the indexes again, and changed folders get a new one."""
-        if cache_dir is not None:
-            cache = cache_dir / f"long-documents-{self.cache_key(range(len(self.sources)))}.npy"
-            if cache.exists():
-                table = np.load(cache, mmap_mode="r")
-                return table[0, :-1], table[1]
-        tables = [shards.long_documents(self.seq_len) for shards in self.sources]
-        documents = np.concatenate([start + docs for start, (docs, _) in zip(self.source_documents, tables)])
-        pieces_before = np.cumsum([0, *np.concatenate([pieces for _, pieces in tables])])
-        if cache_dir is not None:
-            save(cache, np.stack([np.r_[documents, 0], pieces_before]))
-        return documents, pieces_before
+        if cache_dir is None:
+            documents, pieces = self.shards.long_documents(self.seq_len)
+            pieces_before = np.empty(len(pieces) + 1, dtype=np.int64)
+            pieces_before[0] = 0
+            np.cumsum(pieces, out=pieces_before[1:])
+            return documents, pieces_before
+
+        cache = cache_dir / f"long-documents-{self.cache_key(range(len(self.sources)))}.npy"
+        if not cache.exists():
+            documents, pieces = self.shards.long_documents(self.seq_len)
+            # Fill one row at a time, releasing its input before touching the next row.
+            table = np.empty((2, len(documents) + 1), dtype=np.int64)
+            table[0, :-1] = documents
+            del documents
+            table[0, -1] = table[1, 0] = 0
+            np.cumsum(pieces, out=table[1, 1:])
+            del pieces
+            save(cache, table)
+        table = np.load(cache, mmap_mode="r")
+        return table[0, :-1], table[1]
 
     def cache_key(self, sources, *extra) -> str:
         """A hash of ``seq_len``, every index file's path, size and modification time of ``sources``, and ``extra``."""

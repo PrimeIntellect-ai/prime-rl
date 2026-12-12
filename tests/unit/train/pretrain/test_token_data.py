@@ -402,8 +402,9 @@ def test_eod_mask_loss(tmp_path):
     assert eos_inputs > 0 and word_to_eos > 0
 
 
-def test_long_documents_are_cached(tmp_path):
+def test_long_documents_are_cached(tmp_path, monkeypatch):
     """The table of long documents is cached and read back, and a changed folder gets a new one."""
+    monkeypatch.setattr(pretrain_data, "INDEX_CHUNK", 3)
     write_source(tmp_path / "a", LENGTHS)
     config = data_config(tmp_path, {"a": {}})
     for _ in range(2):
@@ -415,6 +416,12 @@ def test_long_documents_are_cached(tmp_path):
     write_source(tmp_path / "a", [40, *LENGTHS[1:], 3])
     changed = setup_token_dataset(config, cache_dir=tmp_path / "cache", dp_rank=0, dp_size=1).sampler
     assert changed.long_documents.tolist()[0] == 0
+
+    # Both the global document number and the piece count can exceed a byte.
+    write_shard(tmp_path / "wide" / "00.ds", consecutive_documents([1] * 300 + [16 * 512 + 1]))
+    documents, pieces = TokenShards([tmp_path / "wide"]).long_documents(16)
+    assert documents.tolist() == [300]
+    assert pieces.tolist() == [512]
 
 
 def test_fill_rows():
