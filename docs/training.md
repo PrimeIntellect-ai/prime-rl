@@ -208,7 +208,9 @@ Pulled from the console logs and mirrored to W&B.
 
 | Source | Metric | Reading |
 |---|---|---|
-| trainer | `time/wait_for_batch` | **high → orchestrator bottleneck** |
+| trainer | `time/wait_for_batch` | time until the orchestrator hands over the step, including any unfinished prefetch of an offered step |
+| trainer | `time/load_data` | seconds spent finishing the step's input preparation and checking the plans and failed fetches across ranks |
+| trainer | `time/wait_for_micro_batches` | seconds the training thread spends waiting for prepared inputs during forward and backward |
 | orchestrator | `time/wait_for_policy` | **high → trainer bottleneck** |
 | orchestrator | `staleness/token/mean`, `staleness/token/masked` | mean token staleness of the shipped batch, and the share of its tokens masked past `max_staleness` |
 | orchestrator | `staleness/rollout/{mean,max}` | rollout staleness (max token staleness) of the shipped batch |
@@ -217,7 +219,11 @@ Pulled from the console logs and mirrored to W&B.
 
 See [Async Training & Staleness](algorithms.md#async-training--staleness) for the token and rollout staleness definitions.
 
-The trainer warns when batch wait time exceeds active trainer time. Add inference nodes when this warning persists. The orchestrator warns when policy wait time exceeds active orchestrator time. Add trainer nodes when this warning persists. The orchestrator also warns when it discards more than half of an episode window. This warning reports stale, errored, and no-signal counts.
+The trainer warns when batch wait time exceeds active trainer time. Check the orchestrator's rollout throughput and the trainer's fetch times when this warning persists. Preparation of an offered batch can still be in progress when the trainer requests it. The orchestrator warns when policy wait time exceeds active orchestrator time. Add trainer nodes when this warning persists. The orchestrator also warns when it discards more than half of an episode window. This warning reports stale, errored, and no-signal counts.
+
+In RL, `trainer.data.num_workers` controls the threads that decode images and stage micro batches in pinned memory. The pool submits up to twice the worker count. Reduce the worker count if large images, router replay or sampler supports put pressure on host RAM. Setting it to zero runs preparation on the training thread.
+
+For a short run with `trainer.trace_path` enabled, compare the ranges `loader.wait_for_batch`, `loader.get_batch` and `loader.next_micro_batch` with the GPU activity on each rank. The `loader.get_batch` range ends before the cross-rank checks included in `time/load_data`. A host wait that overlaps active kernels may have little impact on step time.
 
 ## SFT Trainer
 
