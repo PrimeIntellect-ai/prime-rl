@@ -46,9 +46,9 @@ class Eval:
         fired, restored = self.runner.eval_source.trigger(0, completed=landed)
         del landed
         if config.resume:
+            owed = sum(self.runner.eval_sink.batch_size_for(name) for name in fired) - len(restored)
             get_logger().info(
-                f"Resuming from the trace stream: {len(restored)} episodes restored, "
-                f"{sum(request.rollouts or 0 for request in self.runner.eval_source.queue)} rollouts owed"
+                f"Resuming from the trace stream: {len(restored)} episodes restored, {owed} rollouts owed"
             )
 
         await self.runner.start()

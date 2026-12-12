@@ -206,11 +206,7 @@ class EvalRunner:
         now = time.perf_counter()
         for env_name in fired:
             self.eval_triggered_at[(env_name, step)] = now
-        total_rollouts = sum(
-            request.rollouts or 0
-            for request in self.eval_source.queue
-            if request.step == step and request.env_name in fired
-        )
+        total_rollouts = sum(self.eval_sink.batch_size_for(name) for name in fired)
         restored_part = f", {len(restored)} restored" if restored else ""
         get_logger().info(
             f"Starting evals in {', '.join(fired)} at step {step} ({total_rollouts} total rollouts{restored_part})"

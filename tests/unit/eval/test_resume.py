@@ -69,6 +69,11 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
     assert [missing for _, _, missing in plan] == expected_missing
     assert all(len(kept) + missing == rollouts for _, kept, missing in plan)
 
+    source = EvalSource([_env("math", hashes, group_size=rollouts)])
+    _, restored = source.trigger(0, completed=episodes)
+    assert [episode.id for episode in restored] == [episode_id for group in expected_kept for episode_id in group]
+    assert [request.rollouts for request in iter(source.next_task, None)] == [n for n in expected_missing if n]
+
 
 def test_trigger_queues_only_owed_rollouts() -> None:
     source = EvalSource([_env("math", ["m0", "m1", "m1"], group_size=2), _env("code", ["m1"])])
@@ -77,7 +82,9 @@ def test_trigger_queues_only_owed_rollouts() -> None:
     fired, restored = source.trigger(0, completed=episodes)
 
     assert fired == ["math", "code"]
-    requests = list(source.queue)
+    assert len(source) == 3
+    requests = list(iter(source.next_task, None))
+    assert not source
     assert [(request.env_name, request.task.key, request.rollouts) for request in requests] == [
         ("code", "m1", 1),
         ("math", "m1", 1),
@@ -91,9 +98,33 @@ def test_trigger_queues_only_owed_rollouts() -> None:
     assert all(str(uuid.UUID(request.group_id)) == request.group_id for request in requests)
 
     # Saved episodes affect only this epoch; later triggers plan every rollout again.
-    source.queue.clear()
     assert source.trigger(1) == (["math", "code"], [])
-    assert [request.rollouts for request in source.queue] == [2, 1, 2, 2]
+    assert [request.rollouts for request in iter(source.next_task, None)] == [2, 1, 2, 2]
+
+
+def test_cancel_partial_epoch_keeps_other_steps_and_counts_only_missing_rollouts() -> None:
+    math = _env("math", ["m0", "m1", "m2"], group_size=3)
+    code = _env("code", ["c0", "c1"], group_size=2)
+    # A fresh source never needs to hash its tasks to match saved episodes.
+    for task in code.examples:
+        del task.hash
+    source = EvalSource([math, code])
+    episodes = [vf.WireEpisode.model_validate(_record("math", key)) for key in ["m0", "m0", "m1"]]
+    source.trigger(1, completed=episodes)
+    source.trigger(2)
+    assert len(source) == 10
+    assert source.next_task().rollouts == 1
+    assert source.next_task().task.key == "c0"
+    assert source.cancel_step(1) == {"math": 5, "code": 2}
+    assert len(source) == 5
+    assert [(r.step, r.task.key) for r in iter(source.next_task, None)] == [
+        (2, "m0"),
+        (2, "c0"),
+        (2, "m1"),
+        (2, "c1"),
+        (2, "m2"),
+    ]
+    assert not source
 
 
 @pytest.mark.parametrize("skip_checks", [False, True])
@@ -122,7 +153,7 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks) -> None:
     source = EvalSource([_env("math", ["m0", "m1", "m2"], group_size=2)])
     _, kept = source.trigger(0, completed=landed)
     assert [episode.id for episode in kept] == ["m0", "m1", "m2"]
-    assert [request.rollouts for request in source.queue] == [1, 1, 1]
+    assert [request.rollouts for request in iter(source.next_task, None)] == [1, 1, 1]
     assert [path.name for path in resume.archives(tmp_path)] == ["file.attempt_1", "file.attempt_2"]
 
 
@@ -149,7 +180,7 @@ def test_resume_validates_saved_episodes(tmp_path, ok, traces, valid) -> None:
     _, restored = source.trigger(0, completed=landed)
 
     assert [episode.id for episode in restored] == (["saved"] if ok else [])
-    assert [request.rollouts for request in source.queue] == [1 if ok else 2]
+    assert [request.rollouts for request in iter(source.next_task, None)] == [1 if ok else 2]
 
 
 @pytest.mark.parametrize(

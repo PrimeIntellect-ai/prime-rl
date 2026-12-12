@@ -1071,20 +1071,18 @@ class Dispatcher:
         for group_id in group_ids:
             cancelled += await self.drop_group(group_id, reason="superseded")
 
-        for request in queued:
-            count = (
-                request.rollouts
-                if request.rollouts is not None
-                else self.eval_envs.get(request.env_name).config.group_size
-            )
+        # Unopened groups have no in-flight state. The eval sink only needs their total per env.
+        for env_name, count in queued.items():
+            if not count:
+                continue
             cancelled += count
-            self.metrics.record_cancellation(kind="eval", env_name=request.env_name, n=count)
+            self.metrics.record_cancellation(kind="eval", env_name=env_name, n=count)
             await self.emit(
                 GroupCancellation(
                     kind="eval",
-                    env_name=request.env_name,
+                    env_name=env_name,
                     group_id=str(uuid.uuid4()),
-                    step=request.step,
+                    step=step,
                     count=count,
                     reason="superseded",
                 )
