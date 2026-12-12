@@ -594,3 +594,25 @@ def test_step_reuses_connections_and_duplicate_bodies(monkeypatch):
     assert [row.input_ids[0] for row in data.micro_batches] == [*range(80), 0]
     server.http.shutdown()
     server.http.server_close()
+
+
+def test_fetch_retries_with_a_fresh_connection_after_idle_sockets_expire():
+    server = PayloadServer("127.0.0.1")
+    connections = payload._Connections(capacity=3)
+    try:
+        body = wire.SampleBody(bytes(4), b"\x01", b"\x01", bytes(4), bytes(4))
+        server.put("sample", msgspec.msgpack.encode(body))
+        # Leave a closed socket on each connection, as if the server timed out the whole pool.
+        host = payload.urlparse(server.url).netloc
+        connections.idle[host] = [payload.HTTPConnection(host) for _ in range(3)]
+        connections.opened = len(connections.idle[host])
+        for conn in connections.idle[host]:
+            conn.connect()
+            conn.sock.close()
+
+        assert payload._fetch(f"{server.url}/sample", connections=connections) == body
+        assert connections.opened == 3
+    finally:
+        connections.close()
+        server.http.shutdown()
+        server.http.server_close()

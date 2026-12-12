@@ -620,18 +620,17 @@ class _Connections:
         self.opened = 0
         self.lock = threading.Lock()
 
-    def read(self, url: str) -> bytes | None:
+    def read(self, url: str, *, fresh: bool = False) -> bytes | None:
         parsed = urlparse(url)
         host = parsed.netloc
         with self.lock:
-            if host in self.idle:
+            if not fresh and host in self.idle:
                 conn = self.idle[host].pop()
                 if not self.idle[host]:
                     del self.idle[host]
             else:
                 conn = HTTPConnection(host, timeout=60)
-                # The executor limits simultaneous readers. Evict an idle
-                # connection on a miss before adding another destination.
+                # The executor limits simultaneous readers. Make room for a new socket at capacity.
                 if self.opened >= self.capacity:
                     oldest = next(iter(self.idle))
                     self.idle[oldest].pop().close()
@@ -670,7 +669,8 @@ def _fetch(url: str, attempts: int = 3, *, connections: _Connections | None = No
     for attempt in range(attempts):
         try:
             if connections is not None and url.startswith("http://"):
-                body = connections.read(url)
+                # A server timeout can expire every idle socket for this host at once.
+                body = connections.read(url, fresh=attempt > 0)
                 return _decoder.decode(body) if body is not None else None
             with _opener.open(url, timeout=60) as response:
                 return _decoder.decode(response.read())
