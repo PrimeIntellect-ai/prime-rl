@@ -43,6 +43,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_key,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
@@ -513,6 +514,12 @@ class RLConfig(EntrypointConfig):
         """A multi-node run without inference nodes trains only: it starts no orchestrator."""
         return not (self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0)
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The config of the Mooncake master that the run starts, or None unless Mooncake KV offload is enabled."""
+        if self.inference is None:
+            return None
+        return mooncake_master_config(self.inference.kv_cache_offload_by_role)
+
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
         modelexpress = self.modelexpress_server_config()
@@ -522,6 +529,9 @@ class RLConfig(EntrypointConfig):
             return components
         components["orchestrator"] = self.orchestrator_config()
         components.update(self.engine_configs())
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -548,6 +558,8 @@ class RLConfig(EntrypointConfig):
             )
         placement["orchestrator"] = Placement()
         placement.update(engines)
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement()
         if self.router_config() is not None:
             placement["router"] = Placement()
         for name in self.env_worker_pool_configs():
@@ -882,20 +894,6 @@ class RLConfig(EntrypointConfig):
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_mooncake_offload_requires_slurm(self):
-        if (
-            self.slurm is None
-            and self.inference is not None
-            and self.inference.kv_cache_offload is not None
-            and self.inference.kv_cache_offload.type == "mooncake"
-        ):
-            raise ValueError(
-                "Mooncake KV offload requires SLURM — the per-node store is launched by the sbatch "
-                "template. Use inference.kv_cache_offload.type='native' for local runs."
             )
         return self
 
