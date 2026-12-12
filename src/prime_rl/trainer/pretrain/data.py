@@ -32,14 +32,18 @@ INDEX = np.dtype("<u8")
 OPEN_FILES: OrderedDict[str, np.ndarray] = OrderedDict()
 
 
+def _open_file_limit() -> int:
+    soft_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    return min(MAX_OPEN_FILES, max(64, soft_limit - 1024))
+
+
 def memmap(path: str, dtype: np.dtype) -> np.ndarray:
     if path in OPEN_FILES:
         OPEN_FILES.move_to_end(path)
     else:
         # A plain array over the map: indexing it costs a fraction of indexing an np.memmap.
         OPEN_FILES[path] = np.memmap(path, dtype=dtype, mode="r").view(np.ndarray)
-        soft_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-        if len(OPEN_FILES) > min(MAX_OPEN_FILES, max(64, soft_limit - 1024)):
+        if len(OPEN_FILES) > _open_file_limit():
             OPEN_FILES.popitem(last=False)
     return OPEN_FILES[path]
 
@@ -345,7 +349,9 @@ class TokenSampler:
     def document_bounds(self, files: np.ndarray, local: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Each document's start and end in its file, in draw order."""
         # For sparse reads, a sort and several numpy operations per file cost more than scalar lookups.
-        if len(files) < 64 * len(self.shards.files):
+        # A local dictionary keeps mappings alive even after eviction. Group larger reads by file instead.
+        nfiles = len(self.shards.files)
+        if len(files) < 64 * nfiles and min(len(files), nfiles) <= _open_file_limit():
             file_ids, docs = files.tolist(), local.tolist()
             indexes = {file: self.shards.index(file) for file in set(file_ids)}
             ends = np.array([indexes[file][doc] for file, doc in zip(file_ids, docs)], dtype=np.int64)
