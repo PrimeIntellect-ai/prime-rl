@@ -13,6 +13,7 @@ from typing import BinaryIO, overload
 import msgspec
 import verifiers.v1 as vf
 
+MIN_COMPACTION_BYTES = 64 << 20
 MAX_RESIDENT_TASKS = 4096
 MAX_RESIDENT_BYTES = 16 << 20
 """Budget for encoded rows, shared across all eval sources being loaded."""
@@ -109,6 +110,46 @@ class EvalTasks(Sequence[vf.Task]):
             self._rows = selected
             self.order = range(len(self._rows))
             self.offsets = array("Q", accumulate(map(len, self._rows), initial=0))
+        elif (
+            self.file is not None
+            and self.spooled_bytes >= MIN_COMPACTION_BYTES
+            and 4 * len(self) <= len(self.offsets) - 1
+            and 3 * sum(self._stored_size(row) for row in self.order) <= self.spooled_bytes
+        ):
+            # Accept some variation in row length, but copy at most a third of the file.
+            self._compact_file()
+
+    def _compact_file(self) -> None:
+        """Pack a small subset at the front of its existing file.
+        Copy in physical order so writes never overwrite unread rows."""
+        assert self.file is not None and isinstance(self.order, array)
+        selected = bytearray(len(self.offsets) - 1)
+        for row in self.order:
+            selected[row] = 1
+        fd = self.file.fileno()
+        self.file.seek(0)
+        offsets = array("Q", [0])
+        row = selected.find(1)
+        while row >= 0:
+            start, end = self.offsets[row], self.offsets[row + 1]
+            if start == offsets[-1]:
+                self.file.seek(end)
+            else:
+                # An individual row may be much bigger than the memory budget.
+                for pos in range(start, end, 1 << 20):
+                    size = min(1 << 20, end - pos)
+                    data = os.pread(fd, size, pos)
+                    if len(data) != size:
+                        raise OSError("Short read from eval task file")
+                    self.file.write(data)
+            self.offsets[row] = len(offsets) - 1
+            offsets.append(offsets[-1] + end - start)
+            row = selected.find(1, row + 1)
+        self.file.truncate(offsets[-1])
+        self.file.flush()
+        for i, old in enumerate(self.order):
+            self.order[i] = self.offsets[old]
+        self.offsets = offsets
 
     @property
     def scratch_bytes(self) -> int:

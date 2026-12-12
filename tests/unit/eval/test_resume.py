@@ -329,7 +329,7 @@ def test_large_selection_matches_verifiers_on_every_epoch(monkeypatch, shuffle, 
 
 
 @pytest.mark.parametrize("eager", [True, False])
-def test_shuffled_slice_clones_only_selected_eager_tasks(tmp_path, eager):
+def test_shuffled_slice_preserves_order_and_releases_unselected_rows(tmp_path, monkeypatch, eager):
     prompt = tmp_path / "system.txt"
     prompt.write_text("Use the original index.")
     loads, clones = [], []
@@ -350,9 +350,14 @@ def test_shuffled_slice_clones_only_selected_eager_tasks(tmp_path, eager):
     expected = [task.data for task in problems.select(select)]
     loads.clear()
     clones.clear()
+    monkeypatch.setattr(eval_tasks, "MIN_COMPACTION_BYTES", 1)
+    monkeypatch.setattr(eval_tasks, "MAX_RESIDENT_BYTES", 4096)
     selected = eval_tasks.load_eval_tasks(problems, select, "problems")
     try:
-        assert [task.data for task in selected] == expected
+        retained = sum(len(msgspec.msgpack.encode(task.model_dump(mode="json"))) for task in expected)
+        assert selected.scratch_bytes == retained
+        assert (selected.spooled_bytes == retained) is eager
+        assert [selected[i].data for i in reversed(range(len(selected)))] == expected[::-1]
     finally:
         selected.close()
     assert loads == [1]
