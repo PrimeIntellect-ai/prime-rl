@@ -2433,6 +2433,8 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
     assert keys == list(components)
     # The externally served source gets no pool.
     assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert components["envs/eval/harbor"]["eval_only"]
+    assert not components["envs/train/harbor"]["eval_only"]
     assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
