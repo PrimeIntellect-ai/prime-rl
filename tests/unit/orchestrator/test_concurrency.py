@@ -429,3 +429,38 @@ def test_rollouts_that_never_ship_do_not_feed_the_trainer():
     shipped = lambda: setattr(capacity, "rollouts_shipped", (ctl.finished or 0) // 2)
     run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=shipped)
     assert min(pool.limits) >= 100
+
+
+def bounded_controller(min_inflight: int, max_inflight: int, start: int) -> tuple[ConcurrencyController, Pool]:
+    ctl = ConcurrencyController(
+        ConcurrencyConfig(initial_inflight=start, min_inflight=min_inflight, max_inflight=max_inflight),
+        fallback_cost=1,
+    )
+    pool = Pool(start)
+    ctl.bind(
+        set_limit=pool.limits.append,
+        get_inflight=lambda: pool.inflight,
+        on_overload=pool.cancelled.append,
+        get_train_finished=lambda: pool.finished,
+        trainer=None,
+    )
+    return ctl, pool
+
+
+def test_steps_down_into_the_floor_turn_around_and_step_up():
+    # The fast climb ended at the floor and handed over stepping down (as after a startup queue trim); throughput
+    # grows in proportion to the pool, so the steps must leave the floor rather than re-judge it against itself
+    ctl, pool = bounded_controller(min_inflight=100, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.restart_steps(direction=-1)
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600)
+    assert ctl.max_inflight > 100 and all(limit >= 100 for limit in pool.limits)
+
+
+def test_steps_up_into_the_ceiling_turn_around_and_step_down():
+    # At the ceiling with the knee well below it: the steps must come down rather than re-judge the ceiling
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=200, start=200)
+    ctl.climbing = False
+    ctl.restart_steps(direction=1)
+    run(ctl, pool, lambda inflight: 10 * min(inflight, 50), polls=600)
+    assert ctl.max_inflight < 200
