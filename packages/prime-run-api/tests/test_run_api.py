@@ -167,3 +167,25 @@ async def test_reporter_cannot_confirm_upload_or_control_lifecycle(state):
         store.rows = {25: READY}
         await supervisor.reconcile("running", True)
         assert state.data["checkpoints"] == [READY]
+
+
+async def test_model_download_reaches_stream_before_trainer_start(state):
+    import hmac
+
+    api = create_app(Supervisor(state, Store(), {}), TOKEN)
+    reporter = {"X-Prime-Admin-Token": hmac.digest(TOKEN.encode(), b"progress", "sha256").hex()}
+    event = {
+        "component": "downloader",
+        "stage": "model_download",
+        "timestamp": time.time(),
+        "current": 650,
+        "total": 1000,
+        "rate": 30,
+    }
+    stream = state.events(state.revision)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        response = await client.post("/v1/progress", headers=reporter, json=event)
+        assert response.status_code == 204
+        frame = await asyncio.wait_for(anext(stream), 1)
+    assert json.loads(frame.split(b"data: ")[1])["activity"] == {"downloader:model_download:": event}
+    await stream.aclose()

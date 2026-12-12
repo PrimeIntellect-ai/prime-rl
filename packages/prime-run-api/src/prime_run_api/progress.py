@@ -10,7 +10,7 @@ MAX_TOPICS = 64
 
 class Progress(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
-    component: Literal["trainer", "orchestrator", "uploader"]
+    component: Literal["trainer", "orchestrator", "uploader", "downloader"]
     stage: str = Field(pattern=r"^[a-z][a-z_]{0,47}$")
     timestamp: float
     current: int | None = Field(None, ge=0, le=2**63 - 1)

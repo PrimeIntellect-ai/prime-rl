@@ -86,6 +86,7 @@ class SyncProgressReporter:
         self.enabled = enabled
         self.started_at = time.monotonic()
         self.last_written = 0.0
+        self.last_sent = 0.0
         self.bytes_transferred = 0
 
     def update(self, bytes_transferred: int, *, force: bool = False) -> None:
@@ -95,11 +96,23 @@ class SyncProgressReporter:
             self.bytes_transferred, min(bytes_transferred, self.bytes_total or bytes_transferred)
         )
         now = time.monotonic()
+        if not force and now - self.last_written < PROGRESS_WRITE_INTERVAL_SECONDS and now - self.last_sent < 1:
+            return
+        elapsed = now - self.started_at
+        rate = int(self.bytes_transferred / elapsed) if elapsed > 0 and self.bytes_transferred > 0 else 0
+        if force or now - self.last_sent >= 1:
+            self.last_sent = now
+            report_progress(
+                "uploading" if self.direction == "upload" else "checkpoint_download",
+                component="uploader" if self.direction == "upload" else "trainer",
+                step=self.step,
+                current=self.bytes_transferred,
+                total=self.bytes_total,
+                rate=rate,
+            )
         if not force and now - self.last_written < PROGRESS_WRITE_INTERVAL_SECONDS:
             return
         self.last_written = now
-        elapsed = now - self.started_at
-        rate = int(self.bytes_transferred / elapsed) if elapsed > 0 and self.bytes_transferred > 0 else 0
         remaining = max(0, self.bytes_total - self.bytes_transferred)
         eta = int(remaining / rate) if rate > 0 and self.bytes_total > 0 else None
         payload = {
@@ -111,15 +124,6 @@ class SyncProgressReporter:
             "eta_seconds": eta,
             "updated_at": time.time(),
         }
-        if self.direction == "upload":
-            report_progress(
-                "uploading",
-                component="uploader",
-                step=self.step,
-                current=self.bytes_transferred,
-                total=self.bytes_total,
-                rate=rate,
-            )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         partial = self.path.with_suffix(".json.tmp")
         partial.write_text(json.dumps(payload))
@@ -225,6 +229,7 @@ class CheckpointSync:
             asyncio.run(self._get(objects[self.node_rank :: self.num_nodes], reporter=reporter))
         finally:
             reporter.clear()
+        report_progress("checkpoint_downloaded", step=step)
         self.logger.info(f"Pulled step {step} from the remote in {time.perf_counter() - start_time:.1f}s")
         return f"pulled {step}"
 
