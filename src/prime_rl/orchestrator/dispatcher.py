@@ -2,9 +2,8 @@
 
 - Capacity (``max_inflight``) is shared across train + eval. One permit is
   one episode: one ``run`` request against an env worker pool. The cap is dynamic —
-  the concurrency controller moves it via ``set_limit``; refills are
-  burst-capped so a raised (or drained) cap never lands all its prefills at
-  once.
+  the concurrency controller moves it via ``set_limit``. Training smooths
+  refills across several windows. A dedicated eval fills its cap immediately.
 - Optional rate limiting via ``AsyncLimiter(dispatch_per_minute, 60)``, one token per episode.
 - A finished train rollout of a complete group keeps its permit until the
   trainer takes it, past a buffer of ``BUFFERED_BATCHES`` batches
@@ -218,7 +217,7 @@ class Dispatcher:
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
-        # Admission smoothing: the pool may only GROW by ``burst_cap`` per
+        # Training admission smoothing: the pool may only GROW by ``burst_cap`` per
         # window. Replacing a completed episode is always free (each natural
         # completion refunds one admission); only net expansion is metered.
         # This keeps a raised cap or post-drain refill from landing a wall of
@@ -356,6 +355,9 @@ class Dispatcher:
 
     def admission_budget(self) -> int:
         """Admissions still allowed in the current burst window."""
+        if self.train_envs is None:
+            # A finite eval can finish before a training ramp reaches its cap.
+            return self.available_permits
         now = time.monotonic()
         if now - self.admission_window_start >= self.admission_window_s:
             self.admission_window_start = now
@@ -417,7 +419,7 @@ class Dispatcher:
                 done, _pending = await asyncio.wait(
                     list(self.inflight.keys()),
                     return_when=asyncio.FIRST_COMPLETED,
-                    timeout=0.5,  # wake periodically to re-check fill (mode flips)
+                    timeout=0.1 if self.rate_limiter is not None and self.train_envs is None else 0.5,
                 )
                 for task in done:
                     await self.handle_completed_request(task)
@@ -525,10 +527,14 @@ class Dispatcher:
         gate (evals are version-pinned measurements); only train scheduling
         respects it. When ``PREFER_EVAL``'s source exhausts we flip back to
         ``PREFER_TRAIN`` so the eval tail drains alongside fresh train."""
-        while True:
+        admitted = 0
+        while not self.stopped.is_set():
             if self.policy_update_pending:
                 return
             if self.available_permits <= 0 or self.admission_budget() <= 0:
+                return
+            # Leave the scheduling lock available for checkpoint changes while throttled.
+            if self.train_envs is None and self.rate_limiter is not None and not self.rate_limiter.has_capacity():
                 return
 
             async with self.scheduling_lock:
@@ -553,6 +559,10 @@ class Dispatcher:
                     scheduled = await self.try_schedule("train")
                     if not scheduled:
                         return
+            admitted += 1
+            if self.train_envs is None and admitted % 32 == 0:
+                # Start the pending requests and give control updates a chance to run.
+                await asyncio.sleep(0)
 
     def switch_mode(self, new_mode: DispatcherMode, *, reason: str) -> None:
         if new_mode == self.mode:
