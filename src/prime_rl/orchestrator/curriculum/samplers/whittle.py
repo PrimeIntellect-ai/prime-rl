@@ -70,7 +70,14 @@ def _whittle_eff_rho(rho: float, l0: float, eps: float, delta: float) -> float:
     return max(rho, min(1.0, num / den))
 
 
-def _r_quad_pkpo(p: float, k: int, n_virt: float, w_pkpo: float) -> float:
+def _r_quad_pkpo(
+    p: float,
+    k: int,
+    n_virt: float,
+    w_pkpo: float,
+    *,
+    filter_constant_groups: bool = False,
+) -> float:
     """Expected quadratic improvement for a pass@K-weighted group of size k."""
     if k < 1 or w_pkpo <= 0.0 or p <= 1e-9 or p >= 1.0 - 1e-9:
         return 0.0
@@ -82,7 +89,10 @@ def _r_quad_pkpo(p: float, k: int, n_virt: float, w_pkpo: float) -> float:
     a = v * (_NU + (1.0 - 2.0 * p) ** 2)
     c = v * (_NU + 2.0 * v)
     dk = g + a / k + c / (k * eff_denom)
-    return float((w_pkpo * w_pkpo) * (g * g) / dk)
+    val = float((w_pkpo * w_pkpo) * (g * g) / dk)
+    if filter_constant_groups:
+        val *= max(0.0, 1.0 - (1.0 - p) ** k - p**k)
+    return val
 
 
 class WhittleSampler(TaskSampler):
@@ -310,9 +320,10 @@ class WhittleSampler(TaskSampler):
             w_alloc = r_i * (target_k * ((1.0 - mu1) ** (target_k - 1)) + pass1_mix)
             jit = float(jitters[idx])
             n_virt = n_hat if self.config.override_advantages else 0.0
+            filter_const = not self.config.override_advantages
             r_vals = [0.0] * (k_max + 1)
             for k in range(1, k_max + 1):
-                r_vals[k] = _r_quad_pkpo(mu1, k, n_virt, w_alloc) * jit
+                r_vals[k] = _r_quad_pkpo(mu1, k, n_virt, w_alloc, filter_constant_groups=filter_const) * jit
             r_tables.append(r_vals)
 
         alloc: dict[int, int] = {}
