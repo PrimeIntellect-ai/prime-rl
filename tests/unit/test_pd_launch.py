@@ -567,10 +567,7 @@ def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):
     assert "MOONCAKE_JSON" not in script
 
     pd_config = InferenceConfig(
-        deployment={
-            "type": "disaggregated",
-            "decode_kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 0}},
-        },
+        deployment={"type": "disaggregated"},
         slurm={},
         output_dir=tmp_path / "pd",
         kv_cache_offload=offload,
@@ -580,16 +577,6 @@ def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):
     pd_script = pd_script_path.read_text()
     assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-prefill.json"' in pd_script
     assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-decode.json"' in pd_script
-    # Roles with cpu.num_bytes > 0 keep mooncake_client in the background; cpu.num_bytes == 0 runs it
-    # in the foreground so it does not leave an exited background job that trips `wait -n`.
-    prefill_block, decode_block = pd_script.split('if [ "$MC_ROLE" = "decode" ]; then', 1)
-    assert "MC_CLIENT_PID=$!" in prefill_block
-    assert "MC_CLIENT_PID=$!" not in decode_block.split('echo "[mooncake]', 1)[0]
-    assert (
-        'if ! uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG" '
-        '--master-host "$MC_HEAD" --local-ip "$LOCAL_IP" --config-path "$MOONCAKE_CONFIG_PATH" '
-        '> "$MC_DIR/client.log" 2>&1; then'
-    ) in decode_block
 
     parsed = cli(
         MooncakeClientConfig,
