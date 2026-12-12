@@ -6,6 +6,7 @@ import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 from types import SimpleNamespace
 
 import msgspec
@@ -375,6 +376,30 @@ def test_fetches_bypass_http_proxies(monkeypatch):
             assert payload._fetch(f"{server.url}/a", connections=connections) == body
             assert list(cache.values()) == [second, connection]
             assert connection.sock is sock
+
+
+def test_failed_sample_waits_for_inflight_fetch_before_closing(monkeypatch):
+    started, closed = Event(), Event()
+    closed_during_fetch = []
+
+    def fetch(url, *, connections):
+        if url.endswith("/slow"):
+            connections[0] = {"store": SimpleNamespace(close=closed.set)}
+            started.set()
+            closed_during_fetch.append(closed.wait(0.1))
+        return object()
+
+    def fail_build(*args):
+        assert started.wait(5)
+        raise ValueError("invalid sample")
+
+    monkeypatch.setattr(payload, "_fetch", fetch)
+    monkeypatch.setattr(payload, "build_sample", fail_build)
+    refs = [SimpleNamespace(url="http://store", id=name, images=None) for name in ("bad", "slow")]
+    with ThreadPoolExecutor(2) as pool, pytest.raises(ValueError, match="invalid sample"):
+        materialize_micro_batches([SimpleNamespace(samples=refs)], pool)
+    assert closed_during_fetch == [False]
+    assert closed.is_set()
 
 
 def test_short_routing_rows_fail_the_alignment_check():

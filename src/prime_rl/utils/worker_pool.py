@@ -1,6 +1,6 @@
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Generator, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -15,9 +15,14 @@ def drain(items: list[T]) -> Iterator[T]:
 
 
 def bounded_map(
-    executor: ThreadPoolExecutor, map_fn: Callable[[T], R], items: Iterable[T], max_in_flight: int
-) -> Iterator[R]:
-    """Ordered executor map with backpressure on submitted tasks and their results."""
+    executor: ThreadPoolExecutor,
+    map_fn: Callable[[T], R],
+    items: Iterable[T],
+    max_in_flight: int,
+    *,
+    wait_on_close: bool = False,
+) -> Generator[R, None, None]:
+    """Ordered executor map with backpressure. Wait on close when tasks borrow caller-owned resources."""
     pending: deque[Future[R]] = deque()
     try:
         for item in items:
@@ -27,8 +32,9 @@ def bounded_map(
         while pending:
             yield pending.popleft().result()
     finally:
-        for future in pending:
-            future.cancel()
+        running = [future for future in pending if not future.cancel()]
+        if wait_on_close and running:
+            wait(running)
 
 
 class WorkerPool:

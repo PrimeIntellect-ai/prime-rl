@@ -42,8 +42,9 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPConnection
@@ -913,12 +914,12 @@ class Materialized[T]:
 
 def _fetch_samples(
     plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, remaining: Counter[str]
-) -> Iterator[list[TrainingSample | None]]:
+) -> Generator[list[TrainingSample | None], None, None]:
     """Build in plan order while later fetches run. Only repeated references need to keep their bodies."""
     # Counter preserves first-use order. A repeated URL (e.g. a dummy batch) consumes no further fetch.
     connections: dict[int, dict[str, HTTPConnection]] = {}
     fetch = partial(_fetch, connections=connections)
-    bodies = bounded_map(pool, fetch, remaining, 2 * PAYLOAD_WORKERS)
+    bodies = bounded_map(pool, fetch, remaining, 2 * PAYLOAD_WORKERS, wait_on_close=True)
     reused: dict[str, SampleBody | None] = {}
     try:
         for plan in plans:
@@ -933,8 +934,10 @@ def _fetch_samples(
                 del body
             yield samples
     finally:
-        for cache in list(connections.values()):
-            for connection in list(cache.values()):
+        # A failed build can leave other threads using or replacing their cached connections.
+        bodies.close()
+        for cache in connections.values():
+            for connection in cache.values():
                 connection.close()
 
 
@@ -949,8 +952,17 @@ def map_micro_batches[T](
     that could not be fetched: every data rank must reach the step's next collective.
     Convert each batch as soon as it is packed so only the converted form needs to stay resident."""
     remaining = Counter(sample_url(ref) for plan in plans for ref in plan.samples)
-    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=sorted(remaining))
-    batches = _fetch_samples(plans, pool, remaining)
+    with closing(_fetch_samples(plans, pool, remaining)) as batches:
+        return _pack_micro_batches(plans, batches, convert, sorted(remaining))
+
+
+def _pack_micro_batches[T](
+    plans: list[MicroBatchPlan],
+    batches: Iterator[list[TrainingSample | None]],
+    convert: Callable[[MicroBatch], T],
+    urls: list[str],
+) -> Materialized[T]:
+    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
     donors = []
     if any(ref.images for plan in plans for ref in plan.samples):
         # A missing image can borrow from a later micro batch on this rank.
