@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
@@ -19,6 +20,7 @@ from prime_rl.orchestrator.concurrency import (
     Window,
 )
 from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.live import context
 from prime_rl.orchestrator.trainer_capacity import TrainerCapacity
 from prime_rl.orchestrator.types import LiveTrace, Policy
@@ -155,6 +157,45 @@ def test_climb_grows_per_turnover_tapered_by_the_queue(inflight, waiting, cap):
     turnover(ctl, pool)
     ctl.observe([engine(waiting=waiting)])
     assert ctl.cap == pytest.approx(cap, rel=0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_metrics_recovery_does_not_replay_unmeasured_turnovers(malformed):
+    ctl, pool = controller()
+    counts = iter([100, None, None, None, None, None, 400])
+
+    def respond(request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        count = next(counts)
+        if count is None:
+            if malformed:
+                return httpx.Response(200, text="vllm:generation_tokens_total invalid\n")
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            text=f"# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total {count}\n",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://localhost") as client:
+        collector = InferenceMetricsCollector([client], on_load=ctl.observe, log_metrics=False)
+        await collector.collect_and_log()
+        for i in range(6):
+            turnover(ctl, pool)
+            ctl.record_call(1000, 1)
+            pool.finished += 100
+            if malformed and i < 5:
+                with pytest.raises(ValueError):
+                    await collector.collect_and_log()
+            else:
+                await collector.collect_and_log()
+
+    assert ctl.cap == pytest.approx(100 * GROWTH_MAX)
+    assert len(ctl.polls) == 2
+    assert ctl.call_turnover == pytest.approx(1 / pool.inflight)
+    assert ctl.window.throughput == pytest.approx(300 / (6 * POLL_SECONDS))
+    assert ctl.window.rollouts == 600
 
 
 def test_turnovers_without_a_measurement_do_not_grow_the_cap():

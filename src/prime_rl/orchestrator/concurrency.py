@@ -459,11 +459,16 @@ class ConcurrencyController(Reconfigurable):
     def observe(self, samples: list[EngineLoadSample]) -> None:
         """Per-poll engine load push from the metrics collector: measure, then trim or climb."""
         now = time.monotonic()
+        if not samples:
+            # Discard growth, but keep the time and rollout baselines aligned with the last engine counters.
+            self.pending_turnover = 0.0
+            self.projection.poll(self.engine_max_len)
+            return
         seconds = now - self.last_poll_time if self.last_poll_time is not None else 0.0
         self.last_poll_time = now
         finished, previous = self.get_train_finished(), self.finished
         self.finished = finished
-        if self.paused or not samples:
+        if self.paused:
             # Growth needs a measurement: turnovers that pass without one would land on the next poll in one jump
             self.pending_turnover = 0.0
             return
