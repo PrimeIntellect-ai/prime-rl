@@ -10,7 +10,7 @@ from prime_rl.configs.blocks.client import ClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import RunConfig
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_config, env_worker_pool_key
+from prime_rl.configs.components.env_worker_pool import ElasticPoolConfig, env_worker_pool_config, env_worker_pool_key
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 
@@ -101,11 +101,25 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     def components(self) -> dict[str, ComponentConfig]:
         """The env worker pool of every source without ``serve.address``, keyed ``envs/eval/<source name>``. The
         eval itself runs in the entrypoint process."""
-        return {
-            env_worker_pool_key("eval", source.resolved_name): env_worker_pool_config(source, self.log, self.run_dir)
-            for source in self.source
-            if source.serve.address is None
-        }
+        components = {}
+        for source in self.source:
+            if source.serve.address is not None:
+                continue
+            component = env_worker_pool_config(source, self.log, self.run_dir)
+            pool = component.serve.pool
+            # Only this one epoch feeds the pool. A manual target can exceed
+            # the configured ceiling, but never the number of selected rollouts.
+            limits = []
+            if source.select.limit is not None:
+                # Growth happens after forwarding a request. Growing on the
+                # very last rollout leaves no work for the new worker.
+                limits.append(max(0, source.select.limit * source.group_size - 1))
+            if self.control is None and self.concurrency.max_inflight is not None:
+                limits.append(self.concurrency.max_inflight)
+            if isinstance(pool, ElasticPoolConfig) and limits and not pool.should_grow(1, min(limits)):
+                pool.max_workers = 1
+            components[env_worker_pool_key("eval", source.resolved_name)] = component
+        return components
 
     def placement(self) -> dict[str, Placement]:
         return {name: Placement() for name in self.components()}

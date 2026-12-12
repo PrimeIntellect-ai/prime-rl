@@ -178,6 +178,7 @@ def run_pool(config: EnvWorkerPoolConfig):
         # the broker and every env worker.
         run_env_worker_pool(
             pool=config.serve.pool,
+            eval_only=config.eval_only,
             address=bind_address(config) or "tcp://127.0.0.1:0",
             address_queue=addresses,
             worker_setup=partial(
