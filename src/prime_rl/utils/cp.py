@@ -66,6 +66,13 @@ def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int
         The shard of the tensor for the current rank.
     """
 
+    # The model needs a non-view so the first decoder layer and subsequent
+    # layers share the same compilation guards.
+    return slice_for_cp(t, cp_rank, cp_world_size, seq_dim).clone()
+
+
+def slice_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1) -> torch.Tensor:
+    """A host view for transfers that already produce a fresh tensor on the GPU."""
     if seq_dim == 1 and t.shape[0] != 1:
         raise ValueError(f"For CP, tensor must have batch dimension 1, got shape={tuple(t.shape)}")
     if t.shape[seq_dim] % cp_world_size != 0:
@@ -75,12 +82,8 @@ def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int
             "uneven shards deadlock CP collectives (e.g. ulysses all-to-all)"
         )
 
-    chunked_t = torch.chunk(t, cp_world_size, dim=seq_dim)
-
-    # Clone: a slice is a view, and torch.compile compiles a layer that receives a view separately from one
-    # that receives a non-view. Later decoder layers receive non-views, so returning a view would compile the
-    # first layer twice.
-    return chunked_t[cp_rank].clone()
+    width = t.shape[seq_dim] // cp_world_size
+    return t.narrow(seq_dim, cp_rank * width, width)
 
 
 def shard_position_ids_for_cp(position_ids: torch.Tensor, cp_rank: int, cp_world_size: int) -> torch.Tensor:

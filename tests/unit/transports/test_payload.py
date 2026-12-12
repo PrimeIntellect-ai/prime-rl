@@ -18,7 +18,7 @@ from verifiers.v1.types import SamplerSupport, TurnTokens
 from prime_rl.env.heads import episode_head
 from prime_rl.orchestrator.train_sink import queued_samples
 from prime_rl.trainer.rl import planner
-from prime_rl.trainer.rl.data import DataLoader
+from prime_rl.trainer.rl.data import DataLoader, stage_micro_batch
 from prime_rl.transports import payload
 from prime_rl.transports.batch import materialize
 from prime_rl.transports.batch import types as wire
@@ -273,6 +273,12 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
         if row_replayed
     }
     assert replayed_rows == {(5,), (6, 8), (9,)}
+
+    positions = tensor["position_ids"]
+    staged, names, env_ids = stage_micro_batch(tensor, cp_rank=1, cp_size=2, router_replay=False, pin_device=None)
+    assert staged["position_ids"].equal(positions[:, 8:])
+    assert staged["input_ids"].shape == (1, 16) and staged["temperatures"].shape == (1, 8)
+    assert names == ["env"] and env_ids.tolist() == [0] * 16
 
 
 def test_unfetchable_micro_batches_are_reported():

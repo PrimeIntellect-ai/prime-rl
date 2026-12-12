@@ -28,6 +28,7 @@ from prime_rl.transports.payload import (
     materialize_micro_batches,
     require_rollout_store,
 )
+from prime_rl.utils.cp import slice_for_cp, validate_cp_seq_lens
 from prime_rl.utils.logger import format_time, get_logger
 
 
@@ -225,6 +226,40 @@ def prepare_micro_batch(
         micro_batch["mm_kwargs"] = materialize_images(mm_refs)
         micro_batch["mm_refs"] = None
     return micro_batch
+
+
+def stage_micro_batch(
+    micro_batch: TensorMicroBatch, *, cp_rank: int, cp_size: int, router_replay: bool, pin_device: int | None
+) -> tuple[TensorMicroBatch, list[str], Tensor]:
+    """Prepare CPU inputs on a worker. Keep the full tokens for shifted labels and loss checks."""
+    names = sorted(set(micro_batch["env_names"]))
+    indices = {name: i for i, name in enumerate(names)}
+    env_ids = torch.from_numpy(
+        np.repeat(
+            np.array([indices[name] for name in micro_batch["env_names"]], dtype=np.int64),
+            micro_batch["sequence_lengths"],
+        )
+    )
+    if not router_replay:
+        micro_batch["routed_experts"] = None
+    if cp_size > 1:
+        validate_cp_seq_lens(micro_batch["seq_lens"], micro_batch["input_ids"].shape[-1])
+        micro_batch["temperatures"] = slice_for_cp(micro_batch["temperatures"], cp_rank, cp_size)
+        if micro_batch.get("mm_kwargs") is None:
+            # Packed vision models build positions before sharding internally.
+            micro_batch["position_ids"] = slice_for_cp(micro_batch["position_ids"], cp_rank, cp_size)
+            routing = micro_batch["routed_experts"]
+            if routing is not None:
+                micro_batch["routed_experts"] = slice_for_cp(routing, cp_rank, cp_size)
+    if pin_device is not None:
+        with torch.cuda.device(pin_device):
+            env_ids = env_ids.pin_memory()
+            for key, value in micro_batch.items():
+                if isinstance(value, Tensor) and key != "support_offsets":
+                    micro_batch[key] = value.pin_memory()
+            if micro_batch.get("mm_kwargs") is not None:
+                micro_batch["mm_kwargs"] = {k: v.pin_memory() for k, v in micro_batch["mm_kwargs"].items()}
+    return micro_batch, names, env_ids
 
 
 def drop_micro_batches(micro_batches: list[TensorMicroBatch], indices: list[int]) -> None:
