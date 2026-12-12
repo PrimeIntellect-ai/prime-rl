@@ -1,3 +1,4 @@
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -29,6 +30,20 @@ def bounded_map(
     finally:
         for future in pending:
             future.cancel()
+
+
+class DataWait:
+    """Wall time the caller spends getting batches, excluding time spent processing them."""
+
+    def __init__(self):
+        self.seconds = 0.0
+
+    def measure(self, batches: Iterable[T]) -> Iterator[T]:
+        start = time.perf_counter()
+        for batch in batches:
+            self.seconds += time.perf_counter() - start
+            yield batch
+            start = time.perf_counter()
 
 
 class WorkerPool:

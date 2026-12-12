@@ -13,7 +13,6 @@ from typing import NamedTuple
 
 from prime_rl.transports.weights import latest_finished_broadcast, prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.act_offloading import maybe_activation_offloading
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
@@ -34,6 +33,7 @@ from prime_rl.trainer.rl.data import (
     TensorMicroBatch,
     drop_micro_batches,
     prepare_micro_batch,
+    stage_micro_batch,
     raise_score_centering_data_errors,
     score_centering_data_errors,
     validate_score_centering_data,
@@ -102,7 +102,7 @@ from prime_rl.utils.config import cli
 from prime_rl.control.controller import Controller
 from prime_rl.control.server import ControlServer
 from prime_rl.utils.process import set_proc_title
-from prime_rl.utils.worker_pool import WorkerPool
+from prime_rl.utils.worker_pool import DataWait, WorkerPool, drain
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
@@ -111,6 +111,10 @@ from prime_rl.utils.pathing import (
     write_resolved_config,
 )
 from prime_rl.utils.utils import clean_exit
+
+
+def to_cuda(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    return None if tensor is None else tensor.to("cuda", non_blocking=True)
 
 
 def sparse_head_backward(micro_batch: TensorMicroBatch, cp_rank: int = 0, cp_size: int = 1) -> bool:
@@ -144,6 +148,7 @@ class ForwardBackwardResult(NamedTuple):
     num_tokens: int
     flops: float
     grad_scale: float
+    micro_batch_wait: float
 
 
 @clean_exit
@@ -279,10 +284,6 @@ def train(config: TrainerConfig):
         micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
             micro_batch, prep_cp_rank, parallel_dims.cp
         )
-        # Pinned here, on the worker thread, so the training loop copies the support to the GPU without blocking.
-        for key in ("support_ids", "support_logprobs", "support_replayed"):
-            if micro_batch[key] is not None:
-                micro_batch[key] = micro_batch[key].pin_memory()
         return micro_batch
 
     micro_batch_workers = WorkerPool(config.data.num_workers)
@@ -443,7 +444,8 @@ def train(config: TrainerConfig):
         rl_scale, ce_scale, ref_kl_scale = (scale / max_scale for scale in (rl_scale, ce_scale, ref_kl_scale))
         prepare_gradient_offload(gradient_manager, grad_scale, overlap_optimizer=overlap_optimizer)
 
-        logger.debug(f"Starting forward and backward pass (batch_size={len(micro_batches)})")
+        num_micro_batches = len(micro_batches)
+        logger.debug(f"Starting forward and backward pass (batch_size={num_micro_batches})")
         tensor_stats = TensorStats()  # Accumulates metrics across micro-batches and ranks for logging
         cp_enabled = parallel_dims.cp_enabled
         cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
@@ -456,39 +458,39 @@ def train(config: TrainerConfig):
         step_local_flops = 0
         score_centering = config.loss.type == "icepop" and config.loss.score_centering
         score_centering_errors = []
-        for micro_step, micro_batch in enumerate(micro_batch_workers(prepare, micro_batches)):
+
+        def stage(batch: TensorMicroBatch) -> tuple[TensorMicroBatch, list[str], torch.Tensor]:
+            if config.data.num_workers:
+                torch.cuda.set_device(world.local_rank)
+            return stage_micro_batch(
+                prepare(batch),
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                router_replay=config.enable_router_replay,
+                pin_memory=config.data.num_workers > 0,
+            )
+
+        data_wait = DataWait()
+        staged = data_wait.measure(micro_batch_workers(stage, drain(micro_batches)))
+        for micro_step, (micro_batch, env_names, env_ids) in enumerate(staged):
             step_local_num_tokens += micro_batch["input_ids"].shape[1]
             step_local_flops += perf_counter.flop_counter(micro_batch["seq_lens"].tolist())
-            input_ids = micro_batch["input_ids"].to("cuda")
-            position_ids = micro_batch["position_ids"].to("cuda")
-            advantages = micro_batch["advantages"].to("cuda")
-            loss_mask = micro_batch["loss_mask"].to("cuda")
-            # Each token's env: the sequences' env names spread over their lengths
-            env_names = sorted(set(micro_batch["env_names"]))
-            env_ids = torch.from_numpy(
-                np.repeat(
-                    np.array([env_names.index(name) for name in micro_batch["env_names"]], dtype=np.int64),
-                    micro_batch["sequence_lengths"],
-                )
-            ).to("cuda")
-            inference_logprobs = micro_batch["inference_logprobs"].to("cuda")
-            ref_logprobs = micro_batch["ref_logprobs"].to("cuda") if micro_batch["ref_logprobs"] is not None else None
-            rl_weights = micro_batch["rl_weights"].to("cuda") if micro_batch["rl_weights"] is not None else None
-            ce_weights = micro_batch["ce_weights"].to("cuda") if micro_batch["ce_weights"] is not None else None
-            ref_kl_weights = (
-                micro_batch["ref_kl_weights"].to("cuda") if micro_batch["ref_kl_weights"] is not None else None
-            )
-            # Stays on the host in its wire dtype (uint8/uint16) until after the CP shard below
+            input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
+            position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
+            advantages = micro_batch["advantages"].to("cuda", non_blocking=True)
+            loss_mask = micro_batch["loss_mask"].to("cuda", non_blocking=True)
+            env_ids = env_ids.to("cuda", non_blocking=True)
+            inference_logprobs = micro_batch["inference_logprobs"].to("cuda", non_blocking=True)
+            ref_logprobs = to_cuda(micro_batch["ref_logprobs"])
+            rl_weights = to_cuda(micro_batch["rl_weights"])
+            ce_weights = to_cuda(micro_batch["ce_weights"])
+            ref_kl_weights = to_cuda(micro_batch["ref_kl_weights"])
             routed_experts = micro_batch["routed_experts"]
 
             if routed_experts is None and config.enable_router_replay:
                 # Samples without routing (rollouts generated before replay was on, e.g. restored from a
                 # checkpoint of a run without it) route with the trainer's own gate, as without replay.
                 micro_batches_without_routing += 1
-
-            if routed_experts is not None and not config.enable_router_replay:
-                # we could've gotten routed experts from the inference server, but we didn't enable router replay
-                routed_experts = None
 
             support = label_support = None
             if micro_batch["support_offsets"] is not None and (
@@ -525,14 +527,10 @@ def train(config: TrainerConfig):
 
             mm_kwargs = micro_batch.pop("mm_kwargs")
             if mm_kwargs is not None:
-                mm_kwargs = {key: value.to("cuda") for key, value in mm_kwargs.items()}
-            mm_token_type_ids = (
-                micro_batch["mm_token_type_ids"].to("cuda")
-                if micro_batch.get("mm_token_type_ids") is not None
-                else None
-            )
+                mm_kwargs = {key: value.to("cuda", non_blocking=True) for key, value in mm_kwargs.items()}
+            mm_token_type_ids = to_cuda(micro_batch.get("mm_token_type_ids"))
 
-            seq_lens = micro_batch["seq_lens"].to("cuda")
+            seq_lens = micro_batch["seq_lens"].to("cuda", non_blocking=True)
 
             labels = shift_tensor_left(input_ids)
 
@@ -546,8 +544,6 @@ def train(config: TrainerConfig):
                     input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size)
                 seq_lens_are_pre_shard = True
                 labels = shard_for_cp(labels, cp_rank=cp_rank, cp_world_size=cp_size)
-                if routed_experts is not None and not defer_vlm_cp_to_model:
-                    routed_experts = shard_for_cp(routed_experts, cp_rank=cp_rank, cp_world_size=cp_size)
                 if label_support is not None:
                     # The LM head consumes the support after any deferred VLM sharding, so
                     # it must follow the label shard rather than the input shard.
@@ -556,13 +552,9 @@ def train(config: TrainerConfig):
                     label_support = label_support.rows(cp_rank * shard_len, (cp_rank + 1) * shard_len)
 
             if routed_experts is not None:
-                routed_experts = routed_experts.to("cuda").int()
+                routed_experts = routed_experts.to("cuda", non_blocking=True).int()
 
-            temperatures = micro_batch["temperatures"].to("cuda")
-
-            # Shard temperatures for context parallelism if enabled
-            if cp_enabled:
-                temperatures = shard_for_cp(temperatures, cp_rank=cp_rank, cp_world_size=cp_size)
+            temperatures = micro_batch["temperatures"].to("cuda", non_blocking=True)
 
             if label_support is not None:
                 assert label_support.num_rows == labels.numel(), (
@@ -643,9 +635,9 @@ def train(config: TrainerConfig):
             if parallel_dims.dp_replicate_enabled and gradient_manager is None:
                 # HSDP keeps the reduce-scattered gradients across micro batches and all-reduces them over the
                 # replicas once, after the last backward
-                model.set_requires_all_reduce(micro_step == len(micro_batches) - 1)
+                model.set_requires_all_reduce(micro_step == num_micro_batches - 1)
             with maybe_record_function("backward"):
-                begin_backward(gradient_manager, final_backward=micro_step == len(micro_batches) - 1)
+                begin_backward(gradient_manager, final_backward=micro_step == num_micro_batches - 1)
                 loss.backward()
                 finish_backward(gradient_manager)
 
@@ -671,7 +663,7 @@ def train(config: TrainerConfig):
                 mismatch_kl = _mismatch_kl_from_log_ratio(out["logprobs"] - inference_logprobs)
             tensor_stats.add("mismatch_kl", mismatch_kl, mismatch_mask, env_ids, env_names)
             if micro_batch["staleness"] is not None:
-                staleness = micro_batch["staleness"].to("cuda")
+                staleness = micro_batch["staleness"].to("cuda", non_blocking=True)
                 tensor_stats.add(
                     "mismatch_kl_by_staleness",
                     mismatch_kl,
@@ -693,7 +685,7 @@ def train(config: TrainerConfig):
             # Debug log with *local, micro step* stats, evaluated only when debug logging is on
             logger.opt(lazy=True).debug(
                 "Micro Step {} | Loss {:.4f} | Entropy {:.4f} | Mismatch KL {:.4f}",
-                lambda: f"{micro_step + 1}/{len(micro_batches)}",
+                lambda: f"{micro_step + 1}/{num_micro_batches}",
                 lambda: loss.item() / max_scale * cp_size,
                 lambda: out["entropy"][loss_mask].mean().item(),
                 lambda: mismatch_kl[mismatch_mask].mean().item(),
@@ -705,12 +697,14 @@ def train(config: TrainerConfig):
         raise_score_centering_data_errors(score_centering_errors)
         if micro_batches_without_routing:
             logger.warning(
-                f"Router replay: {micro_batches_without_routing}/{len(micro_batches)} micro batches on this rank had no "
+                f"Router replay: {micro_batches_without_routing}/{num_micro_batches} micro batches on this rank had no "
                 "routed experts and used the trainer's own routing. Expected for rollouts generated before replay was "
                 "on; otherwise check `inference.vllm.enable_return_routed_experts`."
             )
 
-        return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
+        return ForwardBackwardResult(
+            tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale, data_wait.seconds
+        )
 
     while True:
         # Reset peak memory stats
@@ -812,8 +806,8 @@ def train(config: TrainerConfig):
         forward_backward_start_time = time.perf_counter()
         perf_counter = get_perf_counter(model)
 
-        tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale = forward_backward(
-            micro_batches
+        tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale, micro_batch_wait = (
+            forward_backward(micro_batches)
         )
         # Free this batch before the next one is received and converted
         del micro_batches
@@ -977,6 +971,7 @@ def train(config: TrainerConfig):
             "time/step": step_time,
             "time/wait_for_batch": wait_for_batch_time,
             "time/load_data": load_data_time,
+            "time/micro_batch_wait": micro_batch_wait,
             "payload/dropped_micro_batches": dropped_micro_batches,
             "time/broadcast_weights": broadcast_weights_time,
             "time/save_ckpt": save_ckpt_time,
