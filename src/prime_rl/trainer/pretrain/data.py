@@ -563,25 +563,31 @@ class TokenDataset(StatefulIterableDataset):
         """The sample of a row's segments (`Step.row_segments`)."""
         _, files, begins, ends, doc_begins, doc_ends = row.T
         lengths = ends - begins
-        # Every segment's tokens, then its document's next token if the document continues.
-        more = ends < doc_ends
         maps = [self.sampler.shards.tokens(file) for file in files.tolist()]
-        read = zip(maps, begins.tolist(), (ends + more).tolist())
-        tokens = np.concatenate([file_tokens[begin:end] for file_tokens, begin, end in read], dtype=np.int64)
-        nexts = np.cumsum(lengths + more)[more] - 1
-        input_ids = np.delete(tokens, nexts)
-        target_ids = np.append(input_ids[1:], 0)
+        read = zip(maps, begins.tolist(), ends.tolist())
+        input_ids = np.concatenate([file_tokens[begin:end] for file_tokens, begin, end in read], dtype=np.int64)
+        target_ids = np.empty_like(input_ids)
+        target_ids[:-1] = input_ids[1:]
+        # Only a cut segment needs a target outside the packed row.
+        more = ends < doc_ends
         lasts = np.cumsum(lengths) - 1
-        target_ids[lasts[more]] = tokens[nexts]
+        target_ids[lasts[more]] = [maps[i][ends[i]] for i in np.flatnonzero(more)]
         # At a document's end a segment predicts the next segment's first token if that starts a document, else nothing.
         unscored = lasts[~more & np.append(begins[1:] != doc_begins[1:], True)]
         target_ids[unscored] = 0
-        loss_mask = np.ones(len(input_ids), dtype=bool)
+        loss_mask = (
+            np.ones(len(input_ids), dtype=bool) if self.eod_mask_token is None else input_ids != self.eod_mask_token
+        )
         loss_mask[unscored] = False
-        if self.eod_mask_token is not None:
-            loss_mask &= input_ids != self.eod_mask_token
         seq_lens = lengths.tolist() if self.document_masking else [self.sampler.seq_len]
-        positions = np.arange(self.sampler.seq_len) - np.repeat(np.cumsum(seq_lens) - seq_lens, seq_lens)
+        if len(seq_lens) == 1:
+            positions = np.arange(self.sampler.seq_len)
+        else:
+            # Restart at zero at each boundary, without expanding segment offsets to a second full row.
+            positions = np.ones(len(input_ids), dtype=np.int64)
+            positions[0] = 0
+            positions[lasts[:-1] + 1] -= lengths[:-1]
+            np.cumsum(positions, out=positions)
         return {
             "input_ids": input_ids,
             "target_ids": target_ids,

@@ -146,12 +146,11 @@ class CatDataset(StatefulIterableDataset):
         packed_samples["mm_token_type_ids"] = None
         seq_len = 0
 
-        pending_sample = self.pending_sample
-        self.pending_sample = None
-
         def samples():
-            if pending_sample is not None:
-                yield pending_sample
+            if self.pending_sample is not None:
+                pending, self.pending_sample = self.pending_sample, None
+                yield pending
+                del pending
             yield from self.dataset
 
         for sample in samples():
@@ -165,6 +164,16 @@ class CatDataset(StatefulIterableDataset):
                 packed_samples["mm_kwargs"] = None
                 packed_samples["mm_token_type_ids"] = None
                 seq_len = 0
+
+            # A complete pretraining row is already packed. Pass its arrays straight to collation.
+            if (
+                seq_len == 0
+                and sample_len == self.seq_len
+                and sample_len % self.pad_to_multiple_of == 0
+                and sample.get("mm_token_type_ids") is None
+            ):
+                yield sample
+                continue
 
             for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
                 packed_samples[key].append(sample[key])
@@ -182,12 +191,12 @@ class CatDataset(StatefulIterableDataset):
                     raise ValueError("Cannot pack multimodal samples with mixed mm_token_type_ids")
 
                 if packed_samples["mm_kwargs"] is None:
-                    packed_samples["mm_kwargs"] = dict(sample_mm_kwargs)
+                    packed_samples["mm_kwargs"] = {key: [value] for key, value in sample_mm_kwargs.items()}
                 else:
                     if packed_samples["mm_kwargs"].keys() != sample_mm_kwargs.keys():
                         raise ValueError("Cannot pack multimodal samples with different mm_kwargs keys")
                     for key, value in sample_mm_kwargs.items():
-                        packed_samples["mm_kwargs"][key] = torch.cat([packed_samples["mm_kwargs"][key], value], dim=0)
+                        packed_samples["mm_kwargs"][key].append(value)
 
                 if packed_samples["mm_token_type_ids"] is None and sample_mm_type_ids is not None:
                     packed_samples["mm_token_type_ids"] = [np.zeros(seq_len, dtype=np.int64)]
@@ -207,9 +216,10 @@ class CatDataset(StatefulIterableDataset):
             yield self._finalize_pack(packed_samples, self.seq_len)
 
     def _finalize_pack(self, packed: dict[str, Any], seq_len: int) -> dict:
-        result: dict[str, Any] = {
-            k: np.concatenate(packed[k])[:seq_len] for k in ("input_ids", "position_ids", "loss_mask", "target_ids")
-        }
+        result: dict[str, Any] = {}
+        for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
+            parts = packed[key]
+            result[key] = parts[0][:seq_len] if len(parts) == 1 else np.concatenate(parts)
         result["seq_lens"] = []
         remaining = len(result["input_ids"])
         for sample_len in packed["seq_lens"]:
@@ -225,7 +235,8 @@ class CatDataset(StatefulIterableDataset):
             # their own tokens. Multimodal packs keep a constant id: a repeated image placeholder would have no feature
             # to receive.
             if packed["mm_kwargs"] is None:
-                padding = np.resize(result["input_ids"], pad_len)
+                ids = result["input_ids"]
+                padding = ids[:pad_len] if pad_len <= len(ids) else np.resize(ids, pad_len)
             else:
                 padding = np.zeros(pad_len, dtype=np.int64)
             result["input_ids"] = np.concatenate([result["input_ids"], padding])
@@ -233,7 +244,11 @@ class CatDataset(StatefulIterableDataset):
             result["loss_mask"] = np.concatenate([result["loss_mask"], np.zeros(pad_len, dtype=bool)])
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
             result["seq_lens"][-1] += pad_len
-        result["mm_kwargs"] = packed["mm_kwargs"]
+        result["mm_kwargs"] = None
+        if packed["mm_kwargs"] is not None:
+            result["mm_kwargs"] = {
+                key: parts[0] if len(parts) == 1 else torch.cat(parts) for key, parts in packed["mm_kwargs"].items()
+            }
         if packed["mm_token_type_ids"] is not None:
             type_ids = np.concatenate(packed["mm_token_type_ids"])[:seq_len]
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
