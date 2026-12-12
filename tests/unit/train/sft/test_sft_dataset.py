@@ -127,6 +127,20 @@ def test_ranks_split_the_same_draws(source, dp_size: int):
     per_rank = [contents(rank, dp_size, 6) for rank in range(dp_size)]
     assert [per_rank[i % dp_size][i // dp_size] for i in range(6 * dp_size)] == single
 
+    # Single-source read-ahead must stop at a pass boundary, including after a resume.
+    def dataset(rank, world):
+        return SFTDataset([source("a", 43, shuffle=True)], dp_rank=rank, dp_size=world)
+
+    reference = iter(dataset(0, 1))
+    expected = [_content(next(reference)) for _ in range(6 * dp_size)]
+    sharded = dataset(dp_size - 1, dp_size)
+    rows = iter(sharded)
+    assert [_content(next(rows)) for _ in range(2)] == expected[dp_size - 1 : 2 * dp_size : dp_size]
+    restored = dataset(dp_size - 1, dp_size)
+    restored.load_state_dict(sharded.state_dict())
+    rows = iter(restored)
+    assert [_content(next(rows)) for _ in range(4)] == expected[3 * dp_size - 1 :: dp_size]
+
 
 def test_sft_dataset_state(source):
     """Tests the state of the dataset within and across epochs."""
@@ -547,10 +561,18 @@ def test_renderer_resolver_rejects_renderer_columns_without_the_field():
         resolver({"messages": [], "reasoning_effort": "high"})
 
 
-def test_sft_dataset_reads_mapped_message_columns(dummy_renderer):
-    from prime_rl.configs.components.trainer.data import SFTColumnsConfig
+def test_sft_dataset_reads_mapped_message_columns(dummy_renderer, monkeypatch):
+    from prime_rl.configs.components.trainer.data import SFTColumnsConfig, SFTDataConfig
 
-    dataset = Dataset.from_list([{"conversation": [{"role": "assistant", "content": "a0"}]}])
+    rows = Dataset.from_list([{"conversation": [{"role": "assistant", "content": "a0"}], "effort": "high", "other": 1}])
+    monkeypatch.setattr(sft_data, "load_dataset", lambda *args, **kwargs: rows)
+    config = SFTDataConfig(
+        source=[{"name": "train", "dataset": "unused", "columns": {"messages": "conversation"}}],
+        columns={"renderer": {"reasoning_effort": "effort"}},
+    )
+    dataset = sft_data.load_sft_dataset(config)["train"]
+    assert dataset.column_names == ["conversation", "effort"]
+    assert dataset._fingerprint == sft_data.load_sft_dataset(config)["train"]._fingerprint
 
     sample = HFSource(dataset, lambda _: dummy_renderer, columns=SFTColumnsConfig(messages="conversation")).sample(0)
     assert sample["input_ids"].tolist() == [_BOS_TOKEN_ID, *_sample_token_ids("a0")]

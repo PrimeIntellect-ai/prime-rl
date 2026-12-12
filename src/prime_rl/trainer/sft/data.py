@@ -2,7 +2,7 @@ import heapq
 import itertools
 import json
 import math
-import uuid
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
@@ -70,15 +70,14 @@ class FakeSource:
 
 def _flatten_mm_items(mm_items: dict[str, list[dict[str, Any]]]) -> dict[str, Tensor]:
     """Fold per-item renderer outputs into model-forward tensors."""
-    out: dict[str, Tensor] = {}
+    tensors: dict[str, list[Tensor]] = defaultdict(list)
     for items in mm_items.values():
         for item in items:
             for key, value in item.items():
                 if not isinstance(value, (np.ndarray, Tensor)):
                     continue
-                tensor = torch.as_tensor(value)
-                out[key] = torch.cat([out[key], tensor], dim=0) if key in out else tensor
-    return out
+                tensors[key].append(torch.as_tensor(value))
+    return {key: parts[0] if len(parts) == 1 else torch.cat(parts) for key, parts in tensors.items()}
 
 
 def _drop_null_fields(value: Any, path: tuple[str, ...] = ()) -> Any:
@@ -219,8 +218,15 @@ class HFSource:
             self.size = min(self.size, max_examples)
             self.dataset = self.dataset.take(max_examples)
         self.order, self.order_pass = self.dataset, None
+        # Group text lookups for a single source. Limit the window by the average Arrow row
+        # size and keep image decoding and custom transforms strictly on demand.
+        self.read_ahead = 1
+        self.buffer: dict[int, dict] = {}
+        if not multimodal and self.dataset.format["type"] is None:
+            rows = 256 * 1024 * self.size // max(self.dataset.data.nbytes, 1)
+            self.read_ahead = max(1, min(16, rows))
 
-    def _process(self, example: dict) -> dict | None:
+    def _process(self, example: dict, draw: int | None = None) -> dict | None:
         def resolve_messages(example: dict) -> list[dict]:
             # `messages` takes precedence over explicit split fields and is interpreted
             # as a whole-chat training sample with an empty prompt. Null-check rather
@@ -283,86 +289,88 @@ class HFSource:
             ensure_final_stop=True,
             message_loss_mask=example.get(self.columns.message_loss_mask),
         )
-        input_ids = list(sample.token_ids)
-        loss_mask = list(sample.loss_mask)
         mm = sample.multi_modal_data
-        mm_token_type_ids = list(sample.mm_token_type_ids) if sample.mm_token_type_ids is not None else None
         if mm is not None and mm.mm_items and not self.multimodal:
             raise ValueError(
                 "Renderer produced multimodal data but [model.vlm] is not set. "
                 "Set [model.vlm] to train on multimodal samples."
             )
 
-        # Causal shift: model predicts next token from current.
-        target_ids = input_ids[1:]
-        loss_mask = loss_mask[1:]
-        input_ids = input_ids[:-1]
-        if mm_token_type_ids is not None:
-            mm_token_type_ids = mm_token_type_ids[:-1]
-
-        was_mm_truncated = False
-        if mm is not None and len(input_ids) > self.seq_len:
-            was_mm_truncated = True
+        # Text is truncated by the packer. Multimodal rows must stop outside image placeholders.
+        cut = len(sample.token_ids) - 1
+        was_mm_truncated = mm is not None and cut > self.seq_len
+        if was_mm_truncated:
             cut = _find_image_safe_cut(self.seq_len, mm)
             self.logger.debug(
-                f"Truncating example {example.get('__index', '')} from "
-                f"{len(input_ids)} → {cut} tokens (budget={self.seq_len})"
+                f"Truncating draw {draw} of {self.name} from {len(sample.token_ids) - 1} → {cut} tokens "
+                f"(budget={self.seq_len})"
             )
-            input_ids = input_ids[:cut]
-            target_ids = target_ids[:cut]
-            loss_mask = loss_mask[:cut]
-            if mm_token_type_ids is not None:
-                mm_token_type_ids = mm_token_type_ids[:cut]
             if mm.mm_items:
                 mm = _truncate_mm_data(mm, cut)
 
-        if was_mm_truncated and not set(renderer.get_stop_token_ids()) & set(target_ids):
+        # Shift views of a single token buffer for next-token prediction.
+        tokens = np.asarray(sample.token_ids[: cut + 1] if was_mm_truncated else sample.token_ids, dtype=np.int64)
+        input_ids, target_ids = tokens[:-1], tokens[1:]
+        mask = sample.loss_mask[: cut + 1] if was_mm_truncated else sample.loss_mask
+        loss_mask = np.asarray(mask, dtype=bool)[1:]
+        has_stop = any(stop in target_ids for stop in renderer.get_stop_token_ids())
+        if was_mm_truncated and not has_stop:
             return None
 
-        if sum(loss_mask[: self.seq_len]) == 0:
+        if not loss_mask[: self.seq_len].any():
             self.logger.warning(
-                f"Skipping example {example.get('__index', '')} because no trainable tokens were found within the context window ({self.seq_len}). This is to prevent NaN loss."
+                f"Skipping draw {draw} of {self.name} because no trainable tokens were found within the context window ({self.seq_len}). This is to prevent NaN loss."
             )
             return None
 
         assert len(input_ids) == len(loss_mask) == len(target_ids), (
             f"input_ids, loss_mask and target_ids must have the same length, but got {len(input_ids)=}, {len(loss_mask)=}, {len(target_ids)=}"
         )
-        assert sum(loss_mask) > 0, "There are no tokens in this sample that contribute to the loss"
-        assert set(renderer.get_stop_token_ids()) & set(target_ids), (
-            "A renderer stop token must be present in target_ids"
-        )
+        assert has_stop, "A renderer stop token must be present in target_ids"
 
         mm_kwargs: dict[str, Tensor] | None = None
         if mm is not None and mm.mm_items:
             mm_kwargs = _flatten_mm_items(mm.mm_items)
             if any("video" in key for key in mm_kwargs):
                 raise ValueError("Video SFT is not supported; sample contains video inputs")
-        if mm_token_type_ids is not None:
+        mm_token_type_ids = None
+        if sample.mm_token_type_ids is not None:
+            type_ids = sample.mm_token_type_ids[:cut] if was_mm_truncated else sample.mm_token_type_ids[:-1]
+            mm_token_type_ids = np.asarray(type_ids, dtype=np.int64)
             assert len(mm_token_type_ids) == len(input_ids)
 
         return {
-            "input_ids": np.array(input_ids, dtype=np.int64),
-            "target_ids": np.array(target_ids, dtype=np.int64),
-            "loss_mask": np.array(loss_mask, dtype=bool),
+            "input_ids": input_ids,
+            "target_ids": target_ids,
+            "loss_mask": loss_mask,
             "position_ids": np.arange(len(input_ids)),
             "seq_lens": [len(input_ids)],
             "mm_kwargs": mm_kwargs,
-            "mm_token_type_ids": np.array(mm_token_type_ids, dtype=np.int64) if mm_token_type_ids is not None else None,
+            "mm_token_type_ids": mm_token_type_ids,
         }
 
-    def sample(self, k: int) -> Sample | None:
+    def sample(self, k: int, *, stride: int = 0) -> Sample | None:
         """The ``k``-th sample, or None if the row has no trainable tokens within ``seq_len``."""
         pass_, index = divmod(k, self.size)
         if pass_ != self.order_pass:
             self.order = self.dataset.shuffle(seed=self.seed + pass_) if self.shuffle else self.dataset
             self.order_pass = pass_
-        example = cast(dict, self.order[index])
-        sample = self._process(example)
+        if stride and self.read_ahead > 1:
+            if k not in self.buffer:
+                indices = list(range(index, min(index + self.read_ahead * stride, self.size), stride))
+                examples = self.order.__getitems__(indices)
+                self.buffer = {k + i * stride: row for i, row in enumerate(examples)}
+            example = self.buffer.pop(k)
+        else:
+            example = cast(dict, self.order[index])
+        sample = self._process(example, draw=k)
         if sample is not None:
-            self.logger.debug(
-                f"Yield example {example.get('__index', '')} from {self.name} with {len(sample['input_ids'])} tokens "
-                f"({sample['loss_mask'].sum()} trainable tokens)"
+            self.logger.opt(lazy=True).debug(
+                "Yield draw {} from {} with {} tokens ({} trainable tokens)",
+                lambda: k,
+                lambda: self.name,
+                lambda: len(sample["input_ids"]),
+                lambda: sample["loss_mask"].sum(),
             )
         return sample
 
@@ -578,7 +586,11 @@ class SFTDataset(StatefulIterableDataset):
                 continue
 
             source = self.sources[index]
-            sample = source.sample(self.draws[index] - 1)
+            draw = self.draws[index] - 1
+            if len(queue) == 1 and isinstance(source, HFSource):
+                sample = source.sample(draw, stride=self.data_world_size)
+            else:
+                sample = source.sample(draw)
             if sample is None:
                 continue
             self.num_samples[source.name] += 1
@@ -594,9 +606,19 @@ def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
         dataset = cast(
             Dataset, load_dataset(source.dataset, source.subset, split=source.split, revision=source.revision)
         )
-        datasets[source.name] = dataset.add_column(
-            "__index", list(range(len(dataset))), new_fingerprint=str(uuid.uuid4())
-        )
+        # Project before shuffling so unrelated columns aren't decoded for every row. A stable
+        # fingerprint lets workers and restarts reuse the same memory-mapped shuffle index.
+        columns = source.columns or config.columns
+        used = {
+            columns.messages,
+            columns.prompt,
+            columns.completion,
+            columns.tools,
+            columns.message_loss_mask,
+            *columns.renderer.values(),
+        }
+        keep = [name for name in dataset.column_names if name in used]
+        datasets[source.name] = dataset.select_columns(keep) if keep and keep != dataset.column_names else dataset
     return datasets
 
 
