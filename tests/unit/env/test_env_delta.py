@@ -15,7 +15,7 @@ from verifiers.v1.trace import ModelCall, TimeSpan, TraceTask
 from verifiers.v1.types import AssistantMessage, Usage, UserMessage
 
 from prime_rl.env.encoding import pack, unpack
-from prime_rl.env.worker import progress_delta
+from prime_rl.env.worker import ProgressStreamer, progress_delta
 
 
 class MyTask(vf.TaskData):
@@ -153,17 +153,22 @@ async def test_deltas_stream_once_and_reassemble_the_episode():
 
 
 @pytest.mark.asyncio
-async def test_discarded_attempt_drops_its_trace():
+@pytest.mark.parametrize("stream_type", [DeltaStreamer, ProgressStreamer])
+async def test_discarded_attempt_drops_its_trace(stream_type):
     traces: list[vf.Trace] = []
     frames: list[bytes] = []
 
     async def send(data: dict) -> None:
         frames.append(pack(data))
 
-    async with DeltaStreamer(lambda: traces, send) as streamer:
+    async with stream_type(lambda: traces, send) as streamer:
         first = make_trace()
         traces.append(first)
         streamer.watch(first)
+        key = object()
+        first.preview(key, [UserMessage(content="q")])
+        await settle()
+        first.clear_preview(key)
         add_turn(first, "a1")
         await settle()
         traces = []  # the attempt is retried
@@ -173,6 +178,11 @@ async def test_discarded_attempt_drops_its_trace():
         await settle()
     deltas = [unpack(frame) for frame in frames]
     assert {"trace": first.id, "discard": True} in deltas
+    if stream_type is ProgressStreamer:
+        assert all("nodes" not in d and "task" not in d.get("open", {}) and "pending" not in d for d in deltas)
+        assert all(progress_delta(d) is not None for d in deltas)
+        calls = [call for d in deltas for call in d.get("calls", [])]
+        assert len(calls) == 1 and calls[0]["usage"]["prompt_tokens"] == 3
     assembly = EpisodeAssembly()
     for delta in deltas:
         assembly.apply(delta)
