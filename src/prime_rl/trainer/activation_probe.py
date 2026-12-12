@@ -53,33 +53,18 @@ def read_around(module: nn.Module, before=None, after=None) -> None:
     module._compiled_call_impl = call_and_read
 
 
-def score_probe(name, probe, names, inputs, scored, mask):
+def score_probe(name, probe, names, inputs):
     """Run one probe on each sample's ``(hidden_states, tokens, mask)`` and return its metrics as ``{key: (values,
-    mask)}``."""
-    outputs = [probe(*args).float() if s else None for args, s in zip(inputs, scored)]
-    first = next(o for o in outputs if o is not None)
-    per_sequence = first.ndim < 2
-    num_outputs = first.numel() if per_sequence else first.shape[-1]
-    if names and (len(names) != num_outputs or len(set(names)) != num_outputs):
-        raise ValueError(
-            f"Activation probe {name}: `names` {names} must be {num_outputs} distinct names, one per output"
-        )
-    values = []
-    for output, (_, tokens, _) in zip(outputs, inputs):
-        if output is None:
-            output = torch.zeros(1 if per_sequence else len(tokens), num_outputs, device=mask.device)
-        elif per_sequence and output.ndim < 2:
-            output = output.reshape(1, -1)
-        if output.shape != ((1, num_outputs) if per_sequence else (len(tokens), num_outputs)):
-            raise ValueError(f"Activation probe {name} returned {tuple(output.shape)}, not [K] or [seq_len, K]")
-        values.append(output)
-    values = torch.cat(values)
-    if per_sequence:  # one value per sample, counted only for scored samples
-        mask = torch.tensor(scored, device=mask.device)
-    keys = names or (range(num_outputs) if num_outputs > 1 else [None])
+    mask)}``. Per-token values count only tokens in ``mask``."""
+    outputs = [probe(*args).float() for args in inputs]
+    if outputs[0].ndim < 2:  # [K] per sample
+        values, mask = torch.stack([output.reshape(-1) for output in outputs]), None
+    else:  # [seq_len, K] per sample
+        values, mask = torch.cat(outputs), torch.cat([sample_mask for *_, sample_mask in inputs])
+    keys = names or (range(values.shape[1]) if values.shape[1] > 1 else [None])
     return {
-        f"activation_probe/{name}" + ("" if key is None else f"/{key}"): (values[:, k], mask)
-        for k, key in enumerate(keys)
+        f"activation_probe/{name}" + ("" if key is None else f"/{key}"): (column, mask)
+        for key, column in zip(keys, values.T, strict=True)
     }
 
 
@@ -151,15 +136,16 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
         if not any(scored):
             return {}
+        samples = [i for i, s in enumerate(scored) if s]
         tokens = input_ids.reshape(-1)[: bounds[-1]].to(mask.device).split(lengths)
         sequences = {k: r.split(lengths) for k, r in rows.items()}
         stats = {}
         for name, probe, read_indices, names in probes:
             inputs = [
                 (tuple(sequences[k][i] if k in read_indices else None for k in range(num_states)), tokens[i], masks[i])
-                for i in range(len(lengths))
+                for i in samples
             ]
-            stats |= score_probe(name, probe, names, inputs, scored, mask)
+            stats |= score_probe(name, probe, names, inputs)
         return stats
 
     return score
