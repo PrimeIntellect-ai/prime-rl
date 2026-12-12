@@ -76,6 +76,7 @@ class EvalRunner:
 
         # Assigned in setup(); None-initialized so stop() can tear down a
         # partially completed setup with plain attribute checks.
+        self.eval_envs: EvalEnvs | None = None
         self.clients: InferenceClient | None = None
         self.admin_plane: AdminPlane | None = None
         self.dispatcher: Dispatcher | None = None
@@ -358,6 +359,8 @@ class EvalRunner:
             await self.inference_metrics.stop()
         if self.dispatcher is not None:
             await self.dispatcher.stop()
+        if self.eval_envs is not None:
+            await asyncio.gather(*(env.aclose() for env in self.eval_envs))
         if self.clients is not None:
             await self.clients.aclose()
         if self.admin_plane is not None:

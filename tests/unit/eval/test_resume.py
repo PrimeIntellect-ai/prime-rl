@@ -11,6 +11,7 @@ from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.eval import resume
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import ChunkedJsonl
+from prime_rl.orchestrator import eval_tasks
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.utils.pathing import get_file_monitor_dir
 
@@ -284,10 +285,51 @@ def test_take_landed_checks_source_order_and_shared_defaults(tmp_path, reorder) 
         resume.take_landed(tmp_path, current)
 
 
+@pytest.mark.parametrize("shuffle,skip,limit", [(False, 2, None), (True, 0, None), (True, 2, None), (True, 2, 2)])
+def test_large_selection_matches_verifiers_on_every_epoch(monkeypatch, shuffle, skip, limit):
+    class Data(vf.TaskData):
+        operands: list[int]
+
+    class Problem(vf.Task[Data]):
+        @property
+        def key(self):
+            return f"problem-{self.data.idx}"
+
+    class Problems(vf.Taskset[Problem]):
+        def load(self):
+            for i in range(24):
+                yield Problem(Data(prompt=str(i), operands=[i, i + 1]), self.config.task)
+
+    tasks = Problems(vf.TasksetConfig(id="problems"))
+    select = vf.SelectConfig(
+        include={"idx": ["1:21:2"]}, exclude={"idx": [5]}, shuffle=shuffle, seed=43, skip=skip, limit=limit
+    )
+    expected = list(tasks.select(select))
+    if shuffle:
+        # The shuffled slice of two rows fits exactly in this source's share.
+        pair_bytes = sum(len(msgspec.msgpack.encode(t.data.model_dump(mode="json"))) for t in expected[:2])
+        monkeypatch.setattr(eval_tasks, "MAX_RESIDENT_BYTES", 2 * pair_bytes)
+    else:
+        monkeypatch.setattr(eval_tasks, "MAX_RESIDENT_TASKS", 3)
+    selected = eval_tasks.load_eval_tasks(tasks, select, "problems", source_count=2)
+    assert (selected.file is not None) == (limit is None)
+    try:
+        env = _env("math", [])
+        env.examples = selected
+        source = EvalSource([env])
+        saved = _record("math", expected[1].hash)
+        for step in range(2):
+            _, kept = source.trigger(step, completed=[vf.WireEpisode.model_validate(saved)] if step == 0 else [])
+            assert len(kept) == (1 if step == 0 else 0)
+            actual = [req.task for req in iter(source.next_task, None)]
+            want = expected[:1] + expected[2:] if step == 0 else expected
+            assert [(t.key, t.hash, t.data) for t in actual] == [(t.key, t.hash, t.data) for t in want]
+    finally:
+        selected.close()
+
+
 @pytest.mark.parametrize("eager", [True, False])
 def test_shuffled_slice_clones_only_selected_eager_tasks(tmp_path, eager):
-    from prime_rl.orchestrator.eval_tasks import load_eval_tasks
-
     prompt = tmp_path / "system.txt"
     prompt.write_text("Use the original index.")
     loads, clones = [], []
@@ -308,7 +350,10 @@ def test_shuffled_slice_clones_only_selected_eager_tasks(tmp_path, eager):
     expected = [task.data for task in problems.select(select)]
     loads.clear()
     clones.clear()
-    selected = load_eval_tasks(problems, select, "problems")
-    assert [task.data for task in selected] == expected
+    selected = eval_tasks.load_eval_tasks(problems, select, "problems")
+    try:
+        assert [task.data for task in selected] == expected
+    finally:
+        selected.close()
     assert loads == [1]
     assert len(clones) == (20 if eager else 80)

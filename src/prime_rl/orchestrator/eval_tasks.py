@@ -1,42 +1,165 @@
+"""A replayable eval selection, stored in the wire format accepted by the worker."""
+
+from __future__ import annotations
+
+import os
 import random
 from array import array
+from collections.abc import Iterable, Sequence
+from itertools import accumulate
+from tempfile import TemporaryFile
+from typing import BinaryIO, overload
 
+import msgspec
 import verifiers.v1 as vf
+
+MAX_RESIDENT_TASKS = 4096
+MAX_RESIDENT_BYTES = 16 << 20
+"""Budget for encoded rows, shared across all eval sources being loaded."""
 
 
 def shuffled_positions(count: int, select: vf.SelectConfig) -> array:
     """Use the same permutation as Taskset.shuffle, retaining original task indices."""
     order = array("I" if count <= 1 << 32 else "Q", range(count))
     random.Random(select.seed).shuffle(order)
+    if not select.skip and select.limit is None:
+        return order
     stop = select.skip + select.limit if select.limit is not None else None
     return order[select.skip : stop]
 
 
-def load_eval_tasks(taskset: vf.Taskset, select: vf.SelectConfig, name: str) -> list[vf.Task]:
-    """Load a fixed selection once for all epochs."""
+def _rows(taskset: vf.Taskset, select: vf.SelectConfig, name: str) -> tuple[Iterable[vf.Task], vf.SelectConfig | None]:
+    """Apply selection once, deferring a shuffle of streamed rows until after they are packed."""
     view = taskset.select(select)
     if not view.bounded:
         raise ValueError(f"Eval env {name} has an infinite taskset — set select.limit to bound it")
-
     if (
         not select.shuffle
-        or (not select.skip and select.limit is None)
-        or not select.include.empty
-        or not select.exclude.empty
-        or taskset.transform is not None
         or type(taskset).__iter__ is not vf.Taskset.__iter__
         or type(taskset).select is not vf.Taskset.select
     ):
-        return list(view)
+        return view, None
+
+    # Apply include/exclude before permuting the positions. The original view
+    # above also validates the bounds for shuffling an infinite taskset.
+    view = taskset.select(select.model_copy(update={"shuffle": False, "skip": 0, "limit": None}))
+    if view.transform is not None or (not select.skip and select.limit is None):
+        return view, select
 
     # The default view clones each row to set its idx and system prompt.
     # For an eager list, shuffle positions first and clone only the slice.
     raw = view.load()
     override = {} if view.system_prompt is None else {"system_prompt": view.system_prompt}
     if type(raw) in (list, tuple):
-        return [raw[i].with_data(idx=i, **override) for i in shuffled_positions(len(raw), select)]
+        return (raw[i].with_data(idx=i, **override) for i in shuffled_positions(len(raw), select)), None
 
-    # The loader can be single-use. Feed these rows to the original view transform.
-    rows = (task.with_data(idx=i, **override) for i, task in enumerate(raw))
-    assert view.transform is not None
-    return list(view.transform(rows))
+    # The loader can be single-use. Keep the original indices on streamed rows.
+    return (task.with_data(idx=i, **override) for i, task in enumerate(raw)), select
+
+
+class EvalTasks(Sequence[vf.Task]):
+    """Keep encoded rows, spilling to an anonymous file on large selections.
+    Order maps the selected positions to physical rows. Reads are independent
+    across overlapping epochs, including shuffled ones."""
+
+    def __init__(self, taskset: vf.Taskset, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self._rows: list[bytes] = []
+        self.file: BinaryIO | None = None
+        self.spooled_bytes = 0
+        """Size of the initial spill before a shuffled slice can release it."""
+        self.offsets = array("Q", [0])
+        self.order: range | array = range(0)
+        self.task_cls = taskset.task_type()
+        self.data_cls = self.task_cls.data_type()
+        self.config = taskset.config.task
+
+    def append(self, task: vf.Task) -> None:
+        # A few MiB of messages or lists of dictionaries can cost hundreds
+        # of MiB as Python objects. Serialize each task just once on load.
+        data = msgspec.msgpack.encode(task.data.model_dump(mode="json"))
+        end = self.offsets[-1] + len(data)
+        if self.file is None and (len(self._rows) >= MAX_RESIDENT_TASKS or end > self.max_bytes):
+            # Batch small writes without reserving a full buffer per source.
+            self.file = TemporaryFile(buffering=min(self.max_bytes, 256 << 10))
+            self.file.writelines(self._rows)
+            self._rows.clear()
+        if self.file is None:
+            self._rows.append(data)
+        else:
+            self.file.write(data)
+        self.offsets.append(end)
+
+    def finish(self, select: vf.SelectConfig | None) -> None:
+        if self.file is not None:
+            self.file.flush()
+            self.spooled_bytes = self.offsets[-1]
+        self.order = range(len(self.offsets) - 1)
+        if select is None:
+            return
+        self.order = shuffled_positions(len(self.order), select)
+        if not select.skip and select.limit is None:
+            return
+        # The sample may be tiny even when the stream was large.
+        if len(self) <= MAX_RESIDENT_TASKS and sum(self._stored_size(row) for row in self.order) <= self.max_bytes:
+            selected = [self._read(i) for i in range(len(self))]
+            if self.file is not None:
+                self.file.close()
+                self.file = None
+            self._rows = selected
+            self.order = range(len(self._rows))
+            self.offsets = array("Q", accumulate(map(len, self._rows), initial=0))
+
+    @property
+    def scratch_bytes(self) -> int:
+        return self.offsets[-1] if self.file is not None else 0
+
+    def __len__(self) -> int:
+        return len(self.order)
+
+    @overload
+    def __getitem__(self, index: int) -> vf.Task: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[vf.Task, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> vf.Task | tuple[vf.Task, ...]:
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(len(self))[index])
+        data = self.data_cls.model_validate(msgspec.msgpack.decode(self._read(index)))
+        return self.task_cls(data, self.config)
+
+    def _stored_size(self, row: int) -> int:
+        return self.offsets[row + 1] - self.offsets[row]
+
+    def _read(self, index: int) -> bytes:
+        row = self.order[index]
+        size = self._stored_size(row)
+        if self.file is None:
+            return self._rows[row]
+        data = os.pread(self.file.fileno(), size, self.offsets[row])
+        if len(data) != size:
+            raise OSError("Short read from eval task file")
+        return data
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+        self._rows.clear()
+        self.offsets = array("Q", [0])
+        self.order = range(0)
+
+
+def load_eval_tasks(taskset: vf.Taskset, select: vf.SelectConfig, name: str, *, source_count: int = 1) -> EvalTasks:
+    """Load a fixed selection once for all epochs."""
+    entries, shuffle = _rows(taskset, select, name)
+    tasks = EvalTasks(taskset, MAX_RESIDENT_BYTES // source_count)
+    try:
+        for task in entries:
+            tasks.append(task)
+        tasks.finish(shuffle)
+    except BaseException:
+        tasks.close()
+        raise
+    return tasks

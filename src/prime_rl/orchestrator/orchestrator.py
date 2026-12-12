@@ -1679,6 +1679,8 @@ class Orchestrator:
                 get_logger().debug("Stopping train env clients")
                 for env in self.train_envs:
                     await env.aclose()
+            if self.eval_envs is not None:
+                await asyncio.gather(*(env.aclose() for env in self.eval_envs))
 
         get_logger().info("Stopping orchestrator components")
         t0 = time.perf_counter()

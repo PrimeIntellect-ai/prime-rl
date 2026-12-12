@@ -36,7 +36,7 @@ from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
-from prime_rl.orchestrator.eval_tasks import load_eval_tasks
+from prime_rl.orchestrator.eval_tasks import EvalTasks, load_eval_tasks
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
@@ -311,16 +311,28 @@ class TrainEnv(Env):
 class EvalEnv(Env):
     config: EvalSourceConfig
 
-    def __init__(self, config: EvalSourceConfig, address: str | None, address_files: list[Path]):
+    def __init__(
+        self, config: EvalSourceConfig, address: str | None, address_files: list[Path], *, source_count: int = 1
+    ) -> None:
         super().__init__(config, address, address_files)
+        self.source_count = source_count
         self.sampling = config.sampling
-        self.examples: list[vf.Task] = []
+        self.examples: Sequence[vf.Task] = ()
 
     async def _load_tasks(self) -> None:
         self.examples = await asyncio.to_thread(
-            load_eval_tasks, vf.load_taskset(self.config.env.taskset), self.config.select, self.name
+            load_eval_tasks,
+            vf.load_taskset(self.config.env.taskset),
+            self.config.select,
+            self.name,
+            source_count=self.source_count,
         )
         self.num_tasks = len(self.examples)
+
+    async def aclose(self) -> None:
+        if isinstance(self.examples, EvalTasks):
+            self.examples.close()
+        await asyncio.gather(*(client.close() for client in self._env_clients))
 
 
 EnvT = TypeVar("EnvT", bound=Env)
@@ -431,5 +443,5 @@ class EvalEnvs(Envs[EvalEnv]):
         for config in configs:
             name = config.resolved_name
             files = replica_address_files(config_dir, "eval", name, replicas)
-            env = EvalEnv(config, addresses[("eval", name)], files)
+            env = EvalEnv(config, addresses[("eval", name)], files, source_count=len(configs))
             self._envs[env.name] = env
