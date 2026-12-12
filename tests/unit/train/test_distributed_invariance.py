@@ -110,6 +110,7 @@ FULL_SUITE_CASES = [
     Case("glm_moe_dsa-ep2", "glm_moe_dsa", ep=2),
     Case("glm_moe_dsa-cp2_ep2", "glm_moe_dsa", cp=2, ep=2),
     Case("glm5_next-cp2_ep2", "glm5_next", cp=2, ep=2),
+    Case("kimi_linear-cp2_ep2", "kimi_linear", cp=2, ep=2),
     # Inkling 2's compiled flex attention does not run under activation offloading
     Case("inkling2-ep2", "inkling2", ep=2, overrides={"ac_offloading": None}),
     Case("inkling2-cp2_ep2", "inkling2", cp=2, ep=2, overrides={"ac_offloading": None}),
