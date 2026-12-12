@@ -1,5 +1,6 @@
 import shutil
-from collections import Counter, defaultdict
+import weakref
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -157,6 +158,26 @@ def test_repetitions_read_a_subset_that_many_times(tmp_path):
     assert metrics["progress/a/repetitions"] == cursor["tokens"][0] / sampler.set_tokens[0]
     assert metrics["progress/mean_segment_length"] == 128 / sum(cursor["pieces"])
     assert set(read(6)[0]) <= set(read(24)[0])
+
+
+def test_sparse_subset_releases_evicted_indexes(tmp_path, monkeypatch):
+    for i in range(8):
+        write_shard(tmp_path / "a" / f"{i}.ds", [[0, 1, 2], [3, 4, 5]])
+    sampler = setup_token_dataset(data_config(tmp_path, {"a": {}}), dp_rank=0, dp_size=1).sampler
+    monkeypatch.setattr(pretrain_data, "OPEN_FILES", OrderedDict())
+    monkeypatch.setattr(pretrain_data, "MAX_OPEN_FILES", 2)
+    live = weakref.WeakValueDictionary()
+    index = sampler.shards.index
+
+    def tracked_index(file):
+        ends = index(file)
+        live[file] = ends
+        assert len(live) <= 2
+        return ends
+
+    monkeypatch.setattr(sampler.shards, "index", tracked_index)
+    sampler.subset(0, 19)
+    assert sampler.set_tokens[0] == 21
 
 
 def test_subsets_and_resumes_fail_clearly(tmp_path):
@@ -428,7 +449,12 @@ def test_fill_rows():
 
 def test_unit_order_needs_no_table():
     for n in [1, 2, 7, 250, 4097]:
-        assert sorted(permute(np.arange(n), n, key=3).tolist()) == list(range(n))
+        indices = np.arange(n)
+        order = permute(indices, n, key=3)
+        assert sorted(order.tolist()) == list(range(n))
+        # A single pass can share a domain and round keys across every index.
+        np.testing.assert_array_equal(permute(indices, np.full(n, n), np.full(n, 3)), order)
+        np.testing.assert_array_equal(indices, np.arange(n))
     assert permute(np.arange(250), 250, key=3).tolist() != permute(np.arange(250), 250, key=4).tolist()
     # Per index domains and keys: two permutations at once.
     both = permute(np.r_[np.arange(7), np.arange(250)], np.r_[[7] * 7, [250] * 250], np.r_[[3] * 7, [4] * 250])
