@@ -396,26 +396,13 @@ class TokenSampler:
                     units[subset], self.num_units[sources[subset]], self.subset_keys[sources[subset]]
                 )
         files, local, pieces = self.documents(sources, units)
-        # Fetch document bounds in bulk, once per shard. Avoid a Python
-        # object for each document number or offset.
-        result = np.empty((len(units), 6), dtype=np.int64)
-        result[:, 0], result[:, 1] = sources, files
-        if (files == files[0]).all():
-            ends = self.shards.index(int(files[0]))
-            result[:, 5] = ends[local]
-            result[:, 4] = ends[local - 1]
-        else:
-            order = np.argsort(files, kind="stable")
-            groups = np.split(order, np.flatnonzero(np.diff(files[order])) + 1)
-            for group in groups:
-                ends = self.shards.index(int(files[group[0]]))
-                docs = local[group]
-                result[group, 5] = ends[docs]
-                result[group, 4] = ends[docs - 1]
-        result[local == 0, 4] = 0
-        result[:, 2] = result[:, 4] + pieces * self.seq_len
-        result[:, 3] = np.minimum(result[:, 2] + self.seq_len, result[:, 5])
-        return result
+        files, local = files.tolist(), local.tolist()
+        indexes = {file: self.shards.index(file) for file in set(files)}
+        doc_ends = np.array([indexes[file][doc] for file, doc in zip(files, local)], dtype=np.int64)
+        doc_begins = np.array([indexes[file][doc - 1] if doc else 0 for file, doc in zip(files, local)], np.int64)
+        begins = doc_begins + pieces * self.seq_len
+        ends = np.minimum(begins + self.seq_len, doc_ends)
+        return np.stack([sources, files, begins, ends, doc_begins, doc_ends], axis=1)
 
     def _draw(self, cursor: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
         """Choose units and release search buffers before packing the step."""
