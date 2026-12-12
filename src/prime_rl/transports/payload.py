@@ -63,7 +63,6 @@ from prime_rl.transports.batch.materialize import (
     make_dummy_batch,
     materialize_bin,
     mm_cut,
-    pad_micro_batch,
     prepare_sample,
     slice_routed_experts,
     slice_sampler_support,
@@ -903,7 +902,7 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
                     placeholder = _multimodal_placeholder(ref, donors) if ref.images else None
                     samples[position] = placeholder or _placeholder(ref, token_ids)
             _fill_missing_routing(samples, plan.samples)
-        micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in samples]), plan.padding)
+        micro_batch = materialize_bin([prepare_sample(sample) for sample in samples], padding_size=plan.padding)
         if any(ref.images for ref in plan.samples) and micro_batch.mm_refs is None:
             result.unbuildable.append(index)
         if plan.dummy:

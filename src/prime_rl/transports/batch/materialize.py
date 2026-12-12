@@ -71,7 +71,10 @@ def multimodal_sample_error(sample: TrainingSample) -> str | None:
 
 def _tile(data: bytes, size: int) -> bytes:
     """``data`` repeated end to end and cut to ``size`` bytes."""
-    return (data * (size // len(data) + 1))[:size]
+    repeats, tail = divmod(size, len(data))
+    if not tail:
+        return data * repeats
+    return b"".join((data * repeats, memoryview(data)[:tail]))
 
 
 def routed_experts_row_size(routed_experts: RoutedExperts) -> int:
@@ -116,7 +119,7 @@ def _empty_sampler_support(num_tokens: int) -> SamplerSupport:
     return SamplerSupport(ids=b"", counts=bytes(num_tokens * 4), replayed=bytes(num_tokens))
 
 
-def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
+def _pack_routed_experts(samples: Sequence[MicroBatch], padding_size: int = 0) -> RoutedExperts | None:
     routed = [sample.routed_experts for sample in samples if sample.routed_experts is not None]
     if len(routed) != len(samples):
         # Routing replays per micro batch, so one sample without it (e.g. a rollout restored from a
@@ -124,11 +127,20 @@ def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
         # trainer then routes those tokens with its own gate.
         return None
     assert all(r.dtype == routed[0].dtype and r.shape[1:] == routed[0].shape[1:] for r in routed)
-    return RoutedExperts(
-        data=b"".join(r.data for r in routed),
-        shape=[sum(r.shape[0] for r in routed), *routed[0].shape[1:]],
-        dtype=routed[0].dtype,
-    )
+    count = sum(r.shape[0] for r in routed)
+    parts: list[bytes | memoryview] = [r.data for r in routed]
+    # Append the repeated prefix during concatenation to avoid a second full routing buffer.
+    if 0 < padding_size < count:
+        left = padding_size * routed_experts_row_size(routed[0])
+        for r in routed:
+            parts.append(memoryview(r.data)[:left])
+            left -= len(r.data)
+            if left <= 0:
+                break
+    data = b"".join(parts)
+    if padding_size and padding_size >= count:
+        data = _tile(data, (count + padding_size) * routed_experts_row_size(routed[0]))
+    return RoutedExperts(data=data, shape=[count + padding_size, *routed[0].shape[1:]], dtype=routed[0].dtype)
 
 
 def _pack_sampler_support(samples: Sequence[MicroBatch]) -> SamplerSupport | None:
@@ -212,8 +224,8 @@ def prepare_sample(sample: TrainingSample) -> MicroBatch:
     )
 
 
-def materialize_bin(samples: Sequence[MicroBatch]) -> MicroBatch:
-    """Concatenate one-sequence micro batches in order. A stream materializes as soon as one
+def materialize_bin(samples: Sequence[MicroBatch], *, padding_size: int = 0) -> MicroBatch:
+    """Concatenate one-sequence micro batches in order and pad the final sequence. A stream materializes as soon as one
     sample carries it; the samples that lack it get the stream's identity fill."""
     has_ref_logprobs = any(sample.ref_logprobs is not None for sample in samples)
     has_mm_token_type_ids = any(sample.mm_token_type_ids is not None for sample in samples)
@@ -283,7 +295,7 @@ def materialize_bin(samples: Sequence[MicroBatch]) -> MicroBatch:
     assert sum(sequence_lengths) == offset, (sequence_lengths, offset)
     assert sum(seq_lens) == offset, (seq_lens, offset)
 
-    return MicroBatch(
+    batch = MicroBatch(
         input_ids=np.concatenate(input_ids),
         advantages=np.concatenate(advantages),
         loss_mask=np.concatenate(loss_mask),
@@ -300,9 +312,12 @@ def materialize_bin(samples: Sequence[MicroBatch]) -> MicroBatch:
         trace_ids=trace_ids,
         branch_indices=branch_indices,
         staleness=np.concatenate(staleness) if staleness is not None else None,
-        routed_experts=_pack_routed_experts(samples),
         sampler_support=_pack_sampler_support(samples),
     )
+    if padding_size:
+        pad_micro_batch(batch, padding_size)
+    batch.routed_experts = _pack_routed_experts(samples, padding_size)
+    return batch
 
 
 def pad_micro_batch(micro_batch: MicroBatch, padding_size: int) -> MicroBatch:
@@ -315,27 +330,30 @@ def pad_micro_batch(micro_batch: MicroBatch, padding_size: int) -> MicroBatch:
     if padding_size <= 0:
         return micro_batch
 
-    # Identical pad tokens route to the same MoE experts and can overload one EP rank, so text rows pad with their
-    # own tokens. Multimodal rows keep a constant id: a repeated image placeholder would have no feature to receive.
-    # `np.pad` appends zeros of the stream's own dtype unless given another value.
-    tail = (0, padding_size)
+    def padded(values: np.ndarray, fill: int | np.ndarray = 0) -> np.ndarray:
+        result = np.empty(len(values) + padding_size, dtype=values.dtype)
+        result[:-padding_size] = values
+        result[-padding_size:] = fill
+        return result
+
+    # Text rows pad with their own tokens to balance routing. Image placeholders cannot be repeated.
+    ids = micro_batch.input_ids
     if micro_batch.mm_refs is None:
-        # `np.resize` repeats the row end to end.
-        pad_ids = np.resize(micro_batch.input_ids, padding_size)
-        micro_batch.input_ids = np.concatenate([micro_batch.input_ids, pad_ids])
+        padding = ids[:padding_size] if padding_size <= len(ids) else np.resize(ids, padding_size)
+        micro_batch.input_ids = padded(ids, padding)
     else:
-        micro_batch.input_ids = np.pad(micro_batch.input_ids, tail, constant_values=1)
-    micro_batch.advantages = np.pad(micro_batch.advantages, tail)
-    micro_batch.loss_mask = np.pad(micro_batch.loss_mask, tail)
-    micro_batch.position_ids = np.concatenate([micro_batch.position_ids, np.arange(padding_size, dtype=np.int32)])
+        micro_batch.input_ids = padded(ids, 1)
+    micro_batch.advantages = padded(micro_batch.advantages)
+    micro_batch.loss_mask = padded(micro_batch.loss_mask)
+    micro_batch.position_ids = padded(micro_batch.position_ids, np.arange(padding_size, dtype=np.int32))
     micro_batch.sequence_lengths[-1] += padding_size
     micro_batch.seq_lens[-1] += padding_size
     micro_batch.padding += padding_size
-    micro_batch.inference_logprobs = np.pad(micro_batch.inference_logprobs, tail)
+    micro_batch.inference_logprobs = padded(micro_batch.inference_logprobs)
     # Use temperature 1.0 for padding tokens (doesn't matter since loss_mask is False)
-    micro_batch.temperatures = np.pad(micro_batch.temperatures, tail, constant_values=1.0)
+    micro_batch.temperatures = padded(micro_batch.temperatures, 1)
     if micro_batch.ref_logprobs is not None:
-        micro_batch.ref_logprobs = np.pad(micro_batch.ref_logprobs, tail)
+        micro_batch.ref_logprobs = padded(micro_batch.ref_logprobs)
     # Padding is loss-masked, so no component trains it; fill every stream
     # with 0.0 (not the pack-boundary defaults) so a padded pure-ce batch
     # still reads as rl-empty to consumers that key off nonzero weights
@@ -343,15 +361,15 @@ def pad_micro_batch(micro_batch: MicroBatch, padding_size: int) -> MicroBatch:
     for stream_name in STREAM_FILL:
         stream = getattr(micro_batch, stream_name)
         if stream is not None:
-            setattr(micro_batch, stream_name, np.pad(stream, tail))
+            setattr(micro_batch, stream_name, padded(stream))
     if micro_batch.mm_token_type_ids is not None:
-        micro_batch.mm_token_type_ids = np.pad(micro_batch.mm_token_type_ids, tail)
+        micro_batch.mm_token_type_ids = padded(micro_batch.mm_token_type_ids)
     if micro_batch.staleness is not None:
-        micro_batch.staleness = np.pad(micro_batch.staleness, tail, constant_values=-1)
+        micro_batch.staleness = padded(micro_batch.staleness, -1)
     # Padding tokens route like the micro batch's own and carry no support.
     routed = micro_batch.routed_experts
     if routed is not None:
-        routed.data += _tile(routed.data, padding_size * routed_experts_row_size(routed))
+        routed.data = _tile(routed.data, len(routed.data) + padding_size * routed_experts_row_size(routed))
         routed.shape[0] += padding_size
     if micro_batch.sampler_support is not None:
         micro_batch.sampler_support.counts += bytes(padding_size * 4)
