@@ -276,6 +276,10 @@ class TaskRef:
     store: EvalTasks
     index: int
 
+    @property
+    def encoded_bytes(self) -> int:
+        return self.store._stored_size(self.store.order[self.index])
+
     @cached_property
     def identity(self) -> tuple[str, str, str]:
         # Workers return keys, including custom keys. Verify against our own typed task once per group.

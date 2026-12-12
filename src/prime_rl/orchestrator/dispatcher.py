@@ -80,6 +80,9 @@ BUFFERED_BATCHES = 1
 """Batches of finished train rollouts that free their permits while they wait for the trainer: enough that the
 trainer finds its next batch ready."""
 
+EVAL_SEND_BYTES = 8 << 20
+"""Give pending sends an event loop turn after scheduling this many encoded task bytes."""
+
 TRAINER_MARGIN = 0.1
 """Train episodes in flight beyond what a bottlenecked trainer consumes over a generation lifetime: rollouts made
 faster than it takes them only wait, while the held permits drain any surplus."""
@@ -216,6 +219,7 @@ class Dispatcher:
         # bound ``out_q``
         self.max_inflight = initial_max_inflight
         self.current_inflight = 0
+        self._scheduled_bytes = 0
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
@@ -529,6 +533,10 @@ class Dispatcher:
         while True:
             if self.policy_update_pending:
                 return
+            if self._scheduled_bytes >= EVAL_SEND_BYTES:
+                self._scheduled_bytes = 0
+                await asyncio.sleep(0)
+                continue
             if self.available_permits <= 0 or self.admission_budget() <= 0:
                 return
 
@@ -658,6 +666,8 @@ class Dispatcher:
         record = monitors.record_request(group.kind, str(group_id))
         live_traces = monitors.wants_live(group.kind, str(group_id))
         group.episodes_to_schedule -= 1
+        if self.train_envs is None and isinstance(group.task, TaskRef):
+            self._scheduled_bytes += group.task.encoded_bytes
         await self.acquire()
         self.admissions_in_window += 1
         # Taken only now that the permit is held: until then a checkpoint still saves it.
