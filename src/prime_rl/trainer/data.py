@@ -1,7 +1,9 @@
+import copy
 import io
 from collections import defaultdict
+from itertools import chain
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import numpy as np
 import torch
@@ -111,6 +113,47 @@ def mixture_changed(saved: dict[str, dict], now: dict[str, dict], log: bool) -> 
     return True
 
 
+def _pending_state(sample: Sample) -> Sample | dict:
+    """Send a compact snapshot for long, unpadded text with shifted targets and consecutive positions."""
+    ids = sample["input_ids"]
+    n = len(ids)
+    if n < 4096 or sample.get("mm_kwargs") is not None or sample.get("mm_token_type_ids") is not None:
+        return sample
+    if sample["seq_lens"] != [n] or sample["loss_mask"].dtype != bool or sample["loss_mask"].shape != (n,):
+        return sample
+    if any(sample[k].dtype != np.int64 or sample[k].shape != (n,) for k in ("input_ids", "target_ids", "position_ids")):
+        return sample
+    if not np.array_equal(sample["target_ids"][:-1], ids[1:]):
+        return sample
+    if not np.array_equal(sample["position_ids"], np.arange(n)):
+        return sample
+    if ids.min() < 0 or ids.max() > np.iinfo(np.int32).max:
+        return sample
+    return {
+        "input_ids": ids.astype(np.int32),
+        "last_target": int(sample["target_ids"][-1]),
+        "mask_bits": np.packbits(sample["loss_mask"]),
+    }
+
+
+def _pending_sample(state: dict) -> Sample:
+    if "last_target" not in state:
+        return cast(Sample, state)
+    n = len(state["input_ids"])
+    tokens = np.empty(n + 1, dtype=np.int64)
+    tokens[:-1] = state["input_ids"]
+    tokens[-1] = state["last_target"]
+    return {
+        "input_ids": tokens[:-1],
+        "target_ids": tokens[1:],
+        "position_ids": np.arange(n),
+        "loss_mask": np.unpackbits(state["mask_bits"], count=n).view(bool),
+        "seq_lens": [n],
+        "mm_kwargs": None,
+        "mm_token_type_ids": None,
+    }
+
+
 class CatDataset(StatefulIterableDataset):
     """Pack samples into rows of at most `seq_len` tokens, padded to a multiple of `pad_to_multiple_of`."""
 
@@ -130,7 +173,7 @@ class CatDataset(StatefulIterableDataset):
             },
         }
         if self.pending_sample is not None:
-            state["pending_sample"] = self.pending_sample
+            state["pending_sample"] = _pending_state(self.pending_sample)
         return state
 
     def load_state_dict(self, state_dict: dict):
@@ -138,7 +181,8 @@ class CatDataset(StatefulIterableDataset):
         self.dataset.num_samples.update(progress.get("num_samples", {}))
         self.dataset.num_tokens.update(progress.get("num_tokens", {}))
         self.dataset.load_state_dict(state_dict["dataset"])
-        self.pending_sample = state_dict.get("pending_sample")
+        pending = state_dict.get("pending_sample")
+        self.pending_sample = _pending_sample(pending) if pending is not None else None
 
     def __iter__(self):
         packed_samples = defaultdict(list)
@@ -146,15 +190,10 @@ class CatDataset(StatefulIterableDataset):
         packed_samples["mm_token_type_ids"] = None
         seq_len = 0
 
-        pending_sample = self.pending_sample
+        samples = self.dataset if self.pending_sample is None else chain((self.pending_sample,), self.dataset)
         self.pending_sample = None
 
-        def samples():
-            if pending_sample is not None:
-                yield pending_sample
-            yield from self.dataset
-
-        for sample in samples():
+        for sample in samples:
             sample_len = len(sample["input_ids"])
             would_overflow = seq_len + sample_len > self.seq_len
             if seq_len > 0 and would_overflow:
@@ -288,6 +327,16 @@ def load_dataloader_state(source: Path | io.BytesIO) -> dict:
     numpy arrays of a sample drawn but not packed yet (``CatDataset.pending_sample``)."""
     with torch.serialization.safe_globals(NUMPY_ARRAY_GLOBALS):
         return torch.load(source, weights_only=True)
+
+
+def checkpoint_dataloader_state(dataloader: StatefulDataLoader) -> dict:
+    """Freeze worker state for an asynchronous save, keeping the full sample format on disk."""
+    state = copy.deepcopy(dataloader.state_dict())
+    for worker in state["_snapshot"]["_worker_snapshots"].values():
+        dataset = worker["dataset_state"]
+        if dataset.get("pending_sample") is not None:
+            dataset["pending_sample"] = _pending_sample(dataset["pending_sample"])
+    return state
 
 
 def get_dataset_state(dataloader: StatefulDataLoader) -> dict:

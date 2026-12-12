@@ -7,6 +7,7 @@ from datasets import Dataset
 
 from prime_rl.configs.components.trainer.data import SFTDataConfig
 from prime_rl.trainer.data import (
+    checkpoint_dataloader_state,
     get_dataset_progress,
     get_dataset_state,
     load_dataloader_state,
@@ -328,3 +329,29 @@ def test_resume_starts_every_worker_at_the_same_draw(
             drawn = {name: state["draws"][name] - state["start"][name] for name in shares}
             # Weighted fair queuing stays within 2 draws of every share (1.2 at most for these weights).
             assert all(abs(drawn[name] - share * sum(drawn.values())) < 2 for name, share in shares.items())
+
+
+def test_pending_snapshot_round_trip():
+    config = fake_config(length="variable", input_ids="random", seq_len=16384)
+    _, loader = setup_fake_dataloader(config)
+    iterator = iter(loader)
+    for _ in range(32):
+        next(iterator)
+        snap = loader.state_dict()["_snapshot"]["_worker_snapshots"]["worker_0"]["dataset_state"]
+        if "last_target" in snap.get("pending_sample", {}):
+            break
+    else:
+        pytest.fail("Expected a compact worker snapshot")
+    assert snap["pending_sample"]["input_ids"].itemsize == 4
+    full = checkpoint_dataloader_state(loader)
+    pending = full["_snapshot"]["_worker_snapshots"]["worker_0"]["dataset_state"]["pending_sample"]
+    assert pending["input_ids"].itemsize == 8 and "last_target" not in pending
+    assert "last_target" in snap["pending_sample"]
+    _, resumed = setup_fake_dataloader(config)
+    resumed.load_state_dict(full)
+    other = iter(resumed)
+    for _ in range(8):
+        left, right = next(iterator), next(other)
+        for field in ("input_ids", "target_ids", "position_ids", "loss_mask", "seq_lens"):
+            assert torch.equal(left[field], right[field])
+    assert get_dataset_state(loader) == get_dataset_state(resumed)

@@ -46,7 +46,7 @@ from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import pull_model_files
-from prime_rl.trainer.data import load_dataloader_state, with_workers
+from prime_rl.trainer.data import checkpoint_dataloader_state, load_dataloader_state, with_workers
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner, load_dcp_metadata
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -933,7 +933,7 @@ class CheckpointManager:
 
         app_state = AppState(model, optimizers, progress)
         # A copy, so a background write holds this step's position of the local dataloader
-        dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
+        dataloader_state = checkpoint_dataloader_state(dataloader) if dataloader is not None else None
         self._build_mapping(model)
 
         if not self.config.async_save:
