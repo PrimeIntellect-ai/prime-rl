@@ -602,7 +602,7 @@ class RLConfig(EntrypointConfig):
     """GPU and node placement of the trainer and inference."""
 
     activation_probe: list[ActivationProbeConfig] = []
-    """Activation probes (``[[activation_probe]]``) the trainer runs on the hidden states of every trained sample."""
+    """Activation probes the trainer runs on the hidden states of each trained sample."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. If None, runs locally."""

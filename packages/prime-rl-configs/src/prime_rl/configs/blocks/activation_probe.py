@@ -1,4 +1,4 @@
-"""Activation probes: user modules that read the model's hidden states during the run and report what they score."""
+"""Activation probes: user modules that score the model's hidden states during a run."""
 
 from typing import Any
 
@@ -8,31 +8,26 @@ from prime_rl.configs.base import BaseConfig
 
 
 class ActivationProbeConfig(BaseConfig):
-    """One ``[[activation_probe]]`` entry. The probe is an ``nn.Module`` with ``layers`` (the indices of HF
-    ``output_hidden_states`` it reads: 0 is the embeddings, ``k`` the residual stream after decoder layer ``k - 1``, -1
-    the final normed state) and ``forward(hidden_states, tokens, mask)``, called once per sample with the sample's
-    HF-style hidden states tuple (tensors in the model's own dtype at ``layers``, None elsewhere), its token ids and its
-    loss mask, returning ``[K]`` (per sample) or ``[seq_len, K]`` (per token). Optional ``names`` names its K
-    outputs."""
+    """One ``[[activation_probe]]`` entry. A probe is an ``nn.Module`` whose ``layers`` lists the HF
+    ``output_hidden_states`` indices it reads and whose ``forward(hidden_states, tokens, mask)`` returns scores per
+    sample or per token. The interface is documented in ``prime_rl.trainer.activation_probe``."""
 
     import_path: str = Field(pattern=r"^[\w.]+\.\w+$")
-    """Import path of the probe module, or of a class or function that builds it (``my_probes.RefusalProbe``). It
-    must be importable on every trainer node, e.g. through ``PYTHONPATH`` in ``[trainer.env_vars]``."""
+    """Import path of the probe, or of a class or function that builds it, e.g. ``my_probes.RefusalProbe``. Every
+    trainer node must be able to import it, e.g. via ``PYTHONPATH`` in ``[trainer.env_vars]``."""
 
     name: str | None = Field(None, pattern=r"^[^/]+$")
-    """Name of the probe's metrics. If None, the probe's own ``name`` attribute, else the last part of
-    ``import_path``. Metrics are ``activation_probe/<name>`` for a single unnamed output,
-    ``activation_probe/<name>/<k>`` for several, and ``activation_probe/<name>/<output name>`` with ``names``. It
-    cannot contain ``/``."""
+    """Metric prefix: metrics are logged as ``activation_probe/<name>``. Defaults to the probe's ``name`` attribute,
+    else the last part of ``import_path``. Cannot contain ``/``."""
 
     kwargs: dict[str, Any] = Field(default_factory=dict)
-    """Keyword arguments for the class or function that builds the probe, e.g. a weights path. An ``import_path``
-    that names a module instance takes none."""
+    """Arguments for the class or function that builds the probe, e.g. a weights path. Not allowed when
+    ``import_path`` names a module instance."""
 
 
 def check_probe_names(probes: list[ActivationProbeConfig]) -> list[ActivationProbeConfig]:
-    """Reject entries whose metric names surely collide: the same ``name``, or the same ``import_path`` without one.
-    The trainer checks the resolved names again once it has loaded the probes."""
+    """Reject entries with the same ``name``, or the same ``import_path`` and no ``name``. The trainer checks the final
+    names again after loading the probes."""
     keys = [probe.name or probe.import_path for probe in probes]
     if len(set(keys)) != len(keys):
         raise ValueError(f"Activation probe entries {keys} collide; set a distinct `name` on each")

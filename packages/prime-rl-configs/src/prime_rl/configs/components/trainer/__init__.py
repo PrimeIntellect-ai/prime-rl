@@ -82,8 +82,8 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Transport used to broadcast updated weights from trainer to inference."""
 
     activation_probe: list[ActivationProbeConfig] = []
-    """Probes run on the hidden states of every trained sample, logged as ``activation_probe/...`` metrics. The ``rl``
-    entrypoint fills it from its ``[[activation_probe]]`` entries."""
+    """Probes to run on the hidden states of each trained sample, logged as ``activation_probe/...``. The ``rl``
+    entrypoint fills it from ``[[activation_probe]]``."""
 
     @field_validator("activation_probe")
     @classmethod

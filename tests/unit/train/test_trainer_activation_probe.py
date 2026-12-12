@@ -13,7 +13,7 @@ from prime_rl.trainer import activation_probe
 from prime_rl.trainer.activation_probe import setup_activation_probe
 
 H = 8
-# Three packed sequences, the last with no tokens to score and one trailing padding row folded into its length
+# Three packed sequences; the last has an empty mask and ends with one padding token counted in its length
 LENGTHS, PADDING = [3, 4, 3], 1
 SPANS = [(0, 3), (3, 7), (7, 9)]
 MASK = torch.tensor([[False, True, True, False, True, False, True, False, False, False]])
@@ -43,9 +43,8 @@ class Norm(nn.LayerNorm):
 
 
 class AttentionPoolingProbe(nn.Module):
-    """Attends over the written tokens with a query read at the embeddings, pools the final normed state and the
-    residual stream after the second layer, and scores the pooled state by cosine similarity to two directions: two
-    unnamed scores per sequence."""
+    """Attention-pools hidden states -1 and 2 over the tokens in ``mask``, with attention weights from hidden state 0:
+    two unnamed cosine scores per sample."""
 
     layers = [-1, 0, 2]
 
@@ -64,7 +63,7 @@ class AttentionPoolingProbe(nn.Module):
 
 
 class TokenProbe(nn.Module):
-    """One cosine score per token against the residual stream after the first layer, and that layer's update."""
+    """Two named scores per token: a cosine similarity and the first layer's update norm."""
 
     layers = [1, 0]
     names = ["cosine", "update"]
@@ -86,8 +85,7 @@ class EchoProbe(nn.Module):
 
 
 class NormProbe(nn.Module):
-    """One unnamed score per sequence: the scaled mean norm of the written tokens' embeddings, under the probe's own
-    name."""
+    """One unnamed score per sample, logged under the probe's own ``name``."""
 
     name = "norm"
     layers = [0]
@@ -104,7 +102,7 @@ NORM_PROBE = NormProbe()
 
 
 class HalfProbe(nn.Module):
-    """A probe kept in bf16, which takes the activations in the model's own dtype."""
+    """A bf16 probe, which gets the bf16 model's activations uncast."""
 
     layers = [1]
 
@@ -136,8 +134,8 @@ def make_model(extra: torch.Tensor | None = None, output_scale: float = 1.0) -> 
 
 
 def hidden_states(model: nn.Module, embeddings: torch.Tensor) -> list[torch.Tensor]:
-    """Runs the model like a decoder and returns what HF ``output_hidden_states`` would: the embeddings, each layer's
-    output residual stream, with the last replaced by the final normed state (without a folded logit scale)."""
+    """Run the model and return what HF ``output_hidden_states`` would: the last entry is the final normed state,
+    without a folded logit scale."""
     states = [embeddings]
     for layer in model.model.layers:
         output = layer(states[-1])
@@ -157,11 +155,9 @@ def sample(states, layers, start, end):
 @pytest.mark.parametrize("output_scale", [1.0, 0.25])
 @pytest.mark.parametrize("extra", [None, torch.zeros(1, dtype=torch.long)])
 def test_probe_reads_hf_hidden_states_across_layers_and_tokens(extra, output_scale):
-    """Without probes nothing is wrapped. With one, each packed sequence's HF hidden_states at its layers (the
-    embeddings, a layer's output, the final normed state without a logit scale folded into the norm, ``None``
-    elsewhere) reach it without the padding, and it pools over tokens; sequences without tokens to score are skipped
-    and masked out. The embeddings are read before a compiled layer, and a checkpointed then compiled layer's output
-    once per forward (a backward recompute would give other values), past the integer indices some layers return."""
+    """Each sample gets HF-style hidden states at the probe's layers (None elsewhere) without padding, and empty
+    samples are skipped. Capture works on compiled and checkpointed layers, happens once per forward, not again in the
+    backward recompute, and ignores integer side outputs."""
     model = make_model(extra, output_scale)
     model.model.layers[0].compile(backend="eager", fullgraph=True)
     model.model.layers[1] = checkpoint_wrapper(model.model.layers[1])
@@ -210,9 +206,8 @@ def test_probe_gets_each_samples_tokens_and_mask():
 
 
 def test_several_probes_share_reads_and_get_distinct_names(monkeypatch):
-    """Each probe is keyed by its entry's name, else its own ``name``, else its class name; a single unnamed output is
-    the probe's own key. Each hidden state is read once however many probes read it, and each probe is scored on its
-    own. Colliding names are rejected."""
+    """Names come from the entry, else the probe's ``name``, else its class. Shared hidden states are captured once.
+    Colliding names are rejected."""
     wraps = []
     read_around = activation_probe.read_around
 
@@ -259,7 +254,7 @@ def test_probe_gets_activations_in_the_models_dtype_and_keeps_its_own():
 
 
 def test_probe_entries_pass_kwargs_to_the_probe_builder():
-    """The same probe runs twice, built with different kwargs under distinct names; an instance takes no kwargs."""
+    """One probe class runs twice with different kwargs; a module instance takes none."""
     model = make_model()
     config = ActivationProbeConfig(import_path=f"{__name__}.NormProbe", name="norm2", kwargs={"scale": 2.0})
     score = setup_activation_probe(model, [*probes("NormProbe"), config], device="cpu")
