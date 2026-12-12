@@ -29,7 +29,12 @@ from renderers import RendererConfig
 
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
-from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    DEFAULT_TASK_LOADERS,
+    EnvConfig,
+    EvalSourceConfig,
+    TrainSourceConfig,
+)
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
@@ -312,25 +317,33 @@ class EvalEnv(Env):
     config: EvalSourceConfig
 
     def __init__(
-        self, config: EvalSourceConfig, address: str | None, address_files: list[Path], *, source_count: int = 1
+        self,
+        config: EvalSourceConfig,
+        address: str | None,
+        address_files: list[Path],
+        *,
+        source_count: int = 1,
+        load_slots: asyncio.Semaphore | None = None,
     ) -> None:
         super().__init__(config, address, address_files)
         self.source_count = source_count
+        self.load_slots = load_slots or asyncio.Semaphore(1)
         self.sampling = config.sampling
         self.examples: Sequence[vf.Task] = ()
         self.landed: list[vf.WireEpisode] = []
 
     async def _load_tasks(self) -> None:
         landed, self.landed = self.landed, []
-        self.examples = await asyncio.to_thread(
-            load_eval_tasks,
-            vf.load_taskset(self.config.env.taskset),
-            self.config.select,
-            self.name,
-            source_count=self.source_count,
-            landed=landed,
-            group_size=self.config.group_size,
-        )
+        async with self.load_slots:
+            self.examples = await asyncio.to_thread(
+                load_eval_tasks,
+                vf.load_taskset(self.config.env.taskset),
+                self.config.select,
+                self.name,
+                source_count=self.source_count,
+                landed=landed,
+                group_size=self.config.group_size,
+            )
         self.num_tasks = len(self.examples)
 
     async def aclose(self) -> None:
@@ -442,10 +455,13 @@ class EvalEnvs(Envs[EvalEnv]):
         addresses: dict[tuple[str, str], str | None],
         config_dir: Path,
         replicas: int | None = None,
+        *,
+        max_task_loaders: int = DEFAULT_TASK_LOADERS,
     ):
         self._envs: dict[str, EvalEnv] = {}
+        load_slots = asyncio.Semaphore(max_task_loaders)
         for config in configs:
             name = config.resolved_name
             files = replica_address_files(config_dir, "eval", name, replicas)
-            env = EvalEnv(config, addresses[("eval", name)], files, source_count=len(configs))
+            env = EvalEnv(config, addresses[("eval", name)], files, source_count=len(configs), load_slots=load_slots)
             self._envs[env.name] = env

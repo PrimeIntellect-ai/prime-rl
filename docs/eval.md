@@ -85,6 +85,8 @@ Every source's env worker pool is spawned by the eval process unless the source 
 
 The evaluator packs selected task data once and reuses it across epochs. It divides 16 MiB of encoded rows among the sources. A source that exceeds its share or 4,096 rows spills to an anonymous temporary file. Set `TMPDIR` to a fast local filesystem with room for the selection. A shuffled stream can require space for all rows that pass the filters, even with a small `limit`. If a shuffled slice keeps at most a quarter of the rows and a third of the bytes of a spill of at least 64 MiB, the evaluator packs those rows into the front of the file and frees the remaining space before dispatch. The limits exclude the dataset loader, row offsets, active rollouts and the filesystem cache.
 
+The runner counts the finite selection before dispatch. Worker connections start in parallel. Up to two tasksets load at once by default. Set the top-level `max_task_loaders = 1` or pass `--max-task-loaders 1` to reduce overlapping allocations when several sources build large lists. This setting limits taskset loading only. One loader can still allocate more than the entire task cache. Keep the setting unchanged across resume attempts.
+
 ## Live Concurrency
 
 With `--control`, a running eval serves a small API on port 8040 to read and change its episode concurrency, so a shared endpoint's capacity can move between evals without restarting them. `PUT` pins the cap at `target`, outside the configured band too, and `null` hands it back to the adaptive controller. Lowering it cancels nothing: new episodes wait until enough running ones finish. When `PRIME_RL_ADMIN_TOKEN` is set, every request must carry it in the `X-Prime-Admin-Token` header ([Admin Routes](inference.md#admin-routes)).

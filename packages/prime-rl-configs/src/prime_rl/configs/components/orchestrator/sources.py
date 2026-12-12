@@ -232,11 +232,19 @@ class TrainConfig(SourceGroupConfig):
         return self
 
 
+DEFAULT_TASK_LOADERS = 2
+
+
 class EvalSourcesConfig(SourceGroupConfig):
     """Eval sources and the defaults they inherit."""
 
     source: list[EvalSourceConfig] = Field(default_factory=list)
     """Evaluation sources."""
+
+    # Keep the default out of resolved snapshots used for exact resume comparisons.
+    max_task_loaders: int = Field(DEFAULT_TASK_LOADERS, ge=1, exclude_if=lambda n: n == DEFAULT_TASK_LOADERS)
+    """Maximum eval tasksets loaded in parallel. Use one to limit peak host memory
+    for loaders that build Python lists. Independent of rollout concurrency."""
 
     sampling: vf.SamplingConfig = Field(default_factory=vf.SamplingConfig)
     """Sampling that every eval source inherits; can differ from training sampling."""

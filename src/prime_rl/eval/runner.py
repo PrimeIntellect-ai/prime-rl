@@ -108,7 +108,10 @@ class EvalRunner:
 
         get_logger().info("Loading eval environment(s)")
         self.eval_envs = EvalEnvs(
-            config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
+            config.source,
+            with_peer_addresses(config.env_addresses),
+            get_config_dir(self.run_dir),
+            max_task_loaders=config.max_task_loaders,
         )
         if landed:
             # Online evals reuse their selection after every weight update.

@@ -337,6 +337,7 @@ class Orchestrator:
                 with_peer_addresses(config.env_addresses),
                 config_dir,
                 replicas=config.env_worker_pool_replicas,
+                max_task_loaders=config.eval.max_task_loaders,
             )
 
         # Resume below may bump ``policy.version`` and the LoRA model name

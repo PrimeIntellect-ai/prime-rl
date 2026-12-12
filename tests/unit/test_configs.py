@@ -1984,6 +1984,17 @@ def test_pd_role_engines_set_multi_node_dp_sizes():
     )
 
 
+def test_eval_task_loader_limit_preserves_default_resume_snapshot():
+    source = [{"env": {"id": "single_agent"}}]
+    default = EvalConfig(source=source)
+    assert default.max_task_loaders == 2
+    assert "max_task_loaders" not in default.model_dump(mode="json")
+    serial = EvalConfig(source=source, max_task_loaders=1)
+    assert serial.model_dump(mode="json")["max_task_loaders"] == 1
+    with pytest.raises(ValidationError, match="max_task_loaders"):
+        EvalConfig(source=source, max_task_loaders=0)
+
+
 def test_served_eval_accepts_uniform_per_rank_roles_for_internal_dp():
     from prime_rl.configs.components.online_eval import ServedEvalConfig
 
