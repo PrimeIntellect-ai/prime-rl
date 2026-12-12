@@ -69,9 +69,11 @@ def multimodal_sample_error(sample: TrainingSample) -> str | None:
     return None
 
 
-def _tile(data: bytes, size: int) -> bytes:
+def _tile[T: (bytes, bytearray)](data: T, size: int) -> T:
     """``data`` repeated end to end and cut to ``size`` bytes."""
-    return (data * (size // len(data) + 1))[:size]
+    if size <= len(data):
+        return data[:size]
+    return (data * ((size + len(data) - 1) // len(data)))[:size]
 
 
 def routed_experts_row_size(routed_experts: RoutedExperts) -> int:
@@ -102,18 +104,18 @@ def slice_sampler_support(support: SamplerSupport, num_tokens: int) -> SamplerSu
     )
 
 
-def fill_routing(num_tokens: int, shape: Sequence[int], dtype: str, rows: bytes) -> RoutedExperts:
+def fill_routing(num_tokens: int, shape: Sequence[int], dtype: str, rows: bytearray) -> RoutedExperts:
     """Routing rows for ``num_tokens`` tokens that have none: ``rows`` repeated, or, without
     any, distinct expert ids per token (every top-k slot routes to a different expert)."""
     np_dtype = np.dtype(dtype)
     if not rows:
-        rows = np.broadcast_to(np.arange(shape[-1], dtype=np_dtype), (1, *shape)).tobytes()
+        rows = bytearray(np.broadcast_to(np.arange(shape[-1], dtype=np_dtype), (1, *shape)))
     row_size = int(np.prod(shape)) * np_dtype.itemsize
     return RoutedExperts(data=_tile(rows, num_tokens * row_size), shape=[num_tokens, *shape], dtype=np_dtype.name)
 
 
 def _empty_sampler_support(num_tokens: int) -> SamplerSupport:
-    return SamplerSupport(ids=b"", counts=bytes(num_tokens * 4), replayed=bytes(num_tokens))
+    return SamplerSupport(ids=bytearray(), counts=bytes(num_tokens * 4), replayed=bytearray(num_tokens))
 
 
 def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
@@ -125,7 +127,9 @@ def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
         return None
     assert all(r.dtype == routed[0].dtype and r.shape[1:] == routed[0].shape[1:] for r in routed)
     return RoutedExperts(
-        data=b"".join(r.data for r in routed),
+        data=routed[0].data
+        if len(routed) == 1 and isinstance(routed[0].data, bytearray)
+        else bytearray().join(r.data for r in routed),
         shape=[sum(r.shape[0] for r in routed), *routed[0].shape[1:]],
         dtype=routed[0].dtype,
     )
@@ -143,16 +147,16 @@ def _pack_sampler_support(samples: Sequence[MicroBatch]) -> SamplerSupport | Non
     logprobs = None
     if any(support.logprobs is not None for support in supports):
         # NaN marks entries that carry no sampler logprobs.
-        logprobs = b"".join(
+        logprobs = bytearray().join(
             support.logprobs
             if support.logprobs is not None
             else np.full(len(support.ids) // 4, np.nan, np.float32).tobytes()
             for support in supports
         )
     return SamplerSupport(
-        ids=b"".join(support.ids for support in supports),
+        ids=bytearray().join(support.ids for support in supports),
         counts=b"".join(support.counts for support in supports),
-        replayed=b"".join(support.replayed for support in supports),
+        replayed=bytearray().join(support.replayed for support in supports),
         logprobs=logprobs,
     )
 
@@ -351,7 +355,8 @@ def pad_micro_batch(micro_batch: MicroBatch, padding_size: int) -> MicroBatch:
     # Padding tokens route like the micro batch's own and carry no support.
     routed = micro_batch.routed_experts
     if routed is not None:
-        routed.data += _tile(routed.data, padding_size * routed_experts_row_size(routed))
+        # Single-sample batches can share a decoded frame with another plan.
+        routed.data = routed.data + _tile(routed.data, padding_size * routed_experts_row_size(routed))
         routed.shape[0] += padding_size
     if micro_batch.sampler_support is not None:
         micro_batch.sampler_support.counts += bytes(padding_size * 4)

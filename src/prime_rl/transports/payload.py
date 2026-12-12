@@ -106,7 +106,7 @@ def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExp
     elif arr.shape[0] < num_tokens:
         pad = np.zeros((num_tokens - arr.shape[0], *arr.shape[1:]), dtype=arr.dtype)
         arr = np.concatenate([arr, pad], axis=0)
-    return RoutedExperts(data=arr.tobytes(), shape=list(arr.shape), dtype=str(arr.dtype))
+    return RoutedExperts(data=bytearray(arr), shape=list(arr.shape), dtype=str(arr.dtype))
 
 
 def _encode_sampler_support(support: vf.SamplerSupport | None, num_tokens: int) -> SamplerSupport | None:
@@ -126,10 +126,10 @@ def _encode_sampler_support(support: vf.SamplerSupport | None, num_tokens: int) 
     if int(counts.sum()) != len(ids) or (logprobs is not None and len(logprobs) != len(ids)):
         raise ValueError("Sampler support is not aligned to branch tokens")
     return SamplerSupport(
-        ids=np.ascontiguousarray(ids, dtype=np.int32).tobytes(),
+        ids=bytearray(np.ascontiguousarray(ids, dtype=np.int32)),
         counts=np.ascontiguousarray(counts, dtype=np.int32).tobytes(),
-        replayed=np.ascontiguousarray(replayed, dtype=np.bool_).tobytes(),
-        logprobs=np.ascontiguousarray(logprobs, dtype=np.float32).tobytes() if logprobs is not None else None,
+        replayed=bytearray(np.ascontiguousarray(replayed, dtype=np.bool_)),
+        logprobs=bytearray(np.ascontiguousarray(logprobs, dtype=np.float32)) if logprobs is not None else None,
     )
 
 
@@ -846,7 +846,7 @@ def _fill_missing_routing(samples: list[TrainingSample], refs: list[SampleRef]) 
     routed = next((ref for ref in refs if "routed_experts" in ref.fields), None)
     if routed is None:
         return
-    rows = b"".join(sample.routed_experts.data for sample in samples if sample.routed_experts is not None)
+    rows = bytearray().join(sample.routed_experts.data for sample in samples if sample.routed_experts is not None)
     for sample in samples:
         if sample.routed_experts is None:
             sample.routed_experts = fill_routing(len(sample.token_ids), routed.routed_shape, routed.routed_dtype, rows)

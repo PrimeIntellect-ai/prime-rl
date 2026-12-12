@@ -14,8 +14,10 @@ class MMRefs(msgspec.Struct, array_like=True, gc=False):
 
 # Routed experts are large per-token arrays. tolist() is too expensive, so we
 # send raw bytes through msgpack and carry the shape/dtype needed to rebuild.
+# Decode large replay streams as bytearrays (same wire format as bytes) so
+# the packed output can back writable tensors without another full copy.
 class RoutedExperts(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
-    data: bytes
+    data: bytearray
     shape: list[int]  # [seq_len, layers, topk]
     dtype: str
 
@@ -26,10 +28,10 @@ class SamplerSupport(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     a head of the sampler's distribution). ``logprobs`` optionally carries the sampler's float32
     logprob of each id, NaN where a packed sample has none."""
 
-    ids: bytes
+    ids: bytearray
     counts: bytes
-    replayed: bytes
-    logprobs: bytes | None = None
+    replayed: bytearray
+    logprobs: bytearray | None = None
 
 
 # Where an env worker that keeps a trace's samples leaves the references to them:

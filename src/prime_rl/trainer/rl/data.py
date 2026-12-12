@@ -489,12 +489,12 @@ def _decode_support(support: SamplerSupport | None) -> dict[str, Tensor | None]:
     np.cumsum(counts, out=offsets[1:])
     logprobs = None
     if support.logprobs is not None:
-        logprobs = torch.from_numpy(np.frombuffer(support.logprobs, dtype=np.float32).copy())
+        logprobs = torch.from_numpy(np.frombuffer(support.logprobs, dtype=np.float32))
     return dict(
-        support_ids=torch.from_numpy(np.frombuffer(support.ids, dtype=np.int32).copy()),
+        support_ids=torch.from_numpy(np.frombuffer(support.ids, dtype=np.int32)),
         support_logprobs=logprobs,
         support_offsets=torch.from_numpy(offsets),
-        support_replayed=torch.from_numpy(np.frombuffer(support.replayed, dtype=np.bool_).copy()),
+        support_replayed=torch.from_numpy(np.frombuffer(support.replayed, dtype=np.bool_)),
     )
 
 
