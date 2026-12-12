@@ -232,6 +232,7 @@ class Dispatcher:
         self.live_dropped = False
         self.live_task: asyncio.Task | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
+        self._unscheduled: dict[WorkKind, deque[uuid.UUID]] = {"train": deque(), "eval": deque()}
         self.resumed: deque[OpenEpisode] = deque()
         self.foreign: set[str] = set()
         """Ids of the snapshots another run owns that dispatched restore points hold. A
@@ -383,9 +384,7 @@ class Dispatcher:
         rollouts to schedule. An example leaves ``eval_source`` when its group opens
         (``next_fresh_group``), but its ``group_size`` rollouts dispatch one at a time across
         ``fill_inflight`` passes — so the queue can be empty while a group is still mid-schedule."""
-        return bool(self.eval_source) or any(
-            g.kind == "eval" and g.episodes_to_schedule > 0 for g in self.groups.values()
-        )
+        return bool(self.eval_source) or self._next_open_group("eval") is not None
 
     @property
     def is_idle(self) -> bool:
@@ -571,6 +570,16 @@ class Dispatcher:
         get_logger().info(f"Switching dispatcher mode to prefer {prefer} episodes because {reason}")
         self.mode = new_mode
 
+    def _next_open_group(self, kind: WorkKind) -> uuid.UUID | None:
+        """Only groups with unscheduled members can continue. Skip dropped or finished ones once."""
+        pending = self._unscheduled[kind]
+        while pending:
+            group = self.groups.get(pending[0])
+            if group is not None and group.episodes_to_schedule:
+                return pending[0]
+            pending.popleft()
+        return None
+
     async def try_schedule(self, kind: WorkKind) -> bool:
         """Schedule one rollout of ``kind``: prefer continuing an existing
         group (keeps prefix-cache hits); otherwise open a fresh group from
@@ -588,10 +597,8 @@ class Dispatcher:
                 return await self.schedule_group_episode(group_id, self.groups[group_id], resumed=True)
             self.resumed.popleft()  # its group was dropped
 
-        for gid, group in list(self.groups.items()):
-            if group.kind != kind or group.episodes_to_schedule <= 0:
-                continue
-            return await self.schedule_group_episode(gid, group)
+        if (gid := self._next_open_group(kind)) is not None:
+            return await self.schedule_group_episode(gid, self.groups[gid])
 
         if kind == "train" and not self.train_admission_open():
             return False
@@ -600,6 +607,8 @@ class Dispatcher:
             return False
         gid = fresh.group_id or uuid.uuid4()
         self.groups[gid] = fresh
+        if fresh.episodes_to_schedule > 1:
+            self._unscheduled[kind].append(gid)
         return await self.schedule_group_episode(gid, fresh)
 
     def next_fresh_group(self, kind: WorkKind, envs) -> GroupState | None:
@@ -794,6 +803,8 @@ class Dispatcher:
         for group in groups:
             assert group.group_id is not None
             self.groups[group.group_id] = group
+            if group.episodes_to_schedule:
+                self._unscheduled[group.kind].append(group.group_id)
         for episode in episodes:
             if episode.group_id in self.groups:
                 self.groups[episode.group_id].episodes_to_schedule += 1
@@ -1013,6 +1024,8 @@ class Dispatcher:
         tasks = list(self.inflight.keys())
         self.inflight.clear()
         self.groups.clear()
+        for pending in self._unscheduled.values():
+            pending.clear()
         if tasks:
             await self._cancel_claimed(tasks)
 

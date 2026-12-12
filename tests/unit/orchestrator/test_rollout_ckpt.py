@@ -338,6 +338,7 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.admissions_in_window = 0
     d.inflight = {}
     d.groups = {}
+    d._unscheduled = {"train": deque(), "eval": deque()}
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
