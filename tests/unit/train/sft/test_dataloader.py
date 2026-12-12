@@ -32,6 +32,17 @@ def positions(dataloader) -> dict:
     return {worker: {key: state[key] for key in ("step", "epoch", "draws")} for worker, state in states}
 
 
+def test_collate_trims_image_view():
+    from prime_rl.trainer.data import cat_collate
+
+    sample = FakeSource(32, 16).sample(0)
+    image = torch.arange(8 * 512).reshape(8, 512)[2:3]
+    sample["mm_kwargs"] = {"pixel_values": image}
+    packed = cat_collate([sample])["mm_kwargs"]["pixel_values"]
+    assert torch.equal(image, packed)
+    assert packed.untyped_storage().nbytes() == packed.nbytes
+
+
 def test_fake_dataset_single_rank_state():
     # Setup stateful dataloader
     config = fake_config("fixed", "increasing", batch_size=1)

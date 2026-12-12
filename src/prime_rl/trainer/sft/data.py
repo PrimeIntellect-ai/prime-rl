@@ -17,6 +17,7 @@ from prime_rl.configs.components.trainer.data import LossMaskConfig, SFTColumnsC
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,
+    cat_mm_kwargs,
     due,
     get_dataset_state,
     load_dataloader_state,
@@ -69,15 +70,14 @@ class FakeSource:
 
 def _flatten_mm_items(mm_items: dict[str, list[dict[str, Any]]]) -> dict[str, Tensor]:
     """Fold per-item renderer outputs into model-forward tensors."""
-    out: dict[str, Tensor] = {}
+    out: dict[str, list[Tensor]] = {}
     for items in mm_items.values():
         for item in items:
             for key, value in item.items():
                 if not isinstance(value, (np.ndarray, Tensor)):
                     continue
-                tensor = torch.as_tensor(value)
-                out[key] = torch.cat([out[key], tensor], dim=0) if key in out else tensor
-    return out
+                out.setdefault(key, []).append(torch.as_tensor(value))
+    return cat_mm_kwargs(out)
 
 
 def _drop_null_fields(value: Any, path: tuple[str, ...] = ()) -> Any:
