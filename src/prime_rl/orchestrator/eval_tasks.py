@@ -9,10 +9,14 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from itertools import accumulate
 from tempfile import TemporaryFile
-from typing import BinaryIO, overload
+from typing import TYPE_CHECKING, BinaryIO, overload
 
 import msgspec
 import verifiers.v1 as vf
+
+if TYPE_CHECKING:
+    from prime_rl.eval.resume import SavedEpisode
+
 
 MIN_COMPACTION_BYTES = 64 << 20
 MAX_RESIDENT_TASKS = 4096
@@ -70,7 +74,7 @@ class EvalTasks(Sequence[vf.Task]):
         self.max_bytes = max_bytes
         # A one-shot resume may leave gaps at completed positions.
         self._rows: dict[int, bytes] = {}
-        self.restored: list[tuple[int, list[vf.WireEpisode]]] = []
+        self.restored: list[tuple[int, list[SavedEpisode]]] = []
         self.file: BinaryIO | None = None
         self.spooled_bytes = 0
         """Size of the initial spill before a shuffled slice can release it."""
@@ -200,9 +204,9 @@ class EvalTasks(Sequence[vf.Task]):
         self.order = range(0)
 
 
-def _saved_groups(landed: Sequence[vf.WireEpisode]) -> dict[str, list[vf.WireEpisode]]:
+def _saved_groups(landed: Sequence[SavedEpisode]) -> dict[str, list[SavedEpisode]]:
     """Keep each ID once per source and pop the earliest accepted episode first."""
-    saved: dict[str, list[vf.WireEpisode]] = defaultdict(list)
+    saved: dict[str, list[SavedEpisode]] = defaultdict(list)
     seen = set()
     for episode in landed:
         if episode.id in seen:
@@ -223,7 +227,7 @@ def load_eval_tasks(
     name: str,
     *,
     source_count: int = 1,
-    landed: Sequence[vf.WireEpisode] = (),
+    landed: Sequence[SavedEpisode] = (),
     group_size: int = 1,
 ) -> EvalTasks:
     """A selection with landed episodes is for a single standalone epoch."""

@@ -23,6 +23,7 @@ from prime_rl.orchestrator.eval_tasks import EvalTasks
 from prime_rl.orchestrator.types import TaskRequest
 
 if TYPE_CHECKING:
+    from prime_rl.eval.resume import SavedEpisode
     from prime_rl.orchestrator.envs import EvalEnvs
 
 
@@ -34,7 +35,7 @@ class _Epoch:
     rollouts: Counter[str]
 
 
-def _resume_plan(name: str, tasks: Sequence[vf.Task], size: int, saved: list[vf.WireEpisode]):
+def _resume_plan(name: str, tasks: Sequence[vf.Task], size: int, saved: list[SavedEpisode]):
     if isinstance(tasks, EvalTasks) and tasks.restored:
         matches, tasks.restored = tasks.restored, []
         for index, kept in matches:
@@ -89,8 +90,8 @@ class EvalSource(Reconfigurable):
         self.intervals = dict(update.config.eval.intervals)
 
     def trigger(
-        self, step: int, *, force: bool = False, completed: Iterable[vf.WireEpisode] = ()
-    ) -> tuple[list[str], list[vf.WireEpisode]]:
+        self, step: int, *, force: bool = False, completed: Iterable[SavedEpisode] = ()
+    ) -> tuple[list[str], list[SavedEpisode]]:
         """Fire eligible envs and return their names and matched saved episodes. On resume
         ``first_trigger`` is False, so the startup/base eval doesn't re-run.
         ``force`` fires every env regardless of interval (e.g. the evals process's
@@ -103,10 +104,10 @@ class EvalSource(Reconfigurable):
             for name, interval in self.intervals.items()
             if (is_first or force or step % interval == 0) and self.tasks_by_env[name]
         ]
-        saved: dict[str, list[vf.WireEpisode]] = defaultdict(list)
+        saved: dict[str, list[SavedEpisode]] = defaultdict(list)
         for episode in completed:
             saved[episode.env.name or episode.env.id].append(episode)
-        restored: list[vf.WireEpisode] = []
+        restored: list[SavedEpisode] = []
         remaining = sum(len(self.tasks_by_env[name]) for name in fired)
         rollouts = Counter({name: len(self.tasks_by_env[name]) * self.group_sizes[name] for name in fired})
         # Only resume needs content hashes. Keep matches by occurrence so repeated

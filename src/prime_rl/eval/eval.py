@@ -8,8 +8,6 @@ rollouts still owed run (``prime_rl.eval.resume``)."""
 
 from __future__ import annotations
 
-import verifiers.v1 as vf
-
 from prime_rl import monitors
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.entrypoints.eval import EvalConfig
@@ -26,7 +24,7 @@ class Eval:
 
     async def run(self) -> None:
         config = self.config
-        landed: list[vf.WireEpisode] = []
+        landed: list[resume.ArchivedEpisode] = []
         if config.resume:
             # read and set aside before the monitors start: the resumed attempt writes a fresh stream
             landed = resume.take_landed(config.run_dir, config)

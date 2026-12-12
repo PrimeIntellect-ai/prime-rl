@@ -22,7 +22,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import verifiers.v1 as vf
 from renderers import RendererConfig
@@ -42,6 +42,10 @@ from prime_rl.utils.pathing import env_address_file
 
 # Pool replicas start concurrently with the orchestrator. Health checks reach the
 # broker; a reply does not establish worker readiness.
+if TYPE_CHECKING:
+    from prime_rl.eval.resume import SavedEpisode
+
+
 ENV_WORKER_POOL_STARTUP_TIMEOUT = 600.0
 
 SAVE_REPLY_SECONDS = 600.0
@@ -318,7 +322,7 @@ class EvalEnv(Env):
         self.source_count = source_count
         self.sampling = config.sampling
         self.examples: Sequence[vf.Task] = ()
-        self.landed: list[vf.WireEpisode] = []
+        self.landed: list[SavedEpisode] = []
 
     async def _load_tasks(self) -> None:
         landed, self.landed = self.landed, []
