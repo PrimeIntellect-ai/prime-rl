@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -336,7 +337,10 @@ class EnvWorker:
         hook = _episode_hook
         self._slots[request_id.decode()] = slot
         try:
-            async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
+            # The slot owns traces, each of which watches the streamer. A
+            # strong reference back to the slot would keep the episode alive.
+            watched = weakref.proxy(slot)
+            async with DeltaStreamer(lambda: watched.traces, send_delta) as streamer:
                 episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
