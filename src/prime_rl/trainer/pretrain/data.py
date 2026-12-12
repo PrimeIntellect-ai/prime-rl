@@ -171,8 +171,8 @@ class TokenShards:
                         pieces -= 1
                         pieces //= seq_len
                         long += begin
-                        documents.extend(long)
-                        counts.extend(pieces)
+                        documents.extend(memoryview(long).cast("B"))
+                        counts.extend(memoryview(pieces).cast("B"))
                     previous = ends[-1]
                     begin += len(ends)
         return np.frombuffer(documents, dtype=np.int64), np.frombuffer(counts, dtype=np.int64)

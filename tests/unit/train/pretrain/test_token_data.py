@@ -417,6 +417,12 @@ def test_long_documents_are_cached(tmp_path, monkeypatch):
     changed = setup_token_dataset(config, cache_dir=tmp_path / "cache", dp_rank=0, dp_size=1).sampler
     assert changed.long_documents.tolist()[0] == 0
 
+    # Both the global document number and the piece count can exceed a byte.
+    write_shard(tmp_path / "wide" / "00.ds", consecutive_documents([1] * 300 + [16 * 512 + 1]))
+    documents, pieces = TokenShards([tmp_path / "wide"]).long_documents(16)
+    assert documents.tolist() == [300]
+    assert pieces.tolist() == [512]
+
 
 def test_fill_rows():
     """Every row is full. Best fit keeps every item whole where cutting their concatenation every 16 tokens would cut
