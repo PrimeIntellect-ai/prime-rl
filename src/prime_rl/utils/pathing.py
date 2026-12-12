@@ -575,11 +575,14 @@ def marker_exists(marker: Path) -> bool:
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:
+    """Wait until ``path`` exists. Uses ``marker_exists`` so a file another host
+    creates on a shared NFS mount is seen without waiting out the client's
+    cached "not found" answer."""
     logger = get_logger()
     wait_time = 0
     logger.debug(f"Waiting for path `{path}`")
     while True:
-        if path.exists():
+        if marker_exists(path):
             logger.debug(f"Found path `{path}`")
             break
         if wait_time % log_interval == 0 and wait_time > 0:  # Every log_interval seconds
