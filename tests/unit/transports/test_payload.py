@@ -115,7 +115,9 @@ def _rows(counts: bytes, *columns: bytes | None) -> list[tuple]:
     return out
 
 
-def test_fetched_micro_batches_hold_each_branchs_arrays():
+def test_fetched_micro_batches_hold_each_branchs_arrays(monkeypatch):
+    # Force more references than the fetch window and request a plan again after the other plans.
+    monkeypatch.setattr(payload, "PAYLOAD_WORKERS", 1)
     rng = np.random.default_rng(0)
     episodes = [
         _episode(rng, 40, 300),
@@ -144,9 +146,11 @@ def test_fetched_micro_batches_hold_each_branchs_arrays():
         kwargs = dict(seq_len=256, num_data_ranks=2, bin_cost=sum, pad_to_multiple_of=pad)
         with ThreadPoolExecutor(4) as pool:
             for plans in _plans(refs, **kwargs):
+                plans = [*plans, plans[0]]
                 materialized = materialize_micro_batches(plans, pool)
                 rank = materialized.micro_batches
-                assert materialized.failed == [] and materialized.urls
+                assert materialized.failed == []
+                assert materialized.urls == sorted({payload.sample_url(ref) for plan in plans for ref in plan.samples})
                 for mb, plan in zip(rank, plans, strict=True):
                     padding = plan.padding
                     want = [(expected[ref.trace_id], ref.num_tokens) for ref in plan.samples]
