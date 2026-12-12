@@ -245,7 +245,7 @@ class PreparedStep:
     step: int
     digest: int
     """The digest of the step's plans for every data rank (`plan_digest`)."""
-    micro_batches: list[MicroBatch]
+    micro_batches: list[TensorMicroBatch]
     failed: list[int]
     unbuildable: list[int]
     urls: list[str]
@@ -372,7 +372,7 @@ class DataLoader:
             f"Step {prepared.step}'s micro batches were {'ready' if prepared.ahead else 'built after'} "
             "when the trainer took it"
         )
-        return [self._micro_batch_to_tensor(micro_batch) for micro_batch in prepared.micro_batches]
+        return prepared.micro_batches
 
     def _prepare(self, batch: StepBatch, step: int, ahead: bool) -> PreparedStep:
         """Plan the step for every data rank and build this rank's micro batches. Runs on the
@@ -387,7 +387,9 @@ class DataLoader:
             min_version=batch.min_version,
             pad_to_multiple_of=self.pad_to_multiple_of,
         )
+        digest = plan_digest(plans_per_rank)
         plans = plans_per_rank[self.dp_rank]
+        del plans_per_rank
         get_logger().debug(
             f"Planned {len(plans)} micro batches per data rank from {len(batch.samples)} samples of step {step} "
             f"in {format_time(time.perf_counter() - start)}"
@@ -398,10 +400,15 @@ class DataLoader:
             f"Fetched the samples of {len(materialized.micro_batches)} micro batches of step {step} "
             f"in {format_time(time.perf_counter() - start)}"
         )
+        # Convert on the prefetch thread and discard each packed input as soon
+        # as the trainer tensors own its storage.
+        packed = materialized.micro_batches
+        packed.reverse()
+        tensors = [self._micro_batch_to_tensor(packed.pop()) for _ in range(len(packed))]
         return PreparedStep(
             step=step,
-            digest=plan_digest(plans_per_rank),
-            micro_batches=materialized.micro_batches,
+            digest=digest,
+            micro_batches=tensors,
             failed=materialized.failed,
             unbuildable=materialized.unbuildable,
             urls=materialized.urls,
@@ -448,12 +455,12 @@ class DataLoader:
         support = _decode_support(micro_batch.sampler_support)
 
         def stream(name: str, dtype: type[np.generic]) -> Tensor | None:
-            """A per-token stream as a [1, seq] tensor: one numpy copy out of the received frame
-            (which stays read-only) that also widens it to the trainer's dtype."""
+            """Keep writable packed storage when the trainer uses the same dtype."""
             values = getattr(micro_batch, name)
             if values is None:
                 return None
-            return torch.from_numpy(np.frombuffer(values, MICRO_BATCH_DTYPES[name]).astype(dtype)).unsqueeze(0)
+            values = np.frombuffer(values, MICRO_BATCH_DTYPES[name])
+            return torch.from_numpy(values.astype(dtype, copy=not values.flags.writeable)).unsqueeze(0)
 
         return TensorMicroBatch(
             input_ids=stream("input_ids", np.int64),

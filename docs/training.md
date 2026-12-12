@@ -157,6 +157,8 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `--max-steps N` | Stop after `N` trainer steps. Overrides the config value. |
 | `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. The fastest way to debug a misbehaving config. |
 
+Payload fetching uses a separate pool of 32 threads per trainer rank. They share HTTP connections to the same destination for one step, with room for up to 16 extra connections. The fetcher allows 64 outstanding requests, or 16 for a step read entirely from local files. These limits count requests. A large routing or sampler-support body can still use substantial memory. Check both the trainer's socket count and the payload servers' memory when scaling the number of ranks.
+
 ### Algorithms
 
 The RL entrypoint supports several training algorithms, switched via `[orchestrator.train.algo]`'s `type` (see [Algorithms](algorithms.md#the-algorithm-abstraction) for the full reference, model references, and per-algorithm customization):

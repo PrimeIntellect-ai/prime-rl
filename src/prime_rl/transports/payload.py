@@ -41,9 +41,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterable
+from collections import Counter, deque
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -202,6 +204,16 @@ class PayloadServer:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+            timeout = 60
+
+            def end_headers(self) -> None:
+                # Only GET responses have a reusable body framing contract.
+                if self.command != "GET":
+                    self.send_header("Connection", "close")
+                super().end_headers()
+
             def do_GET(self) -> None:
                 blob = server.get(self.path.lstrip("/"))
                 self.send_response(200 if blob is not None else 404)
@@ -599,10 +611,67 @@ def sample_payload_urls(refs: Iterable[SampleRef]) -> list[str]:
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+class _Connections:
+    """Share completed HTTP connections within one step. Never share an in-flight connection."""
+
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.idle: dict[str, list[HTTPConnection]] = {}
+        self.opened = 0
+        self.lock = threading.Lock()
+
+    def read(self, url: str) -> bytes | None:
+        parsed = urlparse(url)
+        host = parsed.netloc
+        with self.lock:
+            if host in self.idle:
+                conn = self.idle[host].pop()
+                if not self.idle[host]:
+                    del self.idle[host]
+            else:
+                conn = HTTPConnection(host, timeout=60)
+                # The executor limits simultaneous readers. Evict an idle
+                # connection on a miss before adding another destination.
+                if self.opened >= self.capacity:
+                    oldest = next(iter(self.idle))
+                    self.idle[oldest].pop().close()
+                    if not self.idle[oldest]:
+                        del self.idle[oldest]
+                    self.opened -= 1
+                self.opened += 1
+        reuse = False
+        try:
+            path = parsed._replace(scheme="", netloc="", fragment="").geturl()
+            conn.request("GET", path)
+            with conn.getresponse() as response:
+                blob = response.read()
+                if response.status not in (200, 404):
+                    raise OSError(f"GET failed with HTTP status {response.status}")
+                reuse = not response.will_close
+                return blob if response.status == 200 else None
+        finally:
+            with self.lock:
+                if reuse:
+                    self.idle.setdefault(host, []).append(conn)
+                else:
+                    self.opened -= 1
+                    conn.close()
+
+    def close(self) -> None:
+        for connections in self.idle.values():
+            for conn in connections:
+                conn.close()
+        self.idle.clear()
+        self.opened = 0
+
+
+def _fetch(url: str, attempts: int = 3, *, connections: _Connections | None = None) -> SampleBody | None:
     """The body at `url`, or None if it is gone (404) or every attempt failed."""
     for attempt in range(attempts):
         try:
+            if connections is not None and url.startswith("http://"):
+                body = connections.read(url)
+                return _decoder.decode(body) if body is not None else None
             with _opener.open(url, timeout=60) as response:
                 return _decoder.decode(response.read())
         except urllib.error.HTTPError as error:
@@ -867,49 +936,93 @@ class Materialized:
     """The fetched samples, for `delete_payloads`."""
 
 
+def _fetch_plans(
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, uses: Counter[str]
+) -> Iterator[list[TrainingSample | None]]:
+    """Fetch in first-use order. Keep a body only until the last branch referencing it."""
+    urls = iter(uses)
+    window = 16 if all(url.startswith("file://") for url in uses) else 64
+    connections = _Connections(pool._max_workers + 16)
+    pending = deque()
+    bodies = {}
+
+    def submit() -> None:
+        if (url := next(urls, None)) is not None:
+            pending.append(pool.submit(_fetch, url, connections=connections))
+
+    try:
+        for _ in range(min(window, len(uses))):
+            submit()
+        for plan in plans:
+            samples = []
+            for ref in plan.samples:
+                url = sample_url(ref)
+                if url not in bodies:
+                    bodies[url] = pending.popleft().result()
+                    submit()
+                body = bodies[url]
+                samples.append(build_sample(body, ref, plan) if body is not None else None)
+                uses[url] -= 1
+                if not uses[url]:
+                    del bodies[url]
+            yield samples
+    finally:
+        for future in pending:
+            future.cancel()
+        for future in pending:
+            if not future.cancelled():
+                future.exception()
+        connections.close()
+
+
 def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized:
     """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
     that could not be fetched: every data rank must reach the step's next collective."""
-    urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
-    bodies = dict(zip(urls, pool.map(_fetch, urls)))
-    built: list[list[TrainingSample | None]] = [
-        [
-            build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
-            for ref in plan.samples
-        ]
-        for plan in plans
-    ]
-    # Release raw SampleBody dicts now that each sample holds only its sliced views/refs.
-    bodies.clear()
-    has_missing_mm = any(
-        ref.images and sample is None
-        for plan, samples in zip(plans, built, strict=True)
-        for ref, sample in zip(plan.samples, samples, strict=True)
-    )
-    donors = (
-        [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
-        if has_missing_mm
-        else []
-    )
-    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
-    for index, plan in enumerate(plans):
-        samples = built[index]
-        built[index] = []
-        if any(sample is None for sample in samples):
-            result.failed.append(index)
-            token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])
-            for position, ref in enumerate(plan.samples):
-                if samples[position] is None:
-                    placeholder = _multimodal_placeholder(ref, donors) if ref.images else None
-                    samples[position] = placeholder or _placeholder(ref, token_ids)
-            _fill_missing_routing(samples, plan.samples)
-        micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in samples]), plan.padding)
-        if any(ref.images for ref in plan.samples) and micro_batch.mm_refs is None:
-            result.unbuildable.append(index)
-        if plan.dummy:
-            micro_batch = make_dummy_batch(micro_batch)
-        assert_token_arrays_aligned(micro_batch)
-        result.micro_batches.append(micro_batch)
+    uses = Counter(sample_url(ref) for plan in plans for ref in plan.samples)
+    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=sorted(uses))
+    stream = _fetch_plans(plans, pool, uses)
+    try:
+        donors = []
+        if any(ref.images for plan in plans for ref in plan.samples):
+            # An absent image can borrow a donor from a later micro batch.
+            built = deque(stream)
+            if any(
+                ref.images and sample is None
+                for plan, group in zip(plans, built, strict=True)
+                for ref, sample in zip(plan.samples, group, strict=True)
+            ):
+                donors = [s for group in built for s in group if s is not None and s.mm_refs is not None]
+            batches = (built.popleft() for _ in plans)
+        else:
+            batches = stream
+        for index, (plan, samples) in enumerate(zip(plans, batches, strict=True)):
+            _append_micro_batch(result, index, plan, samples, donors)
+    finally:
+        stream.close()
     if result.failed:
         get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")
     return result
+
+
+def _append_micro_batch(
+    result: Materialized,
+    index: int,
+    plan: MicroBatchPlan,
+    samples: list[TrainingSample | None],
+    donors: list[TrainingSample],
+) -> None:
+    if any(sample is None for sample in samples):
+        result.failed.append(index)
+        token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])
+        for position, ref in enumerate(plan.samples):
+            if samples[position] is None:
+                placeholder = _multimodal_placeholder(ref, donors) if ref.images else None
+                samples[position] = placeholder or _placeholder(ref, token_ids)
+        _fill_missing_routing(samples, plan.samples)
+    micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in samples]), plan.padding)
+    if any(ref.images for ref in plan.samples) and micro_batch.mm_refs is None:
+        result.unbuildable.append(index)
+    if plan.dummy:
+        micro_batch = make_dummy_batch(micro_batch)
+    assert_token_arrays_aligned(micro_batch)
+    result.micro_batches.append(micro_batch)
