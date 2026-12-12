@@ -24,7 +24,7 @@ from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
-from prime_rl.env.encoding import pack, unpack
+from prime_rl.env.encoding import pack, pack_buffer, unpack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -252,6 +252,9 @@ class EnvWorker:
             )
         # This worker's episode bound (`serve.max_concurrent`), spanning requests.
         self._gate = asyncio.Semaphore(max_concurrent) if max_concurrent else None
+        # Only one eval record encoder at a time. Otherwise completed records
+        # can fill the worker heap before the event loop sends the first reply.
+        self._eval_record_lock = asyncio.Lock()
         # In-flight run tasks by wire request_id, so a `cancel` can abort them
         self._running: dict[str, asyncio.Task] = {}
         self._warned_skips: set[str] = set()
@@ -367,6 +370,9 @@ class EnvWorker:
             return response
 
         # A long episode's head and record take a while to build: off the loop.
+        if req.record is not None and req.train is None:
+            async with self._eval_record_lock:
+                return await asyncio.to_thread(reply)
         return await asyncio.to_thread(reply)
 
     async def _save(self, req: SaveRequest) -> SaveResponse:
@@ -487,7 +493,7 @@ class EnvWorker:
             )
             response = BaseResponse(success=False, error=f"{type(e).__name__}: {e}")
         try:
-            data = pack(response.model_dump(mode="python"))
+            data = pack_buffer(response.model_dump(mode="python"))
         except Exception as e:
             # Encoding failures must also reply so clients don't wait indefinitely.
             get_logger().opt(exception=True).warning(f"Failed to encode response - {type(e).__name__}: {e}")
