@@ -180,7 +180,7 @@ def main():
 
     def sigterm_handler(signum, frame):
         logger.warning("Received SIGTERM, terminating all processes...")
-        cleanup_processes(processes)
+        cleanup_processes(processes, parallel=True)
         sys.exit(1)
 
     signal.signal(signal.SIGTERM, sigterm_handler)
@@ -199,7 +199,7 @@ def main():
     finally:
         eval_done.set()
         banner.join()
-        cleanup_processes(processes)
+        cleanup_processes(processes, parallel=True)
     setup_logger(config.log.level, json_logging=config.log.json_logging, log_file=log_file).success("Eval finished!")
 
 
