@@ -378,7 +378,7 @@ class _RunInfo:
 def _stamp_json_run(raw: bytes, run_id: str, run_type: str) -> bytes:
     """Restamp ``run.id`` and ``run.type`` on the episode and each member trace without
     decoding the other fields."""
-    fields = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+    fields: dict[str, Any] = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
     run = msgspec.json.decode(fields["run"]) if "run" in fields else {}
     if not isinstance(run, dict):
         run = {}
@@ -394,7 +394,7 @@ def _stamp_json_run(raw: bytes, run_id: str, run_type: str) -> bytes:
             t_run["id"] = run_id
             t_run["type"] = run_type
             trace["run"] = msgspec.Raw(msgspec.json.encode(t_run))
-        fields["traces"] = msgspec.Raw(msgspec.json.encode(traces))
+        fields["traces"] = traces
     return msgspec.json.encode(fields)
 
 
