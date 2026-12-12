@@ -30,6 +30,9 @@ class ElasticPoolConfig(BaseConfig):
     """Episodes per worker for the scale-up trigger: add a worker once in-flight episodes
     reach 90% of `workers * multiplex`."""
 
+    def should_grow(self, workers: int, in_flight: int) -> bool:
+        return (self.max_workers is None or workers < self.max_workers) and in_flight >= 0.9 * workers * self.multiplex
+
 
 # Discriminated on `type` so the CLI selects with `--serve.pool.type static|elastic`.
 PoolConfig = Annotated[StaticPoolConfig | ElasticPoolConfig, Field(discriminator="type")]
