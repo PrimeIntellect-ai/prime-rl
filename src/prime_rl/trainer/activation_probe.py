@@ -53,9 +53,9 @@ def read_around(module: nn.Module, before=None, after=None) -> None:
     module._compiled_call_impl = call_and_read
 
 
-def score_probe(name, probe, names, inputs, scored, mask, env_ids, starts):
+def score_probe(name, probe, names, inputs, scored, mask):
     """Run one probe on each sample's ``(hidden_states, tokens, mask)`` and return its metrics as ``{key: (values,
-    mask, env_ids)}``."""
+    mask)}``."""
     outputs = [probe(*args).float() if s else None for args, s in zip(inputs, scored)]
     first = next(o for o in outputs if o is not None)
     per_sequence = first.ndim < 2
@@ -75,10 +75,10 @@ def score_probe(name, probe, names, inputs, scored, mask, env_ids, starts):
         values.append(output)
     values = torch.cat(values)
     if per_sequence:  # one value per sample, counted only for scored samples
-        mask, env_ids = torch.tensor(scored, device=mask.device), env_ids[starts]
+        mask = torch.tensor(scored, device=mask.device)
     keys = names or (range(num_outputs) if num_outputs > 1 else [None])
     return {
-        f"activation_probe/{name}" + ("" if key is None else f"/{key}"): (values[:, k], mask, env_ids)
+        f"activation_probe/{name}" + ("" if key is None else f"/{key}"): (values[:, k], mask)
         for k, key in enumerate(keys)
     }
 
@@ -135,8 +135,8 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
             read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
 
     @torch.no_grad()
-    def score(sequence_lengths, loss_mask, env_ids, input_ids, padding=0, cp_group=None):
-        """``loss_mask``, ``env_ids`` and ``input_ids`` cover the whole micro batch, unsharded; under CP, hidden states are
+    def score(sequence_lengths, loss_mask, input_ids, padding=0, cp_group=None):
+        """``loss_mask`` and ``input_ids`` cover the whole micro batch, unsharded; under CP, hidden states are
         gathered to match. Trailing ``padding`` is trimmed, and samples with an empty mask are skipped."""
         lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
         bounds = [0, *accumulate(lengths)]
@@ -146,7 +146,7 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
                 h = gather_for_cp_wo_grad(h, cp_group.size(), cp_group)
             rows[k] = h.flatten(0, 1)[: bounds[-1]]
         hiddens.clear()
-        mask, env_ids = loss_mask.reshape(-1)[: bounds[-1]], env_ids.reshape(-1)[: bounds[-1]]
+        mask = loss_mask.reshape(-1)[: bounds[-1]]
         masks = mask.split(lengths)
         scored = torch.stack([m.any() for m in masks]).tolist()  # one host sync per micro batch
         if not any(scored):
@@ -159,7 +159,7 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
                 (tuple(sequences[k][i] if k in read_indices else None for k in range(num_states)), tokens[i], masks[i])
                 for i in range(len(lengths))
             ]
-            stats |= score_probe(name, probe, names, inputs, scored, mask, env_ids, bounds[:-1])
+            stats |= score_probe(name, probe, names, inputs, scored, mask)
         return stats
 
     return score
