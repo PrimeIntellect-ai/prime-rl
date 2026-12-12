@@ -35,6 +35,7 @@ _WEIGHT_SCALE_FLOOR = 0.25
 _MAX_WEIGHT = 4.0
 _INIT_TOKENS = 250.0
 _TOKEN_EMA_DECAY = 0.7
+_MAX_CONSECUTIVE_EMPTY_GROUPS = 2
 
 
 def _beta_fail_moment(alpha: float, beta: float, m: int) -> float:
@@ -126,6 +127,7 @@ class WhittleSampler(TaskSampler):
         self.total_successes = np.zeros(self.num_tasks, dtype=np.float64)
         self.mean_tokens = np.full(self.num_tasks, _INIT_TOKENS, dtype=np.float64)
         self.token_obs = np.zeros(self.num_tasks, dtype=np.int64)
+        self.consecutive_empty = np.zeros(self.num_tasks, dtype=np.int64)
 
         self._step_count = 0
         self._last_step: int | None = None
@@ -238,6 +240,8 @@ class WhittleSampler(TaskSampler):
         base_ks = [0] * self.num_tasks
 
         for idx in range(self.num_tasks):
+            if self.consecutive_empty[idx] >= _MAX_CONSECUTIVE_EMPTY_GROUPS:
+                continue
             snap = snaps[idx]
             r_i = float(snap["rho"])
             if r_i <= 1e-12:
@@ -335,7 +339,10 @@ class WhittleSampler(TaskSampler):
             unseen = [
                 idx
                 for idx in range(self.num_tasks)
-                if self.token_obs[idx] == 0 and self._inflight_k[idx] == 0 and float(snaps[idx]["rho"]) > 1e-12
+                if self.token_obs[idx] == 0
+                and self.consecutive_empty[idx] == 0
+                and self._inflight_k[idx] == 0
+                and float(snaps[idx]["rho"]) > 1e-12
             ]
             if unseen:
                 probe_rem = min(remaining, int(round(budget * self.config.unseen_probe_frac)))
@@ -398,7 +405,8 @@ class WhittleSampler(TaskSampler):
                     heapq.heappush(heap, (-gain, idx, nxt_k, nxt_k + 1))
 
         if not alloc:
-            idx = int(self.rng.integers(0, self.num_tasks))
+            eligible = np.flatnonzero(self.consecutive_empty < _MAX_CONSECUTIVE_EMPTY_GROUPS)
+            idx = int(self.rng.choice(eligible)) if len(eligible) > 0 else int(self.rng.integers(0, self.num_tasks))
             alloc[idx] = min(max(2, k_min), budget)
 
         # Update causal weight normalization across the planned batch before rollouts run.
@@ -545,7 +553,14 @@ class WhittleSampler(TaskSampler):
         ep_trace_groups = list(by_episode.values())
         k = len(ep_trace_groups)
         if k == 0:
+            self.consecutive_empty[idx] += 1
+            if self.consecutive_empty[idx] == _MAX_CONSECUTIVE_EMPTY_GROUPS:
+                get_logger().warning(
+                    f"WhittleSampler quarantining task {task.key!r} after "
+                    f"{_MAX_CONSECUTIVE_EMPTY_GROUPS} consecutive empty/errored groups"
+                )
             return
+        self.consecutive_empty[idx] = 0
 
         raw_rewards = np.clip(
             np.asarray(
@@ -624,6 +639,11 @@ class WhittleSampler(TaskSampler):
             "last_step": self._last_step,
             "pkpo_scale_ema": self._pkpo_scale_ema,
             "beliefs": beliefs,
+            "consecutive_empty": {
+                key: int(self.consecutive_empty[idx])
+                for idx, key in enumerate(self.keys)
+                if self.consecutive_empty[idx] > 0
+            },
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -636,6 +656,7 @@ class WhittleSampler(TaskSampler):
         self._unkeyed_snapshots.clear()
         self._inflight_groups.clear()
         self._inflight_k.fill(0)
+        self.consecutive_empty.fill(0)
 
         saved_beliefs: dict[str, tuple[float, float, float, float, float, int]] = state_dict["beliefs"]
         restored = 0
@@ -654,11 +675,16 @@ class WhittleSampler(TaskSampler):
             restored += 1
         if dropped := len(saved_beliefs) - restored:
             get_logger().info(f"Dropped belief state of {dropped} task(s) no longer in the taskset")
+        for key, cnt in state_dict.get("consecutive_empty", {}).items():
+            idx = self.key_to_idx.get(key)
+            if idx is not None:
+                self.consecutive_empty[idx] = int(cnt)
 
     def metrics(self) -> dict[str, float]:
         out: dict[str, float] = {
             "mean_rho": float(self.rho.mean()),
             "confirmed_frac": float((self.total_successes > 0.0).mean()),
+            "quarantined_frac": float((self.consecutive_empty >= _MAX_CONSECUTIVE_EMPTY_GROUPS).mean()),
         }
         if self._win_groups > 0:
             out["mean_k"] = self._win_k_sum / self._win_groups
