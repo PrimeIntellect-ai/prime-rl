@@ -36,6 +36,7 @@ from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.eval_tasks import load_eval_tasks
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
@@ -81,8 +82,8 @@ class Env:
         self.tasks: Iterator[vf.Task] | None = None
         """The env's selected tasks (``select``), client-side, set at
         ``start()``. A bounded selection is materialized (``num_tasks`` is its count)
-        and iterated from there; an unbounded one streams off the taskset. Consumed once — by ``TrainSource`` (train) or
-        ``EvalEnv.start`` (eval)."""
+        and iterated from there; an unbounded one streams off the taskset.
+        Consumed once by ``TrainSource``. Eval uses ``examples`` instead."""
         self._env_clients: list[EnvClient] = []
         self._in_flight: list[int] = []
         """Runs in flight per replica, to route each run to the least loaded one."""
@@ -121,6 +122,11 @@ class Env:
         await asyncio.gather(
             *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
         )
+        await self._load_tasks()
+        num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
+        get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
+
+    async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
@@ -130,8 +136,6 @@ class Env:
         else:
             self.tasks = iter(taskset)
             self.num_tasks = None
-        num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
-        get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
     def sampling_at(self, step: int) -> vf.SamplingConfig:
         """The sampling for work dispatched at ``step``."""
@@ -312,12 +316,11 @@ class EvalEnv(Env):
         self.sampling = config.sampling
         self.examples: list[vf.Task] = []
 
-    async def start(self) -> None:
-        await super().start()
-        if self.num_tasks is None:
-            raise ValueError(f"Eval env {self.name} has an infinite taskset — set select.limit to bound it")
-        # A fixed eval set, pulled off the tasks once and reused every epoch.
-        self.examples = list(self.tasks)
+    async def _load_tasks(self) -> None:
+        self.examples = await asyncio.to_thread(
+            load_eval_tasks, vf.load_taskset(self.config.env.taskset), self.config.select, self.name
+        )
+        self.num_tasks = len(self.examples)
 
 
 EnvT = TypeVar("EnvT", bound=Env)
