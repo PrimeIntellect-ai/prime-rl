@@ -488,3 +488,20 @@ def test_eod_mask_loss_masks_nothing_on_bos_separated_shards(tmp_path, monkeypat
     monkeypatch.setattr(pretrain_data, "get_logger", lambda: SimpleNamespace(info=infos.append))
     assert detect_separator(TokenShards([tmp_path / "a"]), tokenizer) is None
     assert len(infos) == 1
+
+
+def test_scalar_permutation_matches_each_domain_and_round_key():
+    for size in (1, 2, 253, 510, 8193, 65537):
+        indices = np.arange(size)
+        keys = np.full(size, 456, np.uint64)
+        sizes = np.full(size, size, np.uint64)
+        expected = permute(indices, sizes, keys)
+        for n, key in [(size, keys), (sizes, 456), (size, 456)]:
+            np.testing.assert_array_equal(permute(indices, n, key), expected)
+
+
+def test_repeated_lengths_fill_in_first_row_order():
+    pieces = fill_rows([2] * 1024, 64, 32)
+    np.testing.assert_array_equal(pieces[:, 0], np.repeat(np.arange(64), 16))
+    np.testing.assert_array_equal(pieces[:, 1], np.arange(1024))
+    assert (pieces[:, 2] == 0).all() and (pieces[:, 3] == 2).all()
