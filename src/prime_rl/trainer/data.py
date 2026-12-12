@@ -8,7 +8,7 @@ import torch
 from jaxtyping import Bool, Int
 from torch import Tensor
 from torch.distributed.checkpoint.stateful import Stateful
-from torch.utils.data import IterableDataset, get_worker_info
+from torch.utils.data import IterableDataset, default_collate, get_worker_info
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from prime_rl.configs.components.trainer.data import BaseDataConfig
@@ -182,12 +182,12 @@ class CatDataset(StatefulIterableDataset):
                     raise ValueError("Cannot pack multimodal samples with mixed mm_token_type_ids")
 
                 if packed_samples["mm_kwargs"] is None:
-                    packed_samples["mm_kwargs"] = dict(sample_mm_kwargs)
+                    packed_samples["mm_kwargs"] = {key: [value] for key, value in sample_mm_kwargs.items()}
                 else:
                     if packed_samples["mm_kwargs"].keys() != sample_mm_kwargs.keys():
                         raise ValueError("Cannot pack multimodal samples with different mm_kwargs keys")
                     for key, value in sample_mm_kwargs.items():
-                        packed_samples["mm_kwargs"][key] = torch.cat([packed_samples["mm_kwargs"][key], value], dim=0)
+                        packed_samples["mm_kwargs"][key].append(value)
 
                 if packed_samples["mm_token_type_ids"] is None and sample_mm_type_ids is not None:
                     packed_samples["mm_token_type_ids"] = [np.zeros(seq_len, dtype=np.int64)]
@@ -233,13 +233,27 @@ class CatDataset(StatefulIterableDataset):
             result["loss_mask"] = np.concatenate([result["loss_mask"], np.zeros(pad_len, dtype=bool)])
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
             result["seq_lens"][-1] += pad_len
-        result["mm_kwargs"] = packed["mm_kwargs"]
+        result["mm_kwargs"] = cat_mm_kwargs(packed["mm_kwargs"]) if packed["mm_kwargs"] is not None else None
         if packed["mm_token_type_ids"] is not None:
             type_ids = np.concatenate(packed["mm_token_type_ids"])[:seq_len]
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
         else:
             result["mm_token_type_ids"] = None
+        # A generator can stay suspended at yield while the trainer is busy.
+        packed.clear()
         return result
+
+
+def cat_mm_kwargs(parts: dict[str, list[Tensor]]) -> dict[str, Tensor]:
+    """Concatenate each image field once, preserving item order."""
+    return {key: values[0] if len(values) == 1 else torch.cat(values, dim=0) for key, values in parts.items()}
+
+
+def _share_image(value: Tensor) -> Tensor:
+    # Sending a view through a worker queue shares its entire backing storage.
+    if value.device.type == "cpu" and value.layout == torch.strided and value.untyped_storage().nbytes() > value.nbytes:
+        return default_collate([value])[0]
+    return value
 
 
 def cat_collate(samples: list[Sample]) -> Batch:
@@ -253,7 +267,7 @@ def cat_collate(samples: list[Sample]) -> Batch:
         "loss_mask": torch.from_numpy(sample["loss_mask"]).unsqueeze(0),
         "target_ids": torch.from_numpy(sample["target_ids"]).unsqueeze(0),
         "seq_lens": torch.tensor(sample["seq_lens"], dtype=torch.long),
-        "mm_kwargs": dict(mm_kwargs) if mm_kwargs is not None else None,
+        "mm_kwargs": {k: _share_image(v) for k, v in mm_kwargs.items()} if mm_kwargs is not None else None,
         "mm_token_type_ids": torch.from_numpy(mm_token_type_ids).unsqueeze(0)
         if mm_token_type_ids is not None
         else None,

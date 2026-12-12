@@ -368,6 +368,8 @@ job_name = "my-run"
 
 The shared script passes the trainer rank-0 hostname directly to the online-eval process for NCCL weight broadcasts. With ModelExpress, it starts the server on the trainer head node and points the trainer and the online-eval process at it. Each transfer is synchronous, but eval rollout execution overlaps with later training steps. The allocation remains active while the final eval finishes. Without `max_steps`, online-eval never sees a final broadcast, so the job remains active until walltime. Trainer and online-eval log to one shared W&B run. The trainer creates it, and online-eval finalizes it.
 
+Monitor shared-memory use separately from resident process memory. In particular, an image tensor can be a small view of a larger allocation. The worker copies just the visible part of such views into the output queue.
+
 ### SFT-Specific Knobs
 
 | Knob | What it controls |
