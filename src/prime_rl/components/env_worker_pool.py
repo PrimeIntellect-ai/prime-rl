@@ -34,15 +34,15 @@ def setup_worker(
     log_level: str | None,
     json_logging: bool,
     sandbox_labels: list[str],
-    store: StoreWriter | StoreClient,
-    sample_server: str,
+    store: StoreWriter | StoreClient | None,
+    sample_server: str | None,
     output_dir: Path,
 ) -> None:
     setup_env_worker_pool_logging(log_level, json_logging)
     set_base_sandbox_labels(sandbox_labels)
     set_save_root(output_dir)
     # Episode streams never carry training arrays; the hook keeps them in the replica's store.
-    set_episode_hook(PayloadHook(store=store))
+    set_episode_hook(PayloadHook(store=store) if store is not None else None)
     set_sample_server(sample_server)
 
 
@@ -153,22 +153,27 @@ def run_pool(config: EnvWorkerPoolConfig):
             and any(agent.runtime.type == "prime" for agent in agent_config_fields(config.env).values())
         ):
             sandbox_labels.append(stack.enter_context(register_sandbox_pool(Path(attempt_dir))))
-        directory = None
-        if config.store_dir is not None:
-            # The sample server serves the samples the env workers write, so they outlive
-            # any one env worker.
-            config.store_dir.mkdir(parents=True, exist_ok=True)
-            remove_dead_stores(config.store_dir)
-            prefix = f"{socket.gethostname()}-{os.getpid()}-"
-            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=config.store_dir)))
-        sample_server, death_pipe, store_url, sample_server_address = start_sample_server(config, directory)
-        stopping, crashed = threading.Event(), threading.Event()
-        # Unwound last to first: mark the stop, then end the worker.
-        stack.callback(stop_sample_server, sample_server)
-        stack.callback(death_pipe.close)
-        stack.callback(stopping.set)
-        threading.Thread(target=stop_pool_with, args=(sample_server, stopping, crashed), daemon=True).start()
-        store = StoreWriter(directory, store_url) if directory is not None else StoreClient(store_url)
+        sample_server = None
+        sample_server_address = None
+        store = None
+        crashed = threading.Event()
+        if not config.eval_only:
+            directory = None
+            if config.store_dir is not None:
+                # The sample server serves the samples the env workers write, so they outlive
+                # any one env worker.
+                config.store_dir.mkdir(parents=True, exist_ok=True)
+                remove_dead_stores(config.store_dir)
+                prefix = f"{socket.gethostname()}-{os.getpid()}-"
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=config.store_dir)))
+            sample_server, death_pipe, store_url, sample_server_address = start_sample_server(config, directory)
+            stopping = threading.Event()
+            # Unwound last to first: mark the stop, then end the worker.
+            stack.callback(stop_sample_server, sample_server)
+            stack.callback(death_pipe.close)
+            stack.callback(stopping.set)
+            threading.Thread(target=stop_pool_with, args=(sample_server, stopping, crashed), daemon=True).start()
+            store = StoreWriter(directory, store_url) if directory is not None else StoreClient(store_url)
         # Apply logging, sandbox labels, the payload hook and the sample server's address in
         # the broker and every env worker.
         run_env_worker_pool(
@@ -188,7 +193,7 @@ def run_pool(config: EnvWorkerPoolConfig):
             max_concurrent=config.serve.max_concurrent,
         )
         # The pool stops on the SIGTERM a crash sends, as on a clean shutdown; only this tells them apart.
-        if crashed.is_set():
+        if sample_server is not None and crashed.is_set():
             raise RuntimeError(f"The sample server crashed (exit code {sample_server.exitcode})")
 
 
