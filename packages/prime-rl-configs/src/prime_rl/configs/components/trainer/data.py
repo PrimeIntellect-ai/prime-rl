@@ -53,6 +53,9 @@ class BaseDataConfig(BaseConfig):
     num_workers: int = Field(1, ge=1)
     """Number of dataloader worker processes. Batches are prepared and pinned in the background so tokenization/packing overlaps with training."""
 
+    prefetch_factor: int = Field(2, ge=1)
+    """Packed rows to prefetch per worker on each rank. Set to 1 to reduce shared and pinned host memory."""
+
     pad_to_seq_len: bool = False
     """Pad every packed row to ``seq_len * micro_batch_size`` instead of to a multiple of ``model.cp``. Rows then have
     one static shape, which avoids recompilation on dynamic sequence lengths (torch.compile, DeepGEMM JIT kernels, ...)
