@@ -15,7 +15,7 @@ import zmq
 import zmq.asyncio
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.env import EnvConfig
-from verifiers.v1.delta import DeltaStreamer
+from verifiers.v1.delta import DeltaStreamer, TraceCursor, dump
 from verifiers.v1.env import RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
 from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
@@ -112,6 +112,42 @@ def progress_delta(delta: dict) -> dict | None:
     if changed := {key: value for key, value in (delta.get("set") or {}).items() if key in ("errors", "timing")}:
         progress["set"] = changed
     return progress if len(progress) > 1 else None
+
+
+class ProgressStreamer(DeltaStreamer):
+    """For evals without a live viewer, diff only the fields consumed by
+    progress_delta. Keep the streamer's notification, retry and flush ordering
+    without walking the message graph or serializing any token arrays."""
+
+    def diff(self, everything: bool = False) -> list[tuple[str, dict, TraceCursor | None]]:
+        traces = list(self.traces())
+        live = {trace.id for trace in traces}
+        for gone in self._dirty.keys() - live - self.cursors.keys():
+            del self._dirty[gone]
+        deltas = [(key, {"trace": key, "discard": True}, None) for key in self.cursors if key not in live]
+        for trace in traces:
+            sent = self.cursors.get(trace.id)
+            if sent is not None and (sent.attempt != trace.attempt or sent.generation != trace.generation):
+                sent = None
+            if sent is not None and not everything and trace.id not in self._dirty:
+                continue
+            cursor = TraceCursor(trace.attempt, trace.generation)
+            delta = {"trace": trace.id}
+            if sent is None:
+                delta["open"] = {}
+            start = sent.sent["calls"] if sent is not None else 0
+            cursor.sent["calls"] = len(trace.calls)
+            if len(trace.calls) > start:
+                delta["calls"] = [dump(call, include={"usage", "acp"}) for call in trace.calls[start:]]
+            cursor.scalars = dump(trace, include={"errors", "timing"})
+            changed = {k: v for k, v in cursor.scalars.items() if sent is None or sent.scalars.get(k) != v}
+            if changed:
+                delta["set"] = changed
+            if len(delta) > 1:
+                deltas.append((trace.id, delta, cursor))
+            else:
+                self._dirty.pop(trace.id, None)
+        return deltas
 
 
 def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, group_id: str | None) -> None:
@@ -339,7 +375,8 @@ class EnvWorker:
             # The slot owns traces, each of which watches the streamer. A
             # strong reference back to the slot would keep the episode alive.
             watched = weakref.proxy(slot)
-            async with DeltaStreamer(lambda: watched.traces, send_delta) as streamer:
+            stream = ProgressStreamer if not req.live and req.train is None else DeltaStreamer
+            async with stream(lambda: watched.traces, send_delta) as streamer:
                 episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
