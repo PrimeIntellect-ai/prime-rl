@@ -65,6 +65,7 @@ def test_attention_flops_match_hand_count(name: str):
         model = custom_causal_lm_from_config(config, attn_implementation="flash_attention_3")
     counter = FlopCounter(model)
     assert counter([N]) - N * counter.matmul_flops_per_token == attention_flops > 0
+    assert counter([N, N // 2, N]) == 2 * counter([N]) + counter([N // 2])
 
 
 def test_active_params_count_attention_and_mlp_weights():
