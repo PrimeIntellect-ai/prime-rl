@@ -114,7 +114,7 @@ def test_zero_weight_source_is_never_drawn(source):
     assert {_content(next(dataiter))[0] for _ in range(10)} == {"b"}
 
 
-@pytest.mark.parametrize("dp_size", [2, 3])
+@pytest.mark.parametrize("dp_size", [2, 3, 37])
 def test_ranks_split_the_same_draws(source, dp_size: int):
     def contents(dp_rank: int, dp_size: int, count: int) -> list[str]:
         dataset = SFTDataset(

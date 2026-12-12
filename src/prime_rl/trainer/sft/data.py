@@ -1,5 +1,7 @@
+import heapq
 import itertools
 import json
+import math
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
@@ -17,7 +19,6 @@ from prime_rl.configs.components.trainer.data import LossMaskConfig, SFTColumnsC
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,
-    due,
     get_dataset_state,
     load_dataloader_state,
     mixture_changed,
@@ -369,7 +370,7 @@ class HFSource:
 class SFTDataset(StatefulIterableDataset):
     """Samples drawn from one or more sources by weight.
 
-    The sources take turns by due time (weighted fair queuing, `due`): the next draw goes to the source with the
+    The sources take turns by due time (weighted fair queuing): the next draw goes to the source with the
     smallest ``(draws + 1 - start) / weight``, ties to the first, so every stretch of draws holds the mixture; ``start``
     is every source's draws when the mixture last changed. Without weights, a source's weight is its number of rows,
     and every ``sum(rows)`` draws read each source exactly once (an epoch). Every data rank walks the same draws and
@@ -509,9 +510,6 @@ class SFTDataset(StatefulIterableDataset):
             skipped += (furthest["step"] - data_rank - 1) // data_world - (step - data_rank - 1) // data_world + pending
         return furthest["step"], skipped
 
-    def next_source(self) -> int:
-        return int(np.argmin(due(np.array(self.draws) + 1, np.array(self.start), np.array(self.weights))))
-
     def progress(self, state: dict) -> dict[str, float]:
         """Every source's draws and, for a source with rows, its passes over them (``epoch``) in ``state``."""
         metrics = {}
@@ -524,11 +522,53 @@ class SFTDataset(StatefulIterableDataset):
 
     def __iter__(self):
         self._setup_world_info()
-        while self.max_epochs is None or self.step < self.max_epochs * self.num_rows:
-            index = self.next_source()
-            source, k = self.sources[index], self.draws[index]
-            self.draws[index] += 1
-            self.step += 1
+        limit = None if self.max_epochs is None else self.max_epochs * self.num_rows
+
+        def next_due(i: int) -> tuple[float, int]:
+            # The source index breaks ties in configuration order.
+            return (self.draws[i] + 1 - self.start[i]) / self.weights[i], i
+
+        active = [i for i, weight in enumerate(self.weights) if weight > 0]
+        total_weight = sum(self.weights[i] for i in active)
+
+        def skip_prefix(count: int) -> int:
+            # Jump to just before the requested draw. By time t source i is due floor(t * weight[i])
+            # draws. Check the boundary using the heap's actual floating-point ordering, including ties.
+            drawn = sum(self.draws[i] - self.start[i] for i in active)
+            t = (drawn + count - 1) / total_weight
+            if not math.isfinite(t) or not math.isfinite(total_weight):
+                return count
+            through = [int(t * self.weights[i]) for i in active]
+            skipped = sum(through) - drawn
+            if not 0 < skipped < count:
+                return count
+            for i, n in zip(active, through):
+                weight = self.weights[i]
+                if n < self.draws[i] - self.start[i] or not n / weight <= t < (n + 1) / weight:
+                    return count
+            for i, n in zip(active, through):
+                self.draws[i] = self.start[i] + n
+            queue[:] = [next_due(i) for i in active]
+            heapq.heapify(queue)
+            return count - skipped
+
+        queue = [next_due(i) for i in active]
+        heapq.heapify(queue)
+        while limit is None or self.step < limit:
+            # Advance up to and including this rank's next draw. A single active source can jump directly.
+            count = (self.data_rank - self.step) % self.data_world_size + 1
+            if limit is not None:
+                count = min(count, limit - self.step)
+            if len(queue) == 1:
+                index = queue[0][1]
+                self.draws[index] += count
+            else:
+                remaining = skip_prefix(count) if count >= 12 * len(queue) else count
+                for _ in range(remaining):
+                    index = queue[0][1]
+                    self.draws[index] += 1
+                    heapq.heapreplace(queue, next_due(index))
+            self.step += count
             if self.num_rows:
                 rows_drawn = sum(draws for source, draws in zip(self.sources, self.draws) if source.size is not None)
                 self.epoch = max(rows_drawn - 1, 0) // self.num_rows
@@ -537,7 +577,8 @@ class SFTDataset(StatefulIterableDataset):
             if (self.step - 1) % self.data_world_size != self.data_rank:
                 continue
 
-            sample = source.sample(k)
+            source = self.sources[index]
+            sample = source.sample(self.draws[index] - 1)
             if sample is None:
                 continue
             self.num_samples[source.name] += 1
