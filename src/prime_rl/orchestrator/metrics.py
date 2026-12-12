@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import chain, repeat
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
@@ -81,14 +82,17 @@ class Stat:
     def min(self) -> float:
         return float(min(self.values)) if self.values else 0.0
 
-    def percentile(self, q: float) -> float:
-        if not self.values:
+    @staticmethod
+    def _percentile(values: Sequence[float], q: float) -> float:
+        if not values:
             return 0.0
-        values = sorted(self.values)
         rank = q / 100 * (len(values) - 1)
         low = int(rank)
         high = min(low + 1, len(values) - 1)
         return float(values[low] + (values[high] - values[low]) * (rank - low))
+
+    def percentile(self, q: float) -> float:
+        return self._percentile(sorted(self.values), q)
 
     def p10(self) -> float:
         return self.percentile(10)
@@ -99,12 +103,28 @@ class Stat:
     def to_dict(self, prefix: str) -> dict[str, float]:
         if not self.values:
             return {}
+        if isinstance(self.values, array) and self.values.typecode == "d" and len(self.values) >= 4096:
+            # Keep a large epoch's sort compact. Python's order for NaNs differs
+            # from NumPy's, so preserve it when a metric is non-finite.
+            import numpy as np
+
+            ordered = self.values[:]
+            view = np.frombuffer(ordered, dtype=np.float64)
+            if np.isfinite(view).all():
+                view.sort()
+            else:
+                ordered = sorted(self.values)
+        else:
+            ordered = sorted(self.values)
+        # The compact sort already inspected every value and ruled out NaNs.
+        # Keep Python's min/max semantics for the fallback path.
+        low, high = (ordered[0], ordered[-1]) if isinstance(ordered, array) else (self.min(), self.max())
         return {
             f"{prefix}/mean": self.mean(),
-            f"{prefix}/max": self.max(),
-            f"{prefix}/min": self.min(),
-            f"{prefix}/p10": self.p10(),
-            f"{prefix}/p90": self.p90(),
+            f"{prefix}/max": high,
+            f"{prefix}/min": low,
+            f"{prefix}/p10": self._percentile(ordered, 10),
+            f"{prefix}/p90": self._percentile(ordered, 90),
         }
 
 
@@ -136,11 +156,14 @@ class MetricWindow:
 
     def extend(self, other: MetricWindow) -> None:
         for key, values in other.distributions.items():
-            self.distributions.setdefault(key, array("d")).extend(values)
+            self._extend_distribution(key, values)
         for key, value in other.counts.items():
             self.count(key, value)
         for prefix, (counts, total) in other.rates.items():
             self.rate(prefix, counts, total)
+
+    def _extend_distribution(self, key: str, values: array) -> None:
+        self.distributions.setdefault(key, array("d")).extend(values)
 
     def to_dict(self) -> dict[str, float]:
         out = dict(self.counts)
@@ -151,6 +174,78 @@ class MetricWindow:
                 f"{prefix}/{name}" if name else prefix: count / total if total else 0.0
                 for name, count in counts.items()
             }
+        return out
+
+
+class _EvalWindow(MetricWindow):
+    """Keep a constant series (e.g. unused phases, one-turn counts) as one
+    value and its length. Promote it to an exact distribution on the first change."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.constants: dict[str, tuple[float, int]] = {}
+        self.shared: dict[str, str] = {}
+
+    def add_subsets(self, prefix: str, full: MetricWindow, effective: MetricWindow | None) -> None:
+        """Share the two samples of a distribution until the first filtered
+        observation. A later difference forks only that series, before appending."""
+        if effective is None:
+            # No trace or episode was filtered out. Only the all-trace
+            # error/drop/cancellation rates and their counts differ.
+            effective = MetricWindow()
+            for key, rate in full.rates.items():
+                if not key.endswith(("/has_error", "/cancelled", "/dropped")):
+                    effective.rates[key.replace(f"{prefix}/all/", f"{prefix}/effective/", 1)] = rate
+            for key, values in full.distributions.items():
+                effective.distributions[key.replace(f"{prefix}/all/", f"{prefix}/effective/", 1)] = values
+        for key, values in full.distributions.items():
+            if not values:
+                continue
+            other = key.replace(f"{prefix}/all/", f"{prefix}/effective/", 1)
+            if other not in self.shared and (key in self.distributions or key in self.constants):
+                continue
+            other_values = effective.distributions.get(other)
+            if values is other_values or values == other_values:
+                self.shared[other] = key
+                del effective.distributions[other]
+            elif self.shared.pop(other, None) is not None:
+                if key in self.constants:
+                    self.constants[other] = self.constants[key]
+                else:
+                    self.distributions[other] = self.distributions[key][:]
+        self.extend(full)
+        self.extend(effective)
+
+    def _extend_distribution(self, key: str, values: array) -> None:
+        if not values:
+            return
+        if key not in self.distributions:
+            value, count = self.constants.get(key, (values[0], 0))
+            if isfinite(value) and values.count(value) == len(values):
+                self.constants[key] = value, count + len(values)
+                return
+            self.constants.pop(key, None)
+            self.distributions[key] = array("d", [value]) * count
+        self.distributions[key].extend(values)
+
+    def mean(self, key: str) -> float:
+        key = self.shared.get(key, key)
+        if key in self.constants:
+            value, count = self.constants[key]
+            if value.is_integer() and abs(value) * count <= 2**53:
+                return value or 0.0
+            return sum(repeat(value, count)) / count
+        return Stat(self.distributions.get(key, ())).mean()
+
+    def to_dict(self) -> dict[str, float]:
+        out = super().to_dict()
+        for key, (value, _) in self.constants.items():
+            out[f"{key}/mean"] = self.mean(key)
+            for name in ("min", "max", "p10", "p90"):
+                out[f"{key}/{name}"] = value
+        for other, key in self.shared.items():
+            for name in ("mean", "min", "max", "p10", "p90"):
+                out[f"{other}/{name}"] = out[f"{key}/{name}"]
         return out
 
 
@@ -744,7 +839,7 @@ class EvalAccumulator:
         self.env_name = env_name
         self.group_size = group_size
         self.prefix = f"eval/{env_name}"
-        self.window = MetricWindow()
+        self.window = _EvalWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
         self.failure_types: dict[str, int] = {}
         self.effective_trace_ids: list[str] = []
@@ -784,9 +879,13 @@ class EvalAccumulator:
             self.policy_versions.add(span.start)
 
         ep_all = EvalEpisodes([episode], self.group_size)
-        ep_eff = ep_all.effective
-        self.window.extend(ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False))
-        self.window.extend(ep_eff.metrics.snapshot(prefix=self.prefix, subset="effective", include_solve_rates=False))
+        full = ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False)
+        effective = None
+        if not episode.traces or not all(_effective_eval_trace(trace) for trace in episode.traces):
+            effective = ep_all.effective.metrics.snapshot(
+                prefix=self.prefix, subset="effective", include_solve_rates=False
+            )
+        self.window.add_subsets(self.prefix, full, effective)
 
         if not episode.traces and episode.group is None:
             return
@@ -830,12 +929,11 @@ class EvalAccumulator:
 
     def summary_means(self) -> dict[str, float]:
         """Scalar means for the console log line."""
-        dist = self.window.distributions
         err_counts, err_total = self.window.rates.get(f"{self.prefix}/all/has_error", ({}, 0))
         return {
             "reward": self._eff_reward[0] / self._eff_reward[1] if self._eff_reward[1] else 0.0,
-            "turns": Stat(dist.get(f"{self.prefix}/effective/num_turns", ())).mean(),
-            "branches": Stat(dist.get(f"{self.prefix}/effective/num_branches", ())).mean(),
+            "turns": self.window.mean(f"{self.prefix}/effective/num_turns"),
+            "branches": self.window.mean(f"{self.prefix}/effective/num_branches"),
             "error": err_counts.get("mean", 0.0) / err_total if err_total else 0.0,
             "truncation": self._eff_truncated[0] / self._eff_truncated[1] if self._eff_truncated[1] else 0.0,
             "timeout": self._all_timeout[0] / self._all_timeout[1] if self._all_timeout[1] else 0.0,

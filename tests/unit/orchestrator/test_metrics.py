@@ -1,4 +1,5 @@
 import math
+from array import array
 from itertools import count
 from types import SimpleNamespace
 
@@ -124,6 +125,11 @@ def test_stat():
     assert (s.p10(), s.p90()) == pytest.approx((1.2, 2.8))  # linear-interpolated percentiles
     assert s.to_dict("p") == pytest.approx({"p/mean": 2.0, "p/max": 3.0, "p/min": 1.0, "p/p10": 1.2, "p/p90": 2.8})
     assert Stat([]).p90() == 0.0 and Stat([]).to_dict("p") == {}
+    # Long epochs sort a compact copy. Later snapshots must still see arrival order.
+    values = [float(i * 7 % 113) for i in range(8193)]
+    packed = array("d", values)
+    assert Stat(packed).to_dict("p") == Stat(values).to_dict("p")
+    assert list(packed) == values
 
 
 def test_numeric_windows_preserve_distributions_and_rate_denominators():
