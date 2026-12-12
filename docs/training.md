@@ -415,6 +415,9 @@ Pulled from the console log and mirrored to W&B.
 | `perf/peak_memory` | peak GPU memory from all sources, max over ranks (GiB) |
 | `perf/non_torch_memory` | GPU memory outside PyTorch's caching allocator (symmetric memory such as Mega MoE's buffers, NCCL, CUDA context), max over ranks (GiB) |
 | `time/step`, `time/forward_backward`, `time/save_ckpt` | step breakdown |
+| `time/micro_batch_wait` | seconds spent getting training rows from the dataloader, summed over the step |
+
+To check for input stalls in SFT or pretraining, compare `time/micro_batch_wait` with `time/step` after warmup. The host may wait while the GPU is still computing. Check for gaps in a GPU trace before increasing `data.num_workers`. Each worker has its own dataset state. For pretraining, keep the global batch size divisible by the data-parallel size times `num_workers` times `micro_batch_size`.
 
 ## Pretraining
 
