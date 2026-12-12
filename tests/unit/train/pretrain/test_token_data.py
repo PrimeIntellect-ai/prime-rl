@@ -428,7 +428,12 @@ def test_fill_rows():
 
 def test_unit_order_needs_no_table():
     for n in [1, 2, 7, 250, 4097]:
-        assert sorted(permute(np.arange(n), n, key=3).tolist()) == list(range(n))
+        indices = np.arange(n)
+        order = permute(indices, n, key=3)
+        assert sorted(order.tolist()) == list(range(n))
+        # A single pass can share a domain and round keys across every index.
+        np.testing.assert_array_equal(permute(indices, np.full(n, n), np.full(n, 3)), order)
+        np.testing.assert_array_equal(indices, np.arange(n))
     assert permute(np.arange(250), 250, key=3).tolist() != permute(np.arange(250), 250, key=4).tolist()
     # Per index domains and keys: two permutations at once.
     both = permute(np.r_[np.arange(7), np.arange(250)], np.r_[[7] * 7, [250] * 250], np.r_[[3] * 7, [4] * 250])

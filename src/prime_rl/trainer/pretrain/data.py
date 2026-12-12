@@ -84,22 +84,32 @@ def permute(indices: np.ndarray, n: np.ndarray | int, key: np.ndarray | int) -> 
 
     A stored permutation (``rng.permutation(n)``) costs 8 bytes per unit in every dataloader worker: fine at 10B tokens,
     tens of GB at 10T. This one builds no table, and a unit's position is a pure function of (key, index)."""
-    values = np.asarray(indices, dtype=np.uint64).copy()
-    n = np.broadcast_to(np.asarray(n, dtype=np.uint64), values.shape)
+    current = np.asarray(indices, dtype=np.uint64)
+    values = np.empty_like(current)
+    n = np.asarray(n, dtype=np.uint64)
+    key = np.asarray(key, dtype=np.uint64)
+    same_domain = n.size == 1 and key.size == 1
+    if not same_domain:
+        n = np.broadcast_to(n, values.shape)
     # frexp's exponent of a positive integer below 2**53 is its bit length.
     half = np.maximum(1, (np.frexp((n - np.uint64(1)).astype(np.float64))[1] + 1) // 2).astype(np.uint64)
     mask = (np.uint64(1) << half) - np.uint64(1)
-    round_keys = mix(np.asarray(key, dtype=np.uint64)[..., None] + np.arange(4, dtype=np.uint64))
-    round_keys = np.broadcast_to(round_keys, (*values.shape, 4))
-    walking, current = np.arange(len(values)), values
+    round_keys = mix(key[..., None] + np.arange(4, dtype=np.uint64))
+    if not same_domain:
+        round_keys = np.broadcast_to(round_keys, (*values.shape, 4))
+    walking = np.arange(len(values))
     while len(walking):
         left, right = current >> half, current & mask
         for round_key in round_keys.T:
             left, right = right, left ^ (mix(right ^ round_key) & mask)
         current = (left << half) | right
-        done = current < n
-        values[walking[done]] = current[done]
-        walking, current, n, half, mask, round_keys = (x[~done] for x in (walking, current, n, half, mask, round_keys))
+        values[walking] = current
+        remaining = np.flatnonzero(current >= n)
+        if not remaining.size:
+            break
+        walking, current = walking[remaining], current[remaining]
+        if not same_domain:
+            n, half, mask, round_keys = (x[remaining] for x in (n, half, mask, round_keys))
     return values.astype(np.int64)
 
 
@@ -312,9 +322,12 @@ class TokenSampler:
                 self.set_units[source], self.set_tokens[source] = np.load(cache).tolist()
                 return
         units = set_tokens = 0
+        units_per_token = self.num_units[source] / self.num_tokens[source]
         while set_tokens < tokens:
-            # In chunks of 2^20 units of the order.
-            order = np.arange(units, min(units + (1 << 20), self.num_units[source]))
+            # Estimate the units still needed. Bound temporary permutation arrays even for a full pass.
+            estimate = (tokens - set_tokens) * units_per_token
+            count = max(1024, min(1 << 18, int(estimate * 1.05)))
+            order = np.arange(units, min(units + count, self.num_units[source]))
             chunk = permute(order, self.num_units[source], self.subset_keys[source])
             cumulative = set_tokens + np.cumsum(self.unit_lengths(np.full_like(chunk, source), chunk))
             taken = min(int(np.searchsorted(cumulative, tokens)) + 1, len(order))
@@ -326,15 +339,29 @@ class TokenSampler:
     def unit_lengths(self, sources: np.ndarray, units: np.ndarray) -> np.ndarray:
         """The tokens of units ``units`` of sources ``sources``, read from the document indexes file by file."""
         files, local, pieces = self.documents(sources, units)
-        lengths = np.empty(len(units), dtype=np.int64)
+        begins, ends = self.document_bounds(files, local)
+        return np.minimum(ends - begins - pieces * self.seq_len, self.seq_len)
+
+    def document_bounds(self, files: np.ndarray, local: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Each document's start and end in its file, in draw order."""
+        # For sparse reads, a sort and several numpy operations per file cost more than scalar lookups.
+        if len(files) < 64 * len(self.shards.files):
+            file_ids, docs = files.tolist(), local.tolist()
+            indexes = {file: self.shards.index(file) for file in set(file_ids)}
+            ends = np.array([indexes[file][doc] for file, doc in zip(file_ids, docs)], dtype=np.int64)
+            begins = np.array([indexes[file][doc - 1] if doc else 0 for file, doc in zip(file_ids, docs)], np.int64)
+            return begins, ends
+
+        begins, ends = np.empty_like(local), np.empty_like(local)
         order = np.argsort(files, kind="stable")
         bounds = np.flatnonzero(np.diff(files[order])) + 1
         for chosen in np.split(order, bounds):
             doc_ends = self.shards.index(files[chosen[0]])
-            ends = doc_ends[local[chosen]].astype(np.int64)
-            begins = np.where(local[chosen] > 0, doc_ends[np.maximum(local[chosen] - 1, 0)].astype(np.int64), 0)
-            lengths[chosen] = np.minimum(ends - begins - pieces[chosen] * self.seq_len, self.seq_len)
-        return lengths
+            docs = local[chosen]
+            ends[chosen] = doc_ends[docs]
+            begins[chosen] = doc_ends[np.maximum(docs - 1, 0)]
+        begins[local == 0] = 0
+        return begins, ends
 
     def start(self) -> dict:
         return {key: [0] * len(self.sources) for key in SOURCE_COUNTS} | {"rows": 0, "rest": None}
@@ -354,16 +381,24 @@ class TokenSampler:
     def locate(self, sources: np.ndarray, reads: np.ndarray) -> np.ndarray:
         """The unit that every read ``reads`` (counted over all passes) of sources ``sources`` reads, one per line (as
         `Step.units`)."""
-        passes, index = np.divmod(reads, self.set_units[sources])
-        units = permute(index, self.set_units[sources], mix(self.keys[sources] + passes.astype(np.uint64)))
-        subset = self.subsets[sources]
-        if subset.any():
-            units[subset] = permute(units[subset], self.num_units[sources[subset]], self.subset_keys[sources[subset]])
+        if len(sources) and np.all(sources == sources[0]):
+            source = sources[0]
+            passes, index = np.divmod(reads, self.set_units[source])
+            # Within a source and pass all units share one domain and one set of round keys.
+            epoch = passes[:1] if np.all(passes == passes[0]) else passes
+            units = permute(index, self.set_units[source], mix(self.keys[source] + epoch.astype(np.uint64)))
+            if self.subsets[source]:
+                units = permute(units, self.num_units[source], self.subset_keys[source])
+        else:
+            passes, index = np.divmod(reads, self.set_units[sources])
+            units = permute(index, self.set_units[sources], mix(self.keys[sources] + passes.astype(np.uint64)))
+            subset = self.subsets[sources]
+            if subset.any():
+                units[subset] = permute(
+                    units[subset], self.num_units[sources[subset]], self.subset_keys[sources[subset]]
+                )
         files, local, pieces = self.documents(sources, units)
-        files, local = files.tolist(), local.tolist()
-        indexes = {file: self.shards.index(file) for file in set(files)}
-        doc_ends = np.array([indexes[file][doc] for file, doc in zip(files, local)], dtype=np.int64)
-        doc_begins = np.array([indexes[file][doc - 1] if doc else 0 for file, doc in zip(files, local)], np.int64)
+        doc_begins, doc_ends = self.document_bounds(files, local)
         begins = doc_begins + pieces * self.seq_len
         ends = np.minimum(begins + self.seq_len, doc_ends)
         return np.stack([sources, files, begins, ends, doc_begins, doc_ends], axis=1)
