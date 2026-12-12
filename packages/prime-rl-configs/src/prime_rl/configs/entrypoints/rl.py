@@ -24,7 +24,7 @@ from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
 from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
-from prime_rl.configs.blocks.transport import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import RETAIN_NCCL_ERROR, ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
     NCCLWeightBroadcastSection,
@@ -780,7 +780,7 @@ class RLConfig(EntrypointConfig):
         Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
         filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
-        trainer cannot rejoin an in-memory transfer group).
+        trainer cannot rejoin an NCCL group).
         """
         retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
@@ -799,12 +799,8 @@ class RLConfig(EntrypointConfig):
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
-        if self.weight_broadcast.type != "filesystem" and retain:
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
+        if self.weight_broadcast.type == "nccl" and retain:
+            raise ValueError(RETAIN_NCCL_ERROR)
         return self
 
     @model_validator(mode="after")

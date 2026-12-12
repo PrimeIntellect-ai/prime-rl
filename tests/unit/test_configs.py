@@ -2839,6 +2839,14 @@ def test_rl_validates_the_component_configs_it_builds():
         rl_config(rollout_transport={"retain": True})
 
 
+@pytest.mark.parametrize("transport", ["filesystem", "modelexpress"])
+def test_retain_takes_a_transport_a_restarted_trainer_can_rejoin(transport):
+    retain = {"rollout_transport": {"retain": True}, "ckpt": {"interval": 1}}
+    rl_config(**retain, weight_broadcast={"type": transport})
+    with pytest.raises(ValidationError, match="retain is not supported with weight_broadcast.type = 'nccl'"):
+        rl_config(**retain, weight_broadcast={"type": "nccl"})
+
+
 def test_rl_fills_env_worker_pool_replicas_per_inference_node():
     assert rl_config().orchestrator_config().env_worker_pool_replicas is None
     config = rl_config(

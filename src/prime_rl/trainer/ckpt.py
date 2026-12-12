@@ -1244,6 +1244,11 @@ class CheckpointManager:
             bisect.insort(self.remote_steps, step)
         self._send(f"upload {step}")
 
+    @property
+    def written_step(self) -> int | None:
+        """The newest step whose checkpoint is written to storage, None if none is."""
+        return self.ckpt_steps[-1] if self.ckpt_steps else None
+
     def wait_for_staging(self) -> None:
         """The mutation fence of an async save: call before anything mutates the checkpointed state (the
         optimizer step). Blocks until a pending save has copied the state to host memory; its write may still run.

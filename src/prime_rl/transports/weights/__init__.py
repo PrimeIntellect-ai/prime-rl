@@ -55,16 +55,18 @@ def setup_weight_receiver(
     config: WeightBroadcastConfig,
     admin_plane: AdminPlane,
     model_name: str,
+    *,
+    retain: bool = False,
 ) -> WeightReceiver:
     if config.type == "nccl":
         from prime_rl.transports.weights.nccl import NCCLWeightReceiver
 
-        return NCCLWeightReceiver(broadcast_dir, config, admin_plane, model_name)
+        return NCCLWeightReceiver(broadcast_dir, config, admin_plane, model_name, retain=retain)
     elif config.type == "filesystem":
-        return FileSystemWeightReceiver(broadcast_dir, config, admin_plane, model_name)
+        return FileSystemWeightReceiver(broadcast_dir, config, admin_plane, model_name, retain=retain)
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.modelexpress import ModelExpressWeightReceiver
 
-        return ModelExpressWeightReceiver(broadcast_dir, config, admin_plane, model_name)
+        return ModelExpressWeightReceiver(broadcast_dir, config, admin_plane, model_name, retain=retain)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")
