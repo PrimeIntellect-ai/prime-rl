@@ -73,7 +73,7 @@ from prime_rl.utils.logger import get_logger
 
 LIVE_INTERVAL_S = 0.5
 LIVE_EVENT_CAP = 20_000
-"""Buffered live events (deltas and bookkeeping) before the oldest deltas are dropped."""
+"""Buffered live deltas before the oldest updates are dropped, excluding lifecycle events."""
 
 BUFFERED_BATCHES = 1
 """Batches of finished train rollouts that free their permits while they wait for the trainer: enough that the
@@ -231,6 +231,7 @@ class Dispatcher:
         self.inflight: dict[asyncio.Task, InflightEpisode] = {}
         self.live_events: list[dict[str, Any]] = []
         self.live_dropped = False
+        self._live_deltas = 0
         self.live_task: asyncio.Task | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
         self.resumed: deque[OpenEpisode] = deque()
@@ -447,24 +448,37 @@ class Dispatcher:
         oldest deltas go (the live view of those traces misses a turn), never the
         bookkeeping events that create or remove files."""
         self.live_events.append(event)
-        if len(self.live_events) > LIVE_EVENT_CAP:
-            kept = [e for e in self.live_events if "delta" not in e]
-            deltas = [e for e in self.live_events if "delta" in e]
-            dropped = len(deltas) - LIVE_EVENT_CAP // 2
-            self.live_events = kept + deltas[dropped:]
-            if not self.live_dropped:
-                self.live_dropped = True
-                get_logger().warning(f"Live trace buffer over {LIVE_EVENT_CAP} events - dropping the oldest deltas")
+        if event["delta"].get("discard"):
+            return
+        self._live_deltas += 1
+        if self._live_deltas <= LIVE_EVENT_CAP:
+            return
+
+        # Moving a retained delta past its done event recreates a finished file.
+        drop = self._live_deltas - LIVE_EVENT_CAP // 2
+        kept = []
+        for entry in self.live_events:
+            if drop and "delta" in entry and not entry["delta"].get("discard"):
+                drop -= 1
+            else:
+                kept.append(entry)
+        self.live_events = kept
+        self._live_deltas = LIVE_EVENT_CAP // 2
+        if not self.live_dropped:
+            self.live_dropped = True
+            get_logger().warning(f"Live trace buffer over {LIVE_EVENT_CAP} deltas - dropping the oldest deltas")
 
     async def flush_live(self) -> None:
         if not self.live_events:
             return
         events, self.live_events = self.live_events, []
+        count, self._live_deltas = self._live_deltas, 0
         try:
             await monitors.log_live(events)
         except asyncio.CancelledError:
             # stop() cancels the publisher mid-write and flushes once more: nothing is lost
             self.live_events = events + self.live_events
+            self._live_deltas += count
             raise
 
     async def publish_live(self) -> None:

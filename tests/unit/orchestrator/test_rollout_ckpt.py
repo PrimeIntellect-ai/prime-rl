@@ -345,6 +345,22 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     return d
 
 
+def test_live_overflow_preserves_discards_and_order(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.dispatcher.LIVE_EVENT_CAP", 4)
+    d = dispatcher(FakeEnv())
+    d.live_dropped = False
+    d._live_deltas = 0
+    for i in range(3):
+        d.queue_live({"delta": {"trace": str(i)}})
+    discard = {"delta": {"trace": "2", "discard": True}}
+    d.queue_live(discard)
+    d.queue_live({"delta": {"trace": "3"}})
+    d.live_events.append({"done": "3"})
+    assert not d.live_dropped
+    d.queue_live({"delta": {"trace": "4"}})
+    assert d.live_events == [discard, {"delta": {"trace": "3"}}, {"done": "3"}, {"delta": {"trace": "4"}}]
+
+
 def group(*, to_schedule: int, emitted: int = 0, kind="train") -> GroupState:
     return GroupState(
         kind=kind,
