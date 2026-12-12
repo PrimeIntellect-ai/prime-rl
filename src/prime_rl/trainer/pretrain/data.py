@@ -619,11 +619,14 @@ def document_edges(shards: TokenShards, n: int) -> dict[Path, tuple[list[int], l
         if len(lasts) >= n:
             continue
         tokens, doc_ends = shards.tokens(index), shards.index(index)
-        lengths = np.diff(doc_ends, prepend=0)
-        # Without empty documents: an empty first document ends at 0, and 0 - 1 would wrap around to the last token.
-        ends = doc_ends[lengths > 0][: n - len(lasts)].astype(np.int64)
-        firsts += tokens[ends - lengths[lengths > 0][: len(ends)].astype(np.int64)].tolist()
-        lasts += tokens[ends - 1].tolist()
+        begin = 0
+        for end in doc_ends:
+            if end > begin:
+                firsts.append(int(tokens[begin]))
+                lasts.append(int(tokens[end - 1]))
+                if len(lasts) == n:
+                    break
+            begin = end
     return {folder: (firsts, lasts) for folder, (firsts, lasts) in edges.items() if lasts}
 
 
