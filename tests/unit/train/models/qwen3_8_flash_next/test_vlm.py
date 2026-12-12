@@ -10,7 +10,8 @@ from prime_rl.trainer.models.qwen3_8_flash_next import (
     Qwen3_8FlashNextTextConfig,
     Qwen3_8FlashNextVisionConfig,
 )
-from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import build_mrope_position_ids
+from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import RotaryEmbedding, build_mrope_position_ids
+from prime_rl.trainer.models.qwen3_8_flash_next.vision import VisionRotaryEmbedding
 
 
 def get_vlm_config():
@@ -225,6 +226,20 @@ def test_vlm_meta_device_and_buffer_reinit():
     assert vis_inv.device.type == "cuda"
     assert lm_inv.abs().sum() > 0
     assert vis_inv.abs().sum() > 0
+
+
+@pytest.fixture
+def bfloat16_default_dtype():
+    torch.set_default_dtype(torch.bfloat16)
+    yield
+    torch.set_default_dtype(torch.float32)
+
+
+def test_rotary_embeddings_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
+    text_rotary = RotaryEmbedding(head_dim=64, theta=10_000_000.0, partial_rotary_factor=0.25, mrope_section=(3, 3, 2))
+
+    assert VisionRotaryEmbedding(8)(4).dtype == torch.float32
+    assert text_rotary.inv_freq.dtype == torch.float32
 
 
 def test_mrope_text_only_positions():

@@ -22,7 +22,8 @@ class Qwen3_5VisionRotaryEmbedding(nn.Module):
         super().__init__()
         self.dim = dim
         self.theta = theta
-        self.register_buffer("inv_freq", torch.empty(dim // 2), persistent=False)
+        # float32 even when the model is built under a bfloat16 default dtype.
+        self.register_buffer("inv_freq", torch.empty(dim // 2, dtype=torch.float32), persistent=False)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
