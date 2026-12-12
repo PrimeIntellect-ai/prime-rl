@@ -19,7 +19,7 @@ from prime_rl.env.worker import stamp_dispatch
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_path
-from prime_rl.monitors.file.traces.index import index_record, index_row
+from prime_rl.monitors.file.traces.index import index_row, summarize_episode
 from prime_rl.monitors.file.traces.live import get_live_dir, read_live
 from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
@@ -91,9 +91,18 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     """The file monitor writes the worker's record bytes as they are, with the index row of
     the record; the Prime SDK uploads the same bytes for a record that names its run."""
     source = whole_episode([trace(), trace()])
+    source.errors.append(vf.Error(type="Retry", message="recovered", traceback="frame " * 4096))
+    source.traces[0].metrics["test_score"] = 0.75
+    source.traces[0].timing.agent.start = 1.0
+    source.traces[0].timing.agent.end = 3.0
+    source.traces[0].timing.agent.model.duration = 1.5
     source.record_run(vf.TrainRunInfo(id="prime-run", work=vf.TrainWorkInfo(step=1)))
     received, _ = _over_the_wire(source)
     record = received.take_record()
+    assert "task" not in record.index
+    assert "traceback" not in record.index["errors"][0]
+    assert "metrics" not in record.index["traces"][0]
+    assert all("task" not in trace for trace in record.index["traces"])
     assert record.json == source.to_json()
 
     monitor = FileMonitor(FileMonitorConfig())
@@ -106,7 +115,14 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     for node in msgspec.json.decode(line)["traces"][0]["nodes"]:
         _assert_plain_streams(node)
     (row,) = get_index_path(stream).read_bytes().splitlines()
-    expected = index_row(1, index_record(source), 0, 0)
+    full = msgspec.json.decode(record.json)
+    detailed = summarize_episode(1, full, 0)
+    assert detailed["metrics"]["test_score"] == 0.75
+    assert detailed["timing"]["agent/model"] == 1.5
+    expected = index_row(1, full, 0, 0)
+    for field in ("metrics", "rewards", "timing"):
+        del detailed[field]
+    assert expected == {**detailed, "chunk": 0}
     assert msgspec.json.decode(row) == msgspec.json.decode(msgspec.json.encode(expected, enc_hook=str))
 
     # With the run recorded on the episode and its traces, as the env worker does, the SDK
