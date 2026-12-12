@@ -648,4 +648,4 @@ def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
         epoch, offset = divmod(k, 37)
         expected = dataset.shuffle(seed=41 + epoch)[offset]["ident"]
         assert seen[-1] == (expected, expected)
-        assert source.order.nbytes <= 5 * 4
+        assert source.order.nbytes <= 5 * 4 and len(source._examples) < 8
