@@ -636,3 +636,16 @@ def test_sft_rejects_invalid_message_selection(dummy_renderer, mask):
     dataset = HFSource(Dataset.from_list([row]), lambda _: dummy_renderer)
     with pytest.raises(ValueError, match="message_loss_mask"):
         dataset._process(row)
+
+
+def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
+    dataset = Dataset.from_dict({"ident": list(range(37))})
+    source = HFSource(dataset, None, seed=41)
+    seen = []
+    monkeypatch.setattr(source, "_process", lambda row: seen.append((row["ident"], row["__index"])))
+    for k in range(5, 37 * 4, 9):
+        source.sample(k, stride=9)
+        epoch, offset = divmod(k, 37)
+        expected = dataset.shuffle(seed=41 + epoch)[offset]["ident"]
+        assert seen[-1] == (expected, expected)
+        assert source.order.nbytes <= 5 * 4
