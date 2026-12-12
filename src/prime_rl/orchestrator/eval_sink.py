@@ -6,11 +6,13 @@ statistics rather than every ``EpisodeHead`` for the whole epoch."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 from prime_rl.orchestrator.envs import EvalEnvs
 from prime_rl.orchestrator.metrics import EvalAccumulator
-from prime_rl.orchestrator.types import DispatchFailure, EvalBatch, GroupCancellation
+from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation
 from prime_rl.orchestrator.utils import episode_env_name, eval_work
 
 if TYPE_CHECKING:
@@ -36,6 +38,25 @@ class EvalSink:
         key = (episode_env_name(episode), eval_work(episode).step)
         self._accumulator(key).add_episode(episode)
         return self._complete(key)
+
+    def add_ready(self, items: list[DispatchResult]) -> Iterator[EvalBatch]:
+        """Fold consecutive heads of the same epoch without crossing a failure or cancellation."""
+
+        def epoch(item: DispatchResult) -> tuple[str, int] | None:
+            if isinstance(item, (DispatchFailure, GroupCancellation)):
+                return None
+            return episode_env_name(item), eval_work(item).step
+
+        for key, arrivals in groupby(items, epoch):
+            if key is not None:
+                self._accumulator(key).add_episodes(list(arrivals))
+                if (batch := self._complete(key)) is not None:
+                    yield batch
+                continue
+            for item in arrivals:
+                batch = self.cancel(item) if isinstance(item, GroupCancellation) else self.fail(item)
+                if batch is not None:
+                    yield batch
 
     def fail(self, failure: DispatchFailure) -> EvalBatch | None:
         """Count a request failure toward its eval epoch without manufacturing a

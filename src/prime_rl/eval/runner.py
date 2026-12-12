@@ -38,7 +38,7 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
-from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation, Policy
+from prime_rl.orchestrator.types import DispatchResult, EvalBatch, Policy
 from prime_rl.orchestrator.utils import (
     eval_work,
     intercept_vf_logging,
@@ -289,16 +289,9 @@ class EvalRunner:
     async def land_ready(self, items: list[DispatchResult], step: int, pending: set[str]) -> None:
         """Log the ready records together, then account for each result in queue order."""
         await log_arrival([item for item in items if isinstance(item, EpisodeHead)], "eval", step)
-        for item in items:
-            if isinstance(item, GroupCancellation):
-                eval_batch = self.eval_sink.cancel(item)
-            elif isinstance(item, DispatchFailure):
-                eval_batch = self.eval_sink.fail(item)
-            else:
-                eval_batch = self.eval_sink.add(item)
-            if eval_batch is not None:
-                await self.finalize_eval_batch(eval_batch)
-                pending.discard(eval_batch.env_name)
+        for eval_batch in self.eval_sink.add_ready(items):
+            await self.finalize_eval_batch(eval_batch)
+            pending.discard(eval_batch.env_name)
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
         """Persist + log one completed eval epoch through the monitors, mirroring the

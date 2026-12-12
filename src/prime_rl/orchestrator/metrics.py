@@ -870,6 +870,23 @@ class EvalAccumulator:
             self._open_groups[group_id] = group
 
     def add_episode(self, episode: EpisodeHead) -> None:
+        self.add_episodes([episode])
+
+    def add_episodes(self, episodes: list[EpisodeHead]) -> None:
+        """Extract both metric windows once per batch of arrivals."""
+        ep_all = EvalEpisodes(episodes, self.group_size)
+        full = ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False)
+        effective = None
+        if not all(ep.traces and all(_effective_eval_trace(t) for t in ep.traces) for ep in episodes):
+            effective = ep_all.effective.metrics.snapshot(
+                prefix=self.prefix, subset="effective", include_solve_rates=False
+            )
+        self.window.add_subsets(self.prefix, full, effective)
+
+        for episode in episodes:
+            self._observe_episode(episode)
+
+    def _observe_episode(self, episode: EpisodeHead) -> None:
         self.num_episodes += 1
         self.num_not_ok += int(not episode.ok)
         span = eval_work(episode).policy
@@ -877,15 +894,6 @@ class EvalAccumulator:
             self.missing_policy = True
         else:
             self.policy_versions.add(span.start)
-
-        ep_all = EvalEpisodes([episode], self.group_size)
-        full = ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False)
-        effective = None
-        if not episode.traces or not all(_effective_eval_trace(trace) for trace in episode.traces):
-            effective = ep_all.effective.metrics.snapshot(
-                prefix=self.prefix, subset="effective", include_solve_rates=False
-            )
-        self.window.add_subsets(self.prefix, full, effective)
 
         if not episode.traces and episode.group is None:
             return

@@ -391,7 +391,8 @@ def test_compute_pass_metrics_matches_closed_form():
     assert set(out) == {"pass@1", "pass@2", "pass@4", "pass^1", "pass^2", "pass^4"}
 
 
-def test_eval_accumulator_matches_eval_episodes():
+@pytest.mark.parametrize("batch_size", [1, 3, 32])
+def test_eval_accumulator_matches_eval_episodes(batch_size):
     import prime_runs as pr
     from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
 
@@ -432,9 +433,12 @@ def test_eval_accumulator_matches_eval_episodes():
 
     acc = EvalAccumulator("x", group_size=2)
     for i, episode in enumerate(episodes):
-        acc.add_episode(episode)
-        if i == 0:
-            assert acc.to_wandb()["eval/x/effective/agent/pass@1"] == 1.0
+        if batch_size == 1:
+            acc.add_episode(episode)
+            if i == 0:
+                assert acc.to_wandb()["eval/x/effective/agent/pass@1"] == 1.0
+        elif i % batch_size == 0:
+            acc.add_episodes(episodes[i : i + batch_size])
     for failure in failures:
         acc.add_failure(failure)
     acc.add_cancellation(1)
