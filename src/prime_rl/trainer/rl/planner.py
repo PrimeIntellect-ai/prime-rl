@@ -87,15 +87,55 @@ def _partition_loads(weights: Sequence[int], partitions: list[list[int]]) -> lis
 _NO_OTHER_MAX, _NO_OTHER_MIN = np.iinfo(np.int64).min, np.iinfo(np.int64).max
 
 
-def _others_extreme(
-    relative: np.ndarray, ranked: np.ndarray, rank: int, partners: np.ndarray, empty: int
-) -> np.ndarray:
-    """For each partner, the first load in ``ranked`` order of a rank other than ``rank`` and that
-    partner (``empty`` when there is none): the max (or min) over the ranks a swap leaves alone."""
-    leading = ranked[:3]
-    allowed = (leading != rank) & (leading[None, :] != partners[:, None])
-    first = allowed.argmax(axis=1)
-    return np.where(allowed.any(axis=1), relative[leading[first]], empty)
+def _others_extreme(relative: np.ndarray, ranked: np.ndarray, rank: int, empty: int) -> np.ndarray:
+    """For every partner, the first load in ranked order outside the swapping pair."""
+    first = ranked[:3]
+    others = first[first != rank]
+    remaining = np.full_like(relative, relative[others[0]])
+    remaining[others[0]] = relative[others[1]] if len(others) > 1 else empty
+    return remaining
+
+
+def _best_swap(
+    rank: int, relative: np.ndarray, ascending: np.ndarray, item_weights: np.ndarray
+) -> tuple[int, ...] | None:
+    """Best improving swap with this rank, ordered by max load, spread, ranks and positions."""
+    other_max = _others_extreme(relative, ascending[::-1], rank, _NO_OTHER_MAX)
+    other_min = _others_extreme(relative, ascending, rank, _NO_OTHER_MIN)
+    # Limit temporary [partner, own position, partner position] grids to about 4 MiB each.
+    block = max(1, (1 << 19) // item_weights.size)
+    theirs = item_weights[:, None, :]
+    remaining = relative[:, None, None] - theirs
+    best = None
+    for start in range(0, item_weights.shape[1], block):
+        own = item_weights[rank, start : start + block][None, :, None]
+        # A swap preserves the sum of the two loads. Minimizing the larger load
+        # also maximizes the smaller one, so score just one interval per partner.
+        pair_max = np.maximum(relative[rank] - own + theirs, remaining + own)
+        larger = pair_max.min(axis=(1, 2))
+        smaller = relative[rank] - larger + relative
+        new_max = np.maximum(larger, other_max)
+        new_max[rank] = _NO_OTHER_MIN  # A rank cannot swap with itself.
+        lowest_max = new_max.min()
+        spread = np.where(new_max == lowest_max, lowest_max - np.minimum(smaller, other_min), _NO_OTHER_MIN)
+        partner = int(spread.argmin())
+        least_spread = int(spread[partner])
+        if (lowest_max, least_spread) >= (0, -relative[ascending[0]]):
+            continue
+        # Other ranks can hide differences between several swaps. Take the first
+        # one with this global maximum and minimum in rank/position order.
+        higher = pair_max[partner]
+        lower = relative[rank] - higher + relative[partner]
+        tied = (higher <= lowest_max) & (lower >= lowest_max - least_spread)
+        if rank < partner:
+            left, right = divmod(int(tied.argmax()), tied.shape[1])
+            swap = (int(lowest_max), least_spread, rank, partner, start + left, right)
+        else:
+            left, right = divmod(int(tied.T.argmax()), tied.shape[0])
+            swap = (int(lowest_max), least_spread, partner, rank, left, start + right)
+        if best is None or swap < best:
+            best = swap
+    return best
 
 
 def _refine_by_swapping(weights: Sequence[int], partitions: list[list[int]]) -> list[list[int]]:
@@ -117,34 +157,24 @@ def _refine_by_swapping(weights: Sequence[int], partitions: list[list[int]]) -> 
 
     while True:
         top, bottom = max(loads), min(loads)
+        # A swap can lower just one load and raise just one. Only a unique maximum
+        # or minimum can therefore improve. Integral loads can't improve on a spread of one.
+        if top - bottom <= 1 or items.shape[1] == 1:
+            return items.tolist()
+        extremes = [loads.index(x) for x in (top, bottom) if loads.count(x) == 1]
+        if not extremes:
+            return items.tolist()
         relative = np.array([load - top for load in loads], dtype=np.int64)
         ascending = np.argsort(relative, kind="stable")
-        descending = ascending[::-1]
-        # (new max, spread, rank pair, left position, right position) of the best swap so far
-        best: tuple[int, ...] | None = None
-        for rank in (rank for rank in range(num_partitions) if loads[rank] in (top, bottom)):
-            partners = np.delete(np.arange(num_partitions), rank)
-            other_max = _others_extreme(relative, descending, rank, partners, _NO_OTHER_MAX)[:, None, None]
-            other_min = _others_extreme(relative, ascending, rank, partners, _NO_OTHER_MIN)[:, None, None]
-            # [partner, position in rank, position in partner]
-            own = item_weights[rank][None, :, None]
-            theirs = item_weights[partners][:, None, :]
-            new_own = relative[rank] - own + theirs
-            new_theirs = relative[partners][:, None, None] - theirs + own
-            new_max = np.maximum(np.maximum(new_own, new_theirs), other_max)
-            lowest_max = new_max.min()
-            tied = new_max == lowest_max
-            spread = np.where(tied, new_max - np.minimum(np.minimum(new_own, new_theirs), other_min), _NO_OTHER_MIN)
-            least_spread = spread.min()
-            for partner_index, own_pos, their_pos in np.argwhere(spread == least_spread).tolist():
-                partner = int(partners[partner_index])
-                if rank < partner:
-                    swap = (int(lowest_max), int(least_spread), rank, partner, own_pos, their_pos)
-                else:
-                    swap = (int(lowest_max), int(least_spread), partner, rank, their_pos, own_pos)
-                if best is None or swap < best:
-                    best = swap
-        if best is None or best[:2] >= (0, top - bottom):
+        best = None
+        for rank in extremes:
+            swap = _best_swap(rank, relative, ascending, item_weights)
+            if swap is not None and (best is None or swap < best):
+                best = swap
+                # If the maximum can fall, no swap excluding its rank can win.
+                if best[0] < 0:
+                    break
+        if best is None:
             return items.tolist()
 
         _, _, left_rank, right_rank, left_pos, right_pos = best
@@ -163,6 +193,8 @@ def balanced_partition(weights: Sequence[int], num_partitions: int) -> list[list
 
     Requires ``len(weights)`` to be a positive multiple of ``num_partitions``.
     """
+    if num_partitions == 1 and len(weights):
+        return [list(range(len(weights)))]
     partitions = _karmarkar_karp(weights, num_partitions)
     return _refine_by_swapping(weights, partitions)
 
@@ -201,18 +233,19 @@ class _Bin:
 
 
 def _expand_bins_by_splitting(bins: list[_Bin], target_count: int, bin_cost: Callable[[Sequence[int]], int]) -> None:
-    while len(bins) < target_count:
-        candidates = [
-            (bin_content.workload(bin_cost), idx)
-            for idx, bin_content in enumerate(bins)
-            if len(bin_content.samples) > 1
-        ]
-        if not candidates:
-            break
-        _, idx = max(candidates)
+    if len(bins) >= target_count:
+        return
+    # Highest workload first, last bin first on ties. Only the two new workloads change.
+    candidates = [(-content.workload(bin_cost), -idx) for idx, content in enumerate(bins) if len(content.samples) > 1]
+    heapq.heapify(candidates)
+    while candidates and len(bins) < target_count:
+        idx = -heapq.heappop(candidates)[1]
         left, right = bins[idx].split_by_workload(bin_cost)
         bins[idx] = left
         bins.append(right)
+        for i in (idx, len(bins) - 1):
+            if len(bins[i].samples) > 1:
+                heapq.heappush(candidates, (-bins[i].workload(bin_cost), -i))
 
 
 def pack_samples(
