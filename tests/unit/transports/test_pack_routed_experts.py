@@ -14,6 +14,10 @@ def test_routing_on_every_sample_is_concatenated():
     packed = _pack_routed_experts([_sample(2), _sample(3)])
     assert packed.shape == [5, 1, 2]
     assert packed.data == bytes(range(4)) + bytes(range(6))
+    for padding in (1, 2, 4, 5, 12):
+        padded = _pack_routed_experts([_sample(2), _sample(3)], padding)
+        assert padded.shape == [5 + padding, 1, 2]
+        assert padded.data == (packed.data * 4)[: 2 * (5 + padding)]
 
 
 def test_no_routing_packs_none():
