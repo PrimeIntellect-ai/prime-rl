@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -438,7 +439,16 @@ def setup_mooncake_client(
     store_config = build_standalone_store_config(offload, master_host=master_host, device_name=store_device_name)
     resolved_config_path = config_path or Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
     resolved_config_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_config_path.write_text(json.dumps(store_config))
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        dir=resolved_config_path.parent,
+        prefix=f".{resolved_config_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(json.dumps(store_config))
+        tmp_path = tmp.name
+    os.replace(tmp_path, resolved_config_path)
     os.environ["MOONCAKE_CONFIG_PATH"] = str(resolved_config_path)
     os.environ.setdefault("PYTHONHASHSEED", "0")
     logger.info(
