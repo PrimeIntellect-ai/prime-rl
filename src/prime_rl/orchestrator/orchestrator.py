@@ -50,7 +50,7 @@ from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.annotations import log_arrival, stamp_batch, stamp_effective_traces
+from prime_rl.orchestrator.annotations import log_arrival, log_effective_traces, stamp_batch
 from prime_rl.orchestrator.ckpt import (
     ROLLOUTS_DIR,
     batch_refs,
@@ -497,7 +497,11 @@ class Orchestrator:
         if open_work is not None:
             self.resume_open_work(open_work)
 
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
+        self.eval_sink = (
+            EvalSink(eval_envs=self.eval_envs, collect_trace_ids=config.monitors.file is not None)
+            if self.eval_envs is not None
+            else None
+        )
         self.watcher = WeightWatcher(
             self.receiver,
             policy=self.policy,
@@ -1141,8 +1145,7 @@ class Orchestrator:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
             return
 
-        if acc.effective_trace_ids:
-            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
+        await log_effective_traces(acc.iter_effective_trace_ids(), batch.step)
         if acc.missing_policy:
             raise ValueError(f"Eval {batch.env_name} step {batch.step} is missing policy provenance")
         policy_version = min(acc.policy_versions)

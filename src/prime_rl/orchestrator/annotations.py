@@ -9,6 +9,8 @@ folds back on: when the episode came back, and what a batch adds when it takes t
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 from prime_rl import monitors
@@ -46,11 +48,12 @@ async def log_arrival(episode: EpisodeHead | list[EpisodeHead], kind: Kind, step
     await monitors.log_annotations(updates)
 
 
-def stamp_effective_traces(trace_ids: list[str], step: int) -> list[dict[str, Any]]:
-    """Ship-time annotations for effective eval traces, built from trace IDs alone."""
+async def log_effective_traces(trace_ids: Iterable[str], step: int) -> None:
+    """Give the epoch one ship time without building all its updates at once."""
     now = time.time()
     info: dict[str, Any] = {"effective": True, "ship": {"step": step, "time": now}}
-    return [make_update(trace_id, info=dict(info)) for trace_id in trace_ids]
+    for batch in batched(trace_ids, 4096):
+        await monitors.log_annotations([make_update(trace_id, info=dict(info)) for trace_id in batch])
 
 
 def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:

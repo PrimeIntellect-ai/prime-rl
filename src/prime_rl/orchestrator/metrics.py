@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from itertools import chain, repeat
 from typing import TYPE_CHECKING, Any, Literal
 
+import msgspec
+import pyzstd
+
 from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
@@ -740,14 +743,18 @@ class EvalAccumulator:
     numeric distributions and solve counts. Only incomplete groups keep rewards.
     """
 
-    def __init__(self, env_name: str, group_size: int) -> None:
+    TRACE_ID_BLOCK_SIZE = 4096
+
+    def __init__(self, env_name: str, group_size: int, *, collect_trace_ids: bool = True) -> None:
         self.env_name = env_name
         self.group_size = group_size
         self.prefix = f"eval/{env_name}"
         self.window = MetricWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
         self.failure_types: dict[str, int] = {}
-        self.effective_trace_ids: list[str] = []
+        self.collect_trace_ids = collect_trace_ids
+        self._trace_ids: list[str] = []
+        self._trace_id_blocks: list[bytes] = []
         self.policy_versions: set[int] = set()
         self.missing_policy = False
         self._open_groups: dict[str, _OpenEvalGroup] = {}
@@ -764,6 +771,16 @@ class EvalAccumulator:
     @property
     def total_attempts(self) -> int:
         return self.num_episodes + self.num_failures + self.cancelled
+
+    def iter_effective_trace_ids(self) -> Iterator[str]:
+        """Stream IDs in arrival order for the epoch's final annotations."""
+        for block in self._trace_id_blocks:
+            yield from msgspec.msgpack.decode(pyzstd.decompress(block))
+        yield from self._trace_ids
+
+    @property
+    def effective_trace_ids(self) -> list[str]:
+        return list(self.iter_effective_trace_ids())
 
     def _finish_attempt(self, group_id: str, group: _OpenEvalGroup) -> None:
         # Count episodes, not traces: one episode may contain several seats of the same agent.
@@ -799,7 +816,12 @@ class EvalAccumulator:
             effective = _effective_eval_trace(trace)
             group.rewards.setdefault(trace.agent.name, []).append((reward, effective))
             if effective:
-                self.effective_trace_ids.append(trace.id)
+                if self.collect_trace_ids:
+                    self._trace_ids.append(trace.id)
+                    # Keep only the last page of UUIDs as Python strings.
+                    if len(self._trace_ids) == self.TRACE_ID_BLOCK_SIZE:
+                        self._trace_id_blocks.append(pyzstd.compress(msgspec.msgpack.encode(self._trace_ids), 1))
+                        self._trace_ids.clear()
                 self._eff_reward[0] += reward
                 self._eff_reward[1] += 1
                 self._eff_truncated[0] += float(trace.is_truncated)

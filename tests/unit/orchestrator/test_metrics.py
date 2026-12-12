@@ -425,6 +425,7 @@ def test_eval_accumulator_matches_eval_episodes():
     ]
 
     acc = EvalAccumulator("x", group_size=2)
+    acc.TRACE_ID_BLOCK_SIZE = 3  # Two full blocks and a final partial one.
     for i, episode in enumerate(episodes):
         acc.add_episode(episode)
         if i == 0:
@@ -452,3 +453,4 @@ def test_eval_accumulator_matches_eval_episodes():
     assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
     assert acc.policy_versions == {1, 2}
     assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]
+    assert list(acc.iter_effective_trace_ids()) == acc.effective_trace_ids

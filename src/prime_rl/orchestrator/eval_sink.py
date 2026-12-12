@@ -20,15 +20,18 @@ if TYPE_CHECKING:
 class EvalSink:
     """Aggregate completed evaluation episodes into per-environment epochs."""
 
-    def __init__(self, *, eval_envs: EvalEnvs) -> None:
+    def __init__(self, *, eval_envs: EvalEnvs, collect_trace_ids: bool = True) -> None:
         self.eval_envs = eval_envs
+        self.collect_trace_ids = collect_trace_ids
         self.pending: dict[tuple[str, int], EvalAccumulator] = {}
 
     def _accumulator(self, key: tuple[str, int]) -> EvalAccumulator:
         acc = self.pending.get(key)
         if acc is None:
             env_name, _ = key
-            acc = EvalAccumulator(env_name, group_size=self.group_size_for(env_name))
+            acc = EvalAccumulator(
+                env_name, group_size=self.group_size_for(env_name), collect_trace_ids=self.collect_trace_ids
+            )
             self.pending[key] = acc
         return acc
 

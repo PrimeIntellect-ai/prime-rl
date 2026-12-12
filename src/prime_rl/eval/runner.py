@@ -29,7 +29,7 @@ from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator import live
-from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
+from prime_rl.orchestrator.annotations import log_arrival, log_effective_traces
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
@@ -134,7 +134,7 @@ class EvalRunner:
         self.eval_source = EvalSource(
             self.eval_envs, intervals=intervals, skip_first_step=skip_first_step, is_resumed=is_resumed
         )
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs)
+        self.eval_sink = EvalSink(eval_envs=self.eval_envs, collect_trace_ids=config.monitors.file is not None)
         self.policy = Policy(version=0, model_name=config.model)
 
         # Pessimistic per-episode token cost for the controller's starting cap,
@@ -309,8 +309,7 @@ class EvalRunner:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
             return
 
-        if acc.effective_trace_ids:
-            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
+        await log_effective_traces(acc.iter_effective_trace_ids(), batch.step)
         await monitors.log_eval_epoch(batch.env_name, batch.step, acc.prime_summary())
 
         def epoch_metrics() -> dict[str, float]:
