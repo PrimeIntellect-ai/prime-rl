@@ -7,6 +7,8 @@ import random
 from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from functools import cached_property
 from itertools import accumulate
 from tempfile import TemporaryFile
 from typing import BinaryIO, overload
@@ -190,6 +192,9 @@ class EvalTasks(Sequence[vf.Task]):
             raise OSError("Short read from eval task file")
         return data
 
+    def wire_data(self, index: int) -> msgspec.Raw:
+        return msgspec.Raw(self._read(index))
+
     def close(self) -> None:
         if self.file is not None:
             self.file.close()
@@ -262,3 +267,17 @@ def load_eval_tasks(
         tasks.close()
         raise
     return tasks
+
+
+@dataclass(frozen=True)
+class TaskRef:
+    """The sampler and in-flight groups only need a position in the replayable selection."""
+
+    store: EvalTasks
+    index: int
+
+    @cached_property
+    def identity(self) -> tuple[str, str, str]:
+        # Workers return keys, including custom keys. Verify against our own typed task once per group.
+        task = self.store[self.index]
+        return type(task).__name__, task.key, task.hash

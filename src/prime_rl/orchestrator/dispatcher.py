@@ -54,6 +54,7 @@ from prime_rl.orchestrator import live
 from prime_rl.orchestrator.clients import InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
+from prime_rl.orchestrator.eval_tasks import TaskRef
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import (
     CancelReason,
@@ -136,8 +137,8 @@ class DispatcherMetrics:
         return out
 
 
-def _validate_episode_task(episode: EpisodeHead, task: vf.Task) -> None:
-    expected = (task.key, task.hash)
+def _validate_episode_task(episode: EpisodeHead, task: vf.Task | TaskRef) -> None:
+    expected = task.identity[1:] if isinstance(task, TaskRef) else (task.key, task.hash)
     actual = (episode.task.key, episode.task.hash)
     if actual != expected:
         raise ValueError(f"Episode task provenance {actual} does not match dispatched task {expected}")
@@ -612,7 +613,7 @@ class Dispatcher:
         return GroupState(
             kind=kind,
             env_name=env_name,
-            task=request.task,
+            task=request.selected,
             step=request.step,
             episodes_to_schedule=rollouts,
             target_episodes=rollouts,
@@ -677,6 +678,8 @@ class Dispatcher:
             started_at=time.monotonic(),
         )
 
+        last_member = not group.episodes_to_schedule
+        pending: dict = {}
         session_ids: set[str] = set()
 
         def on_delta(delta: dict) -> None:
@@ -689,21 +692,30 @@ class Dispatcher:
             for context, call in live.apply(meta, delta):
                 if context and self.on_call is not None:
                     self.on_call(context, call)
-            self.queue_live({"delta": delta, "dispatch": live.dispatch_info(meta)})
+            self.queue_live({"delta": delta, "dispatch": pending["dispatch"]})
             # after the delta, and only once a trace streams: a reader never sees the
             # episode in neither place (a discard as the first delta streams nothing)
             if first and meta.live:
                 self.live_events.append(live.dispatched_event(meta))
 
         async def run_episode() -> EpisodeHead:
+            nonlocal pending
             episode = None
             try:
-                episode = await env.run(
+                if isinstance(group.task, TaskRef):
+                    task_data = group.packed_task
+                    if last_member:
+                        del group.packed_task
+                else:
+                    task_data = group.task.data.model_dump(mode="json")
+                pending = live.pending_event(meta, task_data)
+                self.live_events.append(pending)
+                request = env.run(
                     client=client,
                     model_name=model_name,
                     sampling=sampling,
                     cache_salt=cache_salt,
-                    task_data=group.task.data.model_dump(mode="json"),
+                    task_data=task_data,
                     on_delta=on_delta,
                     run=run,
                     record=record,
@@ -712,6 +724,8 @@ class Dispatcher:
                     restore=restore.path if restore is not None else None,
                     request_id=meta.dispatch_id,
                 )
+                del task_data
+                episode = await request
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:
@@ -727,7 +741,6 @@ class Dispatcher:
 
         task = asyncio.create_task(run_episode())
         self.inflight[task] = meta
-        self.live_events.append(live.pending_event(meta))
         return True
 
     def _live_policy(self, kind: WorkKind, env_name: str) -> bool:
@@ -857,6 +870,10 @@ class Dispatcher:
             get_logger().warning(f"Environment request failed in group {meta.group_id} ({meta.env_name}): {exc!r}")
             self.metrics.record_error(kind=meta.kind, env_name=meta.env_name)
             policy_version = self.complete_group_member(meta, group)
+            if isinstance(meta.task, TaskRef):
+                task_type, key, task_hash = meta.task.identity
+            else:
+                task_type, key, task_hash = type(meta.task).__name__, meta.task.key, meta.task.hash
             await self.emit(
                 DispatchFailure(
                     kind=meta.kind,
@@ -864,9 +881,9 @@ class Dispatcher:
                     group_id=str(meta.group_id),
                     step=meta.step,
                     policy_version=policy_version,
-                    task_type=type(meta.task).__name__,
-                    task_key=meta.task.key,
-                    task_hash=meta.task.hash,
+                    task_type=task_type,
+                    task_key=key,
+                    task_hash=task_hash,
                     error=vf.Error(
                         type=type(exc).__name__,
                         message=str(exc),

@@ -32,6 +32,7 @@ from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
+from prime_rl.env.encoding import PackedTask
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
@@ -147,7 +148,7 @@ class Env:
         model_name: str,
         sampling: vf.SamplingConfig,
         cache_salt: str | None,
-        task_data: dict,
+        task_data: dict | PackedTask,
         on_delta: Callable[[dict], None] | None = None,
         run: vf.RunInfo | None = None,
         record: RecordRequest | None = None,
@@ -168,7 +169,7 @@ class Env:
         replica = min(range(len(self.env_clients)), key=self._in_flight.__getitem__)
         self._in_flight[replica] += 1
         try:
-            return await self.env_clients[replica].run(
+            pending = self.env_clients[replica].run(
                 task_data=task_data,
                 client=client,
                 model=model_name,
@@ -183,6 +184,8 @@ class Env:
                 restore=restore,
                 request_id=request_id,
             )
+            del task_data
+            return await pending
         finally:
             self._in_flight[replica] -= 1
 

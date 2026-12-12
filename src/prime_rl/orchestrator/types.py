@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
 
+from prime_rl.orchestrator.eval_tasks import TaskRef
 from prime_rl.transports.batch.types import SampleRef
 
 if TYPE_CHECKING:
     import verifiers.v1 as vf
 
+    from prime_rl.env.encoding import PackedTask
     from prime_rl.env.types import RestoreRef
     from prime_rl.orchestrator.metrics import EvalAccumulator, TrainEpisodes
 
@@ -83,12 +86,16 @@ class TaskRequest:
     """A task selected by a train or eval source with its pinned run step."""
 
     env_name: str
-    task: vf.Task
+    selected: vf.Task | TaskRef
     step: int
     rollouts: int | None = None
     """Rollouts of the task this request asks for; None is the env's group size."""
     group_id: str | None = None
     """The group these rollouts join (a resume completing a task's landed group); None mints one."""
+
+    @property
+    def task(self) -> vf.Task:
+        return self.selected.store[self.selected.index] if isinstance(self.selected, TaskRef) else self.selected
 
 
 @dataclass
@@ -107,7 +114,7 @@ class InflightEpisode:
     kind: WorkKind
     env_name: str
     group_id: uuid.UUID
-    task: vf.Task
+    task: vf.Task | TaskRef
     policy_version: int
     step: int
     client_config: vf.ClientConfig | None = None
@@ -145,7 +152,7 @@ class GroupState:
 
     kind: WorkKind
     env_name: str
-    task: vf.Task
+    task: vf.Task | TaskRef
     """The group's task — its data is shipped on every dispatch."""
     step: int
     episodes_to_schedule: int
@@ -153,6 +160,13 @@ class GroupState:
     emitted: int = 0
     policy_version_at_start: int = 0
     group_id: uuid.UUID | None = None
+
+    @cached_property
+    def packed_task(self) -> PackedTask:
+        from prime_rl.env.encoding import PackedTask
+
+        assert isinstance(self.task, TaskRef)
+        return PackedTask(self.task.store.wire_data(self.task.index), repeat=self.target_episodes > 1)
 
 
 @dataclass

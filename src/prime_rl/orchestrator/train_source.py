@@ -84,7 +84,7 @@ class TrainSource(Reconfigurable):
             group_size = self.envs_by_name[env_name].config.group_size
         group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
-        return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
+        return TaskRequest(env_name=env_name, selected=task, step=step, rollouts=group_size, group_id=group_id)
 
     def group_size(self, group_id: str) -> int | None:
         """The size an open group was drawn with; None once the group closed."""

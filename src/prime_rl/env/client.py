@@ -25,7 +25,7 @@ from verifiers.v1.configs.client import ClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.trace import RunInfo
 
-from prime_rl.env.encoding import unpack
+from prime_rl.env.encoding import PackedTask, unpack
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord
 from prime_rl.env.types import (
     BaseRequest,
@@ -168,6 +168,7 @@ class EnvClient:
         on_delta: Callable[[dict], None] | None = None,
         request_id: str | None = None,
         check: bool = True,
+        encoded_task: PackedTask | None = None,
     ) -> ResponseT:
         """Send a typed request and validate the reply into `response_type`. Rollouts
         run untimed; a reply that lands after a `timeout` is dropped. `on_delta`
@@ -175,23 +176,26 @@ class EnvClient:
         `check`, a reply that reports a failure raises."""
         self._ensure_receiver()
         request_id = request_id or uuid.uuid4().hex
+        method = request.method
+        fields = request.model_dump(mode="json")
+        payload = (
+            encoded_task.pack_request(fields) if encoded_task is not None else msgpack.packb(fields, use_bin_type=True)
+        )
+        del request, fields, encoded_task
         future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         if on_delta is not None:
             self._deltas[request_id] = on_delta
-        payload = msgpack.packb(request.model_dump(mode="json"), use_bin_type=True)
-        await self.socket.send_multipart([request_id.encode(), request.method.encode(), payload])
         try:
+            await self.socket.send_multipart([request_id.encode(), method.encode(), payload], copy=False)
+            del payload
             data = await asyncio.wait_for(future, timeout)
-        except TimeoutError:
-            self._pending.pop(request_id, None)
-            raise
         except asyncio.CancelledError:
-            self._pending.pop(request_id, None)
-            if request.method == RunRequest.method:
+            if method == RunRequest.method:
                 self._cancel_run(request_id)
             raise
         finally:
+            self._pending.pop(request_id, None)
             self._deltas.pop(request_id, None)
         response = response_type.model_validate(unpack(data))
         if check and not response.success:
@@ -235,7 +239,7 @@ class EnvClient:
         client: ClientConfig,
         model: str,
         sampling: SamplingConfig,
-        task_data: dict,
+        task_data: dict | PackedTask,
         on_delta: Callable[[dict], None] | None = None,
         train: TrainRequest | None = None,
         run: RunInfo | None = None,
@@ -254,9 +258,9 @@ class EnvClient:
         file (`save`): the run continues that rollout. `request_id` names the run on the wire,
         which is how `save` tells the caller whose restore point is whose."""
         request_id = request_id or uuid.uuid4().hex
-        response = await self._request(
+        pending = self._request(
             RunRequest(
-                task_data=task_data,
+                task_data={} if isinstance(task_data, PackedTask) else task_data,
                 client=client,
                 model=model,
                 sampling=sampling,
@@ -269,9 +273,12 @@ class EnvClient:
                 restore=restore,
             ),
             RunResponse,
+            encoded_task=task_data if isinstance(task_data, PackedTask) else None,
             on_delta=on_delta,
             request_id=request_id,
         )
+        del task_data
+        response = await pending
         assert response.head is not None
         try:
             head = EpisodeHead.model_validate(response.head)

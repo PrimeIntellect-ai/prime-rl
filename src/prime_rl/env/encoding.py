@@ -8,12 +8,32 @@ from pathlib import Path
 from uuid import UUID
 
 import msgpack
+import msgspec
 import numpy as np
 from pydantic_core import to_jsonable_python
 
 # Marker key inside the encoded payload so a decoder can recognize a
 # tensor round-trip without disturbing arbitrary user dicts.
 TENSOR_TAG = "__torch_tensor__"
+
+
+@dataclasses.dataclass(slots=True)
+class PackedTask:
+    """A group's task and, until its last send, the last full request.
+    The request ID travels in its own frame, so matching runs can share bytes."""
+
+    raw: msgspec.Raw
+    repeat: bool
+    _cached: tuple[bytes, bytes] | None = dataclasses.field(default=None, init=False, repr=False)
+
+    def pack_request(self, fields: dict) -> bytes:
+        key = msgspec.msgpack.encode(fields) if self.repeat else None
+        if self._cached is not None and self._cached[0] == key:
+            return self._cached[1]
+        packet = msgspec.msgpack.encode({**fields, "task_data": self.raw})
+        if key is not None:
+            self._cached = key, packet
+        return packet
 
 
 def _encode_array_like(arr: "np.ndarray") -> dict:

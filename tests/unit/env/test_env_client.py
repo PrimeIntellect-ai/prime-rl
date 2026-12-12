@@ -9,13 +9,14 @@ import sys
 import time
 from collections.abc import AsyncIterator
 
+import msgspec
 import numpy as np
 import pytest
 import zmq
 import zmq.asyncio
 
 from prime_rl.env.client import EnvClient
-from prime_rl.env.encoding import pack
+from prime_rl.env.encoding import PackedTask, pack, unpack
 from prime_rl.env.types import HealthRequest, HealthResponse, RestoreRef, SaveResponse
 from prime_rl.utils.logger import get_logger
 
@@ -216,3 +217,14 @@ async def test_a_save_that_failed_on_some_workers_keeps_what_the_others_saved():
         response = await save
     assert not response.success
     assert response.restores == {"r1": ref} and response.orphans == [{"id": "s2"}]
+
+
+def test_group_reuses_an_encoded_request_only_for_identical_settings():
+    data = {"idx": 13, "prompt": [{"role": "user", "content": "안녕하세요"}], "labels": [0, 4, None]}
+    task = PackedTask(msgspec.Raw(msgspec.msgpack.encode(data)), repeat=True)
+    fields = {"task_data": {}, "sampling": {"temperature": 0.7}, "live": True, "record": None}
+    for settings in ({}, {"sampling": {"temperature": 0.5}}, {"live": False}, {"record": {"float_decimals": 3}}):
+        fields.update(settings)
+        payload = task.pack_request(fields)
+        assert unpack(payload) == {**fields, "task_data": data}
+        assert task.pack_request(dict(fields)) is payload

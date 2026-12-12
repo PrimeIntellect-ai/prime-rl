@@ -10,30 +10,41 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import msgspec
+
+from prime_rl.env.encoding import PackedTask
 from prime_rl.monitors.file.traces.live import STAGES, stage
 from prime_rl.orchestrator.types import InflightEpisode, LiveTrace
 
 
-def dispatch_info(meta: InflightEpisode) -> dict[str, Any]:
+class _TaskLabel(msgspec.Struct):
+    name: Any = None
+    idx: int | None = None
+
+
+def dispatch_info(meta: InflightEpisode, task_data: dict | PackedTask) -> dict[str, Any]:
     """Who an in-flight episode is, stamped on the first line of each of its live traces
     and on its pending placeholder."""
-    data = meta.task.data
-    name = getattr(data, "name", None)
+    if isinstance(task_data, PackedTask):
+        label = msgspec.msgpack.decode(task_data.raw, type=_TaskLabel)
+        name, idx = label.name, label.idx
+    else:
+        name, idx = task_data.get("name"), task_data.get("idx")
     return {
         "id": meta.dispatch_id,
         "kind": meta.kind,
         "env": meta.env_name,
         "group": str(meta.group_id),
-        "task": str(name) if name else f"idx={data.idx}",
+        "task": str(name) if name else f"idx={idx}",
         "policy_version": meta.policy_version,
         "step": meta.step,
         "started": time.time() - (time.monotonic() - meta.started_at) if meta.started_at else None,
     }
 
 
-def pending_event(meta: InflightEpisode) -> dict[str, Any]:
+def pending_event(meta: InflightEpisode, task_data: dict | PackedTask) -> dict[str, Any]:
     """The episode was dispatched; until a trace streams, this is all there is to show."""
-    return {"pending": meta.dispatch_id, "dispatch": dispatch_info(meta)}
+    return {"pending": meta.dispatch_id, "dispatch": dispatch_info(meta, task_data)}
 
 
 def dispatched_event(meta: InflightEpisode) -> dict[str, Any]:

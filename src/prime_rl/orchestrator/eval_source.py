@@ -19,7 +19,7 @@ import verifiers.v1 as vf
 from verifiers.v1.utils.eval import plan_rollouts
 
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.eval_tasks import EvalTasks
+from prime_rl.orchestrator.eval_tasks import EvalTasks, TaskRef
 from prime_rl.orchestrator.types import TaskRequest
 
 if TYPE_CHECKING:
@@ -156,7 +156,7 @@ class EvalSource(Reconfigurable):
                 group_id, owed = partial[name].pop(index, (group_id, owed))
             yield TaskRequest(
                 env_name=name,
-                task=tasks[index],
+                selected=TaskRef(tasks, index) if isinstance(tasks, EvalTasks) else tasks[index],
                 step=step,
                 rollouts=owed,
                 group_id=group_id or str(uuid.uuid4()),
