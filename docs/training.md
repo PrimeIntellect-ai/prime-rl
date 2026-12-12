@@ -411,6 +411,15 @@ Pulled from the console log and mirrored to W&B.
 | `perf/peak_memory` | peak GPU memory from all sources, max over ranks (GiB) |
 | `perf/non_torch_memory` | GPU memory outside PyTorch's caching allocator (symmetric memory such as Mega MoE's buffers, NCCL, CUDA context), max over ranks (GiB) |
 | `time/step`, `time/forward_backward`, `time/save_ckpt` | step breakdown |
+| `time/load_data` | total seconds the training thread spends fetching packed rows from the loader each step |
+
+### Tuning the SFT and pretraining loaders
+
+Each rank runs `data.num_workers` processes (default 1), each with up to `data.prefetch_factor` rows outstanding (default 2). A full text row uses about `25 × data.seq_len × data.micro_batch_size` bytes for three int64 arrays and a loss mask. Allow additional space for sequence lengths, images, worker scratch space, shared memory and pinned copies. Gradient offload also buffers the step's rows to count loss tokens before backward.
+
+Compare `time/load_data` and tokens per second after warmup. Check a GPU trace for idle gaps since the host can wait while the GPU is still computing. If waits recur, try more workers within the node's CPU budget. For occasional slow reads, try a deeper queue. Set `data.prefetch_factor = 1` to reduce queue memory. Changing queue depth preserves the draw order. Changing worker count affects [SFT resume](#sources) and [pretraining batch divisibility](#pretraining).
+
+For a short SFT or pretraining run with `trace_path` enabled, inspect the `loader.next_row` ranges in each rank's PyTorch trace. Check long waits against the end of the preceding GPU kernels and the start of the next transfer.
 
 ## Pretraining
 

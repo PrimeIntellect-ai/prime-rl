@@ -271,6 +271,7 @@ def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, c
         collate_fn=cat_collate,
         num_workers=config.num_workers,
         pin_memory=True,
+        prefetch_factor=config.prefetch_factor,
     )
 
 

@@ -77,7 +77,7 @@ def test_fake_dataset_multi_rank_state(dp_rank: int):
 
 
 def test_fake_dataset_single_rank_resume():
-    config = fake_config("fixed", "increasing", batch_size=1)
+    config = fake_config("fixed", "increasing", batch_size=1, prefetch_factor=1)
     dataset, dataloader = setup_fake_dataloader(config)
     dataiter = iter(dataloader)
 
@@ -88,8 +88,10 @@ def test_fake_dataset_single_rank_resume():
         assert micro_batch["input_ids"].unique().item() == step
         assert positions(dataloader) == {"worker_0": {"step": step + 1, "epoch": 0, "draws": {"fake": step + 1}}}
 
-    # Reload dataloader
+    # Reload with a different queue depth.
+    assert dataloader.prefetch_factor == 1
     state_dict = dataloader.state_dict()
+    config.prefetch_factor = 4
     dataloader = setup_dataloader(dataset, config, cp=1)
     dataloader.load_state_dict(state_dict)
     dataiter = iter(dataloader)

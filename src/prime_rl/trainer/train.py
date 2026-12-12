@@ -4,6 +4,7 @@ import json
 import math
 import time
 import asyncio
+from contextlib import nullcontext
 from datetime import timedelta
 
 # Import environment before any other imports
@@ -11,7 +12,7 @@ from datetime import timedelta
 
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
-from torch.profiler import profile, ProfilerActivity
+from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import (
     Progress,
     prepare_init_checkpoint,
@@ -487,6 +488,16 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     logger.info(f"Starting training loop (max_steps={config.max_steps or 'infinite'})")
     max_memory = torch.cuda.mem_get_info()[1] / 1024**3  # GiB
     is_first_step = True
+    load_data_time = 0.0
+
+    def next_row():
+        nonlocal load_data_time
+        start = time.perf_counter()
+        with record_function("loader.next_row") if config.trace_path else nullcontext():
+            row = next(dataiter)
+        load_data_time += time.perf_counter() - start
+        return row
+
     if config.trace_path:
         logger.info(f"Tracing to {config.trace_path}")
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
@@ -511,10 +522,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             (is_first_step and config.val.eval_on_start)
             or (not is_first_step and progress.step % config.val.interval == 0)
         )
+        load_data_time = 0.0
         if gradient_manager is None:
-            micro_batches = (next(dataiter) for _ in range(grad_accum_steps))
+            micro_batches = (next_row() for _ in range(grad_accum_steps))
         else:
-            micro_batches = [next(dataiter) for _ in range(grad_accum_steps)]
+            micro_batches = [next_row() for _ in range(grad_accum_steps)]
             local_token_count = sum(int(micro_batch["loss_mask"].sum()) for micro_batch in micro_batches)
             global_step_token_count = torch.tensor(local_token_count, dtype=torch.int64, device="cuda")
             dist.all_reduce(global_step_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
@@ -529,6 +541,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 grad_scale,
                 overlap_optimizer=not run_validation_this_step,
             )
+            # Release buffered rows as each forward starts.
+            buffered = micro_batches
+            buffered.reverse()
+            micro_batches = (buffered.pop() for _ in range(grad_accum_steps))
         if config.log.log_data:
             micro_batches = logged_micro_batches(micro_batches)
 
@@ -723,6 +739,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             "time/save_ckpt": save_ckpt_time,
             "time/broadcast_weights": broadcast_weights_time,
             "time/forward_backward": forward_backward_time,
+            "time/load_data": load_data_time,
             "step": progress.step,
         }
         asyncio.run(monitors.log(time_metrics, step=progress.step))
