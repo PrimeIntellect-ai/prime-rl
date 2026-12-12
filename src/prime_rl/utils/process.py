@@ -134,12 +134,17 @@ def cleanup_process(pid: int, sig: int = signal.SIGTERM):
         os.kill(pid, sig)
 
 
-def cleanup_processes(processes: list[Popen]):
-    """Cleanup a list of subprocesses by killing their entire process trees."""
+def cleanup_processes(processes: list[Popen], *, parallel: bool = False):
+    """Stop process trees. Independent pools can shut down concurrently."""
+    if parallel:
+        for process in processes:
+            if process.poll() is None:
+                cleanup_process(process.pid, signal.SIGTERM)
     for process in processes:
         if process.poll() is not None:
             continue
-        cleanup_process(process.pid, signal.SIGTERM)
+        if not parallel:
+            cleanup_process(process.pid, signal.SIGTERM)
         try:
             process.wait(timeout=60)
         except subprocess.TimeoutExpired:
