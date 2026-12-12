@@ -55,3 +55,37 @@ def test_gathered_backend_needs_expert_dims_in_whole_fp8_blocks(shape):
     assert type(experts.down_proj.data) is torch.Tensor
     all_gather_expert_weights_in_fp8(experts, shard_size=1)
     assert isinstance(experts.down_proj.data, Fp8ExpertMaster)
+
+
+def test_copy_dispatch_returns_destination_identity():
+    src = Fp8ExpertMaster(torch.randn(4, 8, 16), interleave_rows=True)
+    plain_dst = torch.empty(4, 8, 16)
+    out = Fp8ExpertMaster.__torch_dispatch__(
+        torch.ops.aten.copy_.default, (torch.Tensor, Fp8ExpertMaster), (plain_dst, src), {}
+    )
+    assert out is plain_dst and type(out) is torch.Tensor
+    assert torch.equal(plain_dst, src._tensor)
+
+    master_dst = Fp8ExpertMaster(torch.empty(4, 8, 16), interleave_rows=False)
+    out_master = Fp8ExpertMaster.__torch_dispatch__(
+        torch.ops.aten.copy_.default, (Fp8ExpertMaster, Fp8ExpertMaster), (master_dst, src), {}
+    )
+    assert out_master is master_dst and master_dst._interleave_rows is False
+    assert torch.equal(master_dst._tensor, src._tensor)
+
+
+def test_muon_steps_fp8_expert_master():
+    from prime_rl.trainer.optim.muon import Muon
+
+    torch.manual_seed(0)
+    on, off = fp8_all_gathered(Experts()), Experts()
+    off.down_proj.data.copy_(on.down_proj._tensor)
+    grad = torch.randn_like(off.down_proj)
+    on.down_proj.grad = grad.clone()
+    off.down_proj.grad = grad.clone()
+
+    Muon([{"params": [on.down_proj], "algorithm": "muon"}], lr=1e-2).step()
+    Muon([{"params": [off.down_proj], "algorithm": "muon"}], lr=1e-2).step()
+
+    assert type(on.down_proj.data) is Fp8ExpertMaster
+    assert torch.equal(on.down_proj._tensor, off.down_proj)
