@@ -16,9 +16,12 @@ import contextlib
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TypeVar
 
 import msgpack
+import msgspec
+import pyzstd
 import zmq
 import zmq.asyncio
 from verifiers.v1.configs.client import ClientConfig
@@ -44,6 +47,7 @@ from prime_rl.env.types import (
     TrainRequest,
 )
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.staging import StagedBytes, StagingBuffer
 
 ResponseT = TypeVar("ResponseT", bound=BaseResponse)
 
@@ -55,21 +59,87 @@ INLINE_DECODE_BYTES = 1 << 20
 microseconds, less than a worker-thread round trip on a busy loop."""
 
 
-def _unpack_all(payloads: list[memoryview]) -> list[object]:
+COMPACT_FRAME_BYTES = 64 << 10
+"""Only compress large live frames in a batch already decoding off the loop."""
+
+LIVE_FRAMES = StagingBuffer("live trace frames", 32 << 20)
+"""All clients in a runner share this budget, including the batch being written."""
+
+
+class _Open(msgspec.Struct):
+    """An open resets progress, regardless of the size of its task and agent."""
+
+
+class _Changes(msgspec.Struct, omit_defaults=True):
+    timing: dict | None = None
+    errors: list | None = None
+
+
+class _Call(msgspec.Struct, omit_defaults=True):
+    usage: dict | None = None
+    acp: dict | None = None
+
+
+class _Progress(msgspec.Struct, omit_defaults=True):
+    """Only the fields the dispatcher needs before a live update goes to disk."""
+
+    trace: str
+    discard: bool = False
+    open: _Open | None = None
+    calls: list[_Call] | None = None
+    set: _Changes | None = None
+
+
+@dataclass(slots=True)
+class _LiveFrame(StagedBytes):
+    compressed: bool = False
+
+    def unpack(self) -> dict:
+        payload = self.read()
+        return unpack(pyzstd.decompress(payload) if self.compressed else payload)
+
+
+class _Delta(dict):
+    __slots__ = ("wire",)
+
+    def __init__(self, data: dict, wire: _LiveFrame) -> None:
+        super().__init__(data)
+        self.wire = wire
+
+
+def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool = False) -> list[object]:
     """`unpack` each payload; one that fails yields its exception instead."""
     decoded: list[object] = []
+    compressor = None
     for payload in payloads:
         try:
-            decoded.append(unpack(payload))
+            if defer_live and payload.nbytes >= 4096:
+                progress = msgspec.msgpack.decode(payload, type=_Progress)
+                frame = _LiveFrame(payload)
+                if compact and payload.nbytes >= COMPACT_FRAME_BYTES:
+                    # Bursts of previews can outpace the disk writer. Keep
+                    # incompressible frames zero-copy and count the full wire
+                    # size toward the flush threshold in either case.
+                    if compressor is None:
+                        compressor = pyzstd.ZstdCompressor(1)
+                    packed = compressor.compress(payload, compressor.FLUSH_FRAME)
+                    if len(packed) < payload.nbytes:
+                        frame = _LiveFrame(packed, compressed=True)
+                decoded.append(_Delta(msgspec.to_builtins(progress), frame))
+            else:
+                decoded.append(unpack(payload))
         except Exception as e:  # noqa: BLE001 - logged by the caller, in arrival order
             decoded.append(e)
     return decoded
 
 
 class EnvClient:
-    """Receive streamed episodes, decoding each drained batch of frames at once."""
+    """Receive streamed episodes, decoding each drained batch of frames at once.
+    With ``defer_live``, large deltas expose progress fields and retain the
+    full contents in ``delta.wire`` for the dispatcher's live trace writer."""
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, *, defer_live: bool = False) -> None:
+        self.defer_live = defer_live
         self.address = address
         self.ctx = zmq.asyncio.Context()
         self.socket = self.ctx.socket(zmq.DEALER)
@@ -139,9 +209,14 @@ class EnvClient:
         # The views retain their ZMQ frames while a cancelled worker finishes.
         payloads = [data_frame.buffer.toreadonly() for _, data_frame, on_delta in routed if on_delta is not None]
         if sum(payload.nbytes for payload in payloads) <= INLINE_DECODE_BYTES:
-            decoded = iter(_unpack_all(payloads))
+            updates = _unpack_all(payloads, self.defer_live)
         else:
-            decoded = iter(await asyncio.to_thread(_unpack_all, payloads))
+            updates = await asyncio.to_thread(_unpack_all, payloads, self.defer_live, compact=True)
+        if self.defer_live:
+            previews = [d.wire for d in updates if isinstance(d, _Delta)]
+            if previews:
+                await LIVE_FRAMES.stage(previews)
+        decoded = iter(updates)
         for request_id, data_frame, on_delta in routed:
             if on_delta is None:
                 future = self._pending.pop(request_id, None)
