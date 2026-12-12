@@ -40,15 +40,17 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
 
 
 def is_solved_all(traces: Iterable[TraceHead]) -> bool:
-    """Whether every trace in the group solved the task (``reward >= 1``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward >= 1.0 for trace in items)
+    """Whether every trace in the group solved the task (``reward >= 1``) with the same reward. Graded rewards
+    above 1 that differ still rank the traces, so that group is not solved-all."""
+    rewards = {trace.reward for trace in traces}
+    return len(rewards) == 1 and min(rewards) >= 1.0
 
 
 def is_solved_none(traces: Iterable[TraceHead]) -> bool:
-    """Whether no trace in the group achieved a positive reward (``reward <= 0``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward <= 0.0 for trace in items)
+    """Whether no trace in the group achieved a positive reward (``reward <= 0``) and all rewards are equal.
+    Signed rewards at or below 0 that differ still rank the traces, so that group is not solved-none."""
+    rewards = {trace.reward for trace in traces}
+    return len(rewards) == 1 and max(rewards) <= 0.0
 
 
 class Algorithm:
