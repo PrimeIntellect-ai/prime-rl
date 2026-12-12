@@ -33,7 +33,7 @@ from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_trace
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
-from prime_rl.orchestrator.envs import EvalEnvs, with_peer_addresses
+from prime_rl.orchestrator.envs import EvalEnvs, start_together, with_peer_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
@@ -106,7 +106,7 @@ class EvalRunner:
         self.clients = InferenceClient(config.client, model_name=config.model)
         self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
 
-        get_logger().info("Loading eval environment(s)")
+        get_logger().info("Loading eval environments and waiting for inference readiness")
         self.eval_envs = EvalEnvs(
             config.source,
             with_peer_addresses(config.env_addresses),
@@ -121,12 +121,8 @@ class EvalRunner:
             for episode in landed:
                 if (env := by_name.get(episode.env.name or episode.env.id)) is not None:
                     env.landed.append(episode)
-        await self.eval_envs.start()
-        get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
-
-        get_logger().info("Waiting for inference pool to be ready")
-        await self.admin_plane.wait_for_ready(config.model)
-        get_logger().info("Inference pool ready")
+        await start_together(self.eval_envs.start(), self.admin_plane.wait_for_ready(config.model))
+        get_logger().info(f"Inference and eval environments ready ({', '.join(self.eval_envs.names)})")
 
         intervals = config.intervals if isinstance(config, SFTOnlineEvalConfig) else None
         self.eval_source = EvalSource(

@@ -20,7 +20,7 @@ import json
 import os
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -54,6 +54,18 @@ SAVE_REPLY_SECONDS = 600.0
 Restore files with top-k logprobs take minutes to write. A replica that misses this
 budget loses all its restore points, so the budget is generous. It delays a save
 only when a replica hangs."""
+
+
+async def start_together(*operations: Coroutine) -> None:
+    """Cancel sibling tasks before cleanup and preserve a single startup error."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            for operation in operations:
+                group.create_task(operation)
+    except ExceptionGroup as errors:
+        if len(errors.exceptions) == 1:
+            raise errors.exceptions[0] from None
+        raise
 
 
 async def wait_for_address(path: Path, timeout: float) -> str:
@@ -113,6 +125,15 @@ class Env:
     async def start(self) -> None:
         """Connect to the env worker pool's replicas and load the taskset client-side."""
         t0 = time.perf_counter()
+        await self._setup()
+        num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
+        get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
+
+    async def _setup(self) -> None:
+        await self._connect()
+        await self._load_tasks()
+
+    async def _connect(self) -> None:
         if self.address is not None:
             addresses = [self.address]
         else:
@@ -124,12 +145,9 @@ class Env:
         self._in_flight = [0] * len(addresses)
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
-        await asyncio.gather(
+        await start_together(
             *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
         )
-        await self._load_tasks()
-        num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
-        get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
     async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
@@ -332,6 +350,10 @@ class EvalEnv(Env):
         self.examples: Sequence[vf.Task] = ()
         self.landed: list[vf.WireEpisode] = []
 
+    async def _setup(self) -> None:
+        # Evaluation owns the taskset locally. Only dispatch needs a connected worker.
+        await start_together(self._connect(), self._load_tasks())
+
     async def _load_tasks(self) -> None:
         landed, self.landed = self.landed, []
         async with self.load_slots:
@@ -410,7 +432,7 @@ class Envs(Generic[EnvT]):
         from datasets.utils import tqdm as hf_tqdm
 
         hf_tqdm.set_lock(hf_tqdm.get_lock())
-        await asyncio.gather(*(env.start() for env in self))
+        await start_together(*(env.start() for env in self))
 
 
 class TrainEnvs(Envs[TrainEnv], Reconfigurable):
