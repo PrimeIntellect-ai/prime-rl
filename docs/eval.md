@@ -134,6 +134,8 @@ uv run eval gsm8k -n 32 -r 4 -c 8 --monitors.prime
 
 The monitor opens one Prime evaluation per env when its epoch starts, streams every episode to it as it lands, and closes it with the epoch's aggregates. The run leaves its Prime identity in `monitors/prime/run.json` (one entry per evaluation), and the dashboard's top bar shows a `View on Prime` link from the moment the evaluation opens: a direct link for a training run or a single evaluation, a menu when a run has several.
 
+Pending Prime uploads share a 64 MiB budget for serialized eval records. If an incoming batch would exceed the budget, the monitor stages that batch in temporary files under `TMPDIR`. A stalled uploader can require additional disk space. If staging fails, the monitor logs a warning and keeps the batch in memory.
+
 ## Metrics
 
 Eval metrics mirror the training rollout hierarchy under the `eval/<env>` scope:
