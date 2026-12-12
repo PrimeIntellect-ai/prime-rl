@@ -101,7 +101,8 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         name = config.name or getattr(probe, "name", None) or config.import_path.rpartition(".")[2]
         if not probe.layers or not all(-num_states <= k < num_states for k in probe.layers):
             raise ValueError(
-                f"Activation probe {name}'s layers {list(probe.layers)} must be non-empty, with indices in [-{num_states}, {num_states})"
+                f"Activation probe {name}'s layers {list(probe.layers)} must be non-empty, "
+                f"with indices in [-{num_states}, {num_states})"
             )
         names = [str(n) for n in getattr(probe, "names", None) or []]
         if any("/" in n or not n for n in [name, *names]):
@@ -134,15 +135,16 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
             read_around(layers[k - 1], after=lambda output, k=k: read(k, output))
 
     @torch.no_grad()
-    def score(sequence_lengths, loss_mask, env_ids, input_ids, padding=0, cp_size=1, cp_group=None):
+    def score(sequence_lengths, loss_mask, env_ids, input_ids, padding=0, cp_group=None):
         """``loss_mask``, ``env_ids`` and ``input_ids`` cover the whole micro batch, unsharded; under CP, hidden states are
         gathered to match. Trailing ``padding`` is trimmed, and samples with an empty mask are skipped."""
         lengths = [*sequence_lengths[:-1], sequence_lengths[-1] - padding]
         bounds = [0, *accumulate(lengths)]
-        rows = {
-            k: (gather_for_cp_wo_grad(h, cp_size, cp_group) if cp_size > 1 else h).flatten(0, 1)[: bounds[-1]]
-            for k, h in hiddens.items()
-        }
+        rows = {}
+        for k, h in hiddens.items():
+            if cp_group is not None:
+                h = gather_for_cp_wo_grad(h, cp_group.size(), cp_group)
+            rows[k] = h.flatten(0, 1)[: bounds[-1]]
         hiddens.clear()
         mask, env_ids = loss_mask.reshape(-1)[: bounds[-1]], env_ids.reshape(-1)[: bounds[-1]]
         masks = mask.split(lengths)

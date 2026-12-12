@@ -663,7 +663,6 @@ def train(config: TrainerConfig):
                     env_ids,
                     micro_batch["input_ids"],
                     micro_batch["padding"],
-                    cp_size,
                     cp_group,
                 )
                 for key, stats in probe_stats.items():
