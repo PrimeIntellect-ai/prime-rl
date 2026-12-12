@@ -251,3 +251,33 @@ def test_take_landed_checks_source_order_and_shared_defaults(tmp_path, reorder) 
     resume.stamp_config(tmp_path, saved.model_dump(mode="json"))
     with pytest.raises(ValueError, match=rf"in \[{changed}\].*--resume.skip-checks"):
         resume.take_landed(tmp_path, current)
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_shuffled_slice_clones_only_selected_eager_tasks(tmp_path, eager):
+    from prime_rl.orchestrator.eval_tasks import load_eval_tasks
+
+    prompt = tmp_path / "system.txt"
+    prompt.write_text("Use the original index.")
+    loads, clones = [], []
+
+    class Example(vf.Task[vf.TaskData]):
+        def with_data(self, **update):
+            clones.append(update["idx"])
+            return super().with_data(**update)
+
+    class Problems(vf.Taskset[Example]):
+        def load(self):
+            loads.append(1)
+            rows = (Example(vf.TaskData(prompt=str(i)), self.config.task) for i in range(80))
+            return list(rows) if eager else rows
+
+    problems = Problems(vf.TasksetConfig(id="problems", system_prompt=prompt))
+    select = vf.SelectConfig(shuffle=True, seed=27, skip=5, limit=20)
+    expected = [task.data for task in problems.select(select)]
+    loads.clear()
+    clones.clear()
+    selected = load_eval_tasks(problems, select, "problems")
+    assert [task.data for task in selected] == expected
+    assert loads == [1]
+    assert len(clones) == (20 if eager else 80)
