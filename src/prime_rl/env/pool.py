@@ -27,6 +27,7 @@ import signal
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 
 import msgpack
@@ -191,7 +192,7 @@ class EnvWorkerPool:
         pending: dict[bytes, dict] = {}
         # request_id -> (replied_at, worker), oldest first: a late cancel still reaches
         # the worker that may hold the run's kept arrays (`LATE_CANCEL_SECONDS`).
-        replied: dict[bytes, tuple[float, dict]] = {}
+        replied: OrderedDict[bytes, tuple[float, dict]] = OrderedDict()
         # `BROADCAST` request_id -> {client_id, method, pending, replies}; each worker's part
         # carries `<request_id>/<worker index>`.
         broadcasts: dict[bytes, dict] = {}
@@ -303,10 +304,9 @@ class EnvWorkerPool:
                             in_flight -= 1
                             now = time.monotonic()
                             replied[request_id.bytes] = (now, entry["worker"])
-                            for old, (replied_at, _) in list(replied.items()):
-                                if now - replied_at < LATE_CANCEL_SECONDS:
-                                    break
-                                del replied[old]
+                            replied.move_to_end(request_id.bytes)
+                            while replied and now - next(iter(replied.values()))[0] >= LATE_CANCEL_SECONDS:
+                                replied.popitem(last=False)
                         else:
                             entry = pending.get(request_id.bytes)
                             if entry is None:
