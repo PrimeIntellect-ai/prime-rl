@@ -424,6 +424,8 @@ def test_fill_rows():
     pieces = fill_rows([10, 10, 10, 2], num_rows=2, capacity=16)
     assert np.bincount(pieces[:, 0], pieces[:, 3]).tolist() == [16, 16]
     assert sorted(map(tuple, pieces[:, 1:3].tolist())) == [(0, 0), (1, 0), (2, 0), (2, 6), (3, 0)]
+    # Equal-sized items stay in draw order within a row, including the run following a partial row.
+    assert fill_rows([4, 2, 2, 2, 2, 2, 2], 2, 8)[:, 1].tolist() == list(range(7))
 
 
 def test_unit_order_needs_no_table():
@@ -488,3 +490,15 @@ def test_eod_mask_loss_masks_nothing_on_bos_separated_shards(tmp_path, monkeypat
     monkeypatch.setattr(pretrain_data, "get_logger", lambda: SimpleNamespace(info=infos.append))
     assert detect_separator(TokenShards([tmp_path / "a"]), tokenizer) is None
     assert len(infos) == 1
+
+
+def test_step_uses_only_previously_offered_units(tmp_path):
+    """A cut unit and the sampler's lookahead can supply a whole step without another index read."""
+    write_shard(tmp_path / "a/00.ds", consecutive_documents([3, 3, 24, 5, 8, 3, 8, 20, 2, 6, 1, 1, 1]))
+    config = data_config(tmp_path, {"a": {}}, seq_len=8, batch_size=1)
+    dataset = setup_token_dataset(config, dp_rank=0, dp_size=1)
+    rows = iter(dataset)
+    next(rows)
+    resumed = setup_token_dataset(config, dp_rank=0, dp_size=1)
+    resumed.load_state_dict(dataset.state_dict())
+    assert next(rows)["input_ids"].tolist() == next(iter(resumed))["input_ids"].tolist()
