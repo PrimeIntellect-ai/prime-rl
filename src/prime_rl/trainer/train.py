@@ -28,7 +28,7 @@ from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
-from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
+from prime_rl.utils.cp import setup_context_parallel, slice_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.utils.logger import format_time, setup_logger
@@ -77,6 +77,7 @@ from prime_rl.control.controller import Controller
 from prime_rl.control.server import ControlServer
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.heartbeat import Heartbeat
+from prime_rl.utils.worker_pool import DataWait, drain
 from prime_rl import monitors
 from prime_rl.utils.utils import clean_exit
 import torch.distributed as dist
@@ -339,31 +340,30 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
-        input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
-        position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
-        target_ids = micro_batch["target_ids"].to("cuda", non_blocking=True)
-        loss_mask = micro_batch["loss_mask"].to("cuda", non_blocking=True)
-        seq_lens = micro_batch["seq_lens"].to("cuda", non_blocking=True)
+        input_ids = micro_batch["input_ids"]
+        position_ids = micro_batch["position_ids"]
+        target_ids = micro_batch["target_ids"]
+        loss_mask = micro_batch["loss_mask"]
         mm_kwargs = micro_batch.get("mm_kwargs")
+        if cp_enabled:
+            validate_cp_seq_lens(micro_batch["seq_lens"], input_ids.shape[-1])
+            # The VLM shards image inputs itself, after building their positions.
+            if mm_kwargs is None:
+                input_ids = slice_for_cp(input_ids, cp_rank, cp_size)
+                position_ids = slice_for_cp(position_ids, cp_rank, cp_size, seq_dim=position_ids.ndim - 1)
+            target_ids = slice_for_cp(target_ids, cp_rank, cp_size)
+            loss_mask = slice_for_cp(loss_mask, cp_rank, cp_size)
+
+        input_ids = input_ids.to("cuda", non_blocking=True)
+        position_ids = position_ids.to("cuda", non_blocking=True)
+        target_ids = target_ids.to("cuda", non_blocking=True)
+        loss_mask = loss_mask.to("cuda", non_blocking=True)
+        seq_lens = micro_batch["seq_lens"].to("cuda", non_blocking=True)
         if mm_kwargs is not None:
             mm_kwargs = {key: value.to("cuda", non_blocking=True) for key, value in mm_kwargs.items()}
         mm_type_ids = micro_batch.get("mm_token_type_ids")
         if mm_type_ids is not None:
             mm_type_ids = mm_type_ids.to("cuda", non_blocking=True)
-
-        seq_lens_are_pre_shard = False
-
-        if cp_enabled:
-            # CP requires the sequence length to be divisible by cp_size. CatDataset
-            # pads every pack to a multiple of it; shard_for_cp raises on violations.
-            validate_cp_seq_lens(micro_batch["seq_lens"], input_ids.shape[-1])
-            # The VLM shards image inputs itself, after building their positions.
-            defer_vlm_cp_to_model = mm_kwargs is not None
-            if not defer_vlm_cp_to_model:
-                input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size)
-            seq_lens_are_pre_shard = True
-            target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size)
-            loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
 
         token_count = loss_mask.sum(dtype=torch.int64)
 
@@ -379,7 +379,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 labels=labels,
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_type_ids,
-                seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                seq_lens_are_pre_shard=cp_enabled,
             )
             loss_sum = out["loss"]
 
@@ -511,10 +511,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             (is_first_step and config.val.eval_on_start)
             or (not is_first_step and progress.step % config.val.interval == 0)
         )
-        if gradient_manager is None:
-            micro_batches = (next(dataiter) for _ in range(grad_accum_steps))
-        else:
-            micro_batches = [next(dataiter) for _ in range(grad_accum_steps)]
+        data_wait = DataWait()
+        micro_batches = data_wait.measure(next(dataiter) for _ in range(grad_accum_steps))
+        if gradient_manager is not None:
+            micro_batches = list(micro_batches)
             local_token_count = sum(int(micro_batch["loss_mask"].sum()) for micro_batch in micro_batches)
             global_step_token_count = torch.tensor(local_token_count, dtype=torch.int64, device="cuda")
             dist.all_reduce(global_step_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
@@ -529,6 +529,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 grad_scale,
                 overlap_optimizer=not run_validation_this_step,
             )
+            # Offload needs the whole step's token count up front, but not its pinned buffers after each copy.
+            micro_batches = drain(micro_batches)
         if config.log.log_data:
             micro_batches = logged_micro_batches(micro_batches)
 
@@ -720,6 +722,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         # Log time metrics
         time_metrics = {
             "time/step": step_time,
+            "time/micro_batch_wait": data_wait.seconds,
             "time/save_ckpt": save_ckpt_time,
             "time/broadcast_weights": broadcast_weights_time,
             "time/forward_backward": forward_backward_time,
