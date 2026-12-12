@@ -153,7 +153,6 @@ def main():
         return
 
     dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
-    from prime_rl.eval.eval import run_eval
 
     # The eval only checks the admin token, on its control API; its env worker pools get
     # neither the token nor its digest, under any name the eval could read them through.
@@ -195,6 +194,9 @@ def main():
     banner = threading.Thread(target=log_run_links, args=(dashboard_url, links), daemon=True)
     banner.start()
     try:
+        # Import the runner while the env worker processes are starting.
+        from prime_rl.eval.eval import run_eval
+
         asyncio.run(run_eval(config))
     finally:
         eval_done.set()
