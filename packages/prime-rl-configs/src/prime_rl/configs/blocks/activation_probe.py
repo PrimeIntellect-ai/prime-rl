@@ -8,11 +8,12 @@ from prime_rl.configs.base import BaseConfig
 
 
 class ActivationProbeConfig(BaseConfig):
-    """One ``[[activation_probe]]`` entry. The probe is an ``nn.Module`` with ``layers`` (indices into HF
-    ``output_hidden_states``: 0 is the embeddings, ``k`` the residual stream after decoder layer ``k - 1``, -1 the final
-    normed state) and ``forward(*hiddens, mask)``, called once per sample with one ``[seq_len, hidden]`` tensor per
-    entry of ``layers``, in the model's own dtype, and the sample's loss mask, returning ``[K]`` (per sample) or
-    ``[seq_len, K]`` (per token). Optional ``names`` names its K outputs."""
+    """One ``[[activation_probe]]`` entry. The probe is an ``nn.Module`` with ``layers`` (the indices of HF
+    ``output_hidden_states`` it reads: 0 is the embeddings, ``k`` the residual stream after decoder layer ``k - 1``, -1
+    the final normed state) and ``forward(hidden_states, tokens, mask)``, called once per sample with the sample's
+    HF-style hidden states tuple (tensors in the model's own dtype at ``layers``, None elsewhere), its token ids and its
+    loss mask, returning ``[K]`` (per sample) or ``[seq_len, K]`` (per token). Optional ``names`` names its K
+    outputs."""
 
     import_path: str = Field(pattern=r"^[\w.]+\.\w+$")
     """Import path of the probe module, or of a class or function that builds it (``my_probes.RefusalProbe``). It

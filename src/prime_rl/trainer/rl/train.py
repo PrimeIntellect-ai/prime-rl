@@ -661,11 +661,10 @@ def train(config: TrainerConfig):
                     sequence_lengths,
                     loss_mask,
                     env_ids,
+                    micro_batch["input_ids"],
                     micro_batch["padding"],
                     cp_size,
                     cp_group,
-                    input_ids=micro_batch["input_ids"],
-                    staleness=micro_batch["staleness"],
                 )
                 for key, stats in probe_stats.items():
                     tensor_stats.add(key, *stats, env_names)
