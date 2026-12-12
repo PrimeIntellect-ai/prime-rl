@@ -18,6 +18,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
+from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
@@ -197,6 +198,15 @@ def _shaped(heads: list[EpisodeHead]) -> list[float | None]:
 # --------------------------------------------------------------------------
 # GRPO / MaxRL: group-relative credit, assigned in score_group.
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reward", [float("nan"), float("inf"), float("-inf"), 1e39])
+def test_grpo_excludes_invalid_rewards_before_centering(reward):
+    group = _make_group([0.0, 1.0, reward])
+    assert [trace.reward for _, trace in iter_trainable_traces(group)] == [0.0, 1.0]
+
+    heads = _grpo_heads(group)
+    assert [trace_advantage(head.traces[0]) for head in heads] == [-0.5, 0.5, None]
 
 
 def test_grpo_plain_mean():

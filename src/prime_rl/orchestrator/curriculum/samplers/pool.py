@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
+from prime_rl.orchestrator.algo.base import is_valid_training_reward
 from prime_rl.orchestrator.curriculum.samplers.base import TaskSampler
 from prime_rl.utils.logger import get_logger
 
@@ -76,6 +77,7 @@ class DifficultyPoolSampler(TaskSampler):
             for episode in group
             for trace in episode.traces
             if episode.ok and not trace.has_error and trace.agent.trainable and trace.num_turns > 0
+            if is_valid_training_reward(trace.reward)
         ]
         if not rewards:
             return

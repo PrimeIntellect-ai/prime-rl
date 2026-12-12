@@ -338,6 +338,18 @@ def test_curriculum_matches_gates_by_name() -> None:
     assert loaded == ["kept"]
 
 
+@pytest.mark.parametrize("reward", [float("nan"), float("inf"), float("-inf"), 1e39])
+def test_difficulty_pool_ignores_invalid_rewards(reward: float) -> None:
+    task = make_task(0)
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(), [task])
+    invalid = make_rollout(task, reward=reward)
+    sampler.observe(make_rollout(task, reward=0.25) + invalid)
+    assert sampler.task_rewards[task.key] == 0.25
+
+    sampler.observe(invalid)
+    assert sampler.task_rewards[task.key] == 0.25
+
+
 def test_difficulty_pool_sampler_drops_rewards_of_removed_tasks() -> None:
     tasks = reload_tasks(list(range(3)))
     config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig())
