@@ -707,6 +707,12 @@ class ConcurrencyController(Reconfigurable):
 
     def judge(self, level: Level, base: Level) -> bool:
         """Keep the measured level when it is worth its units, else return to the reference level."""
+        if level.cap == base.cap:
+            # A hold (at a bound of the band, or where a fed trainer allows no cut) is not a step: it re-measures the
+            # reference level and keeps the direction. Judged as a step it reads as rejected, and the rejection turns
+            # the direction back towards the bound, so the steps never leave it.
+            self.base = level
+            return True
         units = math.log(level.window.inflight / base.window.inflight)
         up = level.cap > base.cap
         # A step that did not move the pool (the cap does not bind) says nothing: treat it as not worth it
