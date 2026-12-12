@@ -31,7 +31,7 @@ def test_resolve_wire_dtype():
 @pytest.mark.parametrize(
     ("model_cls", "fp32_key", "ordinary_key"),
     [
-        (NemotronHForCausalLM, "model.layers.0.mamba.A_log", "model.layers.0.mamba.in_proj.weight"),
+        (NemotronHForCausalLM, "model.layers.0.mlp.router.selection_bias", "model.layers.0.mamba.A_log"),
         (Qwen3_5ForCausalLM, "model.layers.0.linear_attn.A_log", "model.layers.0.self_attn.q_proj.weight"),
         (Qwen3_5ForCausalLM, "model.layers.0.linear_attn.A_log", "model.layers.0.linear_attn.norm.weight"),
         (Glm4MoeForCausalLM, "model.layers.0.mlp.router.selection_bias", "model.layers.0.self_attn.q_proj.weight"),
