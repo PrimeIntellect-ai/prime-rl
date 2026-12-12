@@ -200,8 +200,7 @@ class EvalRunner:
         landed before a resume and rejoin it first; when ``superseding_step`` returns a
         newer checkpoint, the unfinished episodes of this epoch are cancelled so the
         caller can move on to it."""
-        for env_name in fired:
-            await monitors.log_eval_plan(env_name, step, self.eval_sink.batch_size_for(env_name))
+        await self._register_eval_plans(fired, step)
 
         now = time.perf_counter()
         for env_name in fired:
@@ -346,6 +345,15 @@ class EvalRunner:
         )
         payload = {**disp_gauges, **disp_drain, **self.concurrency.gauges()}
         return body, payload
+
+    async def _register_eval_plans(self, fired: list[str], step: int) -> None:
+        plans = (monitors.log_eval_plan(name, step, self.eval_sink.batch_size_for(name)) for name in fired)
+        if len(fired) > 1 and monitors.get(monitors.PrimeMonitor) is not None:
+            await asyncio.gather(*plans)
+        else:
+            # Local registration runs inline, without yielding to an idle dispatcher.
+            for plan in plans:
+                await plan
 
     async def drain(self) -> None:
         """Stop the background loggers so nothing logs after the monitors finalize."""

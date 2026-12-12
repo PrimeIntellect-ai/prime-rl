@@ -259,7 +259,11 @@ class PrimeMonitor(Monitor):
         self.model: str = config.model
         self.sources = {source.resolved_name: source for source in config.source}
         self.run_id = os.getenv("PRL_RUN_ID")
-        self._lock = asyncio.Lock()
+        # Independent sources can register together. A retry for the same
+        # source must still see the run or failure from the first attempt.
+        self._locks = {name: asyncio.Lock() for name in self.sources}
+        self._eval_slots = asyncio.Semaphore(4)
+        self._link_lock = asyncio.Lock()
         self.evaluation_id = os.getenv(EVAL_ID_VAR)
         if self.evaluation_id and len(self.sources) != 1:
             raise ValueError(
@@ -319,22 +323,35 @@ class PrimeMonitor(Monitor):
     async def run_for(self, env_name: str, step: int, expected: int | None = None) -> pr.Run | None:
         """The epoch's evaluation, opened on first use."""
         key = (env_name, step)
-        async with self._lock:
+        async with self._locks[env_name]:
             if key in self.runs:
                 return self.runs[key]
-            try:
-                run = await asyncio.to_thread(self.open, env_name, step, expected)
-            except Exception as e:
-                self.logger.warning(f"Failed to open the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
-                self.runs[key] = None
+            async with self._eval_slots:
+                # A cancelled to_thread cannot stop an SDK call. Keep its handle
+                # in runs so finalize can close even a late registration.
+                task = asyncio.create_task(self._register(env_name, step, expected))
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
+
+    async def _register(self, env_name: str, step: int, expected: int | None) -> pr.Run | None:
+        try:
+            run = await asyncio.to_thread(self.open, env_name, step, expected)
+        except Exception as e:
+            self.logger.warning(f"Failed to open the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
+            self.runs[env_name, step] = None
+            async with self._link_lock:
                 await asyncio.to_thread(publish_link, self.output_dir, "prime", env_name, None)
-                return None
-            self.runs[key] = run
+            return None
+        self.runs[env_name, step] = run
         if run.url:
             attached = f" (attached via ${EVAL_ID_VAR})" if run.attached else ""
             self.logger.info(f"Streaming {env_name} (Step {step}) evaluation - {run.url}{attached}")
-        # Off the event loop: the flock retry must not stall it.
-        await asyncio.to_thread(self._record_evaluation, env_name, step, run)
+        # The links share files. Serialize local writers before the cross-process lock.
+        async with self._link_lock:
+            await asyncio.to_thread(self._record_evaluation, env_name, step, run)
         return run
 
     def _record_evaluation(self, env_name: str, step: int, run: pr.Run) -> None:
