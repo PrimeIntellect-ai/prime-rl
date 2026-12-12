@@ -145,6 +145,13 @@ class FP8Config(BaseConfig):
     extra_ignore_patterns: list[str] = []
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
+    fp8_all_gather: bool = False
+    """FSDP all-gathers the FP8 linears' weights as the GEMM's 128 x 128-block FP8 casts: half the all-gather bytes,
+    and the GEMMs one all-gather serves (forward, activation-checkpoint recompute, backward) share its cast, from the
+    bf16 rounding of the master weight, as the GEMM casts a bf16 weight. Applies to the linears whose rows split into
+    whole 128-row blocks over the FSDP ranks; the others keep the bf16 all-gather. Checkpoints hold plain tensors
+    either way."""
+
 
 class MXFP8Config(BaseConfig):
     """Replace dense linear modules with torchao MXFP8 linears."""
@@ -224,6 +231,11 @@ class TrainerModelConfig(BaseModelConfig):
 
     offload: OffloadMode = "optimizer"
     """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW, SignSGD and Muon, and rounds each gradient to BF16 once before the FP32 CPU update. AdamW and SignSGD disable gradient clipping; Muon keeps it, orthogonalizing on the GPU during the final backward. ``none`` keeps everything on GPU."""
+
+    cache_quantized_casts: bool = False
+    """Cast each weight that FSDP all-gathers quantized (the ``fp8_all_gather`` flags) once per optimizer step instead
+    of on every all-gather: every micro step's forward, recompute and backward reuse the step's first cast. Holds one
+    quantized copy of each local shard until the optimizer step."""
 
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""
@@ -318,19 +330,33 @@ class TrainerModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_deepgemm_fp8(self):
+    def validate_fp8_all_gather(self):
         compute = self.moe.compute
-        if not isinstance(compute, DeepGemmFP8MoEComputeConfig):
-            return self
-        if compute.fp8_all_gather and self.fusions.shard_fused_on_dim1:
+        flags = []
+        if isinstance(self.quantization, FP8Config) and self.quantization.fp8_all_gather:
+            flags.append("model.quantization.fp8_all_gather")
+        if isinstance(compute, DeepGemmFP8MoEComputeConfig) and compute.fp8_all_gather:
+            flags.append("model.moe.compute.fp8_all_gather")
+            if self.fusions.shard_fused_on_dim1:
+                raise ValueError(
+                    "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
+                    "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+                )
+        for flag in flags:
+            if self.lora is not None:
+                raise ValueError(
+                    f"{flag} does not support LoRA: LoRA modules hold their adapters, not the base weights, as their "
+                    "parameters."
+                )
+            # Full offload recasts the GPU parameters to their compute dtype after fully_shard, which drops the masters
+            if self.offload == "full":
+                raise ValueError(f'{flag} does not support model.offload = "full".')
+        if self.cache_quantized_casts and not flags:
+            raise ValueError("model.cache_quantized_casts needs a quantized all-gather (an fp8_all_gather flag).")
+        if "model.quantization.fp8_all_gather" in flags and self.fusions.shard_fused_on_dim1:
             raise ValueError(
-                "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
-                "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
-            )
-        if compute.fp8_all_gather and self.lora is not None:
-            raise ValueError(
-                "model.moe.compute.fp8_all_gather does not support LoRA: LoRA experts hold their adapters, "
-                "not the expert weights, as their parameters."
+                "model.quantization.fp8_all_gather casts whole 128-row blocks of each FSDP shard, which "
+                "model.fusions.shard_fused_on_dim1 does not give."
             )
         return self
 
