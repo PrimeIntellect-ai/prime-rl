@@ -3079,3 +3079,41 @@ def test_pd_role_overrides_pass_the_vllm_validators():
     prefill = config.engine_configs()["engine-prefill"]
     assert prefill.vllm.max_lora_rank == 32
     assert prefill.vllm.api_server_count == 1
+
+
+def test_correctness_threshold_config_defaults_and_inheritance():
+    default_cfg = OrchestratorConfig.model_validate(
+        {
+            "train": {"source": [{"name": "plain", "env": {"id": "single-agent"}}]},
+            "eval": {"source": [{"name": "plain_eval", "env": {"id": "single-agent"}}]},
+        }
+    )
+    assert default_cfg.train.source[0].correctness_threshold is None
+    assert default_cfg.eval.source[0].correctness_threshold is None
+
+    cfg = OrchestratorConfig.model_validate(
+        {
+            "train": {
+                "correctness_threshold": 0.8,
+                "source": [
+                    {"name": "math", "env": {"id": "single-agent"}},
+                    {"name": "code", "env": {"id": "single-agent"}, "correctness_threshold": 0.5},
+                ],
+            },
+            "eval": {
+                "correctness_threshold": 0.9,
+                "source": [
+                    {"name": "eval_a", "env": {"id": "single-agent"}},
+                    {"name": "eval_b", "env": {"id": "single-agent"}, "correctness_threshold": None},
+                ],
+            },
+        }
+    )
+    assert [s.correctness_threshold for s in cfg.train.source] == [0.8, 0.5]
+    assert [s.correctness_threshold for s in cfg.eval.source] == [0.9, None]
+
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate(
+                {"train": {"source": [{"name": "bad", "env": {"id": "single-agent"}, "correctness_threshold": bad}]}}
+            )

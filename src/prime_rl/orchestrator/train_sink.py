@@ -518,7 +518,11 @@ class TrainSink(Reconfigurable):
         cancelled: Iterable[EpisodeHead] = (),
         queued_trace_ids: set[str] | None = None,
     ) -> None:
-        episodes = TrainEpisodes(cancelled={episode.id for episode in cancelled})
+        threshold = getattr(self.train_envs.get(env_name).config, "correctness_threshold", None)
+        episodes = TrainEpisodes(
+            cancelled={episode.id for episode in cancelled},
+            correctness_thresholds={env_name: threshold},
+        )
         episodes.extend(group, admitted=admitted)
         self.rollout_window.observe(
             episodes, failures, cancellation, env_name=env_name, queued_trace_ids=queued_trace_ids or set()
