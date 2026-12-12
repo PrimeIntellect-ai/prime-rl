@@ -402,8 +402,9 @@ def test_eod_mask_loss(tmp_path):
     assert eos_inputs > 0 and word_to_eos > 0
 
 
-def test_long_documents_are_cached(tmp_path):
+def test_long_documents_are_cached(tmp_path, monkeypatch):
     """The table of long documents is cached and read back, and a changed folder gets a new one."""
+    monkeypatch.setattr(pretrain_data, "INDEX_CHUNK", 3)
     write_source(tmp_path / "a", LENGTHS)
     config = data_config(tmp_path, {"a": {}})
     for _ in range(2):
