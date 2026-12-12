@@ -218,6 +218,12 @@ class HFSource:
             self.dataset = self.dataset.take(max_examples)
         self.order: np.ndarray | range = range(self.size)
         self.order_pass: tuple[int, int, int] | None = None
+        # Batch Arrow lookups only for plain text with small rows. Keep rendering,
+        # accounting and cursor advancement on demand, one draw at a time.
+        self._batch_reads = (
+            not multimodal and dataset.format["type"] is None and dataset.data.nbytes <= 65536 * len(dataset)
+        )
+        self._examples: dict[int, dict] = {}
 
     def _process(self, example: dict) -> dict | None:
         def resolve_messages(example: dict) -> list[dict]:
@@ -282,72 +288,54 @@ class HFSource:
             ensure_final_stop=True,
             message_loss_mask=example.get(self.columns.message_loss_mask),
         )
-        input_ids = list(sample.token_ids)
-        loss_mask = list(sample.loss_mask)
         mm = sample.multi_modal_data
-        mm_token_type_ids = list(sample.mm_token_type_ids) if sample.mm_token_type_ids is not None else None
         if mm is not None and mm.mm_items and not self.multimodal:
             raise ValueError(
                 "Renderer produced multimodal data but [model.vlm] is not set. "
                 "Set [model.vlm] to train on multimodal samples."
             )
 
-        # Causal shift: model predicts next token from current.
-        target_ids = input_ids[1:]
-        loss_mask = loss_mask[1:]
-        input_ids = input_ids[:-1]
-        if mm_token_type_ids is not None:
-            mm_token_type_ids = mm_token_type_ids[:-1]
-
-        was_mm_truncated = False
-        if mm is not None and len(input_ids) > self.seq_len:
-            was_mm_truncated = True
+        # Both causal streams are views of one int64 buffer. Text can still
+        # overflow the packer. Only image-bearing rows need a safe cut here.
+        cut = len(sample.token_ids) - 1
+        assert len(sample.loss_mask) == len(sample.token_ids)
+        truncated = mm is not None and cut > self.seq_len
+        if mm is not None and truncated:
             cut = _find_image_safe_cut(self.seq_len, mm)
-            self.logger.debug(
-                f"Truncating example {example.get('__index', '')} from "
-                f"{len(input_ids)} → {cut} tokens (budget={self.seq_len})"
-            )
-            input_ids = input_ids[:cut]
-            target_ids = target_ids[:cut]
-            loss_mask = loss_mask[:cut]
-            if mm_token_type_ids is not None:
-                mm_token_type_ids = mm_token_type_ids[:cut]
             if mm.mm_items:
                 mm = _truncate_mm_data(mm, cut)
-
-        if was_mm_truncated and not set(renderer.get_stop_token_ids()) & set(target_ids):
+        tokens = np.asarray(sample.token_ids[: cut + 1], dtype=np.int64)
+        loss_mask = np.asarray(sample.loss_mask[1 : cut + 1], dtype=bool)
+        has_stop = any((tokens[1:] == token).any() for token in renderer.get_stop_token_ids())
+        if truncated and not has_stop:
             return None
-
-        if sum(loss_mask[: self.seq_len]) == 0:
+        if not loss_mask[: self.seq_len].any():
             self.logger.warning(
                 f"Skipping example {example.get('__index', '')} because no trainable tokens were found within the context window ({self.seq_len}). This is to prevent NaN loss."
             )
             return None
 
-        assert len(input_ids) == len(loss_mask) == len(target_ids), (
-            f"input_ids, loss_mask and target_ids must have the same length, but got {len(input_ids)=}, {len(loss_mask)=}, {len(target_ids)=}"
-        )
-        assert sum(loss_mask) > 0, "There are no tokens in this sample that contribute to the loss"
-        assert set(renderer.get_stop_token_ids()) & set(target_ids), (
-            "A renderer stop token must be present in target_ids"
-        )
+        assert has_stop, "A renderer stop token must be present in target_ids"
 
         mm_kwargs: dict[str, Tensor] | None = None
         if mm is not None and mm.mm_items:
             mm_kwargs = _flatten_mm_items(mm.mm_items)
             if any("video" in key for key in mm_kwargs):
                 raise ValueError("Video SFT is not supported; sample contains video inputs")
+        mm_token_type_ids = sample.mm_token_type_ids
         if mm_token_type_ids is not None:
-            assert len(mm_token_type_ids) == len(input_ids)
+            assert len(mm_token_type_ids) == len(sample.token_ids)
 
         return {
-            "input_ids": np.array(input_ids, dtype=np.int64),
-            "target_ids": np.array(target_ids, dtype=np.int64),
-            "loss_mask": np.array(loss_mask, dtype=bool),
-            "position_ids": np.arange(len(input_ids)),
-            "seq_lens": [len(input_ids)],
+            "input_ids": tokens[:-1],
+            "target_ids": tokens[1:],
+            "loss_mask": loss_mask,
+            "position_ids": np.arange(cut),
+            "seq_lens": [cut],
             "mm_kwargs": mm_kwargs,
-            "mm_token_type_ids": np.array(mm_token_type_ids, dtype=np.int64) if mm_token_type_ids is not None else None,
+            "mm_token_type_ids": np.asarray(mm_token_type_ids[:cut], dtype=np.int64)
+            if mm_token_type_ids is not None
+            else None,
         }
 
     def sample(self, k: int, *, stride: int | None = None) -> Sample | None:
@@ -365,14 +353,24 @@ class HFSource:
             else:
                 self.order = range(offset, self.size, step)
             self.order_pass = key
+            self._examples.clear()
         row = int(self.order[position])
-        example = cast(dict, self.dataset[row])
+        if stride is not None and self._batch_reads:
+            if row not in self._examples:
+                indices = list(map(int, self.order[position : position + 8]))
+                self._examples = dict(zip(indices, self.dataset.__getitems__(indices), strict=True))
+            example = self._examples.pop(row)
+        else:
+            example = cast(dict, self.dataset[row])
         example.setdefault("__index", row)
         sample = self._process(example)
         if sample is not None:
-            self.logger.debug(
-                f"Yield example {example.get('__index', '')} from {self.name} with {len(sample['input_ids'])} tokens "
-                f"({sample['loss_mask'].sum()} trainable tokens)"
+            self.logger.opt(lazy=True).debug(
+                "{}",
+                lambda: (
+                    f"Yield example {example.get('__index', '')} from {self.name} with {len(sample['input_ids'])} tokens "
+                    f"({sample['loss_mask'].sum()} trainable tokens)"
+                ),
             )
         return sample
 
