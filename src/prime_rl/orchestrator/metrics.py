@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from array import array
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
+from itertools import chain, repeat
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
-from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id, eval_work
+from prime_rl.orchestrator.utils import episode_env_name, episode_group_id, eval_work, pass_metrics_from_counts
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -451,6 +454,18 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
+def mean_pass_metrics(groups: Counter[tuple[int, int]]) -> dict[str, float]:
+    """Each k averages only over groups large enough to contribute to it."""
+    values = defaultdict(list)
+    counts = Counter()
+    for (attempts, correct), count in groups.items():
+        for key, value in pass_metrics_from_counts(attempts, correct).items():
+            # Preserve the per-group float sum without a list per group.
+            values[key].append(repeat(value, count))
+            counts[key] += count
+    return {key: sum(chain.from_iterable(values[key])) / counts[key] for key in sorted(values)}
+
+
 def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
     rewards = [record.trace.reward for record in records]
     if not set(rewards).issubset({0.0, 1.0}):
@@ -458,12 +473,7 @@ def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
     by_example: dict = {}
     for record in records:
         by_example.setdefault(episode_group_id(record.episode), []).append(record.trace.reward)
-    per_example = [compute_pass_metrics(group) for group in by_example.values()]
-    keys = sorted({key for result in per_example for key in result})
-    return {
-        key: sum(result[key] for result in per_example if key in result) / sum(key in result for result in per_example)
-        for key in keys
-    }
+    return mean_pass_metrics(Counter((len(rs), rs.count(1.0)) for rs in by_example.values()))
 
 
 class EvalMetrics(EpisodeMetrics):
@@ -665,6 +675,10 @@ class RolloutWindow:
         self.metrics.count("rollout/traces/discarded", float(episodes.num_traces - len(queued_trace_ids)))
 
 
+def _effective_eval_trace(trace: TraceHead) -> bool:
+    return not trace.has_error and not trace.is_dropped and trace.agent.trainable
+
+
 class EvalEpisodes(EpisodeCollection):
     def __init__(
         self,
@@ -678,11 +692,7 @@ class EvalEpisodes(EpisodeCollection):
     @property
     def effective(self) -> EvalEpisodes:
         return EvalEpisodes(
-            self.episodes,
-            self.group_size,
-            predicate=lambda record: (
-                not record.trace.has_error and not record.trace.is_dropped and record.trace.agent.trainable
-            ),
+            self.episodes, self.group_size, predicate=lambda record: _effective_eval_trace(record.trace)
         )
 
     @property
@@ -690,12 +700,44 @@ class EvalEpisodes(EpisodeCollection):
         return EvalMetrics(self.selected_episodes, self.records, self.group_size)
 
 
+@dataclass(slots=True)
+class _AgentScores:
+    """Finished groups with the same (attempts, successes) have identical pass metrics."""
+
+    groups: int = 0
+    solved_none: int = 0
+    solved_all: int = 0
+    pass_counts: Counter[tuple[int, int]] | None = field(default_factory=Counter)
+
+    def add(self, rewards: list[tuple[float, bool]]) -> None:
+        self.groups += 1
+        self.solved_none += sum(r for r, _ in rewards) == 0
+        self.solved_all += all(r == 1.0 for r, _ in rewards)
+        if self.pass_counts is not None:
+            effective = [r for r, keep in rewards if keep]
+            if any(r not in (0.0, 1.0) for r in effective):
+                self.pass_counts = None
+            elif effective:
+                self.pass_counts[len(effective), effective.count(1.0)] += 1
+
+
+@dataclass(slots=True)
+class _OpenEvalGroup:
+    attempts: int = 0
+    rewards: dict[str, list[tuple[float, bool]]] = field(default_factory=dict)
+
+    def fold_into(self, scores: dict[str, _AgentScores]) -> None:
+        for agent, rewards in self.rewards.items():
+            if agent not in scores:
+                scores[agent] = _AgentScores()
+            scores[agent].add(rewards)
+
+
 class EvalAccumulator:
     """Incremental numeric accumulator for one eval epoch.
 
     Folds each arriving ``EpisodeHead``, ``DispatchFailure``, or cancellation into
-    ``MetricWindow`` (compact ``array('d')`` distributions) + per-group reward lists,
-    immediately dropping the head instead of retaining all episodes across the epoch.
+    numeric distributions and solve counts. Only incomplete groups keep rewards.
     """
 
     def __init__(self, env_name: str, group_size: int) -> None:
@@ -708,11 +750,8 @@ class EvalAccumulator:
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
         self.missing_policy = False
-        self._all_groups: dict[str, dict[str, list[float]]] = {}
-        self._eff_groups: dict[str, dict[str, list[float]]] = {}
-        self._eff_non_binary: set[str] = set()
-        self._agents_all: set[str] = set()
-        self._agents_eff: set[str] = set()
+        self._open_groups: dict[str, _OpenEvalGroup] = {}
+        self._scores: dict[str, _AgentScores] = {}
         # Running sums for console log line and prime_runs.metrics.from_episodes.
         self._eff_reward: list[float] = [0.0, 0.0]  # [sum, count]
         self._eff_truncated: list[float] = [0.0, 0.0]
@@ -725,6 +764,15 @@ class EvalAccumulator:
     @property
     def total_attempts(self) -> int:
         return self.num_episodes + self.num_failures + self.cancelled
+
+    def _finish_attempt(self, group_id: str, group: _OpenEvalGroup) -> None:
+        # Count episodes, not traces: one episode may contain several seats of the same agent.
+        group.attempts += 1
+        if group.attempts == self.group_size:
+            self._open_groups.pop(group_id, None)
+            group.fold_into(self._scores)
+        else:
+            self._open_groups[group_id] = group
 
     def add_episode(self, episode: EpisodeHead) -> None:
         self.num_episodes += 1
@@ -740,14 +788,22 @@ class EvalAccumulator:
         self.window.extend(ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False))
         self.window.extend(ep_eff.metrics.snapshot(prefix=self.prefix, subset="effective", include_solve_rates=False))
 
-        group_id = episode_group_id(episode) if episode.traces else None
+        if not episode.traces and episode.group is None:
+            return
+        group_id = episode_group_id(episode)
+        group = self._open_groups.get(group_id) or _OpenEvalGroup()
         for trace in episode.traces:
             reward = float(trace.reward)
-            self._agents_all.add(trace.agent.name)
             self._all_timeout[0] += float(trace.is_timeout)
             self._all_timeout[1] += 1
-            if group_id is not None:
-                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(reward)
+            effective = _effective_eval_trace(trace)
+            group.rewards.setdefault(trace.agent.name, []).append((reward, effective))
+            if effective:
+                self.effective_trace_ids.append(trace.id)
+                self._eff_reward[0] += reward
+                self._eff_reward[1] += 1
+                self._eff_truncated[0] += float(trace.is_truncated)
+                self._eff_truncated[1] += 1
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
             merged = {k: float(r.score) for k, r in trace.rewards.items() if r is not None} | {
@@ -761,27 +817,13 @@ class EvalAccumulator:
                     pair = metrics.setdefault(k, [0.0, 0.0])
                     pair[0] += v
                     pair[1] += 1
-
-        for record in ep_eff.records:
-            trace = record.trace
-            reward = float(trace.reward)
-            agent = trace.agent.name
-            self._agents_eff.add(agent)
-            self.effective_trace_ids.append(trace.id)
-            self._eff_reward[0] += reward
-            self._eff_reward[1] += 1
-            self._eff_truncated[0] += float(trace.is_truncated)
-            self._eff_truncated[1] += 1
-            if reward not in (0.0, 1.0):
-                self._eff_non_binary.add(agent)
-                self._eff_groups.pop(agent, None)
-            elif agent not in self._eff_non_binary and group_id is not None:
-                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append(reward)
+        self._finish_attempt(group_id, group)
 
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1
         self.failure_types[failure.error.type] = self.failure_types.get(failure.error.type, 0) + 1
         self.policy_versions.add(failure.policy_version)
+        self._finish_attempt(failure.group_id, self._open_groups.get(failure.group_id) or _OpenEvalGroup())
 
     def add_cancellation(self, count: int) -> None:
         self.cancelled += count
@@ -801,26 +843,25 @@ class EvalAccumulator:
 
     def to_wandb(self) -> dict[str, float]:
         out = self.window.to_dict()
-        for agent in sorted(self._agents_all):
+        scores = self._scores
+        if self._open_groups:
+            # A partial or superseded epoch still reports every observed group.
+            scores = deepcopy(scores)
+            for group in self._open_groups.values():
+                group.fold_into(scores)
+        for agent, stats in sorted(scores.items()):
             prefix = f"{self.prefix}/all/{agent}"
-            out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            if groups := self._all_groups.get(agent):
-                num_groups = len(groups)
-                solved_none = sum(sum(rs) == 0 for rs in groups.values())
-                solved_all = sum(all(r == 1.0 for r in rs) for rs in groups.values())
-                out[f"{prefix}/solved_none"] = solved_none / num_groups
-                out[f"{prefix}/solved_all"] = solved_all / num_groups
-                out[f"{prefix}/solved_some"] = 1.0 - (solved_none + solved_all) / num_groups
-
-        for agent in sorted(self._agents_eff):
+            out[f"{prefix}/avg@{self.group_size}"] = out[f"{prefix}/reward/mean"]
+            out[f"{prefix}/solved_none"] = stats.solved_none / stats.groups
+            out[f"{prefix}/solved_all"] = stats.solved_all / stats.groups
+            out[f"{prefix}/solved_some"] = 1.0 - (stats.solved_none + stats.solved_all) / stats.groups
             prefix = f"{self.prefix}/effective/{agent}"
-            out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            if groups := self._eff_groups.get(agent):
-                per_example = [compute_pass_metrics(rs) for rs in groups.values()]
-                for key in sorted({k for r in per_example for k in r}):
-                    out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
-                        key in r for r in per_example
-                    )
+            if f"{prefix}/reward/mean" not in out:
+                continue
+            out[f"{prefix}/avg@{self.group_size}"] = out[f"{prefix}/reward/mean"]
+            if stats.pass_counts:
+                for key, value in mean_pass_metrics(stats.pass_counts).items():
+                    out[f"{prefix}/{key}"] = value
 
         if total := self.total_attempts:
             fail_prefix = f"{self.prefix}/all"

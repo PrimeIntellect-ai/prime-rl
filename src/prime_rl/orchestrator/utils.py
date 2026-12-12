@@ -137,7 +137,12 @@ def trim_process_memory() -> None:
 
 
 def compute_pass_metrics(rewards: list[float]) -> dict[str, float]:
-    """Unbiased pass@k and pass^k for one example's binary (0/1) rewards.
+    """Unbiased pass@k and pass^k for one example's binary (0/1) rewards."""
+    return pass_metrics_from_counts(len(rewards), sum(1 for r in rewards if r == 1.0))
+
+
+def pass_metrics_from_counts(n: int, c: int) -> dict[str, float]:
+    """Compute pass@k and pass^k from the number of attempts and successes.
 
     pass@k = 1 - C(n-c, k) / C(n, k)  (at least one of k samples correct)
     pass^k = C(c, k) / C(n, k)        (all k samples correct)
@@ -146,8 +151,6 @@ def compute_pass_metrics(rewards: list[float]) -> dict[str, float]:
     ``math.comb`` returns 0 when ``k`` exceeds its first argument, so the edge cases
     (``n - c < k`` → pass@k = 1; ``c < k`` → pass^k = 0) fall out without branching.
     """
-    n = len(rewards)
-    c = sum(1 for r in rewards if r == 1.0)
     out: dict[str, float] = {}
     k = 1
     while k <= n:

@@ -357,6 +357,10 @@ def test_eval_avg_at_k_and_pass_k():
     all_out = binary.metrics.to_wandb(prefix="eval/x", subset="all")
     assert all_out["eval/x/all/agent/avg@2"] == 0.5
     assert not any("pass@" in k or "pass^" in k for k in all_out)  # pass@k effective-only
+    partial = EvalEpisodes([*binary.episodes, mk(reward=0.0, group_id="g1")], group_size=2)
+    partial_out = partial.effective.metrics.to_wandb(prefix="eval/x", subset="effective")
+    assert partial_out["eval/x/effective/agent/pass@1"] == 0.25
+    assert partial_out["eval/x/effective/agent/pass@2"] == 1.0
     non_binary = EvalEpisodes([mk(reward=0.5, group_id="g0"), mk(reward=1.0, group_id="g0")], group_size=2)
     assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
 
@@ -397,6 +401,11 @@ def test_eval_accumulator_matches_eval_episodes():
             mk(reward=1.0, group_id="g2", agent_name="solver"),
             mk(reward=0.0, group_id="g2", agent_name="judge", trainable=False),
         ),
+        combine(
+            mk(reward=0.25, group_id="g2", agent_name="solver"), mk(reward=1.0, group_id="g2", agent_name="solver")
+        ),
+        mk(reward=0.0, group_id="gf"),
+        mk(reward=1.0, group_id="partial"),
     ]
     for ep in episodes:
         ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
@@ -416,11 +425,14 @@ def test_eval_accumulator_matches_eval_episodes():
     ]
 
     acc = EvalAccumulator("x", group_size=2)
-    for ep in episodes:
-        acc.add_episode(ep)
+    for i, episode in enumerate(episodes):
+        acc.add_episode(episode)
+        if i == 0:
+            assert acc.to_wandb()["eval/x/effective/agent/pass@1"] == 1.0
     for failure in failures:
         acc.add_failure(failure)
     acc.add_cancellation(1)
+    assert set(acc._open_groups) == {"partial"}
 
     ref = EvalEpisodes(episodes, group_size=2)
     ref_eff = ref.effective
