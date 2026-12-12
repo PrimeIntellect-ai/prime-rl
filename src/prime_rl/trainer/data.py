@@ -1,5 +1,6 @@
 import io
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -242,17 +243,31 @@ class CatDataset(StatefulIterableDataset):
         return result
 
 
-def cat_collate(samples: list[Sample]) -> Batch:
-    # CPU tensors only: this runs in dataloader workers then the trainer moves batches to the GPU with async copies from pinned memory
+def cat_collate(samples: list[Sample], merge_limit: int = 128 * 1024) -> Batch:
+    """Build the CPU tensors that the dataloader pins for asynchronous transfer."""
     (sample,) = samples
     mm_kwargs = sample.get("mm_kwargs")
     mm_token_type_ids = sample.get("mm_token_type_ids")
+    n = len(sample["input_ids"])
+    if n <= merge_limit:
+        # On shorter rows one copy costs less than sending four shared-memory file descriptors.
+        # Keep the boolean mask in its own storage so the batch can be serialized.
+        lengths = sample["seq_lens"]
+        integers = np.concatenate(
+            (sample["input_ids"], sample["position_ids"], sample["target_ids"], lengths), dtype=np.int64
+        )
+        input_ids, position_ids, target_ids, seq_lens = torch.from_numpy(integers).split((n, n, n, len(lengths)))
+    else:
+        input_ids = torch.from_numpy(np.asarray(sample["input_ids"], dtype=np.int64))
+        position_ids = torch.from_numpy(np.asarray(sample["position_ids"], dtype=np.int64))
+        target_ids = torch.from_numpy(np.asarray(sample["target_ids"], dtype=np.int64))
+        seq_lens = torch.tensor(sample["seq_lens"], dtype=torch.long)
     return {
-        "input_ids": torch.from_numpy(sample["input_ids"]).unsqueeze(0),
-        "position_ids": torch.from_numpy(sample["position_ids"]).unsqueeze(0),
+        "input_ids": input_ids.unsqueeze(0),
+        "position_ids": position_ids.unsqueeze(0),
         "loss_mask": torch.from_numpy(sample["loss_mask"]).unsqueeze(0),
-        "target_ids": torch.from_numpy(sample["target_ids"]).unsqueeze(0),
-        "seq_lens": torch.tensor(sample["seq_lens"], dtype=torch.long),
+        "target_ids": target_ids.unsqueeze(0),
+        "seq_lens": seq_lens,
         "mm_kwargs": dict(mm_kwargs) if mm_kwargs is not None else None,
         "mm_token_type_ids": torch.from_numpy(mm_token_type_ids).unsqueeze(0)
         if mm_token_type_ids is not None
@@ -260,16 +275,58 @@ def cat_collate(samples: list[Sample]) -> Batch:
     }
 
 
+class _QueuedRow:
+    """Send small rows through the worker queue directly, avoiding shared-storage descriptors.
+
+    The receiver reconstructs an ordinary Batch before pinning. Neither training nor saved
+    dataloader state sees this wrapper.
+    """
+
+    def __init__(self, sample: Sample):
+        if len(sample["input_ids"]) > 8 * 1024:
+            sample = {
+                **sample,
+                "input_ids": _transport_ids(sample["input_ids"]),
+                "position_ids": _transport_ids(sample["position_ids"]),
+                "target_ids": _transport_ids(sample["target_ids"]),
+            }
+        self.sample = sample
+
+    def __reduce__(self):
+        return cat_collate, ([self.sample], 0)
+
+
+def _transport_ids(ids: np.ndarray) -> np.ndarray:
+    """Narrow only when the exact values fit. Token shards can contain uint32 IDs."""
+    if ids.min() >= -(1 << 31) and ids.max() < (1 << 31):
+        return ids.astype(np.int32, copy=False)
+    return ids
+
+
+def _collate_for_worker(samples: list[Sample], *, merge_limit: int) -> Batch | _QueuedRow:
+    (sample,) = samples
+    worker = get_worker_info()
+    if worker is not None and sample.get("mm_kwargs") is None:
+        # More producers can saturate the shared queue with large rows.
+        queue_limit = (64 if worker.num_workers <= 2 else 32) * 1024
+        if len(sample["input_ids"]) <= queue_limit:
+            return _QueuedRow(sample)
+    return cat_collate(samples, merge_limit=merge_limit)
+
+
 def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, cp: int) -> StatefulDataLoader:
     row_len = config.seq_len * config.micro_batch_size
     # Rows hold at most `row_len` tokens, so padding to a multiple of it pads every row to exactly `row_len`
     pad_to_multiple_of = row_len if config.pad_to_seq_len else cp
     packing_dataset = CatDataset(dataset, row_len, pad_to_multiple_of=pad_to_multiple_of)
+    # Packing several sequences already copies their arrays. Avoid a second copy on large rows.
+    merge_limit = (128 if config.micro_batch_size == 1 else 64) * 1024
     return StatefulDataLoader(
         packing_dataset,
         batch_size=1,
-        collate_fn=cat_collate,
+        collate_fn=partial(_collate_for_worker, merge_limit=merge_limit),
         num_workers=config.num_workers,
+        prefetch_factor=config.prefetch_factor,
         pin_memory=True,
     )
 

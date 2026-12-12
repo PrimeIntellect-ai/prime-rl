@@ -1,12 +1,17 @@
 import gc
+import io
 import json
+import pickle
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
 
 from prime_rl.configs.components.trainer.data import SFTDataConfig
 from prime_rl.trainer.data import (
+    _QueuedRow,
+    cat_collate,
     get_dataset_progress,
     get_dataset_state,
     load_dataloader_state,
@@ -32,6 +37,20 @@ def positions(dataloader) -> dict:
     return {worker: {key: state[key] for key in ("step", "epoch", "draws")} for worker, state in states}
 
 
+def test_worker_queue_preserves_large_and_signed_token_ids():
+    sample = FakeSource(vocab_size=32, seq_len=16384).sample(0)
+    sample["input_ids"] = sample["input_ids"].astype(np.uint32)
+    sample["input_ids"][-1] = 2**32 - 1
+    sample["target_ids"][0] = -(2**31) - 1
+    queued = _QueuedRow(sample)
+    assert queued.sample["position_ids"].dtype == np.int32
+    assert sample["position_ids"].dtype == np.int64
+    received = pickle.loads(pickle.dumps(queued))
+    torch.testing.assert_close(received, cat_collate([sample]))
+    assert received["input_ids"][0, -1].item() == 2**32 - 1
+    assert received["target_ids"][0, 0].item() == -(2**31) - 1
+
+
 def test_fake_dataset_single_rank_state():
     # Setup stateful dataloader
     config = fake_config("fixed", "increasing", batch_size=1)
@@ -43,7 +62,11 @@ def test_fake_dataset_single_rank_state():
 
     # Iterate over samples
     micro_batch = next(dataiter)
-    print(micro_batch)
+    # The trainer must see a regular batch that supports weights-only loading.
+    buffer = io.BytesIO()
+    torch.save(micro_batch, buffer)
+    buffer.seek(0)
+    torch.testing.assert_close(torch.load(buffer, weights_only=True), micro_batch)
     assert micro_batch["input_ids"].unique().item() == 0
     assert positions(dataloader) == {"worker_0": {"step": 1, "epoch": 0, "draws": {"fake": 1}}}
     micro_batch = next(dataiter)
@@ -197,7 +220,10 @@ def test_dataloader_shards_across_ranks_and_workers(num_workers: int, dp_size: i
         del dataiter, dataloader
         gc.collect()
 
+        # Queue depth can change at restart without changing the workers' draw order.
+        config = config.model_copy(update={"prefetch_factor": 1})
         dataloader = setup_epoch_dataloader()
+        assert dataloader.prefetch_factor == 1
         dataloader.load_state_dict(state_dict)
         dataiter = iter(dataloader)
         samples.extend(

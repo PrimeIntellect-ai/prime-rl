@@ -379,6 +379,10 @@ The shared script passes the trainer rank-0 hostname directly to the online-eval
 | `val.interval` | Run validation every N steps; `val.data` mirrors `data` |
 | `eval.interval` | Run online evals every N steps; see [Online Evals](#online-evals) |
 
+`data.prefetch_factor` sets the number of packed rows each worker prepares ahead of time. The default is 2. Try 1 if shared or pinned host memory is tight. Try a larger value for occasional input stalls when workers already keep up on average. Changing the queue depth keeps the same worker assignment on resume. The three integer token arrays and the loss mask use 25 bytes per token, or 6.25 MiB for one 262,144-token row. Allow additional space for sequence lengths, images, temporary buffers and any rows held by the trainer.
+
+For short text rows the worker sends arrays through its queue and the trainer restores the integer tensors before pinning. Larger rows and images use shared tensor storage.
+
 ### Important Metrics
 
 Pulled from the console log and mirrored to W&B.
