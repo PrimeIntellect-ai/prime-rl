@@ -204,7 +204,8 @@ class FileMonitor(Monitor):
                     continue
                 if self._live_traces is not None:
                     self._live_traces.add(delta["trace"])
-                line = dict(delta)
+                wire = getattr(delta, "wire", None)
+                line = wire.unpack() if wire is not None else dict(delta)
                 if "nodes" in line:
                     line["nodes"] = [
                         {key: _live_value(value) for key, value in node.items() if key not in LIVE_NODE_EXCLUDE}
