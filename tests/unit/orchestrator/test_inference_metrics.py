@@ -7,6 +7,7 @@ from prime_rl.orchestrator.inference_metrics import (
     InferenceMetricsCollector,
     TimedSnapshot,
     engine_values,
+    parse_prometheus_text,
     ratio_deltas,
 )
 
@@ -50,3 +51,18 @@ def test_speculative_zero_acceptance_includes_bonus_token():
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))
     assert engine_values(sample, previous)["spec_decode_acceptance_length"] == 1.0
+
+
+@pytest.mark.parametrize("type_suffix", ["", "_total"])
+def test_counters_parse_from_openmetrics_and_classic_type_names(type_suffix):
+    # vllm-rs declares a counter without _total (OpenMetrics), Python vLLM with it
+    text = (
+        f"# TYPE vllm:generation_tokens{type_suffix} counter\n"
+        'vllm:generation_tokens_total{engine="0"} 7\n'
+        f"# TYPE vllm:request_success{type_suffix} counter\n"
+        'vllm:request_success_total{engine="0",finished_reason="stop"} 3\n'
+        'vllm:request_success_total{engine="0",finished_reason="length"} 1\n'
+    )
+    counters = parse_prometheus_text(text)["0"].counters
+    assert counters["generation_tokens_total"] == 7
+    assert counters["request_success_total"] == 4
