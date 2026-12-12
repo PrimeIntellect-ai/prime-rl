@@ -335,10 +335,9 @@ def test_call_context_is_the_history_it_extends():
     assert context(trace, usage(500, 0)) == 0  # chain restarts
 
 
-def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
-    unbatched, rate = [0], [None]
-    dispatcher = Dispatcher(
-        train_envs=None,
+def make_dispatcher(*, train_envs=None, **kwargs):
+    return Dispatcher(
+        train_envs=train_envs,
         eval_envs=None,
         train_source=None,
         eval_source=None,
@@ -350,10 +349,30 @@ def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
         dispatch_per_minute=None,
         run_id="run",
         run_name=None,
+        **kwargs,
+    )
+
+
+def test_dedicated_eval_can_fill_the_live_cap_in_the_first_window():
+    dispatcher = make_dispatcher()
+    dispatcher.set_limit(128)
+    assert dispatcher.admission_budget() == 128
+    dispatcher.current_inflight = dispatcher.admissions_in_window = 64
+    assert dispatcher.admission_budget() == 64
+    dispatcher.set_limit(32)
+    assert dispatcher.admission_budget() <= 0
+    assert dispatcher.current_inflight == 64
+
+
+def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
+    unbatched, rate = [0], [None]
+    dispatcher = make_dispatcher(
+        train_envs=[SimpleNamespace(config=SimpleNamespace(group_size=4))],
         unconsumed_train_rollouts=lambda: unbatched[0],
         batch_size=lambda: 8,
         trainer_rate=lambda: rate[0],
     )
+    assert dispatcher.admission_budget() == 4
     dispatcher.current_inflight = 10
     dispatcher.inflight = {object(): SimpleNamespace(kind="train") for _ in range(10)}
     # Up to one batch waiting frees its permits: the trainer finds its next batch ready
