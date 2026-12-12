@@ -15,7 +15,9 @@ from prime_rl.trainer.models.layers.fp8_linear import (
     all_gather_linear_weight_in_fp8,
 )
 from prime_rl.trainer.models.layers.quantized_weights import (
+    QuantizedMaster,
     all_gather_expert_weights,
+    cache_casts_per_optimizer_step,
     num_masters,
     state_dict_holds_masters,
 )
@@ -163,7 +165,17 @@ class Model(nn.Module):
         return self.head(self.block(x))
 
 
-def run_steps(block, gathered, world_size, mesh, compiled, wgrad_with_hp, steps: int = 2, micro_steps: int = 3):
+def run_steps(
+    block,
+    gathered,
+    world_size,
+    mesh,
+    compiled,
+    wgrad_with_hp,
+    steps: int = 2,
+    micro_steps: int = 3,
+    cache_casts: bool = False,
+):
     """Outputs, gradients and transferred weights of a few optimizer steps of FSDP-sharded `Model` micro steps."""
     model = Model(block, gathered, world_size, wgrad_with_hp, compiled)
     num_wrapped = num_masters(model)
@@ -171,6 +183,8 @@ def run_steps(block, gathered, world_size, mesh, compiled, wgrad_with_hp, steps:
     fully_shard(model.block, mesh=mesh, mp_policy=BF16_PARAMS)
     fully_shard(model, mesh=mesh, mp_policy=BF16_PARAMS)
     state_dict_holds_masters(model, num_wrapped)
+    if cache_casts:
+        cache_casts_per_optimizer_step(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
     generator = torch.Generator(device="cuda").manual_seed(dist.get_rank())
     outputs, grads = [], []
@@ -228,6 +242,51 @@ def test_quantized_all_gather_matches_the_bf16_all_gather_bitwise(tmp_path, bloc
     mp.spawn(
         matches_bf16_all_gather_worker,
         args=(world_size, str(tmp_path / "init"), block, compiled, wgrad_with_hp),
+        nprocs=world_size,
+    )
+
+
+def cast_once_per_step_worker(rank, world_size, init_file, block, wgrad_with_hp) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    mesh = init_device_mesh("cuda", (world_size,))
+    # Building the model imports the format's masters
+    num_wrapped = num_masters(Model(block, True, world_size, wgrad_with_hp, compiled=False))
+    casts, subclasses = [], list(QuantizedMaster.__subclasses__())
+    while subclasses:
+        master_cls = subclasses.pop()
+        subclasses += master_cls.__subclasses__()
+        if "cast" in master_cls.__dict__:
+            original = master_cls.cast
+            master_cls.cast = lambda self, shard, original=original: casts.append(1) or original(self, shard)
+    args = (block, True, world_size, mesh, False, wgrad_with_hp)
+    recast = run_steps(*args)
+    num_recasts = len(casts)
+    casts.clear()
+    cached = run_steps(*args, cache_casts=True)
+    # One cast per weight per optimizer step (2 steps), against one per all-gather
+    assert len(casts) == 2 * num_wrapped < num_recasts, (len(casts), num_recasts)
+    for a, b in zip(
+        recast[0] + [g for step in recast[1] for g in step], cached[0] + [g for step in cached[1] for g in step]
+    ):
+        assert torch.equal(bits(a), bits(b)), f"cached casts change the outputs or gradients on rank {rank}"
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("block", "world_size", "wgrad_with_hp"),
+    [
+        *(pytest.param(FP8Block, n, False, marks=[SM90, needs_gpus(n)], id=f"fp8-{n}gpu") for n in (1, 2)),
+        *(pytest.param(MXFP8Block, n, False, marks=[SM100, needs_gpus(n)], id=f"mxfp8-{n}gpu") for n in (1, 2)),
+        pytest.param(NVFP4Block, 2, False, marks=[SM100, needs_gpus(2)], id="nvfp4-2gpu"),
+    ],
+)
+def test_casts_cached_per_optimizer_step(tmp_path, block, world_size, wgrad_with_hp):
+    """With the casts cached per optimizer step, each weight is cast once per step, and the outputs and gradients stay
+    bitwise those of a cast per all-gather, across optimizer steps that change the masters."""
+    mp.spawn(
+        cast_once_per_step_worker,
+        args=(world_size, str(tmp_path / "init"), block, wgrad_with_hp),
         nprocs=world_size,
     )
 
