@@ -25,6 +25,7 @@ from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
 from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages
 from prime_rl.orchestrator.annotations import log_arrival, stamp_arrival, stamp_batch
+from prime_rl.utils.staging import StagingBuffer
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
 
 
@@ -124,6 +125,15 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     # Restamping onto a different run matches the SDK's `stamp_run` without decoding every field,
     # and preserves `run.work` so `RftSamplesSink` still keys the episode to its dispatch step.
     restamped = RecordUpload(received, record, run_id="other", run_type="train")
+    expected_json = restamped.to_json()
+    queue = StagingBuffer("eval uploads", len(record.json))
+    asyncio.run(queue.stage([upload.payload]))
+    asyncio.run(queue.stage([restamped.payload]))
+    assert upload.to_json() == record.json
+    assert upload.payload.data and not restamped.payload.data
+    # A retry after the queue owner has moved on must see the same record.
+    del queue
+    assert restamped.to_json() == expected_json
     assert names_run(restamped, "other", "train")
     assert restamped.run.work == received.run.work
     assert [t.run.work for t in restamped.traces] == [received.run.work, received.run.work]
