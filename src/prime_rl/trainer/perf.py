@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from functools import lru_cache
 
 import torch
 from torch import nn
@@ -29,12 +30,19 @@ class FlopCounter:
         else:
             self.matmul_flops_per_token = 6 * active_params
         self.attention_modules = [module for module in model.modules() if isinstance(module, AttentionFlops)]
+        # The model's attention geometry is fixed. The planner and trainer often
+        # price the same lengths, including one length per short pretraining document.
+        modules = self.attention_modules
+        matmul = self.matmul_flops_per_token
+
+        @lru_cache(maxsize=8192)
+        def document_flops(n: int) -> int:
+            return n * matmul + sum(module.attention_flops(n) for module in modules)
+
+        self._document_flops = document_flops
 
     def __call__(self, seq_lens: Sequence[int]) -> int:
-        return sum(
-            n * self.matmul_flops_per_token + sum(module.attention_flops(n) for module in self.attention_modules)
-            for n in seq_lens
-        )
+        return sum(map(self._document_flops, seq_lens))
 
 
 class PerfCounter:
