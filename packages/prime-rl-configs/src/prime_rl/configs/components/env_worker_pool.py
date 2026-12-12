@@ -73,6 +73,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     serve: ServeConfig = ServeConfig()
     """How it's served: the worker pool, the bind address, each worker's episode bound."""
 
+    eval_only: bool = False
+    """Run without the training sample store and scoring server. Set for managed eval pools."""
+
     address_file: Path | None = None
     """Publish the bound address to this file once serving. The launchers pass it at start
     (``--address-file``) for the pools they spawn, so the address never has to be agreed on up
@@ -118,11 +121,14 @@ def env_worker_pool_config(
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
     run's checkpoint root, where the pool keeps checkpoint files."""
+    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig
+
     source_dict = dump_resolved_config(source)
     return EnvWorkerPoolConfig.model_validate(
         {
             "env": source_dict["env"],
             "serve": source_dict.get("serve") or {},
+            "eval_only": isinstance(source, EvalSourceConfig),
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
