@@ -114,6 +114,8 @@ Every attempt's saved resolved config must match the current config exactly, exc
 
 To intentionally reuse episodes despite changed settings or missing snapshots, pass `--resume.skip-checks` (or set `skip_checks = true` in a `[resume]` TOML section). This enables resume and bypasses compatibility checks for every attempt; restored and new episodes may therefore come from different experiment settings. A bare `--resume` or empty `[resume]` section keeps the checks enabled.
 
+Resume validates saved records before moving the current trace directory. It keeps each accepted episode’s ID, source, task hash and file location while matching tasks. The evaluator rereads the matched episodes in bounded windows for reporting. Keep the archived chunks available and unchanged until the run finishes.
+
 ## Monitors
 
 Monitors receive the run's metrics and episodes through one abstraction. The file monitor is on by default; `--monitors.wandb` logs the run to Weights & Biases, and `--monitors.prime` streams it to the Prime platform.

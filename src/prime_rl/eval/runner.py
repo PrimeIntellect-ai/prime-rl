@@ -27,6 +27,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
+from prime_rl.eval import resume
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator import live
 from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
@@ -180,6 +181,12 @@ class EvalRunner:
             interval=config.log.interval,
         )
 
+    async def restore(self, restored: list[vf.Episode | resume.ArchivedEpisode], pending: set[str]) -> None:
+        """Read and rebuild archived heads off the event loop while new episodes run."""
+        heads = (restored_head(episode) for episode in resume.restored_episodes(restored))
+        while (head := await asyncio.to_thread(next, heads, None)) is not None:
+            await self.land(head, pending)
+
     async def start(self) -> None:
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")
         if self.config.control is not None:
@@ -192,7 +199,7 @@ class EvalRunner:
         fired: list[str],
         step: int,
         *,
-        restored: Sequence[vf.Episode] = (),
+        restored: Sequence[vf.Episode | resume.ArchivedEpisode] = (),
         superseding_step: Callable[[], int | None] | None = None,
     ) -> None:
         """Run the epoch ``EvalSource.trigger`` queued for ``step`` in the fired envs and
@@ -218,14 +225,8 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        if isinstance(restored, list):
-            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
-            restored.reverse()
-            while restored:
-                await self.land(restored_head(restored.pop()), pending)
-        else:
-            for episode in restored:
-                await self.land(restored_head(episode), pending)
+        if restored:
+            await self.restore(restored if isinstance(restored, list) else list(restored), pending)
         del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
