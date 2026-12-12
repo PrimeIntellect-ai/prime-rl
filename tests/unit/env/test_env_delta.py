@@ -15,12 +15,28 @@ from verifiers.v1.trace import ModelCall, TimeSpan, TraceTask
 from verifiers.v1.types import AssistantMessage, Usage, UserMessage
 
 from prime_rl.env.encoding import pack, unpack
-from prime_rl.env.worker import progress_delta
+from prime_rl.env.worker import _reuse_text, progress_delta
 
 
 class MyTask(vf.TaskData):
     prompt: str
     answer: str
+
+
+def test_group_shares_only_matching_text_in_multimodal_prompts():
+    url = "data:image/png;base64," + "A" * 8192
+    parts = [{"type": "text", "text": "a" * 8192}, {"type": "image_url", "image_url": {"url": url}}]
+    data = {"prompt": [{"role": "user", "content": parts}]}
+    previous = vf.TaskData.model_validate(data)
+    wire = unpack(pack(data))
+    wire["prompt"][0]["content"][0]["text"] = "b" * 8192
+    _reuse_text(wire, previous)
+    current = vf.TaskData.model_validate(wire)
+    old, new = previous.prompt[0].content, current.prompt[0].content
+    assert new[0].text == "b" * 8192 and old[0].text == "a" * 8192
+    assert new[1].image_url.url is old[1].image_url.url
+    new[1].image_url.url = "different"
+    assert old[1].image_url.url == url
 
 
 async def settle() -> None:

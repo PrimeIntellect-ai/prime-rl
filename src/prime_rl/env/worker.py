@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 import msgpack
 import zmq
 import zmq.asyncio
+from pydantic import BaseModel
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.delta import DeltaStreamer
@@ -20,7 +22,7 @@ from verifiers.v1.env import RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
 from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
-from verifiers.v1.task import Task
+from verifiers.v1.task import Task, TaskData
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
@@ -75,6 +77,10 @@ after the reply left drops the reply and sends a cancel right away."""
 
 _SHUTDOWN_DRAIN_SECONDS = 5.0
 """Leave time for shared-resource teardown before the pool's 10-second kill deadline."""
+
+
+SHARE_TEXT_CHARS = 4096
+"""Share matching long strings across active eval rollouts from the same client."""
 
 
 def set_sample_server(address: str | None) -> None:
@@ -227,6 +233,23 @@ def read_restore(path: str) -> tuple[str, dict] | None:
         return None
 
 
+def _reuse_text(fields: dict, previous: BaseModel) -> None:
+    """Only reuse identical immutable text. Follow typed fields down to chat
+    messages and inline image URLs, skipping arbitrary arrays in task data."""
+    saved = vars(previous)
+    for key, value in fields.items():
+        old = saved.get(key)
+        if isinstance(value, str) and len(value) >= SHARE_TEXT_CHARS:
+            if type(old) is str and old == value:
+                fields[key] = old
+        elif isinstance(value, dict) and isinstance(old, BaseModel):
+            _reuse_text(value, old)
+        elif isinstance(value, list) and isinstance(old, list) and old and isinstance(old[0], BaseModel):
+            for item, model in zip(value, old):
+                if isinstance(item, dict) and isinstance(model, BaseModel):
+                    _reuse_text(item, model)
+
+
 class EnvWorker:
     """Execute episodes through one Verifiers env and stream their traces over ZMQ."""
 
@@ -258,6 +281,11 @@ class EnvWorker:
         # The slot of each run in flight by wire request_id, so a `save` can tell which
         # run a restore point continues.
         self._slots: dict[str, RunSlot] = {}
+        # Client plus either a group ID (str) or a system prompt hash (int).
+        # The lookup keys must not keep prompts alive after a rollout ends.
+        self._eval_inputs: weakref.WeakValueDictionary[tuple[bytes, str | int], TaskData] = (
+            weakref.WeakValueDictionary()
+        )
         # Discard callbacks for episodes the hook kept, by run request, until their reply is sent.
         self._kept: dict[bytes, Callable[[], None]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
@@ -276,13 +304,30 @@ class EnvWorker:
         # (address ending in `:0`), this is how we learn the actual port.
         self.address = self.frontend.getsockopt_string(zmq.LAST_ENDPOINT)
 
-    def _build_task(self, task_data: dict) -> Task:
+    def _build_task(self, task_data: dict, group: tuple[bytes, str] | None = None) -> Task:
         """Rebuild a request's task from its wire data: validate into the taskset's
         declared `TaskData` type and wrap it in the declared `Task` with the config's
         task subtree — the same construction the taskset's own `load()` performs. The
         client owns the taskset; this worker never `load()`s data, so pool workers
         don't each pull the dataset."""
+        # Each rollout arrives in its own frame, even within a group.
+        template = None
+        if group is not None:
+            if (previous := self._eval_inputs.get(group)) is not None:
+                _reuse_text(task_data, previous)
+            # Different examples often share a long few-shot prompt. Verify
+            # equality even on a hash hit, just as for members of one group.
+            prompt = task_data.get("system_prompt")
+            if type(prompt) is str and len(prompt) >= SHARE_TEXT_CHARS:
+                template = (group[0], hash(prompt))
+                if (previous := self._eval_inputs.get(template)) is not None:
+                    if type(previous.system_prompt) is str and previous.system_prompt == prompt:
+                        task_data["system_prompt"] = previous.system_prompt
         data = self.data_cls.model_validate(task_data)
+        if group is not None:
+            self._eval_inputs[group] = data
+        if template is not None:
+            self._eval_inputs[template] = data
         return self.task_cls(data, self.env.config.taskset.task)
 
     def _algorithm(self, req: RunRequest) -> Algorithm:
@@ -314,11 +359,17 @@ class EnvWorker:
             request = ScoreRequest(train=req.train, client=req.client, model=req.model, samples=samples)
             await self._scorer.score(request)
 
-    async def _run(self, req: RunRequest, client_id: bytes, request_id: bytes) -> RunResponse:
+    async def _run(self, req: RunRequest, client_id: bytes, request_id: bytes, request_size: int) -> RunResponse:
         # No client is built or cached here — each rollout constructs its own from
         # `req.client` and closes it, so a training run's changing model leaves nothing behind.
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
-        task = self._build_task(req.task_data)
+        group = None
+        if req.train is None and req.group_id and request_size >= SHARE_TEXT_CHARS:
+            group = (client_id, req.group_id)
+        task = self._build_task(req.task_data, group)
+        # Validation rebuilt nested messages and task-specific containers.
+        # Release their input dictionaries before waiting for an episode slot.
+        req.task_data = {}
         restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
         if restored is not None:
             episode_id, point = restored
@@ -440,16 +491,21 @@ class EnvWorker:
             },
         )
 
-    async def _handle(self, client_id: bytes, request_id: bytes, method: bytes, payload: bytes) -> None:
+    async def _handle(self, client_id: bytes, request_id: bytes, method: bytes, payload: bytes | memoryview) -> None:
         try:
             route = method.decode()
+            request_size = len(payload)
             raw = msgpack.unpackb(payload, raw=False)
+            del payload
             if route == "health":
                 response: BaseResponse = HealthResponse()
             elif route == "run":
                 # Registered in the dispatch loop, before this task first runs
                 try:
-                    response = await self._run(RunRequest.model_validate(raw), client_id, request_id)
+                    request = RunRequest.model_validate(raw)
+                    del raw
+                    response = await self._run(request, client_id, request_id, request_size)
+                    del request
                 finally:
                     self._running.pop(request_id.decode(), None)
             elif route == "cancel":
@@ -531,12 +587,16 @@ class EnvWorker:
                     events = dict(await poller.poll(timeout=100))
                     if self.frontend not in events:
                         continue
-                    frames = await self.frontend.recv_multipart()
+                    frames = await self.frontend.recv_multipart(copy=False)
                     if len(frames) != 4:
                         get_logger().warning(f"Dropped malformed request frames={len(frames)} expected=4")
+                        del frames
                         continue
-                    client_id, request_id, method, payload = frames
-                    task = asyncio.create_task(self._handle(client_id, request_id, method, payload))
+                    client_id, request_id, method = (frame.bytes for frame in frames[:3])
+                    task = asyncio.create_task(
+                        self._handle(client_id, request_id, method, frames[3].buffer.toreadonly())
+                    )
+                    del frames
                     if method == b"run":
                         # Register at dispatch, not handler start: a cancel
                         # processed ahead of the run's handler task must still
