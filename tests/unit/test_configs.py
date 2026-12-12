@@ -2420,6 +2420,30 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
     )
 
 
+@pytest.mark.parametrize(
+    "limit,group_size,control,cap,expected",
+    [
+        (57, 2, {}, 128, 1),
+        (58, 2, {}, 128, 1),  # would grow only after forwarding the last rollout
+        (117, 1, {}, 128, None),
+        (117, 1, None, 116, None),  # a cap permits refill after the threshold is reached
+        (None, 1, None, 64, 1),
+        (None, 1, {}, 64, None),
+    ],
+)
+def test_eval_pool_skips_the_broker_only_if_growth_cannot_serve_work(limit, group_size, control, cap, expected):
+    config = EvalConfig(
+        source=[{"env": {"id": "single_agent"}}],
+        select={"limit": limit},
+        group_size=group_size,
+        concurrency={"min_inflight": cap, "max_inflight": cap},
+        control=control,
+    )
+    (component,) = config.components().values()
+    assert component.eval_only and component.serve.pool.max_workers == expected
+    assert config.source[0].serve.pool.max_workers is None
+
+
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs

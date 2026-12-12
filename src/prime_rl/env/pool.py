@@ -169,9 +169,7 @@ class EnvWorkerPool:
         A new worker starts at `active=0`, so least-busy dispatch funnels the backlog to
         it as it comes online (a few seconds to load the env) — fine, since we only scale
         up once already saturated. `max_workers=None` scales without a cap."""
-        if self.max_workers is not None and len(self.workers) >= self.max_workers:
-            return
-        if in_flight >= 0.9 * len(self.workers) * self.pool.multiplex:
+        if self.pool.should_grow(len(self.workers), in_flight):
             self._spawn_worker()
             get_logger().info(
                 f"Grew env worker pool to {len(self.workers)} worker(s) max_workers={self._cap_str} in_flight={in_flight}"
@@ -405,6 +403,7 @@ def run_env_worker_pool(
     address: str,
     config_data: dict,
     max_concurrent: int | None,
+    eval_only: bool = False,
     address_queue=None,
     worker_setup: Callable[[], None] | None = None,
 ) -> None:
@@ -418,15 +417,23 @@ def run_env_worker_pool(
     without it a spawned worker inherits no log handlers and its logs are silently dropped."""
     # Graceful SIGTERM (run asyncio teardown). The re-raised KeyboardInterrupt is swallowed
     # below for a clean exit (no spurious traceback).
-    set_proc_title("EnvBroker")
+    # One eval worker already speaks the client-facing protocol. With no
+    # routing or checkpoint broadcasts to coordinate it can bind directly.
+    workers = pool.max_workers if isinstance(pool, ElasticPoolConfig) else pool.num_workers
+    direct = eval_only and workers == 1
+    set_proc_title("EnvWorker" if direct else "EnvBroker")
     _arm_teardown()
     if worker_setup is not None:
         worker_setup()
     try:
-        broker = EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
+        server = (
+            EnvWorker(resolve_env_config(config_data), address, max_concurrent)
+            if direct
+            else EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
+        )
         if address_queue is not None:
-            address_queue.put(broker.address)
-        asyncio.run(broker.run())
+            address_queue.put(server.address)
+        asyncio.run(server.run())
     except KeyboardInterrupt:
         pass
     except Exception:
