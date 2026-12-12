@@ -63,7 +63,7 @@ keep the whole loop (18 layers or more), and so must a truncated vLLM model
 
 Dense linear precision and routed-expert precision are configured independently. `[trainer.model.quantization]` applies only to dense `Linear` modules:
 
-- `type = "fp8"` — DeepGEMM FP8 blockwise linears (requires SM90 or SM100).
+- `type = "fp8"` — DeepGEMM FP8 blockwise linears (requires SM90 or SM100). `fp8_all_gather = true` makes FSDP all-gather their weights as the GEMM's 128 x 128-block FP8 casts, as `fp8_all_gather` does for the routed experts below; linears whose rows do not split into whole 128-row blocks per FSDP rank keep the BF16 all-gather (a warning names them). Neither flag supports LoRA or `offload = "full"`.
 - `type = "mxfp8"` — torchao MXFP8 linears (requires SM100). `recipe` is `mxfp8_rceil` or `mxfp8_rceil_wgrad_with_hp`.
 
 Both skip `lm_head`, the router and a few gate/projection modules by default (`ignore_patterns`). Add model-specific modules with `extra_ignore_patterns`, which keeps the defaults; setting `ignore_patterns` replaces them.
