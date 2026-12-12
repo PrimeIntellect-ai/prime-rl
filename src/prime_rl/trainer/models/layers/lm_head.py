@@ -72,7 +72,7 @@ class TokenSupport:
 
     def row_index(self) -> Tensor:
         """The token row of every entry, int32 on the device of ``ids``."""
-        counts = self.offsets.diff().to(self.ids.device)
+        counts = self.offsets.diff().to(self.ids.device, non_blocking=True)
         rows = torch.arange(self.num_rows, device=self.ids.device, dtype=torch.int32)
         return torch.repeat_interleave(rows, counts, output_size=self.ids.numel())
 
@@ -257,7 +257,7 @@ def _sparse_logit_backward(
     rows = support_rows.long()
     label_grad = grad_logprobs.float() if grad_logprobs is not None else torch.zeros_like(logz)
     entry_grad = grad_support.float() if grad_support is not None else torch.zeros_like(entry_logits)
-    net = label_grad + segment_sum(entry_grad, offsets.to(device))
+    net = label_grad + segment_sum(entry_grad, offsets)
     entry_grad = entry_grad - torch.where(replay[rows], torch.exp(entry_logits - logz[rows]) * net[rows], 0.0)
 
     label_grad = label_grad * inv_temperature
@@ -266,7 +266,7 @@ def _sparse_logit_backward(
         label_grad = label_grad * (1 - (label_logits / (softcap * inv_temperature)).square())
         entry_grad = entry_grad * (1 - (entry_logits / (softcap * inv_temperature[rows])).square())
 
-    row_offsets = offsets.to(device) + torch.arange(n + 1, device=device)
+    row_offsets = offsets + torch.arange(n + 1, device=device)
     label_pos = row_offsets[:-1]
     entry_pos = torch.arange(rows.numel(), device=device) + rows + 1
     nnz = n + rows.numel()
@@ -340,6 +340,8 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         support_logprobs = (
             torch.empty(support_ids.shape, device=device, dtype=torch.float32) if support_ids is not None else None
         )
+        # Keep host offsets for Python slice bounds. Transfer the segment boundaries once for all chunks.
+        device_offsets = offsets.to(device, non_blocking=True) if support_ids is not None else None
         if sparse_backward:
             label_logits = torch.empty((n,), device=device, dtype=torch.float32)
             entry_logits = torch.empty(support_ids.shape, device=device, dtype=torch.float32)
@@ -384,7 +386,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             logz_full = m + torch.log(s)
             logz_chunk = logz_full
             if support_ids is not None:
-                support_logz = segment_logsumexp(support_logits, (offsets[start : end + 1] - first).to(device))
+                support_logz = segment_logsumexp(support_logits, device_offsets[start : end + 1] - first)
                 logz_chunk = torch.where(replay[start:end], support_logz, logz_full)
                 support_logprobs[first:last] = support_logits - logz_chunk[rows_chunk]
                 if sparse_backward:
@@ -398,7 +400,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         ctx.set_materialize_grads(
             False
         )  # Without materialized grads unused outputs get grad None instead of zeros and backward can reject them without a sync
-        ctx.save_for_backward(hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay)
+        ctx.save_for_backward(
+            hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay, device_offsets
+        )
         if sparse_backward:
             ctx.sparse_logits = (label_logits, entry_logits)
         ctx.sparse_backward = sparse_backward
@@ -416,7 +420,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         assert grad_entropy is None, "Backward through entropy is not implemented in FusedOutputLinear"
         assert grad_logprobs is not None or grad_support is not None, "FusedOutputLinear requires a logprob gradient"
 
-        hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay = ctx.saved_tensors
+        hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay, device_offsets = (
+            ctx.saved_tensors
+        )
         offsets: torch.Tensor | None = ctx.offsets
         chunk_size: int = ctx.chunk_size
         softcap: float | None = ctx.softcap
@@ -429,7 +435,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 logz,
                 support_ids,
                 support_rows,
-                offsets,
+                device_offsets,
                 replay,
                 *ctx.sparse_logits,
                 grad_logprobs,
@@ -465,7 +471,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 replay_chunk = replay[start:end]
                 if grad_support is not None:
                     grad_head = grad_support[first:last].float()
-                    grad_scale = grad_scale - segment_sum(grad_head, (offsets[start : end + 1] - first).to(device))
+                    grad_scale = grad_scale - segment_sum(grad_head, device_offsets[start : end + 1] - first)
 
             for vocab_start in range(0, vocab, vocab_chunk_size):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
