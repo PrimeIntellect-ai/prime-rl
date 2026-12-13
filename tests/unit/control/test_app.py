@@ -1,3 +1,6 @@
+import asyncio
+import json
+from contextlib import aclosing
 from types import SimpleNamespace
 
 import pytest
@@ -311,5 +314,52 @@ def test_control_api_requires_the_admin_token(run, monkeypatch, variable):
 
     for headers in ({}, {"X-Prime-Admin-Token": "wrong"}, {"Authorization": "Bearer secret"}):
         assert client.get("/v1/config", headers=headers).status_code == 401
+        assert client.get("/v1/progress", headers=headers).status_code == 401
         assert client.post("/v1/actions", headers=headers, json={"type": "pause"}).status_code == 401
     assert client.get("/v1/config", headers={"X-Prime-Admin-Token": "secret"}).status_code == 200
+
+
+def test_progress_replays_latest_batch_and_eval_counts(run):
+    progress = run.controller.progress
+    progress.report("collecting", step=1, batch=(0, 128))
+    progress.report(
+        "collecting",
+        step=1,
+        batch=(2, 128),
+        evaluations=[("bench", 0, 108, 500)],
+        inflight_train=3,
+        inflight_eval=195,
+    )
+
+    async def read_first():
+        async with aclosing(progress.stream()) as stream:
+            return json.loads(await anext(stream))
+
+    expected = {
+        "phase": "collecting",
+        "step": 1,
+        "train": {"current": 2, "total": 128, "inflight": 3},
+        "evalInflight": 195,
+        "evaluations": [{"name": "bench", "step": 0, "current": 108, "total": 500}],
+    }
+    assert asyncio.run(read_first()) == expected
+    assert asyncio.run(read_first()) == expected
+
+
+def test_progress_clears_finished_transfer(run, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("prime_rl.control.progress.asyncio.sleep", AsyncMock())
+    progress = run.controller.progress
+    progress.report("training", step=11)
+    transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
+    samples = iter([transfer, transfer, None])
+
+    async def read_frames():
+        async with aclosing(progress.stream(lambda: next(samples))) as stream:
+            return [await anext(stream) for _ in range(3)]
+
+    first, keepalive, finished = asyncio.run(read_frames())
+    assert json.loads(first) == {"phase": "training", "step": 11, "transfer": transfer}
+    assert keepalive == b"\n"
+    assert json.loads(finished) == {"phase": "training", "step": 11}

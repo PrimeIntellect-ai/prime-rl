@@ -194,6 +194,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
+    controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
@@ -206,6 +207,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         get_lora_state().reset_adapter_parameters()
 
     # Set up the optimizer
+    controller.progress.report("initializing_optimizer")
     logger.info(f"Initializing optimizer ({config.optim})")
     optimizer, gradient_manager = setup_optimizer(
         config.optim,
@@ -297,6 +299,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     if checkpoint_step is not None:
         skip = config.ckpt or TrainerCheckpointConfig()
+        controller.progress.report("restoring_checkpoint", step=checkpoint_step)
         ckpt_manager.load(
             checkpoint_step,
             model,
@@ -481,6 +484,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         startup_version = checkpoint_step or 0
         if world.is_master:
             prune_broadcasts_beyond(config.run_dir, startup_version)
+        controller.progress.report("broadcasting_weights", step=progress.step)
         logger.info(f"Broadcasting startup policy weights (v{startup_version}) for online evals")
         weight_sender.broadcast(model, startup_version)
 
@@ -497,6 +501,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         if gc_handler is not None:
             gc_handler.run(progress.step)
         is_last_step = config.max_steps is not None and progress.step >= config.max_steps
+        controller.progress.report("training", step=progress.step)
         step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
         paused = step_action == "pause"
         is_last_step = is_last_step or paused
@@ -608,6 +613,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         save_ckpt_time = 0
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+            controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
@@ -755,6 +761,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
         ckpt_manager.wait()
@@ -778,5 +785,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     asyncio.run(monitors.finalize(paused=paused))
     if paused and world.is_master:
         # The run's owner reads the committed pause from the control API, then stops the run.
+        controller.progress.report("paused", step=progress.step)
         logger.info("Paused, serving the control API until the run is stopped")
         control_server.wait()

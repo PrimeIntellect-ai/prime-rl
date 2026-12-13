@@ -700,6 +700,20 @@ curl localhost:8040/v1/checkpoints
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
+### Live progress
+
+`GET /v1/progress` streams newline-delimited JSON from each control server.
+The first line is the latest snapshot. Changed snapshots follow once a second.
+Blank lines keep idle connections open. Reconnecting returns the current snapshot.
+
+```bash
+curl -NfsS localhost:8040/v1/progress -H "$AUTH"  # trainer and checkpoint transfer
+curl -NfsS localhost:8041/v1/progress -H "$AUTH"  # batch, evaluation and in-flight counts
+```
+
+Report a phase with `controller.progress.report("training", step=progress.step)`.
+Each call replaces the component snapshot in memory. Keep credentials, prompts and configuration out of reports.
+
 ### Updating the Config Live
 
 With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action:

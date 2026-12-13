@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from prime_rl.configs.base import dump_resolved_config
+from prime_rl.control.progress import Progress
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -57,6 +58,7 @@ class Controller:
         self.pending_update: tuple[Action, BaseModel] | None = None
         # The API serves from its own thread while the step loop applies actions.
         self.lock = threading.Lock()
+        self.progress = Progress()
 
     def get(self, action_id: str) -> Action:
         action = self.id_to_action.get(action_id)

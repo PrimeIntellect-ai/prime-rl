@@ -548,6 +548,7 @@ class Orchestrator:
             asyncio.create_task(self.dispatcher.start(), name="dispatcher"),
             asyncio.create_task(self.watcher.start(), name="watcher"),
         ]
+        progress_task = None
         if config.control is not None:
             loop = asyncio.get_running_loop()
             self.controller = Controller(
@@ -557,6 +558,7 @@ class Orchestrator:
                 check_config=self.check_config,
             )
             ControlServer(self.controller, config.control).start()
+            progress_task = asyncio.create_task(self.publish_progress(self.controller), name="progress")
             self.component_tasks.append(asyncio.create_task(self.serve_control(), name="control"))
         # A failed component (e.g. the watcher after a weight update fails) cancels the step loop
         # wherever it waits, instead of relying on the loop to poll for it.
@@ -583,6 +585,8 @@ class Orchestrator:
             self._raise_if_component_stopped()
             raise
         finally:
+            if progress_task is not None:
+                await safe_cancel(progress_task)
             # Teardown stops the components itself; one failing now must not cancel the teardown.
             for task in self.component_tasks:
                 task.remove_done_callback(on_component_done)
@@ -1591,6 +1595,18 @@ class Orchestrator:
             "applied": dump_resolved_config(self.config),
             "revision": self.config_revision,
         }
+
+    async def publish_progress(self, controller: Controller) -> None:
+        while True:
+            controller.progress.report(
+                self.step_loop.phase,
+                step=self.progress.step,
+                batch=self.train_sink.batch_progress(),
+                evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
+                inflight_train=self.dispatcher.inflight_train_count,
+                inflight_eval=self.dispatcher.inflight_eval_count,
+            )
+            await asyncio.sleep(1)
 
     async def serve_control(self) -> None:
         """Apply each submitted pause or checkpoint on the event loop, also while a send blocks on

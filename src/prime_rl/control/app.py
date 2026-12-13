@@ -1,7 +1,9 @@
 import asyncio
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import StreamingResponse
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
@@ -90,6 +92,11 @@ def create_app(
                 if (get_step_path(ckpt_dir, step) / "trainer").exists()
             ]
         )
+
+    @app.get("/v1/progress")
+    async def progress() -> StreamingResponse:
+        read_transfer = partial(read_sync_progress, ckpt_dir) if ckpt_dir is not None else None
+        return StreamingResponse(controller.progress.stream(read_transfer), media_type="application/x-ndjson")
 
     return app
 
