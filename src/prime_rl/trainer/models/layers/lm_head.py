@@ -209,9 +209,28 @@ def cross_entropy_sum(logits: Tensor, labels: Tensor) -> Tensor:
     )
 
 
+@triton.jit
+def _update_logit_stats(logits, m, s, t, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    x = tl.load(logits + row.to(tl.int64) * width + col, mask=col < width, other=-float("inf"))
+    old_max = tl.load(m + row)
+    new_max = tl.maximum(old_max, tl.max(x, axis=0))
+    scale = tl.exp(old_max - new_max)
+    p = tl.exp(x - new_max)
+    tl.store(m + row, new_max)
+    tl.store(s + row, tl.load(s + row) * scale + tl.sum(p, axis=0))
+    # Exclude padding from the weighted sum since 0 * -inf is NaN.
+    tl.store(t + row, tl.load(t + row) * scale + tl.sum(tl.where(col < width, p * x, 0.0), axis=0))
+
+
 def _online_logsumexp_and_weighted_update(
     m: torch.Tensor, s: torch.Tensor, t: torch.Tensor, chunk_logits: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if chunk_logits.is_cuda and chunk_logits.dtype == torch.float32 and chunk_logits.is_contiguous():
+        rows, width = chunk_logits.shape
+        _update_logit_stats[(rows,)](chunk_logits, m, s, t, width, triton.next_power_of_2(width))
+        return m, s, t
     chunk_m = torch.amax(chunk_logits, dim=-1)
     m_new = torch.maximum(m, chunk_m)
     exp_old = torch.exp(m - m_new)

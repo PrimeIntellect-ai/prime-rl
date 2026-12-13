@@ -74,6 +74,7 @@ def test_fused_head_support_logprobs_gradient(dtype, replay, head_only):
     expected = torch.autograd.grad(reference, (hidden, lm.weight))
     torch.testing.assert_close(out["support_logprobs"], head, atol=3e-6, rtol=1e-6)
     torch.testing.assert_close(out["logprobs"], sampled, atol=3e-6, rtol=1e-6)
+    torch.testing.assert_close(out["entropy"], compute_entropy(logits), atol=1e-5, rtol=0)
     for grad, ref in zip(actual, expected, strict=True):
         atol, rtol = (1e-2, 3e-2) if dtype == torch.bfloat16 else (5e-6, 1e-4)
         torch.testing.assert_close(grad, ref, atol=atol, rtol=rtol)
