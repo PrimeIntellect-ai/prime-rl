@@ -96,6 +96,8 @@ class GRPOAlgorithm(Algorithm):
             exempt = torch.tensor(
                 [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
             )
+            if length_penalty.solved_only:
+                exempt |= rewards <= 0
             penalty = penalty.masked_fill(exempt, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         else:
