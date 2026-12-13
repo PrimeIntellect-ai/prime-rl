@@ -46,6 +46,19 @@ def _assert_plain_streams(node: dict) -> None:
             assert isinstance(node[name], list), name
 
 
+def test_eval_heads_keep_usage_and_records_without_training_layouts():
+    source = whole_episode([trace()])
+    trained = recorded_head(source).traces[0]
+    assert trained.has_sampled_tokens and trained.token_layout and trained.trainable_tokens == 2
+    for run in (vf.TrainRunInfo(id="r", work=vf.EvalWorkInfo(step=3)), vf.EvalRunInfo(id="eval")):
+        source.record_run(run)
+        head = recorded_head(source)
+        item = head.traces[0]
+        assert not item.token_layout and not item.trainable_tokens and not item.versions
+        assert item.reward == trained.reward and item.num_total_tokens == trained.num_total_tokens
+        assert head.take_record().json == source.to_json(float_decimals=None)
+
+
 def test_received_episode_writes_plain_records(tmp_path):
     received, deltas = _over_the_wire(whole_episode([trace()]))
     record = received.take_record()
