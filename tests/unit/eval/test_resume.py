@@ -313,6 +313,47 @@ def test_ordered_skip_avoids_cloning_the_prefix_and_stops_at_the_limit():
         selected.close()
 
 
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_indexed_provider_fetches_selected_positions_and_respects_custom_iteration(shuffle, custom):
+    from collections.abc import Sequence
+
+    reads = []
+
+    class Example(vf.Task[vf.TaskData]):
+        pass
+
+    class Rows(Sequence):
+        def __len__(self):
+            return 48
+
+        def __getitem__(self, i):
+            if i >= len(self):
+                raise IndexError(i)
+            reads.append(i)
+            return Example(vf.TaskData(prompt=str(i)), problems.config.task)
+
+    class Backwards(Rows):
+        def __iter__(self):
+            return reversed(self)
+
+    class Problems(vf.Taskset[Example]):
+        def load(self):
+            return Backwards() if custom else Rows()
+
+    problems = Problems(vf.TasksetConfig(id="indexed"))
+    cfg = vf.SelectConfig(skip=19, shuffle=shuffle, seed=12, limit=5)
+    expected = list(problems.select(cfg))
+    reads.clear()
+    selected = eval_tasks.load_eval_tasks(problems, cfg, "indexed")
+    try:
+        assert [task.data for task in selected] == [task.data for task in expected]
+        if not custom:
+            assert reads == [task.data.idx for task in expected]
+    finally:
+        selected.close()
+
+
 @pytest.mark.parametrize("shuffle,skip,limit", [(False, 2, None), (True, 0, None), (True, 2, None), (True, 2, 2)])
 def test_large_selection_matches_verifiers_on_every_epoch(monkeypatch, shuffle, skip, limit):
     class Data(vf.TaskData):

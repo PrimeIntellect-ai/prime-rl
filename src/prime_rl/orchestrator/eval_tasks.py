@@ -39,38 +39,42 @@ def _rows(
     view = taskset.select(select)
     if not view.bounded:
         raise ValueError(f"Eval env {name} has an infinite taskset — set select.limit to bound it")
-    if type(taskset).__iter__ is not vf.Taskset.__iter__ or type(taskset).select is not vf.Taskset.select:
+    if (
+        type(taskset).__iter__ is not vf.Taskset.__iter__
+        or type(taskset).select is not vf.Taskset.select
+        or (select.skip and type(taskset).skip is not vf.Taskset.skip)
+        or (select.limit is not None and type(taskset).take is not vf.Taskset.take)
+        or (select.shuffle and type(taskset).shuffle is not vf.Taskset.shuffle)
+    ):
         return view, None
     if not select.shuffle:
-        if (
-            not select.skip
-            or taskset.transform is not None
-            or not select.include.empty
-            or not select.exclude.empty
-            or type(taskset).skip is not vf.Taskset.skip
-            or type(taskset).take is not vf.Taskset.take
-        ):
+        if not select.skip or taskset.transform is not None or not select.include.empty or not select.exclude.empty:
             return view, None
-        # Skip on the original stream before cloning tasks. Enumerate first
-        # so a resumed selection still sees the original indices.
-        rows = islice(islice(enumerate(view.load()), select.skip, None), select.limit)
-        override = {} if view.system_prompt is None else {"system_prompt": view.system_prompt}
-        return (task.with_data(idx=i, **override) for i, task in rows), None
+    else:
+        # Apply filters before permuting the positions. The original view
+        # above also validates the bounds for shuffling an infinite taskset.
+        view = taskset.select(select.model_copy(update={"shuffle": False, "skip": 0, "limit": None}))
+        if view.transform is not None or (not restoring and not select.skip and select.limit is None):
+            return view, select
 
-    # Apply include/exclude before permuting the positions. The original view
-    # above also validates the bounds for shuffling an infinite taskset.
-    view = taskset.select(select.model_copy(update={"shuffle": False, "skip": 0, "limit": None}))
-    if view.transform is not None or (not restoring and not select.skip and select.limit is None):
-        return view, select
-
-    # The default view clones each row to set its idx and system prompt.
-    # For an eager list, shuffle positions first and clone only the slice.
     raw = view.load()
     override = {} if view.system_prompt is None else {"system_prompt": view.system_prompt}
-    if type(raw) in (list, tuple):
-        return (raw[i].with_data(idx=i, **override) for i in shuffled_positions(len(raw), select)), None
+    # The Sequence mixin iterates by contiguous integer index. A custom
+    # iterator may filter or reorder the rows, so keep it on the stream path.
+    if type(raw) in (list, tuple) or (
+        isinstance(raw, Sequence) and getattr(type(raw), "__iter__", None) is Sequence.__iter__
+    ):
+        if select.shuffle:
+            positions = shuffled_positions(len(raw), select)
+        else:
+            stop = select.skip + select.limit if select.limit is not None else None
+            positions = range(len(raw))[select.skip : stop]
+        return (raw[i].with_data(idx=i, **override) for i in positions), None
 
-    # The loader can be single-use. Keep the original indices on streamed rows.
+    # The loader can be single-use. Enumerate before skipping to preserve idx.
+    if not select.shuffle:
+        rows = islice(islice(enumerate(raw), select.skip, None), select.limit)
+        return (task.with_data(idx=i, **override) for i, task in rows), None
     return (task.with_data(idx=i, **override) for i, task in enumerate(raw)), select
 
 
