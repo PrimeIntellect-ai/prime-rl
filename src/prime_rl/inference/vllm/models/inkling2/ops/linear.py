@@ -4,11 +4,46 @@
 reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
 
 import torch
+
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import is_flashinfer_autotuning
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
+
+from . import use_sm100_kernels
 
 # Up to this many rows, FlashInfer's CuTe DSL low-M kernels run near HBM
 # bandwidth (cuBLAS is up to 2x slower); larger batches use cuBLAS.
 LOW_M_MAX_TOKENS = 32
+
+
+def linear(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """bf16 `x @ weight.T` with fp32 accumulation (into `out` if given,
+    batches over LOW_M_MAX_TOKENS only)."""
+    if out is not None:
+        assert x.shape[0] > LOW_M_MAX_TOKENS
+        return torch.mm(x, weight.t(), out=out)
+    # Autotuning would profile the CuTe DSL kernels past their 32-row limit.
+    if (
+        x.shape[0] > LOW_M_MAX_TOKENS
+        or is_flashinfer_autotuning()
+        or not use_sm100_kernels()
+    ):
+        return torch.nn.functional.linear(x, weight)
+    from flashinfer import mm_bf16
+
+    return mm_bf16(x, weight.t(), pdl=True, backend="cute-dsl")
+
+
+@triton.jit
+def _unfused(acc):
+    # Adding to a tl.dot result folds the addend into its MMA, which changes
+    # the rounding order; this keeps the add separate.
+    return tl.inline_asm_elementwise(
+        "mov.b32 $0, $1;", "=f,f", [acc], dtype=tl.float32, is_pure=True, pack=1
+    )
 
 
 @triton.jit
@@ -25,6 +60,7 @@ def _k_group_tile(
     pid_n,
     pid_m,
     pid_k,
+    Bias=None,
 ):
     # Row tiles of at most 64 keep tl.dot on the same mma.sync instruction
     # sequence as the reference's 16x32x32 tiling. With SPLIT, each program computes one
@@ -38,7 +74,7 @@ def _k_group_tile(
     for g in tl.static_range(NUM_GROUPS):
         group = first + g
         partial = tl.zeros((BM, BN), tl.float32)
-        for tile in range(8):
+        for tile in range(tl.minimum(8, tl.cdiv(K - group * 1024, 128))):
             k = group * 1024 + tile * 128 + ks
             x = tl.load(
                 X + rows[:, None] * K + k[None, :],
@@ -51,7 +87,13 @@ def _k_group_tile(
                 other=0,
             )
             partial = tl.dot(x, w, partial)
+        if g > 0:
+            # Keep a short tail's dot separate from the preceding 1024-wide
+            # groups.
+            partial = _unfused(partial)
         total = partial if g == 0 else total + partial
+    if Bias is not None:
+        total = _unfused(total) + tl.load(Bias + cols, cols < N, other=0)[None, :]
     tl.store(
         Y + (first * M + rows[:, None]) * N + cols[None, :],
         total.to(Y.dtype.element_ty),
@@ -60,13 +102,16 @@ def _k_group_tile(
 
 
 @triton.jit
-def _prefetch_k_group_tile(W, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, pid_n, pid_k):
+def _prefetch_k_group_tile(
+    W, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, pid_n, pid_k
+):
     # Pulls one K group's weight tile into L2, one 128-byte line per element.
     cols = pid_n * BN + tl.arange(0, BN)
     k = pid_k * 1024 + tl.arange(0, 16) * 64
     mask = (cols[:, None] < N) & (k[None, :] < K)
     tl.inline_asm_elementwise(
-        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p prefetch.global.L2 [$1]; mov.b32 $0, 0; }",
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; "
+        "@p prefetch.global.L2 [$1]; mov.b32 $0, 0; }",
         "=r,l,r",
         [W + cols[:, None] * K + k[None, :], mask.to(tl.int32)],
         dtype=tl.int32,
@@ -86,10 +131,13 @@ def _k_group_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     SPLIT: tl.constexpr,
+    launch_pdl: tl.constexpr,
+    Bias=None,
 ):
     if SPLIT and tl.program_id(1) == 0:
         _prefetch_k_group_tile(W, N, K, BN, tl.program_id(0), tl.program_id(2))
-    tl.extra.cuda.gdc_wait()
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     _k_group_tile(
         X,
         W,
@@ -103,17 +151,30 @@ def _k_group_kernel(
         tl.program_id(0),
         tl.program_id(1),
         tl.program_id(2),
+        Bias,
     )
 
 
 @triton.jit
-def _k_group_sum_kernel(Partials, Y, MN, GROUPS: tl.constexpr, BLOCK: tl.constexpr):
-    tl.extra.cuda.gdc_wait()
+def _k_group_sum_kernel(
+    Partials,
+    Y,
+    MN,
+    GROUPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr,
+    Bias=None,
+    N: tl.constexpr = 1,
+):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < MN
     total = tl.load(Partials + offs, mask)
     for group in range(1, GROUPS):
         total = total + tl.load(Partials + group * MN + offs, mask)
+    if Bias is not None:
+        total += tl.load(Bias + offs % N)
     tl.store(Y + offs, total, mask)
 
 
@@ -129,6 +190,7 @@ def _k_group_tma_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     LAUNCH_DEPENDENTS: tl.constexpr,
+    Bias=None,
 ):
     # One output tile over all of K: each group's partial accumulates on the
     # tensor cores and is added to the running sum in order.
@@ -150,6 +212,8 @@ def _k_group_tma_kernel(
             partial = tl.zeros((BM, BN), tl.float32)
     r = rows + tl.arange(0, BM)[:, None]
     c = cols + tl.arange(0, BN)[None, :]
+    if Bias is not None:
+        total = _unfused(total) + tl.load(Bias + c, c < N, other=0)
     tl.store(Y + r * N + c, total.to(Y.dtype.element_ty), (r < M) & (c < N))
 
 
@@ -162,20 +226,25 @@ def k_group_partials(
     weight: torch.Tensor,
     out_dtype: torch.dtype = torch.float32,
     launch_dependents: bool = False,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """fp32 partials [G, T, N] of `x @ weight.T` whose in-order sum over G is
     the reference `linear`. G is 1 (already summed, in `out_dtype`) when
     there are enough rows to fill the GPU without splitting K. With
     `launch_dependents`, the next kernel may start (and must wait) while
-    the TMA kernel runs."""
+    the TMA kernel runs. `bias` is added in fp32 when G is 1."""
     assert x.is_contiguous() and weight.is_contiguous()
     tokens, hidden = x.shape
     n = weight.shape[0]
-    if tokens >= TMA_MIN_TOKENS:
+    # SM86/89 and SM12x allow ~99 KiB of shared memory per block; SM80 and
+    # SM90+ allow 163-227 KiB.
+    small_smem = get_max_shared_memory_bytes() < 128 * 1024
+    if tokens >= TMA_MIN_TOKENS and current_platform.has_device_capability(90):
         from triton.tools.tensor_descriptor import TensorDescriptor
 
         out = torch.empty((1, tokens, n), dtype=out_dtype, device=x.device)
-        block_n = 64 if tokens < 4096 else 128
+        # With ~99 KiB, two 48 KiB stages fit.
+        block_n = 64 if tokens < 4096 or small_smem else 128
         _k_group_tma_kernel[(triton.cdiv(n, block_n), triton.cdiv(tokens, 128))](
             TensorDescriptor.from_tensor(x, [128, 128]),
             TensorDescriptor.from_tensor(weight, [block_n, 128]),
@@ -187,8 +256,9 @@ def k_group_partials(
             block_n,
             128,
             launch_dependents,
+            bias,
             num_warps=4 if block_n == 64 else 8,
-            num_stages=4 if block_n == 64 else 3,
+            num_stages=2 if small_smem else 4 if block_n == 64 else 3,
             enable_fp_fusion=False,
             launch_pdl=True,
         )
@@ -199,6 +269,8 @@ def k_group_partials(
     split = groups > 1 and tokens < 4096
     num_warps = 4 if block_n <= 64 else 8
     num_stages = 4 if not split else 3 if block_n <= 64 else 2
+    if small_smem:
+        num_stages = min(num_stages, 2)
     out = torch.empty(
         (groups if split else 1, tokens, n),
         dtype=torch.float32 if split else out_dtype,
@@ -219,25 +291,38 @@ def k_group_partials(
         block_m,
         block_n,
         split,
+        Bias=None if split else bias,
         num_warps=num_warps,
         num_stages=num_stages,
         enable_fp_fusion=False,
-        launch_pdl=True,
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return out
 
 
-def linear_k_groups(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """`x @ weight.T` for bf16 `x` [T, K] and `weight` [N, K].
+def linear_k_groups(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`x @ weight.T + bias` for bf16 `x` [T, K], `weight` [N, K], `bias` [N].
 
     Each 1024-wide K group is accumulated in fp32 and the partials are summed in
-    order, as in the reference `linear`.
+    order, as in the reference `linear`; `bias` is added before the output cast.
     """
-    partials = k_group_partials(x, weight, out_dtype)
+    partials = k_group_partials(x, weight, out_dtype, bias=bias)
     if partials.shape[0] == 1:
         return partials[0]
     out = torch.empty(partials.shape[1:], dtype=out_dtype, device=x.device)
     _k_group_sum_kernel[(triton.cdiv(out.numel(), 1024),)](
-        partials, out, out.numel(), partials.shape[0], 1024, launch_pdl=True
+        partials,
+        out,
+        out.numel(),
+        partials.shape[0],
+        1024,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        Bias=bias,
+        N=1 if bias is None else out.shape[1],
     )
     return out
