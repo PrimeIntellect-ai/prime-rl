@@ -11,13 +11,16 @@ returned as is (fp32) without a norm weight.
 """
 
 import torch
-from vllm.triton_utils import tl, tldevice, triton
 
 from .norm import rsqrt
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
-def _load_source(Stack, stride_s, Last, Addend, row_off, offs, mask, n, N_STACK, HAS_ADDEND):
+def _load_source(
+    Stack, stride_s, Last, Addend, row_off, offs, mask, n, N_STACK, HAS_ADDEND
+):
     if n < N_STACK:
         x = tl.load(Stack + n * stride_s + row_off + offs, mask, other=0)
         x = x.to(tl.float32)
@@ -45,7 +48,9 @@ def _mix(
 ):
     acc = tl.zeros((BLOCK_D,), tl.float32)
     for n in tl.static_range(N_STACK + 1):
-        x = _load_source(Stack, stride_s, Last, Addend, row_off, offs, mask, n, N_STACK, HAS_ADDEND)
+        x = _load_source(
+            Stack, stride_s, Last, Addend, row_off, offs, mask, n, N_STACK, HAS_ADDEND
+        )
         acc = tl.fma(tl.sum(tl.where(n_idx == n, probs, 0.0)), x, acc)
     return acc
 
@@ -69,8 +74,10 @@ def _attn_res_kernel(
     APPLY_NORM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     # One program per (token, query).
     t = tl.program_id(1).to(tl.int64)
     q_off = tl.program_id(0) * D
@@ -183,8 +190,10 @@ def _attn_res_row_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_A: tl.constexpr,
     BLOCK_B: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     # Small batches: one program per (token, query) holds the row in registers
     # as a power-of-2 head [0, BLOCK_A) and a masked tail [BLOCK_A, D), so the
     # sources are read twice instead of three times.
@@ -287,14 +296,16 @@ def attn_res(
         APPLY_NORM=apply_norm,
         BLOCK_N=triton.next_power_of_2(num_stack + 1),
         enable_fp_fusion=False,
-        launch_pdl=True,
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
     # The queries of a token run back to back and share its sources in L2.
     grid = (num_q, num_tokens)
     if num_tokens * num_q <= 256:
         block_a = triton.next_power_of_2(d + 1) // 2
         block_b = max(triton.next_power_of_2(d - block_a), 16)
-        _attn_res_row_kernel[grid](*args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8)
+        _attn_res_row_kernel[grid](
+            *args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8
+        )
     else:
         _attn_res_kernel[grid](*args, **meta, BLOCK_D=1024, num_warps=4)
     return out
