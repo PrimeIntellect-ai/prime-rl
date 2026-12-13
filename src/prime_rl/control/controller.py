@@ -48,6 +48,7 @@ class Controller:
         self.on_submit = on_submit
         self.id_to_action: dict[str, Action] = {}
         self.pending: Action | None = None
+        self.pause: Action | None = None
         self.saved_steps: set[int] = set()
         self.step: int | None = None
         self.stop_step: int | None = None
@@ -76,10 +77,15 @@ class Controller:
     def submit(self, action_type: StepActionType, step: int | None = None) -> Action:
         self._validate_step(step)
         with self.lock:
+            # A pause is terminal. A lost response can be retried even after the trainer chose its step.
+            if action_type == "pause" and self.pause is not None and (step is None or step == self.pause.step):
+                return self.pause
             self._validate_accepting(step)
             action = Action(id=uuid.uuid4().hex, type=action_type, state="pending", step=step)
             self.id_to_action[action.id] = action
             self.pending = action
+            if action_type == "pause":
+                self.pause = action
         self.on_submit()
         return action
 
