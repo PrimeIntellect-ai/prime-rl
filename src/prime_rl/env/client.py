@@ -100,11 +100,12 @@ class _LiveFrame(StagedBytes):
 
 
 class _Delta(dict):
-    __slots__ = ("wire",)
+    __slots__ = ("wire", "wire_bytes")
 
-    def __init__(self, data: dict, wire: _LiveFrame) -> None:
+    def __init__(self, data: dict, wire: _LiveFrame, wire_bytes: int) -> None:
         super().__init__(data)
         self.wire = wire
+        self.wire_bytes = wire_bytes
 
 
 def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool = False) -> list[object]:
@@ -125,7 +126,7 @@ def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool =
                     packed = compressor.compress(payload, compressor.FLUSH_FRAME)
                     if len(packed) < payload.nbytes:
                         frame = _LiveFrame(packed, compressed=True)
-                decoded.append(_Delta(msgspec.to_builtins(progress), frame))
+                decoded.append(_Delta(msgspec.to_builtins(progress), frame, payload.nbytes))
             else:
                 decoded.append(unpack(payload))
         except Exception as e:  # noqa: BLE001 - logged by the caller, in arrival order

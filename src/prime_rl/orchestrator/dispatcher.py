@@ -71,6 +71,9 @@ from prime_rl.transports.payload import delete_payloads, trace_payload_urls
 from prime_rl.utils.async_utils import safe_cancel, safe_cancel_all
 from prime_rl.utils.logger import get_logger
 
+LIVE_FLUSH_BYTES = 16 << 20
+"""Wake the live writer early on a burst of large deferred updates."""
+
 LIVE_INTERVAL_S = 0.5
 LIVE_EVENT_CAP = 20_000
 """Buffered live events (deltas and bookkeeping) before the oldest deltas are dropped."""
@@ -230,6 +233,8 @@ class Dispatcher:
 
         self.inflight: dict[asyncio.Task, InflightEpisode] = {}
         self.live_events: list[dict[str, Any]] = []
+        self._live_bytes = 0
+        self._live_ready = asyncio.Event()
         self.live_dropped = False
         self.live_task: asyncio.Task | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
@@ -446,6 +451,9 @@ class Dispatcher:
         """Buffer a delta for the next flush. The buffer is bounded: past the cap the
         oldest deltas go (the live view of those traces misses a turn), never the
         bookkeeping events that create or remove files."""
+        self._live_bytes += getattr(event["delta"], "wire_bytes", 0)
+        if self._live_bytes >= LIVE_FLUSH_BYTES:
+            self._live_ready.set()
         self.live_events.append(event)
         if len(self.live_events) > LIVE_EVENT_CAP:
             kept = [e for e in self.live_events if "delta" not in e]
@@ -459,6 +467,8 @@ class Dispatcher:
     async def flush_live(self) -> None:
         if not self.live_events:
             return
+        self._live_bytes = 0
+        self._live_ready.clear()
         events, self.live_events = self.live_events, []
         try:
             await monitors.log_live(events)
@@ -468,9 +478,21 @@ class Dispatcher:
             raise
 
     async def publish_live(self) -> None:
-        """Hand the streamed deltas to the monitors in batches, at most twice a second."""
+        """Publish queued trace updates in batches."""
+        # Clear stale files even when no group is sampled. Once stop() returns,
+        # a new run may already be using this directory.
+        clear = asyncio.create_task(monitors.log_live([]))
+        try:
+            await asyncio.shield(clear)
+        except asyncio.CancelledError:
+            await clear
+            raise
         while True:
-            await asyncio.sleep(LIVE_INTERVAL_S)
+            try:
+                async with asyncio.timeout(LIVE_INTERVAL_S):
+                    await self._live_ready.wait()
+            except TimeoutError:
+                pass
             await self.flush_live()
 
     async def on_version_pending(self, step: int) -> None:

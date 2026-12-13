@@ -341,6 +341,8 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
+    d._live_ready = asyncio.Event()
+    d._live_bytes = 0
     d.out_q = asyncio.Queue()
     return d
 
