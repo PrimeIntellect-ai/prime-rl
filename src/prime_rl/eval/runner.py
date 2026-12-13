@@ -200,7 +200,16 @@ class EvalRunner:
         landed before a resume and rejoin it first; when ``superseding_step`` returns a
         newer checkpoint, the unfinished episodes of this epoch are cancelled so the
         caller can move on to it."""
-        await self._register_eval_plans(fired, step)
+        # A bounded standalone epoch can run while the platform registers.
+        # Online checks and unbounded result queues keep registration first.
+        overlap = (
+            isinstance(self.config, EvalConfig)
+            and self.config.concurrency.max_inflight is not None
+            and superseding_step is None
+            and monitors.get(monitors.PrimeMonitor) is not None
+        )
+        if not overlap:
+            await self._register_eval_plans(fired, step)
 
         now = time.perf_counter()
         for env_name in fired:
@@ -216,6 +225,8 @@ class EvalRunner:
         )
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
+        if overlap:
+            await self._register_eval_plans(fired, step)
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
         if isinstance(restored, list):
             # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
