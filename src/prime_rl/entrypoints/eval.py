@@ -5,6 +5,7 @@ short-circuits. The implementation lives in ``prime_rl.eval.eval``.
 """
 
 import asyncio
+import gc
 import json
 import os
 import re
@@ -197,6 +198,9 @@ def main():
         # Import the runner while the env worker processes are starting.
         from prime_rl.eval.eval import run_eval
 
+        # This CLI runs one epoch. Keep the imported runtime out of full GC
+        # scans while leaving new tasks and episodes eligible for collection.
+        gc.freeze()
         asyncio.run(run_eval(config))
     finally:
         eval_done.set()
