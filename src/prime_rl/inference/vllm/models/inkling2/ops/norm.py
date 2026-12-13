@@ -151,35 +151,34 @@ def qr_clip_rel_tokens(
             q_start = tl.load(CuSeqlensQ + seq)
             q_len = tl.load(CuSeqlensQ + seq + 1) - q_start
             q_idx = t - q_start
-            pos = tl.load(SeqLens + seq) - q_len + q_idx
-            tile_end = tl.minimum((q_idx // 128 + 1) * 128, q_len)
-            # Column of the diagonal key (distance 0), in [E + 1, E + 255] for a
-            # real token. CUDA-graph padding rows (seq_idx 0, q_idx past the
-            # request) would land outside and read before the shifted table.
-            diag = pos + E_PAD - tl.cdiv(pos - q_idx + tile_end, 128) * 128
-            diag = tl.minimum(tl.maximum(diag, E + 1), E_PAD - 1)
-            tau = tl.load(Tau + t) if HAS_TAU else 1.0
-            r = _l2_clip(
-                R + t * stride_r,
-                RScale,
-                heads,
-                r_cols,
-                h_mask,
-                r_threshold,
-                eps,
-                tau,
-                HAS_TAU,
-            )
-            # Distance diag - c of column c is column (c - diag8 + E + 256) of
-            # shifted table diag - diag8: 16-byte aligned loads.
-            diag8 = diag // 8 * 8
-            table = RelProj + (diag - diag8) * (D_REL + 1) * W + E + 256 - diag8
-            col = chunk * BLOCK_E + e_idx
-            proj = tl.load(table + tl.trans(r_cols) * W + col)
-            pad = tl.load(table + D_REL * W + col)
-            rel = tl.dot(r, proj) + pad.to(tl.float32)
-            tl.store(
-                RelOut + t * H * E_PAD + heads * E_PAD + col,
-                rel.to(RelOut.dtype.element_ty),
-                h_mask,
-            )
+            # Skip CUDA-graph / DP padding rows (seq_idx 0, q_idx past the request).
+            if q_idx >= 0 and q_idx < q_len:
+                pos = tl.load(SeqLens + seq) - q_len + q_idx
+                tile_end = tl.minimum((q_idx // 128 + 1) * 128, q_len)
+                diag = pos + E_PAD - tl.cdiv(pos - q_idx + tile_end, 128) * 128
+                diag = tl.minimum(tl.maximum(diag, E + 1), E_PAD - 1)
+                tau = tl.load(Tau + t) if HAS_TAU else 1.0
+                r = _l2_clip(
+                    R + t * stride_r,
+                    RScale,
+                    heads,
+                    r_cols,
+                    h_mask,
+                    r_threshold,
+                    eps,
+                    tau,
+                    HAS_TAU,
+                )
+                # Distance diag - c of column c is column (c - diag8 + E + 256) of
+                # shifted table diag - diag8: 16-byte aligned loads.
+                diag8 = diag // 8 * 8
+                table = RelProj + (diag - diag8) * (D_REL + 1) * W + E + 256 - diag8
+                col = chunk * BLOCK_E + e_idx
+                proj = tl.load(table + tl.trans(r_cols) * W + col)
+                pad = tl.load(table + D_REL * W + col)
+                rel = tl.dot(r, proj) + pad.to(tl.float32)
+                tl.store(
+                    RelOut + t * H * E_PAD + heads * E_PAD + col,
+                    rel.to(RelOut.dtype.element_ty),
+                    h_mask,
+                )

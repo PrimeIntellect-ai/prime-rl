@@ -300,7 +300,7 @@ def attn_res(
     )
     # The queries of a token run back to back and share its sources in L2.
     grid = (num_q, num_tokens)
-    if num_tokens * num_q <= 256:
+    if num_tokens * num_q <= 256 or d <= 2560:
         block_a = triton.next_power_of_2(d + 1) // 2
         block_b = max(triton.next_power_of_2(d - block_a), 16)
         _attn_res_row_kernel[grid](
