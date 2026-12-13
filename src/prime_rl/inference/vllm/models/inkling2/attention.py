@@ -57,7 +57,7 @@ from .ops.attention import (
     plan_decode_attention,
     rel_decode_attention,
 )
-from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
+from .ops.attention_sm90 import MODE_GATED, MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
@@ -496,40 +496,68 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 num_decodes,
             )
         if num_decode_tokens < num_tokens:
-            out = q.new_empty(
-                (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
-                dtype=torch.float32,
-            )
-            lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
-            if md is not None:
-                num_splits, use_scheduler = plan_attention(
-                    self.is_local,
-                    md.query_lens_cpu[num_decodes:],
-                    md.seq_lens_cpu[num_decodes:],
-                    self.num_heads,
-                    self.num_kv_heads,
-                )
-                self._fa4_attention(
-                    md,
-                    kv_cache,
-                    clipped_q[num_decode_tokens:],
+            if not use_sm100_kernels() and md is not None:
+                # Hopper SM90 fast path: fuse gate_sink (and FA3-far on full layers)
+                # directly into MODE_GATED with zero fp32 out/lse HBM traffic.
+                num_dec_tok = md.num_decode_tokens if num_decodes else 0
+                nt = md.num_actual_tokens - num_dec_tok
+                cu_q = md.query_start_loc[num_decodes:]
+                if num_decodes:
+                    cu_q = cu_q - num_dec_tok
+                key_cache, value_cache = self._split_kv_cache(kv_cache)
+                rel_attention(
+                    clipped_q[num_decode_tokens : num_decode_tokens + nt],
+                    key_cache,
+                    value_cache,
+                    output[num_decode_tokens : num_decode_tokens + nt],
+                    None,
                     rel_logits[num_decode_tokens:],
-                    out,
-                    lse,
-                    num_splits,
-                    use_scheduler,
-                    num_decodes,
+                    gate[num_decode_tokens : num_decode_tokens + nt],
+                    sinks[num_decode_tokens : num_decode_tokens + nt],
+                    block_table=md.block_table[num_decodes:],
+                    cache_seqlens=md.seq_lens[num_decodes:],
+                    cu_seqlens_q=cu_q,
+                    max_query_len=md.max_query_len,
+                    softmax_scale=self.scaling,
+                    window=self.sliding_window if self.is_local else 0,
+                    num_splits=1,
+                    mode=MODE_GATED,
                 )
             else:
-                out.zero_()
-                lse.zero_()
-            gate_sink(
-                out,
-                gate[num_decode_tokens:],
-                lse.t(),
-                sinks[num_decode_tokens:],
-                output[num_decode_tokens:],
-            )
+                out = q.new_empty(
+                    (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
+                    dtype=torch.float32,
+                )
+                lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
+                if md is not None:
+                    num_splits, use_scheduler = plan_attention(
+                        self.is_local,
+                        md.query_lens_cpu[num_decodes:],
+                        md.seq_lens_cpu[num_decodes:],
+                        self.num_heads,
+                        self.num_kv_heads,
+                    )
+                    self._fa4_attention(
+                        md,
+                        kv_cache,
+                        clipped_q[num_decode_tokens:],
+                        rel_logits[num_decode_tokens:],
+                        out,
+                        lse,
+                        num_splits,
+                        use_scheduler,
+                        num_decodes,
+                    )
+                else:
+                    out.zero_()
+                    lse.zero_()
+                gate_sink(
+                    out,
+                    gate[num_decode_tokens:],
+                    lse.t(),
+                    sinks[num_decode_tokens:],
+                    output[num_decode_tokens:],
+                )
 
     def _plan_decode(
         self, md: FlashAttentionMetadata, num_tokens: int
@@ -538,6 +566,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         `rel_decode_attention`: the whole batch, or in a mixed batch the
         leading decode/verify requests."""
         num_reqs = md.seq_lens.shape[0]
+        if not use_sm100_kernels() and num_reqs >= 16 and md.max_query_len >= 8:
+            # On SM90, a single unified MODE_GATED (+ FA3-far on full layers) launch
+            # avoids launching two separate attention waves on mixed verify+prefill steps.
+            return 0, 0, 0
         plan = partial(
             plan_decode_attention,
             self.is_local,

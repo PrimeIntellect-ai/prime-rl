@@ -14,10 +14,28 @@ of the rows' visible range, so a split count that depends only on the batch
 holds for every replay of a CUDA graph.
 """
 
+import os
+
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+_USE_FA3_FAR = os.environ.get("INKLING2_DISABLE_FA3_FAR", "0") != "1"
+_FA3_FUNC = None
+_FA3_CHECKED = False
+
+
+def _get_fa3():
+    global _FA3_FUNC, _FA3_CHECKED
+    if not _FA3_CHECKED:
+        _FA3_CHECKED = True
+        try:
+            from vllm.vllm_flash_attn import flash_attn_varlen_func
+            _FA3_FUNC = flash_attn_varlen_func
+        except Exception:
+            _FA3_FUNC = None
+    return _FA3_FUNC
 
 # The query tile of tml_fa4 that shears the relative logits.
 _SHEAR_TILE = tl.constexpr(128)
@@ -92,6 +110,8 @@ def _rel_attention_kernel(
     Lse,
     Gate,
     Sink,
+    OFar,
+    LseFar,
     softmax_scale,
     num_tokens,
     num_splits,
@@ -108,6 +128,10 @@ def _rel_attention_kernel(
     stride_lse_t,
     stride_gate,
     stride_sink,
+    stride_of_t,
+    stride_of_h,
+    stride_lf_h,
+    stride_lf_t,
     H: tl.constexpr,
     G: tl.constexpr,
     D: tl.constexpr,
@@ -116,6 +140,7 @@ def _rel_attention_kernel(
     WINDOW: tl.constexpr,
     DRAFT: tl.constexpr,
     MODE: tl.constexpr,
+    HAS_FAR: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -152,6 +177,8 @@ def _rel_attention_kernel(
     n_lo = 0
     if WINDOW > 0:
         n_lo = tl.maximum(pos_lo - (WINDOW - 1), 0) // BLOCK_N
+    elif HAS_FAR:
+        n_lo = tl.maximum(pos_lo - (E - 1), 0) // BLOCK_N
     n_hi = tl.minimum(pos_hi + 1, seqlen_k)
     n_hi = (n_hi + BLOCK_N - 1) // BLOCK_N
     num_iters = tl.maximum(n_hi - n_lo - split + num_splits - 1, 0) // num_splits
@@ -168,9 +195,25 @@ def _rel_attention_kernel(
         rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
     qk_scale = softmax_scale * LOG2E
-    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
-    l_i = tl.zeros([BLOCK_M], tl.float32)
-    acc = tl.zeros([BLOCK_M, D], tl.float32)
+    if HAS_FAR:
+        lse_f = tl.load(
+            LseFar + head * stride_lf_h + token * stride_lf_t,
+            mask=row_valid,
+            other=float("-inf"),
+        ).to(tl.float32)
+        has_f = row_valid & (pos >= E) & (lse_f > -1e30) & (lse_f == lse_f)
+        o_f = tl.load(
+            OFar + token[:, None] * stride_of_t + head[:, None] * stride_of_h + offs_d[None, :],
+            mask=has_f[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        m_i = tl.where(has_f, lse_f * LOG2E, float("-inf"))
+        l_i = tl.where(has_f, 1.0, 0.0)
+        acc = tl.where(has_f[:, None], o_f, 0.0)
+    else:
+        m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+        l_i = tl.zeros([BLOCK_M], tl.float32)
+        acc = tl.zeros([BLOCK_M, D], tl.float32)
     block_table = BlockTable + req.to(tl.int64) * stride_bt
     kv_off = kv_head * stride_kv_h
     for i in range(num_iters):
@@ -194,6 +237,8 @@ def _rel_attention_kernel(
         visible = (dist >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= dist < WINDOW
+        elif HAS_FAR:
+            visible &= dist < E
         if not DRAFT:
             in_extent = visible & (dist < E) & row_valid[:, None]
             bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
@@ -313,7 +358,9 @@ def rel_attention(
     sinks = q if sinks is None else sinks
     if lse is None:
         lse = out
-    block_m = _block_m(max_query_len, group)
+    num_reqs_for_bm = cache_seqlens.shape[0]
+    eff_q = max_query_len if (num_tokens > 24 * max(1, num_reqs_for_bm)) else min(max_query_len, 10)
+    block_m = _block_m(eff_q, group)
     num_stages = 2
     if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
         # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
@@ -339,6 +386,44 @@ def rel_attention(
     else:
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
+    has_far = False
+    o_far = q
+    lse_far = lse
+    if (
+        _USE_FA3_FAR
+        and window == 0
+        and not draft
+        and extent > 0
+        and mode in (MODE_OUT_LSE, MODE_GATED)
+        and num_splits == 1
+        and max_query_len >= 8
+        and key_cache.dtype == torch.bfloat16
+        and current_platform.is_device_capability(90)
+    ):
+        fa3 = _get_fa3()
+        if fa3 is not None:
+            seqused_k_far = (cache_seqlens - extent).clamp(min=0)
+            o_far, lse_far = fa3(
+                q,
+                key_cache,
+                value_cache,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k_far,
+                max_seqlen_q=max_query_len,
+                max_seqlen_k=block_table.shape[1] * page,
+                softmax_scale=softmax_scale,
+                causal=True,
+                block_table=block_table,
+                return_softmax_lse=True,
+                fa_version=3,
+            )
+            has_far = True
+
+    of_st_t = o_far.stride(0) if has_far else 0
+    of_st_h = o_far.stride(1) if has_far else 0
+    lf_st_h = lse_far.stride(0) if has_far else 0
+    lf_st_t = lse_far.stride(1) if has_far else 0
+
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -351,6 +436,8 @@ def rel_attention(
         lse,
         gate,
         sinks,
+        o_far,
+        lse_far,
         softmax_scale,
         num_tokens,
         num_splits,
@@ -364,6 +451,10 @@ def rel_attention(
         *out_strides,
         gate.stride(0),
         sinks.stride(0),
+        of_st_t,
+        of_st_h,
+        lf_st_h,
+        lf_st_t,
         H=num_heads,
         G=group,
         D=head_dim,
@@ -372,8 +463,9 @@ def rel_attention(
         WINDOW=window,
         DRAFT=draft,
         MODE=mode,
+        HAS_FAR=has_far,
         BLOCK_M=block_m,
         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
         num_warps=8 if block_m >= 128 else 4,
-        num_stages=num_stages,
+        num_stages=3 if has_far else num_stages,
     )
