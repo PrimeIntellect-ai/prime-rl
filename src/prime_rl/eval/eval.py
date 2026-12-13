@@ -56,7 +56,7 @@ class Eval:
             needed = self.runner.eval_source.queued_sources()
             if start_pools is not None:
                 start_pools(needed)
-            await self.runner.eval_envs.connect_loaded(needed)
+            await self.runner.connect_for_resume(needed)
 
         await self.runner.start()
         await self.runner.run_epoch(fired, 0, restored=restored)
