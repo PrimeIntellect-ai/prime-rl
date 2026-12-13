@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -81,11 +82,42 @@ class EvalTasks(Sequence[vf.Task]):
         self.task_cls = taskset.task_type()
         self.data_cls = self.task_cls.data_type()
         self.config = taskset.config.task
+        self._prompt: str | None = None
+        self._saved_bytes = 0
+        self._shared = bytearray()  # One flag per physical row only when sharing a prompt.
+
+    def _check_prompt(self, prompt: object) -> None:
+        """Share a dominant prompt if the first two rows agree. Keep the first row intact."""
+        if not isinstance(prompt, str) or len(prompt) < 4096 or sys.getsizeof(prompt) > self.max_bytes // 8:
+            return
+        first = self._rows[0]
+        saved = len(msgspec.msgpack.encode(prompt)) - 1  # A MessagePack nil takes one byte.
+        if saved * 2 < len(first):
+            return
+        fields = msgspec.msgpack.decode(first)
+        if isinstance(fields, dict) and fields.get("system_prompt") == prompt:
+            self._prompt = prompt
+            self._saved_bytes = saved
+            self.max_bytes -= sys.getsizeof(prompt)
+            self._shared.append(False)
+
+    def skip(self) -> None:
+        self.offsets.append(self.offsets[-1])
+        if self._shared:
+            self._shared.append(False)
 
     def append(self, task: vf.Task) -> None:
         # A few MiB of messages or lists of dictionaries can cost hundreds
-        # of MiB as Python objects. Serialize each task just once on load.
-        data = msgspec.msgpack.encode(task.data.model_dump(mode="json"))
+        # of MiB as Python objects. Keep the serialized row instead.
+        fields = task.data.model_dump(mode="json")
+        if len(self.offsets) == 2 and 0 in self._rows and isinstance(fields, dict):
+            self._check_prompt(fields.get("system_prompt"))
+        if self._prompt is not None:
+            shared = isinstance(fields, dict) and fields.get("system_prompt") == self._prompt
+            self._shared.append(shared)
+            if shared:
+                fields = {**fields, "system_prompt": None}
+        data = msgspec.msgpack.encode(fields)
         end = self.offsets[-1] + len(data)
         if self.file is None and (len(self._rows) >= MAX_RESIDENT_TASKS or end > self.max_bytes):
             # Batch small writes without reserving a full buffer per source.
@@ -115,6 +147,8 @@ class EvalTasks(Sequence[vf.Task]):
                 self.file.close()
                 self.file = None
             self._rows = dict(enumerate(selected))
+            if self._shared:
+                self._shared = bytearray(self._shared[row] for row in self.order)
             self.order = range(len(self._rows))
             self.offsets = array("Q", accumulate(map(len, selected), initial=0))
         elif (
@@ -149,6 +183,8 @@ class EvalTasks(Sequence[vf.Task]):
                     if len(data) != size:
                         raise OSError("Short read from eval task file")
                     self.file.write(data)
+            if self._shared:
+                self._shared[len(offsets) - 1] = self._shared[row]
             self.offsets[row] = len(offsets) - 1
             offsets.append(offsets[-1] + end - start)
             row = selected.find(1, row + 1)
@@ -157,6 +193,7 @@ class EvalTasks(Sequence[vf.Task]):
         for i, old in enumerate(self.order):
             self.order[i] = self.offsets[old]
         self.offsets = offsets
+        del self._shared[len(self.order) :]
 
     @property
     def scratch_bytes(self) -> int:
@@ -174,7 +211,10 @@ class EvalTasks(Sequence[vf.Task]):
     def __getitem__(self, index: int | slice) -> vf.Task | tuple[vf.Task, ...]:
         if isinstance(index, slice):
             return tuple(self[i] for i in range(len(self))[index])
-        data = self.data_cls.model_validate(msgspec.msgpack.decode(self._read(index)))
+        fields = msgspec.msgpack.decode(self._read(index))
+        if self._shared and self._shared[self.order[index]]:
+            fields["system_prompt"] = self._prompt
+        data = self.data_cls.model_validate(fields)
         return self.task_cls(data, self.config)
 
     def _stored_size(self, row: int) -> int:
@@ -192,8 +232,20 @@ class EvalTasks(Sequence[vf.Task]):
             raise OSError("Short read from eval task file")
         return data
 
+    def wire_size(self, index: int) -> int:
+        row = self.order[index]
+        size = self._stored_size(row)
+        if self._shared and self._shared[row]:
+            size += self._saved_bytes
+        return size
+
     def wire_data(self, index: int) -> msgspec.Raw:
-        return msgspec.Raw(self._read(index))
+        data = self._read(index)
+        if self._shared and self._shared[self.order[index]]:
+            fields = msgspec.msgpack.decode(data)
+            fields["system_prompt"] = self._prompt
+            data = msgspec.msgpack.encode(fields)
+        return msgspec.Raw(data)
 
     def close(self) -> None:
         if self.file is not None:
@@ -203,6 +255,8 @@ class EvalTasks(Sequence[vf.Task]):
         self.restored.clear()
         self.offsets = array("Q", [0])
         self.order = range(0)
+        self._prompt = None
+        self._shared.clear()
 
 
 def _saved_groups(landed: Sequence[vf.WireEpisode]) -> dict[str, list[vf.WireEpisode]]:
@@ -253,7 +307,7 @@ def load_eval_tasks(
         for index, task in enumerate(entries):
             if shuffle is None and restore(index, task):
                 # Keep the occurrence, but its data will never go to a worker.
-                tasks.offsets.append(tasks.offsets[-1])
+                tasks.skip()
             else:
                 tasks.append(task)
         tasks.finish(shuffle)
@@ -278,7 +332,7 @@ class TaskRef:
 
     @property
     def encoded_bytes(self) -> int:
-        return self.store._stored_size(self.store.order[self.index])
+        return self.store.wire_size(self.index)
 
     @cached_property
     def identity(self) -> tuple[str, str, str]:

@@ -364,6 +364,39 @@ def test_shuffled_slice_preserves_order_and_releases_unselected_rows(tmp_path, m
     assert len(clones) == (20 if eager else 80)
 
 
+@pytest.mark.parametrize("capacity", [2, 16])
+def test_shared_prompt_preserves_shuffled_rows_and_wire_sizes(monkeypatch, capacity):
+    prompt = "同じ指示🧭" * 1200
+
+    class Example(vf.Task[vf.TaskData]):
+        pass
+
+    class Problems(vf.Taskset[Example]):
+        def load(self):
+            for i in range(80):
+                system = (prompt, prompt, None, "override")[i % 4]
+                yield Example(vf.TaskData(prompt=str(i), system_prompt=system), self.config.task)
+
+    problems = Problems(vf.TasksetConfig(id="problems"))
+    select = vf.SelectConfig(shuffle=True, seed=27, skip=5, limit=12)
+    expected = list(problems.select(select))
+    monkeypatch.setattr(eval_tasks, "MAX_RESIDENT_TASKS", capacity)
+    monkeypatch.setattr(eval_tasks, "MIN_COMPACTION_BYTES", 1)
+    selected = eval_tasks.load_eval_tasks(problems, select, "problems")
+    try:
+        assert (selected.file is None) == (capacity >= len(expected))
+        assert len(selected.offsets) == len(expected) + 1
+        assert selected.offsets[-1] < len(prompt.encode())
+        for i, task in enumerate(expected):
+            packet = msgspec.msgpack.encode(task.data.model_dump(mode="json"))
+            assert bytes(selected.wire_data(i)) == packet
+            assert eval_tasks.TaskRef(selected, i).encoded_bytes == len(packet)
+            assert selected[i].data == task.data
+            assert selected[i].hash == task.hash
+    finally:
+        selected.close()
+
+
 @pytest.mark.parametrize("capacity", [1, 3])
 @pytest.mark.parametrize("shuffle", [False, True])
 def test_standalone_resume_omits_only_complete_occurrences(monkeypatch, capacity, shuffle):
