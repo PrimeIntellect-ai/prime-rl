@@ -383,7 +383,8 @@ class EnvWorker:
         async def send_delta(delta: dict) -> None:
             if not req.live and (delta := progress_delta(delta)) is None:
                 return
-            await self.frontend.send_multipart([client_id, request_id, b"delta", pack(delta)], copy=False)
+            frame = pack_buffer(delta) if req.live else pack(delta)
+            await self.frontend.send_multipart([client_id, request_id, b"delta", frame], copy=False)
 
         # The gate spans requests: it bounds this worker's episodes in flight. The
         # streamer ships each trace as it changes; the reply below carries only its head.
