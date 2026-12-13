@@ -539,6 +539,9 @@ class Dispatcher:
         gate (evals are version-pinned measurements); only train scheduling
         respects it. When ``PREFER_EVAL``'s source exhausts we flip back to
         ``PREFER_TRAIN`` so the eval tail drains alongside fresh train."""
+        # Very wide refills can otherwise hold thousands of completed requests until the last admission.
+        large_refill = self.train_envs is None and self.available_permits >= 512
+        interval = 16 if large_refill else 32
         admitted = 0
         while not self.stopped.is_set():
             if self.policy_update_pending:
@@ -572,9 +575,10 @@ class Dispatcher:
                     if not scheduled:
                         return
             admitted += 1
-            if self.train_envs is None and admitted % 32 == 0:
-                # Start the pending requests and give control updates a chance to run.
+            if self.train_envs is None and admitted % interval == 0:
                 await asyncio.sleep(0)
+                if large_refill and self._completed:
+                    return
 
     def switch_mode(self, new_mode: DispatcherMode, *, reason: str) -> None:
         if new_mode == self.mode:
