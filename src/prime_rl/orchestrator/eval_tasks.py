@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import accumulate
+from itertools import accumulate, islice
 from tempfile import TemporaryFile
 from typing import BinaryIO, overload
 
@@ -39,12 +39,23 @@ def _rows(
     view = taskset.select(select)
     if not view.bounded:
         raise ValueError(f"Eval env {name} has an infinite taskset — set select.limit to bound it")
-    if (
-        not select.shuffle
-        or type(taskset).__iter__ is not vf.Taskset.__iter__
-        or type(taskset).select is not vf.Taskset.select
-    ):
+    if type(taskset).__iter__ is not vf.Taskset.__iter__ or type(taskset).select is not vf.Taskset.select:
         return view, None
+    if not select.shuffle:
+        if (
+            not select.skip
+            or taskset.transform is not None
+            or not select.include.empty
+            or not select.exclude.empty
+            or type(taskset).skip is not vf.Taskset.skip
+            or type(taskset).take is not vf.Taskset.take
+        ):
+            return view, None
+        # Skip on the original stream before cloning tasks. Enumerate first
+        # so a resumed selection still sees the original indices.
+        rows = islice(islice(enumerate(view.load()), select.skip, None), select.limit)
+        override = {} if view.system_prompt is None else {"system_prompt": view.system_prompt}
+        return (task.with_data(idx=i, **override) for i, task in rows), None
 
     # Apply include/exclude before permuting the positions. The original view
     # above also validates the bounds for shuffling an infinite taskset.

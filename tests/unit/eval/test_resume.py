@@ -285,6 +285,34 @@ def test_take_landed_checks_source_order_and_shared_defaults(tmp_path, reorder) 
         resume.take_landed(tmp_path, current)
 
 
+def test_ordered_skip_avoids_cloning_the_prefix_and_stops_at_the_limit():
+    reads, clones = [], []
+
+    class Example(vf.Task[vf.TaskData]):
+        def with_data(self, **update):
+            clones.append(update["idx"])
+            return super().with_data(**update)
+
+    class Stream(vf.Taskset[Example]):
+        INFINITE = True
+
+        def load(self):
+            for i in range(10):
+                reads.append(i)
+                yield Example(vf.TaskData(prompt=str(i)), self.config.task)
+            raise AssertionError("read past the selected rows")
+
+    source = Stream(vf.TasksetConfig(id="stream"))
+    source.system_prompt = "Override"
+    selected = eval_tasks.load_eval_tasks(source, vf.SelectConfig(skip=8, limit=2), "stream")
+    try:
+        assert reads == list(range(10))
+        assert clones == [8, 9]
+        assert [(t.data.idx, t.data.system_prompt) for t in selected] == [(8, "Override"), (9, "Override")]
+    finally:
+        selected.close()
+
+
 @pytest.mark.parametrize("shuffle,skip,limit", [(False, 2, None), (True, 0, None), (True, 2, None), (True, 2, 2)])
 def test_large_selection_matches_verifiers_on_every_epoch(monkeypatch, shuffle, skip, limit):
     class Data(vf.TaskData):
