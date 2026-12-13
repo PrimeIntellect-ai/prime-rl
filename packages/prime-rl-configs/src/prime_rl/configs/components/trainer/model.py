@@ -276,6 +276,9 @@ class TrainerModelConfig(BaseModelConfig):
     fused_lm_head_token_chunk_size: int | Literal["disabled"] = 8192
     """Flattened token chunk size for the fused LM head. ``int >= 1`` sets the tokens per LM-head chunk explicitly; ``disabled`` uses the vanilla LM head. In SFT the fused head computes the summed cross-entropy and its gradients chunk by chunk, holding one chunk's full-vocab logits at a time."""
 
+    fused_lm_head_logits_cache_mib: int = Field(default=0, ge=0)
+    """MiB per rank and forward to retain FP32 projection tiles for the fused RL head's dense backward. Zero recomputes every tile. SFT and sparse backward ignore this budget."""
+
     @model_validator(mode="after")
     def validate_scratch_lora(self):
         if self.init.type == "scratch" and self.lora is not None:

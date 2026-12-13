@@ -138,6 +138,40 @@ def _baseline_logprobs_and_entropy(
     return logp, ent
 
 
+@pytest.mark.gpu
+@pytest.mark.tiny
+@pytest.mark.parametrize("budget,expected_tiles", [(0, 0), (3 * 8192 * 4 - 1, 0), (3 * 8192 * 4, 1), (4 * 8203 * 4, 4)])
+def test_dense_head_caches_whole_tiles_within_budget(budget, expected_tiles):
+    torch.manual_seed(7)
+    lm = FusedOutputLinear(8, 8203, chunk_size=3, softcap=3.0).cuda()
+    hidden = torch.randn(1, 4, 8, device="cuda", requires_grad=True)
+    labels = torch.tensor([[1, 8192, 3, 8202]], device="cuda")
+    temperature = torch.full_like(labels, 0.7, dtype=torch.float32)
+    support = _token_support([[1, 5], [8192], [], [11, 8202]], [True, False, False, True], device="cuda")
+
+    def loss():
+        out = lm(hidden, labels, temperature, support)
+        return out["logprobs"].sum() + out["support_logprobs"].sum()
+
+    inputs = (hidden, lm.weight)
+    expected = torch.autograd.grad(loss(), inputs)
+    lm.logits_cache_bytes = budget
+    tiles = []
+
+    def pack(tensor):
+        if tensor.ndim == 2 and tensor.shape[1] in (8192, 11):
+            tiles.append(tensor.nbytes)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        value = loss()
+    assert len(tiles) == expected_tiles
+    assert sum(tiles) <= budget
+    for retain in (True, False):
+        actual = torch.autograd.grad(value, inputs, retain_graph=retain)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_fused_lm_head_matches_full_logits_forward_and_backward_cpu():
     torch.manual_seed(0)
     b, s, h, v = 2, 4, 8, 37
@@ -476,9 +510,10 @@ def test_inject_prime_lm_head_fused():
         model = Qwen3ForCausalLM.from_config(config)
 
     # Wrap with FusedOutputLinear
-    inject_prime_lm_head(model, chunk_size=512)
+    inject_prime_lm_head(model, chunk_size=512, logits_cache_bytes=2**20)
 
     assert isinstance(model.lm_head, FusedOutputLinear), "lm_head should be FusedOutputLinear"
+    assert model.lm_head.logits_cache_bytes == 2**20
 
     # Test forward with labels and temperature
     batch_size, seq_len = 2, 64

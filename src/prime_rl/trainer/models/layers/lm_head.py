@@ -113,7 +113,7 @@ class _OutputLinear(torch.nn.Linear):
 
 
 class FusedOutputLinear(_OutputLinear):
-    """Chunked LM head that never materializes the full [N, V] logits.
+    """Chunked LM head with an optional memory budget for RL logits.
 
     With ``labels`` and no ``temperature`` it returns the summed cross-entropy over labels != IGNORE_INDEX
     as ``loss``, computing the gradients chunk by chunk in the forward pass (see ``_ChunkedCrossEntropySumFn``).
@@ -125,9 +125,18 @@ class FusedOutputLinear(_OutputLinear):
     With ``softcap`` the logits are capped to ``softcap * tanh(logits / softcap)`` before anything else.
     """
 
-    def __init__(self, in_features: int, out_features: int, chunk_size: int, softcap: float | None = None):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        chunk_size: int,
+        softcap: float | None = None,
+        *,
+        logits_cache_bytes: int = 0,
+    ):
         super().__init__(in_features, out_features, bias=False)
         self.chunk_size = chunk_size
+        self.logits_cache_bytes = logits_cache_bytes
         self.softcap = softcap
 
     def forward(
@@ -170,6 +179,7 @@ class FusedOutputLinear(_OutputLinear):
             replay,
             self.softcap,
             support is not None and support.sparse_backward,
+            self.logits_cache_bytes if torch.is_grad_enabled() else 0,
         )
         return PrimeLmOutput(
             logprobs=logprobs.reshape(b, s), entropy=entropy.reshape(b, s), support_logprobs=support_logprobs
@@ -355,6 +365,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         replay: torch.Tensor | None = None,  # [N] bool
         softcap: float | None = None,
         sparse_backward: bool = False,
+        logits_cache_bytes: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Returns per-token logprobs and entropy by chunking over flattened sequence tokens.
@@ -390,6 +401,8 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             label_logits = torch.empty((n,), device=device, dtype=torch.float32)
             entry_logits = torch.empty(support_ids.shape, device=device, dtype=torch.float32)
 
+        cached_logits = []
+        remaining = 0 if sparse_backward else logits_cache_bytes
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
             hidden_chunk = hidden[start:end]
@@ -411,6 +424,13 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
                 weight_chunk = weight[vocab_start:vocab_end]
                 scaled_logits = fp32_output_mm(hidden_chunk, weight_chunk).to(torch.float32)
+                # Save a prefix of whole tiles. Backward visits them in the same order.
+                if remaining:
+                    if scaled_logits.nbytes <= remaining:
+                        cached_logits.append(scaled_logits)
+                        remaining -= scaled_logits.nbytes
+                    else:
+                        remaining = 0
                 if softcap is not None:
                     scaled_logits = softcap * torch.tanh(scaled_logits / softcap)
                 scaled_logits = scaled_logits * inv_t_chunk
@@ -444,7 +464,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         ctx.set_materialize_grads(
             False
         )  # Without materialized grads unused outputs get grad None instead of zeros and backward can reject them without a sync
-        ctx.save_for_backward(hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay)
+        ctx.save_for_backward(
+            hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay, *cached_logits
+        )
         if sparse_backward:
             ctx.sparse_logits = (label_logits, entry_logits)
         ctx.sparse_backward = sparse_backward
@@ -462,7 +484,10 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         assert grad_entropy is None, "Backward through entropy is not implemented in FusedOutputLinear"
         assert grad_logprobs is not None or grad_support is not None, "FusedOutputLinear requires a logprob gradient"
 
-        hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay = ctx.saved_tensors
+        hidden, weight, labels, inv_temperature, logz, support_ids, support_rows, replay, *cached_logits = (
+            ctx.saved_tensors
+        )
+        cached = iter(cached_logits)
         offsets: torch.Tensor | None = ctx.offsets
         chunk_size: int = ctx.chunk_size
         softcap: float | None = ctx.softcap
@@ -483,7 +508,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 softcap,
                 ctx.needs_input_grad[:2],
             )
-            return grad_hidden, grad_weight, None, None, None, None, None, None, None, None, None
+            return grad_hidden, grad_weight, *([None] * (len(ctx.needs_input_grad) - 2))
 
         n, _ = hidden.shape
         device = hidden.device
@@ -516,7 +541,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             for vocab_start in range(0, vocab, vocab_chunk_size):
                 vocab_end = min(vocab_start + vocab_chunk_size, vocab)
                 weight_chunk = weight[vocab_start:vocab_end]
-                scaled_logits = fp32_output_mm(hidden_chunk, weight_chunk).to(torch.float32)
+                scaled_logits = next(cached, None)
+                if scaled_logits is None:
+                    scaled_logits = fp32_output_mm(hidden_chunk, weight_chunk).to(torch.float32)
                 if softcap is not None:
                     tanh_logits = torch.tanh(scaled_logits / softcap)
                     scaled_logits = softcap * tanh_logits
@@ -560,7 +587,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 if needs_weight:
                     grad_weight[vocab_start:vocab_end].add_(grad_logits.to(weight.dtype).t() @ hidden_chunk)
 
-        return grad_hidden, grad_weight, None, None, None, None, None, None, None, None, None
+        return grad_hidden, grad_weight, *([None] * (len(ctx.needs_input_grad) - 2))
 
 
 # The GPUs the kernel was tested on: H100
@@ -686,6 +713,7 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
 def inject_prime_lm_head(
     model: nn.Module,
     chunk_size: int | None = None,
+    logits_cache_bytes: int = 0,
 ) -> None:
     """
     Inject a PrimeRL LM head into a model.
@@ -697,6 +725,7 @@ def inject_prime_lm_head(
         model: The model to wrap.
         chunk_size: When set to an int, uses FusedOutputLinear with sequence-token chunked
             loss/logprob/entropy computation.
+        logits_cache_bytes: Maximum bytes of projection tiles to retain for dense RL backward.
     """
     # Guards so we have nicer error messages when a non-standard model is used
     assert hasattr(model, "model"), f"model doesnt have backbone in model.model:\n{model}"
@@ -719,6 +748,7 @@ def inject_prime_lm_head(
             out_features=old_lm_head.out_features,
             chunk_size=chunk_size,
             softcap=softcap,
+            logits_cache_bytes=logits_cache_bytes,
         )
     else:
         logger.info("Injecting vanilla LM head")
