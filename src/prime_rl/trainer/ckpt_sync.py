@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 
 import obstore
@@ -59,6 +60,7 @@ PROGRESS_MAX_AGE_SECONDS = 60.0
 TRANSFER_PART_BYTES = 64 << 20
 UPLOAD_PARTS_PER_FILE = 32
 UPLOAD_FILES_IN_FLIGHT = 4
+UPLOAD_FAILED_FILE = ".upload_failed"
 DOWNLOAD_PARTS_IN_FLIGHT = 256
 # Other nodes' uploads are only visible in the remote, so node 0 lists the step until they are in
 UPLOADS_POLL_SECONDS = 1
@@ -241,6 +243,8 @@ class CheckpointSync:
         extra_files = [*model_files, *path.glob("mapping.json")]
         world_weight_files, world_other_files = _split_rank_files(path, self.world)
         metadata_file = path / METADATA_FILE
+        failure = path / UPLOAD_FAILED_FILE
+        failure.unlink(missing_ok=True)
         rank_files = [*weight_files, *other_files]
         world_files = [*world_weight_files, *world_other_files]
         total_bytes = _upload_total_bytes(rank_files, world_files, extra_files, metadata_file, self.num_nodes)
@@ -289,6 +293,7 @@ class CheckpointSync:
             if wrote_uploading:
                 _delete_best_effort(self.remote, [uploading_key])
                 self.active_uploading_key = None
+            _record_upload_failure(failure)
             raise
         finally:
             self.active_uploading_key = None
@@ -417,7 +422,7 @@ def main() -> None:
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     setup_logger(tag="ckpt-sync")
     sync = CheckpointSync(
-        remote=from_url(args.remote_dir),
+        remote=_checkpoint_store(args.remote_dir),
         ckpt_dir=args.ckpt_dir,
         node_rank=args.node_rank,
         num_nodes=args.num_nodes,
@@ -444,6 +449,22 @@ def main() -> None:
         answer = command_to_handler[command](int(payload))
         if answer is not None:
             print(answer, file=answers, flush=True)
+
+
+def _checkpoint_store(url: str) -> ObjectStore:
+    # Allow slow multipart requests to finish while keeping retries within the signed request lifetime.
+    return from_url(
+        url,
+        client_options={"timeout": "60s"},
+        retry_config={"retry_timeout": timedelta(minutes=4)},
+    )
+
+
+def _record_upload_failure(path: Path) -> None:
+    try:
+        path.touch()
+    except OSError as error:
+        get_logger().warning(f"Could not record checkpoint upload failure at {path}: {error}")
 
 
 def _world_files_bytes(rank_files: list[Path], world_files: list[Path], num_nodes: int) -> int:

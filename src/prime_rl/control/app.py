@@ -18,7 +18,7 @@ from prime_rl.control.types import (
     StepActionRequest,
     TransferProgress,
 )
-from prime_rl.trainer.ckpt_sync import get_remote_steps, read_sync_progress
+from prime_rl.trainer.ckpt_sync import UPLOAD_FAILED_FILE, get_remote_steps, read_sync_progress
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
 
 
@@ -120,6 +120,9 @@ def _remote_checkpoint_status(
         )
     if is_committed:
         return CheckpointStatus(step=step, complete=True, phase="ready", storage_url=url)
-    if (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists():
+    trainer = get_step_path(ckpt_dir, step) / "trainer"
+    if (trainer / UPLOAD_FAILED_FILE).exists():
+        return CheckpointStatus(step=step, complete=False, phase="failed")
+    if (trainer / ".metadata").exists():
         return CheckpointStatus(step=step, complete=False, phase="uploading")
     return CheckpointStatus(step=step, complete=False, phase="saving")

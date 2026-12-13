@@ -1,15 +1,20 @@
 import pickle
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import obstore
 import pytest
+from fastapi.testclient import TestClient
 from obstore.store import LocalStore
 from torch.distributed.checkpoint.filesystem import _StorageInfo
 from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
 
-from prime_rl.trainer.ckpt_sync import CheckpointSync, get_remote_steps
+from prime_rl.control.app import create_app
+from prime_rl.control.controller import Controller
+from prime_rl.trainer.ckpt_sync import UPLOAD_FAILED_FILE, CheckpointSync, _checkpoint_store, get_remote_steps
 from prime_rl.utils.pathing import get_step_path
 
 # Two ranks' DCP shards and dataloader states, and the mapping. DCP writes .metadata last
@@ -51,6 +56,34 @@ def write_step(ckpt_dir: Path, step: int) -> None:
         file = get_step_path(ckpt_dir, step) / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
+
+
+def test_checkpoint_store_allows_slow_parts_with_bounded_retries() -> None:
+    store = _checkpoint_store("s3://bucket/run")
+
+    assert (store.client_options["timeout"], store.retry_config["retry_timeout"]) == ("60s", timedelta(minutes=4))
+
+
+def test_failed_upload_reports_failure_until_retry(
+    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "run"
+    write_step(local, 120)
+    sync = make_sync(remote, local)
+    client = TestClient(create_app(Controller(requires_step=False), local, remote=remote))
+    failure = get_step_path(local, 120) / "trainer" / UPLOAD_FAILED_FILE
+
+    with monkeypatch.context() as patch:
+        patch.setattr(obstore, "put_async", AsyncMock(side_effect=TimeoutError("part timed out")))
+        with pytest.raises(TimeoutError, match="part timed out"):
+            sync.upload(120)
+    failed = client.get("/v1/checkpoints").json()["checkpoints"]
+    sync.upload(120)
+    retried = client.get("/v1/checkpoints").json()["checkpoints"]
+
+    assert failed == [{"step": 120, "phase": "failed", "complete": False, "storage_url": None, "transfer": None}]
+    assert retried == [{"step": 120, "phase": "ready", "complete": True, "storage_url": None, "transfer": None}]
+    assert not failure.exists()
 
 
 def test_pull_on_every_node_then_commit_restores_the_step(tmp_path: Path, remote: LocalStore) -> None:
