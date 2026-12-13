@@ -52,6 +52,8 @@ from prime_rl.utils.pathing import get_config_dir
 
 # How often ``run_epoch`` re-checks for a superseding checkpoint while it waits for episodes.
 POLL_INTERVAL_S = 2.0
+# During steady arrivals the trainer can be waiting for the next weight handshake.
+ACTIVE_POLL_INTERVAL_S = 0.025
 
 
 RESULT_BATCH_SIZE = 32
@@ -231,7 +233,13 @@ class EvalRunner:
         get_logger().info(
             f"Starting evals in {', '.join(fired)} at step {step} ({total_rollouts} total rollouts{restored_part})"
         )
-        self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
+        # Check the first broadcast before admitting any work. Directory listings
+        # and publication markers can be on a remote filesystem.
+        loop = asyncio.get_running_loop()
+        newer_step = await asyncio.to_thread(superseding_step) if superseding_step is not None else None
+        last_check = loop.time()
+        if newer_step is None:
+            self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
         if isinstance(restored, list):
@@ -244,14 +252,18 @@ class EvalRunner:
                 await self.land(restored_head(episode), pending)
         del restored
         cancellation_task: asyncio.Task[int] | None = None
-        newer_step: int | None = None
 
         while pending:
-            if (
-                cancellation_task is None
-                and superseding_step is not None
-                and (newer_step := superseding_step()) is not None
+            # Check sooner if results keep arriving, but avoid a directory scan per batch.
+            if superseding_step is not None and loop.time() >= last_check + min(
+                ACTIVE_POLL_INTERVAL_S, POLL_INTERVAL_S
             ):
+                if newer_step is None:
+                    newer_step = await asyncio.to_thread(superseding_step)
+                elif cancellation_task is not None and cancellation_task.done():
+                    cancellation_task.result()
+                last_check = loop.time()
+            if newer_step is not None and cancellation_task is None:
                 get_logger().warning(
                     f"Checkpoint {newer_step} is ready - cancelling unfinished eval episodes for step {step}"
                 )
@@ -261,12 +273,11 @@ class EvalRunner:
 
             try:
                 if superseding_step is not None:
-                    item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=POLL_INTERVAL_S)
+                    async with asyncio.timeout_at(last_check + POLL_INTERVAL_S):
+                        item = await self.dispatcher.out_q.get()
                 else:
                     item = await self.dispatcher.out_q.get()
-            except asyncio.TimeoutError:
-                if cancellation_task is not None and cancellation_task.done():
-                    cancellation_task.result()
+            except TimeoutError:
                 continue
 
             batch = drain_ready(item, self.dispatcher.out_q)
@@ -277,6 +288,9 @@ class EvalRunner:
             await self.land_ready(batch, step, pending)
             del batch, item
 
+        if superseding_step is not None:
+            # The next trigger can precede the new weights and the first check.
+            self.dispatcher.switch_mode(DispatcherMode.PREFER_TRAIN, reason="the eval step finished")
         if cancellation_task is not None:
             cancelled = await cancellation_task
             get_logger().warning(
