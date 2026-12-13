@@ -36,6 +36,7 @@ from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.utils import trim_process_memory
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
@@ -430,3 +431,10 @@ class EvalEnvs(Envs[EvalEnv]):
             files = replica_address_files(config_dir, "eval", name, replicas)
             env = EvalEnv(config, addresses[("eval", name)], files)
             self._envs[env.name] = env
+
+    async def start(self) -> None:
+        await super().start()
+        if self:
+            # The loader threads have released any unselected rows. Give
+            # their unused heap pages back before the first rollout.
+            await asyncio.to_thread(trim_process_memory)
