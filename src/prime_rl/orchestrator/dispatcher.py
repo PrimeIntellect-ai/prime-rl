@@ -1016,42 +1016,49 @@ class Dispatcher:
         # Include admissions already waiting on the rate limiter in the snapshot.
         async with self.scheduling_lock:
             pass
-        train_tasks: list[asyncio.Task] = []
+        return await self._cancel_groups("train", reason="shutdown")
+
+    async def _cancel_groups(
+        self, kind: WorkKind, *, reason: CancelReason, step: int | None = None
+    ) -> list[GroupCancellation]:
+        """Claim a whole cohort in one sweep before awaiting its cancellations together."""
+        claimed: list[asyncio.Task] = []
         cancelled_by_group: dict[uuid.UUID, GroupCancellation] = {}
         for gid, group in list(self.groups.items()):
-            if group.kind != "train":
+            if group.kind != kind or (step is not None and group.step != step):
                 continue
             self.groups.pop(gid)
             cancelled_by_group[gid] = GroupCancellation(
-                kind="train",
+                kind=kind,
                 env_name=group.env_name,
                 group_id=str(gid),
                 step=group.step,
                 count=group.episodes_to_schedule,
-                reason="shutdown",
+                reason=reason,
             )
-            self.metrics.record_cancellation(kind="train", env_name=group.env_name, n=group.episodes_to_schedule)
         for task, meta in list(self.inflight.items()):
-            if meta.kind != "train":
+            if meta.kind != kind or (step is not None and meta.step != step):
                 continue
             self.inflight.pop(task, None)
             self.release()
             self.retire(meta)
-            self.metrics.record_cancellation(kind="train", env_name=meta.env_name)
-            train_tasks.append(task)
+            claimed.append(task)
             if meta.group_id not in cancelled_by_group:
                 cancelled_by_group[meta.group_id] = GroupCancellation(
-                    kind="train",
+                    kind=kind,
                     env_name=meta.env_name,
                     group_id=str(meta.group_id),
                     step=meta.step,
                     count=0,
-                    reason="shutdown",
+                    reason=reason,
                 )
             cancelled_by_group[meta.group_id].count += 1
-        if train_tasks:
-            await self._cancel_claimed(train_tasks)
-        return [cancellation for cancellation in cancelled_by_group.values() if cancellation.count]
+        cancellations = [c for c in cancelled_by_group.values() if c.count]
+        for cancellation in cancellations:
+            self.metrics.record_cancellation(kind=kind, env_name=cancellation.env_name, n=cancellation.count)
+        if claimed:
+            await self._cancel_claimed(claimed)
+        return cancellations
 
     async def cancel_eval_step(self, step: int) -> int:
         """Cancel queued and active eval groups for a superseded checkpoint.
@@ -1065,11 +1072,11 @@ class Dispatcher:
         self.policy_update_pending = True
         async with self.scheduling_lock:
             queued = self.eval_source.cancel_step(step)
-            group_ids = [gid for gid, group in self.groups.items() if group.kind == "eval" and group.step == step]
 
         cancelled = 0
-        for group_id in group_ids:
-            cancelled += await self.drop_group(group_id, reason="superseded")
+        for cancellation in await self._cancel_groups("eval", reason="superseded", step=step):
+            cancelled += cancellation.count
+            await self.emit(cancellation)
 
         for request in queued:
             count = (
