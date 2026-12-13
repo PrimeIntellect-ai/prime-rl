@@ -64,7 +64,12 @@ class DifficultyPoolSampler(TaskSampler):
             pool = self.task_pool(key)
             weights.append(self.unseen_weight if pool is None else self.pools[pool].weight)
         if not any(weights):
-            raise RuntimeError("DifficultyPoolSampler has no tasks in a pool with positive weight")
+            occupancy = Counter(self.task_pool(key) for key in self.keys)
+            unseen = occupancy.pop(None, 0)
+            raise RuntimeError(
+                "DifficultyPoolSampler has no tasks in a pool with positive weight "
+                f"(tasks by pool={dict(occupancy)}, unseen={unseen}). Check pool weights and unseen_weight."
+            )
         return self.rng.choices(self.tasks, weights=weights, k=1)[0]
 
     def find_task(self, key: str) -> vf.Task | None:
