@@ -235,6 +235,9 @@ class PrimeMonitor(Monitor):
                 run.log_episodes([RecordUpload(ep, rec, run_id=run.id, run_type=run._spec.kind) for ep, rec in batch])
 
     async def finalize(self, paused: bool = False) -> None:
+        if self.run is None and self._finishes:
+            await asyncio.gather(*self._finishes.values())
+            self._finishes.clear()
         # An epoch the run did not finish leaves its evaluation open: close it as cancelled.
         for (env_name, step), run in self.runs.items():
             if run is None or run.finished:
@@ -256,6 +259,8 @@ class PrimeMonitor(Monitor):
         await asyncio.to_thread(self.run.finish)
 
     async def _init_evaluations(self, config: EvalConfig) -> None:
+        self._finishes: dict[tuple[str, int], asyncio.Task] = {}
+        self._finish_slots = asyncio.Semaphore(4)
         self.model: str = config.model
         self.sources = {source.resolved_name: source for source in config.source}
         self.run_id = os.getenv("PRL_RUN_ID")
@@ -359,8 +364,17 @@ class PrimeMonitor(Monitor):
         run = await self.run_for(env_name, step)
         if run is None:
             return
+        if len(self.sources) == 1:
+            await self._finish(run, env_name, step, summary)
+        elif (env_name, step) not in self._finishes:
+            # Let other sources keep delivering records while this run drains
+            # its uploads. Only the summary and the run handle are needed.
+            self._finishes[env_name, step] = asyncio.create_task(self._finish(run, env_name, step, summary))
+
+    async def _finish(self, run: pr.Run, env_name: str, step: int, summary: dict[str, Any]) -> None:
         try:
-            await asyncio.to_thread(run.finish, summary)
+            async with self._finish_slots:
+                await asyncio.to_thread(run.finish, summary)
         except Exception as e:
             self.logger.warning(f"Failed to finish the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
             return
