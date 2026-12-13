@@ -53,21 +53,53 @@ def _register_parsers() -> None:
     ToolParserManager.register_module(["inkling2"], module=Inkling2ToolParser)
 
 
+_ORIG_HF_CONFIG_OVERRIDE = None
+
+
+def _inkling2_hf_config_override(hf_config, *args, **kwargs):
+    if getattr(hf_config, "model_type", None) in ("inkling2", "inkling2_loop"):
+        from .configs import Inkling2DSparkConfig
+
+        return Inkling2DSparkConfig.from_target(hf_config)
+    assert _ORIG_HF_CONFIG_OVERRIDE is not None
+    return _ORIG_HF_CONFIG_OVERRIDE(hf_config, *args, **kwargs)
+
+
+def _patch_speculative_dspark() -> None:
+    """Wire Inkling2DSparkConfig into vLLM's SpeculativeConfig for `--speculative-config '{"method":"dspark"}'`."""
+    global _ORIG_HF_CONFIG_OVERRIDE
+    from vllm.config.speculative import SpeculativeConfig
+
+    if SpeculativeConfig.hf_config_override is _inkling2_hf_config_override:
+        return
+    _ORIG_HF_CONFIG_OVERRIDE = SpeculativeConfig.hf_config_override
+    SpeculativeConfig.hf_config_override = staticmethod(_inkling2_hf_config_override)
+
+
 def register() -> None:
     _patch_deep_gemm_situ()
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry
 
-    from .configs import Inkling2LoopMMConfig, Inkling2MMConfig, Inkling2ModelConfig
+    from .configs import (
+        Inkling2DSparkConfig,
+        Inkling2LoopMMConfig,
+        Inkling2MMConfig,
+        Inkling2ModelConfig,
+    )
+    from .dspark import Inkling2DSparkModel
     from .model import Inkling2ForCausalLM
 
     for model_type, config_cls in (
         ("inkling2", Inkling2MMConfig),
         ("inkling2_loop", Inkling2LoopMMConfig),
         ("inkling2_model", Inkling2ModelConfig),
+        ("inkling2_dspark", Inkling2DSparkConfig),
     ):
         AutoConfig.register(model_type, config_cls, exist_ok=True)
     # One class serves both: it builds the looped model from the config's loop_config.
     ModelRegistry.register_model(ARCHITECTURE, Inkling2ForCausalLM)
     ModelRegistry.register_model(LOOP_ARCHITECTURE, Inkling2ForCausalLM)
+    ModelRegistry.register_model("Inkling2DSparkModel", Inkling2DSparkModel)
+    _patch_speculative_dspark()
