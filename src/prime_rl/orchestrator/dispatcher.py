@@ -472,13 +472,14 @@ class Dispatcher:
         if not self.live_events:
             return
         events, self.live_events = self.live_events, []
-        count, self._live_deltas = self._live_deltas, 0
+        self._live_deltas = 0
+        # Cancelling the publisher cannot stop an active file writer thread.
+        # Join its write before stop() flushes any later cleanup events.
+        write = asyncio.create_task(monitors.log_live(events))
         try:
-            await monitors.log_live(events)
+            await asyncio.shield(write)
         except asyncio.CancelledError:
-            # stop() cancels the publisher mid-write and flushes once more: nothing is lost
-            self.live_events = events + self.live_events
-            self._live_deltas += count
+            await write
             raise
 
     async def publish_live(self) -> None:

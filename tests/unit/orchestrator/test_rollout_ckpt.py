@@ -361,6 +361,35 @@ def test_live_overflow_preserves_discards_and_order(monkeypatch):
     assert d.live_events == [discard, {"delta": {"trace": "3"}}, {"done": "3"}, {"delta": {"trace": "4"}}]
 
 
+def test_shutdown_waits_for_the_active_live_write_without_replaying_it(monkeypatch):
+    async def run():
+        d = dispatcher(FakeEnv())
+        d._live_deltas = 0
+        d.live_events = [{"done": "first"}]
+        started, release = asyncio.Event(), asyncio.Event()
+        writes = []
+
+        async def write(events):
+            started.set()
+            await release.wait()
+            writes.append(events)
+
+        monkeypatch.setattr("prime_rl.monitors.log_live", write)
+        flush = asyncio.create_task(d.flush_live())
+        await started.wait()
+        d.live_events.append({"done": "last"})
+        flush.cancel()
+        await asyncio.sleep(0)
+        assert not flush.done()
+        release.set()
+        await asyncio.gather(flush, return_exceptions=True)
+        assert flush.cancelled()
+        await d.flush_live()
+        assert writes == [[{"done": "first"}], [{"done": "last"}]]
+
+    asyncio.run(run())
+
+
 def group(*, to_schedule: int, emitted: int = 0, kind="train") -> GroupState:
     return GroupState(
         kind=kind,
