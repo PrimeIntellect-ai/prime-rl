@@ -107,6 +107,10 @@ class EvalSource(Reconfigurable):
         self.queue = deque(request for request in self.queue if request.step != step)
         return cancelled
 
+    def queued_sources(self) -> set[str]:
+        """Sources with rollouts still owed by unopened tasks."""
+        return {request.env_name for request in self.queue if request.rollouts}
+
     def __bool__(self) -> bool:
         return bool(self.queue)
 

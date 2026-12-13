@@ -68,6 +68,9 @@ class EvalRunner:
     def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path) -> None:
         self.config = config
         self.run_dir = run_dir
+        self.defer_workers = (
+            isinstance(config, EvalConfig) and config.resume is not None and config.resume.defer_workers
+        )
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
 
         self.eval_triggered_at: dict[tuple[str, int], float] = {}
@@ -107,6 +110,9 @@ class EvalRunner:
         self.eval_envs = EvalEnvs(
             config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
         )
+        if self.defer_workers:
+            for env in self.eval_envs:
+                env.defer_worker = True
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 

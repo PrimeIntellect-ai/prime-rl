@@ -18,6 +18,9 @@ from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 class EvalResumeConfig(BaseConfig):
     """Resume an interrupted eval run."""
 
+    defer_workers: bool = False
+    """Load and match tasks before starting workers. Skip pools for sources with no missing rollouts."""
+
     skip_checks: bool = False
     """Reuse saved episodes even when resolved configs differ or snapshots are missing."""
 
