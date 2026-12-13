@@ -220,6 +220,8 @@ class Dispatcher:
         self.max_inflight = initial_max_inflight
         self.current_inflight = 0
         self._scheduled_bytes = 0
+        self._pending_hashes: deque[uuid.UUID] = deque()
+        self._reply_ready = False
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
@@ -524,6 +526,20 @@ class Dispatcher:
         if self.on_resume is not None:
             self.on_resume()
 
+    def _postpone_hashes(self, _: asyncio.Task) -> None:
+        self._reply_ready = True
+
+    async def _prepare_hashes(self) -> None:
+        # Let sends run first. A reply always takes priority over the next hash.
+        self._reply_ready = any(task.done() for task in self.inflight)
+        while self._pending_hashes:
+            await asyncio.sleep(0)
+            if self._reply_ready or self.stopped.is_set() or self.available_permits > 0:
+                return
+            group = self.groups.get(self._pending_hashes.popleft())
+            if group is not None and not group.emitted and isinstance(group.task, TaskRef):
+                _ = group.task.identity
+
     async def fill_inflight(self) -> None:
         """Schedule new rollouts up to ``max_inflight``, honoring
         ``self.mode``. Eval scheduling ignores the orchestrator's dispatch
@@ -538,6 +554,8 @@ class Dispatcher:
                 await asyncio.sleep(0)
                 continue
             if self.available_permits <= 0 or self.admission_budget() <= 0:
+                if self._pending_hashes and self.available_permits <= 0:
+                    await self._prepare_hashes()
                 return
 
             async with self.scheduling_lock:
@@ -667,7 +685,11 @@ class Dispatcher:
         live_traces = monitors.wants_live(group.kind, str(group_id))
         group.episodes_to_schedule -= 1
         if self.train_envs is None and isinstance(group.task, TaskRef):
-            self._scheduled_bytes += group.task.encoded_bytes
+            size = group.task.encoded_bytes
+            self._scheduled_bytes += size
+            if size >= 64 << 10 and group.episodes_to_schedule == group.target_episodes - 1:
+                if len(self._pending_hashes) < self.max_inflight:
+                    self._pending_hashes.append(group_id)
         await self.acquire()
         self.admissions_in_window += 1
         # Taken only now that the permit is held: until then a checkpoint still saves it.
@@ -751,6 +773,9 @@ class Dispatcher:
 
         task = asyncio.create_task(run_episode())
         self.inflight[task] = meta
+        # Small requests can finish while we're preparing larger ones from later in the wave.
+        if self.train_envs is None and isinstance(group.task, TaskRef):
+            task.add_done_callback(self._postpone_hashes)
         return True
 
     def _live_policy(self, kind: WorkKind, env_name: str) -> bool:

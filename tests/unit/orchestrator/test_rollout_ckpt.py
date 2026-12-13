@@ -336,6 +336,7 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.rate_limiter = None
     d.current_inflight = 0
     d._scheduled_bytes = 0
+    d._pending_hashes = deque()
     d.admissions_in_window = 0
     d.inflight = {}
     d.groups = {}
