@@ -352,6 +352,24 @@ def test_difficulty_pool_sampler_drops_rewards_of_removed_tasks() -> None:
     assert restored.metrics()["sampler/pool/unseen"] == 1.0
 
 
+def test_difficulty_pool_exhaustion_reports_occupied_pools_and_unseen_tasks() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    config = DifficultyPoolSamplerConfig(
+        unseen_weight=0.0,
+        pools={
+            "active": DifficultyPoolConfig(threshold=0.5, weight=1.0),
+            "retired": DifficultyPoolConfig(threshold=1.0, weight=0.0),
+        },
+    )
+    sampler = DifficultyPoolSampler(config, tasks)
+    sampler.observe(make_rollout(tasks[0], reward=1.0))
+
+    with pytest.raises(RuntimeError, match="no tasks in a pool with positive weight") as exc:
+        next(sampler)
+    assert "'retired': 1" in str(exc.value)
+    assert "unseen=2" in str(exc.value)
+
+
 def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
     class CountingTask(vf.Task):
         key_reads = 0
