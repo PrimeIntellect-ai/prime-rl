@@ -809,11 +809,13 @@ class Dispatcher:
     async def _cancel_claimed(self, tasks: list[asyncio.Task]) -> None:
         """Cancel claimed episode tasks. A task that had already returned its episode
         before the claim is never emitted, so its arrays are deleted here."""
-        await safe_cancel_all(tasks)
-        # Release only successfully returned episodes, including tasks that caught cancellation.
-        self._release_episodes(
-            task.result() for task in tasks if task.done() and not task.cancelled() and task.exception() is None
-        )
+        try:
+            await safe_cancel_all(tasks)
+        finally:
+            # A second cancellation can interrupt this wait after ownership has transferred.
+            self._release_episodes(
+                task.result() for task in tasks if task.done() and not task.cancelled() and task.exception() is None
+            )
 
     async def acquire(self) -> None:
         """Reserve one permit + rate-limit it. Caller must precheck

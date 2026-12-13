@@ -115,6 +115,33 @@ def test_dispatcher_deletes_the_arrays_of_returned_episodes_it_drops():
     asyncio.run(run())
 
 
+def test_interrupted_drop_releases_the_already_returned_episode():
+    async def run():
+        hook = PayloadHook()
+        dispatcher = Dispatcher.__new__(Dispatcher)
+        cleaning = asyncio.Event()
+
+        async def delayed():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.Event().wait()
+
+        active = asyncio.create_task(delayed())
+        returned = asyncio.create_task(asyncio.sleep(0, result=episode([kept(hook)], keep=False)))
+        await returned
+        drop = asyncio.create_task(dispatcher._cancel_claimed([active, returned]))
+        await asyncio.wait_for(cleaning.wait(), timeout=5)
+        drop.cancel()
+        await asyncio.gather(drop, return_exceptions=True)
+        assert drop.cancelled() and active.cancelled()
+        wait_for_deletes()
+        assert not hook.server.blobs
+
+    asyncio.run(run())
+
+
 def test_dispatcher_skips_claimed_tasks_still_pending(monkeypatch):
     """Only tasks with a result can own completed payloads."""
 
