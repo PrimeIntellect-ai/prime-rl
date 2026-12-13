@@ -10,9 +10,8 @@ from torch.distributed import ProcessGroup
 
 from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import (
     MX_BLOCK,
-    cast_weight_along_rows,
+    cast_mx_weight,
     mx_cast,
-    mx_weight_sf,
     pack_ue8m0_k_major,
 )
 from prime_rl.trainer.models.layers.activations import Activation, ClampedSilu, Silu
@@ -259,29 +258,9 @@ class MegaMoeMXFP8ExpertWeights:
     def build(
         cls, gate_up_proj: torch.Tensor, down_proj: torch.Tensor, for_backward: bool
     ) -> MegaMoeMXFP8ExpertWeights:
-        from deep_gemm.mega import _interleave_weights
-
-        num_experts, two_i, hidden = gate_up_proj.shape
-        inter = two_i // 2
-        l1_bf16 = _interleave_weights(gate_up_proj.contiguous())
-        l1_fp8, l1_sf = mx_cast(l1_bf16.view(num_experts * two_i, hidden), along_rows=False)
-        l1 = (
-            l1_fp8.view(num_experts, two_i, hidden),
-            mx_weight_sf(l1_sf.view(num_experts, two_i, -1), two_i, hidden),
-        )
-        if not for_backward:
-            down = down_proj.contiguous()
-            l2_fp8, l2_sf = mx_cast(down.view(num_experts * hidden, inter), along_rows=False)
-            l2 = (
-                l2_fp8.view(num_experts, hidden, inter),
-                mx_weight_sf(l2_sf.view(num_experts, hidden, -1), hidden, inter),
-            )
-            return cls(l1=l1, l2=l2, l1_t=None, l2_t=None)
-        l1_t_fp8, l1_t_sf = cast_weight_along_rows(l1_bf16)
-        l1_t = (l1_t_fp8, mx_weight_sf(l1_t_sf, hidden, two_i))
-        l2_t_fp8, l2_t_sf = cast_weight_along_rows(down_proj.contiguous())
-        l2_t = (l2_t_fp8, mx_weight_sf(l2_t_sf, inter, hidden))
-        return cls(l1=l1, l2=None, l1_t=l1_t, l2_t=l2_t)
+        l1, l1_t = cast_mx_weight(gate_up_proj, gate_up=True, for_backward=for_backward)
+        l2, l2_t = cast_mx_weight(down_proj, gate_up=False, for_backward=for_backward)
+        return cls(l1=l1, l2=l2, l1_t=l1_t, l2_t=l2_t)
 
 
 def mega_moe_forward_mxfp8(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
