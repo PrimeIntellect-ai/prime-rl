@@ -73,14 +73,14 @@ class ArchivedEpisode:
 SavedEpisode = vf.WireEpisode | ArchivedEpisode
 
 
-def restored_episodes(episodes: list[vf.Episode | ArchivedEpisode]) -> Iterator[vf.Episode]:
-    """Consume the saved entries in plan order. Reading a window in offset order
+def restored_episodes(episodes: list[vf.Episode | ArchivedEpisode]) -> Iterator[tuple[vf.Episode, int | None]]:
+    """Yield saved episodes and their uncompressed JSON sizes in plan order. Reading a window in offset order
     keeps shuffled completions from decompressing the same frame once per row."""
     episodes.reverse()
     while episodes:
         entry = episodes.pop()
         if not isinstance(entry, ArchivedEpisode):
-            yield entry
+            yield entry, None
             continue
         pending = [entry]
         remaining = READ_AHEAD_BYTES - entry.location.size
@@ -117,7 +117,7 @@ def restored_episodes(episodes: list[vf.Episode | ArchivedEpisode]) -> Iterator[
             if (episode.env.id, episode.env.name) != (entry.env.id, entry.env.name):
                 raise ValueError(f"Saved source changed at {entry.location}")
             episode.group = entry.group
-            yield episode
+            yield episode, entry.location.size
             del episode
 
 
