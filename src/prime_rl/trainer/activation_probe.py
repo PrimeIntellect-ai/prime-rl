@@ -57,6 +57,12 @@ def score_probe(name: str, probe: nn.Module, inputs: list[tuple]) -> dict:
     }
 
 
+def load_probe(config: ActivationProbeConfig, num_states: int, device) -> tuple[str, nn.Module, set[int]]:
+    """Build a probe; return its metric name, the probe, and the hidden-state indices it reads."""
+    probe = import_object(config.import_path)(**config.kwargs).to(device).eval()
+    return config.metric_name, probe, {k % num_states for k in probe.layers}
+
+
 def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig], device: str = "cuda"):
     """Load the probes and wrap the modules whose inputs they read; call after ``setup_model``. Returns ``score``, to
     call once per micro batch after its backward, or None if there are no probes."""
@@ -64,10 +70,7 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         return None
     layers = get_language_model(model).layers
     num_states = len(layers) + 1  # HF hidden_states: the input of each decoder layer, then the LM head's input
-    probes = []
-    for config in configs:
-        probe = import_object(config.import_path)(**config.kwargs).to(device).eval()
-        probes.append((config.metric_name, probe, {k % num_states for k in probe.layers}))
+    probes = [load_probe(config, num_states, device) for config in configs]
     hiddens = {}
     for k in set().union(*(indices for *_, indices in probes)):  # every hidden state some probe reads
         module = layers[k] if k < len(layers) else model.lm_head
