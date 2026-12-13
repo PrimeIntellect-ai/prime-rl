@@ -761,20 +761,28 @@ def test_halo_compress_returns_the_whole_rows_entries(
 
 @pytest.mark.parametrize("row", HALO_ROWS.keys())
 @pytest.mark.parametrize(
-    ("layer_idx", "compressor_backend", "hca_compress_rate"), HALO_LAYERS.values(), ids=HALO_LAYERS.keys()
+    ("layer_idx", "compressor_backend", "hca_compress_rate", "balance_hca"),
+    [
+        *(pytest.param(*case, False, id=name) for name, case in HALO_LAYERS.items()),
+        pytest.param(*HALO_LAYERS["hca-torch"], True, id="hca-balanced"),
+    ],
 )
-def test_halo_attention_matches_one_gpu(cp_process_group, layer_idx, compressor_backend, hca_compress_rate, row):
+def test_halo_attention_matches_one_gpu(
+    cp_process_group, layer_idx, compressor_backend, hca_compress_rate, balance_hca, row
+):
     """Each CP rank's attention output for its own queries must match one GPU running the whole
     row, and so must the gradients the backward hands this rank's tokens and, summed over the
     ranks, the layer's parameters. Run it as `test_halo_compress_returns_the_whole_rows_entries` is.
     """
     cp_rank, cp_world_size = dist.get_rank(), dist.get_world_size()
     config = _halo_config(compressor_backend, hca_compress_rate)
+    doc_lens = HALO_ROWS[row](cp_world_size)
+    if layer_idx == HCA_LAYER:
+        config.balance_hca_min_doc_tokens = max(doc_lens) if balance_hca else max(doc_lens) + 1
     with torch.device("cuda"), default_dtype(torch.bfloat16):
         rotary = DeepseekV4RotaryEmbedding(config)
         attention = DeepseekV4Attention(config, layer_idx, rotary)
     _randomize(attention)
-    doc_lens = HALO_ROWS[row](cp_world_size)
     hidden_states = torch.randn(1, sum(doc_lens), MODEL["hidden_size"], device="cuda", dtype=torch.bfloat16)
     grad_output = torch.randn_like(hidden_states)
     n_queries = sum(doc_lens) // cp_world_size
@@ -788,7 +796,9 @@ def test_halo_attention_matches_one_gpu(cp_process_group, layer_idx, compressor_
     expected_grads = _take_grads(attention)
 
     attention.cp_context = CPContext(cp_process_group, cp_rank, cp_world_size)
-    actual, _ = attention(shard_input, _packed_for_cp(rotary, doc_lens, cp_rank, cp_world_size))
+    packed = _packed_for_cp(rotary, doc_lens, cp_rank, cp_world_size)
+    assert (packed.hca_exchange is not None) == balance_hca
+    actual, _ = attention(shard_input, packed)
     (actual * grad_output[:, shard]).sum().backward()
     for param in attention.parameters():
         if param.grad is not None:
