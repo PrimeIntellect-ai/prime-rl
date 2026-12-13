@@ -74,8 +74,10 @@ class Pool:
         self.cancelled: list[int] = []
 
 
-def controller(inflight: int = 100, trainer: TrainerCapacity | None = None) -> tuple[ConcurrencyController, Pool]:
-    ctl = ConcurrencyController(ConcurrencyConfig(initial_inflight=100), fallback_cost=1)
+def controller(
+    inflight: int = 100, trainer: TrainerCapacity | None = None, **config
+) -> tuple[ConcurrencyController, Pool]:
+    ctl = ConcurrencyController(ConcurrencyConfig(initial_inflight=100, **config), fallback_cost=1)
     pool = Pool(inflight)
     ctl.bind(
         set_limit=pool.limits.append,
@@ -192,6 +194,20 @@ def test_step_up_that_buys_nothing_returns():
     assert all(75 <= limit <= 115 for limit in pool.limits[rejected:])  # then small steps around the knee
 
 
+def test_step_clamped_to_max_inflight_holds_then_steps_down():
+    ctl, pool = controller(max_inflight=200)
+    ctl.climbing = False
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600)  # every step up pays, up to the ceiling
+    assert min(pool.limits[pool.limits.index(200) :]) < 200
+
+
+def test_step_clamped_to_min_inflight_holds_then_steps_up():
+    ctl, pool = controller(min_inflight=90)
+    ctl.climbing = False
+    run(ctl, pool, lambda inflight: 10 * min(inflight, 50), polls=600)  # the knee lies below the floor
+    assert max(pool.limits[pool.limits.index(90) :]) > 90
+
+
 def test_fed_trainer_cuts_the_cap_and_a_starving_one_takes_the_cut_back():
     # The pool finishes 0.4 train rollouts/s at 100 units, in proportion to the pool, and engine throughput grows
     # with it; the trainer consumes 0.24/s, so beyond ~66 units rollouts only go stale
@@ -205,6 +221,19 @@ def test_fed_trainer_cuts_the_cap_and_a_starving_one_takes_the_cut_back():
     capacity.shipped(24, requested_at=430.0, now=500.0)  # the trainer waited 70% of its step
     ctl.trainer_shipped()
     assert ctl.max_inflight > cap
+
+
+def test_fed_trainer_hold_steps_up_once_the_trainer_starves():
+    ctl, pool = controller(trainer=trainer(0.24))  # fed at 100 units
+    ctl.climbing = False
+    ctl.floor = 95  # the smallest cut from 100 would go below the floor: hold
+
+    def starve_after_the_hold():
+        if ctl.base is not None:
+            ctl.trainer = trainer(1.0)
+
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=200, each=starve_after_the_hold)
+    assert pool.limits[0] > 100
 
 
 def test_queue_does_not_hold_growth_that_pays():
