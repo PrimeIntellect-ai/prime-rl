@@ -1,7 +1,9 @@
 import pickle
+import queue
 import subprocess
 import sys
 from datetime import timedelta
+from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -14,7 +16,13 @@ from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
 
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller
-from prime_rl.trainer.ckpt_sync import UPLOAD_FAILED_FILE, CheckpointSync, _checkpoint_store, get_remote_steps
+from prime_rl.trainer.ckpt_sync import (
+    UPLOAD_FAILED_FILE,
+    CheckpointSync,
+    _checkpoint_store,
+    _run_commands,
+    get_remote_steps,
+)
 from prime_rl.utils.pathing import get_step_path
 
 # Two ranks' DCP shards and dataloader states, and the mapping. DCP writes .metadata last
@@ -86,6 +94,59 @@ def test_failed_upload_reports_failure_until_retry(
     assert not failure.exists()
 
 
+@pytest.mark.parametrize("failures", [1, 2])
+def test_worker_retries_only_the_failed_file_and_processes_later_steps(
+    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    local = tmp_path / "run"
+    for step in (100, 120, 140):
+        write_step(local, step)
+    sync = make_sync(remote, local)
+    sync.upload(100)
+    put = obstore.put_async
+    attempts = []
+    target = "step_120/trainer/__1_0.distcp"
+
+    async def put_file(store, key, file, **kwargs):
+        attempts.append(key)
+        if key == target and attempts.count(key) <= failures:
+            raise obstore.exceptions.GenericError("part timed out")
+        if key.startswith("step_140/") and failures == 2:
+            assert get_remote_steps(remote)[1] == {100}
+            assert (get_step_path(local, 120) / "trainer" / ".metadata").exists()
+        return await put(store, key, file, **kwargs)
+
+    monkeypatch.setattr(obstore, "put_async", put_file)
+    commands = queue.Queue()
+    for line in ("upload 120", "delete-remote 100", "flush", "upload 140", "flush", "exit"):
+        commands.put(line)
+    answers = StringIO()
+
+    _run_commands(sync, commands, answers)
+
+    assert attempts.count(target) == 2
+    assert attempts.count("step_120/config.json") == 1
+    assert get_remote_steps(remote)[1] == ({120, 140} if failures == 1 else {140})
+    assert answers.getvalue().splitlines() == ["flushed" if failures == 1 else "upload failed 120", "flushed"]
+
+
+def test_stalled_peer_does_not_block_later_uploads(
+    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "run"
+    write_step(local, 3)
+    write_step(local, 4)
+    monkeypatch.setattr("prime_rl.trainer.ckpt_sync.UPLOAD_STALL_SECONDS", 0)
+    make_sync(remote, local, node_rank=1, num_nodes=2).upload(4)
+    commands = queue.Queue()
+    for line in ("upload 3", "upload 4", "exit"):
+        commands.put(line)
+
+    _run_commands(make_sync(remote, local, num_nodes=2), commands, StringIO())
+
+    assert get_remote_steps(remote)[1] == {4}
+
+
 def test_pull_on_every_node_then_commit_restores_the_step(tmp_path: Path, remote: LocalStore) -> None:
     write_step(tmp_path / "run", 3)
     make_sync(remote, tmp_path / "run").upload(3)
@@ -100,6 +161,24 @@ def test_pull_on_every_node_then_commit_restores_the_step(tmp_path: Path, remote
         False,
         read_step(tmp_path / "run", 3),
     )
+
+
+def test_sync_process_survives_missing_shard(tmp_path: Path, remote: LocalStore) -> None:
+    local = tmp_path / "run"
+    write_step(local, 120)
+    write_step(local, 140)
+    (get_step_path(local, 120) / "trainer" / "__1_0.distcp").unlink()
+    args = [sys.executable, "-m", "prime_rl.trainer.ckpt_sync", f"file://{tmp_path}/remote", str(local)]
+
+    result = subprocess.run(
+        [*args, "--node-rank=0", "--num-nodes=1", "--ranks-per-node=2"],
+        input="upload 120\nflush\nupload 140\nflush\nexit\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert (result.stdout.splitlines(), get_remote_steps(remote)[1]) == (["upload failed 120", "flushed"], {140})
 
 
 def test_step_commits_only_once_every_node_uploaded(tmp_path: Path, remote: LocalStore) -> None:

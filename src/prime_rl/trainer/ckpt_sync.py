@@ -14,8 +14,8 @@ disk before it is in the remote.
 
 The trainer decides what to delete (``CheckpointManager.maybe_clean``); this process only executes it. A step is in
 the remote exactly when its ``.metadata`` is. EOF before ``exit`` means the trainer died: the process exits at once,
-mid-transfer, so it never commits a step while a restarted trainer's sync removes uncommitted ones. A failed transfer
-exits it non-zero, which the trainer raises on its next command."""
+mid-transfer, so it never commits a step while a restarted trainer's sync removes uncommitted ones. Failed uploads
+defer retention until the next successful upload. Flush and exit require the latest upload to have succeeded."""
 
 import argparse
 import asyncio
@@ -30,9 +30,10 @@ import time
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
+from typing import TextIO
 
 import obstore
-from obstore.exceptions import BaseError
+from obstore.exceptions import BaseError, GenericError
 from obstore.store import ObjectStore, from_url
 
 from prime_rl.utils.ckpt_store import (
@@ -65,6 +66,7 @@ DOWNLOAD_PARTS_IN_FLIGHT = 256
 # Other nodes' uploads are only visible in the remote, so node 0 lists the step until they are in
 UPLOADS_POLL_SECONDS = 1
 UPLOADS_LOG_SECONDS = 60
+UPLOAD_STALL_SECONDS = 15 * 60
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
 
 
@@ -359,19 +361,27 @@ class CheckpointSync:
         async def put_one(file: Path) -> None:
             nonlocal done
             async with in_flight:
-                await obstore.put_async(
-                    self.remote,
-                    self._get_key(file),
-                    file,
-                    chunk_size=TRANSFER_PART_BYTES,
-                    max_concurrency=UPLOAD_PARTS_PER_FILE,
-                )
+                await self._put_file(file)
             if reporter is not None:
                 done += file.stat().st_size
                 reporter.update(start_bytes + done * scale)
 
         async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
             await asyncio.gather(*[put_one(file) for file in files])
+
+    async def _put_file(self, file: Path) -> None:
+        key = self._get_key(file)
+        for attempt in range(2):
+            try:
+                await obstore.put_async(
+                    self.remote, key, file, chunk_size=TRANSFER_PART_BYTES, max_concurrency=UPLOAD_PARTS_PER_FILE
+                )
+            except (GenericError, TimeoutError) as error:
+                if attempt:
+                    raise
+                self.logger.warning(f"Retrying checkpoint file {key} after {type(error).__name__}")
+            else:
+                return
 
     def _wait_for_uploads(
         self,
@@ -383,7 +393,8 @@ class CheckpointSync:
     ) -> None:
         """Wait until every rank's files are in the remote: the other nodes upload theirs."""
         expected = {self._get_key(file) for file in files}
-        start_time = last_log_time = time.perf_counter()
+        start_time = last_log_time = last_progress = time.perf_counter()
+        remaining = expected
         while True:
             listed = obstore.list(self.remote, prefix=f"step_{step}/").collect()
             if reporter is not None:
@@ -393,6 +404,11 @@ class CheckpointSync:
             missing = expected - {meta["path"] for meta in listed}
             if not missing:
                 return
+            if missing < remaining:
+                last_progress = time.perf_counter()
+                remaining = missing
+            if time.perf_counter() - last_progress >= UPLOAD_STALL_SECONDS:
+                raise TimeoutError(f"Step {step} stalled waiting for {len(missing)} peer files, e.g. {min(missing)}")
             if time.perf_counter() - last_log_time >= UPLOADS_LOG_SECONDS:
                 last_log_time = time.perf_counter()
                 self.logger.warning(
@@ -428,27 +444,49 @@ def main() -> None:
         num_nodes=args.num_nodes,
         ranks_per_node=args.ranks_per_node,
     )
-    command_to_handler = {
-        "commit": sync.commit,
-        "delete-local": sync.delete_local,
-        "delete-remote": sync.delete_remote,
-        "pull": sync.pull,
-        "upload": sync.upload,
-    }
-
     commands: queue.Queue[str] = queue.Queue()
     threading.Thread(target=_read_commands, args=(commands, sync), daemon=True).start()
 
     if args.node_rank == 0:
         sync.remove_uncommitted()
+    _run_commands(sync, commands, answers)
+
+
+def _run_commands(sync: CheckpointSync, commands: queue.Queue[str], answers: TextIO) -> None:
+    handlers = {
+        "commit": sync.commit,
+        "delete-local": sync.delete_local,
+        "delete-remote": sync.delete_remote,
+        "pull": sync.pull,
+    }
+    failed_step = None
+    deferred: list[tuple[str, int]] = []
     while (line := commands.get()) != "exit":
         if line == "flush":
-            print("flushed", file=answers, flush=True)
+            print("flushed" if failed_step is None else f"upload failed {failed_step}", file=answers, flush=True)
             continue
         command, payload = line.split(" ", 1)
-        answer = command_to_handler[command](int(payload))
+        step = int(payload)
+        if command == "upload":
+            try:
+                sync.upload(step)
+            except (BaseError, OSError) as error:
+                failed_step = step
+                sync.logger.error(f"Checkpoint {step} upload failed: {error}")
+                continue
+            failed_step = None
+            for operation, old_step in deferred:
+                handlers[operation](old_step)
+            deferred.clear()
+            continue
+        if failed_step is not None and command in ("delete-local", "delete-remote"):
+            deferred.append((command, step))
+            continue
+        answer = handlers[command](step)
         if answer is not None:
             print(answer, file=answers, flush=True)
+    if failed_step is not None:
+        raise RuntimeError(f"Final checkpoint {failed_step} upload failed")
 
 
 def _checkpoint_store(url: str) -> ObjectStore:
