@@ -810,7 +810,7 @@ class Dispatcher:
         """Cancel claimed episode tasks. A task that had already returned its episode
         before the claim is never emitted, so its arrays are deleted here."""
         await safe_cancel_all(tasks)
-        # A task can still be pending here: `safe_cancel` also swallows a cancel aimed at us.
+        # Release only successfully returned episodes, including tasks that caught cancellation.
         self._release_episodes(
             task.result() for task in tasks if task.done() and not task.cancelled() and task.exception() is None
         )
