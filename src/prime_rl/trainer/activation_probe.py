@@ -62,14 +62,16 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
     call once per micro batch after its backward, or None if there are no probes."""
     if not configs:
         return None
-    taps = [*get_language_model(model).layers, model.lm_head]  # the input of taps[k] is HF hidden_states[k]
+    layers = get_language_model(model).layers
+    num_states = len(layers) + 1  # HF hidden_states: the input of each decoder layer, then the LM head's input
     probes = []
     for config in configs:
         probe = import_object(config.import_path)(**config.kwargs).to(device).eval()
-        probes.append((config.metric_name, probe, {range(len(taps))[k] for k in probe.layers}))
+        probes.append((config.metric_name, probe, {k % num_states for k in probe.layers}))
     hiddens = {}
-    for k in set().union(*(indices for *_, indices in probes)):
-        read_input(taps[k], lambda hidden, k=k: hiddens.__setitem__(k, hidden))
+    for k in set().union(*(indices for *_, indices in probes)):  # every hidden state some probe reads
+        module = layers[k] if k < len(layers) else model.lm_head
+        read_input(module, lambda hidden, k=k: hiddens.__setitem__(k, hidden))
 
     @torch.no_grad()
     def score(sequence_lengths, loss_mask, input_ids, padding=0, cp_group=None):
@@ -88,7 +90,7 @@ def setup_activation_probe(model: nn.Module, configs: list[ActivationProbeConfig
         stats = {}
         for name, probe, indices in probes:
             inputs = [
-                (tuple(states[k][i] if k in indices else None for k in range(len(taps))), tokens[i], masks[i])
+                (tuple(states[k][i] if k in indices else None for k in range(num_states)), tokens[i], masks[i])
                 for i in range(len(lengths))
             ]
             stats |= score_probe(name, probe, inputs)
