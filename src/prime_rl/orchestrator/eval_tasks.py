@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import random
 from array import array
-from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from itertools import accumulate
 from tempfile import TemporaryFile
@@ -74,7 +73,7 @@ class EvalTasks(Sequence[vf.Task]):
         self.max_bytes = max_bytes
         # A one-shot resume may leave gaps at completed positions.
         self._rows: dict[int, bytes] = {}
-        self.restored: list[tuple[int, list[SavedEpisode]]] = []
+        self.restored: list[tuple[int, SavedEpisode | list[SavedEpisode]]] = []
         self.file: BinaryIO | None = None
         self.spooled_bytes = 0
         """Size of the initial spill before a shuffled slice can release it."""
@@ -204,9 +203,9 @@ class EvalTasks(Sequence[vf.Task]):
         self.order = range(0)
 
 
-def _saved_groups(landed: Sequence[SavedEpisode]) -> dict[str, list[SavedEpisode]]:
+def _saved_groups(landed: Sequence[SavedEpisode]) -> dict[str, SavedEpisode | list[SavedEpisode]]:
     """Keep each ID once per source and pop the earliest accepted episode first."""
-    saved: dict[str, list[SavedEpisode]] = defaultdict(list)
+    saved: dict[str, SavedEpisode | list[SavedEpisode]] = {}
     seen = set()
     for episode in landed:
         if episode.id in seen:
@@ -215,9 +214,17 @@ def _saved_groups(landed: Sequence[SavedEpisode]) -> dict[str, list[SavedEpisode
         key = episode.task.hash
         if key is None:
             key = vf.Task(episode.task.data).hash
-        saved[key].append(episode)
+        # Most single-rollout hashes occur only once.
+        group = saved.get(key)
+        if group is None:
+            saved[key] = episode
+        elif isinstance(group, list):
+            group.append(episode)
+        else:
+            saved[key] = [group, episode]
     for group in saved.values():
-        group.reverse()
+        if isinstance(group, list):
+            group.reverse()
     return saved
 
 
@@ -240,11 +247,18 @@ def load_eval_tasks(
             return False
         key = task.hash
         group = saved.get(key)
-        if not group:
+        if group is None:
             return False
-        kept = [group.pop() for _ in range(min(group_size, len(group)))]
-        if not group:
+        if not isinstance(group, list):
             del saved[key]
+            tasks.restored.append((position, group))
+            return group_size == 1
+        if len(group) <= group_size:
+            del saved[key]
+            group.reverse()
+            kept = group
+        else:
+            kept = [group.pop() for _ in range(group_size)]
         tasks.restored.append((position, kept))
         return len(kept) == group_size
 

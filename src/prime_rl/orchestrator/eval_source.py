@@ -38,7 +38,8 @@ class _Epoch:
 def _resume_plan(name: str, tasks: Sequence[vf.Task], size: int, saved: list[SavedEpisode]):
     if isinstance(tasks, EvalTasks) and tasks.restored:
         matches, tasks.restored = tasks.restored, []
-        for index, kept in matches:
+        for index, group in matches:
+            kept = group if isinstance(group, list) else [group]
             yield index, name, kept, size - len(kept)
         return
     if not saved:
