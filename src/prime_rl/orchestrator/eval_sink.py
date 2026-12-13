@@ -28,7 +28,11 @@ class EvalSink:
         acc = self.pending.get(key)
         if acc is None:
             env_name, _ = key
-            acc = EvalAccumulator(env_name, group_size=self.group_size_for(env_name))
+            acc = EvalAccumulator(
+                env_name,
+                group_size=self.group_size_for(env_name),
+                correctness_threshold=self.correctness_threshold_for(env_name),
+            )
             self.pending[key] = acc
         return acc
 
@@ -62,6 +66,9 @@ class EvalSink:
     def group_size_for(self, env_name: str) -> int:
         return self.eval_envs.get(env_name).config.group_size
 
+    def correctness_threshold_for(self, env_name: str) -> float | None:
+        return getattr(self.eval_envs.get(env_name).config, "correctness_threshold", None)
+
     def batch_size_for(self, env_name: str) -> int:
         """Every rollout of an env's epoch: its examples times its group size."""
         env = self.eval_envs.get(env_name)
@@ -76,5 +83,9 @@ class EvalSink:
 
     def process_batch(self, key: tuple[str, int]) -> EvalBatch:
         env_name, step = key
-        acc = self.pending.pop(key, None) or EvalAccumulator(env_name, group_size=self.group_size_for(env_name))
+        acc = self.pending.pop(key, None) or EvalAccumulator(
+            env_name,
+            group_size=self.group_size_for(env_name),
+            correctness_threshold=self.correctness_threshold_for(env_name),
+        )
         return EvalBatch(env_name=env_name, step=step, accumulator=acc)
