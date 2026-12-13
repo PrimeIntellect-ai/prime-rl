@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch import Tensor
+from triton.language.extra import libdevice
 
 from prime_rl.trainer.models.kernels.segment_reduce import csr_matmul, segment_logsumexp, segment_sum
 from prime_rl.trainer.models.layers.fp32_linear import FP32OutputMatmulBF16Backward, fp32_output_mm
@@ -249,6 +250,20 @@ def _support_flat_index(
     in_range = (ids >= vocab_start) & (ids < vocab_end)
     flat = rows.long() * (vocab_end - vocab_start) + (ids.long() - vocab_start)
     return torch.where(in_range, flat, 0), in_range
+
+
+@triton.jit
+def _support_softmax_grad(logits, logz, scale, replay, in_support, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = row.to(tl.int64) * width + col
+    x = tl.load(logits + idx, mask=col < width, other=0.0)
+    if tl.load(replay + row):
+        # A masked logit can exceed the support log-normalizer enough to overflow exp.
+        keep = tl.load(in_support + idx, mask=col < width, other=False)
+        x = tl.where(keep, x, -float("inf"))
+    grad = tl.load(scale + row) * libdevice.exp(x - tl.load(logz + row))
+    tl.store(logits + idx, grad, mask=col < width)
 
 
 @triton.jit
@@ -507,18 +522,24 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                     scaled_logits = softcap * tanh_logits
                 scaled_logits = scaled_logits * inv_t_chunk
 
+                in_support = None
                 if support_ids is not None:
                     flat, in_range = _support_flat_index(ids_chunk, rows_chunk, vocab_start, vocab_end)
-                    # Replayed rows get softmax gradient only on support ids. Set masked-out
-                    # logits to -inf before exp: a masked-out logit above the sampling-mask
-                    # logZ would overflow exp() to inf (and inf * 0 = NaN in the grads).
                     in_support = torch.zeros(scaled_logits.numel() + 1, dtype=torch.bool, device=device)
                     in_support[torch.where(in_range, flat, scaled_logits.numel())] = True
-                    masked_out = replay_chunk.unsqueeze(-1) & ~in_support[:-1].view(scaled_logits.shape)
-                    scaled_logits.masked_fill_(masked_out, float("-inf"))
-                probs = torch.exp(scaled_logits - logz_chunk.unsqueeze(-1))
 
-                grad_logits = grad_scale.unsqueeze(-1) * probs
+                if in_support is not None and scaled_logits.is_cuda and scaled_logits.is_contiguous():
+                    rows, width = scaled_logits.shape
+                    _support_softmax_grad[(rows, triton.cdiv(width, 1024))](
+                        scaled_logits, logz_chunk, grad_scale, replay_chunk, in_support, width, 1024
+                    )
+                    grad_logits = scaled_logits
+                else:
+                    if in_support is not None:
+                        masked_out = replay_chunk.unsqueeze(-1) & ~in_support[:-1].view(scaled_logits.shape)
+                        scaled_logits.masked_fill_(masked_out, float("-inf"))
+                    probs = torch.exp(scaled_logits - logz_chunk.unsqueeze(-1))
+                    grad_logits = grad_scale.unsqueeze(-1) * probs
                 # Branchless grad scatter like we did in the sync-free forward
                 in_range_label = (labels_chunk >= vocab_start) & (labels_chunk < vocab_end)
                 local_idx = (labels_chunk - vocab_start).clamp(0, vocab_end - vocab_start - 1).to(torch.int64)
