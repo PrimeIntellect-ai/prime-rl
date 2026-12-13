@@ -106,7 +106,7 @@ uv run eval @ eval.toml --run.name my-eval
 uv run eval @ eval.toml --run.name my-eval --resume
 ```
 
-Use `--resume.defer-workers` when most sources are already complete. The launcher loads and matches the selection before starting pools. It launches a pool or connects to an external address only for sources with missing rollouts. A partially restored group still needs a worker. When every source needs more work, plain `--resume` can start sooner because pool startup overlaps selection.
+Use `--resume.defer-workers` when most sources are already complete. The launcher loads and matches the selection before starting pools. It launches a pool or connects to an external address only for sources with missing rollouts. When the saved episodes cover the selection, replay skips inference readiness checks and metrics polling. A partially restored group still needs a worker and a ready inference server. When every source needs more work, plain `--resume` can start sooner because pool startup overlaps selection.
 
 The previous attempt's `monitors/file` is kept as `monitors/file.attempt_N`; the resumed attempt writes a fresh one. Nothing is deleted, and a resume reads every attempt's stream.
 
