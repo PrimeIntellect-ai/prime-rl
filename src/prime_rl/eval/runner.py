@@ -144,6 +144,7 @@ class EvalRunner:
             policy_clients=self.clients,
             policy=self.policy,
             policy_weights_change=isinstance(config, SFTOnlineEvalConfig),
+            overlap_session_releases=isinstance(config, EvalConfig) and config.overlap_session_releases,
             progress=None,
             initial_max_inflight=self.concurrency.max_inflight,
             max_inflight_ceiling=config.concurrency.max_inflight,

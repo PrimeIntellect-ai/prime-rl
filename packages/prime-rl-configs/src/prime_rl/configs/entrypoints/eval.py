@@ -47,6 +47,11 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     ``/metrics`` to adapt to; against a vLLM server set ``min_inflight < max_inflight`` to
     let the band adapt to the engines' load like the orchestrator's."""
 
+    overlap_session_releases: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Overlap slow router cleanup with new episodes. Up to one wave of completed
+    single-session rollouts (at most 32) can still hold router state until released.
+    Leave off for fast routers and when session capacity is tight."""
+
     group_size: int = Field(1, ge=1, validation_alias=AliasChoices("group_size", "r"))
     """Default rollouts per example. Can be overridden per env."""
 

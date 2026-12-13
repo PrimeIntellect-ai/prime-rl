@@ -51,7 +51,7 @@ from prime_rl import monitors
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import live
-from prime_rl.orchestrator.clients import InferenceClient
+from prime_rl.orchestrator.clients import SESSION_RELEASE_CONCURRENCY, InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.eval_tasks import TaskRef
@@ -167,6 +167,7 @@ class Dispatcher:
         run_id: str,
         run_name: str | None,
         policy_weights_change: bool = True,
+        overlap_session_releases: bool = False,
         on_episode_complete: Callable[[int, int], None] | None = None,
         on_call: Callable[[int, int], None] | None = None,
         on_pause: Callable[[], None] | None = None,
@@ -235,6 +236,8 @@ class Dispatcher:
         self.live_task: asyncio.Task | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
         self.resumed: deque[OpenEpisode] = deque()
+        self.overlap_session_releases = overlap_session_releases
+        self._eval_releases: set[asyncio.Task[None]] = set()
         self.foreign: set[str] = set()
         """Ids of the snapshots another run owns that dispatched restore points hold. A
         later restore point of the episode can carry them over: this run never deletes
@@ -435,6 +438,9 @@ class Dispatcher:
         if self.task is not None:
             await safe_cancel(self.task)
             self.task = None
+        if self._eval_releases:
+            # Release callbacks account for failures. Drain them before closing the client.
+            await asyncio.gather(*self._eval_releases, return_exceptions=True)
 
     def retire(self, meta: InflightEpisode) -> None:
         """An episode left the in-flight set (finished, cancelled, dropped): its live
@@ -732,19 +738,42 @@ class Dispatcher:
                 return episode
             finally:
                 if session_ids:
-                    cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        if episode is not None:
-                            # Returned, but cancelled before it could be emitted.
-                            self._release_episodes([episode])
-                        await cleanup
-                        raise
+                    await self._finish_sessions(clients, session_ids, episode)
 
         task = asyncio.create_task(run_episode())
         self.inflight[task] = meta
         return True
+
+    def _released(self, task: asyncio.Task[None]) -> None:
+        self._eval_releases.remove(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            get_logger().opt(exception=error).warning("Failed to release eval sessions")
+
+    async def _finish_sessions(
+        self, clients: InferenceClient, session_ids: set[str], episode: EpisodeHead | None
+    ) -> None:
+        """Overlap a standalone eval's single release with later work. A router
+        with subagents can already have a full pool of releases from one wave."""
+        overlap = (
+            self.overlap_session_releases
+            and episode is not None
+            and self.train_envs is None
+            and not self.policy_weights_change
+            and len(session_ids) == 1
+        )
+        cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
+        if overlap and len(self._eval_releases) < min(self.max_inflight, SESSION_RELEASE_CONCURRENCY):
+            self._eval_releases.add(cleanup)
+            cleanup.add_done_callback(self._released)
+            return
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            if episode is not None:
+                # Returned, but cancelled before it could be emitted.
+                self._release_episodes([episode])
+            await cleanup
+            raise
 
     def _live_policy(self, kind: WorkKind, env_name: str) -> bool:
         """Whether the episodes of this kind of work sample from the live policy."""
