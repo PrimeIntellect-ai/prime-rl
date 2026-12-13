@@ -221,7 +221,7 @@ class Dispatcher:
         self.current_inflight = 0
         self._scheduled_bytes = 0
         self._pending_hashes: deque[uuid.UUID] = deque()
-        self._reply_ready = False
+        self._hash_interrupt = asyncio.Event()
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
@@ -330,6 +330,8 @@ class Dispatcher:
         """Move the in-flight cap (concurrency controller hook). A cap below
         the current in-flight count sheds nothing — admissions just stay
         blocked until enough episodes finish."""
+        if max_inflight > self.max_inflight and self._pending_hashes:
+            self._hash_interrupt.set()
         self.max_inflight = max_inflight
 
     def cancel_inflight(self, n: int) -> None:
@@ -527,14 +529,23 @@ class Dispatcher:
             self.on_resume()
 
     def _postpone_hashes(self, _: asyncio.Task) -> None:
-        self._reply_ready = True
+        self._hash_interrupt.set()
 
     async def _prepare_hashes(self) -> None:
-        # Let sends run first. A reply always takes priority over the next hash.
-        self._reply_ready = any(task.done() for task in self.inflight)
+        if any(task.done() for task in self.inflight):
+            return
+        # Give short replies a chance to arrive before starting a synchronous hash.
+        self._hash_interrupt.clear()
+        try:
+            async with asyncio.timeout(0.008):
+                await self._hash_interrupt.wait()
+            return
+        except TimeoutError:
+            pass
+
         while self._pending_hashes:
             await asyncio.sleep(0)
-            if self._reply_ready or self.stopped.is_set() or self.available_permits > 0:
+            if self._hash_interrupt.is_set() or self.stopped.is_set() or self.available_permits > 0:
                 return
             group = self.groups.get(self._pending_hashes.popleft())
             if group is not None and not group.emitted and isinstance(group.task, TaskRef):
@@ -556,6 +567,9 @@ class Dispatcher:
             if self.available_permits <= 0 or self.admission_budget() <= 0:
                 if self._pending_hashes and self.available_permits <= 0:
                     await self._prepare_hashes()
+                    # A dropped group or a higher limit can free permits during the wait.
+                    if self.available_permits > 0 and not self.stopped.is_set():
+                        continue
                 return
 
             async with self.scheduling_lock:

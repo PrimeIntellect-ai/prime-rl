@@ -337,6 +337,7 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.current_inflight = 0
     d._scheduled_bytes = 0
     d._pending_hashes = deque()
+    d._hash_interrupt = asyncio.Event()
     d.admissions_in_window = 0
     d.inflight = {}
     d.groups = {}
