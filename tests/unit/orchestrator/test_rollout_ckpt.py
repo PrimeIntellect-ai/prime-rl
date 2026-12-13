@@ -329,6 +329,7 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.train_envs = SimpleNamespace(get=lambda name: env)
     d.eval_envs = None
     d.train_scheduling_disabled = False
+    d.eval_plan_ready = None
     d.policy = Policy(version=3, model_name="m")
     d.policy_weights_change = True
     d.run_id, d.run_name = "run", None

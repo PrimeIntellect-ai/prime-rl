@@ -75,6 +75,9 @@ LIVE_INTERVAL_S = 0.5
 LIVE_EVENT_CAP = 20_000
 """Buffered live events (deltas and bookkeeping) before the oldest deltas are dropped."""
 
+PLAN_BACKLOG_BYTES = 8 << 20
+"""Pause refills once this much recorded data is waiting for platform registration."""
+
 BUFFERED_BATCHES = 1
 """Batches of finished train rollouts that free their permits while they wait for the trainer: enough that the
 trainer finds its next batch ready."""
@@ -256,6 +259,8 @@ class Dispatcher:
         self.out_q: asyncio.Queue[DispatchResult] = asyncio.Queue(maxsize=maxsize)
 
         self.mode: DispatcherMode = DispatcherMode.PREFER_TRAIN
+        self.eval_plan_ready: asyncio.Event | None = None
+        self.pre_plan_bytes = 0
         # Set by the orchestrator after the final train step; pipeline then
         # winds down without scheduling new train rollouts
         self.train_scheduling_disabled: bool = False
@@ -530,6 +535,14 @@ class Dispatcher:
                 return
             if self.available_permits <= 0 or self.admission_budget() <= 0:
                 return
+
+            # Drain active work while registration finishes. If the last request
+            # already returned, wake on registration instead of the idle timeout.
+            if self.eval_plan_ready is not None and self.pre_plan_bytes >= PLAN_BACKLOG_BYTES:
+                if self.inflight:
+                    return
+                await self.eval_plan_ready.wait()
+                continue
 
             async with self.scheduling_lock:
                 if self.policy_update_pending:
@@ -934,6 +947,8 @@ class Dispatcher:
         if meta.kind == "train":
             self.queued_train_rollouts += len(episode.traces)
             self.finished_train_rollouts += len(episode.traces)
+        elif self.eval_plan_ready is not None:
+            self.pre_plan_bytes += episode.record_bytes
         await self.emit(episode)
 
     async def get(self) -> DispatchResult:

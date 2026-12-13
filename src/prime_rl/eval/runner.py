@@ -226,7 +226,15 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         if overlap:
-            await self._register_eval_plans(fired, step)
+            # Keep small records moving, but limit the backlog behind a stalled monitor.
+            ready = asyncio.Event()
+            self.dispatcher.eval_plan_ready = ready
+            try:
+                await self._register_eval_plans(fired, step)
+            finally:
+                self.dispatcher.eval_plan_ready = None
+                self.dispatcher.pre_plan_bytes = 0
+                ready.set()
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
         if isinstance(restored, list):
             # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
