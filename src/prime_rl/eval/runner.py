@@ -183,8 +183,8 @@ class EvalRunner:
 
     @staticmethod
     def _restore_batches(restored: list[vf.Episode | resume.ArchivedEpisode]) -> Iterator[list[EpisodeHead]]:
-        # Amortize thread handoffs for small traces. A large or unsized
-        # record ends the batch, and the monitor still receives one at a time.
+        # Amortize thread handoffs and monitor writes for small traces.
+        # A large or unsized record ends the batch.
         batch = []
         size = 0
         for episode, length in resume.restored_episodes(restored):
@@ -261,9 +261,13 @@ class EvalRunner:
                 if page is None:
                     pages = None
                 else:
+                    # Write the page once, then account for each episode in order.
+                    await log_arrival(page, "eval", step)
                     page.reverse()
                     while page:
-                        await self.land(page.pop(), pending)
+                        if (eval_batch := self.eval_sink.add(page.pop())) is not None:
+                            await self.finalize_eval_batch(eval_batch)
+                            pending.discard(eval_batch.env_name)
                     arrivals = min(32, self.dispatcher.out_q.qsize())
                     if not arrivals or not pending:
                         continue
