@@ -209,12 +209,13 @@ class EnvWorkerPool:
             while True:
                 events = dict(await self._poller.poll(timeout=1000 if broadcasts else None))
                 if self.frontend in events:
-                    frames = await self.frontend.recv_multipart()
+                    frames = await self.frontend.recv_multipart(copy=False)
                     # Drop malformed requests without skipping ready worker replies.
                     if len(frames) != 4:
                         get_logger().warning(f"Dropped malformed request frames={len(frames)} expected=4")
                     else:
-                        client_id, request_id, method, payload = frames
+                        client_id, request_id, method = (frame.bytes for frame in frames[:3])
+                        payload = frames[3]
                         if method == b"health":
                             await self.frontend.send_multipart([client_id, request_id, b"reply", _HEALTH])
                         elif method == b"cancel":
@@ -225,7 +226,7 @@ class EnvWorkerPool:
                             # — one bad frame must not tear down the broker) is
                             # answered inline
                             try:
-                                body = msgpack.unpackb(payload, raw=False)
+                                body = msgpack.unpackb(payload.buffer, raw=False)
                                 target = str(body.get("request_id", "")).encode()
                             except Exception:  # noqa: BLE001 - one bad frame must not kill the broker
                                 target = b""
@@ -246,7 +247,7 @@ class EnvWorkerPool:
                                     "worker": worker,
                                 }
                                 in_flight += 1
-                                await worker["dealer"].send_multipart([request_id, method, payload])
+                                await worker["dealer"].send_multipart([request_id, method, payload], copy=False)
                         elif method in BROADCAST:
                             live = [w for w in self.workers if w["process"].is_alive()]
                             if not live:
@@ -263,7 +264,7 @@ class EnvWorkerPool:
                                 }
                                 for w in live:
                                     part = request_id + b"/" + str(w["index"]).encode()
-                                    await w["dealer"].send_multipart([part, method, payload])
+                                    await w["dealer"].send_multipart([part, method, payload], copy=False)
                         else:
                             worker = min(self.workers, key=lambda w: w["active"])
                             worker["active"] += 1
@@ -274,9 +275,11 @@ class EnvWorkerPool:
                             in_flight += 1
                             # forward without client_id — the DEALER identity is the worker's
                             # `client_id`; we hold the real one in `pending`.
-                            await worker["dealer"].send_multipart([request_id, method, payload])
+                            await worker["dealer"].send_multipart([request_id, method, payload], copy=False)
                             if self.elastic:
                                 self._maybe_scale_up(in_flight)
+                        del payload
+                    del frames
                 for w in self.workers:
                     if w["dealer"] in events:
                         request_id, kind, data = await w["dealer"].recv_multipart(copy=False)
@@ -286,6 +289,7 @@ class EnvWorkerPool:
                             if w["index"] in broadcast["pending"]:
                                 broadcast["pending"].discard(w["index"])
                                 broadcast["replies"].append(data.bytes)
+                            del data
                             if not broadcast["pending"]:
                                 del broadcasts[parent]
                                 with contextlib.suppress(zmq.ZMQError):
@@ -299,6 +303,7 @@ class EnvWorkerPool:
                         if kind.bytes == b"reply":
                             entry = pending.pop(request_id.bytes, None)
                             if entry is None:
+                                del data
                                 continue
                             entry["worker"]["active"] -= 1
                             in_flight -= 1
@@ -310,6 +315,7 @@ class EnvWorkerPool:
                         else:
                             entry = pending.get(request_id.bytes)
                             if entry is None:
+                                del data
                                 continue
                         try:
                             await self.frontend.send_multipart([entry["client_id"], request_id, kind, data], copy=False)
@@ -327,6 +333,7 @@ class EnvWorkerPool:
                                         ),
                                     ]
                                 )
+                        del data
                 if broadcasts:
                     dead = {w["index"] for w in self.workers if not w["process"].is_alive()}
                     if dead:
