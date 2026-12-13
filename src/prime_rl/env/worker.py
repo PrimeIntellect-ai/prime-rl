@@ -577,16 +577,13 @@ class EnvWorker:
 
     async def run(self) -> None:
         get_logger().info(f"Started env worker taskset={self.taskset_id} address={self.address}")
-        poller = zmq.asyncio.Poller()
-        poller.register(self.frontend, zmq.POLLIN)
         tasks: set[asyncio.Task] = set()
         # Shared servers and the interception live across requests in this worker.
         async with self.env.serving():
             try:
                 while True:
-                    events = dict(await poller.poll(timeout=100))
-                    if self.frontend not in events:
-                        continue
+                    # PyZMQ may resolve a receive immediately. Give handlers a turn even in a burst.
+                    await asyncio.sleep(0)
                     frames = await self.frontend.recv_multipart(copy=False)
                     if len(frames) != 4:
                         get_logger().warning(f"Dropped malformed request frames={len(frames)} expected=4")
