@@ -509,16 +509,19 @@ def train(config: TrainerConfig):
                     validate_score_centering_data(micro_batch, vocab_size=vocab_size)
                 else:
                     rl_mask = loss_mask[0] if rl_weights is None else loss_mask[0] & (rl_weights[0] != 0)
-                    # Validated on the GPU and checked once after the last micro batch, so the
-                    # host never waits on it
+                    # Validate unshifted token rows once across the CP group. The loss still needs
+                    # the full support, and the head shards the shifted label rows separately.
+                    start = support.num_rows * cp_rank // cp_size
+                    end = support.num_rows * (cp_rank + 1) // cp_size
+                    local_support = support.rows(start, end) if cp_enabled else support
                     score_centering_errors.append(
                         score_centering_data_errors(
-                            input_ids[0],
-                            rl_mask,
-                            support.ids,
-                            support.logprobs,
-                            support.row_index(),
-                            support.replayed,
+                            input_ids[0, start:end],
+                            rl_mask[start:end],
+                            local_support.ids,
+                            local_support.logprobs,
+                            local_support.row_index(),
+                            local_support.replayed,
                             vocab_size=vocab_size,
                         )
                     )
@@ -702,7 +705,7 @@ def train(config: TrainerConfig):
         if annotate and annotation_writer is not None:
             annotation_writer.flush()
         # Invalid sampler evidence fails the step before the optimizer applies its gradients
-        raise_score_centering_data_errors(score_centering_errors)
+        raise_score_centering_data_errors(score_centering_errors, cp_group)
         if micro_batches_without_routing:
             logger.warning(
                 f"Router replay: {micro_batches_without_routing}/{len(micro_batches)} micro batches on this rank had no "

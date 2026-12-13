@@ -9,6 +9,7 @@ from typing import NotRequired, TypedDict
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
@@ -547,12 +548,18 @@ def score_centering_data_errors(
     return (errors & rl_mask.unsqueeze(-1)).any(0)
 
 
-def raise_score_centering_data_errors(errors: list[Bool[Tensor, " checks"]]) -> None:
+def raise_score_centering_data_errors(
+    errors: list[Bool[Tensor, " checks"]], cp_group: dist.ProcessGroup | None = None
+) -> None:
     """Raise the first failed check of the first failing micro batch, given each micro batch's
     ``score_centering_data_errors`` in order. Syncs once."""
     if not errors:
         return
-    failed = torch.stack(errors).flatten().cpu().nonzero()
+    flags = torch.stack(errors)
+    if cp_group is not None:
+        # Merge the per-shard failures once per step, preserving micro batch and check order.
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=cp_group)
+    failed = flags.flatten().cpu().nonzero()
     if failed.numel():
         raise ValueError(SCORE_CENTERING_DATA_ERRORS[int(failed[0]) % len(SCORE_CENTERING_DATA_ERRORS)])
 
