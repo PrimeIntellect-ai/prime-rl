@@ -49,6 +49,10 @@ class FileMonitorStorageConfig(BaseConfig):
     trace and annotation records; ``None`` keeps every digit. Training reads the wire,
     not the records, so this only trades record size against overlay precision."""
 
+    compress_eval_replies: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Ask workers to compress large eval records in transit and while queued.
+    Uses extra CPU. Separate from compression of sealed files."""
+
 
 class FileMonitorTracesConfig(BaseConfig):
     """Which episode traces the file monitor writes. Only a process that logs episodes reads these."""

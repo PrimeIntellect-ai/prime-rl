@@ -8,6 +8,7 @@ folds back on: when the episode came back, and what a batch adds when it takes t
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +37,8 @@ async def log_arrival(episode: EpisodeHead | list[EpisodeHead], kind: Kind, step
     records, updates = [], []
     episodes = episode if isinstance(episode, list) else (episode,)
     for item in episodes:
-        if (record := item.take_record()) is not None:
+        record = await asyncio.to_thread(item.take_record) if item.record_compressed else item.take_record()
+        if record is not None:
             records.append((item, record))
             updates.extend(stamp_arrival(item, record, kind, step))
     if not records:

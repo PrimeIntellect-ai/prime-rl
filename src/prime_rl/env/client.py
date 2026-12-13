@@ -281,7 +281,7 @@ class EnvClient:
             self._cancel_run(request_id)
             raise
         if response.record is not None:
-            head._record = EpisodeRecord(json=response.record, index=response.index or {})
+            head._record = EpisodeRecord.from_wire(response.record, response.index or {}, response.record_size)
         return head
 
     async def save(self, directory: str, timeout: float | None = None) -> SaveResponse:

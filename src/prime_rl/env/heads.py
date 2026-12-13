@@ -110,6 +110,28 @@ class EpisodeRecord:
     json: bytes
     index: dict[str, Any]
 
+    @classmethod
+    def from_wire(cls, data: bytes, index: dict[str, Any], size: int | None) -> EpisodeRecord | _CompressedRecord:
+        if size is None:
+            return cls(json=data, index=index)
+        return _CompressedRecord(data, index, size)
+
+
+@dataclass
+class _CompressedRecord:
+    frame: bytes
+    index: dict[str, Any]
+    size: int
+
+    def expand(self) -> EpisodeRecord:
+        import pyzstd
+
+        decoder = pyzstd.ZstdDecompressor()
+        data = decoder.decompress(self.frame, self.size + 1)
+        if len(data) != self.size or not decoder.eof or decoder.unused_data:
+            raise ValueError("Invalid compressed episode record")
+        return EpisodeRecord(json=data, index=self.index)
+
 
 class EpisodeHead(BaseModel):
     """One episode's identity and standing, and its traces' heads."""
@@ -122,7 +144,7 @@ class EpisodeHead(BaseModel):
     ok: bool = False
     errors: list[Error] = Field(default_factory=list)
     traces: list[TraceHead] = Field(default_factory=list)
-    _record: EpisodeRecord | None = PrivateAttr(default=None)
+    _record: EpisodeRecord | _CompressedRecord | None = PrivateAttr(default=None)
 
     def record_run(self, run: RunInfo) -> None:
         self.run = run
@@ -136,13 +158,20 @@ class EpisodeHead(BaseModel):
         return sum(trace.num_total_tokens for trace in self.traces)
 
     @property
+    def record_compressed(self) -> bool:
+        return isinstance(self._record, _CompressedRecord)
+
+    @property
     def record_bytes(self) -> int:
+        # Charge the size the writer will need, even for compressed replies.
+        if isinstance(self._record, _CompressedRecord):
+            return self._record.size
         return len(self._record.json) if self._record is not None else 0
 
     def take_record(self) -> EpisodeRecord | None:
         """The episode's record, which the head then no longer holds."""
         record, self._record = self._record, None
-        return record
+        return record.expand() if isinstance(record, _CompressedRecord) else record
 
     def to_checkpoint(self) -> dict[str, Any]:
         """The head as a rollout checkpoint holds it: with the record it still holds and its

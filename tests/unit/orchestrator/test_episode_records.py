@@ -14,7 +14,8 @@ from verifiers.v1.delta import DeltaStreamer
 from prime_rl import monitors
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.env.encoding import pack, unpack
-from prime_rl.env.heads import EpisodeHead, recorded_head
+from prime_rl.env.heads import EpisodeHead, EpisodeRecord, recorded_head
+from prime_rl.env.types import RunResponse
 from prime_rl.env.worker import stamp_dispatch
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
@@ -219,6 +220,19 @@ def test_a_timed_out_train_rollout_is_recorded_as_failed():
     (written,) = msgspec.json.decode(record.json)["traces"]
     assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
     assert record.index["ok"] is False
+
+
+def test_eval_record_compression_preserves_writer_bytes_and_queue_size():
+    head, _ = _over_the_wire(whole_episode([trace()]))
+    raw = msgspec.json.encode({"message": "a" * (1 << 20)})
+    response = RunResponse(record=raw, index={"id": head.id})
+    response.compress_record()
+    reply = RunResponse.model_validate(unpack(pack(response.model_dump())))
+    assert reply.record_size == len(raw) and len(reply.record) < len(raw)
+    head._record = EpisodeRecord.from_wire(reply.record, reply.index, reply.record_size)
+    assert head.record_compressed and head.record_bytes == len(raw)
+    assert head.take_record() == EpisodeRecord(json=raw, index={"id": head.id})
+    assert head.record_bytes == 0 and head.take_record() is None
 
 
 def test_large_eval_record_blocks_the_next_put_until_read(monkeypatch):

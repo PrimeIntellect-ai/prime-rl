@@ -71,6 +71,9 @@ class RecordRequest(BaseModel):
     float_decimals: int | None = 4
     """Digits per-token float streams are rounded to; None keeps every digit."""
 
+    accept_zstd: bool = Field(default=False, exclude_if=lambda value: not value)
+    """This client can unpack a zstd record before persisting it."""
+
 
 class RunRequest(BaseRequest):
     """One env-rollout, shipping the task itself: `task_data` is the dumped
@@ -184,3 +187,16 @@ class RunResponse(BaseResponse):
     """The episode's record (`Episode.to_json`), when the request asked for it."""
     index: dict | None = None
     """The record's index row source (`index_record`), with the record."""
+    record_size: int | None = Field(default=None, gt=0, exclude_if=lambda size: size is None)
+    """Uncompressed bytes if ``record`` is a zstd frame. Omitted for plain JSON."""
+
+    def compress_record(self) -> None:
+        if self.record is None or len(self.record) < 1 << 20:
+            return
+        import pyzstd
+
+        options = {pyzstd.CParameter.compressionLevel: 1, pyzstd.CParameter.checksumFlag: 1}
+        frame = pyzstd.compress(self.record, options)
+        if len(frame) * 8 <= 7 * len(self.record):
+            self.record_size = len(self.record)
+            self.record = frame

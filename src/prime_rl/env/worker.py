@@ -363,6 +363,8 @@ class EnvWorker:
             response = RunResponse(head=episode_head(episode).model_dump(mode="json"))
             if req.record is not None:
                 response.record = episode.to_json(float_decimals=req.record.float_decimals)
+                if req.train is None and req.record.accept_zstd:
+                    response.compress_record()
                 response.index = index_record(episode)
             return response
 

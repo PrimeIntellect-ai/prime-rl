@@ -125,7 +125,12 @@ def record_request(kind: Kind, group_id: str | None) -> RecordRequest | None:
     if not wanting:
         return None
     file = next((monitor for monitor in wanting if isinstance(monitor, FileMonitor)), None)
-    return RecordRequest(float_decimals=file.config.float_decimals) if file is not None else RecordRequest()
+    if file is None:
+        return RecordRequest()
+    return RecordRequest(
+        float_decimals=file.config.float_decimals,
+        accept_zstd=kind == "eval" and file.config.compress_eval_replies,
+    )
 
 
 def wants_live(kind: Kind, group_id: str | None) -> bool:
