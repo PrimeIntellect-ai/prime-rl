@@ -1,6 +1,9 @@
 from types import SimpleNamespace
 
 import pytest
+import verifiers.v1 as vf
+from verifiers.v1.configs.agent import resolve_agent
+from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig, OrchestratorConfig
@@ -8,8 +11,11 @@ from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpoint
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.control.controller import validate_update
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError
+from prime_rl.env.types import TrainRequest
+from prime_rl.env.worker import with_token_limits
 from prime_rl.orchestrator.ckpt import CheckpointManager
 from prime_rl.orchestrator.concurrency import ConcurrencyController
+from prime_rl.orchestrator.envs import TrainEnv
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.types import Progress
 from prime_rl.utils.config import cli
@@ -59,6 +65,8 @@ def test_example_config_live_changes_are_accepted(example):
 
 def test_example_config_frozen_changes_are_rejected(example):
     raw = dump_resolved_config(example)
+    raw["train"]["source"][0]["env"]["agent"]["max_turns"] = 10000
+    raw["eval"]["source"][0]["env"]["agent"]["max_turn_tokens"] = 10000
     raw["seq_len"] += 1
     raw["train"]["source"][0]["sampling"]["logprobs"] = 5
     raw["train"]["group_size"] *= 2
@@ -68,11 +76,73 @@ def test_example_config_frozen_changes_are_rejected(example):
         validate_update(example, raw)
 
     assert error.value.detail["frozen"] == [
+        "train.source[0].env.agent.max_turns",
         "train.source[0].sampling.logprobs",
         "train.sampling.temperature",
         "train.group_size",
+        "eval.source[0].env.agent.max_turn_tokens",
         "seq_len",
     ]
+
+
+def test_live_token_limit_follows_the_group_to_the_worker(example):
+    source = example.train.source[0]
+    source.env.agent.max_turn_tokens = 8
+    source.env.agent.max_total_tokens = 80
+    worker = load_environment(source.env)
+    env = TrainEnv(source, None, [], clients=None, renderer_config=None, algorithm=None)
+    raw = dump_resolved_config(example)
+    raw["train"]["source"][0]["env"]["agent"]["max_turn_tokens"] = 64
+    raw["train"]["source"][0]["env"]["agent"]["max_total_tokens"] = 640
+    updated, changes = validate_update(example, raw)
+    assert {change.path for change in changes} == {
+        "train.source[0].env.agent.max_turn_tokens",
+        "train.source[0].env.agent.max_total_tokens",
+    }
+    env.reconfigure(updated.train.source[0], step=10)
+
+    def for_step(step):
+        run = vf.TrainRunInfo(id="test", work=vf.TrainWorkInfo(step=step))
+        train = TrainRequest.model_validate_json(env.train_request(run).model_dump_json())
+        view = with_token_limits(worker, train)
+        return resolve_agent(view.config.agent, sampling=env.sampling_at(step))
+
+    new = for_step(10)
+    assert new.max_turn_tokens == new.sampling.max_tokens == 64
+    assert new.max_total_tokens == 640
+    assert for_step(9).max_total_tokens == worker.config.agent.max_total_tokens == 80
+    assert for_step(9).sampling.max_tokens == 8
+    assert worker.config.agent.max_turn_tokens == 8
+    env.reconfigure(source, step=11)
+    assert for_step(11).sampling.max_tokens == 8
+    assert for_step(10).sampling.max_tokens == 64
+
+
+@pytest.mark.parametrize("field", ["max_turn_tokens", "max_total_tokens"])
+def test_live_token_limit_only_updates_the_selected_role(example, field):
+    raw = dump_resolved_config(example)
+    raw["train"]["source"][0]["env"] = {
+        "taskset": {"id": "kuhn-poker"},
+        "player0": {"max_turn_tokens": 8},
+        "player1": {"max_turn_tokens": 32},
+    }
+    current = OrchestratorConfig.model_validate(raw)
+    raw = dump_resolved_config(current)
+    role = raw["train"]["source"][0]["env"]["player0"]
+    role[field] = 0
+    with pytest.raises(InvalidConfigError) as error:
+        validate_update(current, raw)
+    assert error.value.detail["errors"]
+    assert not error.value.detail["frozen"]
+
+    raw = dump_resolved_config(current)
+    raw["train"]["source"][0]["env"]["player0"]["max_turn_tokens"] = None
+    updated, changes = validate_update(current, raw)
+    assert [change.path for change in changes] == ["train.source[0].env.player0.max_turn_tokens"]
+    assert updated.train.source[0].token_limits() == {
+        "player0": {"max_turn_tokens": None, "max_total_tokens": None},
+        "player1": {"max_turn_tokens": 32, "max_total_tokens": None},
+    }
 
 
 def test_example_config_length_penalty_is_live(example):
