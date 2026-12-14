@@ -362,6 +362,7 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
     if model_config.model_type == "deepseek_v4":
         model_config.kv_precision = config.dsv4_kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
+        model_config.balance_hca_min_doc_tokens = config.dsv4_balance_hca_min_doc_tokens
     if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
         text_config = model_config.get_text_config()
         text_config.kv_precision = config.dsv4_kv_precision
