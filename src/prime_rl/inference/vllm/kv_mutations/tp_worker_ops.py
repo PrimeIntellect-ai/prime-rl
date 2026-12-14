@@ -1,0 +1,844 @@
+"""Worker-side GPU KV-cache primitives executed via `model_executor.collective_rpc(...)`.
+
+Every function in this module is a top-level picklable function taking `worker` as its
+first argument so `MultiprocExecutor.collective_rpc` (TP >= 2) and
+`UniprocExecutor.collective_rpc` (TP == 1) execute the exact same code path across all
+tensor-parallel ranks simultaneously.
+
+Per-rank KV-head sharding:
+  - For attention layers (`full_attn`, `swa_attn`), rank `r` owns global KV heads
+    `[r * H_local, (r + 1) * H_local)`. When a caller passes global `heads=[...]`, each
+    rank filters to its owned subset `local_heads = [h - r * H_local for h in heads if ...]`.
+    Ranks that own none of the requested heads perform a clean no-op!
+  - For whole-block / token-compaction operations (`worker_cow_copy_blocks`,
+    `worker_compact_groups`), every rank shifts the exact same `(block_id, slot_id)`
+    coordinates across its local shard of every layer (including `sconv`).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from .anatomy import _classify_layer, _infer_axes_4d, _parse_layer_and_pass, get_layer_kv_views
+
+
+def _get_tp_rank_and_size(worker: Any) -> tuple[int, int]:
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        return int(get_tensor_model_parallel_rank()), int(get_tensor_model_parallel_world_size())
+    except Exception:
+        return int(getattr(worker, "rank", 0)), 1
+
+
+def _get_worker_raw_tensor(worker: Any, layer_name: str) -> tuple[Any, torch.Tensor | None]:
+    model_runner = worker.model_runner
+    forward_ctx = model_runner.compilation_config.static_forward_context
+    kv_caches_by_layer: dict[str, torch.Tensor] = getattr(model_runner, "kv_caches_by_layer", {})
+    layer_obj = forward_ctx.get(layer_name)
+    raw = kv_caches_by_layer.get(layer_name)
+    if raw is None and layer_obj is not None:
+        raw = getattr(layer_obj, "kv_cache", None)
+    if isinstance(raw, list):
+        raw = raw[0]
+    if raw is None or not isinstance(raw, torch.Tensor) or raw.numel() == 0:
+        return layer_obj, None
+    return layer_obj, raw
+
+
+def _filter_local_heads(
+    global_heads: list[int] | None,
+    local_num_kv_heads: int,
+    tp_rank: int,
+    tp_size: int,
+    kind: str,
+) -> tuple[bool, list[int] | None]:
+    """Map global head indices to this TP rank's local head indices.
+
+    Returns `(should_run, local_heads)`.
+    - If `global_heads is None`: `(True, None)` (all local heads).
+    - If `kind == "sconv"`: sconv caches pack streams along the head axis; pass through
+      indices in `[0, local_num_kv_heads)`.
+    - For attention layers: rank `tp_rank` owns `[tp_rank * H, (tp_rank + 1) * H)`.
+    """
+    if global_heads is None:
+        return True, None
+    if kind == "sconv" or tp_size <= 1:
+        local = [int(h) for h in global_heads if 0 <= int(h) < local_num_kv_heads]
+        return (len(local) > 0), local
+
+    start_h = tp_rank * local_num_kv_heads
+    end_h = start_h + local_num_kv_heads
+    local = [int(h) - start_h for h in global_heads if start_h <= int(h) < end_h]
+    return (len(local) > 0), local
+
+
+def _permute_to_bnhd(t: torch.Tensor, axes: tuple[int, int, int, int]) -> torch.Tensor:
+    return t.permute(axes)
+
+
+def _select_slots_bnhd(
+    t: torch.Tensor,
+    axes: tuple[int, int, int, int],
+    block_ids: torch.Tensor,
+    slot_ids: torch.Tensor,
+    local_heads: list[int] | None,
+) -> torch.Tensor:
+    bnhd = _permute_to_bnhd(t, axes)
+    sel = bnhd[block_ids, slot_ids]  # [T, H_local, D]
+    if local_heads is not None:
+        h_idx = torch.tensor(local_heads, dtype=torch.long, device=t.device)
+        sel = sel.index_select(1, h_idx)
+    return sel
+
+
+def _write_slots_bnhd(
+    t: torch.Tensor,
+    axes: tuple[int, int, int, int],
+    block_ids: torch.Tensor,
+    slot_ids: torch.Tensor,
+    values: torch.Tensor,
+    local_heads: list[int] | None,
+) -> None:
+    bnhd = _permute_to_bnhd(t, axes)
+    if local_heads is None:
+        bnhd[block_ids, slot_ids] = values.to(dtype=t.dtype)
+    else:
+        cur = bnhd[block_ids, slot_ids]
+        h_idx = torch.tensor(local_heads, dtype=torch.long, device=t.device)
+        cur.index_copy_(1, h_idx, values.to(dtype=t.dtype))
+        bnhd[block_ids, slot_ids] = cur
+
+
+def worker_inspect_layers(
+    worker: Any,
+    group_specs: list[dict[str, Any]],
+    num_blocks: int,
+) -> dict[str, Any]:
+    """Inspect all KV tensors bound on this worker and return serializable metadata."""
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    model_runner = worker.model_runner
+    forward_ctx = model_runner.compilation_config.static_forward_context
+
+    groups_out: list[dict[str, Any]] = []
+    layers_out: dict[str, dict[str, Any]] = {}
+
+    for g in group_specs:
+        gid = g["group_id"]
+        mgr_cls_name = g["manager_cls"]
+        block_size = g["block_size"]
+        sliding_window = g["sliding_window"]
+        layer_names = g["layer_names"]
+        per_layer_spec = g["per_layer_spec"]
+
+        first_lname = layer_names[0]
+        first_lobj = forward_ctx.get(first_lname)
+        group_kind = _classify_layer(first_lname, first_lobj, mgr_cls_name, sliding_window)
+        groups_out.append(
+            {
+                "group_id": gid,
+                "manager_cls": mgr_cls_name,
+                "kind": group_kind,
+                "block_size": block_size,
+                "num_layers": len(layer_names),
+                "layer_names": list(layer_names),
+                "sliding_window": sliding_window,
+            }
+        )
+
+        for lname in layer_names:
+            layer_obj, raw = _get_worker_raw_tensor(worker, lname)
+            if raw is None:
+                continue
+            sp_meta = per_layer_spec.get(lname, {})
+            kind = _classify_layer(lname, layer_obj, mgr_cls_name, sliding_window)
+            layer_id, pass_idx = _parse_layer_and_pass(lname)
+
+            head_size = int(
+                sp_meta.get("head_size")
+                or getattr(layer_obj, "head_dim", getattr(layer_obj, "head_size", 0))
+            )
+            num_kv_heads = int(
+                sp_meta.get("num_kv_heads") or getattr(layer_obj, "num_kv_heads", 0)
+            )
+            eff_block_size = int(getattr(layer_obj, "cache_block_size", block_size))
+
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, head_size)
+            prefer_hnd = kind == "sconv" or hasattr(layer_obj, "_split_kv_cache")
+            block_axis, slot_axis, head_axis, dim_axis = _infer_axes_4d(
+                tuple(k_view.shape),
+                num_blocks,
+                eff_block_size,
+                num_kv_heads,
+                head_size,
+                prefer_hnd=prefer_hnd,
+            )
+            local_num_kv_heads = int(k_view.shape[head_axis])
+
+            layers_out[lname] = {
+                "layer_name": lname,
+                "group_id": gid,
+                "kind": kind,
+                "layer_id": layer_id,
+                "pass_idx": pass_idx,
+                "block_size": eff_block_size,
+                "num_kv_heads": local_num_kv_heads,
+                "head_size": head_size,
+                "sliding_window": sliding_window,
+                "dtype": str(raw.dtype),
+                "tensor_shape": tuple(raw.shape),
+                "tensor_strides": tuple(raw.stride()),
+                "has_split_kv": (v_view is not None),
+                "k_shape": tuple(k_view.shape),
+                "v_shape": tuple(v_view.shape) if v_view is not None else None,
+                "block_axis": block_axis,
+                "slot_axis": slot_axis,
+                "head_axis": head_axis,
+                "dim_axis": dim_axis,
+            }
+
+    return {
+        "tp_rank": tp_rank,
+        "tp_size": tp_size,
+        "groups": groups_out,
+        "layers": layers_out,
+    }
+
+
+def worker_cow_copy_blocks(
+    worker: Any,
+    layer_metas: list[dict[str, Any]],
+    copy_pairs: list[tuple[int, int]],
+) -> int:
+    """Copy `(old_block_id -> new_block_id)` on this worker's GPU across `layer_metas`."""
+    if not copy_pairs or not layer_metas:
+        return 0
+    for meta in layer_metas:
+        layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+        if raw is None:
+            continue
+        k_view, v_view = get_layer_kv_views(layer_obj, raw, meta["head_size"])
+        b_ax = int(meta["block_axis"])
+        for old_bid, new_bid in copy_pairs:
+            k_view.select(b_ax, new_bid).copy_(k_view.select(b_ax, old_bid))
+            if v_view is not None:
+                v_view.select(b_ax, new_bid).copy_(v_view.select(b_ax, old_bid))
+    torch.cuda.synchronize()
+    return len(copy_pairs)
+
+
+def worker_apply_affine(
+    worker: Any,
+    group_payloads: list[dict[str, Any]],
+    k_scale: float,
+    v_scale: float,
+    k_bias: float,
+    v_bias: float,
+    global_heads: list[int] | None = None,
+) -> dict[str, Any]:
+    """Apply `K <- K * k_scale + k_bias`, `V <- V * v_scale + v_bias` on this rank's head shard."""
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    layers_mutated = 0
+    heads_mutated = 0
+
+    for gp in group_payloads:
+        b_ids = gp["block_ids"]
+        s_ids = gp["slot_ids"]
+        if not b_ids:
+            continue
+        b_t = None
+        s_t = None
+        for meta in gp["layers"]:
+            should_run, local_heads = _filter_local_heads(
+                global_heads,
+                int(meta["num_kv_heads"]),
+                tp_rank,
+                tp_size,
+                meta["kind"],
+            )
+            if not should_run:
+                continue
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            if b_t is None:
+                dev = k_view.device
+                b_t = torch.tensor(b_ids, dtype=torch.long, device=dev)
+                s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
+            axes = tuple(meta["axes"])
+            k_cur = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads)
+            k_new = k_cur * k_scale + k_bias if k_bias != 0.0 else k_cur * k_scale
+            _write_slots_bnhd(k_view, axes, b_t, s_t, k_new, local_heads)
+            if v_view is not None:
+                v_cur = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads)
+                v_new = v_cur * v_scale + v_bias if v_bias != 0.0 else v_cur * v_scale
+                _write_slots_bnhd(v_view, axes, b_t, s_t, v_new, local_heads)
+            layers_mutated += 1
+            heads_mutated += len(local_heads) if local_heads is not None else int(meta["num_kv_heads"])
+
+    torch.cuda.synchronize()
+    return {
+        "tp_rank": tp_rank,
+        "layers_mutated": layers_mutated,
+        "heads_mutated": heads_mutated,
+    }
+
+
+def worker_copy_span(
+    worker: Any,
+    group_payloads: list[dict[str, Any]],
+    alpha: float = 1.0,
+    global_heads: list[int] | None = None,
+) -> dict[str, Any]:
+    """Copy/blend `(src_b, src_s) -> (dst_b, dst_s)` on this rank's head shard.
+
+    Optional `zero_dst_block_ids` / `zero_dst_slot_ids` in a group payload zero out
+    newly appended slots (e.g. recycled GPU blocks or slots whose source was evicted
+    from an SWA/sconv sliding window) BEFORE copying any live source entries.
+    """
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    layers_mutated = 0
+
+    for gp in group_payloads:
+        src_b_list = gp.get("src_block_ids") or []
+        src_s_list = gp.get("src_slot_ids") or []
+        dst_b_list = gp.get("dst_block_ids") or []
+        dst_s_list = gp.get("dst_slot_ids") or []
+        zero_b_list = gp.get("zero_dst_block_ids") or []
+        zero_s_list = gp.get("zero_dst_slot_ids") or []
+        if not dst_b_list and not zero_b_list:
+            continue
+        src_b = src_s = dst_b = dst_s = None
+        zero_b = zero_s = None
+        for meta in gp["layers"]:
+            should_run, local_heads = _filter_local_heads(
+                global_heads,
+                int(meta["num_kv_heads"]),
+                tp_rank,
+                tp_size,
+                meta["kind"],
+            )
+            if not should_run:
+                continue
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            dev = k_view.device
+            axes = tuple(meta["axes"])
+
+            if zero_b_list:
+                if zero_b is None:
+                    zero_b = torch.tensor(zero_b_list, dtype=torch.long, device=dev)
+                    zero_s = torch.tensor(zero_s_list, dtype=torch.long, device=dev)
+                k_zero = torch.zeros_like(_select_slots_bnhd(k_view, axes, zero_b, zero_s, local_heads))
+                _write_slots_bnhd(k_view, axes, zero_b, zero_s, k_zero, local_heads)
+                if v_view is not None:
+                    v_zero = torch.zeros_like(_select_slots_bnhd(v_view, axes, zero_b, zero_s, local_heads))
+                    _write_slots_bnhd(v_view, axes, zero_b, zero_s, v_zero, local_heads)
+
+            if src_b_list and dst_b_list:
+                if src_b is None:
+                    src_b = torch.tensor(src_b_list, dtype=torch.long, device=dev)
+                    src_s = torch.tensor(src_s_list, dtype=torch.long, device=dev)
+                    dst_b = torch.tensor(dst_b_list, dtype=torch.long, device=dev)
+                    dst_s = torch.tensor(dst_s_list, dtype=torch.long, device=dev)
+                k_src = _select_slots_bnhd(k_view, axes, src_b, src_s, local_heads).clone()
+                if alpha == 1.0:
+                    k_out = k_src
+                else:
+                    k_dst = _select_slots_bnhd(k_view, axes, dst_b, dst_s, local_heads)
+                    k_out = (1.0 - alpha) * k_dst + alpha * k_src
+                _write_slots_bnhd(k_view, axes, dst_b, dst_s, k_out, local_heads)
+                if v_view is not None:
+                    v_src = _select_slots_bnhd(v_view, axes, src_b, src_s, local_heads).clone()
+                    if alpha == 1.0:
+                        v_out = v_src
+                    else:
+                        v_dst = _select_slots_bnhd(v_view, axes, dst_b, dst_s, local_heads)
+                        v_out = (1.0 - alpha) * v_dst + alpha * v_src
+                    _write_slots_bnhd(v_view, axes, dst_b, dst_s, v_out, local_heads)
+            layers_mutated += 1
+
+    torch.cuda.synchronize()
+    return {"tp_rank": tp_rank, "layers_mutated": layers_mutated}
+
+
+def worker_compact_groups(
+    worker: Any,
+    compact_payloads: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Zero newly allocated suffix blocks and vectorized-gather surviving KV slots on GPU."""
+    tp_rank, _ = _get_tp_rank_and_size(worker)
+    total_slots = 0
+
+    for cp in compact_payloads:
+        src_b_list = cp["src_block_ids"]
+        src_s_list = cp["src_slot_ids"]
+        dst_b_list = cp["dst_block_ids"]
+        dst_s_list = cp["dst_slot_ids"]
+        fresh_block_ids = cp["fresh_block_ids"]
+        if not src_b_list and not fresh_block_ids:
+            continue
+        src_b = src_s = dst_b = dst_s = None
+        for meta in cp["layers"]:
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            axes = tuple(meta["axes"])
+            k_bnhd = _permute_to_bnhd(k_view, axes)
+            for nb in fresh_block_ids:
+                k_bnhd[nb].zero_()
+            if src_b_list:
+                if src_b is None:
+                    dev = k_view.device
+                    src_b = torch.tensor(src_b_list, dtype=torch.long, device=dev)
+                    src_s = torch.tensor(src_s_list, dtype=torch.long, device=dev)
+                    dst_b = torch.tensor(dst_b_list, dtype=torch.long, device=dev)
+                    dst_s = torch.tensor(dst_s_list, dtype=torch.long, device=dev)
+                k_bnhd[dst_b, dst_s] = k_bnhd[src_b, src_s]
+
+            if v_view is not None:
+                v_bnhd = _permute_to_bnhd(v_view, axes)
+                for nb in fresh_block_ids:
+                    v_bnhd[nb].zero_()
+                if src_b_list:
+                    v_bnhd[dst_b, dst_s] = v_bnhd[src_b, src_s]
+        total_slots += len(src_b_list)
+
+    torch.cuda.synchronize()
+    return {"tp_rank": tp_rank, "total_slots_copied": total_slots}
+
+
+def worker_read_kv_checksum(
+    worker: Any,
+    group_payloads: list[dict[str, Any]],
+    global_heads: list[int] | None = None,
+) -> dict[str, Any]:
+    """Compute exact FP32 K/V sum & sum-of-squares checksum on this TP rank."""
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    total_k_sum = 0.0
+    total_k_sq = 0.0
+    total_v_sum = 0.0
+    total_v_sq = 0.0
+    num_layers = 0
+
+    for gp in group_payloads:
+        b_ids = gp["block_ids"]
+        s_ids = gp["slot_ids"]
+        if not b_ids:
+            continue
+        b_t = s_t = None
+        for meta in gp["layers"]:
+            should_run, local_heads = _filter_local_heads(
+                global_heads,
+                int(meta["num_kv_heads"]),
+                tp_rank,
+                tp_size,
+                meta["kind"],
+            )
+            if not should_run:
+                continue
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            if b_t is None:
+                dev = k_view.device
+                b_t = torch.tensor(b_ids, dtype=torch.long, device=dev)
+                s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
+            axes = tuple(meta["axes"])
+            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads).float()
+            total_k_sum += float(kf.sum().item())
+            total_k_sq += float((kf * kf).sum().item())
+            if v_view is not None:
+                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads).float()
+                total_v_sum += float(vf.sum().item())
+                total_v_sq += float((vf * vf).sum().item())
+            num_layers += 1
+
+    return {
+        "tp_rank": tp_rank,
+        "tp_size": tp_size,
+        "num_layers": num_layers,
+        "k_sum": total_k_sum,
+        "k_sq": total_k_sq,
+        "v_sum": total_v_sum,
+        "v_sq": total_v_sq,
+    }
+
+
+def reanchor_aux_worker_request_locked(
+    aux: Any,
+    req_id: str,
+    target_pos: int,
+    *,
+    new_block_hashes: list[bytes] | None = None,
+    preserve_prefix: bool = False,
+    clear_keys: bool = False,
+) -> dict[str, Any]:
+    """Re-anchor one request inside `AuxOutputWorkerConnector` (caller must hold `aux._lock`).
+
+    Handles all mid-session cursor discontinuities cleanly:
+      1. Async-scheduling stop-token rollback on `resumable=True` streaming sessions
+         (e.g. speculative step advanced `capture_cursor` to `N+1`, scheduler rolled back to `N`).
+      2. True KV eviction/compaction (`evict_and_compact_tokens` / `evict_blocks`) that shrinks
+         `num_computed_tokens` and updates `req.block_hashes`.
+      3. Cross-session KV append/import (`import_span_kv`) or mid-block fork hydration.
+
+    Ensures `RoutedExpertsBuffer._requests[req_id]` has a valid partial tail when
+    `target_pos % block_size != 0` so subsequent `buffer.capture(req_id, target_pos, rows)`
+    never fails contiguity assertions, and keeps `state.aux_output_keys` refcounts balanced.
+    """
+    buf = getattr(aux, "_buffer", None)
+    if buf is None:
+        return {"active": False}
+
+    state = aux._requests.get(req_id)
+    if state is None:
+        return {"active": True, "found": False}
+
+    block_size = int(buf.block_size)
+    target = max(0, int(target_pos))
+    target_block_start = (target // block_size) * block_size
+    local_start = target - target_block_start
+
+    # Sync `state.aux_output_keys` with updated scheduler hashes (atomic retain-then-release
+    # so shared prefix keys never drop to 0 refcount and teardown never hits KeyError).
+    if new_block_hashes is not None:
+        from vllm.distributed.aux_output_connector.routed_experts import routed_experts_keys
+
+        new_keys = routed_experts_keys(new_block_hashes, str(aux._generation))
+        release_keys = list(reversed(state.aux_output_keys))
+        state.aux_output_keys = list(new_keys)
+        if new_keys or release_keys:
+            aux._publish_blocks([], retain_keys=new_keys, release_keys=release_keys)
+    elif clear_keys and state.aux_output_keys:
+        release_keys = list(reversed(state.aux_output_keys))
+        state.aux_output_keys.clear()
+        aux._publish_blocks([], release_keys=release_keys)
+
+    # Fast exact rewind when rewinding within the current incomplete tail block.
+    tail = buf._requests.get(req_id)
+    if (
+        preserve_prefix
+        and tail is not None
+        and tail.block_start == target_block_start
+        and local_start <= tail.length
+    ):
+        if local_start == 0:
+            buf.discard(req_id)
+        else:
+            tail.length = local_start
+        state.capture_cursor = target
+        state.scheduled_cursor = target
+        state.emit_cursor = min(state.emit_cursor, target)
+        return {"active": True, "found": True, "new_cursor": target, "mode": "tail_rewind"}
+
+    # General rewind / re-anchor: optionally preserve [target_block_start, target) if it is
+    # still sitting in an unkeyed pending block (e.g. async rollback across a block boundary).
+    saved_prefix = None
+    kept_pending: list[tuple[int, Any]] = []
+    for start, rows in state.pending_blocks:
+        if preserve_prefix and start < target_block_start:
+            kept_pending.append((start, rows))
+        else:
+            if preserve_prefix and start == target_block_start and local_start > 0:
+                saved_prefix = rows[:local_start].copy()
+            buf.release_block(rows)
+    state.pending_blocks = kept_pending
+
+    buf.discard(req_id)
+    if local_start > 0:
+        new_tail = buf._tail(req_id, target_block_start)
+        if saved_prefix is not None:
+            buf._rows[new_tail.slot, :local_start] = saved_prefix
+        else:
+            buf._rows[new_tail.slot, :local_start] = 0
+        new_tail.length = local_start
+
+    state.capture_cursor = target
+    state.scheduled_cursor = target
+    if preserve_prefix:
+        state.emit_cursor = min(state.emit_cursor, target)
+    else:
+        state.emit_cursor = target
+    return {"active": True, "found": True, "new_cursor": target, "mode": "reanchor"}
+
+
+def worker_reanchor_aux_output(
+    worker: Any,
+    req_id: str,
+    new_computed_tokens: int,
+    clear_keys: bool = True,
+    new_block_hashes: list[bytes] | None = None,
+) -> dict[str, Any]:
+    """Re-anchor worker-side `AuxOutputWorkerConnector` after mid-session KV eviction/compaction.
+
+    Prevents `"auxiliary output capture moved backwards"`, `"capture is not contiguous"`, and
+    stale `emit_cursor` mismatches when `enable_return_routed_experts=True` is combined with
+    `resumable=True` KV eviction or import.
+    """
+    aux = getattr(worker.model_runner, "aux_output_connector", None)
+    if aux is None or getattr(aux, "_buffer", None) is None:
+        return {"active": False}
+
+    with aux._lock:
+        return reanchor_aux_worker_request_locked(
+            aux,
+            req_id,
+            int(new_computed_tokens),
+            new_block_hashes=new_block_hashes,
+            preserve_prefix=False,
+            clear_keys=(clear_keys and new_block_hashes is None),
+        )
+
+
+def worker_snapshot_routed_experts(
+    worker: Any,
+    req_id: str,
+    start_pos: int = 0,
+    end_pos: int | None = None,
+) -> Any:
+    """Snapshot captured routed_experts `[T, num_layers, top_k]` for a parked session.
+
+    Invoked before inter-turn KV eviction re-anchors `AuxOutputWorkerConnector` so
+    exact per-turn routed experts are preserved for R3 replay even on dropped spans.
+    """
+    import numpy as np
+
+    aux = getattr(worker.model_runner, "aux_output_connector", None)
+    if aux is None or aux._buffer is None or aux._store is None:
+        return None
+    from vllm.distributed.aux_output_connector.routed_experts import materialize_routed_experts
+
+    with aux._lock:
+        state = aux._requests.get(req_id)
+        if state is None or state.capture_cursor is None:
+            return None
+        token_end = int(state.capture_cursor)
+        if end_pos is not None:
+            token_end = min(token_end, int(end_pos))
+        if token_end <= start_pos:
+            return None
+        buf = aux._buffer
+        store = aux._store
+        block_size = buf.block_size
+        stored_end = min(token_end // block_size, len(state.aux_output_keys)) * block_size
+        parts = []
+        if start_pos < stored_end:
+            first_blk = start_pos // block_size
+            stored = materialize_routed_experts(
+                store,
+                state.aux_output_keys[first_blk : stored_end // block_size],
+                shape_per_token=buf.shape_per_token,
+                dtype=buf.dtype,
+            )
+            local_start = start_pos % block_size
+            parts.append(stored[local_start : local_start + stored_end - start_pos])
+        buf_start = max(start_pos, stored_end)
+        if buf_start < token_end:
+            suffix = buf.read(req_id, buf_start, token_end, state.pending_blocks)
+            parts.append(suffix)
+        return np.concatenate(parts, axis=0).copy() if parts else None
+
+
+def worker_kv_stats(
+    worker: Any,
+    group_payloads: list[dict[str, Any]],
+    global_heads: list[int] | None = None,
+) -> dict[str, Any]:
+    """Compute per-(layer, position, head) K/V L2 norm, mean, and std on GPU.
+
+    Returns compact FP32 summary statistics per layer on this TP rank together with
+    each layer's owned `global_head_ids` so TP ranks merge cleanly on the caller.
+    """
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    layer_stats: list[dict[str, Any]] = []
+
+    for gp in group_payloads:
+        b_ids = gp["block_ids"]
+        s_ids = gp["slot_ids"]
+        if not b_ids:
+            continue
+        b_t = s_t = None
+        for meta in gp["layers"]:
+            local_num_heads = int(meta["num_kv_heads"])
+            should_run, local_heads = _filter_local_heads(
+                global_heads,
+                local_num_heads,
+                tp_rank,
+                tp_size,
+                meta["kind"],
+            )
+            if not should_run:
+                continue
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            if b_t is None:
+                dev = k_view.device
+                b_t = torch.tensor(b_ids, dtype=torch.long, device=dev)
+                s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
+
+            axes = tuple(meta["axes"])
+            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads).float()  # [T, H_sel, D]
+            k_norm = kf.norm(dim=-1)  # [T, H_sel]
+            k_mean = kf.mean(dim=-1)
+            k_std = kf.std(dim=-1, unbiased=False)
+
+            if v_view is not None:
+                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads).float()
+                v_norm = vf.norm(dim=-1)
+                v_mean = vf.mean(dim=-1)
+                v_std = vf.std(dim=-1, unbiased=False)
+            else:
+                v_norm = v_mean = v_std = None
+
+            head_offset = 0 if (meta["kind"] == "sconv" or tp_size <= 1) else tp_rank * local_num_heads
+            if local_heads is None:
+                owned_global_heads = [head_offset + h for h in range(local_num_heads)]
+            else:
+                owned_global_heads = [head_offset + int(h) for h in local_heads]
+
+            layer_stats.append(
+                {
+                    "layer_name": meta["layer_name"],
+                    "layer_id": int(meta["layer_id"]),
+                    "pass_idx": int(meta["pass_idx"]),
+                    "kind": meta["kind"],
+                    "valid_indices": list(gp.get("valid_indices", range(len(b_ids)))),
+                    "global_head_ids": owned_global_heads,
+                    "k_norm": k_norm.cpu().tolist(),
+                    "k_mean": k_mean.cpu().tolist(),
+                    "k_std": k_std.cpu().tolist(),
+                    "v_norm": v_norm.cpu().tolist() if v_norm is not None else None,
+                    "v_mean": v_mean.cpu().tolist() if v_mean is not None else None,
+                    "v_std": v_std.cpu().tolist() if v_std is not None else None,
+                }
+            )
+
+    return {
+        "tp_rank": tp_rank,
+        "tp_size": tp_size,
+        "layers": layer_stats,
+    }
+
+
+def worker_probe_attention(
+    worker: Any,
+    query_group_payloads: list[dict[str, Any]],
+    key_group_payloads: list[dict[str, Any]],
+    global_heads: list[int] | None = None,
+    metric: str = "softmax",
+    temperature: float = 1.0,
+    value_weighted: bool = False,
+) -> dict[str, Any]:
+    """Compute GPU attention affinity between `query_positions` and `key_positions` in KV space.
+
+    Uses stored K vectors at `query_positions` as probe queries against stored K vectors at
+    `key_positions` across attention layers:
+      - `metric="softmax"`: softmax((K_q @ K_k^T) / (sqrt(D) * temperature)) over keys
+      - `metric="dot"`: (K_q @ K_k^T) / sqrt(D)
+      - `metric="cosine"`: cosine_similarity(K_q, K_k)
+    Optionally weights key affinities by `||V_k||_2` (`value_weighted=True`, H2O-style).
+    Reduces over query positions (mean and max) on GPU to return `[H_local, T_key]`.
+    """
+    import math as _math
+
+    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    key_by_group = {gp["group_id"]: gp for gp in key_group_payloads}
+    layer_out: list[dict[str, Any]] = []
+    temp = max(float(temperature), 1e-6)
+
+    for q_gp in query_group_payloads:
+        gid = q_gp["group_id"]
+        k_gp = key_by_group.get(gid)
+        if k_gp is None or not q_gp["block_ids"] or not k_gp["block_ids"]:
+            continue
+
+        qb_t = qs_t = kb_t = ks_t = None
+        for meta in q_gp["layers"]:
+            if meta["kind"] == "sconv":
+                continue
+            local_num_heads = int(meta["num_kv_heads"])
+            should_run, local_heads = _filter_local_heads(
+                global_heads,
+                local_num_heads,
+                tp_rank,
+                tp_size,
+                meta["kind"],
+            )
+            if not should_run:
+                continue
+            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+            if raw is None:
+                continue
+            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
+            if qb_t is None:
+                dev = k_view.device
+                qb_t = torch.tensor(q_gp["block_ids"], dtype=torch.long, device=dev)
+                qs_t = torch.tensor(q_gp["slot_ids"], dtype=torch.long, device=dev)
+                kb_t = torch.tensor(k_gp["block_ids"], dtype=torch.long, device=dev)
+                ks_t = torch.tensor(k_gp["slot_ids"], dtype=torch.long, device=dev)
+
+            axes = tuple(meta["axes"])
+            kq = _select_slots_bnhd(k_view, axes, qb_t, qs_t, local_heads).float()  # [Tq, H, D]
+            kk = _select_slots_bnhd(k_view, axes, kb_t, ks_t, local_heads).float()  # [Tk, H, D]
+            head_dim = max(int(kq.shape[-1]), 1)
+
+            if metric == "cosine":
+                kq_n = torch.nn.functional.normalize(kq, dim=-1, eps=1e-6)
+                kk_n = torch.nn.functional.normalize(kk, dim=-1, eps=1e-6)
+                aff = torch.einsum("qhd,khd->hqk", kq_n, kk_n)
+            else:
+                scale = 1.0 / (_math.sqrt(head_dim) * (temp if metric == "softmax" else 1.0))
+                aff = torch.einsum("qhd,khd->hqk", kq, kk) * scale
+                if metric == "softmax":
+                    aff = torch.softmax(aff, dim=-1)
+
+            if value_weighted and v_view is not None:
+                vk = _select_slots_bnhd(v_view, axes, kb_t, ks_t, local_heads).float()  # [Tk, H, D]
+                v_norm = vk.norm(dim=-1).transpose(0, 1).unsqueeze(1)  # [H, 1, Tk]
+                aff = aff * v_norm
+
+            mean_scores = aff.mean(dim=1)  # [H, Tk]
+            max_scores = aff.max(dim=1).values  # [H, Tk]
+
+            head_offset = 0 if tp_size <= 1 else tp_rank * local_num_heads
+            if local_heads is None:
+                owned_global_heads = [head_offset + h for h in range(local_num_heads)]
+            else:
+                owned_global_heads = [head_offset + int(h) for h in local_heads]
+
+            layer_out.append(
+                {
+                    "layer_name": meta["layer_name"],
+                    "layer_id": int(meta["layer_id"]),
+                    "pass_idx": int(meta["pass_idx"]),
+                    "kind": meta["kind"],
+                    "valid_key_indices": list(k_gp.get("valid_indices", range(len(k_gp["block_ids"])))),
+                    "global_head_ids": owned_global_heads,
+                    "mean_scores": mean_scores.cpu().tolist(),
+                    "max_scores": max_scores.cpu().tolist(),
+                }
+            )
+
+    return {
+        "tp_rank": tp_rank,
+        "tp_size": tp_size,
+        "metric": metric,
+        "value_weighted": bool(value_weighted),
+        "layers": layer_out,
+    }
+
+
+

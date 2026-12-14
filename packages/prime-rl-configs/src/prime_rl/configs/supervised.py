@@ -34,7 +34,7 @@ class BaseDataConfig(BaseConfig):
     micro_batch_size: int = Field(1, ge=1)
     """Per-step micro batch size. ``batch_size`` must be divisible by this."""
 
-    num_workers: int = Field(1, ge=1)
+    num_workers: int = Field(1, ge=0)
     """Number of dataloader worker processes. Batches are prepared and pinned in the background so tokenization/packing overlaps with training."""
 
     pad_to_seq_len: bool = False

@@ -71,6 +71,59 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
+def _kv_session_manager(request: Request):
+    mgr = getattr(request.app.state, "kv_session_manager", None)
+    if mgr is None:
+        from prime_rl.inference.vllm.kv_mutations.session_manager import KVStreamingSessionManager
+
+        idle_ttl_s = getattr(request.app.state, "kv_session_idle_ttl_s", 900.0)
+        mgr = KVStreamingSessionManager(engine_client(request), idle_ttl_s=idle_ttl_s)
+        mgr.start_sweeper()
+        request.app.state.kv_session_manager = mgr
+    return mgr
+
+
+@router.post("/kv_lab_rpc")
+async def kv_lab_rpc(request: Request):
+    data = await request.json()
+    op = data["op"]
+    payload = data.get("payload", {})
+    result = await engine_client(request).engine_core.call_utility_async("kv_lab_rpc", op, payload)
+    return {"status": "ok", "result": result}
+
+
+@router.post("/kv_lab/session/turn")
+async def kv_lab_session_turn(request: Request):
+    from prime_rl.inference.vllm.kv_mutations.session_manager import ContextLengthExceededError
+
+    data = await request.json()
+    try:
+        result = await _kv_session_manager(request).run_turn(
+            session_id=str(data["session_id"]),
+            token_ids=data["token_ids"],
+            sampling_params=data.get("sampling_params"),
+            return_routed_experts=bool(data.get("return_routed_experts", True)),
+            snapshot_routed_experts_start=data.get("snapshot_routed_experts_start"),
+            init_snapshot_id=data.get("init_snapshot_id"),
+        )
+    except ContextLengthExceededError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "result": result}
+
+
+@router.post("/kv_lab/session/close")
+async def kv_lab_session_close(request: Request):
+    data = await request.json()
+    result = await _kv_session_manager(request).close_session(str(data["session_id"]))
+    return {"status": "ok", "result": result}
+
+
+@router.get("/kv_lab/sessions")
+async def kv_lab_sessions(request: Request):
+    result = await _kv_session_manager(request).list_sessions()
+    return {"status": "ok", "result": result}
+
+
 @admin_router.post("/update_weights")
 async def update_weights(request: Request):
     data = await request.json()
@@ -187,6 +240,14 @@ async def custom_init_app_state(
 
     state.liveness_timeout_seconds = args.liveness_timeout_seconds
     state.admin_token_digest = expected_admin_digest(args.admin_token_var)
+    state.enable_kv_mutations = bool(getattr(args, "enable_kv_mutations", False))
+    state.kv_session_idle_ttl_s = getattr(args, "kv_session_idle_ttl_s", 900.0)
+    if state.enable_kv_mutations:
+        from prime_rl.inference.vllm.kv_mutations.session_manager import KVStreamingSessionManager
+
+        mgr = KVStreamingSessionManager(engine_client, idle_ttl_s=state.kv_session_idle_ttl_s)
+        mgr.start_sweeper()
+        state.kv_session_manager = mgr
     if state.admin_token_digest is None:
         logger.warning(
             f"${args.admin_token_var} and ${digest_var(args.admin_token_var)} are not set: the admin routes (weight updates, pause/resume, "
@@ -244,6 +305,24 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     drop_unused_routes(app)
     app.include_router(router)
     app.include_router(admin_router)
+    orig_lifespan = app.router.lifespan_context
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _kv_cleanup_lifespan(fastapi_app: FastAPI):
+        async with orig_lifespan(fastapi_app) as state:
+            try:
+                yield state
+            finally:
+                mgr = getattr(fastapi_app.state, "kv_session_manager", None)
+                if mgr is not None:
+                    try:
+                        await mgr.close_all_sessions()
+                    except Exception as exc:
+                        logger.debug("KV session shutdown cleanup failed: %s", exc)
+
+    app.router.lifespan_context = _kv_cleanup_lifespan
     return app
 
 

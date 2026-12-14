@@ -237,6 +237,7 @@ class Orchestrator:
             train_client_type="renderer",
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
+            kv_programming=config.kv_programming,
         )
         self.admin_plane = setup_admin_plane(
             config.model.client, config.model.name, roles=config.inference_metrics_roles
@@ -407,6 +408,7 @@ class Orchestrator:
             roles=config.inference_metrics_roles,
             on_load=self.concurrency.observe,
             log_metrics=config.collect_inference_metrics,
+            exclude_deferred_waiting=config.kv_programming,
         )
         await self.inference_metrics.start()
         # One awaited scrape so the concurrency controller derives (and logs) its

@@ -46,6 +46,9 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         # counts exchange would no longer feed the dispatch all-to-all, so inductor could order the two differently
         # on ranks with different sequence lengths, leaving the ranks in mismatched collectives.
         "prime_rl_collectives::all_to_all_counts",
+        # CP short-conv left halo returns only `[B, halo_size, C]` (~14 KiB). Saving it avoids replaying the
+        # asymmetric halo collective inside AC backward where Inductor could interleave it with Ulysses all-to-alls.
+        "prime_rl_collectives::cp_left_halo_forward",
     }
 )
 

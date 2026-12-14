@@ -1104,6 +1104,7 @@ def forward(
     # True when seq_lens holds the full pre-CP-shard document boundaries
     # (kept global because documents can straddle the shard cut).
     seq_lens_are_pre_shard: bool = False,
+    mvcc_plan: object | None = None,
 ) -> PrimeLmOutput:
     kwargs = {
         "input_ids": input_ids,
@@ -1123,5 +1124,8 @@ def forward(
 
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts
+
+    if mvcc_plan is not None:
+        kwargs["mvcc_plan"] = mvcc_plan
 
     return cast_float_and_contiguous(model(**kwargs))

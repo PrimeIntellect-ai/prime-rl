@@ -1,0 +1,1156 @@
+"""Single-pass MVCC FlexAttention compiler for native PrimeRL Inkling 2.
+
+Compiles a batch of multi-turn `MutationProgram` trajectories (each carrying
+deterministic inter-turn KV-cache mutations: `evict_blocks`,
+`evict_and_compact_tokens`, `scale_kv`, `affine_kv`, `copy_span_kv`) into an
+`Inkling2MVCCPlan` that replays the exact live vLLM inference state in ONE
+single-pass differentiable `FlexAttention` forward + backward pass:
+
+  1. Shadow Columns: in-place KV edits (`scale_kv`, `affine_kv`, `copy_span_kv`)
+     allocate differentiable shadow KV columns on only the affected layers/heads,
+     preserving exact pre-edit K/V for earlier turns and post-edit K/V for later
+     turns without sequential turn-by-turn replay.
+  2. Physical Distance (`alive_dist`) & Log Scaling (`alive_pos`): tracks the
+     exact compacted physical slot of every surviving KV column at every turn
+     epoch `e`, so relative-bias `score_mod`, sliding-window `BlockMask`, and
+     global-layer `log_scaling` match live vLLM post-eviction positions exactly.
+  3. Short-Conv (`sconv`) Boundary Patch: precomputes per-lag source gather
+     indices (`sconv_src_idx`) across all 4 Inkling 2 convolution streams
+     (`k_sconv`, `v_sconv`, `post_attention_convolution`, `post_mlp_convolution`),
+     modeling `InklingConvState`'s `SlidingWindowManager(W=kernel_size)` so
+     post-eviction convolution taps match live vLLM bit-for-bit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal, Sequence
+
+import numpy as np
+import torch
+from torch import Tensor
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+from torch.nn.attention.flex_attention import flex_attention as _flex_attention
+
+from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+    AgentTraceProgram,
+    ForkSpec,
+    MutationOp,
+    MutationProgram,
+    TurnSegment,
+)
+from prime_rl.trainer.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+
+# Dynamic-shape compiled flex_attention for variable-length MVCC shadow KV plans.
+mvcc_flex_attention = torch.compile(_flex_attention, dynamic=True)
+_DEFAULT_MVCC_FLEX_ATTENTION = mvcc_flex_attention
+# Static-shape compiled flex_attention for eviction-only MVCC plans (KV_LEN == Q_LEN, fixed E_bucket).
+mvcc_flex_attention_static = torch.compile(_flex_attention, dynamic=False)
+
+# Minimum epoch bucket for `kv_phys_pos` (`[1, E_bucket, S_kv_bucket]`) so rollouts
+# with varying turn counts (1..64, covering max_turns=50) reuse one compiled static graph
+# without mid-run shape jumps or recompiles.
+MVCC_MIN_EPOCH_BUCKET = 64
+# Minimum shadow-column bucket (128-aligned for flex_attention block masks) when shadow
+# steps append columns beyond the base sequence length `S`.
+MVCC_MIN_SHADOW_BUCKET = 512
+
+
+def _bucket_epochs(num_epochs: int, min_bucket: int = MVCC_MIN_EPOCH_BUCKET) -> int:
+    b = max(1, int(min_bucket))
+    while b < num_epochs:
+        b *= 2
+    return b
+
+
+def _bucket_kv_len(raw_kv_len: int, base_seq_len: int, min_shadow_bucket: int = MVCC_MIN_SHADOW_BUCKET) -> int:
+    if raw_kv_len <= base_seq_len:
+        return base_seq_len
+    extra = raw_kv_len - base_seq_len
+    b = max(128, int(min_shadow_bucket))
+    while b < extra:
+        b *= 2
+    return base_seq_len + b
+
+
+def segment_computed_tokens(seg: TurnSegment) -> list[int]:
+    """Return the exact input tokens whose forward pass + KV cache vLLM computed in `seg`."""
+    if seg.dropped_trailing_token and len(seg.generated_token_ids) > 0:
+        return list(seg.input_token_ids) + list(seg.generated_token_ids[:-1])
+    return list(seg.input_token_ids) + list(seg.generated_token_ids)
+
+
+def program_total_computed_tokens(program: MutationProgram) -> int:
+    if program.is_multi_agent():
+        return sum(
+            len(segment_computed_tokens(seg))
+            for agent in program.agents
+            for seg in agent.segments
+        )
+    return sum(len(segment_computed_tokens(seg)) for seg in program.segments)
+
+
+@dataclass
+class ShadowStep:
+    """One vectorized differentiable shadow-column append op on `[B, H_kv, T, D]`."""
+
+    kind: Literal["affine", "copy_blend", "import_append", "zero"]
+    src_indices: Tensor | None = None  # int64 [M] indices into current K/V buffer (-1 => zero for import_append)
+    dst_indices: Tensor | None = None  # int64 [M] for copy_blend
+    k_scale: float = 1.0
+    v_scale: float = 1.0
+    k_bias: float = 0.0
+    v_bias: float = 0.0
+    alpha: float = 1.0
+    heads: tuple[int, ...] | None = None  # None => all KV heads
+    detach: bool = False  # Option B stop-gradient toggle for cross-agent KV reads
+    zero_count: int = 0  # used when kind == "zero"
+
+
+@torch.compiler.disable
+def _materialize_shadow_kv_eager(
+    k: Tensor,
+    v: Tensor,
+    shadow_steps: Sequence[ShadowStep],
+    total_kv_len: int,
+    kv_head_indices: tuple[int, ...] | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Eagerly append differentiable shadow columns (and optional zero padding up to `total_kv_len`).
+
+    Marked `@torch.compiler.disable` so arbitrary Python `shadow_steps` lists (length, `kind`,
+    `k_scale`, `v_scale`, `heads`, `alpha`, `detach`) never cause Dynamo guard failures or
+    recompiles of the outer compiled decoder layers.
+    """
+    B, H_kv, _, D = k.shape
+    device = k.device
+    dtype = k.dtype
+    if kv_head_indices is not None and len(kv_head_indices) != H_kv:
+        raise ValueError(f"kv_head_indices length ({len(kv_head_indices)}) != local H_kv ({H_kv})")
+    local_global_heads = kv_head_indices if kv_head_indices is not None else tuple(range(H_kv))
+
+    def _head_mask(step_heads: tuple[int, ...]) -> Tensor:
+        head_set = set(step_heads)
+        return torch.tensor(
+            [gh in head_set for gh in local_global_heads],
+            dtype=torch.bool,
+            device=device,
+        ).view(1, H_kv, 1, 1)
+
+    k_cur = k
+    v_cur = v
+
+    for step in shadow_steps:
+        if step.kind == "zero":
+            k_new = torch.zeros((B, H_kv, step.zero_count, D), device=device, dtype=dtype)
+            v_new = torch.zeros((B, H_kv, step.zero_count, D), device=device, dtype=dtype)
+            k_cur = torch.cat([k_cur, k_new], dim=2)
+            v_cur = torch.cat([v_cur, v_new], dim=2)
+            continue
+
+        assert step.src_indices is not None
+        src_idx = step.src_indices
+        if src_idx.device != device:
+            src_idx = src_idx.to(device)
+
+        if step.kind == "affine":
+            k_base = k_cur.index_select(2, src_idx)
+            v_base = v_cur.index_select(2, src_idx)
+            k_mut = (k_base.float() * step.k_scale + step.k_bias).to(dtype)
+            v_mut = (v_base.float() * step.v_scale + step.v_bias).to(dtype)
+            if step.heads is not None:
+                h_mask = _head_mask(step.heads)
+                k_new = torch.where(h_mask, k_mut, k_base)
+                v_new = torch.where(h_mask, v_mut, v_base)
+            else:
+                k_new, v_new = k_mut, v_mut
+        elif step.kind == "import_append":
+            valid_mask = (src_idx >= 0).view(1, 1, -1, 1)
+            safe_idx = src_idx.clamp(min=0)
+            k_src = k_cur.index_select(2, safe_idx)
+            v_src = v_cur.index_select(2, safe_idx)
+            if step.detach:
+                k_src = k_src.detach()
+                v_src = v_src.detach()
+            k_src = torch.where(valid_mask, k_src, torch.zeros_like(k_src))
+            v_src = torch.where(valid_mask, v_src, torch.zeros_like(v_src))
+            if step.heads is not None:
+                h_mask = _head_mask(step.heads)
+                k_new = torch.where(h_mask, k_src, torch.zeros_like(k_src))
+                v_new = torch.where(h_mask, v_src, torch.zeros_like(v_src))
+            else:
+                k_new, v_new = k_src, v_src
+        else:
+            assert step.dst_indices is not None
+            dst_idx = step.dst_indices
+            if dst_idx.device != device:
+                dst_idx = dst_idx.to(device)
+            k_src = k_cur.index_select(2, src_idx)
+            v_src = v_cur.index_select(2, src_idx)
+            if step.detach:
+                k_src = k_src.detach()
+                v_src = v_src.detach()
+            k_dst = k_cur.index_select(2, dst_idx)
+            v_dst = v_cur.index_select(2, dst_idx)
+            a = float(step.alpha)
+            if a == 1.0:
+                k_mut, v_mut = k_src, v_src
+            else:
+                k_mut = ((1.0 - a) * k_dst.float() + a * k_src.float()).to(dtype)
+                v_mut = ((1.0 - a) * v_dst.float() + a * v_src.float()).to(dtype)
+            if step.heads is not None:
+                h_mask = _head_mask(step.heads)
+                k_new = torch.where(h_mask, k_mut, k_dst)
+                v_new = torch.where(h_mask, v_mut, v_dst)
+            else:
+                k_new, v_new = k_mut, v_mut
+
+        k_cur = torch.cat([k_cur, k_new], dim=2)
+        v_cur = torch.cat([v_cur, v_new], dim=2)
+
+    pad_cols = total_kv_len - k_cur.shape[2]
+    if pad_cols > 0:
+        pad = torch.zeros((B, H_kv, pad_cols, D), device=device, dtype=dtype)
+        k_cur = torch.cat([k_cur, pad], dim=2)
+        v_cur = torch.cat([v_cur, pad], dim=2)
+
+    return k_cur, v_cur
+
+
+@dataclass
+class LayerMVCCPlan:
+    """Compiled MVCC attention schedule for a bucket of layers sharing the same edit history."""
+
+    is_sliding: bool
+    sliding_window: int | None
+    total_kv_len: int
+    shadow_steps: list[ShadowStep]
+    q_epoch: Tensor  # int32 [1, S]
+    q_phys_pos: Tensor  # int32 [1, S]
+    kv_phys_pos: Tensor  # int32 [1, E_bucket, total_kv_len]
+    block_mask: BlockMask
+    has_shadow_steps: bool = False
+    raw_kv_len: int = 0
+
+    def __post_init__(self) -> None:
+        self.has_shadow_steps = bool(self.shadow_steps)
+        if self.raw_kv_len <= 0:
+            self.raw_kv_len = self.total_kv_len
+
+    def materialize_kv(
+        self,
+        k: Tensor,
+        v: Tensor,
+        *,
+        kv_head_indices: tuple[int, ...] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Append differentiable shadow columns to `k, v` of shape `[B, H_kv, S, D]`.
+
+        Under Ulysses context parallelism, `k` and `v` hold only this rank's local
+        KV head slice; pass `kv_head_indices` with the corresponding global KV head
+        IDs so head-scoped `ShadowStep` edits apply to the exact right local heads.
+        """
+        if not self.has_shadow_steps and k.shape[2] == self.total_kv_len:
+            return k, v
+        return _materialize_shadow_kv_eager(
+            k, v, self.shadow_steps, self.total_kv_len, kv_head_indices=kv_head_indices
+        )
+
+    def make_score_mod(self, rel_logits: Tensor, rel_extent: int):
+        q_epoch = self.q_epoch
+        q_phys_pos = self.q_phys_pos
+        kv_phys_pos = self.kv_phys_pos
+
+        def score_mod(score, b, h, q_idx, kv_idx):
+            e = q_epoch[b, q_idx]
+            dist = q_phys_pos[b, q_idx] - kv_phys_pos[b, e, kv_idx]
+            valid = (dist >= 0) & (dist < rel_extent)
+            return score + rel_logits[b, q_idx, h, dist.clamp(0, rel_extent - 1)] * valid
+
+        return score_mod
+
+
+@dataclass
+class Inkling2MVCCPlan:
+    """Complete compiled MVCC plan attached to one packed `Inkling2ForCausalLM` / `Inkling2LoopForCausalLM` forward call."""
+
+    position_ids: Tensor  # int64 [1, S] compacted physical positions (for global log_scaling)
+    sconv_src_idx: Tensor  # int64 [K, 1, S] per-lag gather index (-1 => zero) for all 4 sconv streams
+    layer_plans: list[LayerMVCCPlan]  # len == num_layer_visits (== num_hidden_layers when non-looped)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    sconv_is_identity: bool = False  # True iff sconv_src_idx is bit-identical to sequential (t - lag) within each doc
+
+    @property
+    def effective_sconv_src_idx(self) -> Tensor | None:
+        """Return ``None`` when sconv taps match sequential ``t - lag`` (enabling the O(1) CP halo path)."""
+        return None if self.sconv_is_identity else self.sconv_src_idx
+
+    def for_visit(self, visit: int) -> LayerMVCCPlan:
+        return self.layer_plans[visit]
+
+    def for_layer(self, layer_idx: int) -> LayerMVCCPlan:
+        return self.layer_plans[layer_idx]
+
+
+def _op_applies_to_layer(op: MutationOp, layer_idx: int, is_sliding: bool, pass_idx: int = 0) -> bool:
+    """Return True if a KV-value mutation op (`scale_kv`, `affine_kv`, `copy_span_kv`, `import_span_kv`) hits `(layer_idx, pass_idx)`."""
+    scope = op.scope
+    if scope == "full_attn" and is_sliding:
+        return False
+    if scope == "swa_attn" and not is_sliding:
+        return False
+    if scope == "sconv":
+        return False
+    if op.layer_ids is not None and layer_idx not in op.layer_ids:
+        return False
+    if op.passes is not None and pass_idx not in op.passes:
+        return False
+    return True
+
+
+def _program_unit_block_size(prog: MutationProgram | None, default: int) -> int:
+    """Resolve the authoritative `unit_block_size` for a single `MutationProgram`."""
+    if prog is not None and isinstance(prog.metadata, dict):
+        meta_ubs = prog.metadata.get("unit_block_size")
+        if isinstance(meta_ubs, int) and meta_ubs > 0:
+            return meta_ubs
+    return int(default)
+
+
+def _evicted_positions_for_op(op: MutationOp, cur_len: int, unit_block_size: int) -> set[int]:
+    """Compute the exact physical positions dropped by `evict_blocks` or `evict_and_compact_tokens`."""
+    if op.op == "evict_blocks":
+        blocks = sorted(set(int(b) for b in (op.blocks or [])))
+        max_evictable_blk = max(0, (cur_len - 1) // unit_block_size)
+        dropped: set[int] = set()
+        for blk in blocks:
+            if 0 <= blk < max_evictable_blk:
+                s = blk * unit_block_size
+                e = min(cur_len, (blk + 1) * unit_block_size)
+                dropped.update(range(s, e))
+        if blocks and not dropped:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "MVCC evict_blocks dropped 0 positions for blocks=%s (cur_len=%d, unit_block_size=%d, max_evictable_blk=%d) — possible unit_block_size mismatch!",
+                blocks[:5],
+                cur_len,
+                unit_block_size,
+                max_evictable_blk,
+            )
+        return dropped
+    if op.op == "evict_and_compact_tokens":
+        return {int(p) for p in (op.positions or []) if 0 <= int(p) < cur_len}
+    return set()
+
+
+def _normalize_program_agents(prog: MutationProgram) -> list[AgentTraceProgram]:
+    """Normalize a single-agent or multi-agent `MutationProgram` into a list of `AgentTraceProgram`s."""
+    if prog.agents:
+        return list(prog.agents)
+    return [AgentTraceProgram(agent_id="root", segments=list(prog.segments))]
+
+
+def _build_dag_event_schedule(
+    prog: MutationProgram,
+    base: int,
+    sl: int,
+) -> tuple[
+    list[tuple[Any, ...]],
+    dict[tuple[str, int], tuple[int, int, int]],
+    dict[str, AgentTraceProgram],
+    dict[tuple[str, int], TurnSegment],
+    int,
+]:
+    """Topologically order all fork/turn/edit events for one packed rollout DAG.
+
+    Returns:
+      - `ordered_events`: causal list of events:
+          - `("fork", agent_id)`
+          - `("turn", agent_id, turn_idx)`
+          - `("edit", agent_id, turn_idx, edit_idx)`  (0-based index into `seg.edits_after_turn`)
+      - `turn_layout`: `(agent_id, turn_idx) -> (tok_start, tok_end, epoch_id)`
+      - `agents_by_id`: `agent_id -> AgentTraceProgram`
+      - `segs_by_key`: `(agent_id, turn_idx) -> TurnSegment`
+      - `num_epochs`: total distinct turn epochs in this document
+    """
+    from collections import deque
+
+    agents = _normalize_program_agents(prog)
+    agents_by_id: dict[str, AgentTraceProgram] = {a.agent_id: a for a in agents}
+    segs_by_key: dict[tuple[str, int], TurnSegment] = {}
+    turn_layout: dict[tuple[str, int], tuple[int, int, int]] = {}
+
+    tok_cursor = base
+    epoch_id = 0
+    for a_i, agent in enumerate(agents):
+        for s_i, seg in enumerate(agent.segments):
+            seg_len = len(segment_computed_tokens(seg))
+            seg_start = tok_cursor
+            tok_cursor += seg_len
+            # Fold any trailing loss-masked padding tokens onto the final turn of the final agent
+            if a_i == len(agents) - 1 and s_i == len(agent.segments) - 1 and tok_cursor < base + sl:
+                tok_cursor = base + sl
+            key = (agent.agent_id, int(seg.turn_idx))
+            segs_by_key[key] = seg
+            turn_layout[key] = (seg_start, tok_cursor, epoch_id)
+            epoch_id += 1
+
+    assert tok_cursor == base + sl, (
+        f"MutationProgram computed tokens ({tok_cursor - base}) != seq_len ({sl})"
+    )
+
+    # Helper to resolve the causal event that produces state `(agent_id, turn_idx, edit_count)`
+    def _state_event(agent_id: str, turn_idx: int, edit_count: int | None) -> tuple[Any, ...]:
+        seg = segs_by_key[(agent_id, int(turn_idx))]
+        ec = len(seg.edits_after_turn) if edit_count is None else int(edit_count)
+        if ec <= 0:
+            return ("turn", agent_id, int(turn_idx))
+        return ("edit", agent_id, int(turn_idx), ec - 1)
+
+    events: list[tuple[Any, ...]] = []
+    deps: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+
+    def _add_event(ev: tuple[Any, ...], ev_deps: list[tuple[Any, ...]]) -> None:
+        events.append(ev)
+        deps[ev] = ev_deps
+
+    for agent in agents:
+        aid = agent.agent_id
+        prev_ev: tuple[Any, ...] | None = None
+        if agent.fork_from is not None:
+            fspec = agent.fork_from
+            f_deps = [_state_event(fspec.parent_agent_id, fspec.parent_turn_idx, fspec.parent_edit_idx)]
+            for fop in fspec.fork_edits:
+                if fop.op == "import_span_kv" and fop.src_agent_id and fop.src_turn_idx is not None:
+                    f_deps.append(_state_event(fop.src_agent_id, fop.src_turn_idx, fop.src_edit_idx))
+            fork_ev = ("fork", aid)
+            _add_event(fork_ev, f_deps)
+            prev_ev = fork_ev
+
+        for seg in agent.segments:
+            t_idx = int(seg.turn_idx)
+            turn_ev = ("turn", aid, t_idx)
+            _add_event(turn_ev, [prev_ev] if prev_ev is not None else [])
+            prev_ev = turn_ev
+            for e_i, op in enumerate(seg.edits_after_turn):
+                e_deps = [prev_ev]
+                if op.op == "import_span_kv" and op.src_agent_id and op.src_turn_idx is not None:
+                    if op.src_agent_id != aid or int(op.src_turn_idx) != t_idx:
+                        e_deps.append(_state_event(op.src_agent_id, op.src_turn_idx, op.src_edit_idx))
+                edit_ev = ("edit", aid, t_idx, e_i)
+                _add_event(edit_ev, e_deps)
+                prev_ev = edit_ev
+
+    # Kahn's topological sort (preserving declaration order among ready events)
+    indeg: dict[tuple[Any, ...], int] = {ev: 0 for ev in events}
+    children: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {ev: [] for ev in events}
+    for ev in events:
+        for d in deps[ev]:
+            if d in indeg:
+                indeg[ev] += 1
+                children[d].append(ev)
+
+    ready = deque([ev for ev in events if indeg[ev] == 0])
+    ordered: list[tuple[Any, ...]] = []
+    while ready:
+        cur = ready.popleft()
+        ordered.append(cur)
+        for nxt in children[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+
+    if len(ordered) != len(events):
+        raise ValueError("Cycle detected in multi-agent MutationProgram DAG!")
+
+    return ordered, turn_layout, agents_by_id, segs_by_key, max(1, epoch_id)
+
+
+# Compiled BlockMask builders avoid materializing dense O(Q * KV) int64/bool
+# intermediates on GPU (which would otherwise allocate 32 GiB at seq_len=65536!).
+@torch.compile(dynamic=True)
+def _compiled_mvcc_block_mask_full(
+    q_epoch: Tensor,
+    q_phys: Tensor,
+    kv_phys: Tensor,
+    q_doc: Tensor,
+    kv_doc: Tensor,
+) -> BlockMask:
+    def mask_mod(b, h, q_idx, kv_idx):
+        e = q_epoch[b, q_idx]
+        k_p = kv_phys[b, e, kv_idx]
+        q_p = q_phys[b, q_idx]
+        same_doc = q_doc[b, q_idx] == kv_doc[b, kv_idx]
+        alive = (k_p >= 0) & (q_p >= k_p)
+        return same_doc & alive
+
+    return create_block_mask(
+        mask_mod,
+        B=1,
+        H=None,
+        Q_LEN=q_epoch.shape[1],
+        KV_LEN=kv_phys.shape[2],
+        device=q_epoch.device,
+    )
+
+
+@torch.compile(dynamic=True)
+def _compiled_mvcc_block_mask_sliding(
+    q_epoch: Tensor,
+    q_phys: Tensor,
+    kv_phys: Tensor,
+    q_doc: Tensor,
+    kv_doc: Tensor,
+    win: int,
+) -> BlockMask:
+    def mask_mod(b, h, q_idx, kv_idx):
+        e = q_epoch[b, q_idx]
+        k_p = kv_phys[b, e, kv_idx]
+        q_p = q_phys[b, q_idx]
+        same_doc = q_doc[b, q_idx] == kv_doc[b, kv_idx]
+        alive = (k_p >= 0) & (q_p >= k_p)
+        return same_doc & alive & ((q_p - k_p) < win)
+
+    return create_block_mask(
+        mask_mod,
+        B=1,
+        H=None,
+        Q_LEN=q_epoch.shape[1],
+        KV_LEN=kv_phys.shape[2],
+        device=q_epoch.device,
+    )
+
+
+def compile_inkling2_mvcc_plan(
+    programs: Sequence[MutationProgram | None],
+    seq_lens: Sequence[int],
+    config: Inkling2TextConfig,
+    *,
+    unit_block_size: int = 64,
+    device: torch.device | str = "cuda",
+    pad_to_buckets: bool = True,
+) -> Inkling2MVCCPlan:
+    """Compile packed single- or multi-agent DAG `MutationProgram`s into a single-pass `Inkling2MVCCPlan`."""
+    dev = torch.device(device)
+    total_seq = int(sum(seq_lens))
+    num_layers = int(config.num_hidden_layers)
+    sconv_k = int(config.sconv_kernel_size)
+    sliding_window = int(config.sliding_window_size)
+
+    # 1. Global (layer-independent) eviction + fork + import_append + sconv timeline.
+    q_phys_pos_np = np.zeros(total_seq, dtype=np.int32)
+    q_epoch_np = np.zeros(total_seq, dtype=np.int32)
+    q_doc_ids_np = np.zeros(total_seq, dtype=np.int32)
+    sconv_src_np = np.full((sconv_k, total_seq), -1, dtype=np.int64)
+    sconv_is_identity = True
+
+    max_epochs = 1
+    doc_offsets: list[int] = []
+    cur_off = 0
+    for sl in seq_lens:
+        doc_offsets.append(cur_off)
+        cur_off += int(sl)
+
+    doc_schedules: list[
+        tuple[
+            list[tuple[Any, ...]],
+            dict[tuple[str, int], tuple[int, int, int]],
+            dict[str, AgentTraceProgram],
+            dict[tuple[str, int], TurnSegment],
+            int,
+        ]
+        | None
+    ] = []
+
+    def _sconv_snapshot_with_window(live: list[int]) -> list[int]:
+        old_len = len(live)
+        sconv_min_alive = max(0, ((old_len - sconv_k) // sconv_k) * sconv_k) if old_len >= sconv_k else 0
+        return [orig_g if p >= sconv_min_alive else -1 for p, orig_g in enumerate(live)]
+
+    def _apply_sconv_op(
+        live: list[int],
+        op: MutationOp,
+        sconv_ckpts: dict[tuple[str, int, int], list[int]],
+        segs_by_key: dict[tuple[str, int], TurnSegment],
+        doc_ubs: int,
+    ) -> list[int]:
+        if op.op in ("evict_blocks", "evict_and_compact_tokens"):
+            old_len = len(live)
+            dropped = _evicted_positions_for_op(op, old_len, doc_ubs)
+            if not dropped:
+                return live
+            windowed = _sconv_snapshot_with_window(live)
+            return [orig_g for old_p, orig_g in enumerate(windowed) if old_p not in dropped]
+        if op.op == "import_span_kv" and (op.append or op.positions is None):
+            src_positions = [int(p) for p in (op.src_positions or [])]
+            if not src_positions:
+                return live
+            src_aid = op.src_agent_id
+            src_tidx = op.src_turn_idx
+            if src_aid is not None and src_tidx is not None:
+                src_seg = segs_by_key[(src_aid, int(src_tidx))]
+                ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
+                src_live = _sconv_snapshot_with_window(sconv_ckpts[(src_aid, int(src_tidx), ec)])
+            else:
+                src_live = _sconv_snapshot_with_window(live)
+            out = list(live)
+            sconv_copied = op.scope in ("all", "sconv")
+            for sp in src_positions:
+                if sconv_copied and 0 <= sp < len(src_live):
+                    out.append(src_live[sp])
+                else:
+                    out.append(-1)
+            return out
+        return live
+
+    for doc_idx, (prog, sl) in enumerate(zip(programs, seq_lens)):
+        base = doc_offsets[doc_idx]
+        sl = int(sl)
+        q_doc_ids_np[base : base + sl] = doc_idx
+
+        has_content = prog is not None and (bool(prog.agents) or bool(prog.segments))
+        if not has_content:
+            doc_schedules.append(None)
+            q_phys_pos_np[base : base + sl] = np.arange(sl, dtype=np.int32)
+            q_epoch_np[base : base + sl] = 0
+            for lag in range(sconv_k):
+                if sl > lag:
+                    sconv_src_np[lag, base + lag : base + sl] = np.arange(base, base + sl - lag, dtype=np.int64)
+            continue
+
+        assert prog is not None
+        doc_ubs = _program_unit_block_size(prog, unit_block_size)
+        sched = _build_dag_event_schedule(prog, base, sl)
+        doc_schedules.append(sched)
+        ordered_events, turn_layout, agents_by_id, segs_by_key, num_doc_epochs = sched
+        max_epochs = max(max_epochs, num_doc_epochs)
+
+        live_sconv_by_agent: dict[str, list[int]] = {}
+        sconv_ckpts: dict[tuple[str, int, int], list[int]] = {}
+
+        for ev in ordered_events:
+            kind = ev[0]
+            if kind == "fork":
+                aid = ev[1]
+                fspec = agents_by_id[aid].fork_from
+                assert fspec is not None
+                p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
+                ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
+                live = list(sconv_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)])
+                for fop in fspec.fork_edits:
+                    live = _apply_sconv_op(live, fop, sconv_ckpts, segs_by_key, doc_ubs)
+                live_sconv_by_agent[aid] = live
+            elif kind == "turn":
+                aid, t_idx = ev[1], ev[2]
+                live = live_sconv_by_agent.setdefault(aid, [])
+                seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
+                seg_len = seg_end - seg_start
+                if seg_len > 0:
+                    base_p = len(live)
+                    q_phys_pos_np[seg_start:seg_end] = np.arange(base_p, base_p + seg_len, dtype=np.int32)
+                    q_epoch_np[seg_start:seg_end] = e_id
+                    sconv_src_np[0, seg_start:seg_end] = np.arange(seg_start, seg_end, dtype=np.int64)
+                    for lag in range(1, sconv_k):
+                        boundary = min(lag, seg_len)
+                        for j in range(boundary):
+                            g = seg_start + j
+                            src_p = base_p + j - lag
+                            src_g = live[src_p] if src_p >= 0 else -1
+                            sconv_src_np[lag, g] = src_g
+                            expected = (g - lag) if (g - lag) >= base else -1
+                            if src_g != expected:
+                                sconv_is_identity = False
+                        if seg_len > lag:
+                            sconv_src_np[lag, seg_start + lag : seg_end] = np.arange(
+                                seg_start, seg_end - lag, dtype=np.int64
+                            )
+                    live.extend(range(seg_start, seg_end))
+                sconv_ckpts[(aid, t_idx, 0)] = list(live)
+            elif kind == "edit":
+                aid, t_idx, e_i = ev[1], ev[2], ev[3]
+                op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
+                live = _apply_sconv_op(live_sconv_by_agent[aid], op, sconv_ckpts, segs_by_key, doc_ubs)
+                live_sconv_by_agent[aid] = live
+                sconv_ckpts[(aid, t_idx, e_i + 1)] = list(live)
+
+    q_phys_pos_cpu = torch.from_numpy(q_phys_pos_np)
+    q_epoch_cpu = torch.from_numpy(q_epoch_np)
+    q_doc_ids_cpu = torch.from_numpy(q_doc_ids_np)
+    sconv_src_cpu = torch.from_numpy(sconv_src_np)
+
+    # 2. Per-layer MVCC plan compilation, deduplicating both KV layouts (shared across
+    #    full_attn and swa_attn when no layer-scoped edits exist) and BlockMasks.
+    layer_is_sliding = [config.layer_types[i] == "hybrid_sliding" for i in range(num_layers)]
+    num_visits = int(getattr(config, "num_layer_visits", num_layers))
+    visit_specs: list[tuple[int, int]] = [(-1, 0)] * num_visits
+    for lid in range(num_layers):
+        vids = config.layer_visit_ids(lid) if hasattr(config, "layer_visit_ids") else (lid,)
+        for pidx, vid in enumerate(vids):
+            visit_specs[int(vid)] = (lid, pidx)
+
+    def _kv_layout_signature(layer_idx: int, pass_idx: int) -> tuple:
+        """Signature of KV layout (`kv_phys_pos`, `kv_doc_ids`, `shadow_steps`).
+
+        Omits `is_sliding` unless an `import_span_kv` op depends on sliding-window null
+        blocks, so `full_attn` and `swa_attn` share one `kv_phys_pos` tensor on eviction-only
+        and `scope="all"` batches.
+        """
+        is_s = layer_is_sliding[layer_idx]
+        sig: list[Any] = []
+        has_import = False
+        for doc_idx, prog in enumerate(programs):
+            if prog is None:
+                continue
+            for agent in _normalize_program_agents(prog):
+                if agent.fork_from is not None:
+                    for fi, fop in enumerate(agent.fork_from.fork_edits):
+                        if fop.op in ("evict_blocks", "evict_and_compact_tokens"):
+                            continue
+                        applies = _op_applies_to_layer(fop, layer_idx, is_s, pass_idx=pass_idx)
+                        if fop.op == "import_span_kv":
+                            has_import = True
+                        if fop.op == "import_span_kv" or applies:
+                            sig.append(
+                                (
+                                    doc_idx,
+                                    agent.agent_id,
+                                    "fork",
+                                    fi,
+                                    applies,
+                                    fop.to_dict().__repr__(),
+                                )
+                            )
+                for seg in agent.segments:
+                    for op in seg.edits_after_turn:
+                        if op.op in ("evict_blocks", "evict_and_compact_tokens"):
+                            continue
+                        applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
+                        if op.op == "import_span_kv":
+                            has_import = True
+                        if op.op == "import_span_kv" or applies:
+                            sig.append(
+                                (
+                                    doc_idx,
+                                    agent.agent_id,
+                                    seg.turn_idx,
+                                    applies,
+                                    op.to_dict().__repr__(),
+                                )
+                            )
+        if has_import:
+            sig.insert(0, is_s)
+        return tuple(sig)
+
+    q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
+    q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
+    q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev)
+
+    layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int]] = {}
+    plan_cache: dict[tuple, LayerMVCCPlan] = {}
+    layer_plans: list[LayerMVCCPlan] = []
+
+    for visit_idx, (layer_idx, pass_idx) in enumerate(visit_specs):
+        is_s = layer_is_sliding[layer_idx]
+        layout_sig = _kv_layout_signature(layer_idx, pass_idx)
+        plan_sig = (is_s, layout_sig)
+        if plan_sig in plan_cache:
+            layer_plans.append(plan_cache[plan_sig])
+            continue
+
+        if layout_sig in layout_cache:
+            kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len = layout_cache[layout_sig]
+        else:
+            shadow_steps: list[ShadowStep] = []
+            next_col = total_seq
+
+            kv_doc_list: list[int] = q_doc_ids_np.tolist()
+            epoch_live_slices: list[tuple[int, np.ndarray]] = []
+
+            def _apply_layer_op(
+                live_cols: list[int],
+                op: MutationOp,
+                doc_idx: int,
+                detach_cross: bool,
+                cols_ckpts: dict[tuple[str, int, int], list[int]],
+                segs_by_key: dict[tuple[str, int], TurnSegment],
+                doc_ubs: int,
+            ) -> list[int]:
+                nonlocal next_col
+                if op.op in ("evict_blocks", "evict_and_compact_tokens"):
+                    dropped = _evicted_positions_for_op(op, len(live_cols), doc_ubs)
+                    if dropped:
+                        return [c for p, c in enumerate(live_cols) if p not in dropped]
+                    return live_cols
+
+                if op.op == "import_span_kv":
+                    src_pos = [int(p) for p in (op.src_positions or [])]
+                    if not src_pos:
+                        return live_cols
+                    if op.src_agent_id is not None and op.src_turn_idx is not None:
+                        src_seg = segs_by_key[(op.src_agent_id, int(op.src_turn_idx))]
+                        ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
+                        src_live = cols_ckpts[(op.src_agent_id, int(op.src_turn_idx), ec)]
+                    else:
+                        src_live = live_cols
+                    is_append = bool(op.append or op.positions is None)
+                    applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
+
+                    if is_append:
+                        m = len(src_pos)
+                        if not applies:
+                            shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
+                            out = list(live_cols)
+                            for _ in range(m):
+                                out.append(next_col)
+                                kv_doc_list.append(doc_idx)
+                                next_col += 1
+                            return out
+                        # Determine SWA null blocks on source (matching vLLM SlidingWindowManager)
+                        swa_min_alive = 0
+                        if is_s and sliding_window > 0 and len(src_live) > sliding_window:
+                            swa_min_alive = max(0, ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs)
+                        src_cols = [
+                            src_live[sp] if (0 <= sp < len(src_live) and sp >= swa_min_alive) else -1
+                            for sp in src_pos
+                        ]
+                        heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                        shadow_steps.append(
+                            ShadowStep(
+                                kind="import_append",
+                                src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                                heads=heads_tuple,
+                                detach=detach_cross,
+                            )
+                        )
+                        out = list(live_cols)
+                        for _ in range(m):
+                            out.append(next_col)
+                            kv_doc_list.append(doc_idx)
+                            next_col += 1
+                        return out
+                    else:
+                        if not applies:
+                            return live_cols
+                        dst_pos = [int(p) for p in (op.positions or [])]
+                        pairs = [
+                            (sp, dp)
+                            for sp, dp in zip(src_pos, dst_pos)
+                            if 0 <= sp < len(src_live) and 0 <= dp < len(live_cols)
+                        ]
+                        if not pairs:
+                            return live_cols
+                        src_cols = [src_live[sp] for sp, _ in pairs]
+                        dst_cols = [live_cols[dp] for _, dp in pairs]
+                        heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                        shadow_steps.append(
+                            ShadowStep(
+                                kind="copy_blend",
+                                src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                                dst_indices=torch.tensor(dst_cols, dtype=torch.int64, device=dev),
+                                alpha=float(op.alpha),
+                                heads=heads_tuple,
+                                detach=detach_cross,
+                            )
+                        )
+                        out = list(live_cols)
+                        for _, dp in pairs:
+                            out[dp] = next_col
+                            kv_doc_list.append(doc_idx)
+                            next_col += 1
+                        return out
+
+                if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx):
+                    return live_cols
+
+                if op.op in ("scale_kv", "affine_kv"):
+                    pos_list = sorted(set(int(p) for p in (op.positions or []) if 0 <= int(p) < len(live_cols)))
+                    if not pos_list:
+                        return live_cols
+                    src_cols = [live_cols[p] for p in pos_list]
+                    k_bias = float(op.k_bias) if op.op == "affine_kv" else 0.0
+                    v_bias = float(op.v_bias) if op.op == "affine_kv" else 0.0
+                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                    shadow_steps.append(
+                        ShadowStep(
+                            kind="affine",
+                            src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                            k_scale=float(op.k_scale),
+                            v_scale=float(op.v_scale),
+                            k_bias=k_bias,
+                            v_bias=v_bias,
+                            heads=heads_tuple,
+                        )
+                    )
+                    out = list(live_cols)
+                    for p in pos_list:
+                        out[p] = next_col
+                        kv_doc_list.append(doc_idx)
+                        next_col += 1
+                    return out
+
+                if op.op == "copy_span_kv":
+                    src_pos = [int(p) for p in (op.src_positions or [])]
+                    dst_pos = [int(p) for p in (op.positions or [])]
+                    pairs = [
+                        (sp, dp)
+                        for sp, dp in zip(src_pos, dst_pos)
+                        if 0 <= sp < len(live_cols) and 0 <= dp < len(live_cols)
+                    ]
+                    if not pairs:
+                        return live_cols
+                    src_cols = [live_cols[sp] for sp, _ in pairs]
+                    dst_cols = [live_cols[dp] for _, dp in pairs]
+                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                    shadow_steps.append(
+                        ShadowStep(
+                            kind="copy_blend",
+                            src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                            dst_indices=torch.tensor(dst_cols, dtype=torch.int64, device=dev),
+                            alpha=float(op.alpha),
+                            heads=heads_tuple,
+                        )
+                    )
+                    out = list(live_cols)
+                    for _, dp in pairs:
+                        out[dp] = next_col
+                        kv_doc_list.append(doc_idx)
+                        next_col += 1
+                    return out
+
+                return live_cols
+
+            for doc_idx, (prog, sl, sched) in enumerate(zip(programs, seq_lens, doc_schedules)):
+                base = doc_offsets[doc_idx]
+                sl = int(sl)
+
+                if sched is None or prog is None:
+                    if sl > 0:
+                        epoch_live_slices.append((0, np.arange(base, base + sl, dtype=np.int64)))
+                    continue
+
+                ordered_events, turn_layout, agents_by_id, segs_by_key, _ = sched
+                doc_ubs = _program_unit_block_size(prog, unit_block_size)
+                detach_cross = bool(prog.detach_cross_agent_kv)
+                live_cols_by_agent: dict[str, list[int]] = {}
+                cols_ckpts: dict[tuple[str, int, int], list[int]] = {}
+
+                for ev in ordered_events:
+                    kind = ev[0]
+                    if kind == "fork":
+                        aid = ev[1]
+                        fspec = agents_by_id[aid].fork_from
+                        assert fspec is not None
+                        p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
+                        ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
+                        live = list(cols_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)])
+                        if detach_cross and live:
+                            # Option B stop-gradient across fork edge
+                            shadow_steps.append(
+                                ShadowStep(
+                                    kind="import_append",
+                                    src_indices=torch.tensor(live, dtype=torch.int64, device=dev),
+                                    detach=True,
+                                )
+                            )
+                            detached_live: list[int] = []
+                            for _ in live:
+                                detached_live.append(next_col)
+                                kv_doc_list.append(doc_idx)
+                                next_col += 1
+                            live = detached_live
+                        for fop in fspec.fork_edits:
+                            live = _apply_layer_op(live, fop, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs)
+                        live_cols_by_agent[aid] = live
+                    elif kind == "turn":
+                        aid, t_idx = ev[1], ev[2]
+                        live = live_cols_by_agent.setdefault(aid, [])
+                        seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
+                        live.extend(range(seg_start, seg_end))
+                        if live:
+                            epoch_live_slices.append((e_id, np.asarray(live, dtype=np.int64)))
+                        cols_ckpts[(aid, t_idx, 0)] = list(live)
+                    elif kind == "edit":
+                        aid, t_idx, e_i = ev[1], ev[2], ev[3]
+                        op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
+                        live = _apply_layer_op(
+                            live_cols_by_agent[aid], op, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs
+                        )
+                        live_cols_by_agent[aid] = live
+                        cols_ckpts[(aid, t_idx, e_i + 1)] = list(live)
+
+            raw_kv_len = next_col
+            bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
+            total_kv_len = _bucket_kv_len(raw_kv_len, total_seq) if pad_to_buckets else raw_kv_len
+            kv_phys_pos_np = np.full((bucketed_epochs, total_kv_len), -1, dtype=np.int32)
+            for e_idx, cols_arr in epoch_live_slices:
+                kv_phys_pos_np[e_idx, cols_arr] = np.arange(cols_arr.size, dtype=np.int32)
+
+            if total_kv_len > raw_kv_len:
+                kv_doc_list = kv_doc_list + [-1] * (total_kv_len - raw_kv_len)
+
+            kv_phys_pos_gpu = torch.from_numpy(kv_phys_pos_np).unsqueeze(0).to(dev)
+            kv_doc_ids_gpu = torch.tensor(kv_doc_list, dtype=torch.int32, device=dev).unsqueeze(0)
+            layout_cache[layout_sig] = (kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len)
+
+        win = sliding_window if is_s else None
+
+        if dev.type == "cuda":
+            if win is None:
+                block_mask = _compiled_mvcc_block_mask_full(
+                    q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu
+                )
+            else:
+                block_mask = _compiled_mvcc_block_mask_sliding(
+                    q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, int(win)
+                )
+        else:
+            def _make_mask_mod(
+                _q_epoch=q_epoch_gpu,
+                _q_phys=q_phys_pos_gpu,
+                _kv_phys=kv_phys_pos_gpu,
+                _q_doc=q_doc_ids_gpu,
+                _kv_doc=kv_doc_ids_gpu,
+                _win=win,
+            ):
+                def mask_mod(b, h, q_idx, kv_idx):
+                    e = _q_epoch[b, q_idx]
+                    k_p = _kv_phys[b, e, kv_idx]
+                    q_p = _q_phys[b, q_idx]
+                    same_doc = _q_doc[b, q_idx] == _kv_doc[b, kv_idx]
+                    alive = (k_p >= 0) & (q_p >= k_p)
+                    if _win is None:
+                        return same_doc & alive
+                    return same_doc & alive & ((q_p - k_p) < _win)
+
+                return mask_mod
+
+            block_mask = create_block_mask(
+                _make_mask_mod(),
+                B=1,
+                H=None,
+                Q_LEN=total_seq,
+                KV_LEN=total_kv_len,
+                device=dev,
+            )
+
+        lp = LayerMVCCPlan(
+            is_sliding=is_s,
+            sliding_window=win,
+            total_kv_len=total_kv_len,
+            shadow_steps=shadow_steps,
+            q_epoch=q_epoch_gpu,
+            q_phys_pos=q_phys_pos_gpu,
+            kv_phys_pos=kv_phys_pos_gpu,
+            block_mask=block_mask,
+            raw_kv_len=raw_kv_len,
+        )
+        plan_cache[plan_sig] = lp
+        layer_plans.append(lp)
+
+    return Inkling2MVCCPlan(
+        position_ids=q_phys_pos_cpu.to(torch.long).unsqueeze(0).to(dev),
+        sconv_src_idx=sconv_src_cpu.unsqueeze(1).to(dev),  # [K, 1, S]
+        layer_plans=layer_plans,
+        sconv_is_identity=sconv_is_identity,
+        metadata={
+            "total_seq": total_seq,
+            "num_docs": len(seq_lens),
+            "max_epochs": max_epochs,
+            "bucketed_epochs": _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs,
+            "unique_layer_plans": len(plan_cache),
+            "unique_kv_layouts": len(layout_cache),
+            "sconv_is_identity": sconv_is_identity,
+            "max_kv_len": max(lp.total_kv_len for lp in layer_plans),
+            "raw_max_kv_len": max(lp.raw_kv_len for lp in layer_plans),
+            "total_shadow_cols": sum(lp.raw_kv_len - total_seq for lp in plan_cache.values()),
+        },
+    )
+
+
+@dataclass
+class PackedMVCCBatch:
+    """Packed micro-batch built from multi-turn `MutationProgram` rollouts."""
+
+    input_ids: Tensor  # [1, S]
+    position_ids: Tensor  # [1, S] compacted physical positions
+    labels: Tensor  # [1, S] exact next-token target (including each turn's trailing token!)
+    loss_mask: Tensor  # bool [1, S] True on generated-token prediction positions
+    rollout_logprobs: Tensor  # float32 [1, S] vLLM rollout logprobs at loss_mask positions
+    seq_lens: Tensor  # int64 [num_docs]
+    mvcc_plan: Inkling2MVCCPlan
+    turn_spans: list[list[tuple[int, int, int]]]  # per doc: list of (start, end, gen_start_pred_idx)
+
+
+def build_packed_mvcc_batch(
+    programs: Sequence[MutationProgram],
+    config: Inkling2TextConfig,
+    *,
+    unit_block_size: int = 64,
+    device: torch.device | str = "cuda",
+) -> PackedMVCCBatch:
+    """Pack one or more `MutationProgram`s into a training micro-batch + `Inkling2MVCCPlan`."""
+    dev = torch.device(device)
+    input_ids_all: list[int] = []
+    labels_all: list[int] = []
+    loss_mask_all: list[bool] = []
+    rollout_lp_all: list[float] = []
+    seq_lens_list: list[int] = []
+    turn_spans: list[list[tuple[int, int, int]]] = []
+
+    for prog in programs:
+        doc_spans: list[tuple[int, int, int]] = []
+        doc_len = 0
+        for seg in prog.segments:
+            comp = segment_computed_tokens(seg)
+            seg_len = len(comp)
+            start_idx = len(input_ids_all)
+            input_ids_all.extend(comp)
+
+            # Build per-token labels: standard next-token inside `comp`, and for the last
+            # computed token of a turn that generated tokens, its label is `generated_token_ids[-1]`!
+            seg_labels = [0] * seg_len
+            for i in range(seg_len - 1):
+                seg_labels[i] = comp[i + 1]
+            if seg.generated_token_ids:
+                seg_labels[seg_len - 1] = int(seg.generated_token_ids[-1])
+            labels_all.extend(seg_labels)
+
+            seg_mask = [False] * seg_len
+            seg_lp = [0.0] * seg_len
+            n_gen = len(seg.generated_token_ids)
+            n_in = len(seg.input_token_ids)
+            # Generated token `j` is predicted at position `n_in - 1 + j` within this segment
+            gen_pred_start = start_idx + n_in - 1
+            for j in range(n_gen):
+                pos_in_seg = n_in - 1 + j
+                if 0 <= pos_in_seg < seg_len:
+                    seg_mask[pos_in_seg] = True
+                    if j < len(seg.rollout_logprobs) and seg.rollout_logprobs[j] is not None:
+                        seg_lp[pos_in_seg] = float(seg.rollout_logprobs[j])
+            loss_mask_all.extend(seg_mask)
+            rollout_lp_all.extend(seg_lp)
+
+            doc_spans.append((start_idx, start_idx + seg_len, gen_pred_start))
+            doc_len += seg_len
+
+        seq_lens_list.append(doc_len)
+        turn_spans.append(doc_spans)
+
+    mvcc_plan = compile_inkling2_mvcc_plan(
+        programs,
+        seq_lens_list,
+        config,
+        unit_block_size=unit_block_size,
+        device=dev,
+    )
+
+    return PackedMVCCBatch(
+        input_ids=torch.tensor([input_ids_all], dtype=torch.long, device=dev),
+        position_ids=mvcc_plan.position_ids,
+        labels=torch.tensor([labels_all], dtype=torch.long, device=dev),
+        loss_mask=torch.tensor([loss_mask_all], dtype=torch.bool, device=dev),
+        rollout_logprobs=torch.tensor([rollout_lp_all], dtype=torch.float32, device=dev),
+        seq_lens=torch.tensor(seq_lens_list, dtype=torch.long, device=dev),
+        mvcc_plan=mvcc_plan,
+        turn_spans=turn_spans,
+    )

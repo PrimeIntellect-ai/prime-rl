@@ -345,6 +345,23 @@ def train(config: SFTConfig | PretrainConfig):
         # Labels without a temperature make the LM head return the summed cross-entropy directly.
         labels = target_ids.masked_fill(~loss_mask, IGNORE_INDEX)
 
+        mvcc_plan = micro_batch.get("mvcc_plan")
+        if mvcc_plan is None and micro_batch.get("mutation_programs") is not None:
+            from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+            from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
+
+            raw_progs = micro_batch["mutation_programs"]
+            parsed_progs = [
+                MutationProgram.from_json(p) if isinstance(p, str) else p for p in raw_progs
+            ]
+            mvcc_plan = compile_inkling2_mvcc_plan(
+                parsed_progs,
+                micro_batch["seq_lens"].tolist(),
+                getattr(model.config, "text_config", model.config),
+                unit_block_size=int(micro_batch.get("kv_unit_block_size", 16)),
+                device=input_ids.device,
+            )
+
         with maybe_activation_offloading(config.model.ac_offloading, model):
             out = forward(
                 model,
@@ -355,6 +372,7 @@ def train(config: SFTConfig | PretrainConfig):
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_type_ids,
                 seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                mvcc_plan=mvcc_plan,
             )
             loss_sum = out["loss"]
 

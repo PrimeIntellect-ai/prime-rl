@@ -515,6 +515,23 @@ def train(config: TrainerConfig):
                     f"support rows {label_support.num_rows} are not aligned with labels shape {tuple(labels.shape)}"
                 )
 
+            mvcc_plan = micro_batch.get("mvcc_plan")
+            if mvcc_plan is None and micro_batch.get("mutation_programs") is not None:
+                from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+                from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
+
+                raw_progs = micro_batch["mutation_programs"]
+                parsed_progs = [
+                    MutationProgram.from_json(p) if isinstance(p, str) else p for p in raw_progs
+                ]
+                mvcc_plan = compile_inkling2_mvcc_plan(
+                    parsed_progs,
+                    micro_batch["seq_lens"].tolist(),
+                    getattr(model.config, "text_config", model.config),
+                    unit_block_size=int(micro_batch.get("kv_unit_block_size", 64)),
+                    device=input_ids.device,
+                )
+
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
                 out = forward(
@@ -529,6 +546,7 @@ def train(config: TrainerConfig):
                     seq_lens_are_pre_shard=seq_lens_are_pre_shard,
                     routed_experts=routed_experts,
                     support=label_support,
+                    mvcc_plan=mvcc_plan,
                 )
 
             if out.get("logprobs") is None:

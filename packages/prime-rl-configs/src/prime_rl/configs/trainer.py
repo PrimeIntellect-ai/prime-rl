@@ -848,6 +848,11 @@ class TrainerConfig(BaseTrainerConfig):
     enable_router_replay: bool = False
     """Return routed experts in the batch so the trainer can replay routing. Requires ``enable_return_routed_experts=true`` on the vLLM server (or ``--enable-return-routed-experts``) and is only supported for custom models."""
 
+    kv_programming: bool = False
+    """When true (propagated automatically from ``orchestrator.kv_programming`` / ``inference.enable_kv_mutations``),
+    trainer warmup compiles the Inkling-2 MVCC attention/sconv path so the first real KV-mutated batch does not
+    trigger a full model recompile."""
+
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
         if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "nixl", "modelexpress"):

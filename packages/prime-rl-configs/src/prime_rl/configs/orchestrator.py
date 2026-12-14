@@ -260,7 +260,7 @@ class TrainSourceConfig(EnvConfig):
             return self
         # The source owns the distribution replayed by the trainer; agents may
         # change generation limits and rendering without changing that distribution.
-        agent_options = {"max_tokens", "reasoning_effort", "chat_template_kwargs"}
+        agent_options = {"max_tokens", "reasoning_effort", "chat_template_kwargs", "skip_special_tokens"}
         supported = (
             agent_options
             | TrainSamplingConfig.model_fields.keys()
@@ -582,6 +582,24 @@ class OrchestratorConfig(BaseConfig):
     speculative_decoding: SpeculativeDecodingConfig | None = None
     """Draft model served by the policy engines. Auto-filled by the ``rl`` entrypoint from the inference
     servers' speculative config; set it for standalone orchestrator runs that should swap drafts."""
+
+    kv_programming: bool = False
+    """Enable stateful KV-cache weight-space programming on the policy client (``TrainClientConfig.kv_programming=True``,
+    sticky per-rollout engine routing via ``kv_engine_urls`` when fronted by a router). Auto-enabled if any configured
+    train/eval env agent uses a harness with ``kv_programming=True``."""
+
+    @model_validator(mode="after")
+    def auto_detect_kv_programming(self):
+        if self.kv_programming:
+            return self
+        sources = list(self.train.source) + (list(self.eval.source) if self.eval is not None else [])
+        for src in sources:
+            for agent in agent_config_fields(src.env).values():
+                harness = getattr(agent, "harness", None)
+                if getattr(harness, "kv_programming", False):
+                    self.kv_programming = True
+                    return self
+        return self
 
     @model_validator(mode="after")
     def validate_draft_swaps(self):

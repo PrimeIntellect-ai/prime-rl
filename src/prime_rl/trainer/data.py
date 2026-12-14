@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -21,6 +21,8 @@ class Sample(TypedDict):
     seq_lens: list[int]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[np.ndarray, "seq"] | None
+    mutation_programs: NotRequired[list[str | None] | None]
+    kv_unit_block_size: NotRequired[int]
 
 
 class Batch(TypedDict):
@@ -31,6 +33,8 @@ class Batch(TypedDict):
     seq_lens: Int[Tensor, "packed"]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[Tensor, "batch seq"] | None
+    mutation_programs: NotRequired[list[str | None] | None]
+    kv_unit_block_size: NotRequired[int]
 
 
 class StatefulIterableDataset(Stateful, IterableDataset):
@@ -142,6 +146,7 @@ class CatDataset(StatefulIterableDataset):
         packed_samples = defaultdict(list)
         packed_samples["mm_kwargs"] = None
         packed_samples["mm_token_type_ids"] = None
+        packed_samples["kv_unit_block_size"] = None
         seq_len = 0
 
         pending_sample = self.pending_sample
@@ -162,11 +167,19 @@ class CatDataset(StatefulIterableDataset):
                 packed_samples = defaultdict(list)
                 packed_samples["mm_kwargs"] = None
                 packed_samples["mm_token_type_ids"] = None
+                packed_samples["kv_unit_block_size"] = None
                 seq_len = 0
 
             for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
                 packed_samples[key].append(sample[key])
             packed_samples["seq_lens"].extend(sample["seq_lens"])
+            sample_progs = sample.get("mutation_programs")
+            if sample_progs is None:
+                packed_samples["mutation_programs"].extend([None] * len(sample["seq_lens"]))
+            else:
+                packed_samples["mutation_programs"].extend(sample_progs)
+            if sample.get("kv_unit_block_size") is not None:
+                packed_samples["kv_unit_block_size"] = int(sample["kv_unit_block_size"])
 
             sample_mm_kwargs = sample.get("mm_kwargs")
             sample_mm_type_ids = sample.get("mm_token_type_ids")
@@ -199,6 +212,7 @@ class CatDataset(StatefulIterableDataset):
                 packed_samples = defaultdict(list)
                 packed_samples["mm_kwargs"] = None
                 packed_samples["mm_token_type_ids"] = None
+                packed_samples["kv_unit_block_size"] = None
                 seq_len = 0
 
         if seq_len > 0:
@@ -209,13 +223,20 @@ class CatDataset(StatefulIterableDataset):
             k: np.concatenate(packed[k])[:seq_len] for k in ("input_ids", "position_ids", "loss_mask", "target_ids")
         }
         result["seq_lens"] = []
+        raw_progs: list[str | None] = packed.get("mutation_programs") or [None] * len(packed["seq_lens"])
+        kept_progs: list[str | None] = []
         remaining = len(result["input_ids"])
-        for sample_len in packed["seq_lens"]:
+        for sample_len, prog in zip(packed["seq_lens"], raw_progs):
             if remaining <= 0:
                 break
             kept = min(sample_len, remaining)
             if kept > 0:
                 result["seq_lens"].append(kept)
+                if prog is not None and kept < sample_len:
+                    from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+
+                    prog = MutationProgram.from_json(prog).truncate(kept).to_json()
+                kept_progs.append(prog)
             remaining -= kept
         pad_len = -len(result["input_ids"]) % self.pad_to_multiple_of
         if pad_len > 0:
@@ -237,6 +258,10 @@ class CatDataset(StatefulIterableDataset):
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
         else:
             result["mm_token_type_ids"] = None
+        if any(p is not None for p in kept_progs):
+            result["mutation_programs"] = kept_progs
+            if packed.get("kv_unit_block_size") is not None:
+                result["kv_unit_block_size"] = int(packed["kv_unit_block_size"])
         return result
 
 
@@ -245,7 +270,7 @@ def cat_collate(samples: list[Sample]) -> Batch:
     (sample,) = samples
     mm_kwargs = sample.get("mm_kwargs")
     mm_token_type_ids = sample.get("mm_token_type_ids")
-    return {
+    batch: Batch = {
         "input_ids": torch.from_numpy(sample["input_ids"]).unsqueeze(0),
         "position_ids": torch.from_numpy(sample["position_ids"]).unsqueeze(0),
         "loss_mask": torch.from_numpy(sample["loss_mask"]).unsqueeze(0),
@@ -256,6 +281,11 @@ def cat_collate(samples: list[Sample]) -> Batch:
         if mm_token_type_ids is not None
         else None,
     }
+    if sample.get("mutation_programs") is not None:
+        batch["mutation_programs"] = list(sample["mutation_programs"])
+        if sample.get("kv_unit_block_size") is not None:
+            batch["kv_unit_block_size"] = int(sample["kv_unit_block_size"])
+    return batch
 
 
 def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, cp: int) -> StatefulDataLoader:
@@ -282,6 +312,9 @@ def get_dataset_state(dataloader: StatefulDataLoader) -> dict:
     the workers don't fork yet: ``state_dict()`` would start them. The keys are
     torchdata's private worker-snapshot layout."""
     state = dataloader.next_iter_state or dataloader.state_dict()
+    if "_snapshot" not in state:
+        ds_state = state.get("dataset_state", {})
+        return {"worker_0": ds_state["dataset"]} if "dataset" in ds_state else {}
     snapshots = state["_snapshot"]["_worker_snapshots"]
     return {wid: snap["dataset_state"]["dataset"] for wid, snap in snapshots.items()}
 
@@ -291,6 +324,14 @@ def with_workers(state: dict, num_workers: int, dataset: dict | None = None) -> 
     state ``dataset``, every worker reads on from ``dataset`` (else from the dataset state of the saved worker that got
     furthest), without the samples drawn but not packed, and the first worker keeps the sample counts of all. The keys
     are torchdata's private layout."""
+    if "_snapshot" not in state:
+        if num_workers == 0:
+            if dataset is not None:
+                ds_state = dict(state.get("dataset_state", {}))
+                ds_state["dataset"] = dataset
+                return {**state, "dataset_state": ds_state}
+            return state
+        return state
     snapshot = state["_snapshot"]
     saved = list(snapshot["_worker_snapshots"].values())
     if len(saved) == num_workers and dataset is None:
@@ -321,7 +362,16 @@ def with_workers(state: dict, num_workers: int, dataset: dict | None = None) -> 
 
 def get_dataset_progress(dataloader: StatefulDataLoader) -> dict:
     """Dataset position and aggregate counters from dataloader workers."""
-    snapshot = dataloader.state_dict()["_snapshot"]
+    state = dataloader.state_dict()
+    if "_snapshot" not in state:
+        ds_state = state.get("dataset_state", {})
+        progress = ds_state.get("progress", {})
+        return {
+            **ds_state.get("dataset", {}),
+            "num_samples": dict(progress.get("num_samples", {})),
+            "num_tokens": dict(progress.get("num_tokens", {})),
+        }
+    snapshot = state["_snapshot"]
     worker_snapshots = snapshot["_worker_snapshots"]
     positions = [worker_snapshot["dataset_state"]["dataset"] for worker_snapshot in worker_snapshots.values()]
     furthest = max(positions, key=lambda position: position["step"])

@@ -75,6 +75,7 @@ class InferenceClient:
         train_client_type: str = "openai_chat_completions",
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
+        kv_programming: bool = False,
     ):
         renderer_model_name = model_name if train_client_type == "renderer" else None
         self.train_client = setup_client(
@@ -82,8 +83,11 @@ class InferenceClient:
             client_type=train_client_type,
             renderer_config=renderer_config,
             renderer_model_name=renderer_model_name,
+            kv_programming=kv_programming,
         )
-        self.eval_client = setup_client(client_config, client_type=eval_client_type)
+        self.eval_client = (
+            self.train_client if kv_programming else setup_client(client_config, client_type=eval_client_type)
+        )
         self._scorer = PrefillScorer()
         # Managed routed deployments set admin_base_url so engine admin traffic
         # bypasses the client-facing router. External and frozen clients do not.
@@ -410,6 +414,7 @@ def setup_client(
     client_type: str = "openai_chat_completions",
     renderer_config: RendererConfig | None = None,
     renderer_model_name: str | None = None,
+    kv_programming: bool = False,
 ) -> vf.ClientConfig:
     """Build a v1 client config for the base URL. ``client_type``
     ``renderer`` → token-in/out (``TrainClientConfig``, with the renderer the env
@@ -423,6 +428,10 @@ def setup_client(
             "renderer": renderer_config,
             "renderer_model_name": renderer_model_name,
         }
+        if kv_programming:
+            renderer_extra["kv_programming"] = True
+            if client_config.admin_base_url:
+                renderer_extra["kv_engine_urls"] = list(client_config.admin_base_url)
     return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **renderer_extra)
 
 

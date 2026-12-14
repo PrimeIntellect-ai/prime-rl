@@ -51,10 +51,16 @@ class SFTColumnsConfig(BaseConfig):
 
 
 class HFDatasetSourceConfig(BaseSourceConfig):
-    """One ``(dataset, subset, split)`` of a Hugging Face dataset."""
+    """One ``(dataset, subset, split)`` of a Hugging Face dataset, or a local ``mvcc_jsonl`` file."""
 
     dataset: str
     """HF dataset name or local path."""
+
+    format: Literal["hf", "mvcc_jsonl"] = "hf"
+    """Source format: standard Hugging Face dataset (``hf``) or pre-tokenized MVCC JSONL (``mvcc_jsonl``)."""
+
+    mvcc_program_field: str = "kv_mutation_program"
+    """JSONL field name containing the serialized MutationProgram when ``format = 'mvcc_jsonl'``."""
 
     revision: str | None = None
     """HF dataset revision to load. Ignored for a local path."""
@@ -143,6 +149,10 @@ class SFTConfig(SupervisedTrainerConfig):
     def validate_typed_renderer(self):
         """Require a typed renderer whenever SFT renders real samples."""
         if self.data.fake is not None and self.val is None:
+            return self
+        train_all_mvcc = self.data.fake is None and all(s.format == "mvcc_jsonl" for s in self.data.source)
+        val_all_mvcc = self.val is None or all(s.format == "mvcc_jsonl" for s in self.val.data.source)
+        if train_all_mvcc and val_all_mvcc:
             return self
 
         model_id = self.tokenizer.name or self.model.name

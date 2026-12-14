@@ -56,3 +56,61 @@ import torch._inductor.config
 torch._inductor.config.quiesce_async_compile_pool = False
 if "TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT" not in os.environ:
     torch._inductor.config.compile_worker_wait_timeout = 1800
+
+# ---------------------------------------------------------------------------
+# ptxas 12.8 to 13.0 miscompile on Hopper
+#
+# Triton compiles sm90 kernels with its bundled ptxas 12.9, whose optimizer
+# drops the -256 from the packed 16-bit channel offset in the XBLOCK=1024,
+# num_warps=4 config of Inductor's qkv-gradient cat kernel for partial-rotary
+# attention (e.g. GLM-4 MoE). That config reads 512 bytes past the key
+# gradient: wrong values, or an illegal memory access when the read crosses
+# into unmapped memory, as during a cold-cache autotune. ptxas -O0, 13.3 and
+# 13.4 compile it correctly.
+#
+# Fix: compile every architecture with Triton's bundled Blackwell ptxas
+# (13.3). The env var still takes precedence.
+# Remove once Triton bundles ptxas 13.3 or newer for sm90.
+# ---------------------------------------------------------------------------
+import triton.knobs
+
+if "TRITON_PTXAS_PATH" not in os.environ:
+    os.environ["TRITON_PTXAS_PATH"] = triton.knobs.nvidia.ptxas_blackwell.path
+
+# ---------------------------------------------------------------------------
+# Inductor PointwiseSubgraphLowering aten.sym_size/sym_stride/sym_numel bug
+#
+# PointwiseSubgraphLowering forwards __getattr__("current_node") to the outer
+# root_graph.current_node (e.g. flex_attention_backward, whose meta["val"] is
+# a tuple of grad tensors). When a dynamic-shape score_mod joint graph lowers
+# aten.sym_size.int / aten.sym_stride.int / aten.sym_numel.default — such as
+# under Ulysses CP where S_global = cp_size * s_local is a compound SymInt on
+# a grad-bearing score_mod capture like Inkling-2 rel_logits — Inductor's
+# default sym_size lowering reads V.graph.current_node.meta["val"] and raises
+# TypeError: int() argument must be ..., not 'tuple'.
+#
+# Fix: resolve sym_size/sym_stride/sym_numel directly from the subgraph IR
+# TensorBox argument inside PointwiseSubgraphLowering.call_function.
+# Remove once PyTorch updates PointwiseSubgraphLowering to set current_node
+# or handle sym_size/sym_stride/sym_numel on subgraph IR nodes.
+# ---------------------------------------------------------------------------
+import torch
+import torch._inductor.subgraph_lowering as _subgraph_lowering
+
+_orig_pw_subgraph_call_function = _subgraph_lowering.PointwiseSubgraphLowering.call_function
+
+
+def _patched_pw_subgraph_call_function(self, target, args, kwargs):
+    if target is torch.ops.aten.sym_size.int:
+        a, dim = args
+        return a.get_size()[dim]
+    if target is torch.ops.aten.sym_stride.int:
+        a, dim = args
+        return a.get_stride()[dim]
+    if target is torch.ops.aten.sym_numel.default:
+        (a,) = args
+        return a.get_numel()
+    return _orig_pw_subgraph_call_function(self, target, args, kwargs)
+
+
+_subgraph_lowering.PointwiseSubgraphLowering.call_function = _patched_pw_subgraph_call_function
