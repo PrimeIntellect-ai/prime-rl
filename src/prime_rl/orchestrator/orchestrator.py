@@ -46,6 +46,7 @@ from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
+from prime_rl.control.progress import COUNTER_INTERVAL
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
@@ -207,6 +208,7 @@ class Orchestrator:
         # Components read the config when built, so a resumed run restores live updates first.
         self.config = self.restore_live_config(config) if self.resume_step is not None else config
         self.controller = None
+        self._last_report = 0.0
         self.control_requested = asyncio.Event()
         # The state as of shipping the last step, which a pause at that step saves.
         self.shipped_state = None
@@ -665,6 +667,7 @@ class Orchestrator:
         (``step_loop.py``)."""
         while self.step_loop.phase is not Phase.STOPPED:
             self._raise_if_component_stopped()
+            self._report_progress()
             match self.step_loop.phase:
                 case Phase.COLLECTING | Phase.DRAINING:
                     await self.collect()
@@ -1591,6 +1594,23 @@ class Orchestrator:
             "applied": dump_resolved_config(self.config),
             "revision": self.config_revision,
         }
+
+    def _report_progress(self) -> None:
+        if self.controller is None:
+            return
+        now = time.perf_counter()
+        if self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
+            return
+
+        self._last_report = now
+        self.controller.progress.report(
+            self.step_loop.phase,
+            step=self.progress.step,
+            batch=self.train_sink.batch_progress(),
+            evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
+            inflight_train=self.dispatcher.inflight_train_count,
+            inflight_eval=self.dispatcher.inflight_eval_count,
+        )
 
     async def serve_control(self) -> None:
         """Apply each submitted pause or checkpoint on the event loop, also while a send blocks on

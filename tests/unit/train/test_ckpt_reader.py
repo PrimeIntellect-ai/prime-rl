@@ -15,7 +15,6 @@ from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
 from torch.distributed.checkpoint.state_dict_saver import save as dcp_save
 
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader, plan_spans
-from prime_rl.trainer.ckpt_sync import read_sync_progress
 
 
 def _make_read_item(name: str, item_type: LoadItemType = LoadItemType.TENSOR) -> ReadItem:
@@ -101,12 +100,12 @@ def test_streaming_reader_round_trips_tensors_and_bytes_with_tight_budget(tmp_pa
         },
         "progress": {"step": 0, "total_tokens": 0},
     }
-    progress_dir = tmp_path / "local_ckpts"
+    updates = []
     reader = StreamingObjectStoreReader(
         LocalStore(ckpt_root),
         "step_5/trainer",
         step=5,
-        progress_dir=progress_dir,
+        on_progress=updates.append,
         is_master=True,
         # Force multi-part range splitting and oversized-chunk budget admission.
         coalesce_gap_bytes=64,
@@ -120,9 +119,9 @@ def test_streaming_reader_round_trips_tensors_and_bytes_with_tight_budget(tmp_pa
     assert torch.equal(loaded["optimizer"]["m1"], saved["optimizer"]["m1"])
     assert loaded["optimizer"]["step"] == 5
     assert loaded["progress"] == {"step": 5, "total_tokens": 12345}
-    # Progress file is cleared once streaming finishes, and no .distcp shards were written locally.
-    assert read_sync_progress(progress_dir) is None
-    assert not list(progress_dir.glob("**/*.distcp"))
+    assert updates[0]["direction"] == "download"
+    assert updates[-1] is None
+    assert not list(tmp_path.rglob(".sync_progress.json"))
 
 
 def test_streaming_reader_skips_unrequested_optimizer_shards(tmp_path: Path) -> None:
