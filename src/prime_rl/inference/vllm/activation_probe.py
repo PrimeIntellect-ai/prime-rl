@@ -1,13 +1,12 @@
 """The trainer's activation probes (``prime_rl.trainer.activation_probe``), run by vLLM on prompt-only requests.
 
-The engine loads the probes listed under ``[[vllm.additional_config.activation_probe]]``, each an
-``ActivationProbeConfig``. A ``/inference/v1/generate`` request with ``sampling_params.extra_args.prl_activation_probe``
-set to a mask (one 0 or 1 per prompt token) runs every probe once on the whole prompt, as the trainer does on a
-sample. For each metric it gets back the sum of its values over the masked tokens and their number (for a per-sample
-output, its value and 1, or 0 and 0 when the mask is empty) in ``prompt_token_id_logprobs``: the JSON list of metric
-names, a newline, then the float32 sums followed by the float32 counts. Send
-``max_tokens = 1`` and ``skip_reading_prefix_cache = true``: a prefix read from the cache is never forwarded, so it has
-no hidden states.
+The engine loads the probes listed under ``[[activation_probe]]`` of ``uv run inference``. A ``/inference/v1/generate``
+request with ``sampling_params.extra_args.prl_activation_probe`` set to a mask (one 0 or 1 per prompt token) runs every
+probe once on the whole prompt, as the trainer does on a sample. For each metric it gets back the sum of its values over
+the masked tokens and their number (for a per-sample output, its value and 1, or 0 and 0 when the mask is empty) in
+``prompt_token_id_logprobs``: the JSON list of metric names, a newline, then the float32 sums followed by the float32
+counts. Send ``max_tokens = 1`` and ``skip_reading_prefix_cache = true``: a prefix read from the cache is never
+forwarded, so it has no hidden states.
 
 Hidden states k < L come from vLLM's EAGLE-3 aux outputs (the input of decoder layer k, residual included), switched
 on only if a probe reads one. L is the model's output, the LM head's input. Probes below L cannot be combined with a

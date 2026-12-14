@@ -1901,6 +1901,14 @@ def test_default_moe_backend_env_applies_only_when_unset(monkeypatch):
     assert EngineConfig(vllm={"moe_backend": "flashinfer_trtllm"}).to_namespace().moe_backend == "flashinfer_trtllm"
 
 
+def test_inference_activation_probes_reach_the_engines_vllm_config():
+    probe = {"import_path": "my_probes.RefusalProbe", "name": None, "kwargs": {"path": "w.pt"}}
+    config = InferenceConfig(activation_probe=[probe], vllm={"additional_config": {"other": 1}})
+    namespace = config.engine_configs()["engine"].to_namespace()
+    assert namespace.additional_config == {"other": 1, "activation_probe": [probe]}
+    assert not hasattr(InferenceConfig().engine_configs()["engine"].to_namespace(), "additional_config")
+
+
 def test_pd_role_engines_set_multi_node_dp_sizes():
     from prime_rl.configs.base import dump_components
 
@@ -2690,9 +2698,9 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar"},
+            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar", "activation_probe"},
         ),
-        (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
+        (InferenceConfig, InferenceSection, {"weight_broadcast", "activation_probe", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
         (
             OrchestratorConfig,

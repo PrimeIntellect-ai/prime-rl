@@ -13,8 +13,9 @@ class ActivationProbeConfig(BaseConfig):
     sample or per token. The interface is documented in ``prime_rl.trainer.activation_probe``."""
 
     import_path: str = Field(pattern=r"^[\w.]+\.\w+$")
-    """Import path of the class or function that builds the probe, e.g. ``my_probes.RefusalProbe``. Every trainer node
-    must be able to import it, e.g. via ``PYTHONPATH`` in ``[trainer.env_vars]``."""
+    """Import path of the class or function that builds the probe, e.g. ``my_probes.RefusalProbe``. Every trainer or
+    engine node that runs it must be able to import it, e.g. via ``PYTHONPATH`` in ``[trainer.env_vars]``, or for the
+    engines in ``[env_vars]`` on SLURM and in the shell that starts a local ``uv run inference``."""
 
     name: str | None = None
     """Metric prefix: metrics are logged as ``activation_probe/<name>``. Defaults to the last part of
