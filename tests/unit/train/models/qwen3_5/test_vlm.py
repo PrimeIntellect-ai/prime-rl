@@ -11,6 +11,7 @@ from prime_rl.trainer.models.qwen3_5 import (
     Qwen3_5VisionConfig,
 )
 from prime_rl.trainer.models.qwen3_5.rotary_embedding import build_qwen3_5_mrope_position_ids
+from prime_rl.trainer.models.qwen3_5.vision import Qwen3_5VisionRotaryEmbedding
 
 
 def get_vlm_config():
@@ -190,6 +191,17 @@ def test_vlm_meta_device_and_buffer_reinit():
     assert lm_inv.abs().sum() > 0
     assert lm_original_inv.abs().sum() > 0
     assert vis_inv.abs().sum() > 0
+
+
+@pytest.fixture
+def bfloat16_default_dtype():
+    torch.set_default_dtype(torch.bfloat16)
+    yield
+    torch.set_default_dtype(torch.float32)
+
+
+def test_vision_rotary_angles_are_float32_in_a_bfloat16_model(bfloat16_default_dtype):
+    assert Qwen3_5VisionRotaryEmbedding(8)(4).dtype == torch.float32
 
 
 def test_qwen35_mrope_text_only_positions():
