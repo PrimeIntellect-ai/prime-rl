@@ -6,9 +6,11 @@ from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
+    MegaMoeMoEDispatchConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
+    NVFP4MoEComputeConfig,
     TorchMoEDispatchConfig,
 )
 
@@ -345,20 +347,26 @@ class TrainerModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_fp8_all_gather(self):
+    def validate_quantized_all_gather(self):
         compute = self.moe.compute
         flags = []
-        if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
-            if not isinstance(self.quantization, FP8Config):
-                raise ValueError('model.quantization.quantized_all_gather supports type = "fp8".')
-            flags.append("model.quantization.quantized_all_gather")
-        if isinstance(compute, DeepGemmFP8MoEComputeConfig) and compute.fp8_all_gather:
-            flags.append("model.moe.compute.fp8_all_gather")
+        if (
+            isinstance(compute, (DeepGemmFP8MoEComputeConfig, MXFP8MoEComputeConfig, NVFP4MoEComputeConfig))
+            and compute.quantized_all_gather
+        ):
+            if isinstance(self.moe.dispatch, MegaMoeMoEDispatchConfig):
+                raise ValueError(
+                    "model.moe.compute.quantized_all_gather does not apply to Mega MoE layers, whose kernels compute "
+                    "the experts."
+                )
             if self.fusions.shard_fused_on_dim1:
                 raise ValueError(
-                    "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
+                    "model.moe.compute.quantized_all_gather casts each FSDP shard of whole experts, but "
                     "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
                 )
+            flags.append("model.moe.compute.quantized_all_gather")
+        if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
+            flags.append("model.quantization.quantized_all_gather")
         for flag in flags:
             if self.lora is not None:
                 raise ValueError(
@@ -370,7 +378,7 @@ class TrainerModelConfig(BaseModelConfig):
                 raise ValueError(f'{flag} does not support model.offload = "full".')
         if "model.quantization.quantized_all_gather" in flags and self.fusions.shard_fused_on_dim1:
             raise ValueError(
-                "model.quantization.quantized_all_gather casts whole 128-row blocks of each FSDP shard, which "
+                "model.quantization.quantized_all_gather casts whole blocks of rows of each FSDP shard, which "
                 "model.fusions.shard_fused_on_dim1 does not give."
             )
         return self

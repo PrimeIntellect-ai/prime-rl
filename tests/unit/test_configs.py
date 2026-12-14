@@ -728,18 +728,42 @@ def test_moe_compute_apply_to_cli(selection, selected):
             'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
         ),
         (
-            {"moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "fp8_all_gather": True}}, "lora": {}},
-            "fp8_all_gather does not support LoRA",
+            {
+                "moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "quantized_all_gather": True}},
+                "lora": {},
+            },
+            "quantized_all_gather does not support LoRA",
+        ),
+        (
+            {"quantization": {"type": "mxfp8", "quantized_all_gather": True}, "offload": "full"},
+            'model.quantization.quantized_all_gather does not support model.offload = "full"',
+        ),
+        (
+            {
+                "moe": {"compute": {"type": "nvfp4", "quantized_all_gather": True}},
+                "fusions": {"shard_fused_on_dim1": True},
+            },
+            "casts each FSDP shard of whole experts",
         ),
         (
             {
                 "ep": 8,
                 "moe": {
-                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "fp8_all_gather": False},
+                    "compute": {"type": "mxfp8", "quantized_all_gather": True},
+                    "dispatch": {"type": "mega_moe", "precision": "mxfp8"},
+                },
+            },
+            "does not apply to Mega MoE layers",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "quantized_all_gather": False},
                     "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
                 },
             },
-            "requires model.moe.compute.fp8_all_gather",
+            "requires model.moe.compute.quantized_all_gather",
         ),
         (
             {"ep": 8, "moe": {"compute": {"type": "deepgemm_fp8", "fp8_dispatch": True}}},

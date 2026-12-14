@@ -60,10 +60,10 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
     input and keeps BF16 activations for the backward. ``gathered`` keeps the BF16 ``gathered`` backend's dataflow
     (rows read in place from the received tokens, the routing-weighted sum after the down GEMM) with every GEMM in
     blockwise FP8, and keeps the pre-activation in FP8 for the backward. ``gathered`` runs on every transport of the
-    per-rank dispatch (NCCL, the copy engines, one rank) and needs ``fp8_all_gather`` and SM90; the switches below are
+    per-rank dispatch (NCCL, the copy engines, one rank) and needs ``quantized_all_gather`` and SM90; the switches below are
     on with it unless set false. Under ``grouped``, the switches below that are not set are off."""
 
-    fp8_all_gather: bool = True
+    quantized_all_gather: bool = True
     """FSDP all-gathers the routed experts' weights as the GEMM's 128 x 128-block FP8 casts: half the all-gather bytes,
     and the GEMMs one all-gather serves (forward, activation-checkpoint recompute, backward) share its cast; every
     all-gather casts again, from the bf16 rounding of the master weight, as the grouped GEMMs cast a bf16 weight. Needs FSDP to shard the expert weights on the expert dimension into equal shards (no
@@ -82,7 +82,7 @@ class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
             for name in gathered_only:
                 if name in self.model_fields_set and getattr(self, name):
                     raise ValueError(f'model.moe.compute.{name} requires backend = "gathered".')
-            for name in (*gathered_only, "fp8_all_gather"):
+            for name in (*gathered_only, "quantized_all_gather"):
                 if name not in self.model_fields_set:
                     setattr(self, name, False)
         return self
@@ -95,6 +95,12 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     recipe: MXFP8Recipe = "mxfp8_rceil"
     """MXFP8 expert-compute recipe."""
 
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the routed experts' weights as their two MXFP8 casts (scaled along the input dim for the
+    forward and the recompute, along the output dim for the input gradient), cast on every all-gather, and the grouped
+    GEMMs read them instead of casting the weights themselves. About 2 bytes per element, as in bf16. The numerics do
+    not change. Needs each rank's experts to split evenly over the FSDP ranks that shard them, more than one."""
+
 
 class NVFP4MoEComputeConfig(MoEComputeConfigBase):
     """Run routed experts with the numerics of vLLM's online ``nvfp4_per_token`` MoE: NVFP4 forward with per-token
@@ -105,6 +111,13 @@ class NVFP4MoEComputeConfig(MoEComputeConfigBase):
     four_over_six: bool = False
     """Choose each activation block's scale with 4/6 (the lower-error of the max-6 and max-4 scales), as FlashInfer's
     ``FLASHINFER_NVFP4_4OVER6``. ``rl`` applies the same setting to the engines. Weights never use it."""
+
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the routed experts' weights as their NVFP4 quantization (packed values, block scales and the
+    per-expert scale), quantized on every all-gather: about 0.56 bytes per element instead of 2, in the forward and the
+    backward all-gather. The backward requantizes the gathered weights to MXFP8 as before. The numerics do not change.
+    Needs the ``gate_up`` fusion (gate and up share each expert's scale) and each rank's experts to split evenly over
+    the FSDP ranks that shard them, more than one."""
 
     @property
     def flashinfer_env(self) -> dict[str, str]:
@@ -280,9 +293,9 @@ class MoERuntimeConfig(BaseConfig):
     def fp8_gathered_requirements(self):
         if not (isinstance(self.compute, DeepGemmFP8MoEComputeConfig) and self.compute.backend == "gathered"):
             return self
-        if not self.compute.fp8_all_gather:
+        if not self.compute.quantized_all_gather:
             raise ValueError(
-                'model.moe.compute.backend = "gathered" with deepgemm_fp8 requires model.moe.compute.fp8_all_gather.'
+                'model.moe.compute.backend = "gathered" with deepgemm_fp8 requires model.moe.compute.quantized_all_gather.'
             )
         return self
 

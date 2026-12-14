@@ -138,6 +138,15 @@ class QuantizedMaster(torch.Tensor):
     def _like(self, tensor: Tensor) -> "QuantizedMaster":
         return type(self)(tensor, *self._state())
 
+    @classmethod
+    def expert_master(
+        cls, experts: nn.Module, name: str, num_shards: int
+    ) -> Callable[[Tensor], "QuantizedMaster"] | None:
+        """The master of ``experts``' weight ``name``, sharded on the expert dimension over ``num_shards`` FSDP ranks
+        (`all_gather_expert_weights`), or None to keep the bf16 all-gather. Raises if the format cannot all-gather
+        it."""
+        return cls
+
     def cast(self, shard: Tensor) -> tuple[Tensor, ...]:
         """The quantized operands of ``shard`` (the master shard in the param dtype), each split on dim 0 like the
         weight, so that FSDP's dim-0 all-gather of each gives the full weight's operand."""
@@ -233,6 +242,24 @@ def wrap_master(param: nn.Parameter, master: Callable[[Tensor], QuantizedMaster]
     else:
         wrapped = master(param.data)
     return nn.Parameter(wrapped, requires_grad=param.requires_grad)
+
+
+def all_gather_expert_weights(experts: nn.Module, master_cls: type[QuantizedMaster], num_shards: int) -> None:
+    """Make FSDP all-gather ``experts``' 3-D weights as ``master_cls``'s quantized operands (its ``expert_master``).
+    Call before ``fully_shard``, which shards them on the expert dimension over ``num_shards`` ranks: each rank casts
+    whole experts, so the blocks and their scales line up after the all-gather only with equal shards."""
+    for name, param in list(experts.named_parameters(recurse=False)):
+        if param.ndim != 3:
+            continue
+        local_experts = param.to_local().shape[0] if isinstance(param, DTensor) else param.shape[0]
+        if local_experts % num_shards:
+            raise ValueError(
+                f"model.moe.compute.quantized_all_gather needs this rank's {local_experts} experts to split evenly over "
+                f"the {num_shards} FSDP ranks that shard them"
+            )
+        master = master_cls.expert_master(experts, name, num_shards)
+        if master is not None:
+            experts.register_parameter(name, wrap_master(param, master))
 
 
 def master_tensor(tensor: Tensor) -> Tensor:
