@@ -282,6 +282,7 @@ def test_setup_client_preserves_chat_client_defaults():
         api_key_var="PRIME_API_KEY",
         base_url="http://worker-a:8000/v1",
         headers={},
+        cache_retention="long",
     )
 
 

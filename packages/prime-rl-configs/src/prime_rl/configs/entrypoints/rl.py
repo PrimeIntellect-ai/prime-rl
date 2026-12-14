@@ -43,6 +43,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_key,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
@@ -365,9 +366,11 @@ class RLConfig(EntrypointConfig):
         vllm = inference.vllm
         # A scratch init reaches the engines with the trainer's startup broadcast.
         setup_dummy_load(inference, self.trainer.model.init.type == "scratch")
-        if self.trainer.model.lora is not None:
+        lora = self.trainer.model.lora
+        # A merged adapter reaches inference inside plain weights
+        if lora is not None and not lora.merge_for_inference:
             vllm.enable_lora = True
-            set_max_lora_rank(vllm, self.trainer.model.lora.rank)
+            set_max_lora_rank(vllm, lora.rank)
         if self.trainer.enable_router_replay:
             vllm.enable_return_routed_experts = True
         compute = self.trainer.model.moe.compute
@@ -511,6 +514,12 @@ class RLConfig(EntrypointConfig):
         """A multi-node run without inference nodes trains only: it starts no orchestrator."""
         return not (self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0)
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The config of the Mooncake master that the run starts, or None unless Mooncake KV offload is enabled."""
+        if self.inference is None:
+            return None
+        return mooncake_master_config(self.inference.kv_cache_offload_by_role)
+
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
         modelexpress = self.modelexpress_server_config()
@@ -520,6 +529,9 @@ class RLConfig(EntrypointConfig):
             return components
         components["orchestrator"] = self.orchestrator_config()
         components.update(self.engine_configs())
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -546,6 +558,8 @@ class RLConfig(EntrypointConfig):
             )
         placement["orchestrator"] = Placement()
         placement.update(engines)
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement()
         if self.router_config() is not None:
             placement["router"] = Placement()
         for name in self.env_worker_pool_configs():
@@ -764,21 +778,24 @@ class RLConfig(EntrypointConfig):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
         Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA is enabled (not yet supported by in-memory transfer), when no
+        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
         trainer cannot rejoin an in-memory transfer group).
         """
         retain = self.rollout_transport.retain
+        lora = self.trainer.model.lora
+        sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            if self.trainer.model.lora is not None or self.inference is None or retain:
+            if sends_adapter or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and self.trainer.model.lora is not None:
+        if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
-                "have no disk artifact to load from."
+                "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
+                "send merged weights instead."
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
@@ -837,7 +854,8 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_lora_without_inference(self):
-        if self.trainer.model.lora is not None and self.inference is None:
+        lora = self.trainer.model.lora
+        if lora is not None and not lora.merge_for_inference and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
@@ -876,20 +894,6 @@ class RLConfig(EntrypointConfig):
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_mooncake_offload_requires_slurm(self):
-        if (
-            self.slurm is None
-            and self.inference is not None
-            and self.inference.kv_cache_offload is not None
-            and self.inference.kv_cache_offload.type == "mooncake"
-        ):
-            raise ValueError(
-                "Mooncake KV offload requires SLURM — the per-node store is launched by the sbatch "
-                "template. Use inference.kv_cache_offload.type='native' for local runs."
             )
         return self
 

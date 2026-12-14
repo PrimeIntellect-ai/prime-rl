@@ -24,6 +24,7 @@ from modelexpress_rl import (
 from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import (
     WeightReceiver,
     WeightSender,
@@ -39,9 +40,9 @@ INSTALLED_MARKER = ".installed"
 
 
 def transfer_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """The state dict to publish. A trainable n-gram table must be split by a chunked conversion, since the trainer
-    client gathers each tensor whole. Frozen tables are rejected at config validation."""
-    state_dict = model.state_dict()
+    """The state dict to publish, with LoRA merged in. A trainable n-gram table must be split by a chunked
+    conversion, since the trainer client gathers each tensor whole. Frozen tables are rejected at config validation."""
+    state_dict = policy_state_dict(model)
     get_chunked_conversion_ops(model, state_dict)
     return state_dict
 
@@ -111,8 +112,9 @@ class ModelExpressWeightSender(WeightSender):
             self._initialize(model)
         else:
             # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
-            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards),
-            # so refresh the values in place instead of publishing the copies from the first broadcast.
+            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
+            # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
+            # broadcast.
             self._tensors.update(transfer_state_dict(model))
         assert self._trainer is not None
         offered = None

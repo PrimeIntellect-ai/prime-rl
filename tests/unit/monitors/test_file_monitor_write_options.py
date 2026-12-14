@@ -6,7 +6,7 @@ the same ones in the episode stream, the live traces and the orchestrator's anno
 
 import asyncio
 
-import orjson
+import msgspec
 import pytest
 
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
@@ -50,7 +50,7 @@ def _live_events(group: str) -> tuple[str, list[dict]]:
 
 def _stream_records(tmp_path) -> list[dict]:
     path = chunk_path(get_trace_stream(tmp_path), 0)
-    return [orjson.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+    return [msgspec.json.decode(line) for line in path.read_bytes().splitlines()] if path.exists() else []
 
 
 def _group_pair(fraction: float) -> tuple[str, str]:
@@ -96,7 +96,7 @@ def test_annotations_follow_the_written_traces(tmp_path):
     asyncio.run(monitor.log_annotations(stamp_batch(episodes, step=1)))
 
     stream = chunk_path(get_annotations_dir(tmp_path) / "unknown", 0)
-    annotated = [orjson.loads(line)["trace_id"] for line in stream.read_bytes().splitlines()]
+    annotated = [msgspec.json.decode(line)["trace_id"] for line in stream.read_bytes().splitlines()]
     assert annotated == [episodes[0].traces[0].id]
 
 

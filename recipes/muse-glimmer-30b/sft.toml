@@ -13,3 +13,7 @@ type = "muon"
 seq_len = 131072
 
 [slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

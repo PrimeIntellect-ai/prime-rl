@@ -6,6 +6,7 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
+    DeepGemmFP8MoEComputeConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
@@ -102,6 +103,9 @@ class LoRAConfig(BaseConfig):
         "fc2_latent_proj",
     ]
     """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches the ReLU² grouped experts; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
+
+    merge_for_inference: bool = False
+    """Merge the adapter into the base weights on the trainer and send full weights, so inference serves a plain model without LoRA and every weight broadcast type works. Otherwise only the adapter is sent, which requires ``weight_broadcast.type = 'filesystem'``."""
 
 
 class DebugModelConfig(BaseConfig):
@@ -219,7 +223,7 @@ class TrainerModelConfig(BaseModelConfig):
     """Activation offloading configuration. If None, activation offloading is disabled."""
 
     offload: OffloadMode = "optimizer"
-    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
+    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW, SignSGD and Muon, and rounds each gradient to BF16 once before the FP32 CPU update. AdamW and SignSGD disable gradient clipping; Muon keeps it, orthogonalizing on the GPU during the final backward. ``none`` keeps everything on GPU."""
 
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""
@@ -311,6 +315,23 @@ class TrainerModelConfig(BaseModelConfig):
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):
                 raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_deepgemm_fp8(self):
+        compute = self.moe.compute
+        if not isinstance(compute, DeepGemmFP8MoEComputeConfig):
+            return self
+        if compute.fp8_all_gather and self.fusions.shard_fused_on_dim1:
+            raise ValueError(
+                "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
+                "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+            )
+        if compute.fp8_all_gather and self.lora is not None:
+            raise ValueError(
+                "model.moe.compute.fp8_all_gather does not support LoRA: LoRA experts hold their adapters, "
+                "not the expert weights, as their parameters."
+            )
         return self
 
 
