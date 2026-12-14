@@ -697,6 +697,11 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
+    if config.bf16_grad_transport:
+        from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
+
+        groups = use_bf16_grad_transport(model, ranks_per_node=get_world().local_world_size)
+        get_logger().info(f"FSDP reduce-scatters {len(groups)} parameter groups with BF16 gradient transport")
 
     if not parallel_dims.ep_enabled:
         return
