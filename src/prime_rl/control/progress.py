@@ -51,9 +51,28 @@ class Progress:
                 for name, epoch, current, total in evaluations or ()
             ]
         with self._lock:
-            if snapshot == self._latest:
-                return
-            self._latest = snapshot
-            for event, loop in self._waiters.items():
-                loop.call_soon_threadsafe(event.set)
-            self._waiters.clear()
+            if "transfer" in self._latest:
+                snapshot["transfer"] = self._latest["transfer"]
+            self._publish(snapshot)
+
+    def report_transfer(self, transfer: dict | None) -> None:
+        with self._lock:
+            snapshot = self._latest.copy()
+            if transfer is None:
+                snapshot.pop("transfer", None)
+            else:
+                snapshot["transfer"] = transfer
+            self._publish(snapshot)
+
+    @property
+    def transfer(self) -> dict | None:
+        with self._lock:
+            return self._latest.get("transfer")
+
+    def _publish(self, snapshot: dict) -> None:
+        if snapshot == self._latest:
+            return
+        self._latest = snapshot
+        for event, loop in self._waiters.items():
+            loop.call_soon_threadsafe(event.set)
+        self._waiters.clear()

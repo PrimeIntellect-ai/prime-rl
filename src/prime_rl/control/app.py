@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
-from prime_rl.control.progress import COUNTER_INTERVAL, Progress
+from prime_rl.control.progress import Progress
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -22,7 +22,7 @@ from prime_rl.control.types import (
     StepActionRequest,
     TransferProgress,
 )
-from prime_rl.trainer.ckpt_sync import get_remote_steps, read_sync_progress
+from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
 
 PROGRESS_HEARTBEAT_SECONDS = 5
@@ -72,7 +72,8 @@ def create_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "This component has no checkpoints")
         if remote is not None:
             remote_steps, committed = await asyncio.to_thread(get_remote_steps, remote)
-            progress = read_sync_progress(ckpt_dir)
+            released = await asyncio.to_thread(controller.released_uploads)
+            progress = controller.progress.transfer
             progress_step = progress["step"] if progress is not None else None
             steps = sorted(
                 {step for step in get_all_ckpt_steps(ckpt_dir) if (get_step_path(ckpt_dir, step) / "trainer").exists()}
@@ -81,7 +82,8 @@ def create_app(
             )
             return CheckpointList(
                 checkpoints=[
-                    _remote_checkpoint_status(ckpt_dir, step, committed, progress, remote_dir) for step in steps
+                    _remote_checkpoint_status(ckpt_dir, step, committed, progress, remote_dir, step in released)
+                    for step in steps
                 ]
             )
         # A step that keep_last deletes mid-scan is reported incomplete rather than failing the request.
@@ -99,28 +101,20 @@ def create_app(
 
     @app.get("/v1/progress")
     async def progress() -> StreamingResponse:
-        return StreamingResponse(_progress_frames(controller.progress, ckpt_dir), media_type="application/x-ndjson")
+        return StreamingResponse(_progress_frames(controller.progress), media_type="application/x-ndjson")
 
     return app
 
 
-async def _progress_frames(progress: Progress, ckpt_dir: Path | None = None) -> AsyncIterator[bytes]:
+async def _progress_frames(progress: Progress) -> AsyncIterator[bytes]:
     loop = asyncio.get_running_loop()
-    snapshot = transfer = previous = None
-    deadline = loop.time()
+    previous = None
     while True:
-        snapshot = await progress.next_snapshot(snapshot, deadline=deadline)
-        if ckpt_dir is None:
-            deadline = loop.time() + PROGRESS_HEARTBEAT_SECONDS
-        elif loop.time() >= deadline:
-            transfer = await asyncio.to_thread(read_sync_progress, ckpt_dir)
-            deadline = loop.time() + COUNTER_INTERVAL
-
-        sample = {**snapshot, "transfer": transfer} if transfer is not None else snapshot
+        sample = await progress.next_snapshot(previous, deadline=loop.time() + PROGRESS_HEARTBEAT_SECONDS)
         if sample == previous:
             yield b"\n"
-            continue
-        yield msgspec.json.encode(sample) + b"\n"
+        else:
+            yield msgspec.json.encode(sample) + b"\n"
         previous = sample
 
 
@@ -130,6 +124,7 @@ def _remote_checkpoint_status(
     committed: set[int],
     progress: dict | None,
     remote_dir: str | None,
+    released: bool,
 ) -> CheckpointStatus:
     is_committed = step in committed
     url = f"{remote_dir.rstrip('/')}/step_{step}/" if is_committed and remote_dir else None
@@ -151,5 +146,5 @@ def _remote_checkpoint_status(
     if is_committed:
         return CheckpointStatus(step=step, complete=True, phase="ready", storage_url=url)
     if (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists():
-        return CheckpointStatus(step=step, complete=False, phase="uploading")
+        return CheckpointStatus(step=step, complete=False, phase="failed" if released else "uploading")
     return CheckpointStatus(step=step, complete=False, phase="saving")

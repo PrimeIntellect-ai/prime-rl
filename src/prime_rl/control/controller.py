@@ -37,6 +37,8 @@ class Controller:
         self,
         *,
         requires_step: bool,
+        progress: Progress | None = None,
+        released_uploads: Callable[[], set[int]] = set,
         on_submit: Callable[[], None] = lambda: None,
         read_config: Callable[[], tuple[int, BaseModel]] | None = None,
         check_config: CheckConfig | None = None,
@@ -58,7 +60,8 @@ class Controller:
         self.pending_update: tuple[Action, BaseModel] | None = None
         # The API serves from its own thread while the step loop applies actions.
         self.lock = threading.Lock()
-        self.progress = Progress()
+        self.progress = progress or Progress()
+        self.released_uploads = released_uploads
 
     def get(self, action_id: str) -> Action:
         action = self.id_to_action.get(action_id)

@@ -172,7 +172,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     )
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
-    controller = Controller(requires_step=False)
+    controller = Controller(
+        requires_step=False, progress=ckpt_manager.live_progress, released_uploads=ckpt_manager.released_uploads
+    )
     control_server = ControlServer(
         controller,
         config.control if world.is_master else None,

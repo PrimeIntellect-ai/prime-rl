@@ -700,11 +700,18 @@ curl localhost:8040/v1/checkpoints
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
+For remote checkpoints, `complete` requires committed trainer metadata in the object store.
+A failed upload remains trainer-owned until every node has finished its writes. The trainer then
+reports `phase: failed` and relinquishes the step to recovery. A missing transfer or a disconnected
+stream never signals a handoff. Later steps can still upload. Flush and shutdown report an error
+if the latest upload failed.
+
 ### Live progress
 
 `GET /v1/progress` streams newline-delimited JSON from each control server.
 Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
-Within a phase, counters update at most every 250 ms. Slow readers receive the latest snapshot.
+Within a phase, the orchestrator samples batch and evaluation counts at most every 250 ms.
+Transfer counters update as files and ranges finish. Slow readers receive the latest snapshot.
 Blank lines keep idle connections open. Reconnecting returns the current snapshot.
 
 ```bash

@@ -102,13 +102,11 @@ def test_checkpoints(tmp_path):
 
 
 def test_checkpoints_with_remote(tmp_path):
-    import json
-    import time
 
     import obstore
     from obstore.store import LocalStore
 
-    from prime_rl.trainer.ckpt_sync import PROGRESS_FILE
+    controller = Controller(requires_step=False)
 
     local = tmp_path / "local"
     remote_dir = tmp_path / "remote"
@@ -122,23 +120,20 @@ def test_checkpoints_with_remote(tmp_path):
     (local / "step_10" / "trainer").mkdir(parents=True)
     (local / "step_10" / "trainer" / ".metadata").touch()
     obstore.put(remote, "step_10/trainer/__0_0.distcp", b"partial")
-    (local / PROGRESS_FILE).write_text(
-        json.dumps(
-            {
-                "step": 10,
-                "direction": "upload",
-                "bytes_transferred": 500,
-                "bytes_total": 1000,
-                "rate_bytes_per_sec": 250,
-                "eta_seconds": 2,
-                "updated_at": time.time(),
-            }
-        )
+    controller.progress.report_transfer(
+        {
+            "step": 10,
+            "direction": "upload",
+            "bytes_transferred": 500,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 250,
+            "eta_seconds": 2,
+        }
     )
 
     client = TestClient(
         create_app(
-            Controller(requires_step=False),
+            controller,
             ckpt_dir=local,
             remote=remote,
             remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
@@ -172,13 +167,11 @@ def test_checkpoints_with_remote(tmp_path):
 
 
 def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
-    import json
-    import time
 
     import obstore
     from obstore.store import LocalStore
 
-    from prime_rl.trainer.ckpt_sync import PROGRESS_FILE
+    controller = Controller(requires_step=False)
 
     local = tmp_path / "local"
     remote_dir = tmp_path / "remote"
@@ -188,23 +181,20 @@ def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
 
     # Step 5 is already committed in remote and is being pulled on resume.
     obstore.put(remote, "step_5/trainer/.metadata", b"ok")
-    (local / PROGRESS_FILE).write_text(
-        json.dumps(
-            {
-                "step": 5,
-                "direction": "download",
-                "bytes_transferred": 400,
-                "bytes_total": 1000,
-                "rate_bytes_per_sec": 200,
-                "eta_seconds": 3,
-                "updated_at": time.time(),
-            }
-        )
+    controller.progress.report_transfer(
+        {
+            "step": 5,
+            "direction": "download",
+            "bytes_transferred": 400,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 200,
+            "eta_seconds": 3,
+        }
     )
 
     client = TestClient(
         create_app(
-            Controller(requires_step=False),
+            controller,
             ckpt_dir=local,
             remote=remote,
             remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
@@ -229,19 +219,16 @@ def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
         ]
     }
 
-    # If .metadata is already committed while an upload progress file has not been cleared yet, report ready.
-    (local / PROGRESS_FILE).write_text(
-        json.dumps(
-            {
-                "step": 5,
-                "direction": "upload",
-                "bytes_transferred": 1000,
-                "bytes_total": 1000,
-                "rate_bytes_per_sec": 500,
-                "eta_seconds": 0,
-                "updated_at": time.time(),
-            }
-        )
+    # If .metadata is already committed before the uploader clears progress, report ready.
+    controller.progress.report_transfer(
+        {
+            "step": 5,
+            "direction": "upload",
+            "bytes_transferred": 1000,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 500,
+            "eta_seconds": 0,
+        }
     )
     assert client.get("/v1/checkpoints").json() == {
         "checkpoints": [
@@ -255,20 +242,7 @@ def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
         ]
     }
 
-    # Stale download progress expires and falls back to ready without transfer.
-    (local / PROGRESS_FILE).write_text(
-        json.dumps(
-            {
-                "step": 5,
-                "direction": "download",
-                "bytes_transferred": 400,
-                "bytes_total": 1000,
-                "rate_bytes_per_sec": 200,
-                "eta_seconds": 3,
-                "updated_at": time.time() - 120,
-            }
-        )
-    )
+    controller.progress.report_transfer(None)
     assert client.get("/v1/checkpoints").json() == {
         "checkpoints": [
             {
@@ -346,23 +320,22 @@ def test_progress_replays_latest_batch_and_eval_counts(run):
     assert asyncio.run(read_first()) == expected
 
 
-def test_progress_clears_finished_transfer(run, monkeypatch, tmp_path):
-    monkeypatch.setattr("prime_rl.control.app.COUNTER_INTERVAL", 0)
+def test_transfer_and_training_updates_share_one_snapshot(run):
     progress = run.controller.progress
-    progress.report("training", step=11)
     transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
-    samples = iter([transfer, transfer, None])
-    monkeypatch.setattr("prime_rl.control.app.read_sync_progress", lambda path: next(samples))
 
     async def read_frames():
-        async with aclosing(_progress_frames(progress, tmp_path)) as stream:
-            return [await anext(stream) for _ in range(3)]
+        async with aclosing(_progress_frames(progress)) as stream:
+            progress.report_transfer(transfer)
+            first = await anext(stream)
+            assert first.endswith(b"\n")
+            assert json.loads(first)["transfer"] == transfer
+            progress.report("training", step=11)
+            assert json.loads(await anext(stream)) == {"phase": "training", "step": 11, "transfer": transfer}
+            progress.report_transfer(None)
+            assert json.loads(await anext(stream)) == {"phase": "training", "step": 11}
 
-    first, keepalive, finished = asyncio.run(read_frames())
-    assert first.endswith(b"\n")
-    assert json.loads(first) == {"phase": "training", "step": 11, "transfer": transfer}
-    assert keepalive == b"\n"
-    assert json.loads(finished) == {"phase": "training", "step": 11}
+    asyncio.run(read_frames())
 
 
 def test_progress_wakes_subscribers_across_threads(run):
@@ -391,24 +364,6 @@ def test_slow_progress_reader_gets_latest_step(run):
             return await anext(stream)
 
     assert json.loads(asyncio.run(read_frames())) == {"phase": "training", "step": 99}
-
-
-def test_phase_changes_reuse_transfer_sample(run, monkeypatch, tmp_path):
-    from unittest.mock import Mock
-
-    read = Mock(return_value={"step": 10, "bytes_transferred": 80})
-    monkeypatch.setattr("prime_rl.control.app.read_sync_progress", read)
-    monkeypatch.setattr("prime_rl.control.app.COUNTER_INTERVAL", 3600)
-    progress = run.controller.progress
-
-    async def read_frames():
-        async with aclosing(_progress_frames(progress, tmp_path)) as stream:
-            await anext(stream)
-            progress.report("training", step=11)
-            return json.loads(await anext(stream))
-
-    assert asyncio.run(read_frames()) == {"phase": "training", "step": 11, "transfer": read.return_value}
-    read.assert_called_once_with(tmp_path)
 
 
 def test_disconnect_removes_progress_waiter(run):
