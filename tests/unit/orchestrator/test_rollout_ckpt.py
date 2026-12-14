@@ -488,6 +488,8 @@ def test_results_on_their_way_into_a_full_queue_are_queued_results():
 def orchestrator() -> Orchestrator:
     o = Orchestrator.__new__(Orchestrator)
     o.step_loop = StepLoop()
+    o.controller = None
+    o._last_report = 0.0
     o.component_tasks = []
     o.sink_lock = asyncio.Lock()
     o.staged = deque()
@@ -500,7 +502,6 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     nothing: ``persist_open_work`` and ``finish_rollout_ckpt`` are the test's."""
     o = orchestrator()
     o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=1, rollouts_save_timeout=5), max_steps=None)
-    o.controller = None
     o.ckpt_task = None
     o.gc = object()
     o.control_steps = set()
@@ -591,6 +592,30 @@ def test_a_barrier_that_cannot_record_the_pipeline_fails_and_lets_the_rollouts_g
             await o.ckpt_task
 
     asyncio.run(run())
+
+
+def test_progress_throttles_counters_but_reports_phase_changes_immediately(monkeypatch):
+    from unittest.mock import Mock
+
+    o = orchestrator()
+    o.controller = Mock()
+    o.progress = SimpleNamespace(step=4)
+    o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
+    o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
+    o.eval_sink = None
+    o.step_loop.since = 1.0
+    clock = Mock(return_value=1.0)
+    monkeypatch.setattr(orchestrator_module, "time", SimpleNamespace(perf_counter=clock))
+
+    o._report_progress()
+    o._report_progress()
+    o.controller.progress.report.assert_called_once()
+
+    clock.return_value = 1.01
+    o.step_loop = StepLoop(phase=Phase.SHIPPING, since=clock.return_value, batch="batch")
+    o._report_progress()
+    assert o.controller.progress.report.call_count == 2
+    assert o.controller.progress.report.call_args.args == (Phase.SHIPPING,)
 
 
 def test_a_resumed_step_loop_ships_the_batch_then_the_saved_results_then_new_ones():

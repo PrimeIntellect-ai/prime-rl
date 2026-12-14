@@ -33,7 +33,7 @@ dependencies = [
     "pillow>=13.0.0",
     "pybase64>=1.4.2",
     "msgspec>=0.18",
-    "fastapi>=0.115",
+    "fastapi>=0.136.3",
     "uvicorn>=0.30",
     "obstore>=0.12.0",
 ]
