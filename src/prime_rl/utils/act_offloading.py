@@ -5,10 +5,10 @@ from contextlib import nullcontext
 import psutil
 import torch
 from torch.autograd.graph import saved_tensors_hooks
-from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from prime_rl.configs.components.trainer.model import ActivationOffloadingConfig
+from prime_rl.trainer.models.layers.quantized_weights import master_tensor
 
 from .logger import get_logger
 
@@ -124,7 +124,7 @@ class OffloadActivations(saved_tensors_hooks):
                 for module, name in self.param_slots:
                     param = module._parameters[name]
                     if param is not None:
-                        local = param.to_local() if isinstance(param, DTensor) else param
+                        local = master_tensor(param)
                         storages.add(local.untyped_storage()._cdata)
             return storages
 

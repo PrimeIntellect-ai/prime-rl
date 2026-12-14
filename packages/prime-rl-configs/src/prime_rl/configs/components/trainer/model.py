@@ -135,7 +135,23 @@ _DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
 ]
 
 
-class FP8Config(BaseConfig):
+class QuantizedLinearConfig(BaseConfig):
+    """Settings shared by the quantized dense linear formats."""
+
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the quantized linears' weights as the GEMM's quantized casts instead of in bf16: fewer
+    all-gather bytes, and the GEMMs one all-gather serves (forward, activation-checkpoint recompute, backward) share its
+    cast, from the bf16 rounding of the master weight, as the GEMM casts a bf16 weight. Applies to the linears whose
+    rows split into whole quantization blocks over the FSDP ranks; the others keep the bf16 all-gather. Checkpoints hold
+    plain tensors either way."""
+
+    all_gather_ignore_patterns: list[str] = [r"kv_b_proj$"]
+    """Linear module names that keep the bf16 all-gather under ``quantized_all_gather`` (their GEMMs stay quantized):
+    modules whose weight the model reads directly instead of calling the module, such as GLM's absorbed MLA
+    ``kv_b_proj``."""
+
+
+class FP8Config(QuantizedLinearConfig):
     """Replace dense linear modules with DeepGEMM FP8 linears."""
 
     type: Literal["fp8"] = "fp8"
@@ -146,7 +162,7 @@ class FP8Config(BaseConfig):
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
 
-class MXFP8Config(BaseConfig):
+class MXFP8Config(QuantizedLinearConfig):
     """Replace dense linear modules with torchao MXFP8 linears."""
 
     type: Literal["mxfp8"] = "mxfp8"
@@ -318,19 +334,33 @@ class TrainerModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_deepgemm_fp8(self):
+    def validate_fp8_all_gather(self):
         compute = self.moe.compute
-        if not isinstance(compute, DeepGemmFP8MoEComputeConfig):
-            return self
-        if compute.fp8_all_gather and self.fusions.shard_fused_on_dim1:
+        flags = []
+        if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
+            if not isinstance(self.quantization, FP8Config):
+                raise ValueError('model.quantization.quantized_all_gather supports type = "fp8".')
+            flags.append("model.quantization.quantized_all_gather")
+        if isinstance(compute, DeepGemmFP8MoEComputeConfig) and compute.fp8_all_gather:
+            flags.append("model.moe.compute.fp8_all_gather")
+            if self.fusions.shard_fused_on_dim1:
+                raise ValueError(
+                    "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
+                    "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+                )
+        for flag in flags:
+            if self.lora is not None:
+                raise ValueError(
+                    f"{flag} does not support LoRA: LoRA modules hold their adapters, not the base weights, as their "
+                    "parameters."
+                )
+            # Full offload recasts the GPU parameters to their compute dtype after fully_shard, which drops the masters
+            if self.offload == "full":
+                raise ValueError(f'{flag} does not support model.offload = "full".')
+        if "model.quantization.quantized_all_gather" in flags and self.fusions.shard_fused_on_dim1:
             raise ValueError(
-                "model.moe.compute.fp8_all_gather casts each FSDP shard of whole experts, but "
-                "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
-            )
-        if compute.fp8_all_gather and self.lora is not None:
-            raise ValueError(
-                "model.moe.compute.fp8_all_gather does not support LoRA: LoRA experts hold their adapters, "
-                "not the expert weights, as their parameters."
+                "model.quantization.quantized_all_gather casts whole 128-row blocks of each FSDP shard, which "
+                "model.fusions.shard_fused_on_dim1 does not give."
             )
         return self
 
