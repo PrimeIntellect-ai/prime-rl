@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.configs.components.trainer.data import BaseValConfig
@@ -409,6 +410,7 @@ def clean_stale_eval_artifacts(config: SupervisedConfig) -> None:
 
 
 def launch(config: SupervisedConfig, entrypoint: str):
+    require_mooncake_store(config.inference, slurm=config.slurm)
     prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
 
     if config.eval is not None and not config.dry_run:

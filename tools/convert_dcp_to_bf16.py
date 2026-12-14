@@ -12,27 +12,29 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor, nn
-from torch.distributed.checkpoint import DefaultLoadPlanner, FileSystemReader, Metadata
+from torch.distributed.checkpoint import FileSystemReader, Metadata
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex
 from torch.distributed.checkpoint.planner import LoadPlan
 from torch.distributed.checkpoint.planner_helpers import create_read_items_for_chunk_list
 from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
-from transformers import PretrainedConfig
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from transformers.utils import CONFIG_NAME, SAFE_WEIGHTS_INDEX_NAME, cached_file
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import load_generation_config
-from prime_rl.trainer.model import get_model, setup_tokenizer
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner
+from prime_rl.trainer.model import freeze_engram_tables, get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
-from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
+from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Passthrough
 from prime_rl.trainer.vlm import setup_processor
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_config_dir, has_step_dir_name
 from prime_rl.utils.weights import (
     convert_state_dict_to_hf,
+    drop_frozen_ngram_tables,
     get_chunked_conversion_ops,
     group_by_layer,
     resolve_wire_dtype,
@@ -48,7 +50,9 @@ def resolve_dcp_dir(ckpt_dir: Path) -> Path:
     raise FileNotFoundError(f"No DCP checkpoint found at {ckpt_dir}")
 
 
-def resolve_run_configs(step_dir: Path) -> tuple[TrainerModelConfig, TokenizerConfig]:
+def resolve_run_configs(
+    step_dir: Path, *, trust_remote_code: bool = False
+) -> tuple[TrainerModelConfig, TokenizerConfig]:
     logger = get_logger()
     config_dir = get_config_dir(step_dir.parent.parent)
     for name in RUN_CONFIG_NAMES:
@@ -68,6 +72,12 @@ def resolve_run_configs(step_dir: Path) -> tuple[TrainerModelConfig, TokenizerCo
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
+            if not trust_remote_code and (model.get("trust_remote_code") or tokenizer.get("trust_remote_code")):
+                raise ValueError(
+                    f"The run config {path} sets trust_remote_code: rerun the export with --trust-remote-code to run "
+                    "the model's custom code"
+                )
+            model["trust_remote_code"] = tokenizer["trust_remote_code"] = trust_remote_code
             return TrainerModelConfig(**model), TokenizerConfig(**tokenizer)
     raise FileNotFoundError(f"No resolved run config ({' or '.join(RUN_CONFIG_NAMES)}) found under {config_dir}")
 
@@ -89,6 +99,7 @@ class Checkpoint:
     model: nn.Module
     model_config: TrainerModelConfig
     tokenizer_config: TokenizerConfig
+    source: str | None = None
 
 
 class MetadataReader(FileSystemReader):
@@ -102,7 +113,7 @@ class MetadataReader(FileSystemReader):
         return self.metadata
 
 
-class RowSlicePlanner(DefaultLoadPlanner):
+class RowSlicePlanner(SafeLoadPlanner):
     """Read a row interval directly into a shard-sized CPU tensor."""
 
     def __init__(self, start: int):
@@ -121,31 +132,81 @@ class RowSlicePlanner(DefaultLoadPlanner):
         return self.state_dict[index.fqn]
 
 
-def open_checkpoint(ckpt_dir: Path) -> Checkpoint:
+def open_checkpoint(ckpt_dir: Path, source: str | None = None, *, trust_remote_code: bool = False) -> Checkpoint:
     logger = get_logger()
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("CPU export requires one process; use --workers instead of torchrun")
     dcp_dir = resolve_dcp_dir(ckpt_dir)
-    metadata = FileSystemReader(dcp_dir).read_metadata()
-    model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent)
+    metadata = SafeFileSystemReader(dcp_dir).read_metadata()
+    model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent, trust_remote_code=trust_remote_code)
     check_not_lora(model_config, metadata)
     if model_config.attn == "auto":
         # attn=auto resolves on the training GPU; any flash backend builds the same meta model.
         model_config.attn = "flash_attention_2"
+    # cudnn_flashmla and fp8 KV check the local GPU at model init; the meta model does not run them.
+    model_config.dsa_backend = "tilelang"
+    model_config.dsv4_kv_precision = "bf16"
     logger.info(f"Building {model_config.name} on the meta device for its conversion rules")
     model = get_model(model_config, dtype=torch.bfloat16)
-    return Checkpoint(dcp_dir, metadata, model, model_config, tokenizer_config)
+    if model_config.freeze_engram_tables:
+        freeze_engram_tables(model)
+    return Checkpoint(dcp_dir, metadata, model, model_config, tokenizer_config, source or model_config.name)
+
+
+def streamed_state(model: nn.Module) -> dict[str, Tensor]:
+    """The weights the export reads from the checkpoint: all but the frozen n-gram tables no chunked conversion
+    streams, which inference loads in the source's format (DeepSeek-V4.1's fp8 tables)."""
+    state = model.state_dict()
+    chain = model.conversion_chain(model.config) if isinstance(model, PreTrainedModelPrimeRL) else []
+    chunked = {op.runtime_weight for op in chain if isinstance(op, ChunkedConvOp)}
+    trained = drop_frozen_ngram_tables(model, state)
+    return {key: value for key, value in state.items() if key in trained or key in chunked}
 
 
 def get_layers(model: nn.Module) -> list[list[str]]:
-    """Group ordinary weights by decoder layer, excluding tied heads and chunked tables."""
-    state = model.state_dict()
+    """Group ordinary weights by decoder layer, excluding tied heads, chunked tables and tables copied from the source."""
+    state = streamed_state(model)
     chunked = get_chunked_conversion_ops(model, state)
     keys = [key for key in state if key not in chunked]
     # The trainer ties the head on the top-level config flag, so the export must drop it on the same one.
     if getattr(model.config, "tie_word_embeddings", False):
         keys = [key for key in keys if key != "lm_head.weight"]
     return list(group_by_layer(keys).values())
+
+
+def source_weight_map(source: str) -> dict[str, str]:
+    index = cached_file(source, SAFE_WEIGHTS_INDEX_NAME, _raise_exceptions_for_missing_entries=False)
+    if index is None:
+        raise ValueError(
+            f"{source} has no {SAFE_WEIGHTS_INDEX_NAME}; pass --source with the HF checkpoint the run started from"
+        )
+    return json.loads(Path(index).read_text())["weight_map"]
+
+
+def source_groups(checkpoint: Checkpoint) -> list[list[str]]:
+    """Source tensors the export copies unchanged: one group per frozen n-gram table the checkpoint does not stream
+    (with any scales stored beside it), then every key a Passthrough conversion names."""
+    model = checkpoint.model
+    state = model.state_dict()
+    frozen = sorted(state.keys() - streamed_state(model).keys())
+    chain = model.conversion_chain(model.config) if isinstance(model, PreTrainedModelPrimeRL) else []
+    passthrough = [op for op in chain if isinstance(op, Passthrough)]
+    if not frozen and not passthrough:
+        return []
+    weight_map = source_weight_map(checkpoint.source)
+    groups = []
+    for key in frozen:
+        hf_keys = convert_state_dict_to_hf(model, {key: state[key]})
+        prefixes = tuple(name.rsplit(".", 1)[0] + "." for name in hf_keys)
+        group = sorted(name for name in weight_map if name.startswith(prefixes))
+        if not group:
+            raise ValueError(
+                f"{checkpoint.source} holds no {', '.join(hf_keys)} for the frozen n-gram table {key}; "
+                "pass --source with the HF checkpoint the run started from"
+            )
+        groups.append(group)
+    copied = sorted(name for name in weight_map if any(op.matches(name) for op in passthrough))
+    return groups + [copied] if copied else groups
 
 
 def export_dtype(checkpoint: Checkpoint, key: str) -> torch.dtype:
@@ -165,6 +226,7 @@ def load_layer(checkpoint: Checkpoint, keys: list[str]) -> dict[str, Tensor]:
     dcp_load(
         {"app": {"model": state_dict}},
         storage_reader=MetadataReader(checkpoint.dcp_dir, checkpoint.metadata),
+        planner=SafeLoadPlanner(),
         no_dist=True,
     )
     return convert_state_dict_to_hf(model, state_dict)
@@ -195,12 +257,13 @@ def write_weights(
     workers: int,
     transform: Callable[[dict[str, Tensor]], dict[str, Tensor]] = lambda shard: shard,
 ) -> dict[str, str]:
-    """Write decoder layers and streamed table shards, then return their completed index."""
+    """Write decoder layers, streamed table shards and copied source tensors, then return their completed index."""
     output_dir.mkdir(parents=True, exist_ok=True)
     layers = get_layers(checkpoint.model)
     skeleton = checkpoint.model.state_dict()
-    chunked = get_chunked_conversion_ops(checkpoint.model, skeleton)
-    num_shards = len(layers) + sum(op.shard_count for op in chunked.values())
+    chunked = get_chunked_conversion_ops(checkpoint.model, streamed_state(checkpoint.model))
+    groups = source_groups(checkpoint)
+    num_shards = len(layers) + sum(op.shard_count for op in chunked.values()) + len(groups)
 
     def write_shard(index: int, shard: dict[str, Tensor]) -> tuple[str, dict[str, int]]:
         name = f"model-{index:05d}-of-{num_shards:05d}.safetensors"
@@ -212,6 +275,14 @@ def write_weights(
 
     def write_layer(index: int, keys: list[str]) -> tuple[str, dict[str, int]]:
         return write_shard(index, load_layer(checkpoint, keys))
+
+    def write_source(index: int, keys: list[str]) -> tuple[str, dict[str, int]]:
+        weight_map = source_weight_map(checkpoint.source)
+        shard = {}
+        for file in sorted({weight_map[key] for key in keys}):
+            with safe_open(cached_file(checkpoint.source, file), framework="pt") as source:
+                shard.update({key: source.get_tensor(key) for key in keys if weight_map[key] == file})
+        return write_shard(index, shard)
 
     def write_table(key: str, op: ChunkedConvOp, index: int) -> list[tuple[str, dict[str, int]]]:
         # DCP reads a stored chunk in full to serve any of its rows, so read each
@@ -248,6 +319,7 @@ def write_weights(
             next_index += op.shard_count
         for table_shards in pool.map(write_table, chunked, chunked.values(), table_indices):
             shards.extend(table_shards)
+        shards.extend(pool.map(write_source, range(next_index, next_index + len(groups)), groups))
 
     weight_map = {key: name for name, sizes in shards for key in sizes}
     total_size = sum(sum(sizes.values()) for _, sizes in shards)
@@ -256,20 +328,30 @@ def write_weights(
     return weight_map
 
 
-def _export_config(config: PretrainedConfig) -> None:
-    config.dtype = "bfloat16"
-    vars(config).pop("quantization_config", None)
-    for value in vars(config).values():
-        if isinstance(value, PretrainedConfig):
+def _export_config(config: dict) -> None:
+    config.pop("torch_dtype", None)
+    config["dtype"] = "bfloat16"
+    config.pop("quantization_config", None)
+    for value in config.values():
+        if isinstance(value, dict) and "model_type" in value:
             _export_config(value)
 
 
 def save_model_assets(
-    model: nn.Module, model_config: TrainerModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
+    source: str, model_config: TrainerModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
 ) -> None:
     """Save model config, generation config, processor and tokenizer next to the weights."""
-    _export_config(model.config)
-    model.config.save_pretrained(output_dir)
+    # The source's own config: the trainer's config class drops what it does not model (DeepSeek-V4.1's
+    # vision_config) and rewrites what it does (rope_scaling).
+    config = json.loads(Path(cached_file(source, CONFIG_NAME)).read_text())
+    _export_config(config)
+    if model_config.debug.num_layers is not None:
+        text_config = config.get("text_config", config)
+        text_config["num_hidden_layers"] = min(model_config.debug.num_layers, text_config["num_hidden_layers"])
+        if text_config.get("layer_types") is not None:
+            text_config["layer_types"] = text_config["layer_types"][: text_config["num_hidden_layers"]]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / CONFIG_NAME).write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
     generation_config = load_generation_config(model_config.name)
     if generation_config is not None:
         generation_config.to_json_file(output_dir / "generation_config.json")
@@ -337,15 +419,23 @@ def resolve_output_dir(checkpoint: Checkpoint, output_dir: Path | None, name: st
     return output_dir
 
 
-def convert(ckpt_dir: Path, output_dir: Path | None = None, *, workers: int = 1, overwrite: bool = False) -> Path:
+def convert(
+    ckpt_dir: Path,
+    output_dir: Path | None = None,
+    *,
+    workers: int = 1,
+    overwrite: bool = False,
+    source: str | None = None,
+    trust_remote_code: bool = False,
+) -> Path:
     """Export a full trainer checkpoint with CPU streaming only."""
     logger = get_logger()
-    checkpoint = open_checkpoint(ckpt_dir)
+    checkpoint = open_checkpoint(ckpt_dir, source, trust_remote_code=trust_remote_code)
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights", overwrite)
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
         logger.info(f"Saving model assets to {staging_dir}")
-        save_model_assets(checkpoint.model, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
+        save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
         logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
         write_weights(checkpoint, staging_dir, workers)
         publish_export(staging_dir, output_dir)
@@ -365,9 +455,26 @@ def main() -> None:
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing non-default output_dir and everything in it"
     )
+    parser.add_argument(
+        "--source",
+        default=None,
+        help="HF checkpoint (dir or repo) to copy untrained tensors from, e.g. frozen n-gram tables (default: the run's model)",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run custom code that the model or tokenizer names (default: off, whatever the run config sets)",
+    )
     args = parser.parse_args()
     setup_logger("info")
-    convert(args.ckpt_dir, args.output_dir, workers=args.workers, overwrite=args.overwrite)
+    convert(
+        args.ckpt_dir,
+        args.output_dir,
+        workers=args.workers,
+        overwrite=args.overwrite,
+        source=args.source,
+        trust_remote_code=args.trust_remote_code,
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 import asyncio
-import os
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -13,7 +12,7 @@ from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcast
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
+from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path, marker_exists
 from prime_rl.utils.wiring import Wiring
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
@@ -36,20 +35,6 @@ def trainer_host() -> str:
 def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:
     """The host of the ModelExpress server: the configured one, else the run's own."""
     return config.host or Wiring.from_env().host("modelexpress-server")
-
-
-def marker_exists(marker: Path) -> bool:
-    """``marker.exists()`` that sees a marker the other host just created on a
-    shared NFS mount. NFS clients cache "not found" answers for the attribute
-    timeout (30 s by default); opening a directory forces the client to
-    revalidate it (close-to-open). The step dir may not exist yet, so the
-    broadcast dir above it is opened too."""
-    for directory in (marker.parent.parent, marker.parent):
-        try:
-            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
-        except FileNotFoundError:
-            pass
-    return marker.exists()
 
 
 def prune_broadcasts_beyond(output_dir: Path, step: int) -> None:

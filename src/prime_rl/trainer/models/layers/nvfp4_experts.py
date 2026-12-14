@@ -253,7 +253,13 @@ class NVFP4ExpertCompute:
 
     # Eager kernels with a host-side group loop: nothing for the compiler to fuse.
     @torch.compiler.disable
-    def __call__(self, experts: "GroupedExperts", x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        experts: "GroupedExperts",
+        x: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         bounds = [0, *offsets.tolist()]
         if experts.gate_up_proj is not None:

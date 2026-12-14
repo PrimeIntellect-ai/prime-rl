@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import msgspec
-import orjson
 import prime_runs as pr
 from prime_runs.config import Config
 
@@ -218,19 +217,22 @@ class PrimeMonitor(Monitor):
         step and work type off ``run.work`` - the ``TrainRunInfo`` the dispatcher stamps."""
         if not records:
             return
-        uploads = [RecordUpload(episode, record) for episode, record in records]
         if self.run is not None:
+            uploads = [
+                RecordUpload(episode, record, run_id=self.run.id, run_type=self.run._spec.kind)
+                for episode, record in records
+            ]
             # A queue put that never blocks.
             self.run.log_episodes(uploads)
             return
-        by_env: dict[str, list[RecordUpload]] = {}
-        for upload in uploads:
-            if upload.env_name is not None:
-                by_env.setdefault(upload.env_name, []).append(upload)
+        by_env: dict[str, list[tuple[EpisodeHead, EpisodeRecord]]] = {}
+        for episode, record in records:
+            if episode.env.name is not None:
+                by_env.setdefault(episode.env.name, []).append((episode, record))
         for env_name, batch in by_env.items():
             run = await self.run_for(env_name, step)
             if run is not None:
-                run.log_episodes(batch)
+                run.log_episodes([RecordUpload(ep, rec, run_id=run.id, run_type=run._spec.kind) for ep, rec in batch])
 
     async def finalize(self, paused: bool = False) -> None:
         # An epoch the run did not finish leaves its evaluation open: close it as cancelled.
@@ -365,38 +367,80 @@ class PrimeMonitor(Monitor):
         self.logger.info(f"Uploaded {env_name} (Step {step}) evaluation - {run.url}")
 
 
+class _RunInfo:
+    def __init__(self, id: str, type: str, work: Any = None, name: Any = None) -> None:
+        self.id = id
+        self.type = type
+        self.work = work
+        self.name = name
+
+
+def _stamp_json_run(raw: bytes, run_id: str, run_type: str) -> bytes:
+    """Restamp ``run.id`` and ``run.type`` on the episode and each member trace without
+    decoding the other fields."""
+    fields = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+    run = msgspec.json.decode(fields["run"]) if "run" in fields else {}
+    if not isinstance(run, dict):
+        run = {}
+    run["id"] = run_id
+    run["type"] = run_type
+    fields["run"] = msgspec.Raw(msgspec.json.encode(run))
+    if "traces" in fields:
+        traces = msgspec.json.decode(fields["traces"], type=list[dict[str, msgspec.Raw]])
+        for trace in traces:
+            t_run = msgspec.json.decode(trace["run"]) if "run" in trace else dict(run)
+            if not isinstance(t_run, dict):
+                t_run = dict(run)
+            t_run["id"] = run_id
+            t_run["type"] = run_type
+            trace["run"] = msgspec.Raw(msgspec.json.encode(t_run))
+        fields["traces"] = msgspec.Raw(msgspec.json.encode(traces))
+    return msgspec.json.encode(fields)
+
+
 class RecordUpload:
     """An episode for the Prime SDK as its env worker serialized it: the SDK uploads a record
     that names its run as is (``to_json``), and maps one that does not (``to_record``) to key
     it to the run."""
 
-    def __init__(self, episode: EpisodeHead, record: EpisodeRecord) -> None:
-        self.run = episode.run
+    def __init__(
+        self,
+        episode: EpisodeHead,
+        record: EpisodeRecord,
+        *,
+        run_id: str | None = None,
+        run_type: str | None = None,
+    ) -> None:
+        if (
+            run_id is not None
+            and run_type is not None
+            and (getattr(episode.run, "id", None) != run_id or getattr(episode.run, "type", None) != run_type)
+        ):
+            self.run: Any = _RunInfo(
+                run_id,
+                run_type,
+                work=getattr(episode.run, "work", None),
+                name=getattr(episode.run, "name", None),
+            )
+            self._restamp: tuple[str, str] | None = (run_id, run_type)
+        else:
+            self.run = episode.run
+            self._restamp = None
         self.env_name = episode.env.name
         # Every trace of the record carries the episode's run (`Episode.record_run`).
-        self.traces = [_TraceRun(episode.run) for _ in episode.traces]
+        self.traces = [_TraceRun(self.run) for _ in episode.traces]
         self._json = record.json
 
     def to_json(self) -> bytes:
+        if self._restamp is not None:
+            return _stamp_json_run(self._json, *self._restamp)
         return self._json
 
     def to_record(self) -> dict[str, Any]:
-        """The record as a mapping the SDK can key to the run: the episode's and each trace's
-        ``run`` decoded, every other field kept as the JSON it is, so a long episode is never
-        decoded whole."""
-        fields = msgspec.json.decode(self._json, type=dict[str, msgspec.Raw])
-        record: dict[str, Any] = {key: _field(key, value) for key, value in fields.items() if key != "traces"}
-        if "traces" in fields:
-            traces = msgspec.json.decode(fields["traces"], type=list[dict[str, msgspec.Raw]])
-            record["traces"] = [{key: _field(key, value) for key, value in trace.items()} for trace in traces]
-        return record
+        """The record as a mapping the SDK can key to the run."""
+        return msgspec.json.decode(self.to_json())
 
 
 class _TraceRun:
     def __init__(self, run: Any) -> None:
         self.run = run
-
-
-def _field(key: str, value: msgspec.Raw) -> Any:
-    """A record field as the SDK reads it: the run decoded, anything else as its JSON."""
-    return orjson.loads(bytes(value)) if key == "run" else orjson.Fragment(bytes(value))

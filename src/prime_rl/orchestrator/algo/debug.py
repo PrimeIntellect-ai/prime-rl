@@ -20,6 +20,8 @@ class DebugAlgorithm(Algorithm):
     regardless of the reward function. Not a real training signal: a policy
     pushed by it drifts monotonically."""
 
+    skip_solved_all_and_none = False
+
     def __init__(self, config: DebugAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.advantage = config.advantage

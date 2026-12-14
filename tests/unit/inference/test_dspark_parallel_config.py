@@ -38,6 +38,8 @@ def test_dspark_preserves_independent_replica_cache_index(replica, monkeypatch):
 
 
 def test_packed_block_stride_fits_deepseek_v4_mla_alignment(monkeypatch):
+    from dataclasses import replace
+
     import torch
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MLAAttentionSpec
@@ -65,9 +67,16 @@ def test_packed_block_stride_fits_deepseek_v4_mla_alignment(monkeypatch):
     )
     assert kv_cache_planning._get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) % 576 != 0
 
+    # DeepSeek V4.1 declares its 528 B FlashMLA rows as the block stride alignment and pads pages to 512 B.
+    v41 = replace(target, alignment=512, state_content_bytes=584, block_stride_alignment=528)
+    v41_groups = [KVCacheGroupSpec([f"v41.{i}" for i in range(3)], v41)]
+    vllm_stride = kv_cache_planning._get_kv_cache_bytes_per_block(v41_groups, KVCacheLayout.BLHNC)
+    assert vllm_stride % 528 == 0 and vllm_stride % 512 != 0
+
     monkey_patch_block_outermost_mla_stride()
     stride = kv_cache_planning._get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC)
     assert stride % 576 == 0 and stride >= 5 * draft.page_size_bytes
+    assert kv_cache_planning._get_kv_cache_bytes_per_block(v41_groups, KVCacheLayout.BLHNC) == vllm_stride
 
 
 def test_sliding_window_draft_group_fits_under_the_widest_target_group(monkeypatch):

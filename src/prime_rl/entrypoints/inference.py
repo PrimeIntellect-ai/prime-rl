@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 from prime_rl.components.engine import setup_engine_process
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.entrypoints.slurm import ENGINE_KEYS, load_slurm_template, node_map, submit_sbatch
@@ -124,18 +125,19 @@ def inference_local(config: InferenceConfig):
 
     components = config.components()
     engine, router = components["engine"], components["router"]
-    setup_engine_process(engine)
+    with mooncake_client_context(engine.kv_cache_offload):
+        setup_engine_process(engine)
 
-    config_dir, _ = prepare_attempt_dirs(config.output_dir)
-    router_path = write_config(component_config_path(config_dir, "router"), router)
-    logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    wiring = Wiring.local(config.placement())
-    router_process = start_router(router_path, engine.server.admin_token_var, wiring.env("router"))
+        config_dir, _ = prepare_attempt_dirs(config.output_dir)
+        router_path = write_config(component_config_path(config_dir, "router"), router)
+        logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
+        wiring = Wiring.local(config.placement())
+        router_process = start_router(router_path, engine.server.admin_token_var, wiring.env("router"))
 
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    with companion(router_process, "Router"):
-        server(engine)
+        with companion(router_process, "Router"):
+            server(engine)
 
 
 def inference(config: InferenceConfig):

@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
@@ -115,6 +116,8 @@ def serve_per_rank(config: EngineConfig) -> int:
             config_path = rpc_dir / "engine.json"
             config_path.write_text(server.config.model_dump_json())
             env = {**os.environ, **server.env, "VLLM_RPC_BASE_PATH": str(rpc_dir)}
+            # This process runs the node's mooncake_client; the servers only read the store config it wrote.
+            env.pop("MOONCAKE_MASTER_HOST", None)
             if config.pd_kv_transfer is not None and config.pd_kv_transfer.nic_affinity and len(server.gpus) == 1:
                 env |= nic_env(server.gpus[0])
             logger.info(f"Starting server on port {server.config.server.port} with GPUs {server.gpus}")
@@ -189,21 +192,22 @@ def pd_sidecar_command(config: EngineConfig) -> list[str]:
 
 def engine(config: EngineConfig) -> None:
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
-    setup_engine_process(config)
-    # Each per-rank server is an engine process of its own, which starts its own sidecar.
-    if config.server_per_rank:
-        sys.exit(serve_per_rank(config))
-    logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
+    with mooncake_client_context(config.kv_cache_offload):
+        setup_engine_process(config)
+        # Each per-rank server is an engine process of its own, which starts its own sidecar.
+        if config.server_per_rank:
+            sys.exit(serve_per_rank(config))
+        logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    if config.pd_sidecar is None:
-        server(config)
-        return
-    cmd = pd_sidecar_command(config)
-    logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
-    with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
-        server(config)
+        if config.pd_sidecar is None:
+            server(config)
+            return
+        cmd = pd_sidecar_command(config)
+        logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
+        with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
+            server(config)
 
 
 def main():

@@ -4,6 +4,8 @@ mode = "pretrain"
 max_steps = 20
 
 [ckpt]
+interval = 10
+async_save = true
 
 [model]
 name = "PrimeIntellect/Qwen3-0.6B"

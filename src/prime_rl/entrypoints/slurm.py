@@ -61,7 +61,7 @@ def node_map(
 
     The engines take the first nodes, deployment replica by deployment replica: each of the ``engine_replicas``
     replicas runs its prefill nodes, then its decode nodes. The trainer takes the nodes after them. The router and
-    the online evals run on the first engine node; the orchestrator runs on the trainer's first node, or on the last
+    the online evals and the Mooncake master run on the first engine node; the orchestrator runs on the trainer's first node, or on the last
     engine node with ``orchestrator_on_inference``; a job-scoped ModelExpress server runs on the trainer's first
     node; each env worker pool runs its replicas on the first engine nodes.
     """
@@ -81,7 +81,7 @@ def node_map(
     for key, where in placement.items():
         if key in nodes:
             continue
-        if key in ("router", "online-eval"):
+        if key in ("router", "online-eval", "mooncake"):
             nodes[key] = [0]
         elif key == "orchestrator":
             nodes[key] = [num_engine_nodes - 1 if orchestrator_on_inference and num_engine_nodes else trainer_head]

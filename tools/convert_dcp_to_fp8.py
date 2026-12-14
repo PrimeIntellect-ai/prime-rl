@@ -14,6 +14,7 @@ from convert_dcp_to_bf16 import (
     write_weights,
 )
 
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.utils.logger import get_logger, setup_logger
 
 
@@ -25,12 +26,15 @@ def convert(
     workers: int = 1,
     device: str = "cpu",
     overwrite: bool = False,
+    trust_remote_code: bool = False,
 ) -> Path:
     """Stream weights on CPU and quantize them on the selected device."""
     logger = get_logger()
     if block_size <= 0:
         raise ValueError("block_size must be positive")
-    checkpoint = open_checkpoint(ckpt_dir)
+    checkpoint = open_checkpoint(ckpt_dir, trust_remote_code=trust_remote_code)
+    if isinstance(checkpoint.model, DeepseekV41ForCausalLM):
+        raise ValueError("FP8 export is not supported for DeepSeek-V4.1; use convert_dcp_to_bf16.py with --source")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
     modules_to_not_convert: list[str] = []
 
@@ -42,7 +46,7 @@ def convert(
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
         logger.info(f"Saving model assets to {staging_dir}")
-        save_model_assets(checkpoint.model, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
+        save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
         logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU and quantizing on {device}")
         weight_map = write_weights(checkpoint, staging_dir, workers, transform=quantize)
         num_scales = sum(name.endswith("_scale_inv") for name in weight_map)
@@ -74,6 +78,11 @@ def main() -> None:
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing non-default output_dir and everything in it"
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run custom code that the model or tokenizer names (default: off, whatever the run config sets)",
+    )
     args = parser.parse_args()
     setup_logger("info")
     convert(
@@ -83,6 +92,7 @@ def main() -> None:
         workers=args.workers,
         device=args.device,
         overwrite=args.overwrite,
+        trust_remote_code=args.trust_remote_code,
     )
 
 
