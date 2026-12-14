@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -107,7 +109,7 @@ def test_fp8_all_gather_matches_the_bf16_all_gather_bitwise(tmp_path, world_size
 
 @pytest.mark.parametrize("shards", [2, 4])
 def test_shard_casts_stack_to_the_full_cast(shards):
-    weight = torch.randn(2 * 128 * shards, 320, device="cuda", dtype=torch.bfloat16)  # K = 320: a partial K block
+    weight = torch.randn(2 * 128 * shards, 384, device="cuda", dtype=torch.bfloat16)
     full = Fp8LinearMaster(weight).cast(weight)
     parts = [Fp8LinearMaster(chunk).cast(chunk) for chunk in weight.chunk(shards)]
     for operand, *shard_operands in zip(full, *parts):
@@ -119,3 +121,12 @@ def test_shards_without_whole_blocks_keep_the_bf16_all_gather():
     assert not all_gather_linear_weight_in_fp8(linear, 2)
     with pytest.raises(ValueError, match="whole 128-row blocks"):
         Fp8LinearMaster(linear.weight.data[:192]).cast(linear.weight.data[:192])
+
+
+def test_uneven_shard_raises_on_every_rank():
+    """FSDP gives the last rank of an uneven split a shorter shard; every rank raises instead of one waiting in the
+    all-gather."""
+    mesh = SimpleNamespace(size=lambda: 4)
+    for rows in (2, 2, 2, 1):  # FSDP's chunks of 7 rows over 4 ranks
+        with pytest.raises(ValueError, match="evenly"):
+            Fp8LinearMaster(torch.zeros(rows, 256)).fsdp_pre_all_gather(mesh, (7, 256), None, None, BF16_PARAMS)

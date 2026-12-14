@@ -92,7 +92,11 @@ class QuantizedWeight(torch.Tensor):
             return weight._like(not weight._transposed)
         if func in (aten.zeros_like.default, aten.empty_like.default):
             return func(torch.empty(weight.shape, dtype=weight.dtype, device=weight.device), **kwargs)
-        raise NotImplementedError(f"{func} is not supported on an all-gathered {cls.__name__}")
+        raise NotImplementedError(
+            f"{func} is not supported on an all-gathered {cls.__name__} of shape {tuple(weight.shape)}: the model "
+            "reads the weight of a module directly instead of calling the module. Keep that module on the bf16 "
+            "all-gather with model.quantization.all_gather_ignore_patterns."
+        )
 
     def __tensor_flatten__(self):
         return list(self.INNER), (self.dtype, self._transposed)

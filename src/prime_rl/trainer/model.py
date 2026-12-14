@@ -1,6 +1,7 @@
 import importlib.metadata
 import importlib.util
 import os
+import re
 import sys
 import time
 import types
@@ -1084,20 +1085,21 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
 
 
 def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.fp8_all_gather`` is set.
-    Call before ``fully_shard``."""
+    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
+    is set. Call before ``fully_shard``."""
     quant = config.quantization
-    if not (isinstance(quant, FP8Config) and quant.fp8_all_gather):
+    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
         return
     shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
-    skipped = [
-        name
-        for name, module in model.named_modules()
+    skipped = []
+    for name, module in model.named_modules():
         # Fused projections leave their source linears in place with no weight
-        if type(module) is Float8BlockwiseLinear
-        and module.weight is not None
-        and not all_gather_linear_weight_in_fp8(module, shard_size)
-    ]
+        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+            continue
+        if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
+            continue
+        if not all_gather_linear_weight_in_fp8(module, shard_size):
+            skipped.append(name)
     if skipped:
         get_logger().warning(
             f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "

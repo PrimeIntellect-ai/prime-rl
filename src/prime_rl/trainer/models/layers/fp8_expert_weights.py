@@ -2,7 +2,7 @@
 
 With ``deepgemm_fp8`` expert compute, FSDP casts each expert weight's shard to 128 x 128-block FP8 once per
 all-gather and all-gathers the FP8 blocks with their scales. The grouped GEMMs use them directly, so the forward, the
-AC recompute and every micro-step reuse one cast of the weight, and the all-gather moves half the bytes. The blocks
+AC recompute and the backward of one all-gather share one cast of the weight, and the all-gather moves half the bytes. The blocks
 are cast from the bf16 rounding of the master weight, as the GEMM casts a bf16 weight: a weight loaded from a bf16
 checkpoint has many fp32 master values exactly on FP8 rounding midpoints, which the first small optimizer update would
 otherwise flip. The input-gradient GEMM's blocks are their transpose.
