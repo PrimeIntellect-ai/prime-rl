@@ -586,3 +586,28 @@ def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path:
     assert parsed.local_ip == "10.0.0.2"
     assert parsed.kv_cache_offload is not None
     assert parsed.kv_cache_offload.type == "mooncake"
+
+
+def test_a_wired_engine_joins_the_mooncake_master_of_prl_hosts(monkeypatch):
+    import json
+
+    import prime_rl.components.mooncake as mooncake
+
+    joined = []
+    monkeypatch.setattr(mooncake, "setup_mooncake_client", lambda offload, **kwargs: joined.append(kwargs) or [])
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"engine": ["n0", "n1"], "mooncake": ["n0"]}))
+    monkeypatch.setenv("PRL_COMPONENT", "engine")
+    monkeypatch.setenv("PRL_NODE_RANK", "1")
+    monkeypatch.setenv("PRL_OWN_IP", "10.0.0.2")
+    offload = mooncake.MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 4096})
+    with mooncake.mooncake_client_context(offload):
+        pass
+    assert joined == [{"master_host": "n0", "local_ip": "10.0.0.2"}]
+
+    # A launcher that already joined the node to the store (SLURM) points the engine at its config instead.
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "/tmp/mooncake.json")
+    with mooncake.mooncake_client_context(offload):
+        pass
+    assert len(joined) == 1

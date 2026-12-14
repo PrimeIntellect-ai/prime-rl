@@ -483,7 +483,9 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
             None if store_configured else wired_master_host()
         )
         if master_host:
-            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host)
+            wiring = Wiring.from_env()
+            local_ip = None if wiring.is_local else wiring.own_ip
+            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host, local_ip=local_ip)
         elif not store_configured:
             raise RuntimeError(
                 "Mooncake KV cache offload requires a mooncake host in PRL_HOSTS, MOONCAKE_MASTER_HOST or "
