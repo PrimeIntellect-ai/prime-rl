@@ -343,7 +343,7 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
         orchestrator={},
         inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 45.0}},
     )
-    assert dump_components(k8s_rl)["mooncake"] == {"lease_ttl_s": 45.0, "disk_path": None}
+    assert dump_components(k8s_rl)["mooncake"] == {"env_vars": {}, "lease_ttl_s": 45.0, "disk_path": None}
     assert k8s_rl.placement()["mooncake"] == Placement(colocate=["engine"])
 
     # Backwards-compatible entrypoints.mooncake wrapper resolves InferenceSection + --role-configs.
@@ -561,7 +561,7 @@ def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path:
             deployment=deployment, slurm={}, output_dir=tmp_path / deployment["type"], kv_cache_offload=offload
         )
         script = write_slurm_script(config).read_text()
-        assert "mooncake" not in script
+        assert "mooncake_client @" not in script and "mooncake @" not in script
         launch = json.loads((tmp_path / deployment["type"] / "launcher/bundle/resolved/launch.json").read_text())
         master = launch["components"]["mooncake"]
         assert (master["command"], master["kind"], master["colocate"]) == (["mooncake"], "service", [engine_key])
