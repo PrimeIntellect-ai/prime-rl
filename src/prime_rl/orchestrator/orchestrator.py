@@ -46,6 +46,7 @@ from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
+from prime_rl.control.progress import COUNTER_INTERVAL
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
@@ -667,8 +668,12 @@ class Orchestrator:
     async def main_loop(self) -> None:
         """Run the step loop until it stops. Each phase waits for one thing, then moves on
         (``step_loop.py``)."""
+        last_phase = None
         while self.step_loop.phase is not Phase.STOPPED:
             self._raise_if_component_stopped()
+            if self.controller is not None and self.step_loop.phase != last_phase:
+                last_phase = self.step_loop.phase
+                self.report_progress(self.controller)
             match self.step_loop.phase:
                 case Phase.COLLECTING | Phase.DRAINING:
                     await self.collect()
@@ -1598,15 +1603,18 @@ class Orchestrator:
 
     async def publish_progress(self, controller: Controller) -> None:
         while True:
-            controller.progress.report(
-                self.step_loop.phase,
-                step=self.progress.step,
-                batch=self.train_sink.batch_progress(),
-                evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
-                inflight_train=self.dispatcher.inflight_train_count,
-                inflight_eval=self.dispatcher.inflight_eval_count,
-            )
-            await asyncio.sleep(1)
+            self.report_progress(controller)
+            await asyncio.sleep(COUNTER_INTERVAL)
+
+    def report_progress(self, controller: Controller) -> None:
+        controller.progress.report(
+            self.step_loop.phase,
+            step=self.progress.step,
+            batch=self.train_sink.batch_progress(),
+            evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
+            inflight_train=self.dispatcher.inflight_train_count,
+            inflight_eval=self.dispatcher.inflight_eval_count,
+        )
 
     async def serve_control(self) -> None:
         """Apply each submitted pause or checkpoint on the event loop, also while a send blocks on

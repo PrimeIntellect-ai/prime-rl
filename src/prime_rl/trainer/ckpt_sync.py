@@ -53,7 +53,7 @@ from prime_rl.utils.pathing import get_step_path, marker_exists, try_rmtree
 
 MODEL_FQN_PREFIX = "app.model."
 PROGRESS_FILE = ".sync_progress.json"
-PROGRESS_WRITE_INTERVAL_SECONDS = 2.0
+PROGRESS_WRITE_INTERVAL_SECONDS = 0.25
 PROGRESS_MAX_AGE_SECONDS = 60.0
 # R2 needs equal-size multipart parts. 64 MB parts with this many in flight reach the link rate
 TRANSFER_PART_BYTES = 64 << 20
@@ -125,7 +125,7 @@ class SyncProgressReporter:
         async def beat() -> None:
             while True:
                 await asyncio.sleep(PROGRESS_WRITE_INTERVAL_SECONDS)
-                self.update(self.bytes_transferred, force=True)
+                self.update(self.bytes_transferred)
 
         task = asyncio.create_task(beat())
         try:

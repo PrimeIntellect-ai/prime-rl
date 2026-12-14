@@ -347,9 +347,7 @@ def test_progress_replays_latest_batch_and_eval_counts(run):
 
 
 def test_progress_clears_finished_transfer(run, monkeypatch):
-    from unittest.mock import AsyncMock
-
-    monkeypatch.setattr("prime_rl.control.progress.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("prime_rl.control.progress.COUNTER_INTERVAL", 0)
     progress = run.controller.progress
     progress.report("training", step=11)
     transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
@@ -363,3 +361,31 @@ def test_progress_clears_finished_transfer(run, monkeypatch):
     assert json.loads(first) == {"phase": "training", "step": 11, "transfer": transfer}
     assert keepalive == b"\n"
     assert json.loads(finished) == {"phase": "training", "step": 11}
+
+
+def test_progress_wakes_subscribers_across_threads(run):
+    progress = run.controller.progress
+
+    async def read_frames():
+        async with aclosing(progress.stream()) as first, aclosing(progress.stream()) as second:
+            await anext(first)
+            await anext(second)
+            async with asyncio.timeout(1):
+                pending = asyncio.gather(anext(first), anext(second))
+                await asyncio.to_thread(progress.report, "training", step=2)
+                return await pending
+
+    assert [json.loads(frame) for frame in asyncio.run(read_frames())] == [{"phase": "training", "step": 2}] * 2
+
+
+def test_slow_progress_reader_gets_latest_step(run):
+    progress = run.controller.progress
+
+    async def read_frames():
+        async with aclosing(progress.stream()) as stream:
+            await anext(stream)
+            for step in range(100):
+                progress.report("training", step=step)
+            return await anext(stream)
+
+    assert json.loads(asyncio.run(read_frames())) == {"phase": "training", "step": 99}
