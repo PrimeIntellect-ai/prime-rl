@@ -1,0 +1,38 @@
+# H100 80GB overlay for rl.toml: 1 trainer node and 1 one-node inference replica, bf16 experts on both
+# sides. Activation offloading stays off (rl.toml): compiled flex attention hits the saved-tensor
+# tracker assertion with it. Math RL smoke test on H200 (SM90) with gpu_memory_utilization = 0.50
+# (~70.5 GiB budget to simulate H100 80 GB): trainer peaked at 71.2 GiB allocated (77.8 GiB reserved,
+# including 5.7 GiB non-torch memory, EP imbalance 1.87), 17.1k tok/s (2.1k per GPU), mismatch KL
+# 0.0012 without router replay; inference TP2 x DP4 allocated 43.9 GiB KV cache per GPU (4.1M tokens
+# per node), decoded ~5.1-5.5k tok/s at 128 inflight episodes with <50% KV usage and clean NCCL weight
+# broadcast. On H200 fake 256k samples the same trainer peaked at 59.8 GiB allocated (66.8 GiB on
+# ScaleSWE).
+#
+#   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h100.toml @ recipes/data/rl/math.toml
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[trainer]
+# The first step compiles for about 15 minutes.
+dist_timeout_seconds = 1800
+
+[trainer.model]
+cp = 8
+ep = 8
+
+# The bf16 weights take 49 GiB per GPU at TP1, which leaves little KV cache on an H100. TP2 x DP4
+# halves the weights per GPU; on H200 it decoded 5.3k tok/s against 5.8k for TP1 x DP8.
+[inference.vllm]
+tensor_parallel_size = 2
+data_parallel_size = 4
+gpu_memory_utilization = 0.85
+max_num_seqs = 128
+max_num_batched_tokens = 4096
+
+# An H100 holds less KV cache than an H200, so this halves the H200 cap of 256 episodes in flight.
+[orchestrator.concurrency]
+max_inflight = 128

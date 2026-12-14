@@ -15,8 +15,6 @@ seq_len = 262144
 # bf16 export of thinkingmachines/Inkling-2-Small-MXFP8. Without access to this repo, convert the
 # release locally and pass the folder as --model.name:
 #   uv run python tools/convert_inkling2_to_bf16.py <Inkling-2-Small-MXFP8 dir> <out dir>
-# The trainer's first start converts the weights to its own format once, in one process (44 min on
-# our shared filesystem), and writes the 1.2 TB result next to them; later starts load it in ~2 min.
 name = "PrimeIntellect/Inkling-2-Small-bf16"
 
 [weight_broadcast]
@@ -57,3 +55,7 @@ tool_call_parser = "inkling2"
 reasoning_parser = "inkling2"
 # The Inkling 2 framing tokens are special tokens; parsers need them in the text.
 override_generation_config = { skip_special_tokens = false }
+
+[ckpt]
+interval = 10
+keep_last = 3

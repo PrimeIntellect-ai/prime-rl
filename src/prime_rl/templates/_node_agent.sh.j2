@@ -1,6 +1,6 @@
 {#- The body of the srun step of a multi-node job, on every node: node-local setup, then the node agent
     (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Included
-    inside a quoted heredoc, so it needs no escaping. Requires jinja vars: node_map, engine_keys, mooncake_offloads,
+    inside a quoted heredoc, so it needs no escaping. Requires jinja vars: node_map, engine_keys,
     is_disaggregated, ckpt_dir, grace_period. -#}
 {%- macro node_rank(var, nodes) -%}
 {{ var }}=""; case "$SLURM_PROCID" in{% for node in nodes %} {{ node }}) {{ var }}={{ loop.index0 }} ;;{% endfor %} esac
@@ -27,9 +27,6 @@
         export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$OUTPUT_DIR/flashinfer-autotune}/node_$INFER_NODE_RANK"
         # NIXL/RDMA registers pinned host memory (KV offload pools, the HiSparse host pool).
         ulimit -l unlimited
-{%- if mooncake_offloads %}
-{% include "_mooncake_store.sh.j2" %}
-{%- endif %}
 {%- if is_disaggregated %}
 
         # NVSHMEM libs for DeepEP: ensure the rpath target exists on every node.

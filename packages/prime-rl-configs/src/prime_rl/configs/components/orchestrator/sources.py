@@ -106,8 +106,9 @@ class TrainSourceConfig(EnvConfig):
     this env's own algorithm. Frozen except its live fields (the GRPO ``length_penalty``)."""
 
     curriculum: CurriculumConfig | None = None
-    """User-authored task sampler and admission gates. None cycles
-    through the taskset and admits every finalized group."""
+    """User-authored task sampler and admission gates. None uses the default difficulty-pool
+    sampler on finite RL sources (excluding ``debug``), and the standard sampler on streaming
+    tasksets, ``debug``, and distillation algorithms (``opd``, ``opsd``, ``sft``)."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):

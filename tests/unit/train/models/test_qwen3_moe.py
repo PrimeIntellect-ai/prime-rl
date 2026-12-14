@@ -3,6 +3,7 @@ import torch
 from torch import nn
 from transformers import Qwen3MoeForCausalLM as HFQwen3MoeForCausalLM
 
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeForCausalLM as PrimeRLQwen3MoeForCausalLM
@@ -45,7 +46,7 @@ def get_model_pairs():
     with torch.no_grad():
         state_dict = hf_model.state_dict()
         prime_state_keys = prime_model.state_dict().keys()
-        prime_model.convert_to_prime(state_dict)
+        apply_hf_to_prime(state_dict, prime_model.conversion_chain(prime_model.config))
         prime_model.load_state_dict(state_dict)
     # Training code wraps the LM head; tests should mirror that (so forward can accept labels/temperature).
     inject_prime_lm_head(prime_model, chunk_size=None)

@@ -16,6 +16,8 @@ cp = 8
 [inference.vllm]
 tensor_parallel_size = 2
 data_parallel_size = 4
+# SM90 defaults to a 512-token prefill CUDA graph cap (vllm#65973).
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
 
 # An H100 holds about half the KV cache of an H200 next to the same 27 GB of weights per GPU (TP2), so
 # this halves the H200 cap of 256 episodes in flight.

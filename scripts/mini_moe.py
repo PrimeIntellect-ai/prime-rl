@@ -24,6 +24,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForConditionalGeneration as HFQwen3_5MoeVLM,
 )
 
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm4_moe import Glm4MoeForCausalLM as PrimeRLGlm4MoeForCausalLM
 from prime_rl.trainer.models.laguna import LagunaConfig
@@ -263,7 +264,7 @@ def verify(arch: str, model_dir: Path, trust_remote_code: bool) -> None:
 
     with torch.no_grad():
         state_dict = hf_model.state_dict()
-        prime_model.convert_to_prime(state_dict)
+        apply_hf_to_prime(state_dict, prime_model.conversion_chain(prime_model.config))
         prime_model.load_state_dict(state_dict)
 
     inject_prime_lm_head(prime_model, chunk_size=None)
@@ -293,7 +294,7 @@ def verify(arch: str, model_dir: Path, trust_remote_code: bool) -> None:
     with torch.no_grad():
         roundtrip_sd = prime_model.convert_to_hf(dict(prime_model.state_dict()))
         orig_sd = dict(hf_model.state_dict())
-        prime_model.convert_to_prime(orig_sd)
+        apply_hf_to_prime(orig_sd, prime_model.conversion_chain(prime_model.config))
         prime_model.convert_to_hf(orig_sd)
 
     for key in orig_sd:

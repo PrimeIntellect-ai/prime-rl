@@ -24,7 +24,9 @@ def dump_resolved_config(config: BaseModel) -> dict:
     return config.model_dump(mode="json")
 
 
-Role = Literal["trainer", "orchestrator", "engine", "router", "env_worker_pool", "modelexpress", "online_eval"]
+Role = Literal[
+    "trainer", "orchestrator", "engine", "router", "env_worker_pool", "modelexpress", "mooncake", "online_eval"
+]
 """What a component is, whatever key a run gives it."""
 
 

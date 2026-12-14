@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
@@ -54,7 +55,6 @@ def write_slurm_script(config: SupervisedConfig) -> tuple[Path, Path]:
             **node_agent_template_vars(
                 bundle,
                 config.deployment.num_train_nodes + num_infer_nodes,
-                config.inference if config.eval is not None else None,
                 ckpt_dir,
                 config.slurm.cleanup_grace_period,
             ),
@@ -182,6 +182,7 @@ def prepare_attempt(config: SupervisedConfig) -> None:
 
 
 def launch(config: SupervisedConfig):
+    require_mooncake_store(config.inference, slurm=config.slurm)
     prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
 
     from prime_rl.monitors.prime import launch_run
