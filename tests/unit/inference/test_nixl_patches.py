@@ -397,3 +397,187 @@ def test_failed_kv_load_gives_its_blocks_back_before_the_scheduler_reaches_it(mo
     # A finished load stays pending for the waiting loop; a failed one no longer counts as a load in flight.
     assert scheduler.finished_recving_kv_req_ids == {"loaded"} and not scheduler.failed_recving_kv_req_ids
     assert scheduler._kv_fetch_stages == {loaded: KV_FETCH_COMPLETED_WAITING}
+
+
+def _disconnect_worker(agents: dict[str, dict[int, str]]):
+    import threading
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    removed: list[str] = []
+    worker = object.__new__(NixlBaseConnectorWorker)
+    worker._TRANSFER_MODE = "pull"
+    worker._handshake_lock = threading.RLock()
+    worker._handshake_futures = {}
+    worker._remote_agents = {k: dict(v) for k, v in agents.items()}
+    worker._engine_by_address = {("10.0.0.1", 5600): k for k in agents}
+    worker._failed_remote_engines = set()
+    worker._invalid_remote_engines = set()
+    worker._invalid_engine_backoff = {}
+    worker._recving_metadata = {
+        "req-1": SimpleNamespace(remote=SimpleNamespace(engine_id="prefill-0")),
+    }
+    worker._recving_transfers = {}
+    worker.dst_xfer_side_handles = {}
+    worker.kv_caches_base_addr = {}
+    worker.dst_num_blocks = {}
+    worker.dst_region_num_blocks = {}
+    worker.dst_region_group_ids = {}
+    worker._dst_pairs = {}
+    worker.dst_region_mem_types = {}
+    worker.tp_mappings = {}
+    worker.draft_tp_mappings = {}
+    worker.transfer_topo = None
+    worker._engine_clock_offset = {}
+    worker._engine_last_active = {}
+    worker.xfer_stats = SimpleNamespace(record_failed_transfer=lambda: None)
+    worker.nixl_wrapper = SimpleNamespace(
+        check_remote_metadata=lambda _agent: True,
+        release_dlist_handle=lambda _h: None,
+        remove_remote_agent=lambda name: removed.append(name),
+    )
+    return worker, removed
+
+
+@pytest.mark.parametrize("failure_type", ["transfer_exception", "transfer_setup_failed"])
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_nixl_remote_disconnect_invalidates_peer_with_loaded_metadata(monkeypatch, failure_type, disconnected):
+    """Backport of vllm#68047: NIXL keeps stale metadata after NIXL_ERR_REMOTE_DISCONNECT, so only the transfer error
+    triggers peer invalidation, cleanup, and re-handshake."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    from prime_rl.inference.patches import monkey_patch_nixl_rehandshake_on_remote_disconnect
+
+    monkeypatch.setattr(NixlBaseConnectorWorker, "_log_failure", NixlBaseConnectorWorker._log_failure)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engines", NixlBaseConnectorWorker._cleanup_remote_engines
+    )
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engine", NixlBaseConnectorWorker._cleanup_remote_engine
+    )
+    monkey_patch_nixl_rehandshake_on_remote_disconnect()
+    patched = NixlBaseConnectorWorker._cleanup_remote_engines
+    monkey_patch_nixl_rehandshake_on_remote_disconnect()
+    assert NixlBaseConnectorWorker._cleanup_remote_engines is patched
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    err = nixlRemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT") if disconnected else RuntimeError("transient")
+    worker, removed = _disconnect_worker({"prefill-0": {0: "agent-0"}})
+    worker._log_failure(failure_type=failure_type, req_id="req-1", error=err)
+    worker._handle_failed_transfer("req-1", None)
+    worker._recving_metadata.clear()
+    worker._cleanup_remote_engines()
+
+    assert ("prefill-0" not in worker._remote_agents) is disconnected
+    assert removed == (["agent-0"] if disconnected else [])
+
+
+def test_nixl_remote_disconnect_skips_engine_without_agents(monkeypatch):
+    """Backport of vllm#68227: a stale disconnect after agents were already removed must not mark the engine invalid
+    or trip `_cleanup_remote_engine`'s `assert engine_id in self._remote_agents`."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    from prime_rl.inference.patches import monkey_patch_nixl_rehandshake_on_remote_disconnect
+
+    monkeypatch.setattr(NixlBaseConnectorWorker, "_log_failure", NixlBaseConnectorWorker._log_failure)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engines", NixlBaseConnectorWorker._cleanup_remote_engines
+    )
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engine", NixlBaseConnectorWorker._cleanup_remote_engine
+    )
+    monkey_patch_nixl_rehandshake_on_remote_disconnect()
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    worker, removed = _disconnect_worker({})
+    worker._log_failure(
+        failure_type="transfer_exception",
+        req_id="req-1",
+        error=nixlRemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT"),
+    )
+    worker._handle_failed_transfer("req-1", None)
+    worker._recving_metadata.clear()
+    worker._cleanup_remote_engines()
+
+    assert "prefill-0" not in worker._invalid_remote_engines
+    assert removed == []
+
+
+def test_nixl_remote_disconnect_defers_while_handshake_in_flight(monkeypatch):
+    """Preserve disconnected peers while a background handshake holds `_handshake_futures`."""
+    from concurrent.futures import Future
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    from prime_rl.inference.patches import monkey_patch_nixl_rehandshake_on_remote_disconnect
+
+    monkeypatch.setattr(NixlBaseConnectorWorker, "_log_failure", NixlBaseConnectorWorker._log_failure)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engines", NixlBaseConnectorWorker._cleanup_remote_engines
+    )
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_cleanup_remote_engine", NixlBaseConnectorWorker._cleanup_remote_engine
+    )
+    monkey_patch_nixl_rehandshake_on_remote_disconnect()
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    worker, removed = _disconnect_worker({"prefill-0": {0: "agent-0"}})
+    worker._handshake_futures = {"other": Future()}
+    worker._log_failure(
+        failure_type="transfer_exception",
+        req_id="req-1",
+        error=nixlRemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT"),
+    )
+    worker._handle_failed_transfer("req-1", None)
+    worker._recving_metadata.clear()
+    worker._cleanup_remote_engines()
+    assert "prefill-0" in worker._remote_agents and removed == []
+
+    worker._handshake_futures.clear()
+    worker._cleanup_remote_engines()
+    assert "prefill-0" not in worker._remote_agents and removed == ["agent-0"]
+
+
+def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
+    """`kv_spill`'s `_handle_failed_transfer` wrapper forwards upstream kwargs like `error=e` (vllm#68047)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
+
+    from prime_rl.inference.kv_spill import monkey_patch_nixl_spill_expiring_kv_to_store
+
+    seen: list[dict] = []
+
+    def fake_original(self, req_id, handle, failed_req_ids=None, record_failed_transfer=True, **kwargs):
+        seen.append(kwargs)
+        return True
+
+    monkeypatch.setattr(NixlPullConnectorScheduler, "request_finished", NixlPullConnectorScheduler.request_finished)
+    monkeypatch.setattr(
+        NixlBaseConnectorScheduler, "build_connector_meta", NixlBaseConnectorScheduler.build_connector_meta
+    )
+    monkeypatch.setattr(
+        NixlPullConnectorScheduler, "update_state_after_alloc", NixlPullConnectorScheduler.update_state_after_alloc
+    )
+    monkeypatch.setattr(NixlPullConnectorWorker, "start_load_kv", NixlPullConnectorWorker.start_load_kv)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_reap_expired_send_leases", NixlBaseConnectorWorker._reap_expired_send_leases
+    )
+    monkeypatch.setattr(NixlPullConnectorWorker, "_read_blocks_for_req", NixlPullConnectorWorker._read_blocks_for_req)
+    monkeypatch.setattr(NixlBaseConnectorWorker, "get_transfer_results", NixlBaseConnectorWorker.get_transfer_results)
+    monkeypatch.setattr(NixlBaseConnectorWorker, "_handle_failed_transfer", fake_original)
+    monkeypatch.delattr(NixlPullConnectorWorker.start_load_kv, "_prime_rl_spills_kv", raising=False)
+
+    monkey_patch_nixl_spill_expiring_kv_to_store()
+    worker = object.__new__(NixlBaseConnectorWorker)
+    worker._recv_failures = set()
+    err = RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+    assert worker._handle_failed_transfer("req-1", 42, worker._recv_failures, error=err) is True
+    assert seen == [{"error": err}]
