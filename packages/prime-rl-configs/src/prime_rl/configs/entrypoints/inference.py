@@ -17,13 +17,12 @@ from prime_rl.configs.components.engine.deployment import (
     DisaggregatedInferenceDeploymentConfig,
     InferenceDeploymentConfig,
     PDKVTransferConfig,
-    PDSidecarConfig,
     SingleNodeInferenceDeploymentConfig,
     prefill_uses_deepep_high_throughput,
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterBackendConfig, RouterConfig, VllmRouterConfig
+from prime_rl.configs.components.router import RouterConfig, RouterSettings
 from prime_rl.utils.config import find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
@@ -32,22 +31,11 @@ PDRole: TypeAlias = Literal["prefill", "decode"]
 class ServingSection(EngineSection):
     """One engine behind a router: the ``[inference]`` block of ``sft``."""
 
-    router: RouterBackendConfig = VllmRouterConfig()
-    """Router fronting the engine(s). Every deployment runs one router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``."""
+    router: RouterSettings = RouterSettings()
+    """The prl-router fronting the engine(s). Every deployment runs one router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``."""
 
     backend_port: int | None = None
     """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
-
-    @model_validator(mode="after")
-    def validate_llmd_no_routed_experts(self):
-        """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node)."""
-        if self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
-            raise ValueError(
-                "The llm-d router backend does not support routed-expert return "
-                "(inference.vllm.enable_return_routed_experts, which trainer.enable_router_replay turns on): it "
-                "breaks P/D and is unverified for multi-node. Use router type 'vllm-router' for routed-expert runs."
-            )
-        return self
 
     @model_validator(mode="after")
     def auto_setup_backend_port(self):
@@ -69,7 +57,7 @@ class ServingSection(EngineSection):
             EngineConfig, self, weight_broadcast={"type": weight_broadcast}, server=server, **wired
         )
 
-    def router_config(self, local: bool = True, **wired: Any) -> RouterConfig:
+    def router_config(self, local: bool = True) -> RouterConfig:
         """The router process's config. A ``local`` router fronts the one engine on its host. A router for
         engines on other nodes binds every interface, and its launcher passes the engine URLs on the command
         line once it knows the hosts."""
@@ -83,8 +71,6 @@ class ServingSection(EngineSection):
             intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
             if local
             else 1,
-            prometheus_port=self.server.port + 21000,
-            **wired,
         )
 
 
@@ -95,35 +81,17 @@ class InferenceSection(ServingSection):
     """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
 
     @model_validator(mode="after")
-    def validate_bidirectional_kv_transfer(self):
-        """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
-        regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
-        if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
+    def validate_router_support(self):
+        """The prl-router hands prefill's KV to decode one way and does not stitch prefill's routed experts into
+        decode's response."""
+        if self.deployment.type != "disaggregated":
             return self
-        if self.router.type != "vllm-router":
-            raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
-        if self.hisparse is not None:
-            raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
-        if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
-            offloads = self.kv_cache_offload_by_role
-            if any(offloads[role] is None or offloads[role].type != "mooncake" for role in ("prefill", "decode")):
-                raise ValueError(
-                    "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
-                    "decode: it provides the store that expiring turns are written to."
-                )
-        return self
-
-    @model_validator(mode="after")
-    def validate_pd_sidecar_ports(self):
-        """Each decode engine rank and its llm-d pd-sidecar listen on their own port."""
-        if self.deployment.type != "disaggregated" or not isinstance(self.router, LlmdRouterConfig):
-            return self
-        ranks = self.deployment.gpus_per_node // self.vllm.tensor_parallel_size
-        if abs(self.router.decode_sidecar_port - self.deployment.decode_port) < ranks:
+        if self.deployment.bidirectional_kv_transfer is not None:
+            raise ValueError("The prl-router does not support deployment.bidirectional_kv_transfer yet.")
+        if self.vllm.enable_return_routed_experts:
             raise ValueError(
-                f"router.decode_sidecar_port ({self.router.decode_sidecar_port}) must be at least {ranks} ports away "
-                f"from deployment.decode_port ({self.deployment.decode_port}): each of the {ranks} decode ranks on "
-                "a node listens on its own engine and sidecar port."
+                "The prl-router does not merge routed experts across prefill and decode yet: disable "
+                "inference.vllm.enable_return_routed_experts (trainer.enable_router_replay) for P/D deployments."
             )
         return self
 
@@ -195,8 +163,6 @@ class InferenceSection(ServingSection):
             }
             role_vllm.update(deployment.decode_vllm_overrides)
             role_env = dict(deployment.decode_env_vars)
-            if isinstance(self.router, LlmdRouterConfig):
-                wired["pd_sidecar"] = PDSidecarConfig(port_offset=self.router.decode_sidecar_port - port)
         vllm.update({key.replace("-", "_"): value for key, value in role_vllm.items()})
         return super().engine_config(
             weight_broadcast,
@@ -246,14 +212,7 @@ class InferenceSection(ServingSection):
 
     def router_config(self, local: bool | None = None) -> RouterConfig:
         """The router process's config. The router is ``local`` to a single-node deployment."""
-        deployment = self.deployment
-        wired: dict[str, Any] = {}
-        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
-            if deployment.bidirectional_kv_transfer:
-                wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
-            if isinstance(self.router, LlmdRouterConfig):
-                wired["decode_port"] = deployment.decode_port
-        return super().router_config(deployment.type == "single_node" if local is None else local, **wired)
+        return super().router_config(self.deployment.type == "single_node" if local is None else local)
 
 
 class InferenceConfig(InferenceSection, EntrypointConfig):

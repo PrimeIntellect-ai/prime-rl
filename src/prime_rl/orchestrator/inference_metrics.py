@@ -7,11 +7,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from statistics import mean, median
 
-from httpx import AsyncClient
 from prometheus_client.parser import text_string_to_metric_families
 
 from prime_rl import monitors
-from prime_rl.configs.blocks.client import resolve_client_roles
+from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.orchestrator.concurrency import EngineLoadSample
 from prime_rl.utils.logger import get_logger
 
@@ -69,7 +68,6 @@ class EngineSnapshot:
 
 @dataclass(frozen=True)
 class MetricsEndpoint:
-    client: AsyncClient
     role: str | None
     key: str
     name: str
@@ -131,28 +129,16 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
     return engines
 
 
-def build_metrics_endpoints(
-    admin_clients: list[AsyncClient], roles: list[str | None] | None = None
-) -> list[MetricsEndpoint]:
-    """Attach optional P/D roles and stable display names to admin clients."""
-    resolved_roles = resolve_client_roles(len(admin_clients), roles)
-
+def build_metrics_endpoints(engines: list[dict]) -> list[MetricsEndpoint]:
+    """Stable display names for the router's engines (``server0``, ``prefill0``, ``decode0``, ...)."""
     endpoints: list[MetricsEndpoint] = []
     counts: dict[str, int] = {}
-    for client, role in zip(admin_clients, resolved_roles):
-        if role is not None and role not in PD_ROLES:
-            raise ValueError(f"Unsupported inference metrics role: {role}")
+    for engine in engines:
+        role = engine["role"] if engine["role"] in PD_ROLES else None
         prefix = role or "server"
         index = counts.get(prefix, 0)
         counts[prefix] = index + 1
-        endpoints.append(
-            MetricsEndpoint(
-                client=client,
-                role=role,
-                key=str(client.base_url).rstrip("/"),
-                name=f"{prefix}{index}",
-            )
-        )
+        endpoints.append(MetricsEndpoint(role=role, key=engine["url"], name=f"{prefix}{index}"))
     return endpoints
 
 
@@ -299,7 +285,7 @@ def build_scope_metrics(
 
 
 class InferenceMetricsCollector:
-    """Polls vLLM Prometheus /metrics and mirrors every engine metric to W&B.
+    """Polls every engine's vLLM Prometheus /metrics through the router and mirrors every engine metric to W&B.
 
     All ``vllm:*`` families are passed through dynamically (the ``vllm:``
     prefix is stripped): gauges and counters verbatim, histograms as
@@ -314,18 +300,25 @@ class InferenceMetricsCollector:
 
     def __init__(
         self,
-        admin_clients: list[AsyncClient],
-        roles: list[str | None] | None = None,
+        admin_plane: AdminPlane,
         on_load: Callable[[list[EngineLoadSample]], None] | None = None,
         log_metrics: bool = True,
     ):
-        self.endpoints = build_metrics_endpoints(admin_clients, roles=roles)
+        self.admin_plane = admin_plane
+        self.endpoints: list[MetricsEndpoint] = []
         self.previous: dict[tuple[str, str], TimedSnapshot] = {}
         self.max_model_len_by_endpoint: dict[str, int] = {}
         self.task: asyncio.Task | None = None
-        self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
+        self.has_pd_roles = False
         self.on_load = on_load
         self.log_metrics = log_metrics
+
+    def bind_endpoints(self, results: list[dict]) -> None:
+        """Name the engines of the router's first answer; the router's engine set is fixed."""
+        if self.endpoints:
+            return
+        self.endpoints = build_metrics_endpoints(results)
+        self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
         get_logger().info(
             "Collecting inference metrics from "
             + ", ".join(f"{endpoint.name}={endpoint.key}" for endpoint in self.endpoints)
@@ -360,27 +353,22 @@ class InferenceMetricsCollector:
 
     async def collect_and_log(self):
         now = time.monotonic()
-
-        async def fetch(endpoint: MetricsEndpoint) -> str | None:
-            try:
-                response = await endpoint.client.get("/metrics", timeout=FETCH_TIMEOUT)
-                response.raise_for_status()
-                return response.text
-            except Exception as e:
-                get_logger().debug(f"Failed to fetch metrics from {endpoint.client.base_url}: {e!r}")
-                return None
-
-        results = await asyncio.gather(*[fetch(endpoint) for endpoint in self.endpoints])
+        try:
+            results = await self.admin_plane.fanout("GET", "/metrics", timeout_s=FETCH_TIMEOUT, retry_errors=False)
+        except Exception as e:
+            get_logger().debug(f"Failed to fetch engine metrics from {self.admin_plane.client.base_url}: {e!r}")
+            return
+        self.bind_endpoints(results)
         samples = [
             EngineSample(endpoint=endpoint, engine_label=engine_label, timestamp=now, snapshot=snapshot)
-            for endpoint, text in zip(self.endpoints, results)
-            if text is not None
-            for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
+            for endpoint, result in zip(self.endpoints, results)
+            if result["status"] == 200 and isinstance(result["body"], str)
+            for engine_label, snapshot in sorted(parse_prometheus_text(result["body"]).items())
         ]
         if not samples:
             return
 
-        await asyncio.gather(*[self.fetch_max_model_len(endpoint) for endpoint in self.endpoints])
+        await self.fetch_max_model_len()
         metrics = self.build_metrics(samples) if self.log_metrics else {}
         load_samples = [self.build_load_sample(sample) for sample in samples]
         for sample in samples:
@@ -395,21 +383,22 @@ class InferenceMetricsCollector:
             # each monitor stamps its own timestamp.
             await monitors.log(metrics, step=None)
 
-    async def fetch_max_model_len(self, endpoint: MetricsEndpoint) -> None:
-        """Cache the engine's max context length from ``/v1/models`` (set
+    async def fetch_max_model_len(self) -> None:
+        """Cache each engine's max context length from ``/v1/models`` (set
         explicitly or derived from the model config). Static per engine
         lifetime; retried next poll on failure."""
-        if endpoint.key in self.max_model_len_by_endpoint:
+        if len(self.max_model_len_by_endpoint) == len(self.endpoints):
             return
         try:
-            response = await endpoint.client.get("/v1/models", timeout=FETCH_TIMEOUT)
-            response.raise_for_status()
-            lengths = [card.get("max_model_len") for card in response.json().get("data", [])]
+            results = await self.admin_plane.fanout("GET", "/v1/models", timeout_s=FETCH_TIMEOUT, retry_errors=False)
+        except Exception as e:
+            get_logger().debug(f"Failed to fetch max_model_len from {self.admin_plane.client.base_url}: {e!r}")
+            return
+        for endpoint, result in zip(self.endpoints, results):
+            lengths = [card.get("max_model_len") for card in result["body"].get("data", [])]
             lengths = [length for length in lengths if length]
             if lengths:
                 self.max_model_len_by_endpoint[endpoint.key] = max(lengths)
-        except Exception as e:
-            get_logger().debug(f"Failed to fetch max_model_len from {endpoint.client.base_url}: {e!r}")
 
     def build_load_sample(self, sample: EngineSample) -> EngineLoadSample:
         """Raw per-engine load facts for the concurrency controller."""

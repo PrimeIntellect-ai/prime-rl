@@ -2622,7 +2622,7 @@ function parseLines(text, file) {
     entries.push({
       rawTime: timeMatch ? +timeMatch[1] * 3600 + +timeMatch[2] * 60 + +timeMatch[3] : null,
       ownLevel: levelMatch ? levelMatch[1] : null,
-      router: plain.includes("vllm_router_rs"),
+      router: plain.includes("prl-router"),
       raw,
       plain,
       html: null,

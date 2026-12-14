@@ -1,7 +1,7 @@
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
@@ -112,9 +112,6 @@ class OrchestratorSection(BaseConfig):
     collect_inference_metrics: bool = True
     """Mirror inference-server metrics to W&B (requires wandb). The ``/metrics`` poll itself always runs — it feeds the concurrency controller."""
 
-    inference_metrics_roles: list[Literal["prefill", "decode"]] | None = None
-    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates. If None, ``rl`` derives it from a disaggregated deployment."""
-
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
 
@@ -134,7 +131,7 @@ class OrchestratorSection(BaseConfig):
     """Training sequence length. Shorter samples are padded; longer samples are truncated."""
 
     max_staleness: Annotated[int, Live()] = Field(16, ge=0)
-    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
 
     strict_staleness: Annotated[bool, Live()] = True
     """Bound the staleness of every KV a trained token attends to, not only of the trained tokens. A train rollout counts as old as the policy version it was dispatched with, since its prompt and early-turn KVs come from that version. The orchestrator drops whole rollouts past ``max_staleness``: queued rollouts at the queue sweep, and in-flight groups before each weight update, which also saves their inference. Fresher tokens of a dropped rollout never train."""
@@ -156,30 +153,6 @@ class OrchestratorSection(BaseConfig):
 
     monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
     """The monitor settings that only the orchestrator reads."""
-
-    def dynamo_sampling_conflict(self) -> str | None:
-        """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects
-        prime-rl's request extensions (``extra_args``), which sampling replay and logprob heads use."""
-        for sampling in self.policy_samplings:
-            if sampling.truncates_distribution():
-                return f"truncated sampling (top_p = {sampling.top_p}, top_k = {sampling.top_k}) needs sampling replay"
-            if sampling.logprobs:
-                return f"a logprob head (sampling.logprobs = {sampling.logprobs}, also set by score centering)"
-        return None
-
-    @model_validator(mode="after")
-    def validate_dynamo_sampling(self):
-        dynamo = self.model.client.dynamo
-        if dynamo is not None and dynamo.enabled and (conflict := self.dynamo_sampling_conflict()):
-            raise ValueError(f"Dynamo engines cannot serve {conflict}: their sidecar rejects prime-rl's extra_args")
-        return self
-
-    @model_validator(mode="after")
-    def validate_draft_swaps(self):
-        dynamo = self.model.client.dynamo
-        if self.speculative_decoding is not None and dynamo is not None and dynamo.enabled:
-            raise ValueError("Draft swaps use prime-rl's engine admin routes, which Dynamo deployments do not serve")
-        return self
 
     @model_validator(mode="after")
     def validate_env_algorithms(self):
@@ -321,7 +294,7 @@ class OrchestratorSection(BaseConfig):
         """Opt policy train sources into replay and keep eval sampling independent."""
         for env in self.train.source:
             # Only truncated policy sampling needs replay. Frozen-sourced rollouts may hit external
-            # OAI endpoints, and policy engines without prime-rl's extension (Dynamo), that reject the flag.
+            # OAI endpoints that reject the flag.
             if env.algo.rollout_model == "policy" and env.sampling.truncates_distribution():
                 extra_args = dict(env.sampling.extra_body.get("extra_args") or {})
                 extra_args["prl_replay"] = True

@@ -113,7 +113,6 @@ def write_slurm_script(
                 **config.inference.env_vars,
             }
             eval_vars = {
-                "router": config.inference.router,
                 "router_port": config.inference.server.port,
                 "backend_port": config.inference.backend_port,
                 "data_parallel_rpc_port": config.inference.vllm.data_parallel_rpc_port,

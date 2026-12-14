@@ -196,7 +196,7 @@ COPY --from=builder --chown=appuser:appuser \
     --exclude=lib/python3.12/site-packages/flash_attn \
     --exclude=lib/python3.12/site-packages/flash_attn_2_cuda*.so \
     /app/.venv /app/.venv
-RUN /app/.venv/bin/python -c 'from importlib.metadata import version; [version(name) for name in ("deep-ep", "mamba-ssm", "nixl", "prime-kernels", "quack-kernels", "vllm", "vllm-router")]'
+RUN /app/.venv/bin/python -c 'from importlib.metadata import version; [version(name) for name in ("deep-ep", "mamba-ssm", "nixl", "prime-kernels", "quack-kernels", "vllm")]'
 
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
@@ -204,6 +204,12 @@ ENV PATH="/app/.venv/bin:$PATH"
 # HuggingFace Hub timeouts (defaults are 10s which causes issues on slow networks)
 ENV HF_HUB_ETAG_TIMEOUT=500
 ENV HF_HUB_DOWNLOAD_TIMEOUT=300
+
+FROM rust:1-bookworm AS prl-router
+COPY packages/prl-router /src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked --manifest-path /src/Cargo.toml \
+    && cp /src/target/release/prl-router /prl-router
 
 FROM python-builder AS application-builder
 WORKDIR /app
@@ -227,6 +233,7 @@ FROM ${DEPENDENCY_IMAGE} AS runtime
 ARG USER_ID=1000
 ARG GROUP_ID=1000
 COPY --link --from=application-builder --chown=${USER_ID}:${GROUP_ID} /out/app /app
+COPY --link --from=prl-router /prl-router /usr/local/bin/prl-router
 # Preserve the executable Git mode; --chmod disables BuildKit's linked-copy optimization.
 COPY --link --chown=${USER_ID}:${GROUP_ID} scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

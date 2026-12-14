@@ -7,7 +7,6 @@ from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
-from prime_rl.orchestrator.clients import load_lora_adapter
 from prime_rl.trainer.lora import get_lora_state, policy_state_dict, save_lora_config
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
@@ -83,6 +82,6 @@ class FileSystemWeightReceiver(WeightReceiver):
                     self._ack(step)
             await asyncio.sleep(0.1)
         if (weights_dir / "adapter_config.json").exists():
-            await load_lora_adapter(self.admin_plane, self.model_name, weights_dir, step)
+            await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)
         else:
             await self.admin_plane.update_weights(weights_dir, transport="filesystem", step=step)

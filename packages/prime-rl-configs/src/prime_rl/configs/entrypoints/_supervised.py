@@ -180,9 +180,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             client = online_eval.client
             if has_default_base_url(client):
                 client.base_url = f"http://{host}:{self.inference.server.port}/v1"
-            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine.
-            if client.admin_base_url is None:
-                client.admin_base_url = [f"http://{host}:{self.inference.backend_port}/v1"]
         return build_component_config(
             SFTOnlineEvalConfig,
             online_eval,
@@ -339,9 +336,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "Online evals are configured without an [inference] block - the launcher will not "
                 f"start an inference server. Make sure one is running at eval.client.base_url "
                 f"({self.eval.client.base_url}) with weight_broadcast.type = 'filesystem', "
-                "otherwise the online-eval process will hang waiting for it. If a router fronts the "
-                "deployment, set eval.client.admin_base_url to the engine URLs - admin ops "
-                "(pause/update_weights/resume) must bypass the router.",
+                "behind a prl-router, otherwise the online-eval process will hang waiting for it.",
                 stacklevel=2,
             )
             return self

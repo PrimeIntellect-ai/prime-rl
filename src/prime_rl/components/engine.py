@@ -1,13 +1,11 @@
 import os
 import resource
-import subprocess
 
 from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
-from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import setup_logger
-from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS, companion, set_proc_title
+from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS, set_proc_title
 
 
 def apply_multi_node_dp_env(config: EngineConfig) -> None:
@@ -47,26 +45,6 @@ def setup_engine_process(config: EngineConfig) -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
 
 
-def pd_sidecar_command(config: EngineConfig) -> list[str]:
-    """The llm-d pd-sidecar command line for the engine of ``config``."""
-    assert config.pd_sidecar is not None
-    return [
-        "pd-sidecar",
-        "--port",
-        str(config.server.port + config.pd_sidecar.port_offset),
-        "--vllm-port",
-        str(config.server.port),
-        "--kv-connector",
-        "nixlv2",
-        "--secure-proxy=false",
-        "--enable-ssrf-protection=false",
-        "--inference-pool",
-        LLMD_POOL,
-        "--data-parallel-size",
-        "1",
-    ]
-
-
 def engine(config: EngineConfig) -> None:
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
     with mooncake_client_context(config.kv_cache_offload):
@@ -75,13 +53,7 @@ def engine(config: EngineConfig) -> None:
 
         from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-        if config.pd_sidecar is None:
-            server(config)
-            return
-        cmd = pd_sidecar_command(config)
-        logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
-        with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
-            server(config)
+        server(config)
 
 
 def main():

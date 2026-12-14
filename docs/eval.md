@@ -26,7 +26,7 @@ uv run eval gsm8k -n 32 -r 4 -c 8                                   # Prime Infe
 uv run eval @ dev/eval/single-turn.toml                   # the same shape as a TOML
 ```
 
-The default endpoint comes from `PRIME_INFERENCE_URL`, then the Prime CLI's `inference_url`, then the standard Prime Inference URL. An explicit `client.base_url` wins. API keys and environment-backed headers are resolved when clients are built; Prime CLI credential and team fallbacks apply only to Prime Inference hosts, including for a separate admin URL.
+The default endpoint comes from `PRIME_INFERENCE_URL`, then the Prime CLI's `inference_url`, then the standard Prime Inference URL. An explicit `client.base_url` wins. API keys and environment-backed headers are resolved when clients are built; Prime CLI credential and team fallbacks apply only to Prime Inference hosts.
 
 To evaluate a model you serve yourself, start a `uv run inference` vLLM server (or any OpenAI-compatible API) and point the client at it:
 
@@ -39,7 +39,7 @@ Single-source shorthands: `<taskset-id>` names the run's only source, `--env.<fi
 
 Against a local vLLM deployment, set `min_inflight < max_inflight` in `[concurrency]` to dynamically adjust the number of concurrent episodes for maximum throughput. An external API exposes no vLLM `/metrics` to adapt to, so pin the concurrency there (`-c N`, i.e. `min_inflight = max_inflight`).
 
-Against a disaggregated prefill/decode deployment, list the engines in `client.admin_base_url` and give each one's role in `inference_metrics_roles` (same order, `"prefill"` or `"decode"`), so the controller reads prefill and decode engines apart.
+Against a `uv run inference` deployment, the controller reads each engine's metrics and role through the [router](inference.md#router) at `client.base_url`, so it reads prefill and decode engines apart on its own.
 
 ## Configuration
 

@@ -61,14 +61,6 @@ class PDKVTransferConfig(BaseConfig):
     only."""
 
 
-class PDSidecarConfig(BaseConfig):
-    """The llm-d pd-sidecar in front of a decode engine. llm-d routes decode requests to the sidecar, which runs
-    the remote prefill and then forwards the request to its engine."""
-
-    port_offset: int
-    """The sidecar listens on ``server.port + port_offset``."""
-
-
 class BaseInferenceDeploymentConfig(BaseConfig):
     """Layout of the inference engines over nodes."""
 
@@ -138,8 +130,8 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """KV cache offload on decode instances. ``inherit`` uses ``inference.kv_cache_offload``; None disables it."""
 
     bidirectional_kv_transfer: BidirectionalKVTransferConfig | None = None
-    """Bidirectional KV transfer: the next turn's prefill reads the previous turn's KV back from decode. Requires the
-    ``vllm-router`` router. None keeps one-way prefill-to-decode transfer."""
+    """Bidirectional KV transfer: the next turn's prefill reads the previous turn's KV back from decode. The router does
+    not support it yet, so a disaggregated deployment rejects it. None keeps one-way prefill-to-decode transfer."""
 
     nixl_nic_affinity: bool = True
     """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail

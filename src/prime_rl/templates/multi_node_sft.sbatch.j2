@@ -98,21 +98,17 @@ echo "MODEL_EXPRESS_PORT=${MODEL_EXPRESS_PORT}"
 INFER_HOSTS=( ${HOSTNAMES[@]:0:$NUM_INFER_NODES} )
 export HOSTNAMES_STR="${INFER_HOSTS[*]}"
 INFER_URLS="http://${INFER_HOSTS[0]}:${ROUTER_PORT}/v1"
-ADMIN_URLS=""
 ROUTER_ARGS=""
 for host in ${INFER_HOSTS[@]}; do
     for ((d=0; d<DP_PER_NODE; d++)); do
-        ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((BACKEND_PORT + d))/v1"
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + d))"
     done
 done
 ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 export INFER_URLS
-export ADMIN_URLS
 export ROUTER_ARGS
 echo "INFER_HOSTS=${INFER_HOSTS[*]}"
 echo "INFER_URLS=${INFER_URLS}"
-echo "ADMIN_URLS=${ADMIN_URLS}"
 {%- endif %}
 
 # Install environment
@@ -140,7 +136,7 @@ uv sync {{ sync_args }}
 srun bash -s <<'CLEANUP_SH'
     pkill -9 -f "[p]ython.*prime_rl" 2>/dev/null
     pkill -9 -f "[t]orchrun" 2>/dev/null
-    pkill -9 -f "[v]llm-router" 2>/dev/null
+    pkill -9 -f "[p]rl-router" 2>/dev/null
     pkill -9 -f "[v]llm" 2>/dev/null
     pkill -9 -f "[p]rime_rl" 2>/dev/null
     pkill -9 "vllm" 2>/dev/null
@@ -239,8 +235,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 {%- endfor %}
 {%- endif %}
 
-        # Online evals drive inference through the router and send admin operations
-        # directly to each engine.
+        # Online evals send inference and admin operations through the router.
 {%- for key, value in online_eval_env_vars.items() %}
         export {{ key }}="{{ value }}"
 {%- endfor %}
@@ -248,7 +243,6 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
             {% if admin_token.guards and admin_token.by_process['online-eval'].sends %}{{ admin_token.by_process['online-eval'].sends }}="$ADMIN_TOKEN" {% endif %}{% if admin_token.guards and admin_token.by_process['online-eval'].checks %}{{ admin_token.by_process['online-eval'].checks }}_SHA256="$ADMIN_TOKEN_DIGEST" {% endif %}PRL_LOG_DIR=$LOG_DIR WANDB_SHARED_LABEL=online-eval uv run python -m prime_rl.eval.online \
                 @ $CONFIG_DIR/online-eval.json \
                 --client.base-url $INFER_URLS \
-                --client.admin-base-url $ADMIN_URLS \
 {%- if use_nccl_broadcast %}
                 --weight-broadcast.host $MASTER_ADDR \
 {%- elif uses_modelexpress_server %}

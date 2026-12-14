@@ -85,10 +85,8 @@ export HOSTNAMES_STR="${HOSTNAMES[*]}"
 {% if num_infer_nodes > 0 -%}
 INFER_HOSTS=( ${HOSTNAMES[@]:0:$NUM_INFER_NODES} )
 
-# Single global router on inference node 0 fronts every per-rank endpoint;
-# admin URLs bypass it and hit each rank directly.
+# Single global router on inference node 0 fronts every per-rank endpoint.
 INFER_URLS="http://${INFER_HOSTS[0]}:${ROUTER_PORT}/v1"
-ADMIN_URLS=""
 ROUTER_ARGS=""
 {% if is_disaggregated -%}
 PREFILL_URLS=""
@@ -99,14 +97,12 @@ for ((r=0; r<NUM_INFER_REPLICAS; r++)); do
     for ((p=0; p<NUM_PREFILL_NODES; p++)); do
         host="${INFER_HOSTS[$((replica_base + p))]}"
         for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
-            ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((PREFILL_PORT + k))/v1"
             PREFILL_URLS="$PREFILL_URLS http://${host}:$((PREFILL_PORT + k))"
         done
     done
     for ((d=0; d<NUM_DECODE_NODES; d++)); do
         host="${INFER_HOSTS[$((replica_base + NUM_PREFILL_NODES + d))]}"
         for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
-            ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((DECODE_PORT + k))/v1"
             DECODE_URLS="$DECODE_URLS http://${host}:$((DECODE_PORT + k))"
         done
     done
@@ -117,18 +113,15 @@ ROUTER_ARGS="--prefill-urls$PREFILL_URLS --decode-urls$DECODE_URLS"
 for ((n=0; n<NUM_INFER_NODES; n++)); do
     host="${INFER_HOSTS[$n]}"
     for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
-        ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((BACKEND_PORT + k))/v1"
         ROUTER_ARGS="$ROUTER_ARGS http://${host}:$((BACKEND_PORT + k))"
     done
 done
 ROUTER_ARGS="--worker-urls$ROUTER_ARGS"
 {%- endif %}
 export INFER_URLS
-export ADMIN_URLS
 export ROUTER_ARGS
 echo "INFER_HOSTS=${INFER_HOSTS[*]}"
 echo "INFER_URLS=${INFER_URLS}"
-echo "ADMIN_URLS=${ADMIN_URLS}"
 {%- endif %}
 
 echo "HOSTNAMES=${HOSTNAMES[*]}"
@@ -202,11 +195,7 @@ export PRL_ADMIN_TOKEN=${{ '{' }}{{ admin_token.names[0] }}:-$(python3 -c "impor
 srun bash -s <<'CLEANUP_SH'
     pkill -9 -f "[p]ython.*prime_rl" 2>/dev/null
     pkill -9 -f "[t]orchrun" 2>/dev/null
-    pkill -9 -f "[v]llm-router" 2>/dev/null
-    # llm-d router procs (EPP + Envoy + decode pd-sidecar) left over from a prior run.
-    pkill -9 -f "[e]pp.*pool-name" 2>/dev/null
-    pkill -9 -f "[e]nvoy.*envoy.yaml" 2>/dev/null
-    pkill -9 -f "[p]d-sidecar" 2>/dev/null
+    pkill -9 -f "[p]rl-router" 2>/dev/null
     pkill -9 -f "[v]llm" 2>/dev/null
     pkill -9 -f "[p]rime_rl" 2>/dev/null
     # Also match prctl-set process names (kernel comm) like "vllm::router"
@@ -223,7 +212,7 @@ srun bash -s <<'CLEANUP_SH'
 {% endif %}
     sleep 2
     rm -rf /dev/shm/vllm-* /dev/shm/vllm_* /tmp/vllm-* /tmp/vllm_* /tmp/torch-* /tmp/torchelastic_* 2>/dev/null
-    procs=$(ps -eo comm,args | grep -E "python|torchrun|vllm|vllm::|mooncake_|[e]pp |envoy|pd-sidecar" | grep -v grep | wc -l)
+    procs=$(ps -eo comm,args | grep -E "python|torchrun|vllm|vllm::|mooncake_|prl-router" | grep -v grep | wc -l)
     gpu=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk "{s+=\$1} END {print s}")
     echo "[node-cleanup] $(hostname) procs=$procs gpu_mem=${gpu}MiB"
 CLEANUP_SH
@@ -483,7 +472,6 @@ else
 if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
     ORCHESTRATOR_ARGS="@ $CONFIG_DIR/orchestrator.json"
     ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --model.client.base-url $INFER_URLS"
-    ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --model.client.admin-base-url $ADMIN_URLS"
 {%- if orchestrator_env_vars %}
     # Orchestrator env vars from [env_vars] + [orchestrator.env_vars]
 {%- for key, value in orchestrator_env_vars.items() %}
