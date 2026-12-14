@@ -22,6 +22,7 @@ from prime_rl.trainer.models.kernels.nvfp4_epilogue import nvfp4_epilogue, swigl
 from prime_rl.trainer.models.kernels.nvfp4_to_mxfp8 import nvfp4_to_mxfp8_columns
 from prime_rl.trainer.models.layers.activations import ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
+from prime_rl.trainer.models.layers.nvfp4_weights import NVFP4ExpertWeight, quantize_weights
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -45,20 +46,6 @@ def quantize_activations(x: torch.Tensor, four_over_six: bool) -> tuple[torch.Te
         nvfp4_4over6=NVFP44Over6Config() if four_over_six else None,
     )
     return packed.view(torch.uint8), block_scales.view(torch.float8_e4m3fn).view(x.shape[0], -1), token_scales.view(-1)
-
-
-def quantize_weights(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """vLLM's load-time quantizer for ``[E, N, K]`` expert weights: packed E2M1, E4M3 block scales, and one FP32
-    decode scale per expert."""
-    from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_moe_weight_to_nvfp4
-
-    packed, block_scales, expert_scales = _quantize_moe_weight_to_nvfp4(weight.bfloat16())
-    num_experts, n, k = weight.shape
-    return (
-        packed.view(torch.uint8).view(num_experts, n, k // 2),
-        block_scales.view(torch.float8_e4m3fn).view(num_experts, n, k // 16),
-        expert_scales,
-    )
 
 
 def _blocked(block_scales: torch.Tensor) -> torch.Tensor:
@@ -106,6 +93,26 @@ def _nvfp4_grouped_mm(x, weight, bounds: list[int], epilogue) -> None:
                 out=result,
             )
             epilogue(result, expert, start)
+
+
+def _weight_operands(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The NVFP4 operands of ``weight``: an all-gathered weight's, or quantized here."""
+    if isinstance(weight, NVFP4ExpertWeight):
+        return weight._packed, weight._block_scales, weight._expert_scales
+    return quantize_weights(weight)
+
+
+def _save(ctx, weight: torch.Tensor, w_quantized: tuple[torch.Tensor, ...], *tensors: torch.Tensor) -> None:
+    """Save ``tensors`` and the weight's NVFP4 operands; an all-gathered weight stays on ``ctx`` instead, since FSDP
+    gathers it again for the backward."""
+    ctx.weight = weight if isinstance(weight, NVFP4ExpertWeight) else None
+    ctx.save_for_backward(*tensors, *(() if ctx.weight is not None else w_quantized))
+
+
+def _saved(ctx, count: int) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """The first ``count`` saved tensors and the weight's NVFP4 operands."""
+    saved = ctx.saved_tensors
+    return saved[:count], _weight_operands(ctx.weight) if ctx.weight is not None else saved[count:]
 
 
 def _swiglu_limit(activation) -> float | None:
@@ -161,7 +168,7 @@ class _NVFP4GroupedLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, offsets, bounds, four_over_six, mxfp8):
         x_quantized = quantize_activations(x, four_over_six)
-        w_quantized = quantize_weights(weight)
+        w_quantized = _weight_operands(weight)
         token_scales, expert_scales = x_quantized[2], w_quantized[2]
         out = x.new_empty(x.shape[0], weight.shape[1])
         out[bounds[-1] :] = 0
@@ -171,17 +178,17 @@ class _NVFP4GroupedLinear(torch.autograd.Function):
             nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows])
 
         _nvfp4_grouped_mm(x_quantized, w_quantized, bounds, epilogue)
-        ctx.save_for_backward(*x_quantized, *w_quantized, offsets)
+        _save(ctx, weight, w_quantized, *x_quantized, offsets)
         ctx.mxfp8 = mxfp8
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        *quantized, offsets = ctx.saved_tensors
+        (*x_quantized, offsets), w_quantized = _saved(ctx, 4)
         grads = _mxfp8_backward(
             grad_output.bfloat16().contiguous(),
-            quantized[:3],
-            quantized[3:],
+            x_quantized,
+            w_quantized,
             offsets,
             ctx.mxfp8,
             *ctx.needs_input_grad[:2],
@@ -197,7 +204,7 @@ class _NVFP4GatedLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate_up, offsets, bounds, four_over_six, mxfp8, activation):
         x_quantized = quantize_activations(x, four_over_six)
-        w_quantized = quantize_weights(gate_up)
+        w_quantized = _weight_operands(gate_up)
         token_scales, expert_scales = x_quantized[2], w_quantized[2]
         limit = _swiglu_limit(activation)
         gate_up_out = x.new_empty(x.shape[0], gate_up.shape[1])
@@ -210,17 +217,15 @@ class _NVFP4GatedLinear(torch.autograd.Function):
             nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows], gate_up_out[rows], limit)
 
         _nvfp4_grouped_mm(x_quantized, w_quantized, bounds, epilogue)
-        ctx.save_for_backward(*x_quantized, *w_quantized, offsets, gate_up_out)
+        _save(ctx, gate_up, w_quantized, *x_quantized, offsets, gate_up_out)
         ctx.mxfp8, ctx.limit = mxfp8, limit
         return out
 
     @staticmethod
     def backward(ctx, grad_hidden):
-        *quantized, offsets, gate_up_out = ctx.saved_tensors
+        (*x_quantized, offsets, gate_up_out), w_quantized = _saved(ctx, 5)
         grad_gate_up = swiglu_backward(gate_up_out, grad_hidden.bfloat16(), ctx.limit)
-        grads = _mxfp8_backward(
-            grad_gate_up, quantized[:3], quantized[3:], offsets, ctx.mxfp8, *ctx.needs_input_grad[:2]
-        )
+        grads = _mxfp8_backward(grad_gate_up, x_quantized, w_quantized, offsets, ctx.mxfp8, *ctx.needs_input_grad[:2])
         return *grads, None, None, None, None, None
 
 

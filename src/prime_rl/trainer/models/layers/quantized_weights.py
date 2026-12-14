@@ -187,13 +187,16 @@ class QuantizedMaster(torch.Tensor):
             )
         )
 
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+    def _check_even_shard(self, mesh, outer_size) -> None:
         # The same answer on every rank: FSDP gives the last rank of an uneven split a shorter shard
         if outer_size[0] % mesh.size() or self._tensor.shape != (outer_size[0] // mesh.size(), *outer_size[1:]):
             raise ValueError(
                 f"{type(self).__name__} needs FSDP to shard dim 0 evenly, got {outer_size[0]} rows over {mesh.size()} "
                 "ranks"
             )
+
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        self._check_even_shard(mesh, outer_size)
         operands = self.cast(self._tensor.to(mp_policy.param_dtype or self.dtype))
         if mesh.size() == 1:  # FSDP copies a single input instead of all-gathering: pack all into one byte buffer
             parts = [operand.contiguous().view(torch.uint8).flatten() for operand in operands]

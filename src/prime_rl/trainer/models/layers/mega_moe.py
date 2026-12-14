@@ -17,6 +17,7 @@ from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import (
 )
 from prime_rl.trainer.models.layers.activations import Activation, ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
+from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Weight
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -259,35 +260,48 @@ class MegaMoeMXFP8ExpertWeights:
     def build(
         cls, gate_up_proj: torch.Tensor, down_proj: torch.Tensor, for_backward: bool
     ) -> MegaMoeMXFP8ExpertWeights:
-        from deep_gemm.mega import _interleave_weights
+        l1, l1_t = mxfp8_gate_up_operands(gate_up_proj, transposed=for_backward)
+        l2, l2_t = mxfp8_down_operands(down_proj, forward=not for_backward, transposed=for_backward)
+        return cls(l1=l1, l2=l2, l1_t=l1_t, l2_t=l2_t)
 
-        num_experts, two_i, hidden = gate_up_proj.shape
-        inter = two_i // 2
-        l1_bf16 = _interleave_weights(gate_up_proj.contiguous())
-        l1_fp8, l1_sf = mx_cast(l1_bf16.view(num_experts * two_i, hidden), along_rows=False)
-        l1 = (
-            l1_fp8.view(num_experts, two_i, hidden),
-            mx_weight_sf(l1_sf.view(num_experts, two_i, -1), two_i, hidden),
-        )
-        if not for_backward:
-            down = down_proj.contiguous()
-            l2_fp8, l2_sf = mx_cast(down.view(num_experts * hidden, inter), along_rows=False)
-            l2 = (
-                l2_fp8.view(num_experts, hidden, inter),
-                mx_weight_sf(l2_sf.view(num_experts, hidden, -1), hidden, inter),
-            )
-            return cls(l1=l1, l2=l2, l1_t=None, l2_t=None)
-        l1_t_fp8, l1_t_sf = cast_weight_along_rows(l1_bf16)
-        l1_t = (l1_t_fp8, mx_weight_sf(l1_t_sf, hidden, two_i))
-        l2_t_fp8, l2_t_sf = cast_weight_along_rows(down_proj.contiguous())
+
+def mxfp8_gate_up_operands(gate_up_proj: torch.Tensor, transposed: bool):
+    """`MegaMoeMXFP8ExpertWeights.l1` and, if ``transposed``, ``l1_t`` (else None) of ``gate_up_proj``: per expert."""
+    from deep_gemm.mega import _interleave_weights
+
+    num_experts, two_i, hidden = gate_up_proj.shape
+    l1_bf16 = _interleave_weights(gate_up_proj.contiguous())
+    l1_fp8, l1_sf = mx_cast(l1_bf16.view(num_experts * two_i, hidden), along_rows=False)
+    l1 = (l1_fp8.view(num_experts, two_i, hidden), mx_weight_sf(l1_sf.view(num_experts, two_i, -1), two_i, hidden))
+    if not transposed:
+        return l1, None
+    l1_t_fp8, l1_t_sf = cast_weight_along_rows(l1_bf16)
+    return l1, (l1_t_fp8, mx_weight_sf(l1_t_sf, hidden, two_i))
+
+
+def mxfp8_down_operands(down_proj: torch.Tensor, forward: bool, transposed: bool):
+    """`MegaMoeMXFP8ExpertWeights.l2` if ``forward`` and ``l2_t`` if ``transposed`` (else None) of ``down_proj``: per
+    expert."""
+    num_experts, hidden, inter = down_proj.shape
+    down = down_proj.contiguous()
+    l2 = l2_t = None
+    if forward:
+        l2_fp8, l2_sf = mx_cast(down.view(num_experts * hidden, inter), along_rows=False)
+        l2 = (l2_fp8.view(num_experts, hidden, inter), mx_weight_sf(l2_sf.view(num_experts, hidden, -1), hidden, inter))
+    if transposed:
+        l2_t_fp8, l2_t_sf = cast_weight_along_rows(down)
         l2_t = (l2_t_fp8, mx_weight_sf(l2_t_sf, inter, hidden))
-        return cls(l1=l1, l2=None, l1_t=l1_t, l2_t=l2_t)
+    return l2, l2_t
 
 
 def mega_moe_forward_mxfp8(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
+    weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
+    return _forward_mxfp8(x, topk_idx, topk_weights, weights, buffer, activation_clamp)
+
+
+def _forward_mxfp8(x, topk_idx, topk_weights, weights: MegaMoeMXFP8ExpertWeights, buffer, activation_clamp):
     import deep_gemm
 
-    weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
     num_tokens = x.shape[0]
     x_fp8, x_sf = mx_cast(x, along_rows=False)
     buffer.x[:num_tokens].copy_(x_fp8)
@@ -313,9 +327,15 @@ def mxfp8_decoded_weights(weights: MegaMoeMXFP8ExpertWeights) -> tuple[torch.Ten
 
 
 def mega_moe_backward_mxfp8(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp):
+    weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
+    return _backward_mxfp8(dy, x, topk_idx, topk_weights, weights, buffer, dw_dtype, activation_clamp)
+
+
+def _backward_mxfp8(
+    dy, x, topk_idx, topk_weights, weights: MegaMoeMXFP8ExpertWeights, buffer, dw_dtype, activation_clamp
+):
     import deep_gemm
 
-    weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
     _stage_routing(buffer, x.shape[0], topk_idx, topk_weights)
     # The kernel writes dW1 in the natural [gate | up] row order, undoing the L1 interleave
     dx, dw1, dw2, dtopk = _grad_buffers(x, buffer, weights.l1[0].shape, weights.l2_t[0].shape, dw_dtype)
@@ -614,6 +634,152 @@ def _mega_moe_backward(ctx, grad_y: torch.Tensor, _grad_stash_tag: torch.Tensor 
 mega_moe_forward_op.register_autograd(_mega_moe_backward, setup_context=_mega_moe_setup_context)
 
 
+def mxfp8_weights_from_operands(
+    l1: torch.Tensor | None = None,
+    l1_sf: torch.Tensor | None = None,
+    l2: torch.Tensor | None = None,
+    l2_sf: torch.Tensor | None = None,
+    l1_t: torch.Tensor | None = None,
+    l1_t_sf: torch.Tensor | None = None,
+    l2_t: torch.Tensor | None = None,
+    l2_t_sf: torch.Tensor | None = None,
+) -> MegaMoeMXFP8ExpertWeights:
+    """`MegaMoeMXFP8ExpertWeights` from all-gathered operands (`MegaMoeMXFP8Weight`), whose MN-major scales arrive as
+    their contiguous ``[E, K / 128, MN]`` storage."""
+
+    def pair(data, sf):
+        return None if data is None else (data, sf.transpose(1, 2))
+
+    return MegaMoeMXFP8ExpertWeights(
+        l1=pair(l1, l1_sf), l2=pair(l2, l2_sf), l1_t=pair(l1_t, l1_t_sf), l2_t=pair(l2_t, l2_t_sf)
+    )
+
+
+@torch.library.custom_op("prime_rl::mega_moe_mxfp8_prequant_forward", mutates_args=())
+def _mega_moe_mxfp8_prequant_forward(
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    l1: torch.Tensor,
+    l1_sf: torch.Tensor,
+    l2: torch.Tensor,
+    l2_sf: torch.Tensor,
+    buffer_key: int,
+    activation_clamp: float | None = None,
+) -> torch.Tensor:
+    _, buffers, num_sms, _ = _BUFFER_REGISTRY[buffer_key]
+    weights = mxfp8_weights_from_operands(l1=l1, l1_sf=l1_sf, l2=l2, l2_sf=l2_sf)
+    with _deep_gemm_num_sms(num_sms):
+        y = _forward_mxfp8(
+            x.to(torch.bfloat16).contiguous(), topk_idx, topk_weights, weights, buffers.forward, activation_clamp
+        )
+    return y.to(x.dtype)
+
+
+@_mega_moe_mxfp8_prequant_forward.register_fake
+def _(x, topk_idx, topk_weights, l1, l1_sf, l2, l2_sf, buffer_key, activation_clamp=None):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("prime_rl::mega_moe_mxfp8_prequant_backward", mutates_args=())
+def _mega_moe_mxfp8_prequant_backward(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    l1: torch.Tensor,
+    l1_sf: torch.Tensor,
+    l1_t: torch.Tensor,
+    l1_t_sf: torch.Tensor,
+    l2_t: torch.Tensor,
+    l2_t_sf: torch.Tensor,
+    weight_dtype: torch.dtype,
+    buffer_key: int,
+    activation_clamp: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _, buffers, num_sms, _ = _BUFFER_REGISTRY[buffer_key]
+    weights = mxfp8_weights_from_operands(l1=l1, l1_sf=l1_sf, l1_t=l1_t, l1_t_sf=l1_t_sf, l2_t=l2_t, l2_t_sf=l2_t_sf)
+    with _deep_gemm_num_sms(num_sms):
+        dx, dw1, dw2, dtopk = _backward_mxfp8(
+            dy.to(torch.bfloat16).contiguous(),
+            x.to(torch.bfloat16).contiguous(),
+            topk_idx,
+            topk_weights,
+            weights,
+            buffers.backward,
+            weight_dtype if weight_dtype in (torch.bfloat16, torch.float32) else torch.float32,
+            activation_clamp,
+        )
+    return dx.to(x.dtype), dw1.to(weight_dtype), dw2.to(weight_dtype), dtopk
+
+
+@_mega_moe_mxfp8_prequant_backward.register_fake
+def _(
+    dy,
+    x,
+    topk_idx,
+    topk_weights,
+    l1,
+    l1_sf,
+    l1_t,
+    l1_t_sf,
+    l2_t,
+    l2_t_sf,
+    weight_dtype,
+    buffer_key,
+    activation_clamp=None,
+):
+    num_experts, hidden, inter = l2_t.shape
+    return (
+        torch.empty_like(x),
+        l1.new_empty(l1.shape, dtype=weight_dtype),
+        l2_t.new_empty((num_experts, hidden, inter), dtype=weight_dtype),
+        torch.empty_like(topk_weights, dtype=torch.float32),
+    )
+
+
+class _MegaMoEMXFP8Prequant(torch.autograd.Function):
+    """MXFP8 Mega MoE on all-gathered expert weights (`MegaMoeMXFP8Weight`): the forward reads their row casts (l1,
+    l2), the backward the row cast of gate/up and the column casts (l1, l1_t, l2_t)."""
+
+    @staticmethod
+    def forward(ctx, x, topk_idx, topk_weights, gate_up, down, buffer_key: int, activation_clamp: float | None):
+        ctx.save_for_backward(x, topk_idx, topk_weights)
+        ctx.gate_up, ctx.down, ctx.buffer_key, ctx.activation_clamp = gate_up, down, buffer_key, activation_clamp
+        return _mega_moe_mxfp8_prequant_forward(
+            x,
+            topk_idx,
+            topk_weights,
+            gate_up._row_data,
+            gate_up._row_scale,
+            down._row_data,
+            down._row_scale,
+            buffer_key,
+            activation_clamp,
+        )
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, topk_idx, topk_weights = ctx.saved_tensors
+        gate_up, down = ctx.gate_up, ctx.down
+        dx, dw1, dw2, dtopk = _mega_moe_mxfp8_prequant_backward(
+            dy,
+            x,
+            topk_idx,
+            topk_weights,
+            gate_up._row_data,
+            gate_up._row_scale,
+            gate_up._column_data,
+            gate_up._column_scale,
+            down._column_data,
+            down._column_scale,
+            gate_up.dtype,
+            ctx.buffer_key,
+            ctx.activation_clamp,
+        )
+        return dx, None, dtopk, dw1, dw2, None, None
+
+
 def _activation_clamp(activation: type[Activation] | Activation) -> float | None:
     if activation is Silu or isinstance(activation, Silu):
         return None
@@ -702,6 +868,16 @@ class MegaMoEExpertCompute:
             gate_up_proj = to_local(experts.gate_up_proj)
         else:
             gate_up_proj = torch.cat([to_local(experts.gate_proj), to_local(experts.up_proj)], dim=1)
+        if isinstance(gate_up_proj, MegaMoeMXFP8Weight):
+            return _MegaMoEMXFP8Prequant.apply(
+                x,
+                selected_experts_indices.to(torch.int64),
+                top_scores.to(torch.float32),
+                gate_up_proj,
+                to_local(experts.down_proj),
+                self.buffer_key,
+                _activation_clamp(experts.activation),
+            )
         y, _ = torch.ops.prime_rl.mega_moe_forward(
             x,
             selected_experts_indices.to(torch.int64),

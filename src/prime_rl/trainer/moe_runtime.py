@@ -253,15 +253,27 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
         fp8_compute = (DeepGemmFP8ExpertCompute, GatheredFp8Compute)
+        shard_size = parallel_dims.get_mesh("dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp").size()
         if isinstance(compute, fp8_compute) and config.moe.compute.fp8_all_gather:
             from prime_rl.trainer.models.layers.fp8_expert_weights import all_gather_expert_weights_in_fp8
 
-            shard_mesh = "dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp"
             all_gather_expert_weights_in_fp8(
-                moe.experts,
-                parallel_dims.get_mesh(shard_mesh).size(),
-                interleave_gate_up=isinstance(compute, GatheredFp8Compute),
+                moe.experts, shard_size, interleave_gate_up=isinstance(compute, GatheredFp8Compute)
             )
+        elif is_mega_moe and dispatch.fp8_all_gather:
+            from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_mega_moe_weights_in_mxfp8
+
+            all_gather_mega_moe_weights_in_mxfp8(moe.experts, shard_size)
+        elif isinstance(compute, MXFP8ExpertCompute) and config.moe.compute.fp8_all_gather:
+            from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_expert_weights_in_mxfp8
+
+            all_gather_expert_weights_in_mxfp8(moe.experts, shard_size)
+        # The NVFP4 compute, whose module needs vLLM, on the layers model.moe.compute applies to
+        elif compute is selected_compute and isinstance(config.moe.compute, NVFP4MoEComputeConfig):
+            if config.moe.compute.nvfp4_all_gather:
+                from prime_rl.trainer.models.layers.nvfp4_weights import all_gather_expert_weights_in_nvfp4
+
+                all_gather_expert_weights_in_nvfp4(moe.experts, shard_size)
 
     get_logger().info(
         f"Configured {len(selected_moes)}/{len(moe_layers)} MoE layers with compute={type(selected_compute).__name__}, "

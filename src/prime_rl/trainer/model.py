@@ -70,7 +70,7 @@ from prime_rl.trainer.models.layers.fp8_linear import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
@@ -1085,25 +1085,32 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
 
 
 def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
-    is set. Call before ``fully_shard``."""
+    """Make FSDP all-gather the FP8 or MXFP8 linears' weights as their casts where
+    ``model.quantization.quantized_all_gather`` is set. Call before ``fully_shard``."""
     quant = config.quantization
-    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
+    if not (isinstance(quant, (FP8Config, MXFP8Config)) and quant.quantized_all_gather):
         return
+    if isinstance(quant, FP8Config):
+        linear_type, all_gather_in_cast, block = Float8BlockwiseLinear, all_gather_linear_weight_in_fp8, 128
+    else:
+        from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_linear_weight_in_mxfp8
+
+        linear_type, all_gather_in_cast, block = MXFP8Linear, all_gather_linear_weight_in_mxfp8, 32
     shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
     skipped = []
     for name, module in model.named_modules():
         # Fused projections leave their source linears in place with no weight
-        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+        if type(module) is not linear_type or module.weight is None:
             continue
         if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
             continue
-        if not all_gather_linear_weight_in_fp8(module, shard_size):
+        if not all_gather_in_cast(module, shard_size):
             skipped.append(name)
     if skipped:
         get_logger().warning(
-            f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "
-            f"{shard_size} FSDP ranks): {', '.join(skipped[:10])}{', ...' if len(skipped) > 10 else ''}"
+            f"{len(skipped)} {quant.type.upper()} linears keep the bf16 all-gather (their rows are not whole "
+            f"{block}-row blocks over {shard_size} FSDP ranks): {', '.join(skipped[:10])}"
+            f"{', ...' if len(skipped) > 10 else ''}"
         )
 
 
@@ -1190,6 +1197,10 @@ def setup_model(
 
     setup_fsdp(model, config, parallel_dims)
     state_dict_holds_masters(model, num_wrapped)
+    if num_wrapped:
+        from prime_rl.trainer.models.layers.mxfp8_weights import link_phased_masters
+
+        link_phased_masters(model)
 
     if loading_from_checkpoint_later:
         logger.warning(
