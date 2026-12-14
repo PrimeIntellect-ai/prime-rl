@@ -1,0 +1,37 @@
+# H100 80GB overlay for sft.toml: 8 trainer nodes at 128k, cp 8, ep 8, full offload, activation
+# offloading capped at 1 inflight layer, FP8 dense layers and routed experts, and chunked fused
+# lm_head (2048 tokens) with Sign-SGD (set in sft.toml). Matches H200's 8-node SFT floor while
+# sharding 4/32 experts per GPU evenly across 8 nodes to keep host RAM well under 1 TB/node.
+# Verified on 128k fake samples (balanced routing: 65.80 GiB peak allocated, 73.17 GiB reserved,
+# 6.02 GiB headroom, 13.0-13.9k tok/s, 203-218 per GPU, 6.08-6.50% MFU).
+#
+#   uv run sft @ recipes/glm-5.3/sft.toml @ recipes/glm-5.3/gpu/sft/h100.toml @ recipes/data/sft/math.toml
+
+dist_timeout_seconds = 1800
+
+[model]
+cp = 8
+ep = 8
+offload = "full"
+fused_lm_head_token_chunk_size = 2048
+
+[model.ac_offloading]
+max_inflight_activations = 1
+
+# Blockwise FP8 on dense linears and routed experts; keep attention projections that FP8 kernels
+# cannot tile in BF16 (matching gpu/rl/h200_10nodes.toml).
+[model.quantization]
+type = "fp8"
+extra_ignore_patterns = ['q_a_proj', 'indexer\.wk$']
+
+[model.moe.compute]
+type = "deepgemm_fp8"
+
+[data]
+# One packed row per data-parallel rank per step (8 ranks at cp 8).
+batch_size = 8
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 8
