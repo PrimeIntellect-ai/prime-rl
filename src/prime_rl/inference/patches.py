@@ -134,7 +134,13 @@ def monkey_patch_nixl_rehandshake_on_remote_disconnect():
     original_cleanup_engine = cls._cleanup_remote_engine
 
     def _log_failure(
-        self, *, failure_type: str, req_id: str | None = None, error: BaseException | None = None, **kwargs
+        self,
+        failure_type: str,
+        req_id: str | None = None,
+        msg: str = "",
+        error: BaseException | None = None,
+        meta=None,
+        **kwargs,
     ):
         if (
             self._TRANSFER_MODE == "pull"
@@ -142,13 +148,15 @@ def monkey_patch_nixl_rehandshake_on_remote_disconnect():
             and _is_nixl_remote_disconnect(error)
         ):
             engine_id = kwargs.get("dst_engine_id")
-            if engine_id is None and req_id is not None:
-                meta = self._recving_metadata.get(req_id)
-                if meta is not None and meta.remote is not None:
-                    engine_id = meta.remote.engine_id
+            if engine_id is None:
+                req_meta = (
+                    meta if meta is not None else (self._recving_metadata.get(req_id) if req_id is not None else None)
+                )
+                if req_meta is not None and req_meta.remote is not None:
+                    engine_id = req_meta.remote.engine_id
             if engine_id is not None:
                 self.__dict__.setdefault("_disconnected_remote_engines", set()).add(engine_id)
-        return original_log_failure(self, failure_type=failure_type, req_id=req_id, error=error, **kwargs)
+        return original_log_failure(self, failure_type, req_id, msg=msg, error=error, meta=meta, **kwargs)
 
     def _cleanup_remote_engines(self) -> None:
         if self._TRANSFER_MODE != "pull":

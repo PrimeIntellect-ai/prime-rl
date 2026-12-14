@@ -406,6 +406,7 @@ def _disconnect_worker(agents: dict[str, dict[int, str]]):
 
     removed: list[str] = []
     worker = object.__new__(NixlBaseConnectorWorker)
+    worker.engine_id = "decode-0"
     worker._TRANSFER_MODE = "pull"
     worker._handshake_lock = threading.RLock()
     worker._handshake_futures = {}
@@ -415,7 +416,16 @@ def _disconnect_worker(agents: dict[str, dict[int, str]]):
     worker._invalid_remote_engines = set()
     worker._invalid_engine_backoff = {}
     worker._recving_metadata = {
-        "req-1": SimpleNamespace(remote=SimpleNamespace(engine_id="prefill-0")),
+        "req-1": SimpleNamespace(
+            local_block_ids=[[1]],
+            remote=SimpleNamespace(
+                engine_id="prefill-0",
+                request_id="remote-1",
+                host="10.0.0.1",
+                port=5600,
+                block_ids=[[1]],
+            ),
+        ),
     }
     worker._recving_transfers = {}
     worker.dst_xfer_side_handles = {}
