@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from typing import Any
 
 COUNTER_INTERVAL = 0.25
@@ -13,24 +14,26 @@ class Progress:
         self._waiters: dict[asyncio.Event, asyncio.AbstractEventLoop] = {}
         self._latest: dict[str, Any] = {"phase": "starting"}
 
-    async def next_snapshot(self, previous: dict | None, *, deadline: float) -> dict:
-        """Return the current snapshot on first read, change, or timeout."""
+    async def snapshots(self) -> AsyncIterator[dict]:
+        """Yield the current snapshot, then the latest one after each change."""
+        loop = asyncio.get_running_loop()
         changed = asyncio.Event()
-        with self._lock:
-            if self._latest is not previous:
-                return self._latest
-            self._waiters[changed] = asyncio.get_running_loop()
-
-        try:
-            async with asyncio.timeout_at(deadline):
-                await changed.wait()
-        except TimeoutError:
-            pass
-        finally:
+        previous = None
+        while True:
             with self._lock:
-                self._waiters.pop(changed, None)
                 latest = self._latest
-        return latest
+                if latest is previous:
+                    self._waiters[changed] = loop
+            if latest is not previous:
+                previous = latest
+                yield latest
+                continue
+            try:
+                await changed.wait()
+            finally:
+                with self._lock:
+                    self._waiters.pop(changed, None)
+                changed.clear()
 
     def report(
         self,

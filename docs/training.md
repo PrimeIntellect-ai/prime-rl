@@ -708,11 +708,11 @@ if the latest upload failed.
 
 ### Live progress
 
-`GET /v1/progress` streams newline-delimited JSON from each control server.
+`GET /v1/progress` streams server-sent events named `progress` with JSON snapshots from each control server.
 Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
 Within a phase, the orchestrator samples batch and evaluation counts at most every 250 ms.
 Transfer counters update as files and ranges finish. Slow readers receive the latest snapshot.
-Blank lines keep idle connections open. Reconnecting returns the current snapshot.
+FastAPI sends keepalive comments on idle connections. Reconnecting returns the current snapshot.
 
 ```bash
 curl -NfsS localhost:8040/v1/progress -H "$AUTH"  # trainer and checkpoint transfer

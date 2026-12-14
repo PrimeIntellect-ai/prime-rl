@@ -2,13 +2,11 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-import msgspec
 from fastapi import FastAPI, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
-from prime_rl.control.progress import Progress
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -24,8 +22,6 @@ from prime_rl.control.types import (
 )
 from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
-
-PROGRESS_HEARTBEAT_SECONDS = 5
 
 
 def create_app(
@@ -99,23 +95,12 @@ def create_app(
             ]
         )
 
-    @app.get("/v1/progress")
-    async def progress() -> StreamingResponse:
-        return StreamingResponse(_progress_frames(controller.progress), media_type="application/x-ndjson")
+    @app.get("/v1/progress", response_class=EventSourceResponse)
+    async def progress() -> AsyncIterator[ServerSentEvent]:
+        async for snapshot in controller.progress.snapshots():
+            yield ServerSentEvent(event="progress", data=snapshot)
 
     return app
-
-
-async def _progress_frames(progress: Progress) -> AsyncIterator[bytes]:
-    loop = asyncio.get_running_loop()
-    previous = None
-    while True:
-        sample = await progress.next_snapshot(previous, deadline=loop.time() + PROGRESS_HEARTBEAT_SECONDS)
-        if sample == previous:
-            yield b"\n"
-        else:
-            yield msgspec.json.encode(sample) + b"\n"
-        previous = sample
 
 
 def _remote_checkpoint_status(

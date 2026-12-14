@@ -1,5 +1,4 @@
 import asyncio
-import json
 from contextlib import aclosing
 from types import SimpleNamespace
 
@@ -8,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
-from prime_rl.control.app import _progress_frames, create_app
+from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import require_admin_token
 from prime_rl.utils.admin_token import admin_token_digest
@@ -306,8 +305,8 @@ def test_progress_replays_latest_batch_and_eval_counts(run):
     )
 
     async def read_first():
-        async with aclosing(_progress_frames(progress)) as stream:
-            return json.loads(await anext(stream))
+        async with aclosing(progress.snapshots()) as stream:
+            return await anext(stream)
 
     expected = {
         "phase": "collecting",
@@ -325,15 +324,14 @@ def test_transfer_and_training_updates_share_one_snapshot(run):
     transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
 
     async def read_frames():
-        async with aclosing(_progress_frames(progress)) as stream:
+        async with aclosing(progress.snapshots()) as stream:
             progress.report_transfer(transfer)
             first = await anext(stream)
-            assert first.endswith(b"\n")
-            assert json.loads(first)["transfer"] == transfer
+            assert first["transfer"] == transfer
             progress.report("training", step=11)
-            assert json.loads(await anext(stream)) == {"phase": "training", "step": 11, "transfer": transfer}
+            assert await anext(stream) == {"phase": "training", "step": 11, "transfer": transfer}
             progress.report_transfer(None)
-            assert json.loads(await anext(stream)) == {"phase": "training", "step": 11}
+            assert await anext(stream) == {"phase": "training", "step": 11}
 
     asyncio.run(read_frames())
 
@@ -342,7 +340,7 @@ def test_progress_wakes_subscribers_across_threads(run):
     progress = run.controller.progress
 
     async def read_frames():
-        async with aclosing(_progress_frames(progress)) as first, aclosing(_progress_frames(progress)) as second:
+        async with aclosing(progress.snapshots()) as first, aclosing(progress.snapshots()) as second:
             await anext(first)
             await anext(second)
             async with asyncio.timeout(1):
@@ -350,27 +348,27 @@ def test_progress_wakes_subscribers_across_threads(run):
                 await asyncio.to_thread(progress.report, "training", step=2)
                 return await pending
 
-    assert [json.loads(frame) for frame in asyncio.run(read_frames())] == [{"phase": "training", "step": 2}] * 2
+    assert asyncio.run(read_frames()) == [{"phase": "training", "step": 2}] * 2
 
 
 def test_slow_progress_reader_gets_latest_step(run):
     progress = run.controller.progress
 
     async def read_frames():
-        async with aclosing(_progress_frames(progress)) as stream:
+        async with aclosing(progress.snapshots()) as stream:
             await anext(stream)
             for step in range(100):
                 progress.report("training", step=step)
             return await anext(stream)
 
-    assert json.loads(asyncio.run(read_frames())) == {"phase": "training", "step": 99}
+    assert asyncio.run(read_frames()) == {"phase": "training", "step": 99}
 
 
 def test_disconnect_removes_progress_waiter(run):
     progress = run.controller.progress
 
     async def disconnect():
-        async with aclosing(_progress_frames(progress)) as stream:
+        async with aclosing(progress.snapshots()) as stream:
             await anext(stream)
             pending = asyncio.create_task(anext(stream))
             asyncio.get_running_loop().call_soon(pending.cancel)
