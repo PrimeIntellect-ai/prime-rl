@@ -1,8 +1,8 @@
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import msgspec
 from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import StreamingResponse
 from obstore.store import ObjectStore
@@ -120,7 +120,7 @@ async def _progress_frames(progress: Progress, ckpt_dir: Path | None = None) -> 
         if sample == previous:
             yield b"\n"
             continue
-        yield json.dumps(sample, separators=(",", ":")).encode() + b"\n"
+        yield msgspec.json.encode(sample) + b"\n"
         previous = sample
 
 

@@ -359,6 +359,7 @@ def test_progress_clears_finished_transfer(run, monkeypatch, tmp_path):
             return [await anext(stream) for _ in range(3)]
 
     first, keepalive, finished = asyncio.run(read_frames())
+    assert first.endswith(b"\n")
     assert json.loads(first) == {"phase": "training", "step": 11, "transfer": transfer}
     assert keepalive == b"\n"
     assert json.loads(finished) == {"phase": "training", "step": 11}
