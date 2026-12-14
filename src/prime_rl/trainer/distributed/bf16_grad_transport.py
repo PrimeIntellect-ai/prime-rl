@@ -4,6 +4,10 @@ FSDP casts each rank's BF16 gradient to FP32 (exact) and reduce-scatters it with
 to rank. Sending each rank's BF16 chunks straight to the rank that owns them (an all-to-all) and summing there in FP32 adds
 the same values in the same precision at half the bytes; only the summation order differs. For a group with one rank per
 node, the all-to-all moves the same chunks across the network as NCCL's reduce-scatter.
+
+It relies on two FSDP2 behaviors, which the bitwise FSDP test checks: FSDP divides FP32 gradients through the reduce op,
+never before it, so the reduce-scatter input holds BF16 values; and it does not read that input after the reduce-scatter,
+which overwrites it.
 """
 
 import torch
@@ -25,7 +29,7 @@ def _scaled_sum_kernel(chunks, out, numel, scale, first, WORLD: tl.constexpr, SC
     total = tl.zeros((BLOCK,), tl.float32)
     for step in tl.static_range(WORLD):
         rank = (first + step) % WORLD
-        chunk = tl.load(chunks + rank * numel + offsets, mask=mask).to(tl.float32)
+        chunk = tl.load(chunks + rank.to(tl.int64) * numel + offsets, mask=mask).to(tl.float32)
         if SCALE:
             total = tl.fma(chunk, scale, total)
         else:
@@ -66,6 +70,9 @@ class BF16TransportReduceScatter(DefaultReduceScatter):
     BF16 chunks, then an FP32 sum on each rank of the chunks it owns."""
 
     def __call__(self, output_tensor, input_tensor, group, op, async_op=False):
+        # NCCL's all-to-all loses most of its speed unless the BF16 chunks start 16-byte aligned
+        if output_tensor.numel() % 8:
+            return super().__call__(output_tensor, input_tensor, group, op, async_op)
         if async_op:
             raise NotImplementedError("BF16 gradient transport runs synchronously on the reduce-scatter stream")
         world_size = group.size()

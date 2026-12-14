@@ -31,7 +31,7 @@ def init_worker(rank: int, world_size: int, init_file: str) -> None:
 
 def _reduce_scatter_worker(rank: int, world_size: int, init_file: str) -> None:
     init_worker(rank, world_size, init_file)
-    numel = world_size * 3_000_001
+    numel = world_size * 3_000_008  # 8-element aligned chunks, not a multiple of the sum kernel's block
     generator = torch.Generator(device="cuda").manual_seed(rank)
     grads = torch.randn(numel, device="cuda", generator=generator).mul_(1e-6).bfloat16().float()
     for op in [ReduceOp.SUM, ReduceOp.AVG, ReduceOp.PREMUL_SUM(1 / 192)]:

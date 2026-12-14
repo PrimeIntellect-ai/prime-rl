@@ -243,7 +243,7 @@ class TrainerModelConfig(BaseModelConfig):
     """dtype for gradient/parameter reductions."""
 
     bf16_grad_transport: bool = False
-    """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"``."""
+    """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"`` and a reduce-scatter every micro step: gradients that FSDP accumulates without syncing (``set_requires_gradient_sync(False)``) are FP32 sums, which the BF16 cast would round."""
 
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
