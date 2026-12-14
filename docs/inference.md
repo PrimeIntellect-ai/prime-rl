@@ -174,7 +174,7 @@ This will run 3 inference islands, each running on 6 nodes. The total inference 
 
 Every deployment fronts its vLLM engines with one global router, `prl-router`. It listens on `inference.server.port` and is the only URL that clients and the orchestrator connect to. Nothing else needs the engine addresses.
 
-`prl-router` is a small Rust binary in `packages/prl-router`. Build it with `cargo build --release --manifest-path packages/prl-router/Cargo.toml`. The Docker image ships it as `/usr/local/bin/prl-router`. `uv run router` runs the binary from `$PRL_ROUTER_BIN`, else `prl-router` on the `PATH`, else `packages/prl-router/target/release/prl-router`.
+`prl-router` is a small Rust binary in `packages/prl-router`. `uv sync` installs it from a prebuilt wheel into the environment. `uv run router` runs the binary from `$PRL_ROUTER_BIN`, else the environment's `prl-router`, else `prl-router` on the `PATH`.
 
 ```toml
 [inference.router]      # or [router] for the standalone inference entrypoint
@@ -203,7 +203,7 @@ Under a [disaggregated](#pd-disaggregation) deployment, the router runs each `/v
 1. The router sends the request to a prefill engine, capped at one output token, not streamed, and with NIXL `kv_transfer_params` that keep the KV for a remote decode.
 2. The router sends the original request to a decode engine, with the `kv_transfer_params` that prefill returned. The decode engine pulls the KV over NIXL and streams the response back.
 
-Both stages stick to the session on their own pool. KV moves one way, from prefill to decode. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. The router does not support bidirectional KV transfer (`deployment.bidirectional_kv_transfer`) or router replay under P/D yet: config validation rejects both for disaggregated deployments.
+Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns what decode does not compute, and the router adds it to decode's response: `prompt_logprobs`, and the prompt's routed experts (see [router replay](#router-replay)). With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
 
 ### Admin fan-out
 
@@ -360,6 +360,51 @@ For KV cache transfer, we utilize the NIXL connector. This is the default and on
 
 Each single-GPU engine (DP + EP, `tensor_parallel_size = 1`) sends its NIXL traffic through the RDMA port nearest its GPU in the PCIe tree, on one rail (`UCX_NET_DEVICES`, `UCX_MAX_RMA_RAILS=1`). Spreading GPUDirect RDMA over every NIC routes part of it across CPU sockets, and under sustained transfer load that has stalled GPUs (Xid 119 followed by Xid 154). Set `inference.deployment.nixl_nic_affinity = false` to use every port again.
 
+#### Bidirectional KV transfer
+
+In multi-turn rollouts each turn's prompt is the previous turn's prompt and completion plus new messages. With one-way transfer, prefill recomputes all of it (minus its prefix-cache hits), although decode still holds the KV. Bidirectional transfer (vLLM's `bidirectional_kv_xfer`) reads it back instead:
+
+1. Decode keeps a finished turn's KV blocks for `decode_blocks_ttl_s` and returns their handle with the response.
+2. The router stores the handle per session (`x-session-id`) and sends it with the session's next turn to prefill, which reads those blocks from decode over NIXL and computes only the new tokens.
+3. Prefill sends the full prompt KV to decode as usual. Decode serves the old part from its own prefix cache, since sessions stay on their decode instance.
+
+```toml
+[inference.deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
+# router_ttl_s = 450        # how long the router keeps the handle; must be shorter, defaults to TTL - 30 s
+```
+
+A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Handles need token-in requests (`/inference/v1/generate`) of a session (`x-session-id`): the router checks that the next prompt starts with exactly the tokens a handle covers, under the same model and cache salt. Multimodal turns never use a handle. HiSparse decode instances are not supported.
+
+##### Spilling idle turns to a store
+
+Decode pins a finished turn's blocks for the whole `decode_blocks_ttl_s`, so sessions that pause between turns fill decode's KV cache with KV nobody is using, and a turn that returns after the lease (or within the router's 30 s margin before it) is recomputed in full. `spill_to_store` removes that trade-off:
+
+1. Shortly before a lease ends unread, decode writes the turn's blocks to a Mooncake store from a background thread, then lets the lease expire.
+2. The router keeps the handle for `fetchable_for_s`. When such a turn comes back, prefill finds the handle expired and fetches the blocks it lacks from the store, in place of the read from decode.
+3. If the store no longer has them, the load fails and the turn is recomputed (`kv_load_failure_policy`, which bidirectional transfer sets to `recompute` by default), as for a declined read.
+
+```toml
+[inference.deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 20          # short: active sessions return within seconds
+
+[inference.deployment.bidirectional_kv_transfer.spill_to_store]
+# start_before_expiry_s = 10      # when the put starts; must leave it time to finish 5 s before the lease ends
+# fetch_wait_s = 6                # how long a fetch waits for a put still in flight
+# fetchable_for_s = 3600          # how long the router keeps the handle
+
+# The store itself. Both roles need it; vLLM's own store lookups, loads and saves stay off.
+[inference.kv_cache_offload]
+type = "mooncake"
+
+[inference.kv_cache_offload.cpu]
+num_bytes = 600_000_000_000       # per node
+```
+
+Full blocks of the main KV group are stored under their content hash, so a session's unchanged prefix is written once and each later spill adds only its new blocks. Nothing runs on the engines' stepping threads.
+
+> **Size the store for every session that can be idle at once.** It ends up holding about one copy of each live session's context, at roughly the bytes per token the KV takes on the GPU (measured: ~1.5 TB for 2,000 sessions of 113k-250k tokens). The store evicts least recently used objects when it is full, and a turn whose objects were evicted is recomputed in full. A store smaller than the idle working set is therefore not a slower version of this feature but a failure mode: with a third of the needed capacity, throughput fell from ~37k to ~2k output tokens/s, the same collapse as a short lease with no store at all. Watch the engines' `KV spill: fetch miss` log lines: they should be rare.
+
 For configuring various knobs with environment variables, we enable you to configure prefill and decode environment variables separately. This is useful if you want to configure different environment variables for the prefill and decode stages.
 
 ```toml
@@ -391,7 +436,7 @@ On the CLI the same keys are available as `--inference.vllm.max-num-seqs 256` (o
 
 Router replay works by capturing the expert routing decisions into a buffer. This buffer then gets sent to the trainer, which can use it instead of re-computing the routing. This lowers the trainer↔inference mismatch by an order of magnitude, resulting in more stable training.
 
-To enable router replay, you can set `inference.vllm.enable_return_routed_experts = true`. Router replay does not work under disaggregated P/D yet: the router does not merge the routed experts of prefill and decode, so config validation rejects it.
+To enable router replay, you can set `inference.vllm.enable_return_routed_experts = true`. Under disaggregated P/D, the prefill instance returns the prompt routing up to the last token it forwards. The router asks the decode instance for routing from that position on (`routed_experts_prompt_start`), so the decode instance uses the transferred KV instead of recomputing the prompt. The router then joins the two parts. Routed experts under P/D need non-streaming requests.
 
 ```toml
 [trainer]

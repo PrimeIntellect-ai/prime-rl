@@ -4,6 +4,7 @@
 //! engine (`/admin/<path>`), so nothing else needs the engines' addresses.
 
 mod body;
+mod handles;
 mod pd;
 mod policy;
 
@@ -29,6 +30,7 @@ use serde_json::value::RawValue;
 use tokio::net::TcpListener;
 
 use body::{ReqBody, RespBody};
+use handles::Handles;
 use policy::{Lease, Pool};
 
 #[global_allocator]
@@ -78,6 +80,13 @@ struct Args {
     /// Serving threads (0 = one per core). One thread serves tens of thousands of requests per second.
     #[arg(long, default_value_t = 4)]
     threads: usize,
+    /// Bidirectional KV transfer: how long to keep a session's decode KV handle for its next
+    /// prefill. Must be shorter than decode's `decoder_kv_blocks_ttl`. Unset disables it.
+    #[arg(long)]
+    pd_bidirectional_ttl_secs: Option<u64>,
+    /// Bidirectional KV transfer: the most sessions with a live handle.
+    #[arg(long, default_value_t = 100_000)]
+    pd_bidirectional_max_sessions: usize,
 }
 
 /// One engine process, as admin requests address it.
@@ -87,6 +96,13 @@ struct Engine {
     role: &'static str,
 }
 
+/// A session turn that can use and keep a decode KV handle.
+struct BidirectionalTurn {
+    session: String,
+    request_key: u64,
+    prompt: Vec<i64>,
+}
+
 struct Router {
     client: Client<HttpConnector, ReqBody>,
     /// The colocated pool, or the prefill and decode pools.
@@ -94,6 +110,8 @@ struct Router {
     disaggregated: bool,
     engines: Vec<Engine>,
     pd_turn_retries: u32,
+    /// Decode KV handles per session, with bidirectional KV transfer.
+    handles: Option<Arc<Handles>>,
     /// Index of the runtime thread this router serves on: keeps request ids unique across threads.
     thread: usize,
     next_request_id: AtomicU64,
@@ -184,6 +202,15 @@ impl Router {
             disaggregated,
             engines,
             pd_turn_retries: args.pd_turn_retries,
+            handles: args
+                .pd_bidirectional_ttl_secs
+                .filter(|_| disaggregated)
+                .map(|ttl| {
+                    Arc::new(Handles::new(
+                        Duration::from_secs(ttl),
+                        args.pd_bidirectional_max_sessions,
+                    ))
+                }),
             thread: 0,
             next_request_id: AtomicU64::new(0),
         })
@@ -197,6 +224,7 @@ impl Router {
             disaggregated: self.disaggregated,
             engines: self.engines.clone(),
             pd_turn_retries: self.pd_turn_retries,
+            handles: self.handles.clone(),
             thread,
             next_request_id: AtomicU64::new(0),
         }
@@ -279,7 +307,10 @@ impl Router {
     }
 
     /// A disaggregated turn: prefill on a prefill worker, then decode on a decode
-    /// worker with the KV handle prefill returned. Both stick to the session.
+    /// worker with the KV handle prefill returned. Both stick to the session. With
+    /// bidirectional KV transfer, prefill first reads the session's previous turn
+    /// from decode; a retried attempt never does, since decode frees those blocks
+    /// after one read.
     async fn pd_turn(&self, req: Request<Incoming>) -> Resp {
         let (mut parts, body) = req.into_parts();
         let body = match body.collect().await {
@@ -300,15 +331,8 @@ impl Router {
                 )
             }
         };
-        let prefill_body = match pd::prefill_body(&fields, parts.uri.path()) {
-            Ok(body) => Bytes::from(body),
-            Err(e) => {
-                return text(
-                    StatusCode::BAD_REQUEST,
-                    format!("building the prefill request: {e}"),
-                )
-            }
-        };
+        let path = parts.uri.path().to_owned();
+        let streaming = fields.get("stream").is_some_and(|v| v.get() == "true");
         parts.headers.remove(CONTENT_LENGTH);
         let request_id = format!(
             "prl-{}-{:x}",
@@ -320,15 +344,30 @@ impl Router {
             HeaderValue::from_str(&request_id).unwrap(),
         );
         let session = session_id(&parts.headers).map(str::to_owned);
+        let turn = self.bidirectional_turn(&path, session.as_deref(), &fields);
+        let mut decode_handle = turn.as_ref().and_then(|turn| {
+            let handles = self.handles.as_ref()?;
+            handles.take(&turn.session, turn.request_key, &turn.prompt)
+        });
         let (prefill_pool, decode_pool) = (&self.pools[0], &self.pools[1]);
 
         let mut attempt = 0;
         loop {
+            let prefill_body = match pd::prefill_body(&fields, &path, decode_handle.take().as_ref())
+            {
+                Ok(body) => Bytes::from(body),
+                Err(e) => {
+                    return text(
+                        StatusCode::BAD_REQUEST,
+                        format!("building the prefill request: {e}"),
+                    )
+                }
+            };
             let prefill_lease = prefill_pool.acquire(session.as_deref());
             let prefill = match self.upstream_request(
                 &prefill_lease,
                 parts.clone(),
-                ReqBody::Full(Full::new(prefill_body.clone())),
+                ReqBody::Full(Full::new(prefill_body)),
             ) {
                 Ok(request) => request,
                 Err(response) => return response,
@@ -377,25 +416,40 @@ impl Router {
                 *response.headers_mut() = headers;
                 return response;
             }
-            let kv_transfer_params =
-                match serde_json::from_slice::<pd::PrefillResponse>(&prefill_response) {
-                    Ok(response) => response.kv_transfer_params,
-                    Err(e) => {
-                        return text(
-                            StatusCode::BAD_GATEWAY,
-                            format!("prefill response is not JSON: {e}"),
-                        )
-                    }
-                };
-            let decode_body = match pd::decode_body(&fields, kv_transfer_params) {
-                Ok(body) => body,
+            let prefill = match serde_json::from_slice::<pd::PrefillResponse>(&prefill_response) {
+                Ok(response) => response,
                 Err(e) => {
                     return text(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("building the decode request: {e}"),
+                        StatusCode::BAD_GATEWAY,
+                        format!("prefill response is not JSON: {e}"),
                     )
                 }
             };
+            let routed_experts_start = match pd::routed_experts_end(&prefill) {
+                Ok(start) => start,
+                Err(e) => {
+                    return text(
+                        StatusCode::BAD_GATEWAY,
+                        format!("prefill routed_experts: {e}"),
+                    )
+                }
+            };
+            if routed_experts_start.is_some() && streaming {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    "routed experts under P/D need a non-streaming request: the router joins prefill's and decode's rows",
+                );
+            }
+            let decode_body =
+                match pd::decode_body(&fields, prefill.kv_transfer_params, routed_experts_start) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        return text(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("building the decode request: {e}"),
+                        )
+                    }
+                };
             let decode_lease = decode_pool.acquire(session.as_deref());
             let decode = match self.upstream_request(
                 &decode_lease,
@@ -405,24 +459,15 @@ impl Router {
                 Ok(request) => request,
                 Err(response) => return response,
             };
-            match self.client.request(decode).await {
-                Ok(response) => {
-                    let (mut parts, body) = response.into_parts();
-                    strip_hop_headers(&mut parts.headers);
-                    return Response::from_parts(
-                        parts,
-                        RespBody::Upstream {
-                            body,
-                            _lease: Some(decode_lease),
-                        },
-                    );
-                }
+            let response = match self.client.request(decode).await {
+                Ok(response) => response,
                 Err(e) if attempt < self.pd_turn_retries => {
                     eprintln!(
                         "decode {} failed, retrying the turn: {e}",
                         decode_lease.worker().base
                     );
                     attempt += 1;
+                    continue;
                 }
                 Err(e) => {
                     return text(
@@ -430,7 +475,128 @@ impl Router {
                         format!("decode {}: {e}", decode_lease.worker().base),
                     )
                 }
+            };
+            let (mut response_parts, body) = response.into_parts();
+            strip_hop_headers(&mut response_parts.headers);
+            let capture = turn.as_ref().filter(|_| !streaming);
+            if streaming
+                || !response_parts.status.is_success()
+                || !(prefill.needs_merge() || capture.is_some())
+            {
+                return Response::from_parts(
+                    response_parts,
+                    RespBody::Upstream {
+                        body,
+                        _lease: Some(decode_lease),
+                    },
+                );
             }
+            let body = match body.collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(e) => {
+                    return text(
+                        StatusCode::BAD_GATEWAY,
+                        format!("decode {}: {e}", decode_lease.worker().base),
+                    )
+                }
+            };
+            let mut decoded: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(value) => value,
+                Err(e) => {
+                    return text(
+                        StatusCode::BAD_GATEWAY,
+                        format!("decode response is not JSON: {e}"),
+                    )
+                }
+            };
+            if let Err(e) = pd::merge_response(&prefill, &mut decoded) {
+                return text(
+                    StatusCode::BAD_GATEWAY,
+                    format!("merging prefill into decode: {e}"),
+                );
+            }
+            if let (Some(turn), Some(handles)) = (capture, self.handles.as_ref()) {
+                self.keep_decode_handle(handles, turn, &decoded, &decode_lease.worker().base);
+            }
+            drop(decode_lease);
+            response_parts.headers.remove(CONTENT_LENGTH);
+            response_parts
+                .headers
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return Response::from_parts(
+                response_parts,
+                RespBody::full(serde_json::to_vec(&decoded).unwrap()),
+            );
+        }
+    }
+
+    /// The turn's part in bidirectional KV transfer: a token-in request of a
+    /// session. A multimodal turn drops the session's handle and keeps none, since
+    /// identical placeholder tokens can stand for different images.
+    fn bidirectional_turn(
+        &self,
+        path: &str,
+        session: Option<&str>,
+        fields: &pd::Fields,
+    ) -> Option<BidirectionalTurn> {
+        let handles = self.handles.as_ref()?;
+        let session = session?;
+        if path != pd::GENERATE_PATH {
+            return None;
+        }
+        let multimodal = ["features", "content_parts"].iter().any(|key| {
+            fields
+                .get(*key)
+                .is_some_and(|v| !matches!(v.get(), "null" | "[]" | "{}" | "\"\""))
+        });
+        let prompt: Option<Vec<i64>> = fields
+            .get("token_ids")
+            .and_then(|v| serde_json::from_str(v.get()).ok());
+        let (false, Some(prompt)) = (multimodal, prompt) else {
+            handles.remove(session);
+            return None;
+        };
+        Some(BidirectionalTurn {
+            session: session.to_owned(),
+            request_key: handles::request_key(
+                fields.get("model").map(|v| v.get()),
+                fields.get("cache_salt").map(|v| v.get()),
+            ),
+            prompt,
+        })
+    }
+
+    fn keep_decode_handle(
+        &self,
+        handles: &Handles,
+        turn: &BidirectionalTurn,
+        decoded: &serde_json::Value,
+        decode_url: &str,
+    ) {
+        let Some(params) = decoded.get("kv_transfer_params") else {
+            return;
+        };
+        let completion: Option<Vec<i64>> = match decoded.get("choices").and_then(|c| c.as_array()) {
+            Some(choices) if choices.len() == 1 => choices[0]
+                .get("token_ids")
+                .and_then(|ids| serde_json::from_value(ids.clone()).ok()),
+            _ => None,
+        };
+        let Some(completion) = completion else { return };
+        if !handles.put(
+            &turn.session,
+            turn.request_key,
+            params,
+            decode_url,
+            &turn.prompt,
+            &completion,
+        ) && handles.is_full()
+        {
+            eprintln!(
+                "bidirectional KV: {} sessions hold live handles; not keeping one for session {}",
+                handles.len(),
+                turn.session
+            );
         }
     }
 
@@ -638,6 +804,9 @@ impl Router {
         };
         for pool in &self.pools {
             pool.finish(session);
+        }
+        if let Some(handles) = &self.handles {
+            handles.remove(session);
         }
         text(StatusCode::OK, "")
     }

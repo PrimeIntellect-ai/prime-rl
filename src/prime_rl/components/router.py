@@ -7,20 +7,20 @@ from prime_rl.configs.components.router import RouterConfig
 from prime_rl.utils.config import cli
 
 ROUTER_BIN_VAR = "PRL_ROUTER_BIN"
-REPO_BUILD = Path(__file__).parents[3] / "packages" / "prl-router" / "target" / "release" / "prl-router"
 
 
 def router_binary() -> str:
-    """``$PRL_ROUTER_BIN``, else ``prl-router`` on the PATH, else the release build in this checkout."""
+    """``$PRL_ROUTER_BIN``, else the ``prl-router`` the environment's wheel installed, else ``prl-router`` on the PATH."""
     if binary := os.environ.get(ROUTER_BIN_VAR):
         return binary
+    installed = Path(sys.executable).parent / "prl-router"
+    if installed.is_file():
+        return str(installed)
     if binary := shutil.which("prl-router"):
         return binary
-    if REPO_BUILD.is_file():
-        return str(REPO_BUILD)
     raise FileNotFoundError(
-        "prl-router not found: build it with `cargo build --release --manifest-path packages/prl-router/Cargo.toml`, "
-        f"put it on the PATH, or point {ROUTER_BIN_VAR} at it."
+        f"prl-router not found: `uv sync` installs it on Linux, or point {ROUTER_BIN_VAR} at a build of "
+        "packages/prl-router."
     )
 
 
@@ -47,6 +47,8 @@ def router_command(config: RouterConfig) -> list[str]:
         "--threads",
         str(config.router.threads),
     ]
+    if config.pd_bidirectional_ttl_s is not None:
+        cmd += ["--pd-bidirectional-ttl-secs", str(config.pd_bidirectional_ttl_s)]
     if config.worker_urls:
         cmd += ["--worker-urls", *config.worker_urls]
     else:

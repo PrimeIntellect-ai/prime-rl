@@ -57,7 +57,7 @@ class ServingSection(EngineSection):
             EngineConfig, self, weight_broadcast={"type": weight_broadcast}, server=server, **wired
         )
 
-    def router_config(self, local: bool = True) -> RouterConfig:
+    def router_config(self, local: bool = True, **wired: Any) -> RouterConfig:
         """The router process's config. A ``local`` router fronts the one engine on its host. A router for
         engines on other nodes binds every interface, and its launcher passes the engine URLs on the command
         line once it knows the hosts."""
@@ -71,6 +71,7 @@ class ServingSection(EngineSection):
             intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
             if local
             else 1,
+            **wired,
         )
 
 
@@ -81,18 +82,20 @@ class InferenceSection(ServingSection):
     """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
 
     @model_validator(mode="after")
-    def validate_router_support(self):
-        """The prl-router hands prefill's KV to decode one way and does not stitch prefill's routed experts into
-        decode's response."""
-        if self.deployment.type != "disaggregated":
+    def validate_bidirectional_kv_transfer(self):
+        """Bidirectional transfer needs decode blocks in the regular paged layout (HiSparse keeps decode's sparse-MLA
+        KV in a host pool that prefill cannot read)."""
+        if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
             return self
-        if self.deployment.bidirectional_kv_transfer is not None:
-            raise ValueError("The prl-router does not support deployment.bidirectional_kv_transfer yet.")
-        if self.vllm.enable_return_routed_experts:
-            raise ValueError(
-                "The prl-router does not merge routed experts across prefill and decode yet: disable "
-                "inference.vllm.enable_return_routed_experts (trainer.enable_router_replay) for P/D deployments."
-            )
+        if self.hisparse is not None:
+            raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
+        if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
+            offloads = self.kv_cache_offload_by_role
+            if any(offloads[role] is None or offloads[role].type != "mooncake" for role in ("prefill", "decode")):
+                raise ValueError(
+                    "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
+                    "decode: it provides the store that expiring turns are written to."
+                )
         return self
 
     @model_validator(mode="after")
@@ -212,7 +215,11 @@ class InferenceSection(ServingSection):
 
     def router_config(self, local: bool | None = None) -> RouterConfig:
         """The router process's config. The router is ``local`` to a single-node deployment."""
-        return super().router_config(self.deployment.type == "single_node" if local is None else local)
+        deployment = self.deployment
+        wired: dict[str, Any] = {}
+        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig) and deployment.bidirectional_kv_transfer:
+            wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+        return super().router_config(deployment.type == "single_node" if local is None else local, **wired)
 
 
 class InferenceConfig(InferenceSection, EntrypointConfig):

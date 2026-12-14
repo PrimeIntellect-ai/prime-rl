@@ -132,16 +132,14 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monk
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
 
 
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    [
-        ({"deployment": {"type": "disaggregated", "bidirectional_kv_transfer": {}}}, "bidirectional_kv_transfer"),
-        ({"deployment": {"type": "disaggregated"}, "vllm": {"enable_return_routed_experts": True}}, "routed experts"),
-    ],
-)
-def test_pd_rejects_what_the_router_does_not_support_yet(overrides: dict, match: str):
-    with pytest.raises(ValueError, match=match):
-        InferenceConfig(slurm={}, **overrides)
+def test_pd_router_keeps_decode_handles_for_bidirectional_kv_transfer(monkeypatch):
+    monkeypatch.setenv("PRL_ROUTER_BIN", "prl-router")
+    bidirectional = {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300}}
+    config = InferenceConfig(slurm={}, deployment=bidirectional, vllm={"enable_return_routed_experts": True})
+    cmd = router_command(config.router_config().model_copy(update={"prefill_urls": ["p"], "decode_urls": ["d"]}))
+    assert cmd[cmd.index("--pd-bidirectional-ttl-secs") + 1] == "270"
+    one_way = InferenceConfig(slurm={}, deployment={"type": "disaggregated"}).router_config()
+    assert "--pd-bidirectional-ttl-secs" not in router_command(one_way.model_copy(update={"worker_urls": ["w"]}))
 
 
 def test_apply_multi_node_dp_env_sets_hybrid_lb_rank_and_head(monkeypatch):

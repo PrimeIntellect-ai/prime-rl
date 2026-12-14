@@ -105,13 +105,16 @@ Verify: `uv run python -c 'import deep_ep; print(deep_ep.__file__)'`.
 
 ### prl-router
 
-Every deployment routes through `prl-router`, a Rust binary in `packages/prl-router`. The Docker image ships it as `/usr/local/bin/prl-router`. Outside the image, build it once (needs a Rust toolchain, e.g. `rustup`):
+Every deployment routes through `prl-router`, a Rust binary in `packages/prl-router`. `uv sync` installs it on Linux from a prebuilt wheel (pinned in `[tool.uv.sources]`) into `.venv/bin`. No Rust toolchain is needed.
+
+To run a changed router, build it and point `PRL_ROUTER_BIN` at the build:
 
 ```bash
 cargo build --release --manifest-path packages/prl-router/Cargo.toml
+export PRL_ROUTER_BIN=$PWD/packages/prl-router/target/release/prl-router
 ```
 
-`uv run router` runs `$PRL_ROUTER_BIN`, else `prl-router` on the `PATH`, else `packages/prl-router/target/release/prl-router`. On SLURM, build it in the shared checkout so every node finds it.
+`uv run router` runs `$PRL_ROUTER_BIN`, else `prl-router` in the environment, else `prl-router` on the `PATH`. To ship a changed router, bump its version in `packages/prl-router/Cargo.toml` and push the tag `prl-router-v<version>`: `.github/workflows/prl-router.yml` publishes the wheels, then move the pins.
 
 ## Key files
 

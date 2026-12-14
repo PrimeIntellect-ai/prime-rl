@@ -2466,8 +2466,7 @@ def test_rl_checks_settings_that_must_agree_on_the_built_configs():
     with pytest.raises(ValidationError, match="With speculative decoding, sampler logprobs"):
         rl_config(trainer=SCORE_CENTERING, inference=pd, deployment=MULTI_NODE_PD, slurm={})
 
-    with pytest.raises(ValidationError, match="does not merge routed experts across prefill and decode"):
-        rl_config(trainer={"enable_router_replay": True}, inference=PD_INFERENCE, deployment=MULTI_NODE_PD, slurm={})
+    rl_config(trainer={"enable_router_replay": True}, inference=PD_INFERENCE, deployment=MULTI_NODE_PD, slurm={})
 
 
 def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():

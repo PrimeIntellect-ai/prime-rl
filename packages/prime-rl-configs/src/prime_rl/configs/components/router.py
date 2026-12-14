@@ -42,3 +42,7 @@ class RouterConfig(ComponentConfig):
 
     intra_node_data_parallel_size: int = Field(1, ge=1)
     """Data-parallel ranks behind each URL, addressed with the ``X-data-parallel-rank`` header."""
+
+    pd_bidirectional_ttl_s: int | None = Field(None, ge=1)
+    """How long the router keeps a session's decode KV handle for its next prefill
+    (``deployment.bidirectional_kv_transfer``). None disables bidirectional KV transfer."""

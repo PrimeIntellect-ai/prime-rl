@@ -1,0 +1,63 @@
+name: prl-router wheels
+
+# Builds the prl-router wheels that pyproject.toml pins and attaches them to the
+# `prl-router-v<version>` release. Push that tag (version from
+# packages/prl-router/Cargo.toml) to publish a new router build.
+on:
+  push:
+    tags:
+      - 'prl-router-v*'
+  pull_request:
+    paths:
+      - 'packages/prl-router/**'
+      - '.github/workflows/prl-router.yml'
+
+jobs:
+  wheel:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Lint and test
+        working-directory: packages/prl-router
+        run: cargo clippy --release -- -D warnings && cargo test --release
+      - name: Build the manylinux wheel
+        run: >
+          uvx --from 'maturin[zig]>=1.9,<2' maturin build --release --zig
+          --compatibility manylinux_2_28 -m packages/prl-router/Cargo.toml -o dist
+      - name: Check the wheel installs the router
+        run: |
+          uv venv /tmp/check && uv pip install --python /tmp/check dist/*.whl
+          /tmp/check/bin/prl-router --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.runner }}
+          path: dist/*.whl
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/prl-router-v')
+    needs: wheel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/prl-router/Cargo.toml | head -1)
+          test "${GITHUB_REF_NAME}" = "prl-router-v${version}"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*.whl --latest=false
+          --title "$GITHUB_REF_NAME" --notes "prl-router wheels for linux x86_64 and aarch64."
