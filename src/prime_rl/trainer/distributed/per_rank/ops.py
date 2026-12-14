@@ -165,3 +165,37 @@ def scatter_slots(src: Tensor, slots: SlotMap, weights: Tensor | None = None) ->
     """``out[slots.index[s, w]] = weights[s, w] * src[s]`` for the slots that own a row, ``[slots.num_rows, C]`` from
     the ``[S, C]`` rows ``src``; the padding rows are zero. ``weights`` (``[S, W]``) are read by slot."""
     return _scatter_slots(src.contiguous(), slots.index, slots.num_rows, slots.padding_rows, weights)
+
+
+# Rows ``lo:hi`` of a send buffer that go to rows ``shift:`` of ``dst`` instead: the rows a rank sends to itself.
+OwnRows = tuple[Tensor, int, int, int]
+
+
+def write_rows(rows: Tensor, out: Tensor, own: OwnRows | None) -> None:
+    """``rows`` into ``out``, and rows ``lo:hi`` of them to ``own``'s destination."""
+    out.copy_(rows)
+    if own is not None:
+        dst, lo, hi, shift = own
+        dst[shift : shift + hi - lo].copy_(rows[lo:hi])
+
+
+def write_sum(
+    src: Tensor, index: Tensor, out: Tensor, own: OwnRows | None = None, weights: Tensor | None = None
+) -> None:
+    """`sum_slots` without autograd into the ``[S, C]`` rows ``out``, segments ``own`` selects to its destination."""
+    if src.is_cuda:
+        kernels.sum_slots(src, index, weights, None, out=out, own=own)
+    else:
+        write_rows(_sum(src, index, weights, None)[0].to(out.dtype), out, own)
+
+
+def write_scatter(src: Tensor, index: Tensor, out: Tensor, own: OwnRows | None = None) -> None:
+    """`scatter_slots` without autograd into the ``[num_rows, C]`` rows ``out``, rows ``own`` selects to its
+    destination; rows no slot owns are left as they are."""
+    if src.is_cuda:
+        kernels.scatter_slots(src, index, out.shape[0], None, None, None, out=out, own=own)
+    else:
+        rows = out.clone()
+        valid = index >= 0
+        rows[index[valid].long()] = src.unsqueeze(1).expand(-1, index.shape[1], -1)[valid].to(out.dtype)
+        write_rows(rows, out, own)

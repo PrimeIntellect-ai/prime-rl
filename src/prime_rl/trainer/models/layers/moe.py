@@ -386,17 +386,30 @@ class MoE(nn.Module):
         plan = self.token_dispatcher.plan(selected_experts_indices)
         expert_input = self.prepare_expert_input(x)
         shared_output = None
-        if plan is not None and self.shared_expert is not None:
-            # Queued while the dispatch's counts travel to the host: the GPU has it to run when the host resumes.
-            shared_output = self.shared_expert(x)
-        routed_output = self.token_dispatcher.run(
-            expert_input,
-            top_scores,
-            selected_experts_indices,
-            self.experts,
-            score_before_experts=self.score_before_experts,
-            plan=plan,
-        )
+        if getattr(self.token_dispatcher, "overlaps_shared_expert", False):
+            # The dispatch queues the shared expert while the combine's rows travel.
+            between = None if self.shared_expert is None else lambda: self.shared_expert(x)
+            routed_output, shared_output = self.token_dispatcher.run(
+                expert_input,
+                top_scores,
+                selected_experts_indices,
+                self.experts,
+                score_before_experts=self.score_before_experts,
+                plan=plan,
+                between=between,
+            )
+        else:
+            if plan is not None and self.shared_expert is not None:
+                # Queued while the dispatch's counts travel to the host: the GPU has it to run when the host resumes.
+                shared_output = self.shared_expert(x)
+            routed_output = self.token_dispatcher.run(
+                expert_input,
+                top_scores,
+                selected_experts_indices,
+                self.experts,
+                score_before_experts=self.score_before_experts,
+                plan=plan,
+            )
 
         if self.shared_expert is not None and shared_output is None:
             shared_output = self.shared_expert(x)

@@ -700,6 +700,28 @@ curl localhost:8040/v1/checkpoints
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
+For remote checkpoints, `complete` requires committed trainer metadata in the object store.
+A failed upload remains trainer-owned until every node has finished its writes. The trainer then
+reports `phase: failed` and relinquishes the step to recovery. A missing transfer or a disconnected
+stream never signals a handoff. Later steps can still upload. Flush and shutdown report an error
+if the latest upload failed.
+
+### Live progress
+
+`GET /v1/progress` streams server-sent events named `progress` with JSON snapshots from each control server.
+Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
+Within a phase, the orchestrator samples batch and evaluation counts at most every 250 ms.
+Transfer counters update as files and ranges finish. Slow readers receive the latest snapshot.
+FastAPI sends keepalive comments on idle connections. Reconnecting returns the current snapshot.
+
+```bash
+curl -NfsS localhost:8040/v1/progress -H "$AUTH"  # trainer and checkpoint transfer
+curl -NfsS localhost:8041/v1/progress -H "$AUTH"  # batch, evaluation and in-flight counts
+```
+
+Report a phase with `controller.progress.report("training", step=progress.step)`.
+Each call replaces the component snapshot in memory. Keep credentials, prompts and configuration out of reports.
+
 ### Updating the Config Live
 
 With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action:

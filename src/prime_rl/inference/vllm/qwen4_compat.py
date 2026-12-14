@@ -79,7 +79,7 @@ def _register_qwen4_parsers() -> None:
 
 def _patch_qwen4_config_loading() -> None:
     import huggingface_hub
-    from transformers import AutoConfig, PreTrainedConfig, Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
+    from transformers import AutoConfig, Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.transformers_utils import config as vllm_config_utils
 
@@ -117,40 +117,7 @@ def _patch_qwen4_config_loading() -> None:
         return
 
     def parse(self, model, trust_remote_code, revision=None, code_revision=None, **kwargs):
-        clean_kwargs = {
-            **vllm_config_utils.without_trust_remote_code(kwargs),
-            "local_files_only": huggingface_hub.constants.HF_HUB_OFFLINE,
-        }
-        hf_overrides = clean_kwargs.pop("hf_overrides", None)
-        config_dict, _ = PreTrainedConfig.get_config_dict(
-            model,
-            revision=revision,
-            code_revision=code_revision,
-            **clean_kwargs,
-        )
-        model_type = config_dict.get("model_type")
-        if model_type in ("qwen4_moe", "qwen4_moe_text"):
-            adapted = copy.deepcopy(config_dict)
-            from_dict_kwargs = dict(clean_kwargs)
-            from_dict_kwargs.setdefault("name_or_path", str(model))
-            if model_type == "qwen4_moe":
-                for section in ("text", "vision"):
-                    if f"{section}_config" in adapted:
-                        adapted[f"{section}_config"]["model_type"] = f"qwen4_exp_{section}"
-                adapted["model_type"] = "qwen4_exp"
-                config = Qwen4ExpConfig.from_dict(adapted, **from_dict_kwargs)
-            else:
-                adapted["model_type"] = "qwen4_exp_text"
-                config = Qwen4ExpTextConfig.from_dict(adapted, **from_dict_kwargs)
-            if hf_overrides is not None:
-                if callable(hf_overrides):
-                    config = hf_overrides(config)
-                elif isinstance(hf_overrides, dict):
-                    for k, v in hf_overrides.items():
-                        setattr(config, k, v)
-            config = vllm_config_utils._maybe_remap_hf_config_attrs(config)
-            return adapted, config
-        return original_parse(
+        config_dict, config = original_parse(
             self,
             model,
             trust_remote_code=trust_remote_code,
@@ -158,6 +125,30 @@ def _patch_qwen4_config_loading() -> None:
             code_revision=code_revision,
             **kwargs,
         )
+        model_type = config_dict.get("model_type")
+        hf_overrides = kwargs.get("hf_overrides")
+        if isinstance(hf_overrides, dict) and "model_type" in hf_overrides:
+            model_type = hf_overrides["model_type"]
+        if model_type not in ("qwen4_moe", "qwen4_moe_text"):
+            return config_dict, config
+
+        adapted = copy.deepcopy(config_dict)
+        from_dict_kwargs = dict(vllm_config_utils.without_trust_remote_code(kwargs))
+        from_dict_kwargs.pop("hf_overrides", None)
+        from_dict_kwargs.setdefault("local_files_only", huggingface_hub.constants.HF_HUB_OFFLINE)
+        from_dict_kwargs.setdefault("name_or_path", str(model))
+        if model_type == "qwen4_moe":
+            for section in ("text", "vision"):
+                section_cfg = adapted.get(f"{section}_config")
+                if isinstance(section_cfg, dict):
+                    section_cfg["model_type"] = f"qwen4_exp_{section}"
+            adapted["model_type"] = "qwen4_exp"
+            config = Qwen4ExpConfig.from_dict(adapted, **from_dict_kwargs)
+        else:
+            adapted["model_type"] = "qwen4_exp_text"
+            config = Qwen4ExpTextConfig.from_dict(adapted, **from_dict_kwargs)
+        config = vllm_config_utils._maybe_remap_hf_config_attrs(config)
+        return adapted, config
 
     parse._prime_rl_qwen4_moe = True
     parser_cls.parse = parse

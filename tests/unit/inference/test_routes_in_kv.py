@@ -38,13 +38,20 @@ def _connector(block_ids, requests=None, kv_connector=None):
     return RoutesKVSchedulerConnector(manager, requests if requests is not None else {}, kv_connector, BLOCK)
 
 
-def _request(request_id="r", prompt=10, num_tokens=11, start=0, stop=None, status=None):
+class _Request(SimpleNamespace):
+    @property
+    def num_output_tokens(self):
+        return self.num_tokens - self.num_prompt_tokens
+
+
+def _request(request_id="r", prompt=10, num_tokens=11, start=0, stop=None, status=None, computed=None):
     from vllm.v1.request import RequestStatus
 
-    return SimpleNamespace(
+    return _Request(
         request_id=request_id,
         num_prompt_tokens=prompt,
         num_tokens=num_tokens,
+        num_computed_tokens=num_tokens - 1 if computed is None else computed,
         status=status or RequestStatus.FINISHED_STOPPED,
         sampling_params=SimpleNamespace(routed_experts_prompt_start=start, stop=stop),
     )
@@ -64,14 +71,16 @@ def _outputs(*outputs):
     return {0: EngineCoreOutputs(outputs=list(outputs))}
 
 
-def _routes_table(num_blocks=16):
-    """Row ``slot`` of the table holds ``slot`` in every entry (mod 256)."""
-    slots = np.arange(num_blocks * BLOCK, dtype=np.int64) % 256
+def _routes_table(num_blocks=16, shift=0):
+    """Row ``slot`` of the table holds ``slot + shift`` in every entry (mod 256)."""
+    slots = (np.arange(num_blocks * BLOCK, dtype=np.int64) + shift) % 256
     return np.broadcast_to(slots[:, None, None], (num_blocks * BLOCK, LAYERS, TOP_K)).astype(np.uint8)
 
 
 def _run_worker(meta, table):
     """What the worker returns for a step's gathers: the gathered rows, keyed by gather."""
+    if meta is None:
+        return None
     index, offsets = gather_slot_index(meta.gathers, BLOCK)
     keys = [key for key, *_ in meta.gathers]
     rows = PackedAuxOutputs({key: i for i, key in enumerate(keys)}, offsets[:-1], offsets, table[index])
@@ -156,13 +165,181 @@ def test_finished_request_without_rows_to_return_is_not_held():
     assert out.routed_experts is None and not connector.pending()
 
 
-def test_preempted_and_aborted_requests_gather_nothing():
+def _ranges(meta):
+    return [] if meta is None else [(start, end) for _, _, start, end in meta.gathers]
+
+
+@pytest.mark.parametrize(
+    "start, computed, delivered",
+    [
+        (0, 8, 0),  # preempted after sampling the token at position 8
+        (4, 8, 0),  # P/D decode: rows from the router-set start
+        (0, 12, 2),  # async scheduling: a step in flight (position 8, drafts 9-11) whose output keeps 2 tokens
+    ],
+)
+def test_preempted_request_returns_the_rows_its_tokens_were_sampled_from(start, computed, delivered):
     from vllm.v1.request import RequestStatus
 
-    connector = _connector({"r": [3, 7, 1]})
-    connector.request_finished(_request(status=RequestStatus.RUNNING))
-    connector.request_finished(_request(status=RequestStatus.FINISHED_ABORTED))
-    assert connector.build_connector_meta(None, None) is None and not connector.pending()
+    blocks = {"r": [3, 7, 1, 9]}
+    before, recomputed = _routes_table(), _routes_table(shift=100)
+    request = _request(prompt=6, num_tokens=9, start=start, status=RequestStatus.RUNNING, computed=computed)
+    connector = _connector(blocks, requests={"r": request}, kv_connector=object() if start else None)
+
+    # Preemption: called while the request still runs, before its blocks are freed; the gather runs with the next
+    # step, before its forward can reuse them.
+    connector.request_finished(request)
+    request.status = RequestStatus.PREEMPTED
+    meta = connector.build_connector_meta(None, None)
+    connector.postprocess(_outputs(), _run_worker(meta, before))
+    request.num_tokens += delivered  # output in flight at the preemption
+
+    # The request resumes on new blocks, recomputes every row under other routes and samples 3 more tokens.
+    request.status = RequestStatus.RUNNING
+    old_blocks, blocks["r"] = blocks["r"], [5, 2, 11, 6]
+    assert connector.build_connector_meta(None, None) is None
+    kept = request.num_tokens - 1
+    request.num_tokens += 3
+    request.status = RequestStatus.FINISHED_STOPPED
+    connector.request_finished(request)
+    assert connector.postprocess(_outputs(_output(finished=True)), None)[0].outputs == []
+    meta = connector.build_connector_meta(None, None)
+    (out,) = connector.postprocess(_outputs(), _run_worker(meta, recomputed))[0].outputs
+
+    expected = np.concatenate(
+        [
+            _expected_rows(old_blocks, start, kept, before),
+            _expected_rows(blocks["r"], kept, request.num_tokens - 1, recomputed),
+        ]
+    )
+    np.testing.assert_array_equal(out.routed_experts, expected)
+    assert _ranges(meta) == [(kept, request.num_tokens - 1)]
+    assert not connector.pending() and not connector._snapshots and not connector._arriving
+
+
+def test_repeated_preemptions_and_a_finish_before_the_last_snapshot_arrives():
+    from vllm.v1.request import RequestStatus
+
+    blocks = {"r": [3, 7, 1, 9]}
+    first, second = _routes_table(), _routes_table(shift=100)
+    request = _request(prompt=6, num_tokens=8, status=RequestStatus.RUNNING)
+    connector = _connector(blocks, requests={"r": request})
+
+    # Preempted after sampling the token at position 7; it resumes on new blocks.
+    connector.request_finished(request)
+    request.status = RequestStatus.PREEMPTED
+    meta = connector.build_connector_meta(None, None)
+    assert _ranges(meta) == [(0, 7)]
+    connector.postprocess(_outputs(), _run_worker(meta, first))
+    request.status = RequestStatus.RUNNING
+    first_blocks, blocks["r"] = blocks["r"], [5, 2, 11, 6]
+    assert connector.build_connector_meta(None, None) is None
+
+    # Preempted again with a step in flight (position 10); its output finishes the request while it waits, before
+    # the snapshot's rows arrive. The blocks are gone: nothing else is gathered.
+    request.num_tokens, request.num_computed_tokens = 11, 11
+    connector.request_finished(request)
+    request.status = RequestStatus.PREEMPTED
+    meta = connector.build_connector_meta(None, None)
+    assert _ranges(meta) == [(7, 11)]
+    second_blocks, blocks["r"] = blocks["r"], []
+    request.num_tokens = 12
+    request.status = RequestStatus.FINISHED_STOPPED
+    connector.request_finished(request)
+    assert connector.postprocess(_outputs(_output(finished=True)), None)[0].outputs == []
+    assert connector.build_connector_meta(None, None) is None
+    (out,) = connector.postprocess(_outputs(), _run_worker(meta, second))[0].outputs
+
+    expected = np.concatenate([_expected_rows(first_blocks, 0, 7, first), _expected_rows(second_blocks, 7, 11, second)])
+    np.testing.assert_array_equal(out.routed_experts, expected)
+    assert not connector.pending() and not connector._snapshots and not connector._last_held
+
+
+def test_stop_string_request_streams_snapshot_rows_across_a_preemption():
+    from vllm.v1.request import RequestStatus
+
+    blocks = {"s": [3, 7, 1, 9]}
+    before, recomputed = _routes_table(), _routes_table(shift=100)
+    request = _request("s", prompt=6, num_tokens=7, start=1, stop=["</answer>"], status=RequestStatus.RUNNING)
+    connector = _connector(blocks, requests={"s": request})
+    connector.add_request(request)
+    chunks = []
+
+    def release(meta, table):
+        outputs = connector.postprocess(_outputs(), _run_worker(meta, table))[0].outputs
+        chunks.extend(out.routed_experts for out in outputs)
+
+    connector.postprocess(_outputs(_output("s")), None)
+    release(connector.build_connector_meta(None, None), before)
+    # The next output still waits for its rows when the request is preempted with a step in flight (position 7).
+    request.num_tokens = 8
+    connector.postprocess(_outputs(_output("s")), None)
+    request.num_computed_tokens = 8
+    connector.request_finished(request)
+    request.status = RequestStatus.PREEMPTED
+    meta = connector.build_connector_meta(None, None)
+    old_blocks, blocks["s"] = blocks["s"], []
+    # That step's output arrives while the request waits: its rows come from the snapshot.
+    request.num_tokens = 9
+    assert connector.postprocess(_outputs(_output("s")), None)[0].outputs == []
+    release(meta, before)
+
+    # Resumed on new blocks: later rows are the recomputed ones.
+    request.status = RequestStatus.RUNNING
+    blocks["s"] = [5, 2, 11, 6]
+    assert connector.build_connector_meta(None, None) is None
+    request.num_tokens = 10
+    connector.postprocess(_outputs(_output("s")), None)
+    release(connector.build_connector_meta(None, None), recomputed)
+    request.num_tokens = 11
+    request.status = RequestStatus.FINISHED_STOPPED
+    connector.request_finished(request)
+    connector.postprocess(_outputs(_output("s", finished=True)), None)
+    release(connector.build_connector_meta(None, None), recomputed)
+
+    # One chunk per output, each up to its last token.
+    assert [len(chunk) for chunk in chunks] == [5, 1, 1, 1, 1]
+    expected = np.concatenate(
+        [_expected_rows(old_blocks, 1, 8, before), _expected_rows(blocks["s"], 8, 10, recomputed)]
+    )
+    np.testing.assert_array_equal(np.concatenate(chunks), expected)
+    assert not connector.pending() and not connector._snapshots and not connector._last_held
+
+
+def test_preemption_keeps_no_rows_without_a_sampled_token_and_abort_drops_the_snapshot():
+    from vllm.v1.request import RequestStatus
+
+    blocks = {"r": [3, 7, 1, 9]}
+    request = _request(prompt=10, num_tokens=10, status=RequestStatus.RUNNING, computed=8)
+    connector = _connector(blocks, requests={"r": request})
+
+    def preempt():
+        connector.request_finished(request)
+        request.status = RequestStatus.PREEMPTED
+        return connector.build_connector_meta(None, None)
+
+    def resume():
+        request.status = RequestStatus.RUNNING
+        assert connector.build_connector_meta(None, None) is None
+
+    # Preempted in its prefill: no token was sampled from these rows, nothing is gathered.
+    assert preempt() is None
+    resume()
+    # Preempted with the rest of its prefill in flight; that step's token is dropped (vLLM drops in-flight output on
+    # a prefix-cache reset), so the resume samples it again from recomputed rows.
+    request.num_computed_tokens = 10
+    meta = preempt()
+    assert _ranges(meta) == [(0, 10)]
+    connector.postprocess(_outputs(), _run_worker(meta, _routes_table()))
+    resume()
+    # Preempted while decoding (the snapshot starts at the emit start again), then aborted before its rows arrive.
+    request.num_tokens, request.num_computed_tokens = 13, 12
+    meta = preempt()
+    assert _ranges(meta) == [(0, 12)]
+    request.status = RequestStatus.FINISHED_ABORTED
+    connector.request_finished(request)
+    assert connector.postprocess(_outputs(), _run_worker(meta, _routes_table()))[0].outputs == []
+    assert not connector.pending() and not connector._snapshots and not connector._preempted
+    assert not connector._arriving
 
 
 def test_missing_blocks_are_reported(monkeypatch):

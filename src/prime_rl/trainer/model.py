@@ -1,10 +1,11 @@
 import importlib.metadata
 import importlib.util
 import os
+import re
 import sys
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -58,14 +59,20 @@ from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
+    get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
 from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
-from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
+from prime_rl.trainer.models.layers.fp8_linear import (
+    Float8BlockwiseLinear,
+    all_gather_linear_weight_in_fp8,
+    replace_linear_with_fp8_blockwise_linear,
+)
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
+from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
@@ -498,17 +505,39 @@ def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedToken
     return tokenizer
 
 
+def even_expert_shard_dim(local_shape: Sequence[int], shard_size: int, packing_dim: int | None) -> int | None:
+    """The last dimension of an expert parameter that splits evenly over ``shard_size`` ranks when its local experts
+    (dim 0) do not, never a fused parameter's packing dimension.
+
+    FSDP shards dim 0 in ``torch.chunk`` sizes, so e.g. 32 local experts over 6 ranks shard 6/6/6/6/6/2 and five of
+    the six ranks hold 12.5% more than an even share of the CPU offload's host RAM.
+    """
+    if local_shape[0] % shard_size == 0:
+        return None
+    for dim in reversed(range(1, len(local_shape))):
+        if dim != packing_dim and local_shape[dim] % shard_size == 0:
+            return dim
+    return None
+
+
 def _expert_shard_placement_fn(
     experts: nn.Module,
     expert_mesh_info: FSDPMeshInfo,
     shard_placement_fn: Callable[[nn.Parameter], Shard | None],
+    packing_dims: dict[int, int] | None,
 ) -> Callable[[nn.Parameter], ShardPlacementResult | Shard | None]:
-    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh."""
+    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh. With
+    ``packing_dims`` (each packed parameter's packing dim, by id), uneven local experts shard on an even dim."""
     expert_params = set(experts.parameters())
 
     def placement_fn(parameter: nn.Parameter) -> ShardPlacementResult | Shard | None:
         placement = shard_placement_fn(parameter)
         if parameter in expert_params:
+            if placement is None and packing_dims is not None:
+                dim = even_expert_shard_dim(
+                    parameter.to_local().shape, expert_mesh_info.shard_mesh_size, packing_dims.get(id(parameter))
+                )
+                placement = None if dim is None else Shard(dim)
             return ShardPlacementResult(placement=placement, mesh_info=expert_mesh_info)
         return placement
 
@@ -602,6 +631,13 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         language_model.register_forward_pre_hook(unshard_fp32_modules)
         language_model.register_forward_hook(reshard_fp32_modules)
 
+    # Only full offload keeps the expert masters and Muon state in host RAM, where an uneven share caps the fit; other
+    # modes keep FSDP's dim-0 layout, which on-GPU Muon orthogonalizes in place and HF loading reads by row windows.
+    packing_dims = (
+        {id(info.parameter): info.spec.dim for info in get_model_packed_parameters(model)}
+        if config.offload == "full"
+        else None
+    )
     for transformer_block in transformer_layers:
         block_mlp = getattr(transformer_block, "mlp", None)
         block_fsdp_config = fsdp_config
@@ -611,7 +647,7 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
             block_fsdp_config = {
                 **fsdp_config,
                 "shard_placement_fn": _expert_shard_placement_fn(
-                    block_mlp.experts, expert_mesh_info, shard_placement_fn
+                    block_mlp.experts, expert_mesh_info, shard_placement_fn, packing_dims
                 ),
             }
 
@@ -1048,6 +1084,29 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
     config.attn = resolved
 
 
+def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
+    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
+    is set. Call before ``fully_shard``."""
+    quant = config.quantization
+    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
+        return
+    shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+    skipped = []
+    for name, module in model.named_modules():
+        # Fused projections leave their source linears in place with no weight
+        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+            continue
+        if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
+            continue
+        if not all_gather_linear_weight_in_fp8(module, shard_size):
+            skipped.append(name)
+    if skipped:
+        get_logger().warning(
+            f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "
+            f"{shard_size} FSDP ranks): {', '.join(skipped[:10])}{', ...' if len(skipped) > 10 else ''}"
+        )
+
+
 def setup_model(
     config: TrainerModelConfig,
     parallel_dims: ParallelDims,
@@ -1113,6 +1172,10 @@ def setup_model(
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
+    apply_fp8_linear_all_gather(model, config, parallel_dims)
+    # Quantized all-gather masters (the FP8 linears' and experts'), checked after fully_shard
+    num_wrapped = num_masters(model)
+
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:
         if config.ac.token_chunk_size is not None and parallel_dims.ep not in (1, parallel_dims.cp):
@@ -1126,6 +1189,7 @@ def setup_model(
         apply_compile(model, config.compile)
 
     setup_fsdp(model, config, parallel_dims)
+    state_dict_holds_masters(model, num_wrapped)
 
     if loading_from_checkpoint_later:
         logger.warning(

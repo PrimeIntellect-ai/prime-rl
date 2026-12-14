@@ -464,25 +464,45 @@ def monkey_patch_block_outermost_mla_stride():
     each layer's ``block_stride_alignment``. DeepSeek V4's MLA specs declare their 576 B FlashMLA
     alignment only as page padding (``alignment``), so a wider group of another kind, such as a
     draft's KV cache, leaves the stride unaligned and FlashMLA rejects it.
+
+    The page padding never overrides a declared ``block_stride_alignment``. DeepSeek V4.1 declares
+    its FlashMLA row size (528 B) there and pads pages to 512 B; rounding vLLM's stride up to 512 B
+    breaks the 528 B alignment, so FlashMLA rejects the cache at startup. When the padding conflicts
+    with a declared alignment, vLLM's own stride, which meets every declared alignment, is kept.
     """
+    from vllm.logger import init_logger
     from vllm.utils.math_utils import round_up
     from vllm.v1.core import kv_cache_planning
 
     original = kv_cache_planning._get_kv_cache_bytes_per_block
     if getattr(original, "_prime_rl_aligns_mla_stride", False):
         return
+    logger = init_logger("vllm.prime_rl.kv_cache_planning")
 
     def _get_kv_cache_bytes_per_block(kv_cache_groups, layout):
         bytes_per_block = original(kv_cache_groups, layout)
         if not layout.is_block_outermost:
             return bytes_per_block
-        alignments = {
-            alignment
+        specs = [
+            kv_cache_planning._get_per_layer_spec(group, name)
             for group in kv_cache_groups
             for name in group.layer_names
-            if (alignment := getattr(kv_cache_planning._get_per_layer_spec(group, name), "alignment", None))
-        }
-        return round_up(bytes_per_block, math.lcm(*alignments)) if alignments else bytes_per_block
+        ]
+        alignments = {alignment for spec in specs if (alignment := getattr(spec, "alignment", None))}
+        if not alignments:
+            return bytes_per_block
+        aligned = round_up(bytes_per_block, math.lcm(*alignments))
+        declared = math.lcm(*(spec.get_block_stride_alignment() for spec in specs))
+        if aligned % declared == 0:
+            return aligned
+        logger.warning_once(
+            "Keeping vLLM's KV block stride of %d B: rounding it to the page padding (%d B) would break the "
+            "declared block stride alignment of %d B.",
+            bytes_per_block,
+            math.lcm(*alignments),
+            declared,
+        )
+        return bytes_per_block
 
     _get_kv_cache_bytes_per_block._prime_rl_aligns_mla_stride = True
     kv_cache_planning._get_kv_cache_bytes_per_block = _get_kv_cache_bytes_per_block

@@ -17,6 +17,11 @@ then replaces vLLM's AuxOutput connectors (scheduler and worker) with the ones b
   ids and row range ``[emit_start, num_tokens - 1)`` with the next step; the worker gathers those rows on the GPU
   before that step's forward (a freed block may be reused by it), copies them to the host on the output copy stream,
   and the scheduler releases the held output with ``routed_experts`` attached.
+* Preemption frees the blocks, and the resume recomputes the request's tokens, rewriting their rows with routes its
+  sampled tokens were not computed under. So a preemption gathers the rows computed so far the same way, and emission
+  returns these snapshots, then fresh rows only for the positions after them. At the resume a snapshot is cut to the
+  rows the kept tokens were sampled from; the rest (rejected drafts, dropped in-flight output, an unfinished prefill)
+  is recomputed and returned fresh.
 * Requests with stop strings stream their rows instead: the API server detects stop strings and finishes the
   request from the rows it has received, so each of their outputs is held until the rows up to its last token
   arrive (one step later).
@@ -116,6 +121,26 @@ class RoutesKVMeta:
     gathers: list = field(default_factory=list)
 
 
+@dataclass
+class _Snapshot:
+    """Rows ``[start, end)`` of a request, gathered at its preemption before its blocks were freed."""
+
+    key: int
+    start: int
+    end: int
+    rows: np.ndarray | None = None
+
+
+def _join(parts, fresh: np.ndarray | None) -> np.ndarray | None:
+    """An output's rows: its ``(snapshot, lo, hi)`` slices, then its fresh rows."""
+    chunks = [snapshot.rows[lo:hi] for snapshot, lo, hi in parts]
+    if fresh is not None:
+        chunks.append(fresh)
+    if len(chunks) <= 1:
+        return chunks[0] if chunks else None
+    return np.concatenate(chunks)
+
+
 class RoutesKVSchedulerConnector:
     """Replaces vLLM's AuxOutputSchedulerConnector: no block hashes, no store, no per-step outputs."""
 
@@ -140,20 +165,30 @@ class RoutesKVSchedulerConnector:
         self.kv_connector = kv_connector
         self._to_gather: list = []
         self._next_key = 0
-        # Finished request id -> key of its final gather, or None to emit without one.
-        self._finishing: dict[str, int | None] = {}
-        # Gather key -> outputs waiting for its rows, in emission order; the first one gets the rows.
-        self.held: dict[int, list[tuple[int, object]]] = {}
+        # Finished request id -> (snapshot slices, key of its final gather or None) of its final output.
+        self._finishing: dict[str, tuple[list, int | None]] = {}
+        # Gather key -> outputs waiting for its rows, in emission order, with their snapshot slices and fresh gather.
+        self.held: dict[int, list[tuple[int, object, list, int | None]]] = {}
         # Requests with stop strings: request id -> next row to stream (-1 before the first).
         self._streamed: dict[str, int] = {}
         # Request id -> key of its newest held output, which its later outputs follow.
         self._last_held: dict[str, int] = {}
+        # Request id -> snapshots of its preemptions, in order; emitted in front of its fresh rows.
+        self._snapshots: dict[str, list[_Snapshot]] = {}
+        # Preempted request id -> its last snapshot, cut when the request resumes.
+        self._preempted: dict[str, _Snapshot] = {}
+        # Snapshot gather key -> snapshot waiting for its rows.
+        self._arriving: dict[int, _Snapshot] = {}
         _logger().info(
             "routes in KV cache: scheduler uses KV cache group %d, block size %d", self.group, self.block_size
         )
 
     # stock interface ----------------------------------------------------------------------------------------------
     def build_connector_meta(self, scheduler_output, requests):
+        from vllm.v1.request import RequestStatus
+
+        for request_id in [r for r in self._preempted if self.requests[r].status != RequestStatus.PREEMPTED]:
+            self._cut_snapshot(self.requests[request_id])  # resumed in this step
         if not self._to_gather:
             return None
         meta = RoutesKVMeta(self._to_gather)
@@ -185,16 +220,66 @@ class RoutesKVSchedulerConnector:
         from vllm.v1.request import RequestStatus
 
         request_id = request.request_id
-        if request.status not in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
-            if RequestStatus.is_finished(request.status):
-                self._streamed.pop(request_id, None)
+        if request_id in self._preempted:
+            # Finished while preempted: aborted, or stopped by output in flight at its preemption.
+            self._cut_snapshot(request)
+        if not RequestStatus.is_finished(request.status):
+            self._snapshot(request)  # preemption: the status is still RUNNING
             return
+        snapshots = self._snapshots.pop(request_id, [])
         cursor = self._streamed.pop(request_id, -1)
+        if request.status not in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+            return
         start = emit_start(request) if cursor < 0 else cursor
-        self._finishing[request_id] = self._queue_gather(request, start, request.num_tokens - 1)
+        self._finishing[request_id] = self._rows(request, start, snapshots)
 
     def reset(self):
         pass
+
+    # preemption snapshots -----------------------------------------------------------------------------------------
+    def _snapshot(self, request) -> None:
+        """Gather the rows computed so far: the resume recomputes them, under routes the tokens were not sampled with.
+
+        ``num_computed_tokens`` counts steps still in flight (async scheduling) and their drafts; their rows are
+        written before the gather runs, and the excess is cut at the resume.
+        """
+        request_id = request.request_id
+        end = request.num_computed_tokens
+        if not request.num_output_tokens and end < request.num_tokens:
+            return  # preempted in its prefill: no sampled token depends on these rows
+        earlier = self._snapshots.get(request_id)
+        start = max(self._emit_cursor(request), earlier[-1].end if earlier else 0)
+        key = self._queue_gather(request, start, end)
+        if key is None:
+            return
+        snapshot = self._preempted[request_id] = self._arriving[key] = _Snapshot(key, start, end)
+        self._snapshots.setdefault(request_id, []).append(snapshot)
+
+    def _cut_snapshot(self, request) -> None:
+        """The request resumes (or finishes) with the tokens it holds now: keep the rows they were sampled from.
+
+        Called once its in-flight output is delivered or dropped. Later rows (rejected drafts, dropped output) and
+        rows of a request that kept no sampled token yet are recomputed.
+        """
+        snapshot = self._preempted.pop(request.request_id)
+        kept = request.num_tokens - 1 if request.num_output_tokens else snapshot.start
+        snapshot.end = max(snapshot.start, min(snapshot.end, kept))
+
+    def _emit_cursor(self, request) -> int:
+        cursor = self._streamed.get(request.request_id, -1)
+        return emit_start(request) if cursor < 0 else cursor
+
+    def _rows(self, request, start: int, snapshots) -> tuple[list, int | None]:
+        """Rows ``[start, num_tokens - 1)``: slices of the request's snapshots, then a gather of the rest."""
+        end = request.num_tokens - 1
+        parts = []
+        fresh_start = start
+        for snapshot in snapshots:
+            lo, hi = max(start, snapshot.start), min(end, snapshot.end)
+            if lo < hi:
+                parts.append((snapshot, lo - snapshot.start, hi - snapshot.start))
+            fresh_start = max(fresh_start, snapshot.end)
+        return parts, self._queue_gather(request, fresh_start, end)
 
     # gathers and held outputs -------------------------------------------------------------------------------------
     def _queue_gather(self, request, start: int, end: int) -> int | None:
@@ -215,29 +300,29 @@ class RoutesKVSchedulerConnector:
         if request.sampling_params is not None and request.sampling_params.stop:
             self._streamed[request.request_id] = -1
 
-    def _hold(self, request_id: str, key: int | None, client: int, output, keep: list) -> None:
-        """Hold ``output`` until gather ``key``'s rows arrive, behind earlier held outputs of the same request."""
-        if key is None:
-            key = self._last_held.get(request_id)
-            if key is None:
-                keep.append(output)
-            else:
-                self.held[key].append((client, output))
-            return
-        self.held[key] = [(client, output)]
-        self._last_held[request_id] = key
+    def _hold(self, request_id: str, parts: list, key: int | None, client: int, output, keep: list) -> None:
+        """Hold ``output`` until its rows arrive (``parts`` of snapshots, then gather ``key``'s), behind earlier held
+        outputs of the same request."""
+        waits = [snapshot.key for snapshot, _, _ in parts if snapshot.rows is None]
+        wait = max(waits + ([] if key is None else [key]), default=None)
+        last = self._last_held.get(request_id)
+        if last is not None and (wait is None or wait <= last):
+            self.held[last].append((client, output, parts, key))
+        elif wait is None:
+            output.routed_experts = _join(parts, None)
+            keep.append(output)
+        else:
+            self.held.setdefault(wait, []).append((client, output, parts, key))
+            self._last_held[request_id] = wait
 
     def _stream(self, output, client: int, keep: list) -> None:
         """Queue the rows up to a streamed request's last token, and hold its output until they arrive."""
         request_id = output.request_id
         request = self.requests[request_id]
-        cursor = self._streamed[request_id]
-        if cursor < 0:
-            cursor = emit_start(request)
-        end = request.num_tokens - 1
-        key = self._queue_gather(request, cursor, end)
-        self._streamed[request_id] = end if key is not None else cursor
-        self._hold(request_id, key, client, output, keep)
+        cursor = self._emit_cursor(request)
+        parts, key = self._rows(request, cursor, self._snapshots.get(request_id, ()))
+        self._streamed[request_id] = request.num_tokens - 1 if parts or key is not None else cursor
+        self._hold(request_id, parts, key, client, output, keep)
 
     def postprocess(self, engine_core_outputs, model_runner_output):
         """After update_from_output: hold outputs until their rows arrive, release those whose rows did."""
@@ -250,8 +335,8 @@ class RoutesKVSchedulerConnector:
                     request_id = out.request_id
                     if out.finish_reason is not None and request_id in self._finishing:
                         out.routed_experts = None
-                        key = self._finishing.pop(request_id)
-                        self._hold(request_id, key, client, out, keep)
+                        parts, key = self._finishing.pop(request_id)
+                        self._hold(request_id, parts, key, client, out, keep)
                     elif out.finish_reason is None and request_id in self._streamed:
                         out.routed_experts = None
                         self._stream(out, client, keep)
@@ -260,10 +345,12 @@ class RoutesKVSchedulerConnector:
                 eco.outputs = keep
         rows = getattr(model_runner_output, "aux_output_connector_output", None) if model_runner_output else None
         if rows:
+            for key in [k for k in self._arriving if k in rows]:
+                self._arriving.pop(key).rows = rows[key].rows.copy()  # kept past this step
             for key in sorted(k for k in self.held if k in rows):
-                outputs = self.held.pop(key)
-                outputs[0][1].routed_experts = rows[key].rows
-                for client, out in outputs:
+                for client, out, parts, fresh in self.held.pop(key):
+                    if parts or fresh is not None:
+                        out.routed_experts = _join(parts, None if fresh is None else rows[fresh].rows)
                     if self._last_held.get(out.request_id) == key:
                         del self._last_held[out.request_id]
                     eco = engine_core_outputs.get(client)
