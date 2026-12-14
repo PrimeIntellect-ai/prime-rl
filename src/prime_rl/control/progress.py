@@ -1,9 +1,7 @@
 """Latest component progress. Producers only replace an in-memory snapshot."""
 
 import asyncio
-import json
 import threading
-from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 COUNTER_INTERVAL = 0.25
@@ -14,6 +12,25 @@ class Progress:
         self._lock = threading.Lock()
         self._waiters: dict[asyncio.Event, asyncio.AbstractEventLoop] = {}
         self._latest: dict[str, Any] = {"phase": "starting"}
+
+    async def next_snapshot(self, previous: dict | None, *, deadline: float) -> dict:
+        """Return the current snapshot on first read, change, or timeout."""
+        changed = asyncio.Event()
+        with self._lock:
+            if self._latest is not previous:
+                return self._latest
+            self._waiters[changed] = asyncio.get_running_loop()
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                await changed.wait()
+        except TimeoutError:
+            pass
+        finally:
+            with self._lock:
+                self._waiters.pop(changed, None)
+                latest = self._latest
+        return latest
 
     def report(
         self,
@@ -40,34 +57,3 @@ class Progress:
             for event, loop in self._waiters.items():
                 loop.call_soon_threadsafe(event.set)
             self._waiters.clear()
-
-    async def stream(self, read_transfer: Callable[[], dict | None] | None = None) -> AsyncIterator[bytes]:
-        loop = asyncio.get_running_loop()
-        previous = transfer = None
-        next_read = 0.0
-        while True:
-            if read_transfer is not None and loop.time() >= next_read:
-                transfer = await asyncio.to_thread(read_transfer)
-                next_read = loop.time() + COUNTER_INTERVAL
-            with self._lock:
-                latest = self._latest
-            sample = {**latest, "transfer": transfer} if transfer is not None else latest
-            if sample != previous:
-                yield json.dumps(sample, separators=(",", ":")).encode() + b"\n"
-                previous = sample
-            else:
-                yield b"\n"
-
-            changed = asyncio.Event()
-            with self._lock:
-                if latest is not self._latest:
-                    continue
-                self._waiters[changed] = loop
-            try:
-                async with asyncio.timeout_at(next_read if read_transfer is not None else loop.time() + 5):
-                    await changed.wait()
-            except TimeoutError:
-                pass
-            finally:
-                with self._lock:
-                    self._waiters.pop(changed, None)

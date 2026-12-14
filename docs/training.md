@@ -704,7 +704,7 @@ curl localhost:8040/v1/checkpoints
 
 `GET /v1/progress` streams newline-delimited JSON from each control server.
 Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
-Batch, evaluation and transfer counters are sampled every 250 ms. Slow readers receive the latest snapshot.
+Within a phase, counters update at most every 250 ms. Slow readers receive the latest snapshot.
 Blank lines keep idle connections open. Reconnecting returns the current snapshot.
 
 ```bash

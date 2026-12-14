@@ -1,5 +1,6 @@
 import asyncio
-from functools import partial
+import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
@@ -7,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
+from prime_rl.control.progress import COUNTER_INTERVAL, Progress
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -22,6 +24,8 @@ from prime_rl.control.types import (
 )
 from prime_rl.trainer.ckpt_sync import get_remote_steps, read_sync_progress
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
+
+PROGRESS_HEARTBEAT_SECONDS = 5
 
 
 def create_app(
@@ -95,10 +99,29 @@ def create_app(
 
     @app.get("/v1/progress")
     async def progress() -> StreamingResponse:
-        read_transfer = partial(read_sync_progress, ckpt_dir) if ckpt_dir is not None else None
-        return StreamingResponse(controller.progress.stream(read_transfer), media_type="application/x-ndjson")
+        return StreamingResponse(_progress_frames(controller.progress, ckpt_dir), media_type="application/x-ndjson")
 
     return app
+
+
+async def _progress_frames(progress: Progress, ckpt_dir: Path | None = None) -> AsyncIterator[bytes]:
+    loop = asyncio.get_running_loop()
+    snapshot = transfer = previous = None
+    deadline = loop.time()
+    while True:
+        snapshot = await progress.next_snapshot(snapshot, deadline=deadline)
+        if ckpt_dir is None:
+            deadline = loop.time() + PROGRESS_HEARTBEAT_SECONDS
+        elif loop.time() >= deadline:
+            transfer = await asyncio.to_thread(read_sync_progress, ckpt_dir)
+            deadline = loop.time() + COUNTER_INTERVAL
+
+        sample = {**snapshot, "transfer": transfer} if transfer is not None else snapshot
+        if sample == previous:
+            yield b"\n"
+            continue
+        yield json.dumps(sample, separators=(",", ":")).encode() + b"\n"
+        previous = sample
 
 
 def _remote_checkpoint_status(

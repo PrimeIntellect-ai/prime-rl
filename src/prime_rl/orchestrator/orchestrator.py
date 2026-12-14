@@ -208,6 +208,7 @@ class Orchestrator:
         # Components read the config when built, so a resumed run restores live updates first.
         self.config = self.restore_live_config(config) if self.resume_step is not None else config
         self.controller = None
+        self._last_report = 0.0
         self.control_requested = asyncio.Event()
         # The state as of shipping the last step, which a pause at that step saves.
         self.shipped_state = None
@@ -549,7 +550,6 @@ class Orchestrator:
             asyncio.create_task(self.dispatcher.start(), name="dispatcher"),
             asyncio.create_task(self.watcher.start(), name="watcher"),
         ]
-        progress_task = None
         if config.control is not None:
             loop = asyncio.get_running_loop()
             self.controller = Controller(
@@ -559,7 +559,6 @@ class Orchestrator:
                 check_config=self.check_config,
             )
             ControlServer(self.controller, config.control).start()
-            progress_task = asyncio.create_task(self.publish_progress(self.controller), name="progress")
             self.component_tasks.append(asyncio.create_task(self.serve_control(), name="control"))
         # A failed component (e.g. the watcher after a weight update fails) cancels the step loop
         # wherever it waits, instead of relying on the loop to poll for it.
@@ -586,8 +585,6 @@ class Orchestrator:
             self._raise_if_component_stopped()
             raise
         finally:
-            if progress_task is not None:
-                await safe_cancel(progress_task)
             # Teardown stops the components itself; one failing now must not cancel the teardown.
             for task in self.component_tasks:
                 task.remove_done_callback(on_component_done)
@@ -668,12 +665,9 @@ class Orchestrator:
     async def main_loop(self) -> None:
         """Run the step loop until it stops. Each phase waits for one thing, then moves on
         (``step_loop.py``)."""
-        last_phase = None
         while self.step_loop.phase is not Phase.STOPPED:
             self._raise_if_component_stopped()
-            if self.controller is not None and self.step_loop.phase != last_phase:
-                last_phase = self.step_loop.phase
-                self.report_progress(self.controller)
+            self._report_progress()
             match self.step_loop.phase:
                 case Phase.COLLECTING | Phase.DRAINING:
                     await self.collect()
@@ -1601,13 +1595,15 @@ class Orchestrator:
             "revision": self.config_revision,
         }
 
-    async def publish_progress(self, controller: Controller) -> None:
-        while True:
-            self.report_progress(controller)
-            await asyncio.sleep(COUNTER_INTERVAL)
+    def _report_progress(self) -> None:
+        if self.controller is None:
+            return
+        now = time.perf_counter()
+        if self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
+            return
 
-    def report_progress(self, controller: Controller) -> None:
-        controller.progress.report(
+        self._last_report = now
+        self.controller.progress.report(
             self.step_loop.phase,
             step=self.progress.step,
             batch=self.train_sink.batch_progress(),

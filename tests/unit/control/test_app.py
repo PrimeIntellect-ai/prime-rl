@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
-from prime_rl.control.app import create_app
+from prime_rl.control.app import _progress_frames, create_app
 from prime_rl.control.controller import Controller, validate_update
 from prime_rl.control.server import require_admin_token
 from prime_rl.utils.admin_token import admin_token_digest
@@ -332,7 +332,7 @@ def test_progress_replays_latest_batch_and_eval_counts(run):
     )
 
     async def read_first():
-        async with aclosing(progress.stream()) as stream:
+        async with aclosing(_progress_frames(progress)) as stream:
             return json.loads(await anext(stream))
 
     expected = {
@@ -346,15 +346,16 @@ def test_progress_replays_latest_batch_and_eval_counts(run):
     assert asyncio.run(read_first()) == expected
 
 
-def test_progress_clears_finished_transfer(run, monkeypatch):
-    monkeypatch.setattr("prime_rl.control.progress.COUNTER_INTERVAL", 0)
+def test_progress_clears_finished_transfer(run, monkeypatch, tmp_path):
+    monkeypatch.setattr("prime_rl.control.app.COUNTER_INTERVAL", 0)
     progress = run.controller.progress
     progress.report("training", step=11)
     transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
     samples = iter([transfer, transfer, None])
+    monkeypatch.setattr("prime_rl.control.app.read_sync_progress", lambda path: next(samples))
 
     async def read_frames():
-        async with aclosing(progress.stream(lambda: next(samples))) as stream:
+        async with aclosing(_progress_frames(progress, tmp_path)) as stream:
             return [await anext(stream) for _ in range(3)]
 
     first, keepalive, finished = asyncio.run(read_frames())
@@ -367,7 +368,7 @@ def test_progress_wakes_subscribers_across_threads(run):
     progress = run.controller.progress
 
     async def read_frames():
-        async with aclosing(progress.stream()) as first, aclosing(progress.stream()) as second:
+        async with aclosing(_progress_frames(progress)) as first, aclosing(_progress_frames(progress)) as second:
             await anext(first)
             await anext(second)
             async with asyncio.timeout(1):
@@ -382,10 +383,44 @@ def test_slow_progress_reader_gets_latest_step(run):
     progress = run.controller.progress
 
     async def read_frames():
-        async with aclosing(progress.stream()) as stream:
+        async with aclosing(_progress_frames(progress)) as stream:
             await anext(stream)
             for step in range(100):
                 progress.report("training", step=step)
             return await anext(stream)
 
     assert json.loads(asyncio.run(read_frames())) == {"phase": "training", "step": 99}
+
+
+def test_phase_changes_reuse_transfer_sample(run, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    read = Mock(return_value={"step": 10, "bytes_transferred": 80})
+    monkeypatch.setattr("prime_rl.control.app.read_sync_progress", read)
+    monkeypatch.setattr("prime_rl.control.app.COUNTER_INTERVAL", 3600)
+    progress = run.controller.progress
+
+    async def read_frames():
+        async with aclosing(_progress_frames(progress, tmp_path)) as stream:
+            await anext(stream)
+            progress.report("training", step=11)
+            return json.loads(await anext(stream))
+
+    assert asyncio.run(read_frames()) == {"phase": "training", "step": 11, "transfer": read.return_value}
+    read.assert_called_once_with(tmp_path)
+
+
+def test_disconnect_removes_progress_waiter(run):
+    progress = run.controller.progress
+
+    async def disconnect():
+        async with aclosing(_progress_frames(progress)) as stream:
+            await anext(stream)
+            pending = asyncio.create_task(anext(stream))
+            asyncio.get_running_loop().call_soon(pending.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(disconnect())
+    # A disconnected viewer must never be notified on its closed event loop.
+    progress.report("training", step=1)
