@@ -63,6 +63,7 @@ class GRPOAlgorithm(Algorithm):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
         self.length_weighted_baseline = config.length_weighted_baseline
+        self.require_success = config.require_success
         self.loss_aggregation = config.loss_aggregation
 
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
@@ -120,8 +121,9 @@ class GRPOAlgorithm(Algorithm):
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
+        untrained = self.require_success and not (rewards > 0).any()
         for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+            assign_reward_advantage(trace, shaped_reward, shaped_reward if untrained else baseline.item())
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
