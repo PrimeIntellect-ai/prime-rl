@@ -2,9 +2,10 @@ import os
 from argparse import Namespace
 from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.base import BaseConfig, ComponentConfig, dump_resolved_config
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig, check_probe_names
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
@@ -130,6 +131,15 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_sidecar: PDSidecarConfig | None = None
     """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
     disaggregated deployment behind llm-d."""
+
+    activation_probe: list[ActivationProbeConfig] = []
+    """Probes the engine runs on prompts that ask for them (``prime_rl.inference.vllm.activation_probe``). The
+    ``inference`` entrypoint fills it from ``[[activation_probe]]``."""
+
+    @field_validator("activation_probe")
+    @classmethod
+    def check_activation_probe_names(cls, probes: list[ActivationProbeConfig]) -> list[ActivationProbeConfig]:
+        return check_probe_names(probes)
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
@@ -291,6 +301,12 @@ class EngineConfig(EngineSection, ComponentConfig):
 
         if self.enable_return_sampling_mask:
             namespace.return_sampling_mask = True
+
+        # The engine's workers read the probes from vLLM's ``additional_config``.
+        if self.activation_probe:
+            additional_config = getattr(namespace, "additional_config", None) or {}
+            additional_config["activation_probe"] = [dump_resolved_config(probe) for probe in self.activation_probe]
+            namespace.additional_config = additional_config
 
         # The LoRA adapter is registered under the model name clients send, and vLLM rejects
         # an adapter named like a served base model, so serve the base under another name.

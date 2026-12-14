@@ -11,6 +11,7 @@ from prime_rl.configs.base import (
     default_output_dir,
     dump_resolved_config,
 )
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
 from prime_rl.configs.components.engine.deployment import (
@@ -256,6 +257,10 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Weight transport the engines accept updates over."""
+
+    activation_probe: list[ActivationProbeConfig] = []
+    """Activation probes the engines run on prompts that ask for them, e.g. to score eval rollouts with
+    ``prime_rl.eval.activation_probe``."""
 
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
