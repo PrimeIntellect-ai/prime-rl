@@ -1,7 +1,9 @@
 import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from obstore.store import ObjectStore
 
 from prime_rl.control.controller import Controller
@@ -18,7 +20,7 @@ from prime_rl.control.types import (
     StepActionRequest,
     TransferProgress,
 )
-from prime_rl.trainer.ckpt_sync import get_remote_steps, read_sync_progress
+from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
 
 
@@ -66,7 +68,8 @@ def create_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "This component has no checkpoints")
         if remote is not None:
             remote_steps, committed = await asyncio.to_thread(get_remote_steps, remote)
-            progress = read_sync_progress(ckpt_dir)
+            released = await asyncio.to_thread(controller.released_uploads)
+            progress = controller.progress.transfer
             progress_step = progress["step"] if progress is not None else None
             steps = sorted(
                 {step for step in get_all_ckpt_steps(ckpt_dir) if (get_step_path(ckpt_dir, step) / "trainer").exists()}
@@ -75,7 +78,8 @@ def create_app(
             )
             return CheckpointList(
                 checkpoints=[
-                    _remote_checkpoint_status(ckpt_dir, step, committed, progress, remote_dir) for step in steps
+                    _remote_checkpoint_status(ckpt_dir, step, committed, progress, remote_dir, step in released)
+                    for step in steps
                 ]
             )
         # A step that keep_last deletes mid-scan is reported incomplete rather than failing the request.
@@ -91,6 +95,11 @@ def create_app(
             ]
         )
 
+    @app.get("/v1/progress", response_class=EventSourceResponse)
+    async def progress() -> AsyncIterator[ServerSentEvent]:
+        async for snapshot in controller.progress.snapshots():
+            yield ServerSentEvent(event="progress", data=snapshot)
+
     return app
 
 
@@ -100,6 +109,7 @@ def _remote_checkpoint_status(
     committed: set[int],
     progress: dict | None,
     remote_dir: str | None,
+    released: bool,
 ) -> CheckpointStatus:
     is_committed = step in committed
     url = f"{remote_dir.rstrip('/')}/step_{step}/" if is_committed and remote_dir else None
@@ -121,5 +131,5 @@ def _remote_checkpoint_status(
     if is_committed:
         return CheckpointStatus(step=step, complete=True, phase="ready", storage_url=url)
     if (get_step_path(ckpt_dir, step) / "trainer" / ".metadata").exists():
-        return CheckpointStatus(step=step, complete=False, phase="uploading")
+        return CheckpointStatus(step=step, complete=False, phase="failed" if released else "uploading")
     return CheckpointStatus(step=step, complete=False, phase="saving")

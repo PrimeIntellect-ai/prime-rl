@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import orjson
+import msgspec
 from verifiers.v1.delta import EpisodeAssembly
 
 from prime_rl.monitors.file.traces import get_trace_dir
@@ -54,8 +54,8 @@ def list_pending(output_dir: Path) -> list[dict[str, Any]]:
     rows = []
     for path in pending_dir.glob("*.json"):
         try:
-            rows.append(orjson.loads(path.read_bytes()))
-        except (FileNotFoundError, orjson.JSONDecodeError):
+            rows.append(msgspec.json.decode(path.read_bytes()))
+        except (FileNotFoundError, msgspec.DecodeError):
             continue  # gone or mid-write: it is not pending anymore, or not yet
     return rows
 
@@ -67,7 +67,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
     for line in data[:end].splitlines():
         if not line.strip():
             continue
-        delta = orjson.loads(line)
+        delta = msgspec.json.decode(line)
         dispatch = delta.pop("dispatch", dispatch)
         # KeyError("open") when a file lost its header line, IndexError when it lost a
         # delta that later links point into (the live buffer drops the oldest under load)
@@ -85,7 +85,7 @@ def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     assembly = EpisodeAssembly()
     try:
         _, dispatch = fold_lines(data, {}, assembly)
-    except (orjson.JSONDecodeError, KeyError, IndexError):
+    except (msgspec.DecodeError, KeyError, IndexError):
         return None
     if not assembly.traces:
         return None
@@ -124,7 +124,7 @@ class LiveFolds:
                     return None
                 try:
                     read, dispatch = fold_lines(data, dispatch, assembly)
-                except (orjson.JSONDecodeError, KeyError, IndexError):
+                except (msgspec.DecodeError, KeyError, IndexError):
                     self._folds.pop(path, None)
                     return None
                 consumed += read
@@ -132,8 +132,8 @@ class LiveFolds:
             if not assembly.traces:
                 return None
             (trace,) = assembly.traces.values()
-            snapshot = orjson.dumps((dispatch, trace), option=orjson.OPT_NON_STR_KEYS)
-        return tuple(orjson.loads(snapshot))
+            snapshot = msgspec.json.encode((dispatch, trace))
+        return tuple(msgspec.json.decode(snapshot))
 
     def forget_missing(self, live_dir: Path) -> None:
         present = set(live_dir.glob("*.jsonl")) if live_dir.is_dir() else set()

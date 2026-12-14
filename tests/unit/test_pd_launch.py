@@ -274,3 +274,315 @@ def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str],
             engine_module.engine(config)
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path: Path):
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    from prime_rl.components.engine import engine
+    from prime_rl.components.mooncake import (
+        build_mooncake_client_cmd,
+        build_mooncake_master_cmd,
+        build_standalone_store_config,
+        resolve_device_name,
+    )
+    from prime_rl.configs.base import Placement, dump_components
+    from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
+    from prime_rl.configs.components.mooncake import MooncakeMasterConfig
+    from prime_rl.configs.entrypoints.rl import RLConfig
+    from prime_rl.entrypoints.inference import inference_local
+    from prime_rl.entrypoints.mooncake import MooncakeMasterEntrypointConfig, resolve_mooncake_master_config
+    from prime_rl.entrypoints.rl import rl
+    from prime_rl.utils.process import wait_for_port
+
+    # Disaggregated InferenceConfig and RLConfig emit a strict mooncake component with max(lease_ttl_s).
+    pd_inf = InferenceConfig(
+        kv_cache_offload={
+            "type": "mooncake",
+            "cpu": {"num_bytes": 1000},
+            "disk": {"path": "/mnt/kv"},
+            "lease_ttl_s": 45.5,
+            "device_name": "mlx5_0",
+        },
+        deployment={
+            "type": "disaggregated",
+            "decode_kv_cache_offload": {
+                "type": "mooncake",
+                "cpu": {"num_bytes": 0},
+                "lease_ttl_s": 60.0,
+            },
+        },
+        slurm={},
+    )
+    assert pd_inf.components()["mooncake"] == MooncakeMasterConfig(lease_ttl_s=60.0, disk_path=Path("/mnt/kv"))
+    assert pd_inf.placement()["mooncake"] == Placement()
+    assert build_mooncake_master_cmd(pd_inf.mooncake_master_config()) == [
+        "mooncake_master",
+        "-rpc_port=50051",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        "-http_metadata_server_port=8080",
+        "-default_kv_lease_ttl=60000",
+        "-enable_offload=true",
+        "-root_fs_dir=/mnt/kv",
+    ]
+    assert build_mooncake_master_cmd(MooncakeMasterConfig(lease_ttl_s=30.0)) == [
+        "mooncake_master",
+        "-rpc_port=50051",
+        "-enable_http_metadata_server",
+        "-http_metadata_server_host=0.0.0.0",
+        "-http_metadata_server_port=8080",
+        "-default_kv_lease_ttl=30000",
+    ]
+
+    # RLConfig allows type = "mooncake" when slurm=None so Kubernetes compilers (dump_components) succeed.
+    k8s_rl = RLConfig(
+        output_dir=tmp_path / "k8s-rl",
+        trainer={},
+        orchestrator={},
+        inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 45.0}},
+    )
+    assert dump_components(k8s_rl)["mooncake"] == {"lease_ttl_s": 45.0, "disk_path": None}
+    assert k8s_rl.placement()["mooncake"] == Placement()
+
+    # Backwards-compatible entrypoints.mooncake wrapper resolves InferenceSection + --role-configs.
+    pd_base = tmp_path / "inference-pd-base.json"
+    pd_base.write_text(json.dumps({"deployment": {"type": "disaggregated"}}))
+    prefill_role = tmp_path / "inference-prefill.json"
+    prefill_role.write_text(
+        json.dumps({"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 75.0}})
+    )
+    decode_role = tmp_path / "inference-decode.json"
+    decode_role.write_text(json.dumps({"kv_cache_offload": None}))
+    parsed_roles = cli(
+        MooncakeMasterEntrypointConfig,
+        args=["@", pd_base.as_posix(), "--role-configs", prefill_role.as_posix(), decode_role.as_posix()],
+    )
+    assert resolve_mooncake_master_config(parsed_roles) == MooncakeMasterConfig(lease_ttl_s=75.0, disk_path=None)
+
+    # Strict EngineConfig JSON (with weight_broadcast, pd_kv_transfer, pd_sidecar) also resolves cleanly.
+    from prime_rl.configs.components.engine import EngineConfig as StrictEngineConfig
+
+    strict_prefill_path = tmp_path / "strict-prefill.json"
+    strict_prefill_path.write_text(
+        StrictEngineConfig(
+            kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 512}, "lease_ttl_s": 80.0},
+            pd_kv_transfer={},
+        ).model_dump_json()
+    )
+    strict_decode_path = tmp_path / "strict-decode.json"
+    strict_decode_path.write_text(
+        StrictEngineConfig(
+            kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 256}, "lease_ttl_s": 40.0},
+            pd_kv_transfer={},
+            pd_sidecar={"port_offset": 100},
+        ).model_dump_json()
+    )
+    resolved_strict = resolve_mooncake_master_config(
+        cli(
+            MooncakeMasterEntrypointConfig,
+            args=[
+                "@",
+                strict_prefill_path.as_posix(),
+                "--role-configs",
+                strict_prefill_path.as_posix(),
+                strict_decode_path.as_posix(),
+            ],
+        )
+    )
+    assert resolved_strict == MooncakeMasterConfig(lease_ttl_s=80.0, disk_path=None)
+
+    with pytest.raises(ValueError, match="No Mooncake"):
+        resolve_mooncake_master_config(MooncakeMasterEntrypointConfig())
+
+    offload = MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 4096}, disk={"path": "/mnt/kv"}, device_name="mlx5_0")
+    assert build_mooncake_client_cmd(offload, local_ip="10.0.0.2", master_host="mc-master") == [
+        "mooncake_client",
+        "-host=10.0.0.2",
+        "-port=50052",
+        "-master_server_address=mc-master:50051",
+        "-metadata_server=http://mc-master:8080/metadata",
+        "-protocol=rdma",
+        "-global_segment_size=4096",
+        "-device_names=mlx5_0",
+        "-enable_offload=true",
+    ]
+    assert build_standalone_store_config(offload, master_host="mc-master") == {
+        "mode": "standalone-store",
+        "global_segment_size": 0,
+        "local_buffer_size": 4294967296,
+        "protocol": "rdma",
+        "device_name": "mlx5_0",
+        "master_server_address": "mc-master:50051",
+        "metadata_server": "http://mc-master:8080/metadata",
+        "enable_offload": True,
+    }
+
+    # MOONCAKE_DEVICE_NAME env takes precedence over recipe device_name.
+    monkeypatch.setenv("MOONCAKE_DEVICE_NAME", "mlx5_2,mlx5_3")
+    assert resolve_device_name(offload) == "mlx5_2,mlx5_3"
+    monkeypatch.delenv("MOONCAKE_DEVICE_NAME", raising=False)
+    assert resolve_device_name(offload) == "mlx5_0"
+
+    # wait_for_port handles ready, early process exit, and timeout.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        wait_for_port("127.0.0.1", srv.getsockname()[1], timeout=2.0, poll_interval=0.05)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        unused_port = probe.getsockname()[1]
+
+    exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+    exited.wait(timeout=5)
+    with pytest.raises(RuntimeError, match="exited with code 7"):
+        wait_for_port("127.0.0.1", unused_port, timeout=5.0, poll_interval=0.05, process=exited, name="client")
+    with pytest.raises(TimeoutError, match="Timed out"):
+        wait_for_port("127.0.0.1", unused_port, timeout=0.1, poll_interval=0.02)
+
+    # Local engine/inference_local/rl fail fast without MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH.
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        engine(EngineConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
+    with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        inference_local(InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
+    run_dir = tmp_path / "run"
+    with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        rl(
+            RLConfig(
+                output_dir=run_dir,
+                trainer={},
+                orchestrator={},
+                inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}}},
+            )
+        )
+    assert not run_dir.exists()
+
+
+def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
+    from prime_rl.components.mooncake import (
+        CACHELIB_SLAB_SIZE,
+        _discover_active_rdma_devices,
+        _filter_nccl_ib_hca,
+        _group_devices_by_numa,
+        _parse_cpulist,
+        _split_segment_bytes,
+        plan_mooncake_clients,
+    )
+    from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
+
+    devices = [f"mlx5_{i}" for i in range(8)] + ["mlx5_8", "mlx5_bond_0"]
+    assert _filter_nccl_ib_hca(devices, "=mlx5_0:1,mlx5_1:1,mlx5_bond_0") == ["mlx5_0", "mlx5_1", "mlx5_bond_0"]
+    assert _filter_nccl_ib_hca(devices, "^mlx5_bond_0") == [f"mlx5_{i}" for i in range(9)]
+    assert _filter_nccl_ib_hca(devices, "^=mlx5_bond_0,mlx5_8") == [f"mlx5_{i}" for i in range(8)]
+    assert _filter_nccl_ib_hca(devices, "mlx5_0,mlx5_1") == ["mlx5_0", "mlx5_1"]
+
+    assert _parse_cpulist("0-2, 5, 7-8") == {0, 1, 2, 5, 7, 8}
+
+    gib4 = 4 * 1024**3
+    assert _split_segment_bytes(gib4, 2) == [gib4 // 2, gib4 // 2]
+    assert _split_segment_bytes(3 * CACHELIB_SLAB_SIZE, 2) == [2 * CACHELIB_SLAB_SIZE, CACHELIB_SLAB_SIZE]
+    assert _split_segment_bytes(CACHELIB_SLAB_SIZE, 2) == [CACHELIB_SLAB_SIZE]
+
+    sysfs_ib = tmp_path / "ib"
+    for name, state, numa in [("mlx5_0", "4: ACTIVE", "0"), ("mlx5_4", "4: ACTIVE", "1"), ("mlx5_8", "1: DOWN", "0")]:
+        port_dir = sysfs_ib / name / "ports" / "1"
+        port_dir.mkdir(parents=True)
+        (port_dir / "state").write_text(state)
+        dev_dir = sysfs_ib / name / "device"
+        dev_dir.mkdir(parents=True)
+        (dev_dir / "numa_node").write_text(numa)
+
+    monkeypatch.setenv("NCCL_IB_HCA", "mlx5_0,mlx5_4")
+    discovered = _discover_active_rdma_devices(sysfs_ib=sysfs_ib, sysfs_verbs=tmp_path / "missing")
+    assert discovered == ["mlx5_0", "mlx5_4"]
+    numa_groups = _group_devices_by_numa(discovered, sysfs_ib=sysfs_ib)
+    assert numa_groups == {0: ["mlx5_0"], 1: ["mlx5_4"]}
+
+    offload = MooncakeKVCacheOffloadConfig(cpu={"num_bytes": gib4})
+    all_8 = [f"mlx5_{i}" for i in range(8)]
+    groups_2 = {0: all_8[:4], 1: all_8[4:]}
+
+    plans, store_dev = plan_mooncake_clients(
+        offload,
+        device_name=",".join(all_8),
+        mbind_ok=True,
+        discovered_devices=all_8,
+        device_numa_groups=groups_2,
+        gpu_numa_nodes={0, 1},
+    )
+    assert plans == [(50052, ",".join(all_8), gib4, None)]
+    assert store_dev == ",".join(all_8)
+
+    plans_1gpu, store_dev_1gpu = plan_mooncake_clients(
+        offload,
+        device_name="",
+        mbind_ok=False,
+        discovered_devices=all_8,
+        device_numa_groups=groups_2,
+        gpu_numa_nodes={0},
+    )
+    assert plans_1gpu == [(50052, "mlx5_0,mlx5_1,mlx5_2,mlx5_3", gib4, 0)]
+    assert store_dev_1gpu == ",".join(all_8)
+
+    plans_8gpu, store_dev_8gpu = plan_mooncake_clients(
+        offload,
+        device_name=",".join(all_8),
+        mbind_ok=False,
+        discovered_devices=all_8,
+        device_numa_groups=groups_2,
+        gpu_numa_nodes={0, 1},
+    )
+    assert plans_8gpu == [
+        (50052, "mlx5_0,mlx5_1,mlx5_2,mlx5_3", gib4 // 2, 0),
+        (50053, "mlx5_4,mlx5_5,mlx5_6,mlx5_7", gib4 // 2, 1),
+    ]
+    assert store_dev_8gpu == ",".join(all_8)
+
+
+def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):
+    """SLURM templates launch ``mooncake @ mooncake.json`` and ``mooncake-client @ engine[-role].json``."""
+    from prime_rl.components.mooncake import MooncakeClientConfig
+
+    offload = {"type": "mooncake", "cpu": {"num_bytes": 2**30}}
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 2},
+        slurm={},
+        output_dir=tmp_path,
+        kv_cache_offload=offload,
+    )
+    write_component_configs(tmp_path, config.components())
+    script_path = tmp_path / "inference.sbatch"
+    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
+    script = script_path.read_text()
+    assert 'uv run mooncake @ "$CONFIG_DIR/mooncake.json"' in script
+    assert 'uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG"' in script
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine.json"' in script
+    assert "mooncake_master -rpc_port" not in script
+    assert "MOONCAKE_JSON" not in script
+
+    pd_config = InferenceConfig(
+        deployment={"type": "disaggregated"},
+        slurm={},
+        output_dir=tmp_path / "pd",
+        kv_cache_offload=offload,
+    )
+    pd_script_path = tmp_path / "pd-inference.sbatch"
+    write_slurm_script(pd_config, tmp_path / "pd/engine.json", tmp_path / "pd/logs", pd_script_path)
+    pd_script = pd_script_path.read_text()
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-prefill.json"' in pd_script
+    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-decode.json"' in pd_script
+
+    parsed = cli(
+        MooncakeClientConfig,
+        args=["@", (tmp_path / "engine.json").as_posix(), "--master-host", "mc-head", "--local-ip", "10.0.0.2"],
+    )
+    assert parsed.master_host == "mc-head"
+    assert parsed.local_ip == "10.0.0.2"
+    assert parsed.kv_cache_offload is not None
+    assert parsed.kv_cache_offload.type == "mooncake"
