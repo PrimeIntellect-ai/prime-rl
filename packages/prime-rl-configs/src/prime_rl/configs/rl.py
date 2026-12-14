@@ -572,6 +572,34 @@ class RLConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def auto_setup_kv_programming(self):
+        """Propagate stateful KV-cache programming settings between orchestrator and inference."""
+        kv_enabled = self.orchestrator.kv_programming or (
+            self.inference is not None and self.inference.enable_kv_mutations
+        )
+        if not kv_enabled:
+            return self
+        self.orchestrator.kv_programming = True
+        self.trainer.kv_programming = True
+        if self.inference is not None:
+            self.inference.enable_kv_mutations = True
+            if self.inference.deployment.type == "disaggregated":
+                raise ValueError(
+                    "KV-cache programming (orchestrator.kv_programming / inference.enable_kv_mutations) "
+                    "is not supported with disaggregated P/D deployments."
+                )
+            if self.inference.vllm.api_server_count > 1:
+                warnings.warn(
+                    f"KV-cache programming requires inference.vllm.api_server_count=1 "
+                    f"(was {self.inference.vllm.api_server_count}); setting api_server_count=1.",
+                    stacklevel=2,
+                )
+                self.inference.vllm.api_server_count = 1
+            if self.deployment.type == "single_node" and "router" not in self.inference.model_fields_set:
+                self.inference.router = None
+        return self
+
+    @model_validator(mode="after")
     def validate_llmd_no_routed_experts(self):
         """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node).
 

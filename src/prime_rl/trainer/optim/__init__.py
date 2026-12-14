@@ -61,8 +61,10 @@ def setup_optimizer(
     if full_offload and config.type not in ("adamw", "sign_sgd"):
         raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
     if full_offload and config.max_norm is not None:
-        get_logger().warning("Disabling gradient clipping because CPU optimizer offload updates during backward")
-        config.max_norm = None
+        get_logger().info(
+            f"Full CPU offload with gradient clipping (max_norm={config.max_norm}): "
+            "using synchronous CPU optimizer step after backward"
+        )
     optimizer_named_params = named_params
     master_weights = None
     if full_offload:

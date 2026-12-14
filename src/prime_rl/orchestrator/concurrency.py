@@ -757,7 +757,9 @@ class ConcurrencyController(Reconfigurable):
                 return
         if self.direction > 0 and self.ceiling is not None and base.cap * step > self.ceiling:
             step = STEP_MIN
-        cap = int(self.clamp(base.cap * step**self.direction))
+        raw = base.cap * step**self.direction
+        rounded = math.ceil(raw) if self.direction > 0 else math.floor(raw)
+        cap = int(self.clamp(rounded))
         if cap == base.cap:
             # At a bound of the band: hold there and step the other way next
             self.direction = -self.direction

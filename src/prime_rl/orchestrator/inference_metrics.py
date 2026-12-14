@@ -320,6 +320,7 @@ class InferenceMetricsCollector:
         roles: list[str | None] | None = None,
         on_load: Callable[[list[EngineLoadSample]], None] | None = None,
         log_metrics: bool = True,
+        exclude_deferred_waiting: bool = False,
     ):
         self.endpoints = build_metrics_endpoints(admin_clients, roles=roles)
         self.previous: dict[tuple[str, str], TimedSnapshot] = {}
@@ -328,6 +329,7 @@ class InferenceMetricsCollector:
         self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
         self.on_load = on_load
         self.log_metrics = log_metrics
+        self.exclude_deferred_waiting = exclude_deferred_waiting
         get_logger().info(
             "Collecting inference metrics from "
             + ", ".join(f"{endpoint.name}={endpoint.key}" for endpoint in self.endpoints)
@@ -427,12 +429,28 @@ class InferenceMetricsCollector:
             kv_capacity_tokens = int(num_gpu_blocks) * int(block_size)
 
         previous = self.previous.get(sample.key)
+        gauges = sample.snapshot.gauges
+        if self.exclude_deferred_waiting:
+            # Parked KV-programming streaming sessions (`WAITING_FOR_STREAMING_REQ`)
+            # are reported by vLLM under `num_requests_waiting_by_reason{reason="deferred"}`
+            # (and included in `num_requests_waiting`). Count only true capacity queueing
+            # so `ConcurrencyController` does not mistake tool-parked sessions for overload.
+            if "num_requests_waiting_reason_capacity" in gauges:
+                waiting = int(gauges["num_requests_waiting_reason_capacity"])
+            else:
+                waiting = max(
+                    0,
+                    int(gauges.get("num_requests_waiting", 0.0))
+                    - int(gauges.get("num_requests_waiting_reason_deferred", 0.0)),
+                )
+        else:
+            waiting = int(gauges.get("num_requests_waiting", 0.0))
         return EngineLoadSample(
             engine_id=sample.engine_id,
             role=sample.endpoint.role,
             kv_capacity_tokens=kv_capacity_tokens,
             max_model_len=self.max_model_len_by_endpoint.get(sample.endpoint.key),
-            waiting=int(sample.snapshot.gauges.get("num_requests_waiting", 0.0)),
+            waiting=waiting,
             finished_delta=counter_delta(sample, previous, ("request_success", "request_success_total")),
             generation_tokens_delta=counter_delta(sample, previous, ("generation_tokens", "generation_tokens_total")),
             latency_delta=histogram_sum_delta(sample, previous, "e2e_request_latency_seconds"),

@@ -616,17 +616,25 @@ class GradientOffloadManager:
             raise RuntimeError("Gradient clipping cannot run after optimizer-in-backward has started")
         self.wait()
         local_squared_norm = sum(
-            torch.linalg.vector_norm(buffer.accumulator, dtype=torch.float32).square().item()
+            torch.linalg.vector_norm(buffer.accumulator, dtype=torch.float64).square().item()
             for buffer in self._buffers.values()
             if buffer.initialized
         )
-        local_squared_norm *= self._gradient_scale**2
-        total_norm = torch.tensor(local_squared_norm, dtype=torch.float32, device="cuda")
+        local_squared_norm *= float(self._gradient_scale) ** 2
+        total_norm = torch.tensor(local_squared_norm, dtype=torch.float64, device="cuda")
         dist.all_reduce(total_norm, op=dist.ReduceOp.SUM)
         total_norm.div_(self._dp_replicate).sqrt_()
+        if not torch.isfinite(total_norm):
+            get_logger().warning(
+                f"Non-finite gradient norm ({total_norm.item()}) under full CPU offload; skipping optimizer step"
+            )
+            for buffer in self._buffers.values():
+                buffer.initialized = False
+            self._gradient_scale = 0.0
+            return total_norm.to(torch.float32)
         clip_coefficient = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0).item()
         self._gradient_scale *= clip_coefficient
-        return total_norm
+        return total_norm.to(torch.float32)
 
     def load_cpu_chunk(self, chunk_idx: int, *, wait: bool = True) -> list[torch.Tensor | None]:
         if wait:

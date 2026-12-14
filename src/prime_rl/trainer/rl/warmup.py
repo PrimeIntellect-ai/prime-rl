@@ -42,14 +42,68 @@ def warmup_micro_batches(seq_len: int, multiple: int) -> list[list[int]]:
 
 
 def warmup_routed_experts(model: nn.Module, num_tokens: int, generator: torch.Generator) -> Tensor | None:
-    """Distinct random experts per token and layer, in the layout inference returns for router replay."""
+    """Distinct random experts per token and layer visit, in the layout inference returns for router replay."""
     routers = [moe.router for moe in iter_moe_blocks(model)]
     if not routers:
         return None
     num_experts = min(router.num_experts for router in routers)
-    num_layers = len(get_language_model(model).layers)
+    text_cfg = getattr(model.config, "text_config", model.config)
+    num_layers = int(getattr(text_cfg, "num_layer_visits", len(get_language_model(model).layers)))
     first = torch.randint(0, num_experts, (1, num_tokens, num_layers, 1), generator=generator, dtype=torch.int32)
     return (first + torch.arange(routers[0].top_k, dtype=torch.int32)) % num_experts
+
+
+def _warmup_mutation_programs(doc_lens: list[int], unit_block_size: int = 16) -> list[str]:
+    """Build synthetic Inkling-2 `MutationProgram` JSON strings matching `doc_lens` so trainer warmup
+    pre-compiles the exact MVCC `flex_attention` + `sconv_src_idx` graph shapes used by KV-programming RL."""
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp, MutationProgram, TurnSegment
+
+    progs: list[str] = []
+    for idx, doc_len in enumerate(doc_lens):
+        if doc_len >= 12:
+            t0_len = doc_len // 2
+            t1_len = doc_len - t0_len
+            # Evict non-tail tokens (preserving the last 3 tokens so sconv stays sequential,
+            # matching the production KV controller's sconv tail guard).
+            prog = MutationProgram(
+                rollout_id=f"warmup-{idx}",
+                metadata={"unit_block_size": unit_block_size},
+                segments=[
+                    TurnSegment(
+                        turn_idx=0,
+                        input_token_ids=[0] * t0_len,
+                        generated_token_ids=[],
+                        rollout_logprobs=[],
+                        dropped_trailing_token=False,
+                        edits_after_turn=[
+                            MutationOp(op="evict_and_compact_tokens", positions=[0, 1])
+                        ],
+                    ),
+                    TurnSegment(
+                        turn_idx=1,
+                        input_token_ids=[0] * t1_len,
+                        generated_token_ids=[],
+                        rollout_logprobs=[],
+                        dropped_trailing_token=False,
+                    ),
+                ],
+            )
+        else:
+            prog = MutationProgram(
+                rollout_id=f"warmup-{idx}",
+                metadata={"unit_block_size": unit_block_size},
+                segments=[
+                    TurnSegment(
+                        turn_idx=0,
+                        input_token_ids=[0] * doc_len,
+                        generated_token_ids=[],
+                        rollout_logprobs=[],
+                        dropped_trailing_token=False,
+                    )
+                ],
+            )
+        progs.append(prog.to_json())
+    return progs
 
 
 def synthetic_micro_batch(
@@ -88,6 +142,12 @@ def synthetic_micro_batch(
         ref_kl_weights=None,
         staleness=None,
     )
+    if config.kv_programming:
+        text_cfg = getattr(model.config, "text_config", model.config)
+        model_type = getattr(text_cfg, "model_type", "")
+        if str(model_type).startswith("inkling2"):
+            micro_batch["mutation_programs"] = _warmup_mutation_programs(doc_lens, unit_block_size=16)
+            micro_batch["kv_unit_block_size"] = 16
     if config.loss.type == "icepop" and config.loss.score_centering:
         k = config.loss.score_centering_topk
         first = torch.randint(0, vocab_size, (num_tokens, 1), generator=generator, dtype=torch.int32)

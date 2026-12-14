@@ -12,6 +12,10 @@ def apply_shared_vllm_patches():
     vLLM swallows plugin load failures (``load_plugins_by_group`` logs and continues), so a broken
     entry-point target silently skips ALL of these patches.
     """
+    if os.environ.get("PRIME_RL_KV_ONLY_PLUGIN") == "1":
+        monkey_patch_kv_mutations_rpc()
+        return
+
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
 
@@ -23,6 +27,7 @@ def apply_shared_vllm_patches():
     monkey_patch_routed_experts_with_pd_connectors()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     monkey_patch_routed_experts_cut_loaded_prefix_hits()
+    monkey_patch_routed_experts_layer_visits()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     monkey_patch_strip_routed_experts_from_chat()
     monkey_patch_skip_prompt_routing_for_chat()
@@ -39,9 +44,268 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_dspark_dp_compile_cache()
+    monkey_patch_nixl_bidirectional_single_pull()
+    monkey_patch_nixl_sliding_window_backoff()
+    monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    monkey_patch_keep_pause_ignores_held_kv()
+    monkey_patch_freeze_nixl_leases_during_keep_pause()
+    from prime_rl.inference.vllm.models.inkling2 import register as register_inkling2
+
+    register_inkling2()
+    monkey_patch_kv_mutations_rpc()
     # Set by `server()` when the LoRA target modules include no expert layers.
     if os.environ.get("PRIME_NO_MOE_LORA") == "1":
         monkey_patch_no_moe_lora()
+
+
+def monkey_patch_nixl_bidirectional_single_pull():
+    """Bidirectional NIXL: a prefill request that comes back through the connector lookup after its D->P pull
+    prefills locally instead of waiting for a second read.
+
+    With ``bidirectional_kv_xfer``, the next turn's prefill request carries decode's block ids, and the first lookup
+    registers the D->P read and marks them ``_remote_blocks_processed``. If the read fails under the ``recompute``
+    load-failure policy (e.g. prefill declines it because decode's blocks are close to their TTL), or the request is
+    preempted after the pull and its blocks are evicted, the request goes through the lookup again. That lookup
+    still offered decode's tokens, so the request waited in ``WAITING_FOR_REMOTE_KVS`` for a read that is never
+    issued, holding its blocks: under load the prefill instance stalls. Backport of vllm-project/vllm#64860.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+
+    cls = pull_scheduler.NixlPullConnectorScheduler
+    original = cls.get_num_new_matched_tokens
+    if getattr(original, "_prime_rl_single_pull", False):
+        return
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        params = request.kv_transfer_params
+        if (
+            params is not None
+            and params.get("do_remote_decode")
+            and params.get("_remote_blocks_processed")
+            and not params.get("do_remote_prefill")
+        ):
+            return 0, False
+        return original(self, request, num_computed_tokens)
+
+    get_num_new_matched_tokens._prime_rl_single_pull = True
+    cls.get_num_new_matched_tokens = get_num_new_matched_tokens
+
+
+def monkey_patch_nixl_sliding_window_backoff():
+    """P/D with sliding-window layers: leave the last prompt token to decode, as for Mamba.
+
+    Decode recomputes the last prompt token to sample the first output token. If prefill transfers the whole prompt,
+    the sliding-window group is laid out for the next position, which drops the oldest block of the window whenever
+    ``N - W + 1`` is a multiple of the block size: the recomputed token then attends to the null block. Prefill
+    therefore stops one token short and decode recomputes it with its window intact (DeepSeek V4's compressor
+    caches are sliding-window specs). Backport of vllm-project/vllm#65584 (NIXL side).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_scheduler
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    cls = base_scheduler.NixlBaseConnectorScheduler
+    original = cls._prefill_backoff
+    if getattr(original, "_prime_rl_sliding_window", False):
+        return
+
+    def _prefill_backoff(self) -> int:
+        has_sliding_window = getattr(self, "_prime_rl_has_sliding_window", None)
+        if has_sliding_window is None:
+            has_sliding_window = any(
+                isinstance(group.kv_cache_spec, SlidingWindowSpec) for group in self.kv_cache_config.kv_cache_groups
+            )
+            self._prime_rl_has_sliding_window = has_sliding_window
+        return max(original(self), 1 if has_sliding_window else 0)
+
+    _prefill_backoff._prime_rl_sliding_window = True
+    cls._prefill_backoff = _prefill_backoff
+
+
+def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
+    """Keep, per KV cache group, only the blocks that hold positions ``[0, num_tokens)``.
+
+    Block lists are positional from token 0 for every attention group (sliding-window groups pad out-of-window
+    positions with null blocks), so the blocks to keep are the first ``cdiv(num_tokens, block_size)``. SSM groups hold
+    one running state, not positions, and stay as they are.
+    """
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    trimmed = []
+    for group, blocks in zip(kv_cache_groups, block_ids, strict=True):
+        spec = group.kv_cache_spec
+        if isinstance(spec, MambaSpec):
+            trimmed.append(blocks)
+            continue
+        keep = -(-num_tokens // spec.block_size)
+        trimmed.append(list(blocks)[:keep])
+    return tuple(trimmed)
+
+
+def monkey_patch_nixl_bidirectional_spec_decode_coverage():
+    """Bidirectional NIXL with speculative decoding: decode's handle covers only tokens with valid KV.
+
+    When a request finishes, decode exports its retained blocks for the next turn's prefill with
+    ``remote_num_tokens = request.num_computed_tokens``. With speculative decoding, the last step also computed the
+    drafted positions after the final token; the request ends before a rejection rolls them back, so the count
+    includes positions holding rejected drafts' KV (e.g. 42 for 23 prompt + 16 output tokens with 3 drafts). Only
+    ``num_tokens - 1`` positions hold KV of the actual sequence: every token but the last was an input. Prefill would
+    load the stale draft KV, and a router that checks coverage against the tokens it has seen drops every such
+    handle, so the readback never happens. The extra positions can also add a trailing block, and prefill pairs block
+    lists from their ends, which would shift every block.
+
+    Report ``num_tokens - 1`` and drop the blocks past it, per KV cache group, before vLLM clips sliding-window
+    groups to their in-window tail (clipping a list with an extra trailing block would cut a block the window needs).
+    Without speculative decoding, ``num_computed_tokens`` is already ``num_tokens - 1`` and nothing changes.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.v1.request import RequestStatus
+
+    cls = pull_scheduler.NixlPullConnectorScheduler
+    original = cls.request_finished
+    if getattr(original, "_prime_rl_spec_decode_coverage", False):
+        return
+
+    def request_finished(self, request, block_ids):
+        params = request.kv_transfer_params
+        valid = request.num_tokens - 1
+        if (
+            getattr(self, "is_bidirectional_kv_xfer_enabled", False)
+            and params
+            and not params.get("do_remote_decode")
+            and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
+            and 0 < valid < request.num_computed_tokens
+        ):
+            block_ids = trim_block_ids_to_tokens(block_ids, self.kv_cache_config.kv_cache_groups, valid)
+            computed = request.num_computed_tokens
+            request.num_computed_tokens = valid
+            try:
+                return original(self, request, block_ids)
+            finally:
+                request.num_computed_tokens = computed
+        return original(self, request, block_ids)
+
+    request_finished._prime_rl_spec_decode_coverage = True
+    cls.request_finished = request_finished
+
+
+def monkey_patch_keep_pause_ignores_held_kv():
+    """A ``keep`` pause completes without waiting for KV blocks held for another instance.
+
+    A paused engine reports itself idle, which completes a ``keep`` pause, once the scheduler has no requests. Under
+    P/D, the scheduler also counts finished requests whose blocks it holds for a remote reader: prefill holds each
+    finished prefill until decode pulls it, and decode's lease heartbeats keep that hold alive while the request waits
+    in decode's queue; with bidirectional transfer, decode holds each finished turn for up to its TTL so the next
+    turn's prefill can read it. Pausing for a weight update therefore waits for decode to admit its whole queue and
+    for every held turn to be read or expire, which takes many minutes under load.
+
+    While the scheduler is paused with ``PAUSED_ALL``, count only requests the next step must still report as
+    finished. The held blocks stay allocated, a weight update does not touch them, remote reads of them proceed without
+    this engine stepping, and the engine processes their completion or expiry once it resumes. The paused peer sends no
+    lease heartbeats, so ``monkey_patch_freeze_nixl_leases_during_keep_pause`` keeps those leases from expiring meanwhile.
+    """
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    original = Scheduler.has_finished_requests
+    if getattr(original, "_prime_rl_keep_pause", False):
+        return
+
+    def has_finished_requests(self) -> bool:
+        if self.pause_state == PauseState.PAUSED_ALL:
+            return bool(self.finished_req_ids)
+        return original(self)
+
+    has_finished_requests._prime_rl_keep_pause = True
+    Scheduler.has_finished_requests = has_finished_requests
+
+
+def freeze_send_leases(nixl_worker) -> None:
+    """Record the time each unexpired NIXL send lease has left; expired leases are not recorded, so not revived."""
+    import time
+
+    now = time.perf_counter()
+    nixl_worker._prime_rl_frozen_leases = {
+        req_id: expires - now for req_id, expires in nixl_worker._reqs_to_send.items() if expires > now
+    }
+
+
+def thaw_send_leases(nixl_worker) -> None:
+    """Give each lease recorded by ``freeze_send_leases`` that is still outstanding its recorded remaining time from
+    now, keeping a later deadline set by a heartbeat. Leases granted since the freeze stay as they are."""
+    import time
+
+    now = time.perf_counter()
+    frozen = getattr(nixl_worker, "_prime_rl_frozen_leases", None) or {}
+    for req_id, remaining in frozen.items():
+        if req_id in nixl_worker._reqs_to_send:
+            nixl_worker._reqs_to_send[req_id] = max(nixl_worker._reqs_to_send[req_id], now + remaining)
+    nixl_worker._prime_rl_frozen_leases = None
+
+
+def _nixl_workers() -> list:
+    """The NIXL connector workers in this worker process, also inside a MultiConnector."""
+    from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    if not has_kv_transfer_group():
+        return []
+    group = get_kv_transfer_group()
+    connectors = getattr(group, "sub_connectors", None) or [group]
+    workers = [getattr(connector, "connector_worker", None) for connector in connectors]
+    return [worker for worker in workers if isinstance(worker, NixlBaseConnectorWorker)]
+
+
+def _freeze_nixl_send_leases(_worker) -> None:
+    for nixl_worker in _nixl_workers():
+        freeze_send_leases(nixl_worker)
+
+
+def _thaw_nixl_send_leases(_worker) -> None:
+    for nixl_worker in _nixl_workers():
+        thaw_send_leases(nixl_worker)
+
+
+def monkey_patch_freeze_nixl_leases_during_keep_pause():
+    """NIXL send leases keep their remaining time across a ``keep`` pause.
+
+    A worker holds a finished request's blocks for a remote reader until the reader reports the read or the lease
+    expires; the reader extends the lease with heartbeats it sends as it steps. While both engines are paused for a
+    weight update, no heartbeats are sent or processed, and a lease that runs on wall-clock time would expire: on
+    resume the holder would release and reuse blocks the reader still reads.
+
+    A ``keep`` pause records each unexpired lease's remaining time in the engine's workers, and resume restores it from
+    the resume time before the next step reaps expired leases. Outside of a ``keep`` pause, vLLM's wall-clock lease
+    reaper is unchanged, so leases run down during slow steps as they do without this patch.
+    """
+    from vllm.v1.engine.core import EngineCore, EngineCoreProc
+
+    for cls in (EngineCore, EngineCoreProc):
+        original_pause = cls.__dict__["pause_scheduler"]
+        if getattr(original_pause, "_prime_rl_freeze_leases", False):
+            continue
+
+        def pause_scheduler(self, mode="abort", clear_cache=True, *args, _original=original_pause, **kwargs):
+            result = _original(self, mode, clear_cache, *args, **kwargs)
+            if mode == "keep" and self.vllm_config.kv_transfer_config is not None:
+                self.collective_rpc(_freeze_nixl_send_leases)
+                self._prime_rl_leases_frozen = True
+            return result
+
+        pause_scheduler._prime_rl_freeze_leases = True
+        cls.pause_scheduler = pause_scheduler
+
+    original_resume = EngineCore.resume_scheduler
+    if getattr(original_resume, "_prime_rl_freeze_leases", False):
+        return
+
+    def resume_scheduler(self) -> None:
+        original_resume(self)
+        if getattr(self, "_prime_rl_leases_frozen", False):
+            self.collective_rpc(_thaw_nixl_send_leases)
+            self._prime_rl_leases_frozen = False
+
+    resume_scheduler._prime_rl_freeze_leases = True
+    EngineCore.resume_scheduler = resume_scheduler
 
 
 def monkey_patch_block_outermost_mla_stride():
@@ -250,11 +514,80 @@ def monkey_patch_engine_gc():
     Worker.compile_or_warm_up_model = compile_or_warm_up_model
 
 
+def monkey_patch_aux_output_resumable_kv():
+    """Keep `AuxOutputWorkerConnector` coherent across resumable streaming rollbacks & KV mutations.
+
+    vLLM's async scheduler can execute one speculative decode step past a resumable turn's
+    stop token before `_handle_stopped_request` rolls `num_computed_tokens` back to
+    `safe_frontier`. Similarly, mid-session KV eviction/compaction or KV import/fork moves a
+    parked session's physical `token_start` backwards, forwards, or onto a non-block-aligned
+    position. Re-anchoring the worker request state right before `_commit_output` preserves
+    exact routed-experts capture without tripping stock monotonicity/contiguity assertions.
+    """
+    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+
+    if getattr(AuxOutputWorkerConnector, "_prl_resumable_kv_patched", False):
+        return
+
+    from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
+
+    original_commit_output = AuxOutputWorkerConnector._commit_output
+
+    def _commit_output(self, pending):
+        buf = self._buffer
+        if buf is not None:
+            block_size = int(buf.block_size)
+            for request_id, token_start in zip(pending.request_ids, pending.token_starts):
+                state = self._requests.get(request_id)
+                if state is None:
+                    continue
+                capture_start = int(token_start)
+                capture_cursor = state.capture_cursor
+                if capture_cursor is not None and capture_start < capture_cursor:
+                    # Async streaming stop-token rollback or KV eviction moved cursor backwards.
+                    reanchor_aux_worker_request_locked(
+                        self,
+                        request_id,
+                        capture_start,
+                        preserve_prefix=True,
+                    )
+                elif (
+                    capture_cursor is not None
+                    and capture_start > capture_cursor
+                    and capture_cursor >= state.scheduled_cursor
+                ):
+                    # KV import/append jumped forward without a spec-decode rejection gap.
+                    reanchor_aux_worker_request_locked(
+                        self,
+                        request_id,
+                        capture_start,
+                        preserve_prefix=False,
+                    )
+                elif (
+                    capture_cursor is None
+                    and capture_start % block_size != 0
+                    and request_id not in buf._requests
+                ):
+                    # First capture of a mid-block forked/re-anchored session.
+                    reanchor_aux_worker_request_locked(
+                        self,
+                        request_id,
+                        capture_start,
+                        preserve_prefix=False,
+                    )
+        return original_commit_output(self, pending)
+
+    AuxOutputWorkerConnector._commit_output = _commit_output
+    AuxOutputWorkerConnector._prl_resumable_kv_patched = True
+
+
 def monkey_patch_packed_aux_outputs():
     """Send each step's routed experts from the output worker to EngineCore as one ``PackedAuxOutputs``."""
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
     from prime_rl.inference.vllm.routed_experts import PackedAuxOutputs
+
+    monkey_patch_aux_output_resumable_kv()
 
     original_process_output = AuxOutputWorkerConnector.process_output
 
@@ -676,6 +1009,28 @@ def monkey_patch_routed_experts_cut_loaded_prefix_hits():
     Scheduler._get_local_prefix_cache_hit = _get_local_prefix_cache_hit
 
 
+def monkey_patch_routed_experts_layer_visits():
+    """Size the routed-experts capture buffer by layer visits when a model defines them.
+
+    The buffer has one row per hidden layer. A looped model (Inkling 2 Mini) runs some layers several
+    times and routes anew each time, so its text config exposes ``num_layer_visits`` and its MoE layers
+    capture to one row per visit.
+    """
+    from vllm.model_executor.layers.fused_moe import routed_experts_capturer
+
+    original = routed_experts_capturer._get_routed_experts_shape
+    if getattr(original, "_prime_rl_layer_visits", False):
+        return
+
+    def _get_routed_experts_shape(vllm_config):
+        num_layers, num_experts, num_experts_per_tok = original(vllm_config)
+        num_visits = getattr(vllm_config.model_config.hf_text_config, "num_layer_visits", None)
+        return num_visits or num_layers, num_experts, num_experts_per_tok
+
+    _get_routed_experts_shape._prime_rl_layer_visits = True
+    routed_experts_capturer._get_routed_experts_shape = _get_routed_experts_shape
+
+
 def monkey_patch_strip_routed_experts_from_chat():
     """Drop routed_experts from chat-completions responses.
 
@@ -1035,3 +1390,32 @@ def monkey_patch_dp_coordinator_startup_timeout():
             zmq_addr_pipe.close()
 
     DPCoordinator._wait_for_zmq_addrs = _patched_wait_for_zmq_addrs
+
+
+def monkey_patch_kv_mutations_rpc():
+    """Attach `EngineCore.kv_lab_rpc` and fork-hydration hook on `Scheduler.add_request`."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine.core import EngineCore
+
+    if not getattr(EngineCore, "_prime_rl_kv_mutations_patched", False):
+
+        def kv_lab_rpc(self, op: str, payload: dict | None = None):
+            from prime_rl.inference.vllm.kv_mutations.rpc_handler import handle_engine_core_rpc
+
+            return handle_engine_core_rpc(self, op, payload)
+
+        EngineCore.kv_lab_rpc = kv_lab_rpc
+        EngineCore._prime_rl_kv_mutations_patched = True
+
+    if not getattr(Scheduler, "_prime_rl_kv_fork_patched", False):
+        orig_add_request = Scheduler.add_request
+
+        def _kv_fork_add_request(self, request):
+            adapter = getattr(self, "_kv_lab_adapter", None)
+            if adapter is not None and request.request_id not in self.requests:
+                adapter.editor.hydrate_forked_request(request)
+            return orig_add_request(self, request)
+
+        Scheduler.add_request = _kv_fork_add_request
+        Scheduler._prime_rl_kv_fork_patched = True
+

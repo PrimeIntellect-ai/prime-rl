@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import math
+import pickle
+from collections import deque
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+
+from prime_rl.inference.vllm.kv_mutations import tp_worker_ops
+from prime_rl.inference.vllm.kv_mutations.editor import KVSessionEditor
+from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import (
+    KV_WORKER_RPC_ERROR_KEY,
+    worker_probe_attention,
+    worker_safe_call,
+)
+
+
+def _make_fake_worker(k_tensor: torch.Tensor, v_tensor: torch.Tensor, rank: int = 0) -> Any:
+    """Create a minimal fake vLLM worker holding `[2, num_blocks, block_size, H, D]` KV cache."""
+    raw = torch.stack([k_tensor, v_tensor], dim=0)
+    layer_obj = SimpleNamespace(kv_cache=raw)
+    model_runner = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"layer_0": layer_obj}),
+        kv_caches_by_layer={"layer_0": raw},
+    )
+    return SimpleNamespace(model_runner=model_runner, rank=rank)
+
+
+@pytest.mark.parametrize("metric", ["softmax", "dot", "cosine"])
+@pytest.mark.parametrize("value_weighted", [False, True])
+def test_worker_probe_attention_chunked_matches_unchunked_reference(
+    monkeypatch: pytest.MonkeyPatch, metric: str, value_weighted: bool
+) -> None:
+    torch.manual_seed(42)
+    num_blocks, block_size, num_heads, head_dim = 4, 8, 3, 16
+    k = torch.randn(num_blocks, block_size, num_heads, head_dim, dtype=torch.float32)
+    v = torch.randn(num_blocks, block_size, num_heads, head_dim, dtype=torch.float32)
+    worker = _make_fake_worker(k, v, rank=0)
+
+    q_blocks = [0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 3]
+    q_slots = [1, 5, 0, 3, 7, 2, 6, 0, 1, 4, 7]
+    k_blocks = [0, 0, 0, 1, 2, 2, 3]
+    k_slots = [0, 2, 6, 4, 1, 5, 3]
+
+    layer_meta = {
+        "layer_name": "layer_0",
+        "layer_id": 0,
+        "pass_idx": 0,
+        "kind": "full_attn",
+        "head_size": head_dim,
+        "num_kv_heads": num_heads,
+        "axes": (0, 1, 2, 3),
+    }
+    q_payload = [{"group_id": 0, "block_ids": q_blocks, "slot_ids": q_slots, "layers": [layer_meta]}]
+    k_payload = [
+        {
+            "group_id": 0,
+            "block_ids": k_blocks,
+            "slot_ids": k_slots,
+            "valid_indices": list(range(len(k_blocks))),
+            "layers": [layer_meta],
+        }
+    ]
+
+    # Unchunked reference: compute directly
+    kq = k[torch.tensor(q_blocks), torch.tensor(q_slots)]  # [Tq, H, D]
+    kk = k[torch.tensor(k_blocks), torch.tensor(k_slots)]  # [Tk, H, D]
+    vk = v[torch.tensor(k_blocks), torch.tensor(k_slots)]  # [Tk, H, D]
+    if metric == "cosine":
+        aff = torch.einsum(
+            "qhd,khd->hqk",
+            torch.nn.functional.normalize(kq, dim=-1, eps=1e-6),
+            torch.nn.functional.normalize(kk, dim=-1, eps=1e-6),
+        )
+    else:
+        temp = 0.7
+        scale = 1.0 / (math.sqrt(head_dim) * (temp if metric == "softmax" else 1.0))
+        aff = torch.einsum("qhd,khd->hqk", kq, kk) * scale
+        if metric == "softmax":
+            aff = torch.softmax(aff, dim=-1)
+    if value_weighted:
+        aff = aff * vk.norm(dim=-1).transpose(0, 1).unsqueeze(1)
+    ref_mean = aff.mean(dim=1)
+    ref_max = aff.max(dim=1).values
+
+    # Force very small query chunks (q_chunk = 2) to exercise multi-chunk accumulation!
+    monkeypatch.setattr(tp_worker_ops, "_PROBE_ATTENTION_MAX_CHUNK_ELEMS", num_heads * len(k_blocks) * 2)
+    out = worker_probe_attention(
+        worker,
+        q_payload,
+        k_payload,
+        metric=metric,
+        temperature=0.7,
+        value_weighted=value_weighted,
+    )
+    assert len(out["layers"]) == 1
+    got_mean = torch.tensor(out["layers"][0]["mean_scores"])
+    got_max = torch.tensor(out["layers"][0]["max_scores"])
+    assert torch.allclose(got_mean, ref_mean, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got_max, ref_max, atol=1e-5, rtol=1e-5)
+
+
+def test_worker_safe_call_prevents_tp_queue_desync() -> None:
+    """Reproduce vLLM's MultiprocExecutor.get_response early-raise bug and verify worker_safe_call prevents desync."""
+    assert pickle.loads(pickle.dumps(worker_safe_call)) is worker_safe_call
+
+    class FakeMultiprocExecutor:
+        """Models vLLM's MultiprocExecutor: raises on first FAILURE without draining later rank queues."""
+
+        def __init__(self, workers: list[Any]) -> None:
+            self.workers = workers
+            self.response_mqs = [deque() for _ in workers]
+
+        def collective_rpc(self, method: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> list[Any]:
+            kwargs = kwargs or {}
+            # Both workers execute and push onto their respective FIFO queues
+            for w, mq in zip(self.workers, self.response_mqs):
+                try:
+                    mq.append(("SUCCESS", method(w, *args, **kwargs)))
+                except Exception as exc:
+                    mq.append(("FAILURE", str(exc)))
+            # Exactly mirrors vLLM MultiprocExecutor.get_response(): raises on first FAILURE
+            # without dequeuing remaining response_mqs!
+            results = []
+            for mq in self.response_mqs:
+                status, res = mq.popleft()
+                if status != "SUCCESS":
+                    raise RuntimeError(f"Worker failed with error '{res}'")
+                results.append(res)
+            return results
+
+    def _test_boom_op(worker: Any) -> dict[str, Any]:
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 4.17 GiB.")
+
+    def _test_ok_dict_op(worker: Any) -> dict[str, Any]:
+        return {"tp_rank": worker.rank, "layers": [{"layer_id": 0}]}
+
+    tp_worker_ops._test_boom_op = _test_boom_op  # type: ignore[attr-defined]
+    tp_worker_ops._test_ok_dict_op = _test_ok_dict_op  # type: ignore[attr-defined]
+    try:
+        workers = [SimpleNamespace(rank=0), SimpleNamespace(rank=1)]
+        fake_exec = FakeMultiprocExecutor(workers)
+
+        editor = KVSessionEditor.__new__(KVSessionEditor)
+        editor.executor = fake_exec
+
+        # 1. Trigger an OOM inside both TP workers via _collective_rpc_checked
+        with pytest.raises(RuntimeError, match="KV worker RPC '_test_boom_op' failed.*OutOfMemoryError"):
+            editor._collective_rpc_checked(_test_boom_op)
+
+        # 2. Both TP response queues MUST be completely empty (zero leftover messages!)
+        assert [len(mq) for mq in fake_exec.response_mqs] == [0, 0]
+
+        # 3. Subsequent RPC receives fresh, aligned results from BOTH TP ranks
+        res = editor._collective_rpc_checked(_test_ok_dict_op)
+        assert res == [
+            {"tp_rank": 0, "layers": [{"layer_id": 0}]},
+            {"tp_rank": 1, "layers": [{"layer_id": 0}]},
+        ]
+
+        # Direct check of worker_safe_call error sentinel structure
+        err_payload = worker_safe_call(workers[0], "_test_boom_op")
+        assert KV_WORKER_RPC_ERROR_KEY in err_payload
+        assert err_payload["error_type"] == "OutOfMemoryError"
+        assert err_payload["tp_rank"] == 0
+    finally:
+        delattr(tp_worker_ops, "_test_boom_op")
+        delattr(tp_worker_ops, "_test_ok_dict_op")
+
+
+def test_kv_stats_and_probe_attention_reduce_modes_tp_parity_and_compact_json() -> None:
+    """Verify GPU head-reduction modes ('summary', 'mean_heads', 'none', 'auto') match
+    unreduced reference across 2 TP ranks and keep 18k-token JSON payloads tiny."""
+    import json
+    from types import SimpleNamespace
+
+    from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import (
+        worker_kv_stats,
+        worker_probe_attention,
+    )
+
+    torch.manual_seed(42)
+    num_blocks = 8
+    block_size = 16
+    local_heads = 2
+    head_dim = 8
+    total_tokens = num_blocks * block_size
+
+    # Two distinct TP ranks with different head tensors
+    kv_r0 = torch.randn((2, num_blocks, block_size, local_heads, head_dim), dtype=torch.float32)
+    kv_r1 = torch.randn((2, num_blocks, block_size, local_heads, head_dim), dtype=torch.float32)
+
+    def _make_worker(rank: int, raw: torch.Tensor) -> SimpleNamespace:
+        layer_obj = SimpleNamespace(num_kv_heads=local_heads, head_size=head_dim)
+        return SimpleNamespace(
+            rank=rank,
+            parallel_config=SimpleNamespace(tensor_parallel_size=2),
+            model_runner=SimpleNamespace(
+                vllm_config=SimpleNamespace(
+                    compilation_config=SimpleNamespace(static_forward_context={"layer0": layer_obj}),
+                    parallel_config=SimpleNamespace(tensor_parallel_size=2),
+                ),
+                kv_caches=[raw],
+                kv_cache_config=None,
+            ),
+            _raw_map={"layer0": (layer_obj, raw)},
+        )
+
+    workers = [_make_worker(0, kv_r0), _make_worker(1, kv_r1)]
+    orig_get_raw = tp_worker_ops._get_worker_raw_tensor
+    orig_get_tp = tp_worker_ops._get_tp_rank_and_size
+    tp_worker_ops._get_worker_raw_tensor = lambda w, name: w._raw_map[name]  # type: ignore[assignment]
+    tp_worker_ops._get_tp_rank_and_size = lambda w: (w.rank, 2)  # type: ignore[assignment]
+    try:
+        positions = list(range(total_tokens))
+        layer_meta = {
+            "layer_name": "layer0",
+            "layer_id": 0,
+            "pass_idx": 0,
+            "kind": "full_attn",
+            "num_kv_heads": local_heads,
+            "head_size": head_dim,
+            "axes": (0, 1, 2, 3),
+        }
+        payload = [
+            {
+                "group_id": 0,
+                "block_ids": [p // block_size for p in positions],
+                "slot_ids": [p % block_size for p in positions],
+                "valid_indices": list(range(len(positions))),
+                "layers": [layer_meta],
+            }
+        ]
+
+        # Build a minimal KVSessionEditor wired to the 2 mock TP workers
+        editor = KVSessionEditor.__new__(KVSessionEditor)
+        editor.anatomy = SimpleNamespace(select_layers=lambda **kw: [SimpleNamespace(**layer_meta)])
+        editor.get_scheduler_request = lambda rid: SimpleNamespace(num_tokens=total_tokens)
+        editor._resolve_positions = lambda req, pos: list(pos)
+        editor._build_group_layer_payloads = lambda rid, pos, lyrs: [
+            {
+                "group_id": 0,
+                "block_ids": [p // block_size for p in pos],
+                "slot_ids": [p % block_size for p in pos],
+                "valid_indices": list(range(len(pos))),
+                "layers": [layer_meta],
+            }
+        ]
+        editor._collective_rpc_checked = lambda fn, args=(): [fn(w, *args) for w in workers]
+
+        # 1. kv_stats parity across 'none', 'mean_heads', 'summary'
+        st_none = editor.kv_stats("req0", positions, reduce="none")
+        st_mh = editor.kv_stats("req0", positions, reduce="mean_heads")
+        st_sum = editor.kv_stats("req0", positions, reduce="summary")
+
+        assert st_none["reduce"] == "none"
+        assert st_mh["reduce"] == "mean_heads"
+        assert st_sum["reduce"] == "summary"
+        assert "k_norm" in st_none["layers"][0]
+        assert "k_norm" not in st_mh["layers"][0] and "k_norm_mean_heads" in st_mh["layers"][0]
+        assert "k_norm" not in st_sum["layers"][0] and "k_norm_mean_heads" not in st_sum["layers"][0]
+        assert st_sum["layers"][0]["heads"] == [0, 1, 2, 3]
+
+        for a, b in zip(st_none["per_position_k_norm"], st_sum["per_position_k_norm"]):
+            assert abs(a - b) < 1e-3
+        for a, b in zip(st_none["per_position_v_norm"], st_sum["per_position_v_norm"]):
+            assert abs(a - b) < 1e-3
+        for a, b in zip(st_none["layers"][0]["k_norm_mean_heads"], st_mh["layers"][0]["k_norm_mean_heads"]):
+            assert abs(a - b) < 1e-3
+
+        assert len(json.dumps(st_sum)) < len(json.dumps(st_none)) // 4
+
+        # 2. probe_attention parity across 'none', 'mean_heads', 'summary', and 'auto'
+        q_pos = positions[-8:]
+        k_pos = positions[:64]
+        att_none = editor.probe_attention("req0", q_pos, k_pos, value_weighted=True, reduce="none")
+        att_mh = editor.probe_attention("req0", q_pos, k_pos, value_weighted=True, reduce="mean_heads")
+        att_sum = editor.probe_attention("req0", q_pos, k_pos, value_weighted=True, reduce="summary")
+        att_auto_small = editor.probe_attention("req0", q_pos, k_pos, value_weighted=True, reduce="auto")
+
+        assert att_auto_small["reduce"] == "none" and "scores" in att_auto_small["layers"][0]
+        assert att_sum["reduce"] == "summary" and "scores" not in att_sum["layers"][0]
+        assert att_mh["reduce"] == "mean_heads" and "mean_over_heads" in att_mh["layers"][0]
+        for a, b in zip(att_none["mean_over_layers"], att_sum["mean_over_layers"]):
+            assert abs(a - b) < 1e-4
+        for a, b in zip(att_none["layers"][0]["mean_over_heads"], att_mh["layers"][0]["mean_over_heads"]):
+            assert abs(a - b) < 1e-4
+
+        # 3. Verify 'auto' switches to 'summary' when len(layers) * len(k_pos) > 32768
+        #    and compact JSON stays well under 1 MB even for 18,432 positions!
+        big_pos = [i % total_tokens for i in range(18432)]
+        st_big = editor.kv_stats("req0", big_pos, reduce="summary")
+        assert len(st_big["per_position_k_norm"]) == 18432
+        assert len(json.dumps(st_big)) < 1_000_000
+
+        # 4 layers * 10000 keys = 40000 > 32768 -> auto resolves to summary
+        editor.anatomy = SimpleNamespace(
+            select_layers=lambda **kw: [
+                SimpleNamespace(**{**layer_meta, "layer_id": lid}) for lid in range(4)
+            ]
+        )
+        editor._build_group_layer_payloads = lambda rid, pos, lyrs: [
+            {
+                "group_id": 0,
+                "block_ids": [p // block_size for p in pos],
+                "slot_ids": [p % block_size for p in pos],
+                "valid_indices": list(range(len(pos))),
+                "layers": [{**layer_meta, "layer_id": lid} for lid in range(4)],
+            }
+        ]
+        att_auto_big = editor.probe_attention("req0", q_pos, big_pos[:10000], reduce="auto")
+        assert att_auto_big["reduce"] == "summary"
+        assert "scores" not in att_auto_big["layers"][0]
+        assert len(json.dumps(att_auto_big)) < 1_000_000
+    finally:
+        tp_worker_ops._get_worker_raw_tensor = orig_get_raw
+        tp_worker_ops._get_tp_rank_and_size = orig_get_tp
+

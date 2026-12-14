@@ -329,6 +329,9 @@ class VllmRouterConfig(BaseConfig):
     policy: str = "sticky_least_loaded"
     """Routing policy. Defaults to session-affine least-loaded routing; alternatives include ``consistent_hash`` and ``round_robin``."""
 
+    pd_turn_retries: int = Field(2, ge=0)
+    """Disaggregated P/D only: how often the router reruns a turn whose prefill or decode request failed with a connection error (``--pd-turn-retries``). A retry runs a fresh prefill and then decode, without the previous turn's decode KV. 0 returns the first error to the client."""
+
 
 class LlmdRouterConfig(BaseConfig):
     """llm-d router backend (EPP + Envoy)."""
@@ -378,6 +381,36 @@ class LlmdRouterConfig(BaseConfig):
 
 # Discriminated on ``type`` so the launch path can pick the router backend.
 RouterConfig: TypeAlias = Annotated[VllmRouterConfig | LlmdRouterConfig, Field(discriminator="type")]
+
+
+class BidirectionalKVTransferConfig(BaseConfig):
+    """Bidirectional NIXL KV transfer for multi-turn P/D (vLLM ``bidirectional_kv_xfer``).
+
+    After a turn, decode keeps the turn's KV blocks (prompt and completion) for ``decode_blocks_ttl_s``. The router
+    remembers them per session (``x-session-id``) and hands them to the next turn's prefill, which reads them from
+    decode over NIXL and computes only the new tokens, instead of recomputing the conversation. Each handle is used at
+    most once: decode frees the blocks after the first read, so a retried turn falls back to a plain prefill."""
+
+    decode_blocks_ttl_s: int = Field(480, ge=1)
+    """How long decode keeps a finished turn's blocks for the next turn (``decoder_kv_blocks_ttl``). Retained blocks
+    occupy decode's KV cache until read or expired, so a long TTL with many idle sessions costs decode capacity."""
+
+    router_ttl_s: int | None = Field(None, ge=1)
+    """How long the router keeps a session's decode handle. Must be shorter than ``decode_blocks_ttl_s`` so the router
+    never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s."""
+
+    @property
+    def effective_router_ttl_s(self) -> int:
+        return self.router_ttl_s if self.router_ttl_s is not None else max(1, self.decode_blocks_ttl_s - 30)
+
+    @model_validator(mode="after")
+    def router_ttl_below_decode_ttl(self):
+        if self.effective_router_ttl_s >= self.decode_blocks_ttl_s:
+            raise ValueError(
+                "bidirectional_kv_transfer.router_ttl_s must be shorter than decode_blocks_ttl_s: the router would "
+                "otherwise hand out decode blocks that are already released."
+            )
+        return self
 
 
 class BaseInferenceDeploymentConfig(BaseConfig):
@@ -439,6 +472,16 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     decode_kv_cache_offload: KVCacheOffloadConfig | Literal["inherit"] | None = "inherit"
     """KV cache offload on decode instances. ``inherit`` uses ``inference.kv_cache_offload``; None disables it."""
 
+    bidirectional_kv_transfer: BidirectionalKVTransferConfig | None = None
+    """Bidirectional KV transfer: the next turn's prefill reads the previous turn's KV back from decode. Requires the
+    ``vllm-router`` router. None (default) keeps one-way prefill-to-decode transfer."""
+
+    nixl_nic_affinity: bool = True
+    """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail
+    (``UCX_NET_DEVICES``, ``UCX_MAX_RMA_RAILS=1``). Spreading GPUDirect RDMA over every NIC sends traffic across
+    CPU sockets, which can stall the GPU under sustained P/D transfer load. Engines spanning several GPUs keep all
+    ports."""
+
     @property
     def num_prefill_nodes(self) -> int:
         return self.prefill_nodes_per_replica * self.num_prefill_replicas
@@ -490,6 +533,11 @@ class InferenceConfig(BaseConfig):
     use_pd_kv_transfer: bool = False
     """Auto-set for disaggregated P/D: emit the NIXL transfer connector. Persisted into the per-node config (which drops ``deployment``) so the connector is still built per worker. Not meant to be set by hand."""
 
+    pd_decode_blocks_ttl_s: int | None = None
+    """Auto-set from ``deployment.bidirectional_kv_transfer``: enables bidirectional NIXL transfer with this decode block TTL. Persisted into the per-node config like ``use_pd_kv_transfer``. Not meant to be set by hand."""
+    kv_load_failure_policy: Literal["recompute", "fail"] | None = None
+    """What vLLM does when a KV load from another instance fails or is declined (``kv_transfer_config.kv_load_failure_policy``): ``recompute`` computes the missing tokens locally, ``fail`` ends the request with an error. None keeps vLLM's default (``fail``). Under bidirectional P/D, prefill defaults to ``recompute``: it declines reading decode blocks that are about to expire, and that turn should then prefill locally instead of failing."""
+
     enable_return_sampling_mask: bool = False
     """Return per-token sampling masks (``sampling_mask``) on ``/inference/v1/generate`` responses via vLLM's native ``--return-sampling-mask`` (>= 0.28). The ``rl`` entrypoint enables this field for truncated policy sampling and for recorded sampler logprobs (``sampling.logprobs``, set by score centering), which are captured next to the mask. Standalone inference must set it explicitly because no orchestrator sampling config is available. The field persists into per-node configs. Requests opt in with ``extra_args.prl_replay = true``; only these requests require positive temperature. Their supports are captured whole, so top-p alone needs no top-k. Evaluation requests need not opt in. Under speculative decoding each accepted position carries its own support, and sampler logprobs need truncated (replayed) sampling."""
 
@@ -501,6 +549,12 @@ class InferenceConfig(BaseConfig):
 
     enable_fp32_router_logits: bool = True
     """Request FP32 MoE router logits via ``hf_overrides = {"moe_router_dtype": "float32"}``. Operand and weight precision depend on the serving model implementation; FP32 logits do not imply FP32 gate weights. Trainer routers use BF16 operands with FP32 logits; configure serving gate precision explicitly to match."""
+
+    enable_kv_mutations: bool = False
+    """Enable live stateful KV-cache programming (``/kv_lab/session/turn``, ``/kv_lab_rpc``, CoW snapshots, cross-agent splicing). Forces ``api_server_count = 1`` and disables the single-node router unless explicitly configured."""
+
+    kv_session_idle_ttl_s: float | None = Field(900.0, gt=0)
+    """Idle timeout (seconds) after which orphaned parked KV sessions are swept and freed automatically. Set to None to disable idle sweeping."""
 
     # Launcher-only fields
 
@@ -547,6 +601,40 @@ class InferenceConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
+    def validate_bidirectional_kv_transfer(self):
+        """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
+        regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
+        if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
+            return self
+        if self.router is None or self.router.type != "vllm-router":
+            raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
+        if self.hisparse is not None:
+            raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_kv_mutations(self):
+        """Stateful KV-cache programming requires single-engine KV residency and one API server process."""
+        if not self.enable_kv_mutations:
+            return self
+        if self.deployment.type == "disaggregated":
+            raise ValueError(
+                "inference.enable_kv_mutations is not supported with disaggregated P/D deployments "
+                "(KV mutations operate in-place on engine GPU blocks)."
+            )
+        if self.vllm.api_server_count > 1:
+            warnings.warn(
+                f"inference.enable_kv_mutations requires api_server_count=1 (was {self.vllm.api_server_count}); "
+                "setting api_server_count=1.",
+                stacklevel=2,
+            )
+            self.vllm.api_server_count = 1
+        if self.deployment.type == "single_node" and "router" not in self.model_fields_set:
+            # Bare engine serves /kv_lab/* directly on server.port without router indirection.
+            self.router = None
+        return self
+
+    @model_validator(mode="after")
     def validate_router_deployment(self):
         """The llm-d router (EPP + Envoy) is launched by the SLURM templates only; multi-node deployments need a router to front the per-rank engines."""
         if self.router is not None and self.router.type == "llm-d" and self.deployment.type == "single_node":
@@ -579,6 +667,8 @@ class InferenceConfig(BaseConfig):
         """Auto-configure inference for disaggregated P/D: enable EP and compute DP."""
         if self.deployment.type == "disaggregated":
             self.use_pd_kv_transfer = True
+            if self.deployment.bidirectional_kv_transfer is not None:
+                self.pd_decode_blocks_ttl_s = self.deployment.bidirectional_kv_transfer.decode_blocks_ttl_s
             if "enable_expert_parallel" not in self.vllm.model_fields_set:
                 self.vllm.enable_expert_parallel = True
             if "enable_eplb" not in self.vllm.model_fields_set:
@@ -622,6 +712,8 @@ class InferenceConfig(BaseConfig):
         config.kv_cache_offload = self.kv_cache_offload_by_role[role]
         if role == "prefill":
             config.hisparse = None
+            if self.pd_decode_blocks_ttl_s is not None and "kv_load_failure_policy" not in self.model_fields_set:
+                config.kv_load_failure_policy = "recompute"
         return config
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:
@@ -632,13 +724,13 @@ class InferenceConfig(BaseConfig):
         via ``MultiConnector``. Returns None when none applies.
         """
         connectors: list[dict[str, Any]] = []
+        bidirectional = self.use_pd_kv_transfer and self.pd_decode_blocks_ttl_s is not None
         if self.use_pd_kv_transfer:
+            nixl_extra: dict[str, Any] = {"num_threads": 1}
+            if bidirectional:
+                nixl_extra |= {"bidirectional_kv_xfer": True, "decoder_kv_blocks_ttl": self.pd_decode_blocks_ttl_s}
             connectors.append(
-                {
-                    "kv_connector": "NixlConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"num_threads": 1},
-                }
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both", "kv_connector_extra_config": nixl_extra}
             )
         if self.kv_cache_offload is not None:
             connector = self.kv_cache_offload.to_connector_dict()
@@ -658,12 +750,17 @@ class InferenceConfig(BaseConfig):
         if not connectors:
             return None
         if len(connectors) == 1:
-            return connectors[0]
-        return {
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"connectors": connectors},
-        }
+            config = connectors[0]
+        else:
+            config = {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"connectors": connectors},
+            }
+        if self.kv_load_failure_policy is not None:
+            # The scheduler reads the policy from the top-level config only, also under MultiConnector.
+            config["kv_load_failure_policy"] = self.kv_load_failure_policy
+        return config
 
     # Fields vLLM rejects as None — omitted from the namespace so vLLM applies its
     # own default (e.g. quantization is inferred from the checkpoint).
@@ -678,6 +775,8 @@ class InferenceConfig(BaseConfig):
             port=self.server.port,
             liveness_timeout_seconds=self.server.liveness_timeout_seconds,
             admin_token_var=self.server.admin_token_var,
+            enable_kv_mutations=self.enable_kv_mutations,
+            kv_session_idle_ttl_s=self.kv_session_idle_ttl_s,
         )
 
         extra_fields = self.vllm.model_extra or {}

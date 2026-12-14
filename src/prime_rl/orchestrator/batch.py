@@ -219,6 +219,7 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
     # computed via prefill in the orchestrator when the algorithm scores against a reference
     ref_logprobs = training_example.ref_logprobs
     payload = training_example.payload
+    mutation_program = training_example.mutation_program
 
     if len(input_ids) > seq_len:
         cut = seq_len
@@ -244,6 +245,10 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
             payload = msgspec.structs.replace(payload, num_tokens=cut)
         if staleness is not None:
             staleness = staleness[:cut]
+        if mutation_program is not None:
+            from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+
+            mutation_program = MutationProgram.from_json(mutation_program).truncate(cut).to_json()
 
     assert (
         len(input_ids)
@@ -286,6 +291,8 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         branch_indices=[training_example.branch_index if training_example.branch_index is not None else -1],
         payloads=[payload] if payload is not None else None,
         staleness=staleness,
+        mutation_programs=[mutation_program] if mutation_program is not None else None,
+        kv_unit_block_size=training_example.kv_unit_block_size,
     )
 
 
@@ -370,6 +377,8 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
     trace_ids: list[str] = []
     branch_indices: list[int] = []
     payloads: list[PayloadSlice | None] = []
+    mutation_programs: list[str | None] = []
+    kv_unit_block_size: int | None = None
     staleness: list[np.ndarray] | None = [] if has_staleness else None
 
     offset = 0
@@ -414,6 +423,9 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
         trace_ids.extend(sample.trace_ids or [""] * len(sample.sequence_lengths))
         branch_indices.extend(sample.branch_indices or [-1] * len(sample.sequence_lengths))
         payloads.extend(sample.payloads or [None] * len(sample.sequence_lengths))
+        mutation_programs.extend(sample.mutation_programs or [None] * len(sample.sequence_lengths))
+        if sample.kv_unit_block_size is not None:
+            kv_unit_block_size = sample.kv_unit_block_size
         if staleness is not None:
             staleness.append(
                 sample.staleness if sample.staleness is not None else np.full(sample_len, -1, dtype=np.int16)
@@ -442,6 +454,8 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
         branch_indices=branch_indices,
         payloads=payloads if any(payload is not None for payload in payloads) else None,
         staleness=np.concatenate(staleness) if staleness is not None else None,
+        mutation_programs=mutation_programs if any(p is not None for p in mutation_programs) else None,
+        kv_unit_block_size=kv_unit_block_size,
     )
 
 

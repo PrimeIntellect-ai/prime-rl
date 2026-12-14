@@ -764,14 +764,9 @@ class BaseTrainerConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def full_optimizer_offload_disables_grad_clipping(self):
-        if self.model.offload == "full" and self.optim.max_norm is not None:
-            warnings.warn(
-                "Gradient clipping prevents optimizer-in-backward overlap with CPU optimizer offload. "
-                "Automatically setting optim.max_norm to None (disabled).",
-                stacklevel=1,
-            )
-            self.optim.max_norm = None
+    def full_optimizer_offload_grad_clipping_notice(self):
+        # Full CPU offload supports global gradient clipping via synchronous CPU
+        # optimizer step after backward (overlap_optimizer=False) when max_norm is set.
         return self
 
     @model_validator(mode="after")
@@ -847,6 +842,11 @@ class TrainerConfig(BaseTrainerConfig):
 
     enable_router_replay: bool = False
     """Return routed experts in the batch so the trainer can replay routing. Requires ``enable_return_routed_experts=true`` on the vLLM server (or ``--enable-return-routed-experts``) and is only supported for custom models."""
+
+    kv_programming: bool = False
+    """When true (propagated automatically from ``orchestrator.kv_programming`` / ``inference.enable_kv_mutations``),
+    trainer warmup compiles the Inkling-2 MVCC attention/sconv path so the first real KV-mutated batch does not
+    trigger a full model recompile."""
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):

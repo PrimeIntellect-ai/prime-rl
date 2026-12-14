@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import Progress, ckpt_output_dir, setup_ckpt_manager, setup_model_files
 from prime_rl.trainer.optim import setup_optimizer
-from prime_rl.trainer.scheduler import setup_scheduler
+from prime_rl.trainer.scheduler import apply_resumed_lr_override, setup_scheduler
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.trainer.rl.data import (
     DataLoader,
@@ -295,6 +295,10 @@ def train(config: TrainerConfig):
             progress,
             path=resume_dir / "trainer" if resume_dir is not None else None,
         )
+        lr_override = apply_resumed_lr_override(optimizer, scheduler, config.optim.lr)
+        if lr_override is not None:
+            old_lr, new_lr = lr_override
+            logger.info(f"Overriding resumed LR from checkpoint: {old_lr:.3e} -> {new_lr:.3e}")
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         logger.info(
@@ -515,6 +519,23 @@ def train(config: TrainerConfig):
                     f"support rows {label_support.num_rows} are not aligned with labels shape {tuple(labels.shape)}"
                 )
 
+            mvcc_plan = micro_batch.get("mvcc_plan")
+            if mvcc_plan is None and micro_batch.get("mutation_programs") is not None:
+                from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+                from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
+
+                raw_progs = micro_batch["mutation_programs"]
+                parsed_progs = [
+                    MutationProgram.from_json(p) if isinstance(p, str) else p for p in raw_progs
+                ]
+                mvcc_plan = compile_inkling2_mvcc_plan(
+                    parsed_progs,
+                    micro_batch["seq_lens"].tolist(),
+                    getattr(model.config, "text_config", model.config),
+                    unit_block_size=int(micro_batch.get("kv_unit_block_size", 64)),
+                    device=input_ids.device,
+                )
+
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
                 out = forward(
@@ -529,6 +550,7 @@ def train(config: TrainerConfig):
                     seq_lens_are_pre_shard=seq_lens_are_pre_shard,
                     routed_experts=routed_experts,
                     support=label_support,
+                    mvcc_plan=mvcc_plan,
                 )
 
             if out.get("logprobs") is None:
@@ -739,7 +761,8 @@ def train(config: TrainerConfig):
         perf_counter = get_perf_counter(model)
 
         tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale = forward_backward(
-            micro_batches
+            micro_batches,
+            overlap_optimizer=config.optim.max_norm is None,
         )
         # Free this batch before the next one is received and converted
         del micro_batches

@@ -119,3 +119,58 @@ def setup_scheduler(
             )
         case _:
             raise ValueError(f"Invalid scheduler type: {scheduler_config.type}")
+
+
+def apply_resumed_lr_override(
+    optimizer: OptimizerLike,
+    scheduler: LRScheduler,
+    configured_lr: float,
+) -> tuple[float, float] | None:
+    """Apply ``configured_lr`` when resuming a checkpoint whose saved LR differs.
+
+    ``ckpt_manager.load`` restores both ``optimizer.param_groups[i]["lr"]`` and
+    ``scheduler.base_lrs`` / ``scheduler._last_lr`` from the checkpoint, silently
+    discarding an LR bump edited into the resume config. When ``configured_lr``
+    differs from the loaded base LR, rescale param-group LRs and scheduler base LRs
+    proportionally so the new peak LR takes effect while preserving schedule progress
+    and any per-group LR ratios.
+    """
+    base_optimizer = _get_base_optimizer(optimizer)
+    base_lrs = getattr(scheduler, "base_lrs", None)
+    if base_lrs:
+        loaded_base_lr = float(base_lrs[0])
+    elif base_optimizer.param_groups:
+        loaded_base_lr = float(base_optimizer.param_groups[0].get("initial_lr", base_optimizer.param_groups[0]["lr"]))
+    else:
+        return None
+
+    target_lr = float(configured_lr)
+    if abs(loaded_base_lr - target_lr) <= 1e-12 * max(abs(loaded_base_lr), abs(target_lr), 1.0):
+        return None
+
+    scale = target_lr / loaded_base_lr if loaded_base_lr > 0.0 else None
+
+    for group in base_optimizer.param_groups:
+        if scale is not None:
+            group["lr"] = float(group["lr"]) * scale
+            if "initial_lr" in group:
+                group["initial_lr"] = float(group["initial_lr"]) * scale
+        else:
+            group["lr"] = target_lr
+            if "initial_lr" in group:
+                group["initial_lr"] = target_lr
+
+    def _rescale_scheduler(sched: LRScheduler) -> None:
+        if hasattr(sched, "base_lrs") and sched.base_lrs:
+            sched.base_lrs = [
+                (float(lr) * scale if scale is not None else target_lr) for lr in sched.base_lrs
+            ]
+        if hasattr(sched, "_last_lr") and sched._last_lr:
+            sched._last_lr = [
+                (float(lr) * scale if scale is not None else target_lr) for lr in sched._last_lr
+            ]
+        for child in getattr(sched, "_schedulers", ()) or ():
+            _rescale_scheduler(child)
+
+    _rescale_scheduler(scheduler)
+    return loaded_base_lr, target_lr

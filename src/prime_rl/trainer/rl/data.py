@@ -75,6 +75,11 @@ class TensorMicroBatch(TypedDict):
     # Per-token staleness, -1 on tokens the policy did not sample
     staleness: Int[Tensor, "batch seq"] | None
 
+    # Optional per-document KV-mutation programs (JSON strings) or precompiled Inkling2MVCCPlan
+    mutation_programs: NotRequired[list[str | None] | None]
+    mvcc_plan: NotRequired[object | None]
+    kv_unit_block_size: NotRequired[int]
+
 
 class FakeDataLoader:
     def commit(self, step: int, release: bool) -> None:
@@ -323,7 +328,7 @@ class DataLoader:
                 return None
             return torch.from_numpy(np.frombuffer(values, MICRO_BATCH_DTYPES[name]).astype(dtype)).unsqueeze(0)
 
-        return TensorMicroBatch(
+        batch = TensorMicroBatch(
             input_ids=stream("input_ids", np.int64),
             position_ids=stream("position_ids", np.int64),
             advantages=stream("advantages", np.float32),
@@ -346,6 +351,11 @@ class DataLoader:
             ref_kl_weights=stream("ref_kl_weights", np.float32),
             staleness=stream("staleness", np.int16),
         )
+        if micro_batch.mutation_programs is not None:
+            batch["mutation_programs"] = micro_batch.mutation_programs
+        if micro_batch.kv_unit_block_size is not None:
+            batch["kv_unit_block_size"] = micro_batch.kv_unit_block_size
+        return batch
 
 
 def _decode_support(support: SamplerSupport | None) -> dict[str, Tensor | None]:

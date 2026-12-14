@@ -50,3 +50,24 @@ def test_speculative_zero_acceptance_includes_bonus_token():
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))
     assert engine_values(sample, previous)["spec_decode_acceptance_length"] == 1.0
+
+
+def test_exclude_deferred_waiting_for_kv_programming():
+    snapshot = EngineSnapshot(
+        gauges={
+            "num_requests_running": 4.0,
+            "num_requests_waiting": 35.0,
+            "num_requests_waiting_reason_capacity": 3.0,
+            "num_requests_waiting_reason_deferred": 32.0,
+        },
+        cache_config={"kv_cache_size_tokens": "393195", "num_gpu_blocks": "115680", "block_size": "4"},
+    )
+    c_default = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    c_kv = InferenceMetricsCollector(
+        [httpx.AsyncClient(base_url="http://localhost:8000")],
+        exclude_deferred_waiting=True,
+    )
+    sample = EngineSample(c_default.endpoints[0], "0", 10.0, snapshot)
+    assert c_default.build_load_sample(sample).waiting == 35
+    assert c_kv.build_load_sample(sample).waiting == 3
+

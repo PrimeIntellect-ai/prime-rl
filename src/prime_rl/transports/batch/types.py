@@ -35,6 +35,10 @@ class SamplerSupport(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
 # Where an env worker that keeps a trace's arrays leaves the references to them:
 # ``trace.info[PAYLOAD_INFO_KEY] = {"url": ..., "branches": {index: {"id", "fields", ...}}}``.
 PAYLOAD_INFO_KEY = "prime_rl_payload"
+# Where a KV-cache programming rollout records its authoritative MutationProgram JSON.
+KV_MUTATION_PROGRAM_INFO_KEY = "kv_mutation_program"
+KV_MUTATION_PROGRAMS_INFO_KEY = "kv_mutation_programs"
+KV_UNIT_BLOCK_SIZE_INFO_KEY = "kv_unit_block_size"
 
 
 # A sample's training arrays kept by the env worker at ``url`` (see
@@ -109,6 +113,9 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     # The branch's training arrays (routing rows, sampling mask, top-k head), kept by an
     # env worker; None when the branch has none.
     payload: PayloadSlice | None = None
+    # Serialized KV-cache MutationProgram JSON for single-pass MVCC training (None if unmutated).
+    mutation_program: str | None = None
+    kv_unit_block_size: int | None = None
 
 
 # Per-token streams of a MicroBatch and the dtype each travels as. The orchestrator holds them as
@@ -179,3 +186,6 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     # (None if it has none). The trainer fetches them into ``routed_experts`` and
     # ``sampler_support``; None if no sequence has arrays.
     payloads: list[PayloadSlice | None] | None = None
+    # Per sequence, parallel to ``sequence_lengths``: serialized KV MutationProgram JSON strings.
+    mutation_programs: list[str | None] | None = None
+    kv_unit_block_size: int | None = None

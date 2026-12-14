@@ -506,7 +506,7 @@ def train(config: SFTConfig | PretrainConfig):
             prepare_gradient_offload(
                 gradient_manager,
                 grad_scale,
-                overlap_optimizer=not run_validation_this_step,
+                overlap_optimizer=not run_validation_this_step and config.optim.max_norm is None,
             )
         if config.log.log_data:
             micro_batches = logged_micro_batches(micro_batches)
