@@ -191,7 +191,7 @@ def trace_head(trace: vf.Trace) -> TraceHead:
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
-    info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    info = {key: trace.info[key] for key in (PAYLOAD_INFO_KEY, "scoring_skipped") if key in trace.info}
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),

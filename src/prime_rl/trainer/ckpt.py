@@ -59,7 +59,7 @@ from prime_rl.trainer.models.fusions import (
     write_back_loaded_packed_optimizer_state,
 )
 from prime_rl.trainer.models.layers.lora import LoRAGroupedExperts, LoRALinear, LoRAModule
-from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
+from prime_rl.trainer.optim import CPUOffloadOptimizer, OffloadOptimizer, OptimizerLike, initialize_optimizer_state
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
 from prime_rl.trainer.sync_replies import SyncReplies
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
@@ -563,15 +563,17 @@ class AppState(Stateful):
         return self._build_state_dict(cpu_optimizer_state=True)
 
     def state_dict(self) -> dict[str, Any]:
-        for optimizer in self.optimizers:
-            if isinstance(optimizer, OffloadOptimizer):
-                optimizer.prepare_checkpoint_save()
+        # A restore writes into the live CPU moments. Moving them through CUDA here would
+        # hand DCP a stale copy and allocate every moment on the GPU at once.
+        cpu_load = any(isinstance(o, CPUOffloadOptimizer) for o in self.optimizers)
+        staged = [o for o in self.optimizers if isinstance(o, OffloadOptimizer) and not isinstance(o, CPUOffloadOptimizer)]
+        for optimizer in staged:
+            optimizer.prepare_checkpoint_save()
 
-        state_dict = self._build_state_dict()
+        state_dict = self._build_state_dict(cpu_optimizer_state=cpu_load)
 
-        for optimizer in self.optimizers:
-            if isinstance(optimizer, OffloadOptimizer):
-                optimizer.finish_checkpoint_save()
+        for optimizer in staged:
+            optimizer.finish_checkpoint_save()
 
         if self._has_cpu_offload():
             torch.cuda.synchronize()
@@ -1599,6 +1601,8 @@ def _load_app_state(
         saved_keys = set(storage_reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
+        for optimizer in optimizers:
+            initialize_optimizer_state(optimizer)
     app_state = AppState(
         model,
         optimizers,
@@ -1613,9 +1617,9 @@ def _load_app_state(
         planner=SafeLoadPlanner(),
         process_group=get_dcp_group(),
     )
-    # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
-    # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
-    # reserves on top of them instead of reusing them.
+    # DCP materializes the state of an optimizer that has none yet (SignSGD) with a zero-grad step,
+    # which allocates a full set of gradients. Left in the allocator cache, those blocks fragment the
+    # pool and the first step reserves on top of them instead of reusing them.
     gc.collect()
     torch.cuda.empty_cache()
     if model_only:

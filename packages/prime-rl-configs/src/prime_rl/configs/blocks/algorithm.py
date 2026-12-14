@@ -165,6 +165,21 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
+    binary_on_full_pass: bool = False
+    """For tasks scored from 0 to 1, use binary rewards when any trainable rollout in the group
+    scores 1 (absolute tolerance 1e-12). Otherwise keep fractional rewards. Applied before length shaping."""
+
+    binary_on_pass_metric: str | None = Field(default=None, min_length=1)
+    """Use a binary trace metric as the pass label. If any trainable trace passes, use those labels as
+    group rewards. Otherwise keep fractional rewards. When set, this takes precedence over binary_on_full_pass.
+    Scored traces must report 0 or 1. When verifiers explicitly skips task scoring and assigns a
+    nonpositive reward, a missing metric counts as a failure."""
+
+    reward_multiplier_metric: str | None = Field(default=None, min_length=1)
+    """Multiply each trainable trace's selected reward by this trace metric before length shaping and
+    centering. Scored traces must report a value in [0, 1]. If task scoring was explicitly skipped
+    with a nonpositive fixed reward, a missing multiplier leaves that reward unchanged."""
+
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
     """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Solved-all and solved-none groups are never trained on or charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
 
