@@ -458,6 +458,19 @@ def wired_master_host() -> str | None:
     return wiring.host("mooncake")
 
 
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def client_ip(master_host: str, wiring: Wiring) -> str | None:
+    """The address this engine gives the store for its memory segment. The other clients of the store reach it
+    there, so loopback serves only a store on this machine. None lets the client pick a routable address."""
+    if wiring.hosts is None:
+        return None
+    if wiring.is_local:
+        return "127.0.0.1" if master_host in LOOPBACK_HOSTS else None
+    return wiring.own_ip
+
+
 @contextmanager
 def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Iterator[None]:
     """Ensure ``PYTHONHASHSEED=0`` for offloaded engines and manage Kubernetes ``mooncake_client`` lifecycle."""
@@ -475,9 +488,9 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
             None if store_configured else wired_master_host()
         )
         if master_host:
-            wiring = Wiring.from_env()
-            local_ip = None if wiring.hosts is None else wiring.own_ip
-            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host, local_ip=local_ip)
+            client_procs = setup_mooncake_client(
+                kv_cache_offload, master_host=master_host, local_ip=client_ip(master_host, Wiring.from_env())
+            )
         elif not store_configured:
             raise RuntimeError(
                 "Mooncake KV cache offload requires a mooncake host in PRL_HOSTS, MOONCAKE_MASTER_HOST or "

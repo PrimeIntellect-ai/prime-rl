@@ -651,6 +651,11 @@ def test_a_local_run_starts_the_mooncake_master_and_its_engine_joins_it(monkeypa
     with mooncake.mooncake_client_context(config.engine_configs()["engine"].kv_cache_offload):
         pass
     assert joined == [{"master_host": "localhost", "local_ip": "127.0.0.1"}]
+    # A store on another machine must reach this engine's segment: the client picks a routable address.
+    monkeypatch.setenv("MOONCAKE_MASTER_HOST", "store.example")
+    with mooncake.mooncake_client_context(config.engine_configs()["engine"].kv_cache_offload):
+        pass
+    assert joined[-1] == {"master_host": "store.example", "local_ip": None}
     # The store's lookup socket goes to a dir of this engine's own, not to a path in /tmp that any run may hold.
     rpc_dir = Path(os.environ["VLLM_RPC_BASE_PATH"])
     assert rpc_dir.is_dir() and rpc_dir.name.startswith("vllm-rpc-")
