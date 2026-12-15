@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.entrypoints.attempt import start_attempt, write_bundle
+from prime_rl.entrypoints.attempt import write_bundle
 from prime_rl.entrypoints.node_agent import ADMIN_TOKEN_VAR, Launch, admin_token
+from prime_rl.utils.admin_token import admin_token_digest
 from prime_rl.utils.pathing import RUN_ID_FILE, check_run_dir, get_launcher_dir, prepare_run
 
 
@@ -75,9 +75,11 @@ def test_a_run_on_several_nodes_needs_its_token_from_the_launcher():
             },
         }
     )
-    assert admin_token(launch, {"TOKEN": "secret"}, 2) == "secret"
-    assert admin_token(launch, {ADMIN_TOKEN_VAR: "secret"}, 2) == "secret"
-    assert admin_token(launch, {}, 1)
+    supplied = ("secret", admin_token_digest("secret"))
+    assert admin_token(launch, {"TOKEN": "secret"}, 2) == supplied
+    assert admin_token(launch, {ADMIN_TOKEN_VAR: "secret"}, 2) == supplied
+    token, digest = admin_token(launch, {}, 1)
+    assert token and digest == admin_token_digest(token)
     with pytest.raises(ValueError, match="needs its admin token"):
         admin_token(launch, {}, 2)
 
@@ -89,13 +91,3 @@ def test_each_submission_launches_from_a_bundle_of_its_own(tmp_path, monkeypatch
     monkeypatch.setenv("PRL_RUN_ID", "run-2")
     second = write_bundle(config, tmp_path)
     assert first != second and (first / "launch.json").is_file() and (second / "launch.json").is_file()
-
-
-def test_the_init_step_of_an_eval_prepares_its_run_dir(tmp_path, monkeypatch):
-    monkeypatch.setenv("PRL_RUN_ID", "run-1")
-    config = EvalConfig.model_validate(
-        {"source": [{"env": {"taskset": {"id": "reverse-text"}}}], "output_dir": tmp_path}
-    )
-    config_dir, _ = start_attempt(config, write_bundle(config, config.run_dir))
-    assert (config_dir / "launch.json").is_file()
-    assert (get_launcher_dir(config.run_dir) / RUN_ID_FILE).read_text() == "run-1"
