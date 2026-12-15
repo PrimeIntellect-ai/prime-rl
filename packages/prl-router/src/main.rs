@@ -7,6 +7,7 @@ mod body;
 mod handles;
 mod pd;
 mod policy;
+mod upstream;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -23,15 +24,14 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use serde_json::value::RawValue;
 use tokio::net::TcpListener;
 
 use body::{ReqBody, RespBody};
 use handles::Handles;
 use policy::{Lease, Pool};
+use upstream::Upstream;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -111,7 +111,7 @@ struct BidirectionalTurn {
 }
 
 struct Router {
-    client: Client<HttpConnector, ReqBody>,
+    client: Upstream,
     /// The colocated pool, or the prefill and decode pools.
     pools: Vec<Arc<Pool>>,
     disaggregated: bool,
@@ -230,7 +230,7 @@ impl Router {
             pools.push(Arc::new(Pool::new(role, urls, dp, ttl)));
         }
         Ok(Self {
-            client: upstream_client(),
+            client: Upstream::default(),
             pools,
             disaggregated,
             engines,
@@ -247,7 +247,7 @@ impl Router {
     /// A router for another runtime thread: the same pools and session state, its own upstream connections.
     fn replica(&self, thread: usize) -> Self {
         Self {
-            client: upstream_client(),
+            client: Upstream::default(),
             pools: self.pools.clone(),
             disaggregated: self.disaggregated,
             engines: self.engines.clone(),
@@ -327,7 +327,7 @@ impl Router {
                 Response::from_parts(
                     parts,
                     RespBody::Upstream {
-                        body,
+                        body: Box::new(body),
                         _lease: lease,
                     },
                 )
@@ -495,7 +495,7 @@ impl Router {
                 return Response::from_parts(
                     response_parts,
                     RespBody::Upstream {
-                        body,
+                        body: Box::new(body),
                         _lease: decode_lease,
                     },
                 );
@@ -924,19 +924,6 @@ fn raise_open_file_limit() {
             limit.rlim_cur / 2
         );
     }
-}
-
-fn upstream_client() -> Client<HttpConnector, ReqBody> {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    Client::builder(TokioExecutor::new())
-        .http1_max_buf_size(MAX_BUF_SIZE)
-        // Below vLLM's 5 s keep-alive: an engine that closes an idle connection as the router reuses it fails the
-        // request with no retry.
-        .pool_idle_timeout(Duration::from_secs(3))
-        .pool_max_idle_per_host(usize::MAX)
-        .pool_timer(TokioTimer::new())
-        .build(connector)
 }
 
 /// Thread per core: each thread runs a single-threaded runtime with its own `SO_REUSEPORT` listener and

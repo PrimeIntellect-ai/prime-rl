@@ -1,5 +1,8 @@
 //! The router over HTTP, in front of mock engines.
 
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use std::sync::Mutex;
 
 use base64::engine::general_purpose::STANDARD;
@@ -282,4 +285,112 @@ fn finds_query_params() {
         query_param(&uri, "session_id").as_deref(),
         Some("trace:agent 1%2")
     );
+}
+
+/// What a raw engine does on a connection once it has read a request.
+#[derive(Clone, Copy)]
+enum Then {
+    KeepOpen,
+    Close,
+    /// Stream one chunk, then wait for the router to close the connection.
+    Hang,
+    /// Stream one chunk, then close before the last one.
+    Break,
+}
+
+/// An engine on bare sockets. Counts the connections it accepted and the ones the router closed on it.
+async fn raw_engine(then: Then) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (opened, closed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let counts = (opened.clone(), closed.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            counts.0.fetch_add(1, Ordering::SeqCst);
+            let closed = counts.1.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                // Every request of these tests fits one read.
+                while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let chunked =
+                        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\none\r\n";
+                    let reply = match then {
+                        Then::KeepOpen => format!("{chunked}3\r\ntwo\r\n0\r\n\r\n"),
+                        Then::Close => "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nonetwo".into(),
+                        Then::Hang | Then::Break => chunked.into(),
+                    };
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    if matches!(then, Then::Close | Then::Break) {
+                        return;
+                    }
+                }
+                closed.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (url, opened, closed)
+}
+
+async fn completion(router: &str) -> Response<Incoming> {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let mut request = Request::new(Full::new(Bytes::from("{}")));
+    *request.method_mut() = Method::POST;
+    *request.uri_mut() = format!("{router}/v1/completions").parse().unwrap();
+    client.request(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn engine_connections_are_reused_until_they_idle_or_close() {
+    let (url, opened, closed) = raw_engine(Then::KeepOpen).await;
+    let router = start_router(&["--worker-urls", &url]).await;
+    for _ in 0..5 {
+        let body = completion(&router).await.into_body().collect().await;
+        assert_eq!(body.unwrap().to_bytes(), "onetwo");
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(closed.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+    // The engine closes each connection after its answer: no request may fail on a dead one.
+    let (url, opened, _) = raw_engine(Then::Close).await;
+    let router = start_router(&["--worker-urls", &url]).await;
+    for _ in 0..5 {
+        let response = completion(&router).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "onetwo");
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_mid_stream_aborts_the_engine_request() {
+    let (url, _, closed) = raw_engine(Then::Hang).await;
+    let router = start_router(&["--worker-urls", &url]).await;
+    let mut body = completion(&router).await.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first, "one");
+    assert_eq!(closed.load(Ordering::SeqCst), 0);
+    drop(body);
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine request was not aborted");
+}
+
+#[tokio::test]
+async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
+    let (url, _, _) = raw_engine(Then::Break).await;
+    let router = start_router(&["--worker-urls", &url]).await;
+    let mut body = completion(&router).await.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first, "one");
+    assert!(body.frame().await.unwrap().is_err());
 }

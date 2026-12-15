@@ -8,6 +8,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 
 use crate::policy::Lease;
+use crate::upstream::UpstreamBody;
 
 pub enum ReqBody {
     Stream(Incoming),
@@ -48,7 +49,10 @@ impl Body for ReqBody {
 /// A response body. An upstream body holds the lease on its worker until the
 /// client has read it to the end or gone away.
 pub enum RespBody {
-    Upstream { body: Incoming, _lease: Lease },
+    Upstream {
+        body: Box<UpstreamBody>,
+        _lease: Lease,
+    },
     Full(Full<Bytes>),
 }
 
