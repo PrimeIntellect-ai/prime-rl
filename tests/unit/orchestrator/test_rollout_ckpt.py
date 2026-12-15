@@ -36,7 +36,7 @@ from prime_rl.orchestrator.ckpt import (
     write_open_work,
     write_state,
 )
-from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -337,6 +337,8 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.current_inflight = 0
     d.admissions_in_window = 0
     d.inflight = {}
+    d._completed = deque()
+    d._wakeup = asyncio.Event()
     d.groups = {}
     d.resumed = deque()
     d.emitting = []
@@ -390,6 +392,25 @@ def test_a_resumed_dispatcher_continues_the_inflight_episodes_first():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
+    async def run():
+        d = dispatcher(FakeEnv())
+        d.metrics = DispatcherMetrics()
+        resumed = group(to_schedule=2, emitted=2)
+        d.resume_open_work([resumed], [])
+        assert await d.try_schedule("train")
+        await asyncio.sleep(0)
+        assert not d._wakeup.is_set()
+
+        assert await d.drop_group(resumed.group_id, reason="stale") == 2
+        assert d._wakeup.is_set() and not d._completed
+        assert d.current_inflight == 0
+        (result,) = d.queued_results()
+        assert isinstance(result, GroupCancellation) and result.count == 2
 
     asyncio.run(run())
 

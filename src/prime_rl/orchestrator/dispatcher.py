@@ -2,9 +2,8 @@
 
 - Capacity (``max_inflight``) is shared across train + eval. One permit is
   one episode: one ``run`` request against an env worker pool. The cap is dynamic —
-  the concurrency controller moves it via ``set_limit``; refills are
-  burst-capped so a raised (or drained) cap never lands all its prefills at
-  once.
+  the concurrency controller moves it via ``set_limit``. Training smooths
+  refills across several windows. A dedicated eval fills its cap immediately.
 - Optional rate limiting via ``AsyncLimiter(dispatch_per_minute, 60)``, one token per episode.
 - A finished train rollout of a complete group keeps its permit until the
   trainer takes it, past a buffer of ``BUFFERED_BATCHES`` batches
@@ -74,6 +73,9 @@ from prime_rl.utils.logger import get_logger
 LIVE_INTERVAL_S = 0.5
 LIVE_EVENT_CAP = 20_000
 """Buffered live events (deltas and bookkeeping) before the oldest deltas are dropped."""
+
+REFILL_INTERVAL_S = 0.005
+"""Give dedicated evals a chance to refill during a burst of completions."""
 
 BUFFERED_BATCHES = 1
 """Batches of finished train rollouts that free their permits while they wait for the trainer: enough that the
@@ -218,7 +220,7 @@ class Dispatcher:
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
-        # Admission smoothing: the pool may only GROW by ``burst_cap`` per
+        # Training admission smoothing: the pool may only GROW by ``burst_cap`` per
         # window. Replacing a completed episode is always free (each natural
         # completion refunds one admission); only net expansion is metered.
         # This keeps a raised cap or post-drain refill from landing a wall of
@@ -229,6 +231,8 @@ class Dispatcher:
         self.admissions_in_window = 0
 
         self.inflight: dict[asyncio.Task, InflightEpisode] = {}
+        self._completed: deque[asyncio.Task] = deque()
+        self._wakeup = asyncio.Event()
         self.live_events: list[dict[str, Any]] = []
         self.live_dropped = False
         self.live_task: asyncio.Task | None = None
@@ -324,6 +328,7 @@ class Dispatcher:
         the current in-flight count sheds nothing — admissions just stay
         blocked until enough episodes finish."""
         self.max_inflight = max_inflight
+        self._wakeup.set()
 
     def cancel_inflight(self, n: int) -> None:
         """Cancel roughly ``n`` in-flight train episodes, youngest groups
@@ -356,6 +361,9 @@ class Dispatcher:
 
     def admission_budget(self) -> int:
         """Admissions still allowed in the current burst window."""
+        if self.train_envs is None:
+            # A finite eval can finish before a training ramp reaches its cap.
+            return self.available_permits
         now = time.monotonic()
         if now - self.admission_window_start >= self.admission_window_s:
             self.admission_window_start = now
@@ -398,29 +406,35 @@ class Dispatcher:
 
     # ── lifecycle ──────────────────────────────────────────────────────────
 
+    def _completed_request(self, task: asyncio.Task) -> None:
+        if task in self.inflight:
+            self._completed.append(task)
+        # A dropped group has already claimed its tasks and freed their permits.
+        # Wake the refill loop even when no result needs to be delivered.
+        self._wakeup.set()
+
     async def start(self) -> None:
-        """Single dispatch loop: schedule, wait, collect, repeat."""
+        """Drain completion callbacks and refill without polling every in-flight task."""
         self.task = asyncio.current_task()
         self.live_task = asyncio.create_task(self.publish_live())
         try:
             while not self.stopped.is_set():
+                self._wakeup.clear()
+                refill_at = time.monotonic() + REFILL_INTERVAL_S
+                while self._completed:
+                    await self.handle_completed_request(self._completed.popleft())
+                    if self.train_envs is None and time.monotonic() >= refill_at:
+                        break
                 await self.fill_inflight()
-                if not self.inflight:
-                    # No work — sleep briefly. Eval triggers from the
-                    # orchestrator wake the next iteration via a mode flip
-                    try:
-                        await asyncio.wait_for(self.stopped.wait(), timeout=0.1)
-                    except asyncio.TimeoutError:
-                        pass
+                if self._completed:
+                    await asyncio.sleep(0)
                     continue
-
-                done, _pending = await asyncio.wait(
-                    list(self.inflight.keys()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                    timeout=0.5,  # wake periodically to re-check fill (mode flips)
-                )
-                for task in done:
-                    await self.handle_completed_request(task)
+                # The trainer gate and time-based admission budgets can change without a callback.
+                try:
+                    async with asyncio.timeout(0.1 if self.rate_limiter is not None or not self.inflight else 0.5):
+                        await self._wakeup.wait()
+                except TimeoutError:
+                    pass
         except asyncio.CancelledError:
             return
 
@@ -516,6 +530,7 @@ class Dispatcher:
     async def on_new_version(self, step: int) -> None:
         """Resume rollout scheduling after inference applies the new policy."""
         self.policy_update_pending = False
+        self._wakeup.set()
         if self.on_resume is not None:
             self.on_resume()
 
@@ -525,10 +540,14 @@ class Dispatcher:
         gate (evals are version-pinned measurements); only train scheduling
         respects it. When ``PREFER_EVAL``'s source exhausts we flip back to
         ``PREFER_TRAIN`` so the eval tail drains alongside fresh train."""
-        while True:
+        admitted = 0
+        while not self.stopped.is_set():
             if self.policy_update_pending:
                 return
             if self.available_permits <= 0 or self.admission_budget() <= 0:
+                return
+            # Leave the scheduling lock available for checkpoint changes while throttled.
+            if self.train_envs is None and self.rate_limiter is not None and not self.rate_limiter.has_capacity():
                 return
 
             async with self.scheduling_lock:
@@ -553,6 +572,10 @@ class Dispatcher:
                     scheduled = await self.try_schedule("train")
                     if not scheduled:
                         return
+            admitted += 1
+            if self.train_envs is None and admitted % 32 == 0:
+                # Start the pending requests and give control updates a chance to run.
+                await asyncio.sleep(0)
 
     def switch_mode(self, new_mode: DispatcherMode, *, reason: str) -> None:
         if new_mode == self.mode:
@@ -560,6 +583,7 @@ class Dispatcher:
         prefer = "eval" if new_mode == DispatcherMode.PREFER_EVAL else "train"
         get_logger().info(f"Switching dispatcher mode to prefer {prefer} episodes because {reason}")
         self.mode = new_mode
+        self._wakeup.set()
 
     async def try_schedule(self, kind: WorkKind) -> bool:
         """Schedule one rollout of ``kind``: prefer continuing an existing
@@ -726,6 +750,7 @@ class Dispatcher:
                     raise
 
         task = asyncio.create_task(run_episode())
+        task.add_done_callback(self._completed_request)
         self.inflight[task] = meta
         self.live_events.append(live.pending_event(meta))
         return True
@@ -1003,6 +1028,7 @@ class Dispatcher:
         tasks = list(self.inflight.keys())
         self.inflight.clear()
         self.groups.clear()
+        self._completed.clear()
         if tasks:
             await self._cancel_claimed(tasks)
 
