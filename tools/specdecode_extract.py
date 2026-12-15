@@ -56,6 +56,8 @@ async def extract(client: httpx.AsyncClient, model: str, request_path: Path, out
 
 async def run(args) -> None:
     rows = [json.loads(line) for line in open(args.segments / "manifest.jsonl")]
+    # Two in-flight requests writing one file deadlock the connector's per-file lock.
+    assert len({r["id"] for r in rows}) == len(rows), "duplicate request ids in the manifest"
     rows = [r for r in rows if r["prompt_tokens"] < args.max_prompt_tokens]
     rows = [r for r in rows if not (args.out / f"{r['id']}.safetensors").exists()]
     rows.sort(key=lambda r: -r["prompt_tokens"])

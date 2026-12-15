@@ -116,6 +116,7 @@ def sample_rl(args) -> list[dict]:
         and e.get("output_tokens")
         and not any(e["env"].startswith(prefix) for prefix in args.exclude_env)
     ]
+    entries = list({e["id"]: e for e in entries}.values())  # a resumed run logs some rollouts again
     episodes = collections.defaultdict(list)
     for entry in entries:
         episodes[entry["env"]].append(entry)
