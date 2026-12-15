@@ -30,10 +30,6 @@ class VLLMClientConfig(ClientConfig):
     """Name of the environment variable holding the admin token of the inference servers. When it is set and non-empty, admin requests carry it in the ``X-Prime-Admin-Token`` header, which the router forwards to the engines."""
 
 
-class PolicyClientConfig(VLLMClientConfig):
-    """Client of the policy deployment the orchestrator drives through its router (weight updates, admin plane)."""
-
-
 def has_default_base_url(client: BaseClientConfig) -> bool:
     """Whether ``client`` keeps its class's default ``base_url``, which a launcher replaces with the URL of the
     server it starts. A resolved config holds the default too, so it re-parses to the same URL."""

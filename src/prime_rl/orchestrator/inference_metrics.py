@@ -354,7 +354,7 @@ class InferenceMetricsCollector:
     async def collect_and_log(self):
         now = time.monotonic()
         try:
-            results = await self.admin_plane.fanout("GET", "/metrics", timeout_s=FETCH_TIMEOUT, retry_errors=False)
+            results = await self.admin_plane.fanout("GET", "/metrics", timeout_s=FETCH_TIMEOUT, allow_failures=True)
         except Exception as e:
             get_logger().debug(f"Failed to fetch engine metrics from {self.admin_plane.client.base_url}: {e!r}")
             return
@@ -390,11 +390,13 @@ class InferenceMetricsCollector:
         if len(self.max_model_len_by_endpoint) == len(self.endpoints):
             return
         try:
-            results = await self.admin_plane.fanout("GET", "/v1/models", timeout_s=FETCH_TIMEOUT, retry_errors=False)
+            results = await self.admin_plane.fanout("GET", "/v1/models", timeout_s=FETCH_TIMEOUT, allow_failures=True)
         except Exception as e:
             get_logger().debug(f"Failed to fetch max_model_len from {self.admin_plane.client.base_url}: {e!r}")
             return
         for endpoint, result in zip(self.endpoints, results):
+            if result["status"] != 200 or not isinstance(result["body"], dict):
+                continue
             lengths = [card.get("max_model_len") for card in result["body"].get("data", [])]
             lengths = [length for length in lengths if length]
             if lengths:

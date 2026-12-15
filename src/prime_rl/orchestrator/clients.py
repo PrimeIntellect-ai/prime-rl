@@ -191,6 +191,8 @@ LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
 # An engine-wide update must not stall on a stale connection from an earlier request.
 ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
 FANOUT_HEADER = "X-Prl-Fanout"
+ENGINES_HEADER = "X-Prl-Engines"
+TIMEOUT_HEADER = "X-Prl-Timeout-S"
 
 
 class AdminPlane:
@@ -222,11 +224,51 @@ class AdminPlane:
         response.raise_for_status()
         return response.json()["engines"]
 
-    async def fanout(self, method: str, path: str, *, timeout_s: float = ADMIN_TIMEOUT_S, **kwargs) -> list[dict]:
-        """Run ``method path`` on every engine through the router, retrying transient errors. Returns the router's
-        per-engine results."""
-        response = await _admin_request(self.client, method, f"/admin{path}", timeout_s=timeout_s, **kwargs)
-        return response.json()["results"]
+    async def fanout(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout_s: float = ADMIN_TIMEOUT_S,
+        retry_errors: bool = True,
+        allow_failures: bool = False,
+        headers: dict[str, str] | None = None,
+        **kwargs,
+    ) -> list[dict]:
+        """Run ``method path`` on every engine through the router. Returns the per-engine results in ``/engines``
+        order. Each engine gets ``timeout_s``. With ``retry_errors``, a transient failure (a 5xx or no answer)
+        reruns the request on the engines that failed only: an engine that succeeded must not, for example, load the
+        weights twice. Raises ``httpx.HTTPStatusError`` when an engine still failed, unless ``allow_failures``, which
+        returns the failed engines' results too and never retries."""
+        headers = {**(headers or {}), TIMEOUT_HEADER: str(timeout_s)}
+        results: dict[int, dict] = {}
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception(_is_retryable_admin_error) if retry_errors else retry_never,
+            stop=stop_after_delay(2 * timeout_s) | stop_after_attempt(10),
+            wait=wait_exponential(multiplier=1, min=1, max=10),
+            reraise=True,
+        ):
+            with attempt:
+                failed = [index for index, result in results.items() if not 200 <= result["status"] < 300]
+                if failed:
+                    headers[ENGINES_HEADER] = ",".join(map(str, failed))
+                response = await self.client.request(
+                    method,
+                    f"/admin{path}",
+                    headers=headers,
+                    # Longer than the router's per-engine timeout, so the router reports which engine timed out.
+                    timeout=httpx.Timeout(connect=10.0, read=timeout_s + 30.0, write=60.0, pool=10.0),
+                    **kwargs,
+                )
+                try:
+                    attempt_results = response.json()["results"]
+                except (ValueError, KeyError, TypeError):
+                    response.raise_for_status()
+                    raise
+                results.update((result["index"], result) for result in attempt_results)
+                if not allow_failures:
+                    response.raise_for_status()
+        return [results[index] for index in sorted(results)]
 
     async def initialize_nccl(
         self,
@@ -252,19 +294,14 @@ class AdminPlane:
             }
             for index in range(len(engines))
         ]
-        try:
-            await self.fanout(
-                "POST",
-                "/init_broadcaster",
-                json=bodies,
-                headers={FANOUT_HEADER: "per-engine"},
-                timeout_s=max(ADMIN_TIMEOUT_S, timeout),
-                retry_errors=False,
-            )
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
-                raise
-            get_logger().warning("The route /init_broadcaster does not exist. Skipping NCCL broadcast initialization.")
+        await self.fanout(
+            "POST",
+            "/init_broadcaster",
+            json=bodies,
+            headers={FANOUT_HEADER: "per-engine"},
+            timeout_s=max(ADMIN_TIMEOUT_S, timeout),
+            retry_errors=False,
+        )
 
     async def update_weights(
         self,

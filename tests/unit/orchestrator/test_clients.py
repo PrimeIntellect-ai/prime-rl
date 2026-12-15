@@ -46,19 +46,49 @@ def test_is_retryable_lora_error_returns_false_for_non_http_error():
 ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
 
-def fake_router(admin_plane: AdminPlane, status: int = 200, body=None) -> list[httpx.Request]:
-    """Answer the admin plane's requests like a prl-router fronting ``ENGINES``; return the requests it got."""
+def fake_router(admin_plane: AdminPlane, status: int = 200, body=None, statuses=None) -> list[httpx.Request]:
+    """Answer the admin plane's requests like a prl-router fronting ``ENGINES``; return the requests it got.
+    ``statuses`` gives each fan-out's per-engine statuses in turn, else every engine answers ``status``."""
     requests: list[httpx.Request] = []
+    statuses = list(statuses or [])
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path == "/engines":
             return httpx.Response(200, json={"engines": ENGINES})
-        results = [{**engine, "status": status, "elapsed_s": 0.5, "body": body} for engine in ENGINES]
-        return httpx.Response(status, json={"results": results})
+        engine_status = statuses.pop(0) if statuses else [status] * len(ENGINES)
+        selected = request.headers.get("X-Prl-Engines")
+        indices = [int(i) for i in selected.split(",")] if selected else range(len(ENGINES))
+        results = [
+            {"index": i, **ENGINES[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
+        ]
+        failures = [result["status"] for result in results if result["status"] != 200]
+        return httpx.Response(failures[0] if failures else 200, json={"results": results})
 
     admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(handle))
     return requests
+
+
+def test_fanout_retries_only_the_engines_that_failed():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 503], [None, 200]])
+
+    results = asyncio.run(admin_plane.fanout("POST", "/update_weights", json={}))
+
+    assert [result["status"] for result in results] == [200, 200]
+    assert "X-Prl-Engines" not in requests[0].headers
+    assert requests[1].headers["X-Prl-Engines"] == "1"
+    assert requests[0].headers["X-Prl-Timeout-S"] == str(float(requests[0].extensions["timeout"]["read"] - 30.0))
+
+
+def test_fanout_raises_on_a_failed_engine_unless_failures_are_allowed():
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, statuses=[[200, 400], [200, 502]])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(admin_plane.fanout("POST", "/pause"))
+    results = asyncio.run(admin_plane.fanout("GET", "/metrics", allow_failures=True))
+    assert [result["status"] for result in results] == [200, 502]
 
 
 def test_load_lora_adapter_goes_through_the_router():

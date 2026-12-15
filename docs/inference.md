@@ -190,7 +190,7 @@ The router places requests with sticky least-loaded routing on the `x-session-id
 - The first request of a session pins it to the engine with the fewest pinned sessions. Ties go to the highest rendezvous hash of the session and the engine.
 - Every later turn of the session goes to the same engine, so it reuses that engine's prefix cache.
 - A request without a session goes to the engine with the fewest requests in flight and pins nothing.
-- `POST /finish_session?session_id=<id>` unpins a session. The router also unpins a session after `session_ttl_s` without a request in flight.
+- `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after `session_ttl_s` without a request in flight.
 
 The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency. A release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.
 
@@ -203,11 +203,17 @@ Under a [disaggregated](#pd-disaggregation) deployment, the router runs each `/v
 1. The router sends the request to a prefill engine, capped at one output token, not streamed, and with NIXL `kv_transfer_params` that keep the KV for a remote decode.
 2. The router sends the original request to a decode engine, with the `kv_transfer_params` that prefill returned. The decode engine pulls the KV over NIXL and streams the response back.
 
-Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns what decode does not compute, and the router adds it to decode's response: `prompt_logprobs`, and the prompt's routed experts (see [router replay](#router-replay)). With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
+Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). A request for `prompt_logprobs` skips prefill and runs whole on a decode engine: vLLM scores a prompt only by running it, so transferred KV would go unused. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
 
 ### Admin fan-out
 
-A request to `/admin/<path>` goes to every engine at `<path>`, with the same method, headers and body. The router answers `{"results": [{"url", "role", "status", "elapsed_s", "body"}, ...]}`, one result per engine in `/engines` order. The status is `200` when every engine succeeded. Otherwise it is the status of the first failure (`502` for an engine the router cannot reach). With the header `x-prl-fanout: per-engine`, the body is a JSON array with one request body per engine, in `/engines` order.
+A request to `/admin/<path>` goes to every engine at `<path>`, with the same method, headers and body. The router answers `{"results": [{"index", "url", "role", "status", "elapsed_s", "body"}, ...]}`, one result per engine in `/engines` order. The status is `200` when every engine succeeded. Otherwise it is the status of the first failure (`502` for an engine the router cannot reach, `504` for one that takes longer than the `x-prl-timeout-s` header allows), and the results come with it. Three headers shape a fan-out:
+
+- `x-prl-fanout: per-engine`: the body is a JSON array with one request body per engine, in `/engines` order.
+- `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
+- `x-prl-timeout-s: <seconds>`: how long each engine may take.
+
+The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. A metrics scrape keeps the engines that answered.
 
 The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics.
 

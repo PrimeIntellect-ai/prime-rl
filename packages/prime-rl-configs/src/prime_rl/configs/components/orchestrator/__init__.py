@@ -9,7 +9,7 @@ from renderers import AutoRendererConfig, RendererConfig
 from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, default_output_dir
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
-from prime_rl.configs.blocks.client import PolicyClientConfig
+from prime_rl.configs.blocks.client import VLLMClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.model import BaseModelConfig
 from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
@@ -25,7 +25,7 @@ from prime_rl.utils.diff import Live
 class OrchestratorModelConfig(BaseModelConfig):
     """The model being trained, plus the client of its live inference deployment."""
 
-    client: PolicyClientConfig = Field(default_factory=PolicyClientConfig)
+    client: VLLMClientConfig = Field(default_factory=VLLMClientConfig)
     """Client of the live deployment (``[orchestrator.model.client]``)."""
 
 
