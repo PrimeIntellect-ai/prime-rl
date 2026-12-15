@@ -638,7 +638,7 @@ def monkey_patch_flashinfer_autotune_cache_ignores_draft():
             vllm_config.cache_config
         ).compile_factors()
         # A draft also rescales the CUDA-graph capture sizes; the autotuner's token buckets do not depend on them.
-        factors["compilation"] = {k: v for k, v in factors["compilation"].items() if k != "cudagraph_capture_sizes"}
+        factors["compilation"] = {k: v for k, v in factors["compilation"].items() if "cudagraph_capture" not in k}
         return hash_factors({k: v for k, v in factors.items() if k not in ("speculative", "observability")})
 
     flashinfer_autotune_cache_hash._prime_rl_ignores_draft = True
