@@ -52,8 +52,13 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
+    monkey_patch_flashinfer_autotune_cache_ignores_draft()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_dspark_dp_compile_cache()
+    monkey_patch_deepseek_v4_final_hidden_capture()
+    monkey_patch_extract_hidden_states_layer_types()
+    monkey_patch_hidden_state_cache_packed_page()
+    monkey_patch_dspark_draft_quantization_config()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
@@ -609,6 +614,37 @@ def monkey_patch_flashinfer_autotune_cache_per_environment():
     flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
 
 
+def monkey_patch_flashinfer_autotune_cache_ignores_draft():
+    """Share FlashInfer autotune files between servings that differ only in their draft.
+
+    The file's path hashes the whole engine config, so changing the draft or its width re-tunes every kernel (about
+    20 min for DeepSeek V4's MoE on B200), although the tuned shapes are the target's token buckets. The speculative
+    and observability configs and the CUDA-graph capture sizes a draft rescales are left out of the hash.
+    """
+    from functools import wraps
+
+    from vllm.config.utils import hash_factors
+    from vllm.model_executor.warmup import flashinfer_autotune_cache
+
+    original = flashinfer_autotune_cache.flashinfer_autotune_cache_hash
+    if getattr(original, "_prime_rl_ignores_draft", False):
+        return
+
+    @wraps(original)
+    def flashinfer_autotune_cache_hash(runner) -> str:
+        vllm_config = runner.vllm_config
+        factors = vllm_config.compile_factors(include_version=False)
+        factors["cache"] = flashinfer_autotune_cache._normalize_cache_config_for_hash(
+            vllm_config.cache_config
+        ).compile_factors()
+        # A draft also rescales the CUDA-graph capture sizes; the autotuner's token buckets do not depend on them.
+        factors["compilation"] = {k: v for k, v in factors["compilation"].items() if k != "cudagraph_capture_sizes"}
+        return hash_factors({k: v for k, v in factors.items() if k not in ("speculative", "observability")})
+
+    flashinfer_autotune_cache_hash._prime_rl_ignores_draft = True
+    flashinfer_autotune_cache.flashinfer_autotune_cache_hash = flashinfer_autotune_cache_hash
+
+
 def monkey_patch_dspark_dp_compile_cache():
     """Keep independent DP replicas in distinct draft compilation caches."""
     from functools import wraps
@@ -637,6 +673,132 @@ class PackedSamplingMask:
 
     ids: np.ndarray
     counts: np.ndarray
+
+
+def monkey_patch_deepseek_v4_final_hidden_capture():
+    """Let hidden-state extraction capture DeepSeek V4's final-norm input.
+
+    A captured layer is the mean of its hyper-connection streams, which is what a DSpark draft reads, but the logits
+    are ``head(norm(hc_head(streams)))``. Requesting layer ``num_hidden_layers + 1`` appends the ``hc_head`` output,
+    the final norm's input, to the captured states, so a draft trainer can rebuild the verifier's logits exactly.
+    """
+    from vllm.models.deepseek_v4.nvidia import model as dsv4_model
+
+    original_forward = dsv4_model.DeepseekV4Model.forward
+    if getattr(original_forward, "_prime_rl_captures_final_hidden", False):
+        return
+
+    def forward(self, *args, **kwargs):
+        if self.config.num_hidden_layers + 1 not in self.aux_hidden_state_layers:
+            return original_forward(self, *args, **kwargs)
+        final_hidden = []
+        handle = self.norm.register_forward_pre_hook(lambda module, inputs: final_hidden.append(inputs[0]))
+        try:
+            output = original_forward(self, *args, **kwargs)
+        finally:
+            handle.remove()
+        if isinstance(output, tuple):
+            output[1].append(final_hidden[0])
+        return output
+
+    forward._prime_rl_captures_final_hidden = True
+    dsv4_model.DeepseekV4Model.forward = forward
+
+
+def monkey_patch_extract_hidden_states_layer_types():
+    """Let `extract_hidden_states` wrap a target whose layer types are not transformers' generic ones.
+
+    `ExtractHiddenStatesConfig` copies the target's config into a generic config, whose layer-type validation rejects
+    DeepSeek V4's attention and MoE layer types. They are set back after that validation, since vLLM's DeepSeek V4
+    helpers read them.
+    """
+    from transformers import PreTrainedConfig
+    from vllm.transformers_utils.configs import extract_hidden_states
+
+    config_cls = extract_hidden_states.ExtractHiddenStatesConfig
+    original_init = config_cls.__init__
+    if getattr(original_init, "_prime_rl_drops_layer_types", False):
+        return
+
+    def __init__(self, model=None, method="extract_hidden_states", **kwargs):
+        layer_types = {}
+        if isinstance(model, PreTrainedConfig) and model.get_text_config() is model:
+            model = model.to_dict()
+        if isinstance(model, dict):
+            layer_types = {k: model[k] for k in ("layer_types", "mlp_layer_types") if k in model}
+            model = {k: v for k, v in model.items() if k not in layer_types}
+        original_init(self, model, method, **kwargs)
+        for key, value in layer_types.items():
+            setattr(self, key, value)
+
+    __init__._prime_rl_drops_layer_types = True
+    config_cls.__init__ = __init__
+
+
+def monkey_patch_hidden_state_cache_packed_page():
+    """Keep extracted hidden states from widening block-outermost KV pages.
+
+    The packed (block-outermost) layout strides every group's blocks by the widest page, but appends hidden-state
+    groups at the attention block size, so their page (e.g. 256 tokens x 4 layers x 4096 x 2 B = 8 MiB) becomes every
+    layer's block stride and the cache needs ~30x the memory. Like vLLM's non-packed path, this shrinks the hidden-state
+    block to fit within the widest attention page and pads it to that page.
+    """
+    from dataclasses import replace
+
+    from vllm.utils.torch_utils import get_dtype_size
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheGroupSpec
+
+    original = kv_cache_planning.get_kv_cache_groups
+    if getattr(original, "_prime_rl_aligns_hidden_state_pages", False):
+        return
+
+    def get_kv_cache_groups(vllm_config, kv_cache_spec):
+        groups = original(vllm_config, kv_cache_spec)
+        hidden = [g for g in groups if isinstance(g.kv_cache_spec, HiddenStateCacheSpec)]
+        others = [g.kv_cache_spec for g in groups if not isinstance(g.kv_cache_spec, HiddenStateCacheSpec)]
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if not hidden or not others or not layout.is_block_outermost:
+            return groups
+        widest = max(spec.page_size_bytes for spec in others)
+        block_size = math.gcd(*(spec.block_size for spec in others))
+        aligned = []
+        for group in groups:
+            spec = group.kv_cache_spec
+            if isinstance(spec, HiddenStateCacheSpec) and spec.page_size_bytes > widest:
+                per_token = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+                if per_token <= widest:
+                    new_block_size = kv_cache_planning._largest_divisor_at_most(block_size, widest // per_token)
+                    spec = replace(spec, block_size=new_block_size, page_size_padded=widest)
+                    group = KVCacheGroupSpec(group.layer_names, spec)
+            aligned.append(group)
+        return aligned
+
+    get_kv_cache_groups._prime_rl_aligns_hidden_state_pages = True
+    kv_cache_planning.get_kv_cache_groups = get_kv_cache_groups
+
+
+def monkey_patch_dspark_draft_quantization_config():
+    """Give a DeepSeek-V4 DSpark draft the target's online-quantization arguments, not only its method.
+
+    vLLM sets such a draft's `quantization` to the target's but leaves its `quantization_config` unset, so the
+    target's ignore list (e.g. MXFP8's `*.wo_a`, which V4's grouped o_proj needs in bf16) does not reach the draft:
+    its `wo_a` gets quantized and the o_proj kernel rejects it at the first forward.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    original = DSparkSpeculatorConfig.adapt_draft_model_config.__func__
+    if getattr(original, "_prime_rl_copies_quantization_config", False):
+        return
+
+    def adapt_draft_model_config(cls, spec) -> None:
+        original(cls, spec)
+        draft, target = spec.draft_model_config, spec.target_model_config
+        if draft.speculator_config_class is None and draft.quantization == target.quantization:
+            draft.quantization_config = target.quantization_config
+
+    adapt_draft_model_config._prime_rl_copies_quantization_config = True
+    DSparkSpeculatorConfig.adapt_draft_model_config = classmethod(adapt_draft_model_config)
 
 
 def monkey_patch_packed_sampling_masks():
