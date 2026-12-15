@@ -382,11 +382,12 @@ class EvalRunner:
         parts = []
         for env_name, _step, arrived, expected in sorted(self.eval_sink.batch_progress()):
             parts.append(f"{env_name} {arrived}/{expected} ({arrived / expected:.1%})" if expected else env_name)
-        progress_part = " | ".join(parts) if parts else "Idle"
+        # The sink only opens a batch when its first result arrives.
+        progress_part = " | ".join(parts) if parts else ("Idle" if self.dispatcher.is_idle else "Awaiting results")
 
-        stages = live.stage_counts(list(self.dispatcher.inflight.values()))
+        stages = live.stage_counts(self.dispatcher.inflight.values())
         body = (
-            f"{progress_part}; {self.dispatcher.inflight_eval_count} inflight episodes "
+            f"{progress_part}; {disp_gauges['dispatcher/inflight/eval']:.0f} inflight episodes "
             f"(cap {self.dispatcher.max_inflight}, queued share {self.concurrency.queued_share:.2f})"
             + (f" - {stages}" if stages else "")
         )
