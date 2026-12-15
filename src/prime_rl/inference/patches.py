@@ -14,11 +14,12 @@ def apply_shared_vllm_patches():
     """
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
-    from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
+    from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_hc_padding, patch_qwen38_weight_loading
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
 
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
+    patch_qwen38_hc_padding()
     patch_qwen4_moe()
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()

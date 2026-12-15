@@ -84,3 +84,28 @@ def patch_qwen38_weight_loading() -> None:
 
     load_weights._prime_rl_filters_ple_shards = True
     Qwen4ExpNGramEmbedding.load_weights = load_weights
+
+
+def patch_qwen38_hc_padding() -> None:
+    """Backport vllm-project/vllm#66461 for the pinned vLLM 0.34.0."""
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    original_init = GatedResidual.__init__
+    if getattr(original_init, "_prime_rl_hc_padding", False):
+        return
+
+    @wraps(original_init)
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if self.pad_size:
+            projection = self.input_mix_weight_down_block_inject
+            # Only the first two shards are checkpoint tensors. The last rows align the GEMM.
+            if projection.shard_ids == (0, 1, 2) and projection.output_sizes == [
+                self.hc_lowrank,
+                self.hc_count,
+                self.pad_size,
+            ]:
+                projection.shard_ids = (0, 1)
+
+    init._prime_rl_hc_padding = True
+    GatedResidual.__init__ = init
