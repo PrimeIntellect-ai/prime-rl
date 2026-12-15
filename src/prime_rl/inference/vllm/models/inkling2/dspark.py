@@ -10,7 +10,7 @@ from typing import cast
 
 import torch
 from torch import nn
-
+from torch.nn.functional import linear
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -37,7 +37,6 @@ from vllm.v1.attention.backends.flash_attn import (
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 from .configs import Inkling2DSparkConfig
-from .speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.attention import block_decode_attention, plan_decode_attention
 from .ops.dspark import (
     add_softcap,
@@ -47,7 +46,7 @@ from .ops.dspark import (
     rope_,
     silu_and_mul,
 )
-from torch.nn.functional import linear
+from .speculator_config import Inkling2DSparkSpeculatorConfig
 
 
 class _RMSNorm(nn.Module):
@@ -56,9 +55,7 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=False)
         self.eps = eps
 
-    def forward(
-        self, x: torch.Tensor, residual: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
         from flashinfer.norm import fused_add_rmsnorm, rmsnorm
 
         if residual is None:
@@ -68,9 +65,7 @@ class _RMSNorm(nn.Module):
         return x
 
 
-def all_reduce_add_rmsnorm(
-    x: torch.Tensor, residual: torch.Tensor, norm: _RMSNorm
-) -> torch.Tensor:
+def all_reduce_add_rmsnorm(x: torch.Tensor, residual: torch.Tensor, norm: _RMSNorm) -> torch.Tensor:
     """In place: `residual += all_reduce(x); x = norm(residual)`.
 
     Batches that the TP group's FlashInfer MNNVL all-reduce takes run its
@@ -120,9 +115,7 @@ class Inkling2DraftSelfAttention(nn.Module):
     and the block itself; local layers see `sliding_window_size` positions
     before the block start."""
 
-    def __init__(
-        self, config: Inkling2DSparkConfig, is_local: bool, prefix: str
-    ) -> None:
+    def __init__(self, config: Inkling2DSparkConfig, is_local: bool, prefix: str) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
         assert tp_size <= config.num_key_value_heads
@@ -185,15 +178,11 @@ class Inkling2DraftSelfAttention(nn.Module):
             return None
         return cast(FlashAttentionMetadata, attn_metadata[self.attn.layer_name])
 
-    def _write_kv(
-        self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor
-    ) -> None:
+    def _write_kv(self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor) -> None:
         impl = cast(FlashAttentionImpl, self.attn.impl)
         impl.do_kv_cache_update(self.attn, k, v, self.attn.kv_cache, slot_mapping)
 
-    def forward(
-        self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor
-    ) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor) -> torch.Tensor:
         qkv = linear(x, self.qkv_proj.weight)
         qk_norm_rope_(
             qkv,
@@ -214,9 +203,7 @@ class Inkling2DraftSelfAttention(nn.Module):
                 v.view(-1, self.num_kv_heads, self.head_dim),
                 md.slot_mapping[: q.shape[0]],
             )
-            key_cache, value_cache = self.attn.kv_cache.transpose(1, 2).split(
-                self.head_dim, dim=-1
-            )
+            key_cache, value_cache = self.attn.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
             num_reqs = min(q.shape[0] // self.block, md.seq_lens.shape[0])
             num_tokens = num_reqs * self.block
             # The plan's 0 (FA4, for very large target batches) is one split
@@ -253,16 +240,12 @@ class Inkling2DraftSelfAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
     ) -> None:
-        k, v = linear(context, self.kv_proj_ctx.weight).split(
-            [self.kv_size, self.kv_size], -1
-        )
+        k, v = linear(context, self.kv_proj_ctx.weight).split([self.kv_size, self.kv_size], -1)
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         rope_(k, positions, cos_sin_cache)
         if slot_mapping is not None and self.attn.kv_cache.numel() > 0:
-            self._write_kv(
-                k, v.view(-1, self.num_kv_heads, self.head_dim), slot_mapping
-            )
+            self._write_kv(k, v.view(-1, self.num_kv_heads, self.head_dim), slot_mapping)
 
 
 class Inkling2DraftMLP(nn.Module):
@@ -287,17 +270,13 @@ class Inkling2DraftMLP(nn.Module):
 
 
 class Inkling2DraftLayer(nn.Module):
-    def __init__(
-        self, config: Inkling2DSparkConfig, is_local: bool, prefix: str
-    ) -> None:
+    def __init__(self, config: Inkling2DSparkConfig, is_local: bool, prefix: str) -> None:
         super().__init__()
         hidden, eps = config.hidden_size, config.rms_norm_eps
         self.input_layernorm = _RMSNorm(hidden, eps)
         self.post_attention_layernorm = _RMSNorm(hidden, eps)
         self.dflare_norm = _RMSNorm(hidden, eps)
-        self.self_attn = Inkling2DraftSelfAttention(
-            config, is_local, f"{prefix}.self_attn"
-        )
+        self.self_attn = Inkling2DraftSelfAttention(config, is_local, f"{prefix}.self_attn")
         self.mlp = Inkling2DraftMLP(config, f"{prefix}.mlp")
 
     def forward(
@@ -368,9 +347,7 @@ class Inkling2MarkovHead(nn.Module):
         hidden = hidden.view(num_reqs, -1, width).transpose(0, 1)
         inputs = torch.cat([hidden, f_rnn.expand_as(hidden)], dim=-1)
         weight = self.rnn_proj.weight[:, 2 * self.markov_rank :]
-        out = torch.addmm(
-            self.rnn_bias, inputs.flatten(0, 1), weight.T, out_dtype=torch.float32
-        )
+        out = torch.addmm(self.rnn_bias, inputs.flatten(0, 1), weight.T, out_dtype=torch.float32)
         return out.view(hidden.shape[0], num_reqs, -1)
 
     def step(
@@ -386,16 +363,12 @@ class Inkling2MarkovHead(nn.Module):
 
 
 class Inkling2DSparkDecoder(nn.Module):
-    def __init__(
-        self, config: Inkling2DSparkConfig, max_model_len: int, prefix: str
-    ) -> None:
+    def __init__(self, config: Inkling2DSparkConfig, max_model_len: int, prefix: str) -> None:
         super().__init__()
         self.config = config
         hidden = config.hidden_size
         self.layers = nn.ModuleList(
-            Inkling2DraftLayer(
-                config, i in config.local_layer_ids, f"{prefix}.layers.{i}"
-            )
+            Inkling2DraftLayer(config, i in config.local_layer_ids, f"{prefix}.layers.{i}")
             for i in range(config.num_hidden_layers)
         )
         self.norm = _RMSNorm(hidden, config.rms_norm_eps)
@@ -477,9 +450,7 @@ class Inkling2DSparkModel(nn.Module):
                 "to at most that"
             )
         self.config = config
-        self.model = Inkling2DSparkDecoder(
-            config, vllm_config.model_config.max_model_len, f"{prefix}model"
-        )
+        self.model = Inkling2DSparkDecoder(config, vllm_config.model_config.max_model_len, f"{prefix}model")
         self.lm_head: nn.Module | None = None
 
     @torch.no_grad()
@@ -503,9 +474,7 @@ class Inkling2DSparkModel(nn.Module):
         assert head.rnn_bias is not None
         head.fold(self.lm_head.weight)
         head.rnn_bias.copy_(head.rnn_proj.bias)
-        self.model.fuse_alpha.copy_(
-            torch.softmax(self.model.fuse_weight.float(), dim=-1)
-        )
+        self.model.fuse_alpha.copy_(torch.softmax(self.model.fuse_weight.float(), dim=-1))
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
@@ -552,17 +521,13 @@ class Inkling2DSparkModel(nn.Module):
         """Advance the recurrent head; return the state and TP-local bias."""
         return self.model.markov_head.step(state, prev_tokens, context)
 
-    def markov_logits(
-        self, base_logits: torch.Tensor, bias: torch.Tensor
-    ) -> torch.Tensor:
+    def markov_logits(self, base_logits: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         """Full-vocab softcapped logits."""
         logits = add_softcap(base_logits, bias, self.config.final_logit_softcapping)
         logits = tensor_model_parallel_all_gather(logits)
         return logits[:, : self.config.vocab_size]
 
-    def markov_argmax(
-        self, base_logits: torch.Tensor, bias: torch.Tensor
-    ) -> torch.Tensor:
+    def markov_argmax(self, base_logits: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         """`markov_logits(...).argmax(-1)`, NaN as -inf."""
         return greedy_argmax(self.markov_logits(base_logits, bias))
 

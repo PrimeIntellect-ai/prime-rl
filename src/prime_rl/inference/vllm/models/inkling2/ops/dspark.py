@@ -3,7 +3,6 @@
 """Kernels of the Inkling2 DSpark draft, matching the reference implementation."""
 
 import torch
-
 from vllm.triton_utils import tl, tldevice, triton
 
 
@@ -37,9 +36,7 @@ def _mix_rmsnorm_kernel(
     tl.store(OUT + row * HIDDEN + h, mixed * inv_rms * weight, h < HIDDEN)
 
 
-def mix_rmsnorm(
-    targets: torch.Tensor, alpha: torch.Tensor, weight: torch.Tensor, eps: float
-) -> torch.Tensor:
+def mix_rmsnorm(targets: torch.Tensor, alpha: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """RMSNorm of the `alpha`-weighted sum of `targets[:, i]` (fp32 math).
 
     `targets` is `(rows, taps, hidden)`; the output has `targets.dtype`.
@@ -92,9 +89,7 @@ def _qk_norm_rope_kernel(
     col0 = tl.where(is_q, h * D, q_size + (h - NHQ) * D).to(tl.int64)
     row = X + t * row_stride + col0
     if NORM:
-        w_ptr = tl.where(is_q, Q_WEIGHT.to(tl.int64), K_WEIGHT.to(tl.int64)).to(
-            tl.pointer_type(tl.bfloat16)
-        )
+        w_ptr = tl.where(is_q, Q_WEIGHT.to(tl.int64), K_WEIGHT.to(tl.int64)).to(tl.pointer_type(tl.bfloat16))
         x = tl.load(row + d_ar).to(tl.float32)
         ms = tl.sum(x * x, 0) / D
         inv = 1.0 / tl.sqrt(ms + EPS)
@@ -179,9 +174,7 @@ def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
     n = width // 2
     out = x.new_empty((num_tokens, n))
     if num_tokens:
-        _silu_and_mul_kernel[(num_tokens, triton.cdiv(n, 1024))](
-            x, out, x.stride(0), n, 1024, num_warps=4
-        )
+        _silu_and_mul_kernel[(num_tokens, triton.cdiv(n, 1024))](x, out, x.stride(0), n, 1024, num_warps=4)
     return out
 
 
@@ -205,9 +198,7 @@ def add_softcap(a: torch.Tensor, b: torch.Tensor, softcap: float) -> torch.Tenso
     assert a.stride(1) == 1 and b.stride(1) == 1
     out = a.new_empty((rows, n))
     if rows:
-        _add_softcap_kernel[(triton.cdiv(n, 1024), rows)](
-            a, b, out, a.stride(0), b.stride(0), softcap, n, 1024
-        )
+        _add_softcap_kernel[(triton.cdiv(n, 1024), rows)](a, b, out, a.stride(0), b.stride(0), softcap, n, 1024)
     return out
 
 
@@ -239,9 +230,7 @@ def _markov_gate_kernel(RAW, STATE, OUT, LATENT, RANK: tl.constexpr):
     tl.store(LATENT + row * RANK + c, tldevice.tanh(out).to(tl.bfloat16))
 
 
-def markov_gate(
-    raw: torch.Tensor, state: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+def markov_gate(raw: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The recurrent head's gating of the fp32 `rnn_proj` output `raw`
     (rounded to bf16 first), as the reference's bf16 torch ops: returns
     `(gate * state + (1 - gate) * tanh(cand), tanh(out))`."""

@@ -5,7 +5,6 @@
 
 import torch
 import torch.nn as nn
-
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
@@ -28,20 +27,14 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
         # combine_hidden_states is the identity: store features eagerly.
         self._aux_staging = None
         # Read by prepare_context_anchor inside the FULL draft graph.
-        self._num_rejected = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=device
-        )
-        self.f_rnn = torch.zeros(
-            self.max_num_reqs, config.hidden_size, dtype=self.dtype, device=device
-        )
+        self._num_rejected = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+        self.f_rnn = torch.zeros(self.max_num_reqs, config.hidden_size, dtype=self.dtype, device=device)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # Draft base logits come from a bf16 GEMM, unlike the target's fp32 head.
         return self.dtype, 0.0
 
-    def load_draft_model(
-        self, target_model: nn.Module, target_attn_layer_names: set[str]
-    ) -> nn.Module:
+    def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]) -> nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
         model.attach_target(target_model.get_language_model())
         return model
