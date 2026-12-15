@@ -464,3 +464,51 @@ def test_steps_up_into_the_ceiling_turn_around_and_step_down():
     ctl.restart_steps(direction=1)
     run(ctl, pool, lambda inflight: 10 * min(inflight, 50), polls=600)
     assert ctl.max_inflight < 200
+
+
+def test_steps_off_the_floor_without_holding_a_dwell_first():
+    # Pointed down at the floor, the step turns up straight from the measured reference level: a hold there would
+    # re-measure the level just measured
+    ctl, pool = bounded_controller(min_inflight=100, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.restart_steps(direction=-1)
+    while ctl.base is None:
+        run(ctl, pool, lambda inflight: 10 * inflight, polls=1)
+    assert ctl.level.cap > 100
+
+
+def test_small_caps_step_up_by_at_least_one_unit():
+    # 5 * STEP_MIN truncates to 5: the step up is not a bound of the band
+    ctl, pool = bounded_controller(min_inflight=2, max_inflight=50, start=5)
+    ctl.climbing = False
+    ctl.step = STEP_MIN
+    ctl.restart_steps()
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600)
+    assert ctl.max_inflight > 5 and min(pool.limits) >= 5
+
+
+def test_ceiling_that_pays_holds_instead_of_probing_down():
+    # Throughput grows in proportion up to the ceiling: once a step down measured that the units pay, it stays there
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=200, start=200)
+    ctl.climbing = False
+    caps: list[int] = []
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=1200, each=lambda: caps.append(ctl.max_inflight))
+    assert min(caps[len(caps) // 2 :]) == 200
+
+
+def test_trainer_no_longer_fed_after_a_fed_hold_steps_up_not_below_the_starving_cap():
+    # Fed at 100, but the cap that starved the trainer (95) allows no cut: the controller holds. The trainer then
+    # speeds up and is no longer fed, so the next step goes up, never below 95
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.floor = 95
+    surplus = [1.2]
+    ctl.surplus = lambda window: surplus[0]
+    ctl.restart_steps()
+
+    def unfed_after_the_hold():
+        if ctl.base is not None and ctl.level is not ctl.base and ctl.level.cap == ctl.base.cap:
+            surplus[0] = 0.9
+
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=unfed_after_the_hold)
+    assert surplus[0] == 0.9 and min(pool.limits) >= 95 and ctl.max_inflight > 100
