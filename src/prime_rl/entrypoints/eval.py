@@ -179,7 +179,7 @@ def main():
                     )
                 )
 
-    defer = config.resume is not None and config.resume.defer_workers
+    defer = config.resume is not None
     if not defer:
         start_pools()
 
