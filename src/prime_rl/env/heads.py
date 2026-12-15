@@ -187,7 +187,8 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     return counts
 
 
-def trace_head(trace: vf.Trace) -> TraceHead:
+def _training_fields(trace: vf.Trace) -> dict[str, Any]:
+    """Training credit and token layouts require several passes over the graph."""
     from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
     from prime_rl.orchestrator.trajectories import trainable_token_layout
@@ -195,6 +196,20 @@ def trace_head(trace: vf.Trace) -> TraceHead:
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
+    return dict(
+        has_sampled_tokens=any(np.any(node.mask) for node in trace.nodes),
+        trainable_tokens=sum(int(np.count_nonzero(node.mask)) for node in trainable),
+        trainable_turns=sum(node.sampled for node in on_trainable_branch.values()),
+        trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
+        token_layout=trainable_token_layout(trace),
+        length_tokens=LengthTokens(
+            output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
+        ),
+        versions=_versions(trace),
+    )
+
+
+def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
     info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
     return TraceHead(
         id=trace.id,
@@ -218,20 +233,18 @@ def trace_head(trace: vf.Trace) -> TraceHead:
         num_output_tokens=trace.num_output_tokens,
         num_total_tokens=trace.num_total_tokens,
         is_truncated=trace.is_truncated,
-        has_sampled_tokens=any(np.any(node.mask) for node in trace.nodes),
-        trainable_tokens=sum(int(np.count_nonzero(node.mask)) for node in trainable),
-        trainable_turns=sum(node.sampled for node in on_trainable_branch.values()),
-        trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
-        token_layout=trainable_token_layout(trace),
-        length_tokens=LengthTokens(
-            output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
-        ),
-        versions=_versions(trace),
+        **(_training_fields(trace) if training else {}),
     )
 
 
 def episode_head(episode: vf.Episode) -> EpisodeHead:
     """The head of a finished episode."""
+    run = episode.run
+    # Only explicit evals can omit the training fields. Unstamped episodes
+    # may still be used by a training sink.
+    evaluating = isinstance(run, vf.EvalRunInfo) or (
+        isinstance(run, vf.TrainRunInfo) and isinstance(run.work, vf.EvalWorkInfo)
+    )
     return EpisodeHead(
         id=episode.id,
         env=episode.env,
@@ -240,7 +253,7 @@ def episode_head(episode: vf.Episode) -> EpisodeHead:
         run=episode.run,
         ok=episode.ok,
         errors=[clip_error(error) for error in episode.errors],
-        traces=[trace_head(trace) for trace in episode.traces],
+        traces=[trace_head(trace, training=not evaluating) for trace in episode.traces],
     )
 
 
