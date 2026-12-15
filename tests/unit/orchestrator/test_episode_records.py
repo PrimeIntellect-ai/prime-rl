@@ -23,6 +23,7 @@ from prime_rl.monitors.file.traces.index import index_row, summarize_episode
 from prime_rl.monitors.file.traces.live import get_live_dir, read_live
 from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
+from prime_rl.orchestrator import dispatcher
 from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages
 from prime_rl.orchestrator.annotations import log_arrival, stamp_arrival, stamp_batch
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
@@ -234,3 +235,23 @@ def test_a_timed_out_train_rollout_is_recorded_as_failed():
     (written,) = msgspec.json.decode(record.json)["traces"]
     assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
     assert record.index["ok"] is False
+
+
+def test_large_eval_record_blocks_the_next_put_until_read(monkeypatch):
+    monkeypatch.setattr(dispatcher, "EVAL_QUEUE_BYTES", 1)
+    first, _ = _over_the_wire(whole_episode([trace()]))
+    second, _ = _over_the_wire(whole_episode([trace()]))
+
+    async def run():
+        queue = dispatcher._EvalQueue(maxsize=2)
+        await queue.put(first)
+        assert queue.record_bytes == first.record_bytes > 1
+        waiting = asyncio.create_task(queue.put(second))
+        await asyncio.sleep(0)
+        assert queue.full() and not waiting.done()
+        assert queue.get_nowait() is first
+        await asyncio.wait_for(waiting, timeout=1)
+        assert await queue.get() is second
+        assert queue.record_bytes == 0 and not queue.full()
+
+    asyncio.run(run())

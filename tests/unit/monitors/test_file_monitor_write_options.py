@@ -10,13 +10,14 @@ import threading
 import msgspec
 import pytest
 
+from prime_rl import monitors
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
 from prime_rl.monitors.file.traces import chunks, get_annotations_dir, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_path
 from prime_rl.monitors.file.traces.live import get_live_dir, get_pending_dir
-from prime_rl.orchestrator.annotations import stamp_batch
+from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
 from tests.unit.orchestrator.test_episode_records import _over_the_wire
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
 
@@ -83,10 +84,15 @@ def test_writes_whole_sampled_groups(tmp_path):
     assert 0.15 < len(expected) / len(GROUPS) < 0.35
 
 
-def test_eval_episodes_are_always_written(tmp_path):
+def test_eval_episodes_are_always_written(tmp_path, monkeypatch):
     monitor = _monitor(tmp_path, 0.01)
-    _log(monitor, [episode(g) for g in GROUPS[:20]], kind="eval")
-    assert len(_stream_records(tmp_path)) == 20
+    monkeypatch.setattr(monitors, "MONITORS", [monitor])
+    episodes = [episode(g) for g in GROUPS[:20]]
+    asyncio.run(log_arrival(episodes, "eval", step=1))
+    assert [record["id"] for record in _stream_records(tmp_path)] == [ep.id for ep in episodes]
+    stream = chunk_path(get_annotations_dir(tmp_path) / "unknown", 0)
+    updates = [msgspec.json.decode(line) for line in stream.read_bytes().splitlines()]
+    assert [update["trace_id"] for update in updates] == [ep.traces[0].id for ep in episodes]
 
 
 def test_annotations_follow_the_written_traces(tmp_path):

@@ -85,6 +85,10 @@ TRAINER_MARGIN = 0.1
 """Train episodes in flight beyond what a bottlenecked trainer consumes over a generation lifetime: rollouts made
 faster than it takes them only wait, while the held permits drain any surplus."""
 
+EVAL_QUEUE_BYTES = 64 << 20
+"""Backpressure a slow eval writer after this much queued record data. A single
+record can cross the threshold, including a record larger than the budget."""
+
 GENERATION_EWMA = 0.05
 """Weight of each finished train episode in the generation lifetime average."""
 
@@ -94,6 +98,39 @@ class DispatcherMode(Enum):
 
     PREFER_TRAIN = auto()
     PREFER_EVAL = auto()
+
+
+class _EvalQueue(asyncio.Queue):
+    """The same FIFO and waiter handling as asyncio.Queue, also bounded by bytes."""
+
+    def __init__(self, maxsize: int) -> None:
+        super().__init__(maxsize=maxsize)
+        self.record_bytes = 0
+        self.put_wait_s = 0.0
+
+    def full(self) -> bool:
+        return self.record_bytes >= EVAL_QUEUE_BYTES or super().full()
+
+    async def put(self, item: DispatchResult) -> None:
+        if not self.full():
+            self.put_nowait(item)
+            return
+        start = time.monotonic()
+        try:
+            await super().put(item)
+        finally:
+            self.put_wait_s += time.monotonic() - start
+
+    def _put(self, item: DispatchResult) -> None:
+        super()._put(item)
+        if isinstance(item, EpisodeHead):
+            self.record_bytes += item.record_bytes
+
+    def _get(self) -> DispatchResult:
+        item = super()._get()
+        if isinstance(item, EpisodeHead):
+            self.record_bytes -= item.record_bytes
+        return item
 
 
 @dataclass
@@ -251,13 +288,12 @@ class Dispatcher:
         # previous attempt's, and engines or a KV offload pool may outlive that attempt.
         self.cache_salt_prefix = uuid.uuid4().hex[:8]
 
-        # Bounded so the dispatcher backpressures on a slow sink (unbounded
-        # when no hard ceiling is configured — the dynamic cap still bounds
-        # in-flight work). One entry per episode — the sinks count episodes,
-        # never loose traces — plus terminal dispatcher events for attempts
-        # that produced no episode.
+        # Standalone and SFT evals also bound the bytes waiting on a slow writer.
+        # A count limit keeps results without records bounded as well.
         maxsize = max(8, max_inflight_ceiling) if max_inflight_ceiling is not None else 0
-        self.out_q: asyncio.Queue[DispatchResult] = asyncio.Queue(maxsize=maxsize)
+        self.out_q: asyncio.Queue[DispatchResult] = (
+            _EvalQueue(maxsize=maxsize or 4096) if train_envs is None else asyncio.Queue(maxsize=maxsize)
+        )
 
         self.mode: DispatcherMode = DispatcherMode.PREFER_TRAIN
         # Set by the orchestrator after the final train step; pipeline then
@@ -1121,7 +1157,7 @@ class Dispatcher:
 
     def gauges(self) -> dict[str, float]:
         """Instantaneous, read-only gauges sampled by the periodic logger."""
-        return {
+        gauges = {
             "dispatcher/inflight/train": float(self.inflight_train_count),
             "dispatcher/inflight/eval": float(self.inflight_eval_count),
             "dispatcher/held_permits": float(self.held_permits),
@@ -1129,3 +1165,12 @@ class Dispatcher:
             "dispatcher/queued/eval": float(self.queued_eval_examples),
             "dispatcher/mode": float(self.mode == DispatcherMode.PREFER_EVAL),
         }
+        if isinstance(self.out_q, _EvalQueue):
+            gauges.update(
+                {
+                    "dispatcher/results/queued": float(self.out_q.qsize()),
+                    "dispatcher/results/record_bytes": float(self.out_q.record_bytes),
+                    "dispatcher/results/put_wait_s": self.out_q.put_wait_s,
+                }
+            )
+        return gauges

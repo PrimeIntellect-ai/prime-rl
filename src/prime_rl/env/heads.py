@@ -135,6 +135,10 @@ class EpisodeHead(BaseModel):
     def num_total_tokens(self) -> int:
         return sum(trace.num_total_tokens for trace in self.traces)
 
+    @property
+    def record_bytes(self) -> int:
+        return len(self._record.json) if self._record is not None else 0
+
     def take_record(self) -> EpisodeRecord | None:
         """The episode's record, which the head then no longer holds."""
         record, self._record = self._record, None

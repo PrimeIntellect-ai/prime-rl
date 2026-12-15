@@ -38,7 +38,7 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
-from prime_rl.orchestrator.types import DispatchFailure, EvalBatch, GroupCancellation, Policy
+from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation, Policy
 from prime_rl.orchestrator.utils import (
     eval_work,
     intercept_vf_logging,
@@ -52,6 +52,22 @@ from prime_rl.utils.pathing import get_config_dir
 
 # How often ``run_epoch`` re-checks for a superseding checkpoint while it waits for episodes.
 POLL_INTERVAL_S = 2.0
+
+
+RESULT_BATCH_SIZE = 32
+RESULT_BATCH_BYTES = 16 << 20
+
+
+def drain_ready(first: DispatchResult, queue: asyncio.Queue[DispatchResult]) -> list[DispatchResult]:
+    """Batch only results ready now. The record crossing the byte limit stays whole."""
+    batch = [first]
+    size = first.record_bytes if isinstance(first, EpisodeHead) else 0
+    while len(batch) < RESULT_BATCH_SIZE and size < RESULT_BATCH_BYTES and not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, EpisodeHead):
+            size += item.record_bytes
+        batch.append(item)
+    return batch
 
 
 def restored_head(episode: vf.Episode) -> EpisodeHead:
@@ -253,18 +269,13 @@ class EvalRunner:
                     cancellation_task.result()
                 continue
 
-            if isinstance(item, GroupCancellation):
-                eval_batch = self.eval_sink.cancel(item)
-            elif isinstance(item, DispatchFailure):
-                eval_batch = self.eval_sink.fail(item)
-            else:
-                if self.heart is not None:
-                    self.heart.beat()
-                await self.land(item, pending)
-                continue
-            if eval_batch is not None:
-                await self.finalize_eval_batch(eval_batch)
-                pending.discard(eval_batch.env_name)
+            batch = drain_ready(item, self.dispatcher.out_q)
+            if self.heart is not None:
+                for result in batch:
+                    if isinstance(result, EpisodeHead):
+                        self.heart.beat()
+            await self.land_ready(batch, step, pending)
+            del batch, item
 
         if cancellation_task is not None:
             cancelled = await cancellation_task
@@ -273,14 +284,21 @@ class EvalRunner:
             )
 
     async def land(self, episode: EpisodeHead, pending: set[str]) -> None:
-        """One episode of the epoch, arrived or restored: through the monitors and into
-        its env's batch, which is finalized once the epoch is complete."""
-        step = eval_work(episode).step
-        await log_arrival(episode, "eval", step)
-        eval_batch = self.eval_sink.add(episode)
-        if eval_batch is not None:
-            await self.finalize_eval_batch(eval_batch)
-            pending.discard(eval_batch.env_name)
+        await self.land_ready([episode], eval_work(episode).step, pending)
+
+    async def land_ready(self, items: list[DispatchResult], step: int, pending: set[str]) -> None:
+        """Log the ready records together, then account for each result in queue order."""
+        await log_arrival([item for item in items if isinstance(item, EpisodeHead)], "eval", step)
+        for item in items:
+            if isinstance(item, GroupCancellation):
+                eval_batch = self.eval_sink.cancel(item)
+            elif isinstance(item, DispatchFailure):
+                eval_batch = self.eval_sink.fail(item)
+            else:
+                eval_batch = self.eval_sink.add(item)
+            if eval_batch is not None:
+                await self.finalize_eval_batch(eval_batch)
+                pending.discard(eval_batch.env_name)
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
         """Persist + log one completed eval epoch through the monitors, mirroring the
