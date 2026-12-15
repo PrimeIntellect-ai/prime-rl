@@ -147,7 +147,7 @@ class EnvClient:
         self.socket.setsockopt(zmq.SNDHWM, 0)
         self.socket.setsockopt(zmq.RCVHWM, 0)
         self.socket.connect(address)
-        self._pending: dict[str, asyncio.Future[bytes]] = {}
+        self._pending: dict[str, asyncio.Future[memoryview]] = {}
         self._deltas: dict[str, Callable[[dict], None]] = {}
         # Strong refs to in-flight fire-and-forget cancels: the loop only
         # holds weak references to tasks, so an unreferenced one can be
@@ -172,12 +172,12 @@ class EnvClient:
             while len(batch) < MAX_BATCH_FRAMES and size < MAX_BATCH_BYTES:
                 try:
                     # A non-blocking recv returns an already-resolved future.
-                    frames = self.socket.recv_multipart(flags=zmq.NOBLOCK, copy=False).result()
+                    batch.append(self.socket.recv_multipart(flags=zmq.NOBLOCK, copy=False).result())
                 except zmq.Again:
                     break
-                batch.append(frames)
-                size += sum(len(frame) for frame in frames)
+                size += sum(len(frame) for frame in batch[-1])
             await self._handle_batch(batch)
+            del batch  # The next receive may wait indefinitely.
             # A recv with frames already queued resolves without yielding: give the
             # rest of the loop a turn between batches of a deep backlog.
             await asyncio.sleep(0)
@@ -221,7 +221,7 @@ class EnvClient:
             if on_delta is None:
                 future = self._pending.pop(request_id, None)
                 if future is not None and not future.done():
-                    future.set_result(data_frame.bytes)
+                    future.set_result(data_frame.buffer.toreadonly())
                 continue
             delta = next(decoded)
             if isinstance(delta, Exception):
@@ -250,7 +250,7 @@ class EnvClient:
         `check`, a reply that reports a failure raises."""
         self._ensure_receiver()
         request_id = request_id or uuid.uuid4().hex
-        future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[memoryview] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         if on_delta is not None:
             self._deltas[request_id] = on_delta
