@@ -5,6 +5,7 @@ the same ones in the episode stream, the live traces and the orchestrator's anno
 `monitors.file.live = false` writes no live traces: no per-turn appends, no placeholders."""
 
 import asyncio
+import threading
 
 import msgspec
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
-from prime_rl.monitors.file.traces import get_annotations_dir, get_trace_stream
+from prime_rl.monitors.file.traces import chunks, get_annotations_dir, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_path
 from prime_rl.monitors.file.traces.live import get_live_dir, get_pending_dir
 from prime_rl.orchestrator.annotations import stamp_batch
@@ -152,3 +153,32 @@ def test_live_off_still_writes_finished_episodes(tmp_path):
     monitor = _monitor(tmp_path, live=False)
     _log(monitor, [episode("g")])
     assert len(_stream_records(tmp_path)) == 1
+
+
+def test_sealing_reuses_workers_and_retries_a_failed_chunk_on_reopen(tmp_path, monkeypatch):
+    workers = set()
+    real_seal = chunks.seal
+
+    def seal(path):
+        workers.add(threading.current_thread())
+        if path == chunk_path(tmp_path, 3):
+            raise OSError("unavailable scratch space")
+        real_seal(path)
+
+    records = [b'{"n":%d}\n' % i for i in range(20)]
+    with monkeypatch.context() as patch:
+        patch.setattr(chunks, "seal", seal)
+        stream = chunks.ChunkedJsonl(tmp_path, max_bytes=1, compress=True)
+        addresses = [stream.append(row) for row in records]
+        stream.close()
+        stream.close()
+
+    assert 1 <= len(workers) <= 2
+    assert not any(worker.is_alive() for worker in workers)
+    assert chunk_path(tmp_path, 3).read_bytes() == records[3]
+    chunks.ChunkedJsonl(tmp_path, max_bytes=1, compress=True).close()
+    assert chunks.chunk_numbers(tmp_path) == dict.fromkeys(range(len(records)), False)
+    for (number, offset), row in zip(addresses, records, strict=True):
+        with chunks.open_chunk(tmp_path, number) as source:
+            source.seek(offset)
+            assert source.read() == row
