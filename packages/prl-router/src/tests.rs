@@ -142,6 +142,34 @@ async fn fanout_reports_each_engine_and_retries_only_the_failed_ones() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        Method::POST,
+        &format!("{router}/admin/update_weights"),
+        &[("x-prl-timeout-s", "1e300")],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_failed_prefill_pause_leaves_decode_to_the_retry() {
+    let prefill = mock_engine(|_, _| (503, json!({"error": "busy"}), Duration::ZERO)).await;
+    let decode = mock_engine(|_, _| ok(json!({}))).await;
+    let router =
+        start_router(&["--prefill-urls", &prefill.url, "--decode-urls", &decode.url]).await;
+
+    let (status, results) = call(
+        Method::POST,
+        &format!("{router}/admin/pause"),
+        &[],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(statuses(&results), [(0, 503), (1, 503)]);
+    assert!(decode.requests.lock().unwrap().is_empty());
 }
 
 fn experts(start: usize, rows: &[[u8; 2]]) -> Value {
@@ -245,6 +273,13 @@ async fn sessions_stick_and_finish_with_their_sub_agents() {
 #[test]
 fn finds_query_params() {
     let uri: Uri = "/finish_session?a=1&session_id=abc".parse().unwrap();
-    assert_eq!(query_param(&uri, "session_id"), Some("abc"));
+    assert_eq!(query_param(&uri, "session_id").as_deref(), Some("abc"));
     assert_eq!(query_param(&uri, "missing"), None);
+    let uri: Uri = "/finish_session?session_id=trace%3Aagent+1%2"
+        .parse()
+        .unwrap();
+    assert_eq!(
+        query_param(&uri, "session_id").as_deref(),
+        Some("trace:agent 1%2")
+    );
 }

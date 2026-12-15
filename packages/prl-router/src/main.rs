@@ -162,10 +162,35 @@ fn upstream_uri(base: &str, path: &str) -> Result<Uri, Resp> {
     })
 }
 
-fn query_param<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
-    uri.query()?
+/// The decoded value of the query parameter `name`: clients percent-encode a `trace:agent` session id.
+fn query_param(uri: &Uri, name: &str) -> Option<String> {
+    let raw = uri
+        .query()?
         .split('&')
-        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        match bytes[i] {
+            b'%' => match (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            ) {
+                (Some(high), Some(low)) => {
+                    out.push(high << 4 | low);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 impl Router {
@@ -340,7 +365,7 @@ impl Router {
             }
         };
         let session = session_id(&parts.headers).map(str::to_owned);
-        if pd::wants_prompt_logprobs(&fields) {
+        if pd::runs_whole_on_decode(&fields) {
             let lease = self.pools[1].acquire(session.as_deref());
             return self
                 .forward(parts, ReqBody::Full(Full::new(body.clone())), lease)
@@ -477,12 +502,10 @@ impl Router {
             }
             let body = match body.collect().await {
                 Ok(body) => body.to_bytes(),
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_GATEWAY,
-                        format!("decode {}: {e}", decode_lease.worker().base),
-                    )
-                }
+                Err(e) => match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             let mut decoded: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(value) => value,
@@ -650,7 +673,15 @@ impl Router {
         };
         let timeout = match header(TIMEOUT_HEADER).map(str::parse::<f64>) {
             None => None,
-            Some(Ok(seconds)) if seconds > 0.0 => Some(Duration::from_secs_f64(seconds)),
+            Some(Ok(seconds)) if seconds > 0.0 => match Duration::try_from_secs_f64(seconds) {
+                Ok(limit) => Some(limit),
+                Err(_) => {
+                    return text(
+                        StatusCode::BAD_REQUEST,
+                        format!("{TIMEOUT_HEADER} must be a positive number of seconds"),
+                    )
+                }
+            },
             Some(_) => {
                 return text(
                     StatusCode::BAD_REQUEST,
@@ -704,6 +735,15 @@ impl Router {
             vec![None; self.engines.len()];
         let mut failure = None;
         for phase in phases {
+            // An engine of a later phase must still run the request, so the client retries it.
+            if failure.is_some() {
+                for i in phase {
+                    let skipped =
+                        Bytes::from_static(b"not attempted: an engine of an earlier phase failed");
+                    results[i] = Some((StatusCode::SERVICE_UNAVAILABLE, 0.0, skipped, false));
+                }
+                continue;
+            }
             let mut calls = Vec::with_capacity(phase.len());
             for &i in &phase {
                 let uri = match upstream_uri(&self.engines[i].base, target) {
@@ -753,9 +793,6 @@ impl Router {
                     failure = Some(status);
                 }
                 results[i] = Some((status, elapsed, body, is_json));
-            }
-            if failure.is_some() {
-                break;
             }
         }
 
@@ -852,10 +889,10 @@ impl Router {
             return text(StatusCode::BAD_REQUEST, "missing session_id");
         };
         for pool in &self.pools {
-            pool.finish(session);
+            pool.finish(&session);
         }
         if let Some(handles) = &self.handles {
-            handles.remove(session);
+            handles.finish(&session);
         }
         text(StatusCode::OK, "")
     }

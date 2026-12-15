@@ -88,18 +88,17 @@ impl Pool {
         }
         let worker = match session {
             None => {
-                let load = |w: &Worker| w.inflight.load(Ordering::Relaxed);
-                let least = self.workers.iter().map(load).min().unwrap();
-                let tied = self.workers.iter().filter(|w| load(w) == least).count();
-                let pick = state.cursor % tied;
-                state.cursor = state.cursor.wrapping_add(1);
-                self.workers
+                // One snapshot: leases drop outside the lock, so the counts can change between reads.
+                let loads: Vec<u32> = self
+                    .workers
                     .iter()
-                    .enumerate()
-                    .filter(|(_, w)| load(w) == least)
-                    .nth(pick)
-                    .unwrap()
-                    .0
+                    .map(|w| w.inflight.load(Ordering::Relaxed))
+                    .collect();
+                let least = *loads.iter().min().unwrap();
+                let tied: Vec<usize> = (0..loads.len()).filter(|&i| loads[i] == least).collect();
+                let pick = tied[state.cursor % tied.len()];
+                state.cursor = state.cursor.wrapping_add(1);
+                pick
             }
             Some(id) => {
                 if let Some(entry) = state.sessions.get_mut(id) {

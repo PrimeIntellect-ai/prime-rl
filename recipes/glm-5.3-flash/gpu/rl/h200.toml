@@ -1,5 +1,5 @@
 # H200 overlay for rl.toml: 6 trainer nodes and 6 inference nodes as two P/D replicas, each one prefill
-# node + two decode nodes (DEP8 each). Trainer fit on fake 256k samples:
+# node + two decode nodes (DEP8 each), with bidirectional KV. Trainer fit on fake 256k samples:
 # 6 nodes, ep 8, cp 8: 61.0k tok/s (1,270 per GPU), 94.6 GiB peak allocated. 4 and 5 nodes OOM.
 # RL not tested with the P/D layout yet; recipes/README.md has its inference benchmark.
 #
@@ -15,8 +15,8 @@ num_infer_replicas = 2
 orchestrator_on_inference = true
 
 [trainer]
-# The router does not merge routed experts across prefill and decode, so replay is off here; the
-# mismatch KL is ~0.005-0.006 instead of ~0.0004.
+# vLLM refuses every bidirectional KV read under routing capture (routing rows are kept per 4608-token
+# block), so replay is off here; the mismatch KL is ~0.005-0.006 instead of ~0.0004.
 enable_router_replay = false
 
 [trainer.model]
@@ -41,6 +41,11 @@ decode_kv_cache_offload = "None"
 
 [inference.deployment.decode_env_vars]
 "UCX_RCACHE_MAX_UNRELEASED" = "1024"
+
+# The next turn's prefill reads the session's previous prompt and completion back from decode
+# (prefill external hit rate 0.97 in a ScaleSWE-like load). ScaleSWE tool calls return in seconds.
+[inference.deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 60
 
 # The P/D template defaults to DeepEP. Its low-latency kernels run this BF16 model's decode ~7x slower
 # (ITL 160 vs 24 ms at 8 sequences per GPU), so both roles use all-gather/reduce-scatter within the node.

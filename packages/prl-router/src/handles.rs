@@ -163,6 +163,16 @@ impl Handles {
         self.entries.lock().remove(session);
     }
 
+    /// Drop the handles of a finished session and of its sub-agent sessions (`<session>:<agent>`).
+    pub fn finish(&self, session: &str) {
+        let mut entries = self.entries.lock();
+        entries.remove(session);
+        entries.retain(|key, _| {
+            !key.strip_prefix(session)
+                .is_some_and(|rest| rest.starts_with(':'))
+        });
+    }
+
     pub fn len(&self) -> usize {
         self.entries.lock().len()
     }
@@ -352,6 +362,18 @@ mod tests {
                 "not_kept": 0,
             })
         );
+    }
+
+    #[test]
+    fn finishing_a_session_drops_its_sub_agent_handles() {
+        let handles = Handles::new(Duration::from_secs(10), 16);
+        for session in ["t", "t:a", "t:b", "tx:a", "u"] {
+            assert!(cached(&handles, session));
+        }
+        handles.finish("t");
+        let mut left: Vec<String> = handles.entries.lock().keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["tx:a", "u"]);
     }
 
     #[test]

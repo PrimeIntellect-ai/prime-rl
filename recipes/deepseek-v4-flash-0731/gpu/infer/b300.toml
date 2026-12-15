@@ -1,13 +1,19 @@
 # B300 overlay for infer.toml: P/D-disaggregated inference for multi-turn agentic traffic on 4 nodes
-# (1 prefill, 3 decode, one DP8 + EP instance per node) behind the router, online MXFP8. The
+# (1 prefill, 3 decode, one DP8 + EP instance per node) behind vllm-router, online MXFP8. The
 # settings are the B200 overlay's (the inference side of gpu/rl/b200.toml); not tested on B300.
 #
 #   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b300.toml
+#
+# Bidirectional KV transfer: decode keeps each finished turn's KV for 480 s, and the session's next
+# prefill reads it back over NIXL, so prefill computes only the new tokens.
 
 [deployment]
 type = "disaggregated"
 num_prefill_replicas = 1
 num_decode_replicas = 3
+
+[deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 480
 
 # The P/D launcher defaults to DeepEP all2all per role, which the MXFP8 MoE kernels do not run behind.
 # Prefill CUDA graphs stop at 512 tokens: larger captures fail next to the NIXL buffers.

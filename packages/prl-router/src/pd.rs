@@ -26,19 +26,43 @@ fn is_set(value: Option<&RawValue>) -> bool {
     value.is_some_and(|v| v.get() != "null")
 }
 
-/// Whether the request asks for prompt logprobs, at the top level or in `sampling_params`. vLLM computes them
-/// only by running the prompt itself (it ignores transferred KV for such a request), so P/D gains nothing.
-pub fn wants_prompt_logprobs(fields: &Fields) -> bool {
+/// Whether the request must run whole on a decode engine instead of prefill then decode:
+/// - It asks for prompt logprobs, at the top level or in `sampling_params`. vLLM computes them only by
+///   running the prompt itself (it ignores transferred KV for such a request), so P/D gains nothing.
+/// - It has several prompts (a `/v1/completions` batch) or several samples (`n` > 1). Prefill returns
+///   one `kv_transfer_params`, and decode would apply it to every prompt or sample.
+pub fn runs_whole_on_decode(fields: &Fields) -> bool {
     #[derive(serde::Deserialize)]
     struct Sampling<'a> {
         #[serde(borrow, default)]
         prompt_logprobs: Option<&'a RawValue>,
+        #[serde(default)]
+        n: Option<u64>,
     }
+    let sampling = fields
+        .get("sampling_params")
+        .and_then(|v| serde_json::from_str::<Sampling>(v.get()).ok());
+    let n = |value: Option<u64>| value.is_some_and(|n| n > 1);
     is_set(fields.get("prompt_logprobs").copied())
-        || fields
-            .get("sampling_params")
-            .and_then(|v| serde_json::from_str::<Sampling>(v.get()).ok())
-            .is_some_and(|sampling| is_set(sampling.prompt_logprobs))
+        || sampling
+            .as_ref()
+            .is_some_and(|s| is_set(s.prompt_logprobs) || n(s.n))
+        || n(fields.get("n").and_then(|v| v.get().parse().ok()))
+        || fields.get("prompt").is_some_and(|v| is_batch(v.get()))
+}
+
+/// A completions `prompt` that holds several prompts: a list of strings or of token lists. A list of token ids
+/// is one prompt.
+fn is_batch(prompt: &str) -> bool {
+    match serde_json::from_str::<Vec<&RawValue>>(prompt) {
+        Ok(items) => {
+            items.len() > 1
+                && !items[0]
+                    .get()
+                    .starts_with(|c: char| c == '-' || c.is_ascii_digit())
+        }
+        Err(_) => false,
+    }
 }
 
 fn raw(value: &Value) -> Box<RawValue> {
@@ -348,14 +372,22 @@ mod tests {
     }
 
     #[test]
-    fn prompt_logprobs_are_found_at_either_level() {
-        let wants = |body: &[u8]| wants_prompt_logprobs(&parse(body).unwrap());
-        assert!(wants(br#"{"sampling_params":{"prompt_logprobs":1}}"#));
-        assert!(wants(br#"{"prompt_logprobs":0}"#));
-        assert!(!wants(
+    fn prompt_logprobs_batches_and_samples_run_whole_on_decode() {
+        let whole = |body: &[u8]| runs_whole_on_decode(&parse(body).unwrap());
+        assert!(whole(br#"{"sampling_params":{"prompt_logprobs":1}}"#));
+        assert!(whole(br#"{"prompt_logprobs":0}"#));
+        assert!(!whole(
             br#"{"sampling_params":{"prompt_logprobs":null},"prompt_logprobs":null}"#
         ));
-        assert!(!wants(br#"{"sampling_params":{"max_tokens":4}}"#));
+        assert!(!whole(br#"{"sampling_params":{"max_tokens":4}}"#));
+        assert!(whole(br#"{"prompt":["a","b"]}"#));
+        assert!(whole(br#"{"prompt":[[1,2],[3]]}"#));
+        assert!(!whole(br#"{"prompt":[1,2,3]}"#));
+        assert!(!whole(br#"{"prompt":["a"]}"#));
+        assert!(!whole(br#"{"prompt":"a"}"#));
+        assert!(whole(br#"{"n":2}"#));
+        assert!(whole(br#"{"sampling_params":{"n":4}}"#));
+        assert!(!whole(br#"{"n":1,"sampling_params":{"n":1}}"#));
     }
 
     #[test]

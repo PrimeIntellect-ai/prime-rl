@@ -202,7 +202,7 @@ GLM-5.3 (`gpu/rl/h200_10nodes.toml`) is bound by inference too: its 4 inference 
 episodes a minute (43-60 turns and 43-70k tokens each), so a second P/D replica should roughly halve the
 step time. Its mismatch KL was 0.0137 without router replay and 0.0051 with it; keeping the attention
 projections that one side cannot run in FP8 in BF16 on both sides brought it to 0.0032-0.0035. The recipe
-leaves router replay off: the router does not merge routed experts across prefill and decode.
+leaves router replay off; pass `--trainer.enable-router-replay` to turn it on.
 
 ## Inference layout
 
@@ -265,8 +265,8 @@ tool waits), per GPU with prefill GPUs included:
 
 DEP8 runs out of KV cache above ~13 sessions per GPU, because sessions waiting on tools keep their
 prefix caches. With P/D, prefill reads each session's previous turn back from decode instead of
-recomputing it, and decode KV becomes the limit. The router does not support bidirectional KV
-transfer, so the P/D overlay transfers KV one way and runs without router replay.
+recomputing it, and decode KV becomes the limit. Those reads don't work with router replay, so the
+P/D overlay runs without it.
 
 ## SFT
 
