@@ -305,9 +305,9 @@ clear_thinking = true
 
 The same config selects the renderer for RL under `[orchestrator.renderer]`. The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#custom-renderers) shows the class behind this example.
 
-**Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8.
+**Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, Qwen4, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8/Qwen4.
 
-**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, and Qwen3.8 Flash Next (`qwen4_exp`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
+**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, Qwen3.8 Flash Next (`qwen4_exp`), and Qwen4 MoE (`qwen4_moe`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
 
 See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectories) for the full picture.
 
@@ -700,6 +700,28 @@ curl localhost:8040/v1/checkpoints
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
+For remote checkpoints, `complete` requires committed trainer metadata in the object store.
+A failed upload remains trainer-owned until every node has finished its writes. The trainer then
+reports `phase: failed` and relinquishes the step to recovery. A missing transfer or a disconnected
+stream never signals a handoff. Later steps can still upload. Flush and shutdown report an error
+if the latest upload failed.
+
+### Live progress
+
+`GET /v1/progress` streams server-sent events named `progress` with JSON snapshots from each control server.
+Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
+Within a phase, the orchestrator samples batch and evaluation counts at most every 250 ms.
+Transfer counters update as files and ranges finish. Slow readers receive the latest snapshot.
+FastAPI sends keepalive comments on idle connections. Reconnecting returns the current snapshot.
+
+```bash
+curl -NfsS localhost:8040/v1/progress -H "$AUTH"  # trainer and checkpoint transfer
+curl -NfsS localhost:8041/v1/progress -H "$AUTH"  # batch, evaluation and in-flight counts
+```
+
+Report a phase with `controller.progress.report("training", step=progress.step)`.
+Each call replaces the component snapshot in memory. Keep credentials, prompts and configuration out of reports.
+
 ### Updating the Config Live
 
 With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action:
@@ -741,6 +763,8 @@ uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10
 # load and write up to four decoder layers concurrently on CPU
 uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10 --workers 4
 ```
+
+The export tools run a model's or tokenizer's custom code (`auto_map` in its config) only with `--trust-remote-code`: exporting a run whose config sets `trust_remote_code` without the flag fails and asks for it, so an export runs no code from the checkpoint unless asked.
 
 N-gram tables are read one stored DCP chunk at a time (one per training rank) and written as their HF table shards. `--workers` bounds how many decoder layers or tables are in flight; peak host memory is each in-flight decoder layer with its conversion buffers, plus, for each in-flight table, about twice its largest DCP storage chunk in the stored dtype (PyTorch holds the raw bytes while decoding a chunk).
 

@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from prime_rl.components.engine import setup_engine_process
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection
 from prime_rl.entrypoints.slurm import load_slurm_template, submit_sbatch
@@ -147,21 +148,22 @@ def inference_local(config: InferenceConfig):
 
     engine = config.engine_config(config.weight_broadcast.type)
     router = config.router_config()
-    setup_engine_process(engine)
+    with mooncake_client_context(engine.kv_cache_offload):
+        setup_engine_process(engine)
 
-    config_dir, _ = prepare_attempt_dirs(config.output_dir)
-    router_path = write_config(component_config_path(config_dir, "router"), router)
-    logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
-    router_process = start_router(router_path, engine.server.admin_token_var)
+        config_dir, _ = prepare_attempt_dirs(config.output_dir)
+        router_path = write_config(component_config_path(config_dir, "router"), router)
+        logger.info(f"Starting router on http://{router.host}:{router.port}/v1 (engine on port {engine.server.port})\n")
+        router_process = start_router(router_path, engine.server.admin_token_var)
 
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    try:
-        with companion(router_process, "Router"):
-            server(engine)
-    except SystemExit as exc:
-        if exc.code:
-            raise
+        try:
+            with companion(router_process, "Router"):
+                server(engine)
+        except SystemExit as exc:
+            if exc.code:
+                raise
     # A serving inference process never finishes on its own (vLLM traps SIGTERM/SIGINT and returns normally).
     sys.exit(1)
 
