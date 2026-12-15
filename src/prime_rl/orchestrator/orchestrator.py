@@ -326,10 +326,14 @@ class Orchestrator:
             self.reap_task = asyncio.create_task(reap_previous_sandbox_pools(config_dir), name="reap_sandboxes")
         addresses = env_worker_pool_addresses(config.env_addresses, config.env_worker_pool_ports, Wiring.from_env())
         self.train_envs = TrainEnvs(
-            config.train.source, addresses, clients=self.clients, renderer_config=config.renderer
+            config.train.source,
+            addresses,
+            clients=self.clients,
+            renderer_config=config.renderer,
+            owner=config.env_worker_pool_owner,
         )
         if config.eval is not None:
-            self.eval_envs = EvalEnvs(config.eval.source, addresses)
+            self.eval_envs = EvalEnvs(config.eval.source, addresses, owner=config.env_worker_pool_owner)
 
         # Resume below may bump ``policy.version`` and the LoRA model name
         self.policy.model_name = self.clients.model_name

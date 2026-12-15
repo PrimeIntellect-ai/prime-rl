@@ -39,6 +39,9 @@ class AdminTokenUse(BaseModel, frozen=True):
     checks: str | None = None
     """It checks requests against the token in ``$<checks>``."""
 
+    optional: bool = False
+    """It checks only a token, or digest, that the launcher's environment supplies: a launcher makes none for it."""
+
 
 class ComponentConfig(BaseConfig):
     """Config of a component process (trainer, orchestrator, router, ...): resolved by an entrypoint, or by an
@@ -209,6 +212,13 @@ class Launch(BaseModel):
         uses = (component.admin_token for component in self.components.values())
         names = (name for use in uses for name in (use.sends, use.checks) if name is not None)
         return list(dict.fromkeys(names))
+
+    @property
+    def makes_admin_token(self) -> bool:
+        """Whether a launcher makes a token when its environment supplies none: a component sends it, or checks it
+        without ``optional``."""
+        uses = [component.admin_token for component in self.components.values()]
+        return any(use.sends is not None or (use.checks is not None and not use.optional) for use in uses)
 
     @classmethod
     def read(cls, path: Path) -> "Launch":

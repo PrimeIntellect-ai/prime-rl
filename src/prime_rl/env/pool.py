@@ -40,7 +40,6 @@ from prime_rl.env.worker import LATE_CANCEL_SECONDS, EnvWorker
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import set_proc_title
 
-_HEALTH = msgpack.packb(HealthResponse().model_dump(mode="json"), use_bin_type=True)
 _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="json"), use_bin_type=True)
 
 BROADCAST = (b"save", b"release")
@@ -107,7 +106,9 @@ class EnvWorkerPool:
         config_data: dict,
         max_concurrent: int | None,
         worker_setup: Callable[[], None] | None,
+        owner: str | None = None,
     ) -> None:
+        self.health = msgpack.packb(HealthResponse(owner=owner).model_dump(mode="json"), use_bin_type=True)
         self.pool = pool
         self.elastic = isinstance(pool, ElasticPoolConfig)
         self.max_workers = pool.max_workers if self.elastic else pool.num_workers
@@ -169,9 +170,7 @@ class EnvWorkerPool:
         A new worker starts at `active=0`, so least-busy dispatch funnels the backlog to
         it as it comes online (a few seconds to load the env) — fine, since we only scale
         up once already saturated. `max_workers=None` scales without a cap."""
-        if self.max_workers is not None and len(self.workers) >= self.max_workers:
-            return
-        if in_flight >= 0.9 * len(self.workers) * self.pool.multiplex:
+        if self.pool.should_grow(len(self.workers), in_flight):
             self._spawn_worker()
             get_logger().info(
                 f"Grew env worker pool to {len(self.workers)} worker(s) max_workers={self._cap_str} in_flight={in_flight}"
@@ -215,7 +214,7 @@ class EnvWorkerPool:
                     else:
                         client_id, request_id, method, payload = frames
                         if method == b"health":
-                            await self.frontend.send_multipart([client_id, request_id, b"reply", _HEALTH])
+                            await self.frontend.send_multipart([client_id, request_id, b"reply", self.health])
                         elif method == b"cancel":
                             # Route the cancel to the worker holding the target run,
                             # or to the one that replied to it within
@@ -405,6 +404,8 @@ def run_env_worker_pool(
     address: str,
     config_data: dict,
     max_concurrent: int | None,
+    eval_only: bool = False,
+    owner: str | None = None,
     worker_setup: Callable[[], None] | None = None,
 ) -> None:
     """Run one source's pool replica: a ZMQ broker over env worker processes.
@@ -416,13 +417,21 @@ def run_env_worker_pool(
     without it a spawned worker inherits no log handlers and its logs are silently dropped."""
     # Graceful SIGTERM (run asyncio teardown). The re-raised KeyboardInterrupt is swallowed
     # below for a clean exit (no spurious traceback).
-    set_proc_title("EnvBroker")
+    # One eval worker already speaks the client-facing protocol. With no
+    # routing or checkpoint broadcasts to coordinate it can bind directly.
+    workers = pool.max_workers if isinstance(pool, ElasticPoolConfig) else pool.num_workers
+    direct = eval_only and workers == 1
+    set_proc_title("EnvWorker" if direct else "EnvBroker")
     _arm_teardown()
     if worker_setup is not None:
         worker_setup()
     try:
-        broker = EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
-        asyncio.run(broker.run())
+        server = (
+            EnvWorker(resolve_env_config(config_data), address, max_concurrent, owner=owner)
+            if direct
+            else EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup, owner=owner)
+        )
+        asyncio.run(server.run())
     except KeyboardInterrupt:
         pass
     except Exception:

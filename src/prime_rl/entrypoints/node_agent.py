@@ -74,18 +74,27 @@ def node_map(components: Mapping[str, LaunchComponent], num_nodes: int) -> dict[
     return nodes
 
 
-def admin_token(launch: Launch, environ: Mapping[str, str], num_nodes: int) -> str | None:
-    """The run's admin token: the launcher's, else, for a run on one node, a fresh one when a process sends or
-    checks it. The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass
-    one."""
-    if not launch.admin_token_vars:
-        return None
-    for name in (ADMIN_TOKEN_VAR, *launch.admin_token_vars):
+def admin_token(launch: Launch, environ: Mapping[str, str], num_nodes: int) -> tuple[str | None, str | None]:
+    """The run's admin token and its digest: the launcher's token; else the launcher's digest, when no process
+    sends the token; else, for a run on one node, a fresh token when the run makes one (``Launch.makes_admin_token``).
+    The agents of a run on several nodes cannot agree on a token of their own, so its launcher must pass one."""
+    names = launch.admin_token_vars
+    if not names:
+        return None, None
+    for name in (ADMIN_TOKEN_VAR, *names):
         if environ.get(name):
-            return environ[name]
+            return environ[name], admin_token_digest(environ[name])
+    senders = any(component.admin_token.sends is not None for component in launch.components.values())
+    if not senders:
+        for name in (ADMIN_TOKEN_DIGEST_VAR, *map(digest_var, names)):
+            if environ.get(name):
+                return None, environ[name]
+    if not launch.makes_admin_token:
+        return None, None
     if num_nodes > 1:
         raise ValueError(f"A run on {num_nodes} nodes needs its admin token in {ADMIN_TOKEN_VAR}")
-    return secrets.token_urlsafe(32)
+    token = secrets.token_urlsafe(32)
+    return token, admin_token_digest(token)
 
 
 class NodeAgent:
@@ -112,11 +121,14 @@ class NodeAgent:
         external = json.loads(environ.get(HOSTS_VAR) or "{}")
         own = {key: [hosts[index] for index in nodes] for key, nodes in self.node_map.items()}
         self.wiring = Wiring({**external, **own})
-        self.token = admin_token(self.launch, environ, len(hosts))
+        self.token, self.digest = admin_token(self.launch, environ, len(hosts))
         names = self.launch.admin_token_vars
         hidden = {ADMIN_TOKEN_VAR, ADMIN_TOKEN_DIGEST_VAR, *names, *map(digest_var, names)}
         self.base_env = {key: value for key, value in environ.items() if key not in hidden}
         self.running: dict[tuple[str, int], subprocess.Popen] = {}
+        self.started: dict[tuple[str, int], subprocess.Popen] = {}
+        """Every process the agent started. A stop signals the process group of each, even one whose leader exited:
+        its children (engine cores, torchrun ranks) may still hold GPUs and ports."""
         self.exit_code: int | None = None
 
     def slots(self) -> list[tuple[str, int]]:
@@ -145,8 +157,8 @@ class NodeAgent:
         use = self.launch.components[key].admin_token
         if self.token is not None and use.sends is not None:
             env[ADMIN_TOKEN_VAR] = self.token
-        elif self.token is not None and use.checks is not None:
-            env[ADMIN_TOKEN_DIGEST_VAR] = admin_token_digest(self.token)
+        elif self.digest is not None and use.checks is not None:
+            env[ADMIN_TOKEN_DIGEST_VAR] = self.digest
         if gpus is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
         return env
@@ -164,12 +176,14 @@ class NodeAgent:
             # The process writes its own log (``start_component``). Its stderr stays the agent's, so an error before
             # that (a bad config, an import error) still shows. Its own process group, so a stop also reaches what
             # it spawned (engine cores, torchrun ranks).
-            self.running[(key, rank)] = subprocess.Popen(
+            process = subprocess.Popen(
                 command,
                 env=self.env(key, rank, gpus.get((key, rank))),
                 stdout=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            self.running[(key, rank)] = process
+            self.started[(key, rank)] = process
 
     def failed(self) -> bool:
         """Whether the run failed, or a process of this node already exited non-zero."""
@@ -237,11 +251,11 @@ class NodeAgent:
 
     def stop(self) -> None:
         """SIGTERM every process of this node, and SIGKILL each one that outlives its ``stop_grace_s``."""
-        for process in self.running.values():
+        for process in self.started.values():
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
         start = time.monotonic()
-        left = dict(self.running)
+        left = dict(self.started)
         while left:
             for (key, rank), process in list(left.items()):
                 if process.poll() is not None and not group_alive(process.pid):

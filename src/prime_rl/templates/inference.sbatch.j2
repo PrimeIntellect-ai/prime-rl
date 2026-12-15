@@ -30,15 +30,14 @@ set -e
 # Paths
 export PROJECT_DIR={{ project_dir }}
 export OUTPUT_DIR={{ output_dir }}
-# The attempt that prepare-attempt (below) allocates for this job.
-export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
+# prepare-attempt (below) writes the config dir of the attempt it allocates for this job to this file.
+export PRL_ATTEMPT_FILE=$OUTPUT_DIR/launcher/attempt-$SLURM_JOB_ID
 echo "INFER_URLS=http://$(scontrol show hostnames $SLURM_JOB_NODELIST | head -1):{{ port }}/v1"
 
 
 # Setup environment
 cd $PROJECT_DIR
 [ -f .env ] && source .env
-source .venv/bin/activate
 {% if not shared_fs %}
 # Node-local venv (e.g. UV_PROJECT_ENVIRONMENT on /tmp): a bare `uv sync` would only
 # build the batch node, so srun runs it on every node (one task each) and blocks until
@@ -55,6 +54,7 @@ uv sync {{ sync_args }}
 {% endif %}
 # The environment is synced above. Every later `uv run` would sync it again, and the per-process syncs race.
 export UV_NO_SYNC=1
+source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
 
 {% if pre_run_command %}
 # Pre-run command
@@ -67,9 +67,10 @@ export UV_NO_SYNC=1
 export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}}
 {% endif %}
 
-# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
-# dir for it.
+# Allocate this job's attempt of the run from the launch files and prepare the run dir for it. Every process of
+# the job reads that attempt, even if another job of the run allocates a newer one.
 {{ init_command }}
+export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)
 
 # Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
 # processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM

@@ -2622,7 +2622,6 @@ function parseLines(text, file) {
     entries.push({
       rawTime: timeMatch ? +timeMatch[1] * 3600 + +timeMatch[2] * 60 + +timeMatch[3] : null,
       ownLevel: levelMatch ? levelMatch[1] : null,
-      router: plain.includes("vllm_router_rs"),
       raw,
       plain,
       html: null,
@@ -2687,11 +2686,6 @@ function paneFiles(pane) {
 function paneSelectedIds(pane) {
   if (pane.merged) return paneFiles(pane).map((f) => f.id);
   const id = state.logs.paneFile[pane.comp];
-  if (pane.comp === "infer" && id === "__router__") {
-    // virtual selection: router lines live inside the single-node engine.log
-    const master = paneFiles(pane).find((f) => f.master);
-    return master ? [master.id] : [];
-  }
   return id ? [id] : [];
 }
 
@@ -2741,8 +2735,7 @@ function renderLogPanes() {
   // pick default files for every enabled component (used by both views)
   for (const pane of panes) {
     const files = paneFiles(pane);
-    const isVirtual = pane.comp === "infer" && logs.paneFile[pane.comp] === "__router__";
-    if (!pane.merged && !isVirtual && !files.some((f) => f.id === logs.paneFile[pane.comp]))
+    if (!pane.merged && !files.some((f) => f.id === logs.paneFile[pane.comp]))
       logs.paneFile[pane.comp] = (files.find((f) => f.master) ?? files[0]).id;
   }
   if (!panes.length) {
@@ -2774,11 +2767,7 @@ function renderLogPanes() {
         ? `<span class="lp-count muted">${files.length} file${files.length === 1 ? "" : "s"} merged</span>`
         : `<select class="lp-file">${files
             .map((f) => `<option value="${esc(f.id)}"${f.id === logs.paneFile[pane.comp] ? " selected" : ""}>${esc(f.label)}</option>`)
-            .join("")}${
-            pane.comp === "infer" && files.some((f) => f.master)
-              ? `<option value="__router__"${logs.paneFile.infer === "__router__" ? " selected" : ""}>router</option>`
-              : ""
-          }</select>`) +
+            .join("")}</select>`) +
       `<span class="lp-count"></span><div class="spacer"></div>` +
       `<button class="btn lp-max" title="${logs.maximized === pane.comp ? "restore" : "maximize"}">${logs.maximized === pane.comp ? "\u2921" : "\u2922"}</button></div>` +
       `<div class="log-pane-stream"></div>`;
@@ -2786,20 +2775,14 @@ function renderLogPanes() {
   }
 }
 
-/* filtered lines for one component, honoring its file selection and the
-   engine/router split of the single-node engine.log */
+/* filtered lines for one component, honoring its file selection */
 function paneLines(pane, minRank, filter) {
   const ids = paneSelectedIds(pane);
-  const selected = state.logs.paneFile[pane.comp];
-  const routerOnly = pane.comp === "infer" && selected === "__router__";
-  const engineOnly = pane.comp === "infer" && !routerOnly && /(^|\/)engine(-\w+)?\.log$/.test(selected ?? "");
   const lines = [];
   for (const id of ids) {
     const buffer = state.logs.buffers.get(id);
     if (!buffer) continue;
     for (const line of buffer.lines) {
-      if (engineOnly && line.router) continue;
-      if (routerOnly && !line.router) continue;
       if (minRank && (LEVEL_RANK[line.level] ?? minRank) < minRank) continue;
       if (filter && !filter.test(line.plain)) continue;
       lines.push(line);

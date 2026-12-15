@@ -1,5 +1,6 @@
 import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,17 @@ def test_previous_attempt_links_never_count(tmp_path, attempt, monkeypatch):
     publish_link(tmp_path, "prime", "run", "https://prime/old")
     monkeypatch.setenv(ATTEMPT_VAR, str(attempt))
     assert wait_for_links(tmp_path, attempt, ["prime"], lambda: True) == {}
+
+
+def test_a_launcher_with_a_relative_run_dir_sees_the_links_of_its_components(tmp_path, monkeypatch):
+    # The launcher names its attempt relative to the working dir; a component names it by its absolute path.
+    (tmp_path / "outputs" / "logs" / "attempt_1").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ATTEMPT_VAR, str(tmp_path / "outputs" / "logs" / "attempt_1"))
+    register_links(tmp_path, "wandb", 1)
+    publish_link(tmp_path, "wandb", "run", "https://wandb.ai/run")
+    links = wait_for_links(tmp_path, Path("outputs/logs/attempt_1"), ["wandb"], lambda: False, timeout=5.0)
+    assert links == {"wandb": {"run": "https://wandb.ai/run"}}
 
 
 def test_prime_monitor_without_credentials_fails_informatively(tmp_path, monkeypatch):

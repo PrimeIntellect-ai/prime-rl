@@ -1197,15 +1197,19 @@ def test_rl_components_send_or_check_the_admin_token_by_their_config():
     )
     uses = {key: component.admin_token_use() for key, component in config.components().items()}
     token = "PRIME_RL_ADMIN_TOKEN"
-    assert uses["engine"] == uses["trainer"] == AdminTokenUse(checks=token)
+    assert uses["trainer"] == AdminTokenUse(checks=token)
+    assert uses["engine"] == AdminTokenUse(checks=token, optional=True)
     assert uses["orchestrator"] == AdminTokenUse(sends=token, checks=token)
     assert uses["router"] == AdminTokenUse()
     assert {key: component.admin_token for key, component in launch(config).components.items()} == uses
     # An orchestrator that only sends the token still keeps it from the other processes of its run.
     sends_only = rl_config(inference=None)
     assert launch(sends_only).admin_token_vars == [token]
-    # A standalone server checks only a token that its own environment sets.
-    assert launch(InferenceConfig()).admin_token_vars == []
+    # A standalone server checks only a token that its operator supplies: the launcher makes none, and keeps the
+    # one supplied from the router.
+    standalone = launch(InferenceConfig())
+    assert (standalone.admin_token_vars, standalone.makes_admin_token) == ([token], False)
+    assert launch(config).makes_admin_token
 
 
 def test_sft_components_send_or_check_the_admin_token_by_their_config():
@@ -1222,7 +1226,8 @@ def test_sft_components_send_or_check_the_admin_token_by_their_config():
     uses = {key: component.admin_token_use() for key, component in config.components().items()}
     token = "PRIME_RL_ADMIN_TOKEN"
     assert uses["online-eval"].sends == token
-    assert uses["engine"] == uses["trainer"] == AdminTokenUse(checks=token)
+    assert uses["trainer"] == AdminTokenUse(checks=token)
+    assert uses["engine"] == AdminTokenUse(checks=token, optional=True)
 
 
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
@@ -2443,6 +2448,30 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
     )
 
 
+@pytest.mark.parametrize(
+    "limit,group_size,control,cap,expected",
+    [
+        (57, 2, {}, 128, 1),
+        (58, 2, {}, 128, 1),  # would grow only after forwarding the last rollout
+        (117, 1, {}, 128, None),
+        (117, 1, None, 116, None),  # a cap permits refill after the threshold is reached
+        (None, 1, None, 64, 1),
+        (None, 1, {}, 64, None),
+    ],
+)
+def test_eval_pool_skips_the_broker_only_if_growth_cannot_serve_work(limit, group_size, control, cap, expected):
+    config = EvalConfig(
+        source=[{"env": {"id": "single_agent"}}],
+        select={"limit": limit},
+        group_size=group_size,
+        concurrency={"min_inflight": cap, "max_inflight": cap},
+        control=control,
+    )
+    (component,) = config.components().values()
+    assert component.eval_only and component.serve.pool.max_workers == expected
+    assert config.source[0].serve.pool.max_workers is None
+
+
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.attempt import write_bundle
@@ -2456,6 +2485,8 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
     assert keys == list(components)
     # The externally served source gets no pool.
     assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert components["envs/eval/harbor"]["eval_only"]
+    assert not components["envs/train/harbor"]["eval_only"]
     assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
@@ -2801,7 +2832,15 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             OrchestratorConfig,
             OrchestratorSection,
-            {"inference", "env_worker_pool_ports", "output_dir", "run_name", "weight_broadcast", *RL_RUN_FIELDS},
+            {
+                "inference",
+                "env_worker_pool_ports",
+                "env_worker_pool_owner",
+                "output_dir",
+                "run_name",
+                "weight_broadcast",
+                *RL_RUN_FIELDS,
+            },
         ),
         (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),
@@ -3122,3 +3161,15 @@ def test_a_run_takes_its_env_worker_pool_ports_from_its_base_port():
     assert eval_config.env_worker_pool_ports == {"envs/eval/a": 7500, "envs/eval/b": 7501}
     rl = rl_config(env_worker_pool_port=7600, orchestrator={"train": {"source": sources}})
     assert rl.orchestrator_config().env_worker_pool_ports == {"envs/train/a": 7600, "envs/train/b": 7601}
+
+
+@pytest.mark.parametrize("var", ["MOONCAKE_MASTER_HOST", "MOONCAKE_CONFIG_PATH"])
+def test_a_run_on_an_external_mooncake_store_starts_no_master(monkeypatch, var):
+    # A master of the run's own could not take the ports of the store, and would fail the run.
+    mooncake = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    assert "mooncake" in InferenceConfig(slurm={}, kv_cache_offload=mooncake).components()
+    monkeypatch.setenv(var, "store")
+    assert "mooncake" not in InferenceConfig(slurm={}, kv_cache_offload=mooncake).components()
+    assert "mooncake" not in rl_config(inference={"kv_cache_offload": mooncake}).components()

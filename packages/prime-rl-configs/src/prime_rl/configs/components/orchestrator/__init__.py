@@ -403,6 +403,10 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     """Port of each env worker pool the run starts, keyed ``envs/<split>/<source name>``. The orchestrator spreads
     a source's episodes over the pool's replicas, one per host in ``PRL_HOSTS``, least loaded first."""
 
+    env_worker_pool_owner: str | None = None
+    """The run directory that the run's env worker pools name in their health answer. A pool that names another
+    run fails the start: another run's pool holds the port."""
+
     @model_validator(mode="after")
     def auto_setup_prime_monitor_name(self):
         """Default ``monitors.prime.name`` to the W&B run name when monitoring
