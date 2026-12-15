@@ -85,6 +85,7 @@ class EvalRunner:
     def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path) -> None:
         self.config = config
         self.run_dir = run_dir
+        self.defer_workers = isinstance(config, EvalConfig) and config.resume is not None
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
 
         self.eval_triggered_at: dict[tuple[str, int], float] = {}
@@ -124,12 +125,16 @@ class EvalRunner:
         self.eval_envs = EvalEnvs(
             config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
         )
+        if self.defer_workers:
+            for env in self.eval_envs:
+                env.defer_worker = True
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 
-        get_logger().info("Waiting for inference pool to be ready")
-        await self.admin_plane.wait_for_ready(config.model)
-        get_logger().info("Inference pool ready")
+        if not self.defer_workers:
+            get_logger().info("Waiting for inference pool to be ready")
+            await self.admin_plane.wait_for_ready(config.model)
+            get_logger().info("Inference pool ready")
 
         intervals = config.intervals if isinstance(config, SFTOnlineEvalConfig) else None
         self.eval_source = EvalSource(
@@ -167,6 +172,20 @@ class EvalRunner:
             set_limit=self.dispatcher.set_limit,
             get_inflight=lambda: self.dispatcher.current_inflight,
         )
+        if not self.defer_workers:
+            await self._start_metrics()
+
+        self._setup_periodic_logger()
+
+    async def connect_for_resume(self, needed: set[str]) -> None:
+        """A replay with no work left can run entirely from the recorded traces."""
+        if not needed:
+            return
+        await asyncio.gather(self.eval_envs.connect_loaded(needed), self.admin_plane.wait_for_ready(self.config.model))
+        await self._start_metrics()
+
+    async def _start_metrics(self) -> None:
+        config = self.config
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor.
         self.inference_metrics = InferenceMetricsCollector(
@@ -188,6 +207,8 @@ class EvalRunner:
             )
         await self.inference_metrics.start()
 
+    def _setup_periodic_logger(self) -> None:
+        config = self.config
         self.periodic_logger = PeriodicLogger(
             name="Eval",
             collect=self.collect_pipeline_view,
@@ -397,7 +418,8 @@ class EvalRunner:
     async def drain(self) -> None:
         """Stop the background loggers so nothing logs after the monitors finalize."""
         await self.periodic_logger.stop()
-        await self.inference_metrics.stop()
+        if self.inference_metrics is not None:
+            await self.inference_metrics.stop()
 
     async def stop(self) -> None:
         """Best-effort teardown; tolerates a partially completed ``setup()``."""

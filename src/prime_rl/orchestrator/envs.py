@@ -105,9 +105,7 @@ class Env:
             raise RuntimeError(f"Env {self.name} not started — call start() first.")
         return self._env_clients
 
-    async def start(self) -> None:
-        """Connect to the env worker pool's replicas and load the taskset client-side."""
-        t0 = time.perf_counter()
+    async def _connect(self) -> None:
         if self.address is not None:
             addresses = [self.address]
         else:
@@ -122,6 +120,8 @@ class Env:
         await asyncio.gather(
             *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
         )
+
+    async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
@@ -131,6 +131,15 @@ class Env:
         else:
             self.tasks = iter(taskset)
             self.num_tasks = None
+
+    async def _setup(self) -> None:
+        await self._connect()
+        await self._load_tasks()
+
+    async def start(self) -> None:
+        """Connect to the env worker pool's replicas and load the taskset client-side."""
+        t0 = time.perf_counter()
+        await self._setup()
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
         get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
@@ -307,11 +316,18 @@ class TrainEnv(Env):
 
 class EvalEnv(Env):
     config: EvalSourceConfig
+    defer_worker: bool = False
 
     def __init__(self, config: EvalSourceConfig, address: str | None, address_files: list[Path]):
         super().__init__(config, address, address_files)
         self.sampling = config.sampling
         self.examples: list[vf.Task] = []
+
+    async def _setup(self) -> None:
+        if self.defer_worker:
+            await self._load_tasks()
+            return
+        await super()._setup()
 
     async def start(self) -> None:
         await super().start()
@@ -415,8 +431,15 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
             self.get(config.resolved_name).reconfigure(config, update.step)
 
 
+PoolLauncher = Callable[[set[str]], None]
+
+
 class EvalEnvs(Envs[EvalEnv]):
     """Collection of evaluation environments."""
+
+    async def connect_loaded(self, needed: set[str]) -> None:
+        """Connect sources still owed work after a standalone resume."""
+        await asyncio.gather(*(env._connect() for env in self if env.name in needed))
 
     def __init__(
         self,

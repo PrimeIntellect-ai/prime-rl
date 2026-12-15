@@ -70,6 +70,17 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
     assert all(len(kept) + missing == rollouts for _, kept, missing in plan)
 
 
+def test_queued_sources_skip_complete_groups_and_keep_partial_groups():
+    source = EvalSource([_env("done", ["a"]), _env("partial", ["b"], group_size=2), _env("empty", [])])
+    episodes = [vf.WireEpisode.model_validate(_record(name, key)) for name, key in [("done", "a"), ("partial", "b")]]
+    fired, restored = source.trigger(0, completed=episodes)
+    assert fired == ["done", "partial"]
+    assert restored == episodes
+    assert source.queued_sources() == {"partial"}
+    assert source.next_task().rollouts == 1
+    assert not source.queued_sources()
+
+
 def test_trigger_queues_only_owed_rollouts() -> None:
     source = EvalSource([_env("math", ["m0", "m1", "m1"], group_size=2), _env("code", ["m1"])])
     episodes = [vf.WireEpisode.model_validate(_record("math", key)) for key in ["m0", "m0", "m1"]]
