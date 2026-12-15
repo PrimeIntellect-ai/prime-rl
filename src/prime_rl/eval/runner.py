@@ -174,21 +174,18 @@ class EvalRunner:
             roles=config.inference_metrics_roles,
             on_load=self.concurrency.observe,
         )
-        # Fail fast when adaptivity has no signal: external API endpoints
-        # (e.g. Prime Inference) expose no vLLM /metrics, so without a probe
-        # hit the cap would silently sit at min_inflight forever. A pinned
-        # band (min_inflight = max_inflight) makes the controller inert and
-        # is the supported way to run against such endpoints.
-        if not await self.inference_metrics.probe():
-            concurrency = config.concurrency
-            if concurrency.min_inflight != concurrency.max_inflight:
-                urls = ", ".join(str(client.base_url) for client in self.admin_plane.clients)
-                raise ValueError(
-                    f"No engine metrics at {urls} - adaptive concurrency has no load signal. "
-                    "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
-                    "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
-                )
-            get_logger().info(f"No engine metrics - running with concurrency pinned at {concurrency.min_inflight}")
+        # A pinned cap needs no load signal. Its first scrape can run in the background
+        # without waiting through the probe retries on endpoints with no /metrics.
+        if (
+            config.concurrency.min_inflight != config.concurrency.max_inflight
+            and not await self.inference_metrics.probe()
+        ):
+            urls = ", ".join(str(client.base_url) for client in self.admin_plane.clients)
+            raise ValueError(
+                f"No engine metrics at {urls} - adaptive concurrency has no load signal. "
+                "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
+                "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
+            )
         await self.inference_metrics.start()
 
         self.periodic_logger = PeriodicLogger(
