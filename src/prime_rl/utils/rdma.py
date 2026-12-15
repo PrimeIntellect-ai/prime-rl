@@ -67,9 +67,14 @@ def pci_distance(a: Path, b: Path) -> int:
     return len(a.parts) + len(b.parts) - 2 * common
 
 
+def fabric_rdma_ports() -> list[tuple[str, Path]]:
+    """The node's active InfiniBand ports, or its active RoCE ports when there are none."""
+    return active_rdma_ports("InfiniBand") or active_rdma_ports("Ethernet")
+
+
 def nearest_rdma_port(device: str) -> str:
     """The active RDMA port nearest the GPU in the PCIe tree: InfiniBand ports, or RoCE ports when there are none."""
-    ports = active_rdma_ports("InfiniBand") or active_rdma_ports("Ethernet")
+    ports = fabric_rdma_ports()
     if not ports:
         raise RuntimeError("No active InfiniBand or RoCE port")
     gpu = gpu_pci_path(device)
