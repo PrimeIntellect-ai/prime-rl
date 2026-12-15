@@ -898,7 +898,11 @@ impl Router {
     }
 }
 
+/// Below this many open files, startup warns.
+const MIN_OPEN_FILES: u64 = 65_536;
+
 /// The router holds a client and an upstream socket per in-flight request; a 1024 soft limit runs out at ~500.
+/// Only the hard limit, which the router cannot raise, caps it. Past it, requests fail with 502.
 fn raise_open_file_limit() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -911,6 +915,14 @@ fn raise_open_file_limit() {
             limit.rlim_cur = limit.rlim_max;
             libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
         }
+    }
+    if limit.rlim_cur < MIN_OPEN_FILES {
+        eprintln!(
+            "warning: the open file limit is {}, which fits about {} requests in flight; raise the hard limit \
+             (ulimit -Hn) for more",
+            limit.rlim_cur,
+            limit.rlim_cur / 2
+        );
     }
 }
 
@@ -1018,11 +1030,16 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 async fn serve(router: Arc<Router>, listener: TcpListener) {
+    let mut last_error: Option<Instant> = None;
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
-                eprintln!("accept: {e}");
+                // Out of files, every retry fails until a connection closes.
+                if last_error.is_none_or(|at| at.elapsed() > Duration::from_secs(10)) {
+                    eprintln!("accept: {e}");
+                    last_error = Some(Instant::now());
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }

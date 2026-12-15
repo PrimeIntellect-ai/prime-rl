@@ -183,6 +183,8 @@ pd_turn_retries = 2     # P/D only: how often a turn reruns after a connection e
 threads = 4             # serving threads; 0 uses one per core
 ```
 
+The router needs two open files per request in flight. It raises its own soft limit to the hard limit and warns at startup when that is below 65,536. Past the limit, requests fail with 502, so raise the hard limit (`ulimit -Hn`) on hosts and containers that set it low.
+
 ### Routing
 
 The router places requests with sticky least-loaded routing on the `x-session-id` header. The verifiers clients send one session ID per rollout.
