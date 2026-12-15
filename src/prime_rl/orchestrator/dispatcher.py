@@ -233,6 +233,7 @@ class Dispatcher:
         self.live_dropped = False
         self._live_deltas = 0
         self.live_task: asyncio.Task | None = None
+        self._live_write: asyncio.Task[None] | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
         self.resumed: deque[OpenEpisode] = deque()
         self.foreign: set[str] = set()
@@ -469,18 +470,32 @@ class Dispatcher:
             get_logger().warning(f"Live trace buffer over {LIVE_EVENT_CAP} deltas - dropping the oldest deltas")
 
     async def flush_live(self) -> None:
+        while (active := self._live_write) is not None:
+            try:
+                await asyncio.shield(active)
+            except Exception:
+                pass
+            if self._live_write is active and active.done():
+                self._live_write = None
         if not self.live_events:
             return
         events, self.live_events = self.live_events, []
         self._live_deltas = 0
         # Cancelling the publisher cannot stop an active file writer thread.
-        # Join its write before stop() flushes any later cleanup events.
+        # Keep the task on the dispatcher so stop()'s final flush always joins it.
         write = asyncio.create_task(monitors.log_live(events))
+        self._live_write = write
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
-            await write
+            try:
+                await asyncio.shield(write)
+            except Exception:
+                pass
             raise
+        finally:
+            if self._live_write is write and write.done():
+                self._live_write = None
 
     async def publish_live(self) -> None:
         """Hand the streamed deltas to the monitors in batches, at most twice a second."""

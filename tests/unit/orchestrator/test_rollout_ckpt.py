@@ -378,13 +378,21 @@ def test_shutdown_waits_for_the_active_live_write_without_replaying_it(monkeypat
         flush = asyncio.create_task(d.flush_live())
         await started.wait()
         d.live_events.append({"done": "last"})
+        # Cancel twice so the first flush abandons its join; the follow-up flush
+        # must still wait for the shielded write before writing cleanup events.
         flush.cancel()
         await asyncio.sleep(0)
         assert not flush.done()
-        release.set()
+        flush.cancel()
         await asyncio.gather(flush, return_exceptions=True)
         assert flush.cancelled()
-        await d.flush_live()
+
+        final = asyncio.create_task(d.flush_live())
+        await asyncio.sleep(0)
+        assert writes == []
+        assert not final.done()
+        release.set()
+        await final
         assert writes == [[{"done": "first"}], [{"done": "last"}]]
 
     asyncio.run(run())
