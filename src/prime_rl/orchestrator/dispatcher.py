@@ -490,6 +490,8 @@ class Dispatcher:
     def retire(self, meta: InflightEpisode) -> None:
         """An episode left the in-flight set (finished, cancelled, dropped): its live
         traces are over, and so is its pending placeholder if no trace ever streamed."""
+        if not meta.stream_live:
+            return
         if not meta.live:
             self.live_events.append(live.dispatched_event(meta))
         self.live_events.extend({"done": trace_id} for trace_id in meta.live)
@@ -548,7 +550,15 @@ class Dispatcher:
                 self._live_write = None
 
     async def publish_live(self) -> None:
-        """Hand the streamed deltas to the monitors in batches, at most twice a second."""
+        """Publish queued trace updates in batches."""
+        # Clear stale files even when no group is sampled. Once stop() returns,
+        # a new run may already be using this directory.
+        clear = asyncio.create_task(monitors.log_live([]))
+        try:
+            await asyncio.shield(clear)
+        except asyncio.CancelledError:
+            await clear
+            raise
         while True:
             await asyncio.sleep(LIVE_INTERVAL_S)
             await self.flush_live()
@@ -764,6 +774,7 @@ class Dispatcher:
             policy_version=group.policy_version_at_start,
             step=group.step,
             client_config=client,
+            stream_live=live_traces,
             started_at=time.monotonic(),
         )
 
@@ -779,6 +790,8 @@ class Dispatcher:
             for context, call in live.apply(meta, delta):
                 if context and self.on_call is not None:
                     self.on_call(context, call)
+            if not live_traces:
+                return
             self.queue_live({"delta": delta, "dispatch": live.dispatch_info(meta)})
             # after the delta, and only once a trace streams: a reader never sees the
             # episode in neither place (a discard as the first delta streams nothing)
@@ -818,7 +831,8 @@ class Dispatcher:
         task = asyncio.create_task(run_episode())
         task.add_done_callback(self._completed_request)
         self.inflight[task] = meta
-        self.live_events.append(live.pending_event(meta))
+        if live_traces:
+            self.live_events.append(live.pending_event(meta))
         return True
 
     def _live_policy(self, kind: WorkKind, env_name: str) -> bool:

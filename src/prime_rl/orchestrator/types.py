@@ -121,6 +121,8 @@ class InflightEpisode:
     told: which phase each is in and how many turns it has committed."""
     calls: int = 0
     """Model calls the episode's traces streamed so far."""
+    stream_live: bool = True
+    """Whether a monitor requested live files for this rollout."""
 
 
 @dataclass
