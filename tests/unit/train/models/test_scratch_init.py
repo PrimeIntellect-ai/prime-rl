@@ -58,6 +58,8 @@ LAYER_KINDS = {
         engram_num_embeddings=[240, 306], engram_vocab_size=50, engram_max_ngram_size=3, engram_n_heads=2
     ),
     "glm5_next_text": dict(num_hidden_layers=4, layer_types=["linear_attention", "deepseek_sparse_attention"] * 2),
+    # Kimi Linear's MLA has no query low-rank projection, which TINY's q_lora_rank would ask for.
+    "kimi_linear": dict(q_lora_rank=None),
 }
 
 

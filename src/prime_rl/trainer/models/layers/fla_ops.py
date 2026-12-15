@@ -526,7 +526,7 @@ def _kda_fwd(
     A_log: Tensor,
     dt_bias: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
     cp_context: FLACPContext | None,
@@ -546,7 +546,7 @@ def _kda_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=FLA_CHUNK_SIZE,
-        safe_gate=True,
+        safe_gate=lower_bound is not None,
         lower_bound=lower_bound,
         use_gate_in_kernel=True,
         A_log=A_log,
@@ -571,7 +571,7 @@ def _kda_bwd(
     Aqk: Tensor,
     Akk: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
     h0: Tensor | None,
@@ -592,7 +592,7 @@ def _kda_bwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=FLA_CHUNK_SIZE,
-        safe_gate=True,
+        safe_gate=lower_bound is not None,
         lower_bound=lower_bound,
         use_gate_in_kernel=True,
         A_log=A_log,
@@ -615,7 +615,7 @@ def _chunk_kda(
     A_log: Tensor,
     dt_bias: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -652,7 +652,7 @@ def _chunk_kda_backward(
     Aqk: Tensor,
     Akk: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -760,7 +760,7 @@ def _chunk_kda_cp(
     A_log: Tensor,
     dt_bias: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
     cp_boundary: Tensor,
@@ -795,7 +795,7 @@ def _chunk_kda_cp_backward(
     Akk: Tensor,
     h0: Tensor,
     scale: float,
-    lower_bound: float,
+    lower_bound: float | None,
     cu_seqlens: Tensor,
     chunk_indices: Tensor,
     cp_boundary: Tensor,
@@ -940,12 +940,15 @@ def chunk_kda(
     beta: Tensor,
     A_log: Tensor,
     dt_bias: Tensor,
-    lower_bound: float,
+    lower_bound: float | None,
     varlen: FlaVarlen,
     cp_context: CPContext,
 ) -> Tensor:
-    """FLA's varlen ``chunk_kda`` with in-kernel q/k l2norm, safe gate and beta sigmoid, and no states: q, k, v and g
-    (raw gate) are (1, tokens, heads, head_dim), beta (logits) is (1, tokens, heads)."""
+    """FLA's varlen ``chunk_kda`` with in-kernel q/k l2norm, gate and beta sigmoid, and no states: q, k, v and g
+    (raw gate) are (1, tokens, heads, head_dim), beta (logits) is (1, tokens, heads).
+
+    With ``lower_bound`` the gate is FLA's safe gate ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))``; without
+    it, the unbounded ``-exp(A_log) * softplus(g + dt_bias)``."""
     args = (
         q.contiguous(),
         k.contiguous(),
