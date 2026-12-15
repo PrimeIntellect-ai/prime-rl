@@ -223,7 +223,7 @@ The orchestrator drives the engines only through this fan-out: `/admin/pause`, `
 |---|---|
 | `GET /health` | `200` once every engine answers its `/health`, else `503` with the count of healthy engines |
 | `GET /engines` | The engines as `{"url", "role"}`, in fan-out order. The role is `worker`, `prefill` or `decode`. |
-| `GET /router/stats` | Per engine and data parallel rank: requests in flight and pinned sessions |
+| `GET /router/stats` | Per engine and data parallel rank: requests in flight and pinned sessions. With bidirectional KV transfer, also `bidirectional`: live handles, token-in turns by outcome (`decode_blocks`, `none`, `expired`, `prefix_mismatch`) and handles kept or not kept |
 | `POST /finish_session?session_id=<id>` | Unpin a session |
 | `/admin/<path>` | Fan the request out to every engine |
 | Any other path | Proxy to the engine of the session |

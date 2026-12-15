@@ -840,10 +840,11 @@ impl Router {
                 }));
             }
         }
-        json(
-            StatusCode::OK,
-            serde_json::to_vec(&serde_json::json!({"workers": workers})).unwrap(),
-        )
+        let mut stats = serde_json::json!({"workers": workers});
+        if let Some(handles) = &self.handles {
+            stats["bidirectional"] = handles.stats();
+        }
+        json(StatusCode::OK, serde_json::to_vec(&stats).unwrap())
     }
 
     fn finish_session(&self, uri: &Uri) -> Resp {

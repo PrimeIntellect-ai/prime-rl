@@ -10,6 +10,7 @@
 //! handle is removed when a turn starts and is never given out twice.
 
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -28,6 +29,18 @@ pub struct Handles {
     ttl: Duration,
     max_sessions: usize,
     entries: Mutex<FxHashMap<String, Handle>>,
+    counts: Counts,
+}
+
+/// What happened to each token-in turn's lookup and each kept handle, for `/router/stats`.
+#[derive(Default)]
+struct Counts {
+    used: AtomicU64,
+    none: AtomicU64,
+    expired: AtomicU64,
+    mismatch: AtomicU64,
+    kept: AtomicU64,
+    not_kept: AtomicU64,
 }
 
 fn fingerprint(tokens: impl Iterator<Item = i64>, len: usize) -> u64 {
@@ -89,7 +102,24 @@ impl Handles {
             ttl,
             max_sessions: max_sessions.max(1),
             entries: Mutex::new(FxHashMap::default()),
+            counts: Counts::default(),
         }
+    }
+
+    pub fn stats(&self) -> Value {
+        let c = &self.counts;
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        json!({
+            "live": self.len(),
+            "turns": {
+                "decode_blocks": get(&c.used),
+                "none": get(&c.none),
+                "expired": get(&c.expired),
+                "prefix_mismatch": get(&c.mismatch),
+            },
+            "kept": get(&c.kept),
+            "not_kept": get(&c.not_kept),
+        })
     }
 
     /// Remove the session's handle and return its prefill `kv_transfer_params` if it is
@@ -105,13 +135,23 @@ impl Handles {
         prompt: &[i64],
         now: Instant,
     ) -> Option<Value> {
-        let handle = self.entries.lock().remove(session)?;
-        let usable = now.saturating_duration_since(handle.stored_at) <= self.ttl
-            && handle.request_key == request_key
-            && prompt.len() > handle.covered
-            && fingerprint(prompt[..handle.covered].iter().copied(), handle.covered)
-                == handle.fingerprint;
-        usable.then(|| {
+        let Some(handle) = self.entries.lock().remove(session) else {
+            self.counts.none.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let counter = if now.saturating_duration_since(handle.stored_at) > self.ttl {
+            &self.counts.expired
+        } else if handle.request_key != request_key
+            || prompt.len() <= handle.covered
+            || fingerprint(prompt[..handle.covered].iter().copied(), handle.covered)
+                != handle.fingerprint
+        {
+            &self.counts.mismatch
+        } else {
+            &self.counts.used
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        std::ptr::eq(counter, &self.counts.used).then(|| {
             let mut params = handle.params;
             params["do_remote_decode"] = json!(true);
             params["do_remote_prefill"] = json!(false);
@@ -144,7 +184,7 @@ impl Handles {
         prompt: &[i64],
         completion: &[i64],
     ) -> bool {
-        self.put_at(
+        let kept = self.put_at(
             session,
             request_key,
             params,
@@ -152,7 +192,14 @@ impl Handles {
             prompt,
             completion,
             Instant::now(),
-        )
+        );
+        let counter = if kept {
+            &self.counts.kept
+        } else {
+            &self.counts.not_kept
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        kept
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -273,6 +320,38 @@ mod tests {
             assert!(handles.take("s", key, prompt).is_none(), "{key} {prompt:?}");
             assert_eq!(handles.len(), 0, "a rejected handle is dropped too");
         }
+    }
+
+    #[test]
+    fn stats_count_each_lookup_by_outcome() {
+        let handles = Handles::new(Duration::from_secs(10), 16);
+        assert!(cached(&handles, "s"));
+        assert!(handles.take("s", KEY, &[1, 2, 3, 4, 5, 9]).is_some());
+        assert!(handles.take("s", KEY, &[1, 2, 3, 4, 5, 9]).is_none());
+        assert!(cached(&handles, "s"));
+        assert!(handles.take("s", KEY + 1, &[1, 2, 3, 4, 5, 9]).is_none());
+        let t0 = Instant::now();
+        assert!(handles.put_at(
+            "s",
+            KEY,
+            &params("h", 5),
+            "http://d:1",
+            &[1, 2, 3],
+            &[4, 5],
+            t0
+        ));
+        assert!(handles
+            .take_at("s", KEY, &[1, 2, 3, 4, 5, 6], t0 + Duration::from_secs(11))
+            .is_none());
+        assert_eq!(
+            handles.stats(),
+            json!({
+                "live": 0,
+                "turns": {"decode_blocks": 1, "none": 1, "expired": 1, "prefix_mismatch": 1},
+                "kept": 2,
+                "not_kept": 0,
+            })
+        );
     }
 
     #[test]
