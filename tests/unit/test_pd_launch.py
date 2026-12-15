@@ -1,3 +1,4 @@
+import os
 import signal
 import sys
 import threading
@@ -609,8 +610,28 @@ def test_a_local_run_starts_the_mooncake_master_and_its_engine_joins_it(monkeypa
     monkeypatch.setattr(mooncake, "setup_mooncake_client", lambda offload, **kwargs: joined.append(kwargs) or [])
     monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
     monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("VLLM_RPC_BASE_PATH", raising=False)
     for name, value in Wiring.local(config.placement()).env("engine").items():
         monkeypatch.setenv(name, value)
     with mooncake.mooncake_client_context(config.engine_configs()["engine"].kv_cache_offload):
         pass
     assert joined == [{"master_host": "localhost", "local_ip": "127.0.0.1"}]
+    # The store's lookup socket goes to a dir of this engine's own, not to a path in /tmp that any run may hold.
+    rpc_dir = Path(os.environ["VLLM_RPC_BASE_PATH"])
+    assert rpc_dir.is_dir() and rpc_dir.name.startswith("vllm-rpc-")
+
+
+def test_each_engine_writes_its_store_config_to_a_dir_of_its_own(monkeypatch):
+    import json
+
+    import prime_rl.components.mooncake as mooncake
+
+    monkeypatch.setattr(mooncake, "wait_for_port", lambda *args, **kwargs: None)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    offload = mooncake.MooncakeKVCacheOffloadConfig(cpu={"num_bytes": 0})
+    paths = []
+    for _ in range(2):
+        assert mooncake.setup_mooncake_client(offload, master_host="mc-head") == []
+        paths.append(Path(os.environ.pop("MOONCAKE_CONFIG_PATH")))
+    assert paths[0].parent != paths[1].parent
+    assert json.loads(paths[0].read_text())["master_server_address"] == "mc-head:50051"

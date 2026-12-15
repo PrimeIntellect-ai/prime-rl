@@ -29,7 +29,6 @@ MOONCAKE_CLIENT_PORT = 50052
 MOONCAKE_LOCAL_BUFFER_SIZE = 4294967296
 MOONCAKE_MASTER_WAIT_TIMEOUT_S = 3600.0
 MOONCAKE_CLIENT_WAIT_TIMEOUT_S = 600.0
-DEFAULT_MOONCAKE_CONFIG_PATH = Path("/tmp/prime-rl-mooncake/config.json")
 CACHELIB_SLAB_SIZE = 16 * 1024 * 1024
 _MPOL_BIND = 2
 
@@ -426,7 +425,10 @@ def setup_mooncake_client(
             raise
 
     store_config = build_standalone_store_config(offload, master_host=master_host, device_name=store_device_name)
-    resolved_config_path = config_path or Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
+    # A dir of its own: a fixed path in /tmp may belong to another user's run on a shared node.
+    resolved_config_path = config_path or Path(
+        os.environ.get("MOONCAKE_CONFIG_PATH") or Path(tempfile.mkdtemp(prefix="prime-rl-mooncake-")) / "config.json"
+    )
     resolved_config_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -464,6 +466,9 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
     client_procs: list[subprocess.Popen] = []
     stopping = Event()
     if isinstance(kv_cache_offload, MooncakeKVCacheOffloadConfig):
+        # vLLM's store connector puts its lookup socket in this dir, /tmp by default, where a socket of another
+        # user's run on a shared node would block it. A server_per_rank engine gives each server its own dir.
+        os.environ.setdefault("VLLM_RPC_BASE_PATH", tempfile.mkdtemp(prefix="vllm-rpc-"))
         # A launcher that already joined this node to the store (SLURM) sets MOONCAKE_CONFIG_PATH instead.
         store_configured = bool(os.environ.get("MOONCAKE_CONFIG_PATH", "").strip())
         master_host = os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or (
