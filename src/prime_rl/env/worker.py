@@ -254,7 +254,11 @@ class EnvWorker:
         self._gate = asyncio.Semaphore(max_concurrent) if max_concurrent else None
         # Only one eval record encoder at a time. Otherwise completed records
         # can fill the worker heap before the event loop sends the first reply.
+        # Pair an asyncio lock (keeps waiters off the thread pool) with a
+        # threading lock (stays held until an active thread finishes even if its
+        # awaiting coroutine is cancelled).
         self._eval_record_lock = asyncio.Lock()
+        self._eval_record_thread_lock = threading.Lock()
         # In-flight run tasks by wire request_id, so a `cancel` can abort them
         self._running: dict[str, asyncio.Task] = {}
         self._warned_skips: set[str] = set()
@@ -371,8 +375,20 @@ class EnvWorker:
 
         # A long episode's head and record take a while to build: off the loop.
         if req.record is not None and req.train is None:
+            cancelled = threading.Event()
+
+            def locked_reply() -> RunResponse:
+                with self._eval_record_thread_lock:
+                    if cancelled.is_set():
+                        return RunResponse(head={})
+                    return reply()
+
             async with self._eval_record_lock:
-                return await asyncio.to_thread(reply)
+                try:
+                    return await asyncio.to_thread(locked_reply)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
         return await asyncio.to_thread(reply)
 
     async def _save(self, req: SaveRequest) -> SaveResponse:
