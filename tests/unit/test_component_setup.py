@@ -9,15 +9,13 @@ from pathlib import Path
 import pytest
 
 import prime_rl.components.engine as engine_module
-from prime_rl.components.mooncake_master import master_command
 from prime_rl.configs.base import LAUNCH_FILE, dump_launch
 from prime_rl.configs.components.engine import EngineConfig
-from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, MooncakeMasterConfig
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils import rdma, startup
 from prime_rl.utils.startup import host_env
-from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
 
 MOONCAKE = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
@@ -110,59 +108,11 @@ def test_an_engine_sets_its_node_env_where_neither_its_launcher_nor_its_env_vars
 def test_one_mooncake_master_serves_every_role_from_the_first_engine_node():
     deployment = {"type": "disaggregated", "decode_kv_cache_offload": {**MOONCAKE, "lease_ttl_s": 90}}
     config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE)
-    master = config.components()[MOONCAKE_MASTER]
+    master = config.components()["mooncake"]
     assert isinstance(master, MooncakeMasterConfig) and master.lease_ttl_s == 90
-    assert config.placement()[MOONCAKE_MASTER].colocate == ["engine-prefill"]
-    assert json.loads(dump_launch(config)[LAUNCH_FILE])["components"][MOONCAKE_MASTER]["role"] == "mooncake_master"
-    assert MOONCAKE_MASTER not in InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()
-
-
-def test_the_master_takes_its_lease_and_disk_tier_from_its_config(tmp_path: Path):
-    command = master_command(MooncakeMasterConfig(lease_ttl_s=1.5, disk_path=tmp_path))
-    assert "-default_kv_lease_ttl=1500" in command
-    assert command[-2:] == ["-enable_offload=true", f"-root_fs_dir={tmp_path}"]
-    assert "-enable_offload=true" not in master_command(MooncakeMasterConfig(lease_ttl_s=1.5))
-
-
-def _listen(port: int) -> list[str]:
-    script = f"import socket, time; s = socket.create_server(('127.0.0.1', {port})); time.sleep(60)"
-    return [sys.executable, "-c", script]
-
-
-@pytest.mark.parametrize("num_bytes", [1000, 0])
-def test_an_engine_node_joins_the_store_and_runs_its_client_while_it_serves(monkeypatch, num_bytes: int):
-    """The engine waits for the master, points vLLM's connector at it, and runs a store client next to its server
-    when the node contributes DRAM. The client stops with the server."""
-    import subprocess
-
-    for name in ("MASTER_PORT", "METADATA_PORT", "CLIENT_PORT"):
-        monkeypatch.setattr(engine_module, name, get_free_port())
-    masters = [
-        subprocess.Popen(_listen(engine_module.MASTER_PORT)),
-        subprocess.Popen(_listen(engine_module.METADATA_PORT)),
-    ]
-    clients: list[subprocess.Popen] = []
-    real_popen = subprocess.Popen
-
-    def popen(command, **kwargs):
-        clients.append(real_popen(_listen(engine_module.CLIENT_PORT), **kwargs))
-        return clients[-1]
-
-    monkeypatch.setattr(engine_module.subprocess, "Popen", popen)
-    for name in ("MOONCAKE_CONFIG_PATH", "PYTHONHASHSEED", "PRL_ATTEMPT_LOG_DIR"):
-        monkeypatch.delenv(name, raising=False)
-    config = EngineConfig(kv_cache_offload={**MOONCAKE, "cpu": {"num_bytes": num_bytes}})
-    wiring = Wiring({"engine": ["localhost"], MOONCAKE_MASTER: ["localhost"]}, "engine", 0)
-    try:
-        with engine_module.mooncake_store(config, wiring):
-            store = json.loads(Path(os.environ["MOONCAKE_CONFIG_PATH"]).read_text())
-            assert store["master_server_address"] == f"localhost:{engine_module.MASTER_PORT}"
-            assert os.environ["PYTHONHASHSEED"] == "0"
-            assert [client.poll() for client in clients] == ([None] if num_bytes else [])
-        assert all(client.poll() is not None for client in clients)
-    finally:
-        for process in masters + clients:
-            process.kill()
+    assert config.placement()["mooncake"].colocate == ["engine-prefill"]
+    assert json.loads(dump_launch(config)[LAUNCH_FILE])["components"]["mooncake"]["role"] == "mooncake"
+    assert "mooncake" not in InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()
 
 
 def test_an_engine_starts_its_per_rank_servers_as_rank_servers(monkeypatch):
@@ -202,7 +152,7 @@ def test_the_slurm_job_leaves_node_setup_to_the_processes(tmp_path: Path):
     deployment = {"type": "disaggregated", "decode_kv_cache_offload": MOONCAKE}
     config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE, output_dir=tmp_path)
     script = write_slurm_script(config).read_text()
-    for setup in ("NCCL_IB_HCA", "UCX_NET_DEVICES", "GLOO_SOCKET_IFNAME", "AUTOTUNE_CACHE_DIR", "mooncake_master -"):
+    for setup in ("NCCL_IB_HCA", "UCX_NET_DEVICES", "GLOO_SOCKET_IFNAME", "AUTOTUNE_CACHE_DIR", "mooncake_client @"):
         assert setup not in script
 
 
@@ -246,4 +196,4 @@ def test_a_rank_server_takes_its_nearest_nic_unless_its_launcher_or_config_sets_
 
 def test_the_master_of_an_inference_deployment_gets_its_env_vars():
     config = InferenceConfig(kv_cache_offload=MOONCAKE, env_vars={"HF_HOME": "/models"})
-    assert config.components()[MOONCAKE_MASTER].env_vars == {"HF_HOME": "/models"}
+    assert config.components()["mooncake"].env_vars == {"HF_HOME": "/models"}

@@ -22,8 +22,8 @@
   schedule next. Transitions are level-triggered (driven by the eval
   source's emptiness), so in-flight episodes of the opposite kind drain
   naturally on either side of an eval boundary.
-- By default staleness never cancels a rollout: tokens past ``max_staleness``
-  are masked by the sink's queue sweep. With ``strict_staleness``,
+- Without ``strict_staleness``, staleness never cancels a rollout: tokens past
+  ``max_staleness`` are masked by the sink's queue sweep. With ``strict_staleness`` (the default),
   ``on_version_pending`` drops the train groups whose dispatch version can no
   longer train (``min_version``). Eval episodes are measurements for the
   policy version they started with. Online evals may explicitly cancel them

@@ -39,8 +39,8 @@ class CostLengthPenaltyConfig(BaseConfig):
     ``R = S - lambda_e * C`` of Cognition's SWE-2, where ``weight`` is lambda_e for the source's reasoning
     effort, set to the slope of the base model's reward-vs-cost Pareto curve at that effort so that moving
     along the curve leaves the objective unchanged to first order. It neither scales with the group's pass
-    rate nor depends on the rest of the group, and it reaches failed rollouts too, unless every rollout of
-    the group failed (no positive reward), in which case the group is not charged. A rollout whose stop condition
+    rate nor depends on the rest of the group, and it reaches failed rollouts too, except on solved-all (every rollout has reward >= 1) and solved-none (no positive reward)
+    groups, which are never trained on or charged. A rollout whose stop condition
     is in ``skip_stop_conditions`` is not charged either."""
 
     type: Literal["cost"] = "cost"

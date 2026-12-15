@@ -15,6 +15,9 @@ def manager_writing(step: int, seconds: float) -> tuple[CheckpointManager, list[
     manager.busy = 0
     manager.stop_signal = None
     manager.sync = None
+    manager.remote = None
+    manager.deleter = None
+    manager._reply_thread = None
     registered: list[int] = []
     manager._register = registered.append
     write = ThreadPoolExecutor(1).submit(time.sleep, seconds)

@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.node_agent import local_agent
@@ -86,6 +87,7 @@ def inference_local(config: InferenceConfig):
 
 
 def inference(config: InferenceConfig):
+    require_mooncake_store(config, slurm=config.slurm)
     if config.slurm is not None:
         inference_slurm(config)
     else:

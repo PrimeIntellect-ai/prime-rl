@@ -35,3 +35,7 @@ language_model_only = true
 # Set explicitly so that a local copy of the checkpoint resolves them too.
 tool_call_parser = "qwen3_coder"
 reasoning_parser = "nemotron_v3"
+
+[ckpt]
+interval = 10
+keep_last = 3

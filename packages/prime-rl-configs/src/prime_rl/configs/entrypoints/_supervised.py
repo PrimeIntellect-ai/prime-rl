@@ -35,10 +35,11 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
-from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, mooncake_master_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
 from prime_rl.configs.entrypoints.inference import ServingSection, engine_endpoints
 from prime_rl.utils.config import find_package_resource
 
@@ -157,10 +158,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         inference = self.inference.model_copy(deep=True)
         # A scratch init reaches the server with the trainer's startup broadcast.
         setup_dummy_load(inference, self.model.init.type == "scratch")
-        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
-        if self.model.lora is not None:
+        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter, unless it is merged
+        lora = self.model.lora
+        if lora is not None and not lora.merge_for_inference:
             inference.vllm.enable_lora = True
-            set_max_lora_rank(inference.vllm, self.model.lora.rank)
+            set_max_lora_rank(inference.vllm, lora.rank)
         inference = copy_validated(inference)
         if self.deployment.type == "multi_node":
             inference.fit_engines(self.deployment.gpus_per_node)
@@ -244,6 +246,12 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             for key, source in sources.items()
         }
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The Mooncake master config of online-eval inference, or None unless Mooncake KV offload is enabled."""
+        if self.eval is None or self.inference is None:
+            return None
+        return mooncake_master_config(self.inference.kv_cache_offload_by_role)
+
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
         """The config of the ModelExpress server that the online evals start, or None if they start none."""
         if self.eval is None or (self.slurm is not None and not self.slurm.launch_modelexpress):
@@ -267,10 +275,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
-        engines = self.engine_configs()
-        components.update(engines)
-        if (master := mooncake_master_config(engines.values())) is not None:
-            components[MOONCAKE_MASTER] = master
+        components.update(self.engine_configs())
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -293,8 +301,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if self.inference is not None:
             placement["engine"] = engine
-        if mooncake_master_config(self.engine_configs().values()) is not None:
-            placement[MOONCAKE_MASTER] = Placement(colocate=["engine"])
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement(colocate=[first])
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():
@@ -309,7 +317,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        if self.model.lora is not None and self.inference is None:
+        lora = self.model.lora
+        sends_adapter = lora is not None and not lora.merge_for_inference
+        if sends_adapter and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
@@ -317,15 +327,17 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         if self.weight_broadcast is None:
-            if self.model.lora is not None or self.inference is None:
+            if sends_adapter or self.inference is None:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and self.model.lora is not None:
+        if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
-                "Set weight_broadcast.type = 'filesystem'."
+                "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
             )
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.inference is not None:
             reject_derived_endpoints(

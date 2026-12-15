@@ -115,8 +115,10 @@ class InferenceClient:
         train_client_type: str = "openai_chat_completions",
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
+        renderer_model_name: str | None = None,
     ):
-        renderer_model_name = model_name if train_client_type == "renderer" else None
+        """``renderer_model_name`` is where the renderer loads the tokenizer from, by default ``model_name``."""
+        renderer_model_name = (renderer_model_name or model_name) if train_client_type == "renderer" else None
         self.train_client = setup_client(
             client_config,
             client_type=train_client_type,
@@ -454,13 +456,15 @@ def setup_client(
     default renderer); otherwise plain chat-completions (``EvalClientConfig``)."""
     is_renderer = client_type == "renderer"
     config_cls = TrainClientConfig if is_renderer else EvalClientConfig
-    renderer_extra: dict = {}
-    if is_renderer:
-        renderer_extra = {
+    extra: dict = (
+        {
             "renderer": renderer_config,
             "renderer_model_name": renderer_model_name,
         }
-    return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **renderer_extra)
+        if is_renderer
+        else {"cache_retention": "long"}
+    )
+    return config_cls(**client_config.model_dump(include=set(BaseClientConfig.model_fields)), **extra)
 
 
 def _setup_session_client(client_config: ClientConfig) -> AsyncClient:

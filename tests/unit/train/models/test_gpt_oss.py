@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
 from prime_rl.trainer.models.gpt_oss import GptOssForCausalLM as PrimeRLGptOssForCausalLM
 from prime_rl.trainer.models.gpt_oss.attention import GptOssAttention, substitute_gpt_oss_ulysses_attention
@@ -39,7 +40,7 @@ def test_gpt_oss_checkpoint_conversion_roundtrip():
     assert model.is_hf_state_dict(hf_state_dict)
     assert not model.is_prime_state_dict(hf_state_dict)
 
-    roundtrip = model.convert_to_prime(hf_state_dict)
+    roundtrip = apply_hf_to_prime(hf_state_dict, model.conversion_chain(model.config))
     assert roundtrip.keys() == expected_prime.keys()
     for name, tensor in roundtrip.items():
         torch.testing.assert_close(tensor, expected_prime[name])
