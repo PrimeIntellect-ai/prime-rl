@@ -36,7 +36,7 @@ from prime_rl.orchestrator.ckpt import (
     write_open_work,
     write_state,
 )
-from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -337,12 +337,67 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.current_inflight = 0
     d.admissions_in_window = 0
     d.inflight = {}
+    d._completed = deque()
+    d._wakeup = asyncio.Event()
     d.groups = {}
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
     d.out_q = asyncio.Queue()
     return d
+
+
+def test_live_overflow_preserves_discards_and_order(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.dispatcher.LIVE_EVENT_CAP", 4)
+    d = dispatcher(FakeEnv())
+    d.live_dropped = False
+    d._live_deltas = 0
+    for i in range(3):
+        d.queue_live({"delta": {"trace": str(i)}})
+    discard = {"delta": {"trace": "2", "discard": True}}
+    d.queue_live(discard)
+    d.queue_live({"delta": {"trace": "3"}})
+    d.live_events.append({"done": "3"})
+    assert not d.live_dropped
+    d.queue_live({"delta": {"trace": "4"}})
+    assert d.live_events == [discard, {"delta": {"trace": "3"}}, {"done": "3"}, {"delta": {"trace": "4"}}]
+
+
+def test_shutdown_waits_for_the_active_live_write_without_replaying_it(monkeypatch):
+    async def run():
+        d = dispatcher(FakeEnv())
+        d._live_deltas = 0
+        d.live_events = [{"done": "first"}]
+        started, release = asyncio.Event(), asyncio.Event()
+        writes = []
+
+        async def write(events):
+            started.set()
+            await release.wait()
+            writes.append(events)
+
+        monkeypatch.setattr("prime_rl.monitors.log_live", write)
+        flush = asyncio.create_task(d.flush_live())
+        await started.wait()
+        d.live_events.append({"done": "last"})
+        # Cancel twice so the first flush abandons its join; the follow-up flush
+        # must still wait for the shielded write before writing cleanup events.
+        flush.cancel()
+        await asyncio.sleep(0)
+        assert not flush.done()
+        flush.cancel()
+        await asyncio.gather(flush, return_exceptions=True)
+        assert flush.cancelled()
+
+        final = asyncio.create_task(d.flush_live())
+        await asyncio.sleep(0)
+        assert writes == []
+        assert not final.done()
+        release.set()
+        await final
+        assert writes == [[{"done": "first"}], [{"done": "last"}]]
+
+    asyncio.run(run())
 
 
 def group(*, to_schedule: int, emitted: int = 0, kind="train") -> GroupState:
@@ -390,6 +445,25 @@ def test_a_resumed_dispatcher_continues_the_inflight_episodes_first():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
+    async def run():
+        d = dispatcher(FakeEnv())
+        d.metrics = DispatcherMetrics()
+        resumed = group(to_schedule=2, emitted=2)
+        d.resume_open_work([resumed], [])
+        assert await d.try_schedule("train")
+        await asyncio.sleep(0)
+        assert not d._wakeup.is_set()
+
+        assert await d.drop_group(resumed.group_id, reason="stale") == 2
+        assert d._wakeup.is_set() and not d._completed
+        assert d.current_inflight == 0
+        (result,) = d.queued_results()
+        assert isinstance(result, GroupCancellation) and result.count == 2
 
     asyncio.run(run())
 

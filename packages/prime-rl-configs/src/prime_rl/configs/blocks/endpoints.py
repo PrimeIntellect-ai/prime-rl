@@ -4,6 +4,17 @@ from pydantic import Field
 
 from prime_rl.configs.base import BaseConfig
 
+WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+
+
+def reachable_host(host: str, bound: str | None) -> str:
+    """The address to dial a server on ``host`` at. A run on one machine (``host`` is ``localhost``) dials the
+    address the server binds when its config names one: a server bound to one interface does not answer on
+    loopback."""
+    if host == "localhost" and bound is not None and bound not in WILDCARD_HOSTS:
+        return bound
+    return host
+
 
 class EngineEndpoints(BaseConfig):
     """The API servers of one engine component. Each node of the component runs ``servers_per_node`` servers; a
@@ -21,9 +32,16 @@ class EngineEndpoints(BaseConfig):
     servers_per_node: int = Field(1, ge=1)
     """API servers on each node."""
 
+    host: str | None = None
+    """The address the API servers bind (``server.host``), if the config names one."""
+
     def urls(self, hosts: list[str]) -> list[str]:
         """The URL of every API server, node by node, on the nodes ``hosts``."""
-        return [f"http://{host}:{self.port + k}" for host in hosts for k in range(self.servers_per_node)]
+        return [
+            f"http://{reachable_host(host, self.host)}:{self.port + k}"
+            for host in hosts
+            for k in range(self.servers_per_node)
+        ]
 
 
 class InferenceEndpoints(BaseConfig):
@@ -31,6 +49,9 @@ class InferenceEndpoints(BaseConfig):
 
     router_port: int = Field(ge=1, le=65535)
     """Port of the router, which runs on the first node of the ``router`` component."""
+
+    router_host: str | None = None
+    """The address the router binds, if the config names one."""
 
     engines: list[EngineEndpoints]
     """The engines behind the router."""

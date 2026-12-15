@@ -187,7 +187,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.eval is None:
             return None
         inference = (
-            InferenceEndpoints(router_port=self.inference.server.port, engines=engine_endpoints(self.engine_configs()))
+            InferenceEndpoints(
+                router_port=self.inference.server.port,
+                router_host=self.inference.server.host,
+                engines=engine_endpoints(self.engine_configs()),
+            )
             if self.inference is not None
             else None
         )
@@ -198,6 +202,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             env_worker_pool_ports=env_worker_pool_ports(
                 list(self.env_worker_pool_configs()), self.env_worker_pool_port
             ),
+            env_worker_pool_owner=self.run_dir.as_posix(),
             model=self.model.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
@@ -241,7 +246,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         }
         ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         return {
-            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key]) for key, source in sources.items()
+            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key], owner=self.run_dir.as_posix())
+            for key, source in sources.items()
         }
 
     def mooncake_master_config(self) -> MooncakeMasterConfig | None:

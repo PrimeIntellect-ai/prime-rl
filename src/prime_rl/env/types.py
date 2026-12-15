@@ -22,7 +22,8 @@ class HealthRequest(BaseRequest):
 
 
 class HealthResponse(BaseResponse):
-    pass
+    owner: str | None = None
+    """The run that started the pool (``EnvWorkerPoolConfig.owner``)."""
 
 
 class CancelRequest(BaseRequest):
