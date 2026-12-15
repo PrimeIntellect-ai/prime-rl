@@ -17,7 +17,7 @@ import asyncio
 import os
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import verifiers.v1 as vf
@@ -27,6 +27,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
+from prime_rl.eval import resume
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator import live
 from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
@@ -196,6 +197,22 @@ class EvalRunner:
             interval=config.log.interval,
         )
 
+    @staticmethod
+    def _restore_batches(restored: list[vf.Episode | resume.ArchivedEpisode]) -> Iterator[list[EpisodeHead]]:
+        # Amortize thread handoffs and monitor writes for small traces.
+        # A large or unsized record ends the batch.
+        batch = []
+        size = 0
+        for episode, length in resume.restored_episodes(restored):
+            batch.append(restored_head(episode))
+            size += length or 0
+            if length is None or size >= 1 << 20 or len(batch) == 32:
+                yield batch
+                batch = []
+                size = 0
+        if batch:
+            yield batch
+
     async def start(self) -> None:
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")
         if self.config.control is not None:
@@ -208,13 +225,13 @@ class EvalRunner:
         fired: list[str],
         step: int,
         *,
-        restored: Sequence[vf.Episode] = (),
+        restored: Sequence[vf.Episode | resume.ArchivedEpisode] = (),
         superseding_step: Callable[[], int | None] | None = None,
     ) -> None:
         """Run the epoch ``EvalSource.trigger`` queued for ``step`` in the fired envs and
         finalize each env's batch as it completes. ``restored`` episodes of this epoch
-        landed before a resume and rejoin it first; when ``superseding_step`` returns a
-        newer checkpoint, the unfinished episodes of this epoch are cancelled so the
+        rejoin in plan order alongside new arrivals. When ``superseding_step`` returns
+        a newer checkpoint, the unfinished episodes of this epoch are cancelled so the
         caller can move on to it."""
         for env_name in fired:
             await monitors.log_eval_plan(env_name, step, self.eval_sink.batch_size_for(env_name))
@@ -234,14 +251,8 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        if isinstance(restored, list):
-            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
-            restored.reverse()
-            while restored:
-                await self.land(restored_head(restored.pop()), pending)
-        else:
-            for episode in restored:
-                await self.land(restored_head(episode), pending)
+        pages = self._restore_batches(restored if isinstance(restored, list) else list(restored)) if restored else None
+        arrivals = 0
         del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
@@ -258,6 +269,26 @@ class EvalRunner:
                 cancellation_task = asyncio.create_task(
                     self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
                 )
+
+            # Bound both sides during partial replay. The same consumer handles
+            # fresh results, failures and cancellations without waiting on an empty queue.
+            if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
+                page = await asyncio.to_thread(next, pages, None)
+                if page is None:
+                    pages = None
+                else:
+                    # Write the page once, then account for each episode in order.
+                    await log_arrival(page, "eval", step)
+                    page.reverse()
+                    while page:
+                        if (eval_batch := self.eval_sink.add(page.pop())) is not None:
+                            await self.finalize_eval_batch(eval_batch)
+                            pending.discard(eval_batch.env_name)
+                    arrivals = min(32, self.dispatcher.out_q.qsize())
+                    if not arrivals or not pending:
+                        continue
+            if pages is not None:
+                arrivals -= 1
 
             try:
                 if superseding_step is not None:
