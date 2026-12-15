@@ -136,6 +136,11 @@ def test_live_traces_follow_the_sample(tmp_path):
     assert not list(live_dir.glob("*.jsonl"))
     assert not list(pending_dir.glob("*.json"))
 
+    # Same flush, with one trace reopening after the previous attempt's cleanup.
+    asyncio.run(monitor.log_live([*events, *cleanup, *events]))
+    assert {p.stem for p in live_dir.glob("*.jsonl")} == {trace_ids[inside]}
+    assert {p.stem for p in pending_dir.glob("*.json")} == {f"d-{inside}"}
+
 
 def test_live_off_writes_no_live_traces(tmp_path):
     monitor = _monitor(tmp_path, live=False)

@@ -114,7 +114,7 @@ class Env:
                 *(wait_for_address(path, timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for path in self.address_files)
             )
         get_logger().debug(f"Connecting {self.name} to env worker pools {addresses}")
-        self._env_clients = [EnvClient(address=address) for address in addresses]
+        self._env_clients = [EnvClient(address=address, defer_live=True) for address in addresses]
         self._in_flight = [0] * len(addresses)
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
