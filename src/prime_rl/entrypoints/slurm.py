@@ -51,7 +51,7 @@ def node_agent_template_vars(
         "init_command": shlex.join([*launch.init.command, "@", str(bundle / launch.init.config)]),
         "node_map": nodes,
         "engine_keys": engines,
-        "admin_token_var": launch.admin_token_vars[0] if launch.admin_token_vars else None,
+        "admin_token_var": launch.admin_token_vars[0] if launch.makes_admin_token else None,
         "is_disaggregated": "engine-prefill" in nodes,
         "ckpt_dir": ckpt_dir,
         "grace_period": grace_period,

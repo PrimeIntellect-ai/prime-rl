@@ -174,6 +174,36 @@ def test_a_run_whose_processes_check_the_token_gets_a_fresh_one(tmp_path):
     assert NodeAgent(launch(tmp_path / "none", {"router": python("pass")}) / LAUNCH_FILE, 0, ["n0"], {}).token is None
 
 
+def test_a_run_whose_processes_only_check_the_token_takes_the_launchers_digest(tmp_path):
+    # A standalone server that requires the token keeps the clients that know it, and makes none of its own.
+    engine = {"engine": python("pass", kind="service", admin_token={"checks": "TOKEN", "optional": True})}
+    path = launch(tmp_path, engine) / LAUNCH_FILE
+    agent = NodeAgent(path, 0, ["n0"], {"TOKEN_SHA256": "digest"})
+    assert (agent.token, agent.env("engine", 0, None)[ADMIN_TOKEN_DIGEST_VAR]) == (None, "digest")
+    assert admin_token_digest("secret") == NodeAgent(path, 0, ["n0"], {"TOKEN": "secret"}).digest
+    assert NodeAgent(path, 0, ["n0"], {}).digest is None
+    # A process that sends the token needs the token itself.
+    sender = {**engine, "orchestrator": python("pass", admin_token={"sends": "TOKEN"})}
+    agent = NodeAgent(launch(tmp_path / "rl", sender) / LAUNCH_FILE, 0, ["n0"], {"TOKEN_SHA256": "digest"})
+    assert agent.digest == admin_token_digest(agent.token)
+
+
+def test_a_stop_reaches_the_children_of_a_process_that_exited(tmp_path):
+    orphan = tmp_path / "orphan.pid"
+    leave_child = (
+        "import subprocess, sys; child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']);"
+        f" open({str(orphan)!r}, 'w').write(str(child.pid)); sys.exit(3)"
+    )
+    components = {"engine": python(leave_child, kind="service"), "trainer": python(SLEEP)}
+    with local_agent(launch(tmp_path, components), {"PATH": os.environ["PATH"]}) as agent:
+        assert agent.wait() == 3
+    pid = int(orphan.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and Path(f"/proc/{pid}").exists():
+        time.sleep(0.1)
+    assert not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z"
+
+
 def test_a_run_on_several_nodes_gives_each_component_its_nodes(tmp_path):
     path = launch(tmp_path, {"trainer": python("pass", nodes=2)}) / LAUNCH_FILE
     assert NodeAgent(path, 0, ["n0", "n1"]).wiring.hosts == {"trainer": ["n0", "n1"]}
@@ -224,6 +254,38 @@ def test_prepare_attempt_allocates_a_new_attempt_from_the_bundle_on_each_start(t
     assert sorted(path.name for path in config_dir.iterdir()) == sorted(dump_launch(config))
     assert (tmp_path / "configs/latest/resolved").resolve() == config_dir
     assert (config_dir.parent / "command.txt").is_file()
+
+
+def test_prepare_attempt_writes_the_attempt_it_allocated_for_the_batch_script(tmp_path, monkeypatch):
+    # A batch script must not read configs/latest: another job of the run may advance it.
+    from prime_rl.entrypoints import attempt
+
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("PRL_ATTEMPT_LOG_DIR", raising=False)
+    config = InferenceConfig(output_dir=tmp_path)
+    bundle = write_bundle(config, tmp_path)
+    init = Launch.read(bundle / LAUNCH_FILE).init
+    monkeypatch.setenv("PRL_ATTEMPT_FILE", str(tmp_path / "launcher" / "attempt-7"))
+    monkeypatch.setattr(sys, "argv", ["prepare-attempt", "inference", "@", str(bundle / init.config)])
+    attempt.main()
+    start_attempt(config, bundle)
+    assert (tmp_path / "launcher" / "attempt-7").read_text() == str(tmp_path.resolve() / "configs/attempt_1/resolved")
+
+
+def test_the_trainer_reads_the_dataset_snapshot_that_prepare_attempt_downloaded(tmp_path, monkeypatch):
+    import prime_rl.utils.hf as hf
+
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("PRL_ATTEMPT_LOG_DIR", raising=False)
+    snapshot = tmp_path / "snapshot"
+    monkeypatch.setattr(hf, "pre_download_model", lambda *args, **kwargs: None)
+    monkeypatch.setattr(hf, "snapshot_download", lambda **kwargs: str(snapshot))
+    config = SFTConfig.model_validate(
+        {"output_dir": tmp_path, "data": {"source": [{"name": "data", "dataset": "org/data"}]}}
+    )
+    config_dir, _ = start_attempt(config, write_bundle(config, config.run_dir))
+    trainer = json.loads((config_dir / "trainer.json").read_text())
+    assert [source["dataset"] for source in trainer["data"]["source"]] == [str(snapshot)]
 
 
 def rl_config(**data) -> RLConfig:
@@ -386,11 +448,11 @@ def test_rl_components_carry_their_launch_settings():
     }
     token = "PRIME_RL_ADMIN_TOKEN"
     assert {key: component["admin_token"] for key, component in launch["components"].items()} == {
-        "trainer": {"sends": None, "checks": None},
-        "orchestrator": {"sends": token, "checks": None},
-        "engine": {"sends": None, "checks": token},
-        "router": {"sends": None, "checks": None},
-        "envs/train/reverse-text": {"sends": None, "checks": None},
+        "trainer": {"sends": None, "checks": None, "optional": False},
+        "orchestrator": {"sends": token, "checks": None, "optional": False},
+        "engine": {"sends": None, "checks": token, "optional": True},
+        "router": {"sends": None, "checks": None, "optional": False},
+        "envs/train/reverse-text": {"sends": None, "checks": None, "optional": False},
     }
     # The pools run the environments, which the orchestrator's env vars configure.
     assert components["envs/train/reverse-text"].env_vars["ORCH"] == "1"
