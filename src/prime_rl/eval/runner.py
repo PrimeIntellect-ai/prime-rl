@@ -17,7 +17,7 @@ import asyncio
 import os
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import verifiers.v1 as vf
@@ -27,6 +27,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
+from prime_rl.eval import resume
 from prime_rl.eval.control import create_app
 from prime_rl.orchestrator import live
 from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
@@ -38,7 +39,7 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
-from prime_rl.orchestrator.types import DispatchFailure, EvalBatch, GroupCancellation, Policy
+from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation, Policy
 from prime_rl.orchestrator.utils import (
     eval_work,
     intercept_vf_logging,
@@ -52,6 +53,22 @@ from prime_rl.utils.pathing import get_config_dir
 
 # How often ``run_epoch`` re-checks for a superseding checkpoint while it waits for episodes.
 POLL_INTERVAL_S = 2.0
+
+
+RESULT_BATCH_SIZE = 32
+RESULT_BATCH_BYTES = 16 << 20
+
+
+def drain_ready(first: DispatchResult, queue: asyncio.Queue[DispatchResult]) -> list[DispatchResult]:
+    """Batch only results ready now. The record crossing the byte limit stays whole."""
+    batch = [first]
+    size = first.record_bytes if isinstance(first, EpisodeHead) else 0
+    while len(batch) < RESULT_BATCH_SIZE and size < RESULT_BATCH_BYTES and not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, EpisodeHead):
+            size += item.record_bytes
+        batch.append(item)
+    return batch
 
 
 def restored_head(episode: vf.Episode) -> EpisodeHead:
@@ -68,6 +85,7 @@ class EvalRunner:
     def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path) -> None:
         self.config = config
         self.run_dir = run_dir
+        self.defer_workers = isinstance(config, EvalConfig) and config.resume is not None
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
 
         self.eval_triggered_at: dict[tuple[str, int], float] = {}
@@ -109,12 +127,16 @@ class EvalRunner:
         self.eval_envs = EvalEnvs(
             config.source, with_peer_addresses(config.env_addresses), get_config_dir(self.run_dir)
         )
+        if self.defer_workers:
+            for env in self.eval_envs:
+                env.defer_worker = True
         await self.eval_envs.start()
         get_logger().info(f"Eval environment(s) ready ({', '.join(self.eval_envs.names)})")
 
-        get_logger().info("Waiting for inference pool to be ready")
-        await self.admin_plane.wait_for_ready(config.model)
-        get_logger().info("Inference pool ready")
+        if not self.defer_workers:
+            get_logger().info("Waiting for inference pool to be ready")
+            await self.admin_plane.wait_for_ready(config.model)
+            get_logger().info("Inference pool ready")
 
         intervals = config.intervals if isinstance(config, SFTOnlineEvalConfig) else None
         self.eval_source = EvalSource(
@@ -152,33 +174,62 @@ class EvalRunner:
             set_limit=self.dispatcher.set_limit,
             get_inflight=lambda: self.dispatcher.current_inflight,
         )
+        if not self.defer_workers:
+            await self._start_metrics()
+
+        self._setup_periodic_logger()
+
+    async def connect_for_resume(self, needed: set[str]) -> None:
+        """A replay with no work left can run entirely from the recorded traces."""
+        if not needed:
+            return
+        await asyncio.gather(self.eval_envs.connect_loaded(needed), self.admin_plane.wait_for_ready(self.config.model))
+        await self._start_metrics()
+
+    async def _start_metrics(self) -> None:
+        config = self.config
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor.
         self.inference_metrics = InferenceMetricsCollector(
             self.admin_plane,
             on_load=self.concurrency.observe,
         )
-        # Fail fast when adaptivity has no signal: external API endpoints
-        # (e.g. Prime Inference) expose no vLLM /metrics, so without a probe
-        # hit the cap would silently sit at min_inflight forever. A pinned
-        # band (min_inflight = max_inflight) makes the controller inert and
-        # is the supported way to run against such endpoints.
-        if not await self.inference_metrics.probe():
-            concurrency = config.concurrency
-            if concurrency.min_inflight != concurrency.max_inflight:
-                raise ValueError(
-                    f"No engine metrics at {self.admin_plane.client.base_url} - adaptive concurrency has no load signal. "
-                    "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
-                    "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
-                )
-            get_logger().info(f"No engine metrics - running with concurrency pinned at {concurrency.min_inflight}")
+        # A pinned cap needs no load signal. Its first scrape can run in the background
+        # without waiting through the probe retries on endpoints with no /metrics.
+        if (
+            config.concurrency.min_inflight != config.concurrency.max_inflight
+            and not await self.inference_metrics.probe()
+        ):
+            raise ValueError(
+                f"No engine metrics at {self.admin_plane.client.base_url} - adaptive concurrency has no load signal. "
+                "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
+                "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
+            )
         await self.inference_metrics.start()
 
+    def _setup_periodic_logger(self) -> None:
+        config = self.config
         self.periodic_logger = PeriodicLogger(
             name="Eval",
             collect=self.collect_pipeline_view,
             interval=config.log.interval,
         )
+
+    @staticmethod
+    def _restore_batches(restored: list[vf.Episode | resume.ArchivedEpisode]) -> Iterator[list[EpisodeHead]]:
+        # Amortize thread handoffs and monitor writes for small traces.
+        # A large or unsized record ends the batch.
+        batch = []
+        size = 0
+        for episode, length in resume.restored_episodes(restored):
+            batch.append(restored_head(episode))
+            size += length or 0
+            if length is None or size >= 1 << 20 or len(batch) == 32:
+                yield batch
+                batch = []
+                size = 0
+        if batch:
+            yield batch
 
     async def start(self) -> None:
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")
@@ -192,13 +243,13 @@ class EvalRunner:
         fired: list[str],
         step: int,
         *,
-        restored: Sequence[vf.Episode] = (),
+        restored: Sequence[vf.Episode | resume.ArchivedEpisode] = (),
         superseding_step: Callable[[], int | None] | None = None,
     ) -> None:
         """Run the epoch ``EvalSource.trigger`` queued for ``step`` in the fired envs and
         finalize each env's batch as it completes. ``restored`` episodes of this epoch
-        landed before a resume and rejoin it first; when ``superseding_step`` returns a
-        newer checkpoint, the unfinished episodes of this epoch are cancelled so the
+        rejoin in plan order alongside new arrivals. When ``superseding_step`` returns
+        a newer checkpoint, the unfinished episodes of this epoch are cancelled so the
         caller can move on to it."""
         for env_name in fired:
             await monitors.log_eval_plan(env_name, step, self.eval_sink.batch_size_for(env_name))
@@ -218,14 +269,8 @@ class EvalRunner:
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
-        if isinstance(restored, list):
-            # Pop as we land so the caller's list does not pin full WireEpisodes across the epoch wait.
-            restored.reverse()
-            while restored:
-                await self.land(restored_head(restored.pop()), pending)
-        else:
-            for episode in restored:
-                await self.land(restored_head(episode), pending)
+        pages = self._restore_batches(restored if isinstance(restored, list) else list(restored)) if restored else None
+        arrivals = 0
         del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
@@ -243,6 +288,26 @@ class EvalRunner:
                     self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
                 )
 
+            # Bound both sides during partial replay. The same consumer handles
+            # fresh results, failures and cancellations without waiting on an empty queue.
+            if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
+                page = await asyncio.to_thread(next, pages, None)
+                if page is None:
+                    pages = None
+                else:
+                    # Write the page once, then account for each episode in order.
+                    await log_arrival(page, "eval", step)
+                    page.reverse()
+                    while page:
+                        if (eval_batch := self.eval_sink.add(page.pop())) is not None:
+                            await self.finalize_eval_batch(eval_batch)
+                            pending.discard(eval_batch.env_name)
+                    arrivals = min(32, self.dispatcher.out_q.qsize())
+                    if not arrivals or not pending:
+                        continue
+            if pages is not None:
+                arrivals -= 1
+
             try:
                 if superseding_step is not None:
                     item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=POLL_INTERVAL_S)
@@ -253,18 +318,13 @@ class EvalRunner:
                     cancellation_task.result()
                 continue
 
-            if isinstance(item, GroupCancellation):
-                eval_batch = self.eval_sink.cancel(item)
-            elif isinstance(item, DispatchFailure):
-                eval_batch = self.eval_sink.fail(item)
-            else:
-                if self.heart is not None:
-                    self.heart.beat()
-                await self.land(item, pending)
-                continue
-            if eval_batch is not None:
-                await self.finalize_eval_batch(eval_batch)
-                pending.discard(eval_batch.env_name)
+            batch = drain_ready(item, self.dispatcher.out_q)
+            if self.heart is not None:
+                for result in batch:
+                    if isinstance(result, EpisodeHead):
+                        self.heart.beat()
+            await self.land_ready(batch, step, pending)
+            del batch, item
 
         if cancellation_task is not None:
             cancelled = await cancellation_task
@@ -273,14 +333,21 @@ class EvalRunner:
             )
 
     async def land(self, episode: EpisodeHead, pending: set[str]) -> None:
-        """One episode of the epoch, arrived or restored: through the monitors and into
-        its env's batch, which is finalized once the epoch is complete."""
-        step = eval_work(episode).step
-        await log_arrival(episode, "eval", step)
-        eval_batch = self.eval_sink.add(episode)
-        if eval_batch is not None:
-            await self.finalize_eval_batch(eval_batch)
-            pending.discard(eval_batch.env_name)
+        await self.land_ready([episode], eval_work(episode).step, pending)
+
+    async def land_ready(self, items: list[DispatchResult], step: int, pending: set[str]) -> None:
+        """Log the ready records together, then account for each result in queue order."""
+        await log_arrival([item for item in items if isinstance(item, EpisodeHead)], "eval", step)
+        for item in items:
+            if isinstance(item, GroupCancellation):
+                eval_batch = self.eval_sink.cancel(item)
+            elif isinstance(item, DispatchFailure):
+                eval_batch = self.eval_sink.fail(item)
+            else:
+                eval_batch = self.eval_sink.add(item)
+            if eval_batch is not None:
+                await self.finalize_eval_batch(eval_batch)
+                pending.discard(eval_batch.env_name)
 
     async def finalize_eval_batch(self, batch: EvalBatch) -> None:
         """Persist + log one completed eval epoch through the monitors, mirroring the
@@ -336,11 +403,12 @@ class EvalRunner:
         parts = []
         for env_name, _step, arrived, expected in sorted(self.eval_sink.batch_progress()):
             parts.append(f"{env_name} {arrived}/{expected} ({arrived / expected:.1%})" if expected else env_name)
-        progress_part = " | ".join(parts) if parts else "Idle"
+        # The sink only opens a batch when its first result arrives.
+        progress_part = " | ".join(parts) if parts else ("Idle" if self.dispatcher.is_idle else "Awaiting results")
 
-        stages = live.stage_counts(list(self.dispatcher.inflight.values()))
+        stages = live.stage_counts(self.dispatcher.inflight.values())
         body = (
-            f"{progress_part}; {self.dispatcher.inflight_eval_count} inflight episodes "
+            f"{progress_part}; {disp_gauges['dispatcher/inflight/eval']:.0f} inflight episodes "
             f"(cap {self.dispatcher.max_inflight}, queued share {self.concurrency.queued_share:.2f})"
             + (f" - {stages}" if stages else "")
         )
@@ -350,7 +418,8 @@ class EvalRunner:
     async def drain(self) -> None:
         """Stop the background loggers so nothing logs after the monitors finalize."""
         await self.periodic_logger.stop()
-        await self.inference_metrics.stop()
+        if self.inference_metrics is not None:
+            await self.inference_metrics.stop()
 
     async def stop(self) -> None:
         """Best-effort teardown; tolerates a partially completed ``setup()``."""
