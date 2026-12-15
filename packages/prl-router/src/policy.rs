@@ -3,9 +3,11 @@
 //! A session (the `x-session-id` header) is pinned to the worker that had the
 //! fewest pinned sessions when it first arrived, so every turn of a rollout
 //! reuses that worker's prefix cache. Ties go to the highest rendezvous hash of
-//! the session and the worker. A request without a session goes to the least
-//! loaded worker, ties round-robin, and pins nothing. A session is unpinned by
-//! `/finish_session` or after `ttl` without a request in flight.
+//! the session and the worker. A request without a session goes to the worker
+//! with the fewest requests in flight, ties round-robin, and pins nothing. A
+//! session is unpinned by `/finish_session` or after `ttl` without a request in
+//! flight. Finishing a session also finishes its sub-sessions (`<session>:<agent>`),
+//! which sub-agents of a recursive harness route by.
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,6 +38,8 @@ struct State {
     sessions: FxHashMap<Box<str>, Session>,
     /// Pinned sessions per worker: the load that placement balances.
     pinned: Vec<u32>,
+    /// Sessions whose id holds a `:`: when there are none, finishing a session needs no scan for sub-sessions.
+    nested: usize,
     cursor: usize,
     last_sweep: Instant,
 }
@@ -67,6 +71,7 @@ impl Pool {
             state: Mutex::new(State {
                 sessions: FxHashMap::default(),
                 pinned,
+                nested: 0,
                 cursor: 0,
                 last_sweep: Instant::now(),
             }),
@@ -83,15 +88,15 @@ impl Pool {
         }
         let worker = match session {
             None => {
-                let least = *state.pinned.iter().min().unwrap();
-                let tied = state.pinned.iter().filter(|&&n| n == least).count();
+                let load = |w: &Worker| w.inflight.load(Ordering::Relaxed);
+                let least = self.workers.iter().map(load).min().unwrap();
+                let tied = self.workers.iter().filter(|w| load(w) == least).count();
                 let pick = state.cursor % tied;
                 state.cursor = state.cursor.wrapping_add(1);
-                state
-                    .pinned
+                self.workers
                     .iter()
                     .enumerate()
-                    .filter(|(_, &n)| n == least)
+                    .filter(|(_, w)| load(w) == least)
                     .nth(pick)
                     .unwrap()
                     .0
@@ -108,6 +113,7 @@ impl Pool {
                         .max_by_key(|&w| rendezvous(id, w))
                         .unwrap();
                     state.pinned[worker] += 1;
+                    state.nested += usize::from(id.contains(':'));
                     state.sessions.insert(
                         id.into(),
                         Session {
@@ -133,8 +139,26 @@ impl Pool {
 
     pub fn finish(&self, session: &str) {
         let mut state = self.state.lock();
-        if let Some(entry) = state.sessions.remove(session) {
-            state.pinned[entry.worker as usize] -= 1;
+        let State {
+            sessions,
+            pinned,
+            nested,
+            ..
+        } = &mut *state;
+        if let Some(entry) = sessions.remove(session) {
+            pinned[entry.worker as usize] -= 1;
+        }
+        if *nested > 0 {
+            sessions.retain(|id, entry| {
+                let sub = id
+                    .strip_prefix(session)
+                    .is_some_and(|rest| rest.starts_with(':'));
+                if sub {
+                    pinned[entry.worker as usize] -= 1;
+                    *nested -= 1;
+                }
+                !sub
+            });
         }
     }
 
@@ -158,12 +182,16 @@ impl Pool {
 
     fn sweep(&self, state: &mut State, now: Instant) {
         let State {
-            sessions, pinned, ..
+            sessions,
+            pinned,
+            nested,
+            ..
         } = state;
-        sessions.retain(|_, entry| {
+        sessions.retain(|id, entry| {
             let keep = entry.inflight > 0 || now.duration_since(entry.last) < self.ttl;
             if !keep {
                 pinned[entry.worker as usize] -= 1;
+                *nested -= usize::from(id.contains(':'));
             }
             keep
         });
@@ -223,12 +251,34 @@ mod tests {
     }
 
     #[test]
-    fn stateless_requests_round_robin_over_least_loaded() {
+    fn stateless_requests_go_to_the_fewest_in_flight() {
         let pool = pool(3);
-        let pinned = pool.acquire(Some("s")).worker;
-        let picks: Vec<usize> = (0..4).map(|_| pool.acquire(None).worker).collect();
-        assert!(!picks.contains(&pinned));
-        assert_ne!(picks[0], picks[1]);
+        let busy = pool.acquire(Some("s"));
+        let a = pool.acquire(None);
+        let b = pool.acquire(None);
+        assert_eq!(
+            [busy.worker, a.worker, b.worker]
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
+        );
+        drop(a);
+        let c = pool.acquire(None);
+        assert!(c.worker != busy.worker && c.worker != b.worker);
+    }
+
+    #[test]
+    fn finishing_a_session_finishes_its_sub_sessions() {
+        let pool = pool(2);
+        for id in ["t", "t:a", "t:b", "tt", "u:a"] {
+            drop(pool.acquire(Some(id)));
+        }
+        pool.finish("t");
+        assert_eq!(pool.pinned().iter().sum::<u32>(), 2);
+        pool.finish("u");
+        assert_eq!(pool.pinned().iter().sum::<u32>(), 1);
+        assert_eq!(pool.state.lock().nested, 0);
     }
 
     #[test]

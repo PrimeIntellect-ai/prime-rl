@@ -48,10 +48,7 @@ impl Body for ReqBody {
 /// A response body. An upstream body holds the lease on its worker until the
 /// client has read it to the end or gone away.
 pub enum RespBody {
-    Upstream {
-        body: Incoming,
-        _lease: Option<Lease>,
-    },
+    Upstream { body: Incoming, _lease: Lease },
     Full(Full<Bytes>),
 }
 

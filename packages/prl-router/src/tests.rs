@@ -1,0 +1,250 @@
+//! The router over HTTP, in front of mock engines.
+
+use std::sync::Mutex;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use super::*;
+
+/// What a mock engine answers: a status, a JSON body and a delay.
+type Answer = (u16, Value, Duration);
+
+struct MockEngine {
+    url: String,
+    /// Path and JSON body of every request it got.
+    requests: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+async fn mock_engine(
+    answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
+) -> MockEngine {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (answer, log) = (Arc::new(answer), requests.clone());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (answer, log) = (answer.clone(), log.clone());
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let (answer, log) = (answer.clone(), log.clone());
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        let (status, reply, delay) = answer(&path, &body);
+                        log.lock().unwrap().push((path, body));
+                        tokio::time::sleep(delay).await;
+                        let mut response = Response::new(Full::new(Bytes::from(reply.to_string())));
+                        *response.status_mut() = StatusCode::from_u16(status).unwrap();
+                        response
+                            .headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    MockEngine { url, requests }
+}
+
+fn ok(body: Value) -> Answer {
+    (200, body, Duration::ZERO)
+}
+
+async fn start_router(args: &[&str]) -> String {
+    let args = Args::parse_from(std::iter::once("prl-router").chain(args.iter().copied()));
+    let router = Arc::new(Router::new(&args).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(serve(router, listener));
+    url
+}
+
+async fn call(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> (StatusCode, Value) {
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let mut request = Request::new(Full::new(Bytes::from(body.to_string())));
+    *request.method_mut() = method;
+    *request.uri_mut() = url.parse().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().insert(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    let response = client.request(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn statuses(results: &Value) -> Vec<(u64, u64)> {
+    results["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["index"].as_u64().unwrap(), r["status"].as_u64().unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn fanout_reports_each_engine_and_retries_only_the_failed_ones() {
+    let healthy = mock_engine(|_, _| ok(json!({"ok": true}))).await;
+    let failing = mock_engine(|_, _| (503, json!({"error": "busy"}), Duration::ZERO)).await;
+    let slow = mock_engine(|_, _| (200, json!({}), Duration::from_secs(5))).await;
+    let router = start_router(&["--worker-urls", &healthy.url, &failing.url, &slow.url]).await;
+    let timeout = [("x-prl-timeout-s", "0.3")];
+
+    let (status, results) = call(
+        Method::POST,
+        &format!("{router}/admin/update_weights"),
+        &timeout,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(statuses(&results), [(0, 200), (1, 503), (2, 504)]);
+    assert_eq!(results["results"][0]["body"], json!({"ok": true}));
+
+    let retry = [("x-prl-engines", "1,2"), ("x-prl-timeout-s", "0.3")];
+    let (_, results) = call(
+        Method::POST,
+        &format!("{router}/admin/update_weights"),
+        &retry,
+        json!({}),
+    )
+    .await;
+    assert_eq!(statuses(&results), [(1, 503), (2, 504)]);
+    assert_eq!(healthy.requests.lock().unwrap().len(), 1);
+    assert_eq!(failing.requests.lock().unwrap().len(), 2);
+
+    let (status, _) = call(
+        Method::POST,
+        &format!("{router}/admin/update_weights"),
+        &[("x-prl-engines", "3")],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+fn experts(start: usize, rows: &[[u8; 2]]) -> Value {
+    let data: Vec<u8> = rows.iter().flatten().copied().collect();
+    json!({"data": STANDARD.encode(data), "shape": [rows.len(), 1, 2], "dtype": "uint8", "start": start})
+}
+
+#[tokio::test]
+async fn pd_turn_joins_routed_experts_and_skips_prefill_for_prompt_logprobs() {
+    let prefill = mock_engine(|_, _| {
+        ok(json!({
+            "kv_transfer_params": {"remote_engine_id": "p", "remote_block_ids": [1]},
+            "choices": [{"routed_experts": experts(0, &[[1, 2], [3, 4]])}],
+        }))
+    })
+    .await;
+    let decode = mock_engine(|_, body| {
+        let start = body["sampling_params"]["routed_experts_prompt_start"].as_u64().unwrap_or(0);
+        ok(json!({
+            "choices": [{"token_ids": [7], "routed_experts": experts(start as usize, &[[5, 6]])}],
+            "prompt_logprobs": body["sampling_params"]["prompt_logprobs"].as_u64().map(|_| json!([null, {}])),
+        }))
+    })
+    .await;
+    let router =
+        start_router(&["--prefill-urls", &prefill.url, "--decode-urls", &decode.url]).await;
+    let generate = format!("{router}/inference/v1/generate");
+
+    let turn = json!({"model": "m", "token_ids": [1, 2], "sampling_params": {"max_tokens": 4}});
+    let (status, response) = call(Method::POST, &generate, &[("x-session-id", "s")], turn).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["choices"][0]["routed_experts"],
+        experts(0, &[[1, 2], [3, 4], [5, 6]])
+    );
+    let (_, prefill_body) = prefill.requests.lock().unwrap()[0].clone();
+    assert_eq!(prefill_body["sampling_params"]["max_tokens"], 1);
+    let (_, decode_body) = decode.requests.lock().unwrap()[0].clone();
+    assert_eq!(decode_body["kv_transfer_params"]["remote_engine_id"], "p");
+    assert_eq!(
+        decode_body["sampling_params"]["routed_experts_prompt_start"],
+        2
+    );
+
+    let scoring = json!({"model": "m", "token_ids": [1, 2], "sampling_params": {"max_tokens": 1, "prompt_logprobs": 1}});
+    let (status, response) = call(Method::POST, &generate, &[], scoring).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["prompt_logprobs"], json!([null, {}]));
+    assert_eq!(prefill.requests.lock().unwrap().len(), 1);
+    let (_, decode_body) = decode.requests.lock().unwrap()[1].clone();
+    assert!(decode_body.get("kv_transfer_params").is_none());
+}
+
+#[tokio::test]
+async fn sessions_stick_and_finish_with_their_sub_agents() {
+    let engines = [
+        mock_engine(|_, _| ok(json!({}))).await,
+        mock_engine(|_, _| ok(json!({}))).await,
+    ];
+    let router = start_router(&["--worker-urls", &engines[0].url, &engines[1].url]).await;
+    let chat = format!("{router}/v1/chat/completions");
+    for session in ["a", "a:sub", "a", "a:sub", "a"] {
+        call(Method::POST, &chat, &[("x-session-id", session)], json!({})).await;
+    }
+    let counts: Vec<usize> = engines
+        .iter()
+        .map(|e| e.requests.lock().unwrap().len())
+        .collect();
+    assert_eq!(
+        counts
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [2, 3].into()
+    );
+
+    let (status, _) = call(
+        Method::POST,
+        &format!("{router}/finish_session?session_id=a"),
+        &[],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, stats) = call(
+        Method::GET,
+        &format!("{router}/router/stats"),
+        &[],
+        Value::Null,
+    )
+    .await;
+    let pinned: u64 = stats["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["sessions"].as_u64().unwrap())
+        .sum();
+    assert_eq!(pinned, 0);
+}
+
+#[test]
+fn finds_query_params() {
+    let uri: Uri = "/finish_session?a=1&session_id=abc".parse().unwrap();
+    assert_eq!(query_param(&uri, "session_id"), Some("abc"));
+    assert_eq!(query_param(&uri, "missing"), None);
+}

@@ -41,6 +41,16 @@ const DP_RANK_HEADER: HeaderName = HeaderName::from_static("x-data-parallel-rank
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 /// `per-engine`: the body is a JSON array with one request body per engine, in `/engines` order.
 const FANOUT_HEADER: &str = "x-prl-fanout";
+/// Comma-separated `/engines` indices: fan out to these engines only (a retry of the ones that failed).
+const ENGINES_HEADER: &str = "x-prl-engines";
+/// Seconds each engine may take before its result is a 504; unset waits as long as the client does.
+const TIMEOUT_HEADER: &str = "x-prl-timeout-s";
+/// Sessions that may hold a live decode KV handle at once (bidirectional KV transfer).
+const MAX_HANDLES: usize = 100_000;
+/// Largest read buffer of a client or engine connection. hyper's default (~400 KiB) lets each of thousands of
+/// agent connections hold that much after one large prompt: 32 KiB cut the router's memory 2.5-4.5x and its p99
+/// latency under 2k concurrent streams, at the same throughput for 64-512 KiB request bodies.
+const MAX_BUF_SIZE: usize = 32 * 1024;
 const HOP_HEADERS: [&str; 8] = [
     "connection",
     "keep-alive",
@@ -84,9 +94,6 @@ struct Args {
     /// prefill. Must be shorter than decode's `decoder_kv_blocks_ttl`. Unset disables it.
     #[arg(long)]
     pd_bidirectional_ttl_secs: Option<u64>,
-    /// Bidirectional KV transfer: the most sessions with a live handle.
-    #[arg(long, default_value_t = 100_000)]
-    pd_bidirectional_max_sessions: usize,
 }
 
 /// One engine process, as admin requests address it.
@@ -190,9 +197,10 @@ impl Router {
         for (role, urls) in groups {
             for url in urls {
                 let base = url.trim_end_matches('/').to_string();
-                if !engines.iter().any(|e: &Engine| e.base == base) {
-                    engines.push(Engine { base, role });
+                if engines.iter().any(|e: &Engine| e.base == base) {
+                    return Err(format!("engine {base} is given twice"));
                 }
+                engines.push(Engine { base, role });
             }
             pools.push(Arc::new(Pool::new(role, urls, dp, ttl)));
         }
@@ -205,12 +213,7 @@ impl Router {
             handles: args
                 .pd_bidirectional_ttl_secs
                 .filter(|_| disaggregated)
-                .map(|ttl| {
-                    Arc::new(Handles::new(
-                        Duration::from_secs(ttl),
-                        args.pd_bidirectional_max_sessions,
-                    ))
-                }),
+                .map(|ttl| Arc::new(Handles::new(Duration::from_secs(ttl), MAX_HANDLES))),
             thread: 0,
             next_request_id: AtomicU64::new(0),
         })
@@ -253,7 +256,8 @@ impl Router {
                 _ => {
                     let pool = self.pools.last().unwrap();
                     let lease = pool.acquire(session_id(req.headers()));
-                    self.forward(req, lease).await
+                    let (parts, body) = req.into_parts();
+                    self.forward(parts, ReqBody::Stream(body), lease).await
                 }
             }
         };
@@ -280,10 +284,14 @@ impl Router {
         Ok(Request::from_parts(parts, body))
     }
 
-    /// Stream the request to the leased worker and its response back.
-    async fn forward(&self, req: Request<Incoming>, lease: Lease) -> Resp {
-        let (parts, body) = req.into_parts();
-        let upstream = match self.upstream_request(&lease, parts, ReqBody::Stream(body)) {
+    /// Send the request to the leased worker and stream its response back.
+    async fn forward(
+        &self,
+        parts: hyper::http::request::Parts,
+        body: ReqBody,
+        lease: Lease,
+    ) -> Resp {
+        let upstream = match self.upstream_request(&lease, parts, body) {
             Ok(request) => request,
             Err(response) => return response,
         };
@@ -295,7 +303,7 @@ impl Router {
                     parts,
                     RespBody::Upstream {
                         body,
-                        _lease: Some(lease),
+                        _lease: lease,
                     },
                 )
             }
@@ -331,6 +339,13 @@ impl Router {
                 )
             }
         };
+        let session = session_id(&parts.headers).map(str::to_owned);
+        if pd::wants_prompt_logprobs(&fields) {
+            let lease = self.pools[1].acquire(session.as_deref());
+            return self
+                .forward(parts, ReqBody::Full(Full::new(body.clone())), lease)
+                .await;
+        }
         let path = parts.uri.path().to_owned();
         let streaming = fields.get("stream").is_some_and(|v| v.get() == "true");
         parts.headers.remove(CONTENT_LENGTH);
@@ -343,7 +358,6 @@ impl Router {
             REQUEST_ID_HEADER,
             HeaderValue::from_str(&request_id).unwrap(),
         );
-        let session = session_id(&parts.headers).map(str::to_owned);
         let turn = self.bidirectional_turn(&path, session.as_deref(), &fields);
         let mut decode_handle = turn.as_ref().and_then(|turn| {
             let handles = self.handles.as_ref()?;
@@ -374,38 +388,18 @@ impl Router {
             };
             let prefill = match self.client.request(prefill).await {
                 Ok(response) => response,
-                Err(e) if attempt < self.pd_turn_retries => {
-                    eprintln!(
-                        "prefill {} failed, retrying the turn: {e}",
-                        prefill_lease.worker().base
-                    );
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_GATEWAY,
-                        format!("prefill {}: {e}", prefill_lease.worker().base),
-                    )
-                }
+                Err(e) => match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             let (prefill_parts, prefill_response) = prefill.into_parts();
             let prefill_response = match prefill_response.collect().await {
                 Ok(body) => body.to_bytes(),
-                Err(e) if attempt < self.pd_turn_retries => {
-                    eprintln!(
-                        "prefill {} failed, retrying the turn: {e}",
-                        prefill_lease.worker().base
-                    );
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_GATEWAY,
-                        format!("prefill {}: {e}", prefill_lease.worker().base),
-                    )
-                }
+                Err(e) => match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             drop(prefill_lease);
             if !prefill_parts.status.is_success() {
@@ -461,33 +455,23 @@ impl Router {
             };
             let response = match self.client.request(decode).await {
                 Ok(response) => response,
-                Err(e) if attempt < self.pd_turn_retries => {
-                    eprintln!(
-                        "decode {} failed, retrying the turn: {e}",
-                        decode_lease.worker().base
-                    );
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_GATEWAY,
-                        format!("decode {}: {e}", decode_lease.worker().base),
-                    )
-                }
+                Err(e) => match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             let (mut response_parts, body) = response.into_parts();
             strip_hop_headers(&mut response_parts.headers);
             let capture = turn.as_ref().filter(|_| !streaming);
             if streaming
                 || !response_parts.status.is_success()
-                || !(prefill.needs_merge() || capture.is_some())
+                || !(prefill.routed_experts().is_some() || capture.is_some())
             {
                 return Response::from_parts(
                     response_parts,
                     RespBody::Upstream {
                         body,
-                        _lease: Some(decode_lease),
+                        _lease: decode_lease,
                     },
                 );
             }
@@ -527,6 +511,27 @@ impl Router {
                 response_parts,
                 RespBody::full(serde_json::to_vec(&decoded).unwrap()),
             );
+        }
+    }
+
+    /// After a connection error: `None` to rerun the turn, or the 502 to answer once the retries are used up.
+    fn retry_turn(
+        &self,
+        attempt: &mut u32,
+        stage: &str,
+        lease: &Lease,
+        error: impl std::fmt::Display,
+    ) -> Option<Resp> {
+        let base = &lease.worker().base;
+        if *attempt < self.pd_turn_retries {
+            eprintln!("{stage} {base} failed, retrying the turn: {error}");
+            *attempt += 1;
+            None
+        } else {
+            Some(text(
+                StatusCode::BAD_GATEWAY,
+                format!("{stage} {base}: {error}"),
+            ))
         }
     }
 
@@ -600,11 +605,12 @@ impl Router {
         }
     }
 
-    /// Send the request to every engine process and answer
-    /// `{"results": [{"url", "role", "status", "elapsed_s", "body"}]}` in `/engines`
-    /// order. The status is 200 when every engine succeeded, else the first
-    /// failure's (502 for an unreachable engine). `/pause` pauses prefill engines
-    /// before the others: a paused decode engine never pulls the KV that a
+    /// Send the request to every engine process, or to the `x-prl-engines` subset, and answer
+    /// `{"results": [{"index", "url", "role", "status", "elapsed_s", "body"}]}` in `/engines`
+    /// order. The status is 200 when every engine succeeded, else the first failure's (502
+    /// for an unreachable engine, 504 for one slower than `x-prl-timeout-s`); the results
+    /// come with it, so a client can retry only the engines that failed. `/pause` pauses
+    /// prefill engines before the others: a paused decode engine never pulls the KV that a
     /// prefill engine's pause waits on.
     async fn fanout(&self, req: Request<Incoming>, target: &str) -> Resp {
         let (mut parts, body) = req.into_parts();
@@ -617,11 +623,42 @@ impl Router {
                 )
             }
         };
-        let per_engine = parts
-            .headers
-            .get(FANOUT_HEADER)
-            .is_some_and(|v| v == "per-engine");
-        let bodies: Vec<Bytes> = if per_engine {
+        let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        let selected: Vec<usize> = match header(ENGINES_HEADER) {
+            None => (0..self.engines.len()).collect(),
+            Some(list) => match list
+                .split(',')
+                .map(|i| {
+                    i.trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&i| i < self.engines.len())
+                })
+                .collect::<Option<Vec<usize>>>()
+            {
+                Some(indices) => indices,
+                None => {
+                    return text(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "{ENGINES_HEADER} must list engine indices below {}",
+                            self.engines.len()
+                        ),
+                    )
+                }
+            },
+        };
+        let timeout = match header(TIMEOUT_HEADER).map(str::parse::<f64>) {
+            None => None,
+            Some(Ok(seconds)) if seconds > 0.0 => Some(Duration::from_secs_f64(seconds)),
+            Some(_) => {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    format!("{TIMEOUT_HEADER} must be a positive number of seconds"),
+                )
+            }
+        };
+        let bodies: Vec<Bytes> = if header(FANOUT_HEADER) == Some("per-engine") {
             match serde_json::from_slice::<Vec<&RawValue>>(&body) {
                 Ok(items) if items.len() == self.engines.len() => items
                     .iter()
@@ -646,60 +683,71 @@ impl Router {
             vec![body; self.engines.len()]
         };
         strip_hop_headers(&mut parts.headers);
-        parts.headers.remove(CONTENT_LENGTH);
-        parts.headers.remove(FANOUT_HEADER);
+        for name in [
+            CONTENT_LENGTH.as_str(),
+            FANOUT_HEADER,
+            ENGINES_HEADER,
+            TIMEOUT_HEADER,
+        ] {
+            parts.headers.remove(name);
+        }
+        let is_prefill = |i: &usize| self.engines[*i].role == "prefill";
         let phases: Vec<Vec<usize>> =
             if target.split('?').next() == Some("/pause") && self.disaggregated {
-                let prefill = (0..self.engines.len())
-                    .filter(|&i| self.engines[i].role == "prefill")
-                    .collect();
-                let rest = (0..self.engines.len())
-                    .filter(|&i| self.engines[i].role != "prefill")
-                    .collect();
+                let (prefill, rest) = selected.into_iter().partition(|i| is_prefill(i));
                 vec![prefill, rest]
             } else {
-                vec![(0..self.engines.len()).collect()]
+                vec![selected]
             };
 
-        let uris: Vec<Uri> = match self
-            .engines
-            .iter()
-            .map(|engine| upstream_uri(&engine.base, target))
-            .collect()
-        {
-            Ok(uris) => uris,
-            Err(response) => return response,
-        };
         let mut results: Vec<Option<(StatusCode, f64, Bytes, bool)>> =
             vec![None; self.engines.len()];
         let mut failure = None;
         for phase in phases {
-            let calls = phase.iter().map(|&i| {
+            let mut calls = Vec::with_capacity(phase.len());
+            for &i in &phase {
+                let uri = match upstream_uri(&self.engines[i].base, target) {
+                    Ok(uri) => uri,
+                    Err(response) => return response,
+                };
                 let mut request = Request::new(ReqBody::Full(Full::new(bodies[i].clone())));
                 *request.method_mut() = parts.method.clone();
-                *request.uri_mut() = uris[i].clone();
+                *request.uri_mut() = uri;
                 *request.headers_mut() = parts.headers.clone();
-                async move {
+                calls.push(async move {
                     let start = Instant::now();
-                    let outcome = match self.client.request(request).await {
-                        Ok(response) => {
-                            let status = response.status();
-                            let is_json = response
-                                .headers()
-                                .get(CONTENT_TYPE)
-                                .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
-                            match response.into_body().collect().await {
-                                Ok(body) => (status, body.to_bytes(), is_json),
-                                Err(e) => {
-                                    (StatusCode::BAD_GATEWAY, Bytes::from(e.to_string()), false)
-                                }
-                            }
-                        }
-                        Err(e) => (StatusCode::BAD_GATEWAY, Bytes::from(e.to_string()), false),
+                    let call = async {
+                        let response = self
+                            .client
+                            .request(request)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let status = response.status();
+                        let is_json = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+                        let body = response
+                            .into_body()
+                            .collect()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>((status, body.to_bytes(), is_json))
                     };
+                    let outcome = match timeout {
+                        Some(limit) => match tokio::time::timeout(limit, call).await {
+                            Ok(result) => result.map_err(|e| (StatusCode::BAD_GATEWAY, e)),
+                            Err(_) => Err((
+                                StatusCode::GATEWAY_TIMEOUT,
+                                format!("no answer within {}s", limit.as_secs_f64()),
+                            )),
+                        },
+                        None => call.await.map_err(|e| (StatusCode::BAD_GATEWAY, e)),
+                    }
+                    .unwrap_or_else(|(status, e)| (status, Bytes::from(e), false));
                     (i, outcome, start.elapsed().as_secs_f64())
-                }
-            });
+                });
+            }
             for (i, (status, body, is_json), elapsed) in join_all(calls).await {
                 if !status.is_success() && failure.is_none() {
                     failure = Some(status);
@@ -714,7 +762,7 @@ impl Router {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(b"{\"results\":[");
         let mut first = true;
-        for (engine, result) in self.engines.iter().zip(&results) {
+        for (index, (engine, result)) in self.engines.iter().zip(&results).enumerate() {
             let Some((status, elapsed, body, is_json)) = result else {
                 continue;
             };
@@ -731,7 +779,7 @@ impl Router {
             };
             out.extend_from_slice(
                 format!(
-                    "{{\"url\":{},\"role\":\"{}\",\"status\":{},\"elapsed_s\":{elapsed},\"body\":{body_json}}}",
+                    "{{\"index\":{index},\"url\":{},\"role\":\"{}\",\"status\":{},\"elapsed_s\":{elapsed},\"body\":{body_json}}}",
                     serde_json::to_string(&engine.base).unwrap(),
                     engine.role,
                     status.as_u16(),
@@ -832,7 +880,10 @@ fn upstream_client() -> Client<HttpConnector, ReqBody> {
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
     Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(90))
+        .http1_max_buf_size(MAX_BUF_SIZE)
+        // Below vLLM's 5 s keep-alive: an engine that closes an idle connection as the router reuses it fails the
+        // request with no retry.
+        .pool_idle_timeout(Duration::from_secs(3))
         .pool_max_idle_per_host(usize::MAX)
         .pool_timer(TokioTimer::new())
         .build(connector)
@@ -943,6 +994,7 @@ async fn serve(router: Arc<Router>, listener: TcpListener) {
         tokio::spawn(async move {
             let service = service_fn(move |req| Arc::clone(&router).handle(req));
             let _ = http1::Builder::new()
+                .max_buf_size(MAX_BUF_SIZE)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
@@ -950,13 +1002,4 @@ async fn serve(router: Arc<Router>, listener: TcpListener) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_query_params() {
-        let uri: Uri = "/finish_session?a=1&session_id=abc".parse().unwrap();
-        assert_eq!(query_param(&uri, "session_id"), Some("abc"));
-        assert_eq!(query_param(&uri, "missing"), None);
-    }
-}
+mod tests;

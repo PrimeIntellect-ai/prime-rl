@@ -1,8 +1,8 @@
 //! Request rewrites of a disaggregated (NIXL) turn: prefill computes the prompt's
 //! KV and one token, decode pulls that KV and generates. Only the top level of
 //! the request is parsed; every other value (e.g. `token_ids`) is copied as raw
-//! JSON. Prefill also returns what decode does not compute (`prompt_logprobs`,
-//! the prompt's routed experts), and [`merge_response`] adds it to decode's response.
+//! JSON. Prefill also returns the prompt's routed experts, which decode does not
+//! compute, and [`merge_response`] adds them to decode's response.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +20,25 @@ pub type Fields<'a> = BTreeMap<String, &'a RawValue>;
 
 pub fn parse(body: &[u8]) -> serde_json::Result<Fields<'_>> {
     serde_json::from_slice(body)
+}
+
+fn is_set(value: Option<&RawValue>) -> bool {
+    value.is_some_and(|v| v.get() != "null")
+}
+
+/// Whether the request asks for prompt logprobs, at the top level or in `sampling_params`. vLLM computes them
+/// only by running the prompt itself (it ignores transferred KV for such a request), so P/D gains nothing.
+pub fn wants_prompt_logprobs(fields: &Fields) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Sampling<'a> {
+        #[serde(borrow, default)]
+        prompt_logprobs: Option<&'a RawValue>,
+    }
+    is_set(fields.get("prompt_logprobs").copied())
+        || fields
+            .get("sampling_params")
+            .and_then(|v| serde_json::from_str::<Sampling>(v.get()).ok())
+            .is_some_and(|sampling| is_set(sampling.prompt_logprobs))
 }
 
 fn raw(value: &Value) -> Box<RawValue> {
@@ -119,8 +138,6 @@ pub struct PrefillResponse<'a> {
     #[serde(borrow, default)]
     pub kv_transfer_params: Option<&'a RawValue>,
     #[serde(borrow, default)]
-    pub prompt_logprobs: Option<&'a RawValue>,
-    #[serde(borrow, default)]
     choices: Vec<PrefillChoice<'a>>,
 }
 
@@ -132,12 +149,10 @@ struct PrefillChoice<'a> {
 
 impl PrefillResponse<'_> {
     pub fn routed_experts(&self) -> Option<&RawValue> {
-        self.choices.first()?.routed_experts
-    }
-
-    /// Whether decode's response needs prefill's parts added.
-    pub fn needs_merge(&self) -> bool {
-        self.prompt_logprobs.is_some() || self.routed_experts().is_some()
+        self.choices
+            .first()?
+            .routed_experts
+            .filter(|v| v.get() != "null")
     }
 }
 
@@ -217,27 +232,29 @@ impl RoutedExperts {
     }
 }
 
-/// Where decode's routed experts should start: the end of prefill's rows.
+/// Where decode's routed experts should start: the end of prefill's rows. Reads only their start and shape.
 pub fn routed_experts_end(prefill: &PrefillResponse) -> Result<Option<usize>, String> {
+    #[derive(serde::Deserialize)]
+    struct Span {
+        start: usize,
+        shape: Vec<usize>,
+    }
     let Some(raw) = prefill.routed_experts() else {
         return Ok(None);
     };
-    let value: Value = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
-    Ok(Some(
-        RoutedExperts::parse(&value, "prefill routed_experts")?.end(),
-    ))
+    let span: Span =
+        serde_json::from_str(raw.get()).map_err(|e| format!("prefill routed_experts: {e}"))?;
+    match span.shape.first() {
+        Some(rows) if span.shape.len() == 3 => Ok(Some(span.start + rows)),
+        _ => Err(format!(
+            "prefill routed_experts shape must have 3 dims, not {:?}",
+            span.shape
+        )),
+    }
 }
 
-/// Add prefill's parts to decode's response: `prompt_logprobs` (decode loads the
-/// prompt's KV and does not score it), and prefill's routed-experts rows before
-/// each choice's own.
+/// Put prefill's routed-experts rows before each decode choice's own.
 pub fn merge_response(prefill: &PrefillResponse, decode: &mut Value) -> Result<(), String> {
-    if let Some(logprobs) = prefill.prompt_logprobs {
-        if decode.get("prompt_logprobs").is_none_or(Value::is_null) {
-            decode["prompt_logprobs"] =
-                serde_json::from_str(logprobs.get()).map_err(|e| e.to_string())?;
-        }
-    }
     let Some(raw) = prefill.routed_experts() else {
         return Ok(());
     };
@@ -331,9 +348,19 @@ mod tests {
     }
 
     #[test]
-    fn merge_joins_routed_experts_and_copies_prompt_logprobs() {
+    fn prompt_logprobs_are_found_at_either_level() {
+        let wants = |body: &[u8]| wants_prompt_logprobs(&parse(body).unwrap());
+        assert!(wants(br#"{"sampling_params":{"prompt_logprobs":1}}"#));
+        assert!(wants(br#"{"prompt_logprobs":0}"#));
+        assert!(!wants(
+            br#"{"sampling_params":{"prompt_logprobs":null},"prompt_logprobs":null}"#
+        ));
+        assert!(!wants(br#"{"sampling_params":{"max_tokens":4}}"#));
+    }
+
+    #[test]
+    fn merge_joins_routed_experts() {
         let prefill_json = json!({
-            "prompt_logprobs": [null, {"5": {"logprob": -1.0}}],
             "choices": [{"routed_experts": experts(0, &[[1, 2], [3, 4]])}],
         })
         .to_string();
@@ -342,7 +369,6 @@ mod tests {
         let mut decode =
             json!({"choices": [{"routed_experts": experts(1, &[[9, 9], [5, 6], [7, 8]])}]});
         merge_response(&prefill, &mut decode).unwrap();
-        assert_eq!(decode["prompt_logprobs"][1]["5"]["logprob"], -1.0);
         assert_eq!(
             decode["choices"][0]["routed_experts"],
             experts(0, &[[1, 2], [3, 4], [5, 6], [7, 8]])
