@@ -162,19 +162,27 @@ def main():
     pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
     wiring = Wiring.local(config.placement())
     processes: list[Popen] = []
-    for name in env_names:
-        logger.info(f"Starting {name} env worker pool")
-        env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
-        env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)
-        with open(env_worker_pool_log, "w") as log_file_handle:
-            processes.append(
-                Popen(
-                    env_worker_pool_command(config_dir, "eval", name),
-                    env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
-                    stdout=log_file_handle,
-                    stderr=log_file_handle,
+
+    def start_pools(needed: set[str] | None = None) -> None:
+        for name in env_names:
+            if needed is not None and name not in needed:
+                continue
+            logger.info(f"Starting {name} env worker pool")
+            env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
+            env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(env_worker_pool_log, "w") as log_file_handle:
+                processes.append(
+                    Popen(
+                        env_worker_pool_command(config_dir, "eval", name),
+                        env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
+                        stdout=log_file_handle,
+                        stderr=log_file_handle,
+                    )
                 )
-            )
+
+    defer = config.resume is not None
+    if not defer:
+        start_pools()
 
     logger.info(f"Configs:\n{format_config_message(config_dir, 'eval', components)}")
     logger.info(format_log_message(log_dir, eval=True, env_names={"eval": env_names}))
@@ -196,7 +204,7 @@ def main():
     banner = threading.Thread(target=log_run_links, args=(dashboard_url, links), daemon=True)
     banner.start()
     try:
-        asyncio.run(run_eval(config))
+        asyncio.run(run_eval(config, start_pools=start_pools if defer else None))
     finally:
         eval_done.set()
         banner.join()
