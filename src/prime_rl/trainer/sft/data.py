@@ -1,6 +1,5 @@
 import itertools
 import json
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
@@ -217,7 +216,8 @@ class HFSource:
         if max_examples is not None:
             self.size = min(self.size, max_examples)
             self.dataset = self.dataset.take(max_examples)
-        self.order, self.order_pass = self.dataset, None
+        self.order: np.ndarray | range = range(self.size)
+        self.order_pass: tuple[int, int, int] | None = None
 
     def _process(self, example: dict) -> dict | None:
         def resolve_messages(example: dict) -> list[dict]:
@@ -350,13 +350,24 @@ class HFSource:
             "mm_token_type_ids": np.array(mm_token_type_ids, dtype=np.int64) if mm_token_type_ids is not None else None,
         }
 
-    def sample(self, k: int) -> Sample | None:
+    def sample(self, k: int, *, stride: int | None = None) -> Sample | None:
         """The ``k``-th sample, or None if the row has no trainable tokens within ``seq_len``."""
         pass_, index = divmod(k, self.size)
-        if pass_ != self.order_pass:
-            self.order = self.dataset.shuffle(seed=self.seed + pass_) if self.shuffle else self.dataset
-            self.order_pass = pass_
-        example = cast(dict, self.order[index])
+        step = stride or 1
+        position, offset = divmod(index, step)
+        key = pass_, offset, step
+        if key != self.order_pass:
+            # Use the same seeded permutation as Dataset.shuffle. Keep only the
+            # rows this worker draws, without materializing a Python list of all indices.
+            if self.shuffle:
+                dtype = np.uint32 if self.size <= 2**32 else np.uint64
+                self.order = np.random.default_rng(self.seed + pass_).permutation(self.size)[offset::step].astype(dtype)
+            else:
+                self.order = range(offset, self.size, step)
+            self.order_pass = key
+        row = int(self.order[position])
+        example = cast(dict, self.dataset[row])
+        example.setdefault("__index", row)
         sample = self._process(example)
         if sample is not None:
             self.logger.debug(
@@ -524,20 +535,37 @@ class SFTDataset(StatefulIterableDataset):
 
     def __iter__(self):
         self._setup_world_info()
-        while self.max_epochs is None or self.step < self.max_epochs * self.num_rows:
-            index = self.next_source()
-            source, k = self.sources[index], self.draws[index]
-            self.draws[index] += 1
-            self.step += 1
+        single = len(self.sources) == 1
+        limit = None if self.max_epochs is None else self.max_epochs * self.num_rows
+        while limit is None or self.step < limit:
+            if single:
+                # Skip straight to this worker's next draw. Checkpoints include
+                # all earlier draws, including those owned by other workers.
+                take = (self.data_rank - self.step) % self.data_world_size + 1
+                if limit is not None:
+                    take = min(take, limit - self.step)
+                self.draws[0] += take
+                self.step += take
+                index = 0
+            else:
+                index = self.next_source()
+                self.draws[index] += 1
+                self.step += 1
             if self.num_rows:
-                rows_drawn = sum(draws for source, draws in zip(self.sources, self.draws) if source.size is not None)
+                rows_drawn = (
+                    self.draws[0]
+                    if single
+                    else sum(draws for item, draws in zip(self.sources, self.draws) if item.size is not None)
+                )
                 self.epoch = max(rows_drawn - 1, 0) // self.num_rows
-
-            # Skip draws that don't belong to this data rank
             if (self.step - 1) % self.data_world_size != self.data_rank:
                 continue
-
-            sample = source.sample(k)
+            source = self.sources[index]
+            k = self.draws[index] - 1
+            if single and isinstance(source, HFSource):
+                sample = source.sample(k, stride=self.data_world_size)
+            else:
+                sample = source.sample(k)
             if sample is None:
                 continue
             self.num_samples[source.name] += 1
@@ -553,9 +581,7 @@ def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
         dataset = cast(
             Dataset, load_dataset(source.dataset, source.subset, split=source.split, revision=source.revision)
         )
-        datasets[source.name] = dataset.add_column(
-            "__index", list(range(len(dataset))), new_fingerprint=str(uuid.uuid4())
-        )
+        datasets[source.name] = dataset
     return datasets
 
 

@@ -23,9 +23,10 @@ from prime_rl.transports.batch import (
 )
 from prime_rl.transports.batch.types import MICRO_BATCH_DTYPES, SamplerSupport, StepBatch
 from prime_rl.transports.payload import (
+    PAYLOAD_WORKERS,
     delete_payloads,
+    map_micro_batches,
     mark_trained,
-    materialize_micro_batches,
     require_rollout_store,
 )
 from prime_rl.utils.logger import format_time, get_logger
@@ -245,7 +246,7 @@ class PreparedStep:
     step: int
     digest: int
     """The digest of the step's plans for every data rank (`plan_digest`)."""
-    micro_batches: list[MicroBatch]
+    micro_batches: list[TensorMicroBatch]
     failed: list[int]
     unbuildable: list[int]
     urls: list[str]
@@ -337,7 +338,7 @@ class DataLoader:
         dp_rank = self.world.rank // non_dp_world_size
         self.dp_rank = dp_rank
         self.dp_world_size = dp_world_size
-        self.payload_pool = ThreadPoolExecutor(32, thread_name_prefix="payload")
+        self.payload_pool = ThreadPoolExecutor(PAYLOAD_WORKERS, thread_name_prefix="payload")
         self.failed_micro_batches: list[int] = []
         """Micro batches of the last batch with a sample this rank could not fetch."""
         self.unbuildable_micro_batches: list[int] = []
@@ -372,7 +373,7 @@ class DataLoader:
             f"Step {prepared.step}'s micro batches were {'ready' if prepared.ahead else 'built after'} "
             "when the trainer took it"
         )
-        return [self._micro_batch_to_tensor(micro_batch) for micro_batch in prepared.micro_batches]
+        return prepared.micro_batches
 
     def _prepare(self, batch: StepBatch, step: int, ahead: bool) -> PreparedStep:
         """Plan the step for every data rank and build this rank's micro batches. Runs on the
@@ -393,9 +394,9 @@ class DataLoader:
             f"in {format_time(time.perf_counter() - start)}"
         )
         start = time.perf_counter()
-        materialized = materialize_micro_batches(plans, self.payload_pool)
+        materialized = map_micro_batches(plans, self.payload_pool, self._micro_batch_to_tensor)
         get_logger().debug(
-            f"Fetched the samples of {len(materialized.micro_batches)} micro batches of step {step} "
+            f"Prepared {len(materialized.micro_batches)} micro batches of step {step} "
             f"in {format_time(time.perf_counter() - start)}"
         )
         return PreparedStep(
@@ -448,12 +449,12 @@ class DataLoader:
         support = _decode_support(micro_batch.sampler_support)
 
         def stream(name: str, dtype: type[np.generic]) -> Tensor | None:
-            """A per-token stream as a [1, seq] tensor: one numpy copy out of the received frame
-            (which stays read-only) that also widens it to the trainer's dtype."""
+            """Share writable packed streams with torch. Copy only to widen or detach a read-only frame."""
             values = getattr(micro_batch, name)
             if values is None:
                 return None
-            return torch.from_numpy(np.frombuffer(values, MICRO_BATCH_DTYPES[name]).astype(dtype)).unsqueeze(0)
+            array = np.frombuffer(values, MICRO_BATCH_DTYPES[name])
+            return torch.from_numpy(array.astype(dtype, copy=not array.flags.writeable)).unsqueeze(0)
 
         return TensorMicroBatch(
             input_ids=stream("input_ids", np.int64),

@@ -8,13 +8,12 @@ rollouts still owed run (``prime_rl.eval.resume``)."""
 
 from __future__ import annotations
 
-import verifiers.v1 as vf
-
 from prime_rl import monitors
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.eval import resume
 from prime_rl.eval.runner import EvalRunner
+from prime_rl.orchestrator.envs import PoolLauncher
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.utils import clean_exit
 
@@ -24,9 +23,9 @@ class Eval:
         self.config = config
         self.runner = EvalRunner(config, run_dir=config.run_dir)
 
-    async def run(self) -> None:
+    async def run(self, *, start_pools: PoolLauncher | None = None) -> None:
         config = self.config
-        landed: list[vf.WireEpisode] = []
+        landed: list[resume.ArchivedEpisode] = []
         if config.resume:
             # read and set aside before the monitors start: the resumed attempt writes a fresh stream
             landed = resume.take_landed(config.run_dir, config)
@@ -51,16 +50,22 @@ class Eval:
                 f"{sum(request.rollouts or 0 for request in self.runner.eval_source.queue)} rollouts owed"
             )
 
+        if self.runner.defer_workers:
+            needed = self.runner.eval_source.queued_sources()
+            if start_pools is not None:
+                start_pools(needed)
+            await self.runner.connect_for_resume(needed)
+
         await self.runner.start()
         await self.runner.run_epoch(fired, 0, restored=restored)
         await self.runner.drain()
 
 
 @clean_exit
-async def run_eval(config: EvalConfig) -> None:
+async def run_eval(config: EvalConfig, *, start_pools: PoolLauncher | None = None) -> None:
     evaluation = Eval(config)
     try:
-        await evaluation.run()
+        await evaluation.run(start_pools=start_pools)
         # Finalize only on a clean exit — a crashed run must not mark itself completed.
         await monitors.finalize()
     finally:
