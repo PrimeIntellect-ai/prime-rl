@@ -231,6 +231,41 @@ def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path)
     assert "pd-sidecar --" not in script
 
 
+def slurm_script(entrypoint: str, output_dir: Path) -> str:
+    if entrypoint == "inference":
+        config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 2}, slurm={}, output_dir=output_dir)
+        return write_slurm_script(config).read_text()
+    from prime_rl.configs.entrypoints.rl import RLConfig
+    from prime_rl.entrypoints.rl import write_slurm_script as write_rl_slurm_script
+
+    config = RLConfig.model_validate(
+        {
+            "trainer": {},
+            "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
+            "inference": {},
+            "slurm": {},
+            "output_dir": output_dir,
+        }
+    )
+    return write_rl_slurm_script(config)[0].read_text()
+
+
+@pytest.mark.parametrize("entrypoint", ["inference", "rl"])
+def test_slurm_scripts_pin_their_attempt_and_run_in_the_synced_env(tmp_path: Path, monkeypatch, entrypoint: str):
+    monkeypatch.setenv("PRL_RUN_ID", "run-1")
+    script = slurm_script(entrypoint, tmp_path)
+    # Another job of the run may advance configs/latest; this job reads the attempt that its init step allocated.
+    assert "configs/latest" not in script
+    init = script.index(f"prepare-attempt {entrypoint} @")
+    assert script.index("export PRL_ATTEMPT_FILE=") < init < script.index("export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)")
+    # A node-local env (UV_PROJECT_ENVIRONMENT) exists only after the sync, and runs every process.
+    assert "source .venv/bin/activate" not in script
+    assert script.index('source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"') > script.index("uv sync")
+    if entrypoint == "inference":
+        # An agent that dies tells no other: srun ends them once the longest stop grace has passed.
+        assert "srun --wait=" in script
+
+
 @pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
 def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str], exit_code: int | None):
     """A sidecar that exits stops the engine with a non-zero exit; the engine stops its sidecar when it shuts down."""

@@ -7,8 +7,6 @@ import sys
 from contextlib import contextmanager
 from typing import Any, Callable
 
-import wandb
-
 from prime_rl.utils.logger import get_logger
 
 
@@ -71,6 +69,12 @@ def destroy_process_group() -> None:
         dist.destroy_process_group()
 
 
+def _finish_wandb(exit_code: int | None = None) -> None:
+    # Env workers and runs without a W&B monitor never load the SDK.
+    if (wandb := sys.modules.get("wandb")) is not None:
+        wandb.finish(exit_code=exit_code)
+
+
 def clean_exit(func: Callable) -> Callable:
     """
     A decorator that ensures the a torch.distributed process group is properly
@@ -84,7 +88,7 @@ def clean_exit(func: Callable) -> Callable:
             interrupted = False
             try:
                 ret = await func(*args, **kwargs)
-                wandb.finish()
+                _finish_wandb()
                 return ret
             except KeyboardInterrupt:
                 interrupted = True
@@ -92,7 +96,7 @@ def clean_exit(func: Callable) -> Callable:
                 raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
+                _finish_wandb(exit_code=1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 # raise alone doesn't terminate the process in an async context —
                 # the event loop swallows it and the process hangs indefinitely.
@@ -109,7 +113,7 @@ def clean_exit(func: Callable) -> Callable:
             interrupted = False
             try:
                 ret = func(*args, **kwargs)
-                wandb.finish()
+                _finish_wandb()
                 return ret
             except KeyboardInterrupt:
                 interrupted = True
@@ -117,7 +121,7 @@ def clean_exit(func: Callable) -> Callable:
                 raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
+                _finish_wandb(exit_code=1)
                 # Before the exit below skips the finally block. A callback may wait on other ranks' background
                 # threads (an async checkpoint write), which keep running while their main threads are stuck.
                 _run_exit_callbacks()

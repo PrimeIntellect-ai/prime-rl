@@ -529,10 +529,17 @@ RUN_ID_FILE = "run_id"
 """The file in the launcher dir with the ``$PRL_RUN_ID`` of the submission that last prepared the run dir."""
 
 
+RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+"""A run ID names a directory (``launcher/bundles/<run id>``), so it is one path component."""
+
+
 def ensure_run_id() -> str:
     """The run's ID, ``$PRL_RUN_ID``: the one this process inherited (from the platform or the launcher that
     submitted the run), else a new one that every process this one spawns inherits."""
-    return os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
+    run_id = os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError(f"PRL_RUN_ID={run_id!r} is not a run ID: use letters, digits, '.', '_' and '-'")
+    return run_id
 
 
 def _clean_requested(config: BaseConfig) -> bool:

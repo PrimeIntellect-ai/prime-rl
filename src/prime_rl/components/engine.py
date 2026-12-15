@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from prime_rl.components.mooncake import mooncake_client_context
-from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.base import copy_validated, dump_resolved_config
+from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
@@ -204,6 +205,15 @@ def pd_sidecar_command(config: EngineConfig) -> list[str]:
     ]
 
 
+def wire_engine(config: EngineConfig, wiring: Wiring) -> EngineConfig:
+    """``config`` bound to every interface when the run spans several machines: its peers dial its host from
+    ``PRL_HOSTS``, and one config serves every node, so it cannot name one node's address."""
+    if wiring.is_local or config.server.host is None or config.server.host in WILDCARD_HOSTS:
+        return config
+    get_logger().warning(f"Binding 0.0.0.0, not server.host={config.server.host}: the run spans several machines")
+    return copy_validated(config, server=dump_resolved_config(config.server) | {"host": "0.0.0.0"})
+
+
 def engine(config: EngineConfig) -> None:
     """Serve the engine of this node: its one API server, or a server per rank."""
     setup_logger(config.log.level, json_logging=config.log.json_logging)
@@ -245,7 +255,7 @@ def main():
     if sys.argv[1:2] == [RANK_SERVER]:
         rank_server(cli(EngineConfig, args=sys.argv[2:]))
     else:
-        engine(cli(EngineConfig))
+        engine(wire_engine(cli(EngineConfig), Wiring.from_env()))
 
 
 if __name__ == "__main__":

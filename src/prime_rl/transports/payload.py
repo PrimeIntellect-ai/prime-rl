@@ -41,7 +41,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,6 +84,7 @@ from prime_rl.transports.batch.types import (
 )
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import confined, is_file_name
+from prime_rl.utils.worker_pool import bounded_map, drain
 
 _encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(SampleBody)
@@ -90,6 +92,9 @@ _decoder = msgspec.msgpack.Decoder(SampleBody)
 ARRAYS_DIR = "arrays"
 """The only directory name `PayloadServer.persist` writes into: a checkpoint's training
 arrays, so persisted blobs never replace the checkpoint's other files."""
+
+# Each response can contain a full trajectory's routing rows.
+PAYLOAD_WORKERS = 8
 
 
 def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExperts | None:
@@ -853,10 +858,10 @@ def _fill_missing_routing(samples: list[TrainingSample], refs: list[SampleRef]) 
 
 
 @dataclass
-class Materialized:
+class Materialized[T]:
     """A rank's micro batches of one step, built from its plans."""
 
-    micro_batches: list[MicroBatch]
+    micro_batches: list[T]
     failed: list[int]
     """Micro batches with a sample that could not be fetched: it holds a placeholder of the right
     shape, and the caller must keep the micro batch out of the loss."""
@@ -867,34 +872,51 @@ class Materialized:
     """The fetched samples, for `delete_payloads`."""
 
 
-def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized:
+def _fetch_samples(
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, remaining: Counter[str]
+) -> Iterator[list[TrainingSample | None]]:
+    """Build in plan order while later fetches run. Only repeated references need to keep their bodies."""
+    # Counter preserves first-use order. A repeated URL (e.g. a dummy batch) consumes no further fetch.
+    bodies = bounded_map(pool, _fetch, remaining, 2 * PAYLOAD_WORKERS)
+    reused: dict[str, SampleBody | None] = {}
+    for plan in plans:
+        samples = []
+        for ref in plan.samples:
+            url = sample_url(ref)
+            body = reused.pop(url) if url in reused else next(bodies)
+            remaining[url] -= 1
+            if remaining[url]:
+                reused[url] = body
+            samples.append(build_sample(body, ref, plan) if body is not None else None)
+            del body
+        yield samples
+
+
+def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized[MicroBatch]:
+    return map_micro_batches(plans, pool, lambda batch: batch)
+
+
+def map_micro_batches[T](
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, convert: Callable[[MicroBatch], T]
+) -> Materialized[T]:
     """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
-    that could not be fetched: every data rank must reach the step's next collective."""
-    urls = sorted({sample_url(ref) for plan in plans for ref in plan.samples})
-    bodies = dict(zip(urls, pool.map(_fetch, urls)))
-    built: list[list[TrainingSample | None]] = [
-        [
-            build_sample(body, ref, plan) if (body := bodies[sample_url(ref)]) is not None else None
-            for ref in plan.samples
-        ]
-        for plan in plans
-    ]
-    # Release raw SampleBody dicts now that each sample holds only its sliced views/refs.
-    bodies.clear()
-    has_missing_mm = any(
-        ref.images and sample is None
-        for plan, samples in zip(plans, built, strict=True)
-        for ref, sample in zip(plan.samples, samples, strict=True)
-    )
-    donors = (
-        [sample for samples in built for sample in samples if sample is not None and sample.mm_refs is not None]
-        if has_missing_mm
-        else []
-    )
-    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=urls)
-    for index, plan in enumerate(plans):
-        samples = built[index]
-        built[index] = []
+    that could not be fetched: every data rank must reach the step's next collective.
+    Convert each batch as soon as it is packed so only the converted form needs to stay resident."""
+    remaining = Counter(sample_url(ref) for plan in plans for ref in plan.samples)
+    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=sorted(remaining))
+    batches = _fetch_samples(plans, pool, remaining)
+    donors = []
+    if any(ref.images for plan in plans for ref in plan.samples):
+        # A missing image can borrow from a later micro batch on this rank.
+        built = list(batches)
+        if any(
+            ref.images and sample is None
+            for plan, samples in zip(plans, built, strict=True)
+            for ref, sample in zip(plan.samples, samples, strict=True)
+        ):
+            donors = [sample for samples in built for sample in samples if sample is not None and sample.mm_refs]
+        batches = drain(built)
+    for index, (plan, samples) in enumerate(zip(plans, batches, strict=True)):
         if any(sample is None for sample in samples):
             result.failed.append(index)
             token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])
@@ -909,7 +931,10 @@ def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecu
         if plan.dummy:
             micro_batch = make_dummy_batch(micro_batch)
         assert_token_arrays_aligned(micro_batch)
-        result.micro_batches.append(micro_batch)
+        # The fetch generator also holds this list across its yield.
+        samples.clear()
+        result.micro_batches.append(convert(micro_batch))
+        del micro_batch
     if result.failed:
         get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")
     return result

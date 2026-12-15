@@ -33,6 +33,7 @@ from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.utils import trim_process_memory
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.wiring import Wiring
 
@@ -55,6 +56,8 @@ class Env:
         self.config = config
         self.addresses = addresses
         """The address of each replica of the source's env worker pool."""
+        self.pool_owner: str | None = None
+        """The run that must own the pool, when the run started it (``EnvWorkerPoolConfig.owner``)."""
         self.sampling = vf.SamplingConfig()
         self.num_tasks: int | None = 0
         """Task count; ``None`` means the selected tasks never end."""
@@ -84,17 +87,20 @@ class Env:
             raise RuntimeError(f"Env {self.name} not started — call start() first.")
         return self._env_clients
 
-    async def start(self) -> None:
-        """Connect to the env worker pool's replicas and load the taskset client-side."""
-        t0 = time.perf_counter()
+    async def _connect(self) -> None:
         get_logger().debug(f"Connecting {self.name} to env worker pools {self.addresses}")
-        self._env_clients = [EnvClient(address=address) for address in self.addresses]
+        self._env_clients = [EnvClient(address=address, defer_live=True) for address in self.addresses]
         self._in_flight = [0] * len(self.addresses)
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
         await asyncio.gather(
-            *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
+            *(
+                client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT, owner=self.pool_owner)
+                for client in self.env_clients
+            )
         )
+
+    async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
@@ -104,6 +110,15 @@ class Env:
         else:
             self.tasks = iter(taskset)
             self.num_tasks = None
+
+    async def _setup(self) -> None:
+        await self._connect()
+        await self._load_tasks()
+
+    async def start(self) -> None:
+        """Connect to the env worker pool's replicas and load the taskset client-side."""
+        t0 = time.perf_counter()
+        await self._setup()
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
         get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
@@ -279,11 +294,18 @@ class TrainEnv(Env):
 
 class EvalEnv(Env):
     config: EvalSourceConfig
+    defer_worker: bool = False
 
     def __init__(self, config: EvalSourceConfig, addresses: list[str]):
         super().__init__(config, addresses)
         self.sampling = config.sampling
         self.examples: list[vf.Task] = []
+
+    async def _setup(self) -> None:
+        if self.defer_worker:
+            await self._load_tasks()
+            return
+        await super()._setup()
 
     async def start(self) -> None:
         await super().start()
@@ -359,6 +381,7 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
         *,
         clients,
         renderer_config=None,
+        owner: str | None = None,
     ):
         self._envs: dict[str, TrainEnv] = {}
         for config in configs:
@@ -370,6 +393,8 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
                 renderer_config,
                 build_algorithm(config.algo, clients),
             )
+            if config.serve.address is None:
+                env.pool_owner = owner
             self._envs[env.name] = env
 
     def reconfigure(self, update: ConfigUpdate) -> None:
@@ -378,15 +403,32 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
             self.get(config.resolved_name).reconfigure(config, update.step)
 
 
+PoolLauncher = Callable[[set[str]], None]
+
+
 class EvalEnvs(Envs[EvalEnv]):
     """Collection of evaluation environments."""
+
+    async def connect_loaded(self, needed: set[str]) -> None:
+        """Connect sources still owed work after a standalone resume."""
+        await asyncio.gather(*(env._connect() for env in self if env.name in needed))
 
     def __init__(
         self,
         configs: Sequence[EvalSourceConfig],
         addresses: dict[tuple[str, str], list[str]],
+        owner: str | None = None,
     ):
         self._envs: dict[str, EvalEnv] = {}
         for config in configs:
             env = EvalEnv(config, addresses[("eval", config.resolved_name)])
+            if config.serve.address is None:
+                env.pool_owner = owner
             self._envs[env.name] = env
+
+    async def start(self) -> None:
+        await super().start()
+        if self:
+            # The loader threads have released any unselected rows. Give
+            # their unused heap pages back before the first rollout.
+            await asyncio.to_thread(trim_process_memory)

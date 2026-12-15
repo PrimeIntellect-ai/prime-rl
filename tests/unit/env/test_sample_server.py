@@ -13,7 +13,12 @@ import numpy as np
 import psutil
 import pytest
 
-from prime_rl.components.env_worker_pool import bind_address, start_sample_server, stop_sample_server
+from prime_rl.components.env_worker_pool import (
+    bind_address,
+    sample_server_hosts,
+    start_sample_server,
+    stop_sample_server,
+)
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
 from prime_rl.env.sample_server import SampleServer
 from prime_rl.env.types import SampleToScore
@@ -132,3 +137,13 @@ def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_the
     finally:
         death_pipe.close()
         stop_sample_server(process)
+
+
+def test_a_pool_of_several_machines_gives_trainer_ranks_its_wired_address(monkeypatch):
+    # On a node with several interfaces, the address from the host name may be one that the trainer ranks cannot
+    # reach; the launcher's PRL_OWN_IP is the one they reach.
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0", "node-1"]}))
+    monkeypatch.setenv("PRL_OWN_IP", "10.9.8.7")
+    assert sample_server_hosts(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == ("0.0.0.0", "10.9.8.7")
+    monkeypatch.delenv("PRL_HOSTS")
+    assert sample_server_hosts(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == ("127.0.0.1", "127.0.0.1")

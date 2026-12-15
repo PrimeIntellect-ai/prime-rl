@@ -39,6 +39,9 @@ class AdminTokenUse(BaseModel, frozen=True):
     checks: str | None = None
     """It checks requests against the token in ``$<checks>``."""
 
+    optional: bool = False
+    """It checks only a token, or digest, that the launcher's environment supplies: a launcher makes none for it."""
+
 
 class ComponentConfig(BaseConfig):
     """Config of a component process (trainer, orchestrator, router, ...): resolved by an entrypoint, or by an
@@ -94,6 +97,10 @@ class EntrypointConfig(BaseConfig):
 
     entrypoint: ClassVar[str]
     """The entrypoint's command (``rl``, ``sft``, ...)."""
+
+    launchable: ClassVar[bool] = True
+    """Whether a launcher can start the run from its launch files (``dump_launch``). False for an entrypoint whose
+    own process does the work, which no component of the launch files runs."""
 
     def components(self) -> dict[str, ComponentConfig]:
         """The config of every component process the entrypoint launches, keyed by the stem of the JSON file
@@ -210,6 +217,13 @@ class Launch(BaseModel):
         names = (name for use in uses for name in (use.sends, use.checks) if name is not None)
         return list(dict.fromkeys(names))
 
+    @property
+    def makes_admin_token(self) -> bool:
+        """Whether a launcher makes a token when its environment supplies none: a component sends it, or checks it
+        without ``optional``."""
+        uses = [component.admin_token for component in self.components.values()]
+        return any(use.sends is not None or (use.checks is not None and not use.optional) for use in uses)
+
     @classmethod
     def read(cls, path: Path) -> "Launch":
         launch = cls.model_validate_json(path.read_text())
@@ -230,6 +244,8 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     Pure: an external launcher calls it from the CPU-only configs distribution and ships the files as they are.
     """
     name = config.entrypoint
+    if not type(config).launchable:
+        raise ValueError(f"A launcher cannot start {name} from launch files: run `{name}` itself")
     components = config.components()
     placement = config.placement()
     launch = Launch(

@@ -30,15 +30,14 @@ set -e
 # Paths
 export PROJECT_DIR={{ project_dir }}
 export OUTPUT_DIR={{ output_dir }}
-# The attempt that prepare-attempt (below) allocates for this job.
-export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
+# prepare-attempt (below) writes the config dir of the attempt it allocates for this job to this file.
+export PRL_ATTEMPT_FILE=$OUTPUT_DIR/launcher/attempt-$SLURM_JOB_ID
 
 export PRL_RUN_ID={{ prl_run_id }}
 
 # Setup environment
 cd $PROJECT_DIR
 [ -f .env ] && source .env
-source .venv/bin/activate
 {% if not shared_fs %}
 # Node-local venv (e.g. UV_PROJECT_ENVIRONMENT on /tmp): a bare `uv sync` would only
 # build the batch node, so srun runs it on every node (one task each) and blocks until
@@ -55,6 +54,7 @@ uv sync {{ sync_args }}
 {% endif %}
 # The environment is synced above. Every later `uv run` would sync it again, and the per-process syncs race.
 export UV_NO_SYNC=1
+source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
 
 {% if pre_run_command %}
 # Pre-run command
@@ -67,9 +67,10 @@ export UV_NO_SYNC=1
 export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}}
 {% endif %}
 
-# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
-# dir for it.
+# Allocate this job's attempt of the run from the launch files and prepare the run dir for it. Every process of
+# the job reads that attempt, even if another job of the run allocates a newer one.
 {{ init_command }}
+export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)
 
 # Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
 # processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
@@ -112,6 +113,7 @@ CLEANUP_SH
 # processes from $CONFIG_DIR/launch.json. A failure on any node stops every node through
 # the agents, so the trainer gets its stop grace to finish a checkpoint. The run owner
 # registers the Prime run around the step and fails it when the step fails.
-python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json srun bash -s <<'LAUNCH_SH'
+# If an agent dies without telling the others (an OOM kill), srun ends them {{ agent_wait_s }}s later.
+python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

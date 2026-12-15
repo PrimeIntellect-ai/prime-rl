@@ -24,6 +24,7 @@ from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.utils.links import publish_link, register_links
 from prime_rl.utils.pathing import get_platform_run_path
 from prime_rl.utils.record import update_record
+from prime_rl.utils.staging import StagedBytes, StagingBuffer
 from prime_rl.utils.utils import sanitize
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ EVAL_ID_VAR = "PRIME_RUNS_EVAL_ID"
 # default (300 s) is sized for eval sample batches; a crashed training process should
 # not linger that long, and a clean finish rarely has more than the last step queued.
 FINISH_TIMEOUT = 60.0
+EVAL_UPLOAD_BYTES = 64 << 20
+"""Resident serialized eval records waiting for the SDK uploader."""
 
 
 OFF_HINT = "turn the monitor off with --no-monitors.prime"
@@ -155,9 +158,8 @@ class PrimeMonitor(Monitor):
     and managed runs. `FINISH_TIMEOUT` bounds the queued-upload
     drain, not the SDK's finalize HTTP retries.
 
-    ``init``/``finish`` do network I/O and run in worker threads; the log
-    calls are queue puts onto the SDK's uploader thread, which owns retries
-    and backpressure, so they never stall the loop.
+    The SDK owns uploads and retries. Large batches waiting on the uploader can
+    spill to disk before entering its queue.
     """
 
     config: PrimeMonitorConfig
@@ -170,6 +172,7 @@ class PrimeMonitor(Monitor):
         # (env, step) -> its open evaluation; None once opening it failed, so the epoch's
         # episodes do not retry the platform on every arrival
         self.runs: dict[tuple[str, int], pr.Run | None] = {}
+        self._eval_uploads = StagingBuffer("eval uploads", EVAL_UPLOAD_BYTES)
         if isinstance(config, EvalConfig):
             await self._init_evaluations(config)
             return
@@ -227,7 +230,8 @@ class PrimeMonitor(Monitor):
                 RecordUpload(episode, record, run_id=self.run.id, run_type=self.run._spec.kind)
                 for episode, record in records
             ]
-            # A queue put that never blocks.
+            if kind == "eval":
+                await self._eval_uploads.stage([upload.payload for upload in uploads])
             self.run.log_episodes(uploads)
             return
         by_env: dict[str, list[tuple[EpisodeHead, EpisodeRecord]]] = {}
@@ -237,9 +241,14 @@ class PrimeMonitor(Monitor):
         for env_name, batch in by_env.items():
             run = await self.run_for(env_name, step)
             if run is not None:
-                run.log_episodes([RecordUpload(ep, rec, run_id=run.id, run_type=run._spec.kind) for ep, rec in batch])
+                uploads = [RecordUpload(ep, rec, run_id=run.id, run_type=run._spec.kind) for ep, rec in batch]
+                await self._eval_uploads.stage([upload.payload for upload in uploads])
+                run.log_episodes(uploads)
 
     async def finalize(self, paused: bool = False) -> None:
+        if self.run is None and self._finishes:
+            await asyncio.gather(*self._finishes.values())
+            self._finishes.clear()
         # An epoch the run did not finish leaves its evaluation open: close it as cancelled.
         for (env_name, step), run in self.runs.items():
             if run is None or run.finished:
@@ -261,6 +270,8 @@ class PrimeMonitor(Monitor):
         await asyncio.to_thread(self.run.finish)
 
     async def _init_evaluations(self, config: EvalConfig) -> None:
+        self._finishes: dict[tuple[str, int], asyncio.Task] = {}
+        self._finish_slots = asyncio.Semaphore(4)
         self.model: str = config.model
         self.sources = {source.resolved_name: source for source in config.source}
         self.run_id = os.getenv("PRL_RUN_ID")
@@ -364,8 +375,17 @@ class PrimeMonitor(Monitor):
         run = await self.run_for(env_name, step)
         if run is None:
             return
+        if len(self.sources) == 1:
+            await self._finish(run, env_name, step, summary)
+        elif (env_name, step) not in self._finishes:
+            # Let other sources keep delivering records while this run drains
+            # its uploads. Only the summary and the run handle are needed.
+            self._finishes[env_name, step] = asyncio.create_task(self._finish(run, env_name, step, summary))
+
+    async def _finish(self, run: pr.Run, env_name: str, step: int, summary: dict[str, Any]) -> None:
         try:
-            await asyncio.to_thread(run.finish, summary)
+            async with self._finish_slots:
+                await asyncio.to_thread(run.finish, summary)
         except Exception as e:
             self.logger.warning(f"Failed to finish the {env_name} (Step {step}) evaluation: {type(e).__name__}: {e}")
             return
@@ -434,12 +454,13 @@ class RecordUpload:
         self.env_name = episode.env.name
         # Every trace of the record carries the episode's run (`Episode.record_run`).
         self.traces = [_TraceRun(self.run) for _ in episode.traces]
-        self._json = record.json
+        self.payload = StagedBytes(record.json)
 
     def to_json(self) -> bytes:
+        raw = bytes(self.payload.read())
         if self._restamp is not None:
-            return _stamp_json_run(self._json, *self._restamp)
-        return self._json
+            return _stamp_json_run(raw, *self._restamp)
+        return raw
 
     def to_record(self) -> dict[str, Any]:
         """The record as a mapping the SDK can key to the run."""

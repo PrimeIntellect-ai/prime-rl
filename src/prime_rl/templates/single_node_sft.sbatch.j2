@@ -29,23 +29,24 @@ set -e
 
 export PROJECT_DIR={{ project_dir }}
 export OUTPUT_DIR={{ output_dir }}
-# The attempt that prepare-attempt (below) allocates for this job.
-export CONFIG_DIR=$OUTPUT_DIR/configs/latest/resolved
+# prepare-attempt (below) writes the config dir of the attempt it allocates for this job to this file.
+export PRL_ATTEMPT_FILE=$OUTPUT_DIR/launcher/attempt-$SLURM_JOB_ID
 export PRL_RUN_ID={{ prl_run_id }}
 
 # Setup environment
 cd $PROJECT_DIR
 [ -f .env ] && source .env
-source .venv/bin/activate
 uv sync {{ sync_args }}
+source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
 
 {% if pre_run_command %}
 # Pre-run command
 {{ pre_run_command }}
 {% endif %}
-# Allocate this job's attempt of the run (configs/latest, logs/latest) from the launch files and prepare the run
-# dir for it.
+# Allocate this job's attempt of the run from the launch files and prepare the run dir for it. Every process of
+# the job reads that attempt, even if another job of the run allocates a newer one.
 {{ init_command }}
+export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)
 
 # The run owner registers the Prime run around the node agent and fails it when the agent fails; every component
 # attaches through the $PRL_RUN_ID it exports.

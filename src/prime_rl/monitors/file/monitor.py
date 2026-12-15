@@ -54,6 +54,21 @@ def _live_value(value: Any) -> Any:
     return value
 
 
+def _live_line(event: dict[str, Any]) -> bytes:
+    delta = event["delta"]
+    wire = getattr(delta, "wire", None)
+    line = wire.unpack() if wire is not None else dict(delta)
+    if "nodes" in line:
+        line["nodes"] = [
+            {key: _live_value(value) for key, value in node.items() if key not in LIVE_NODE_EXCLUDE}
+            for node in line["nodes"]
+        ]
+    if "open" in line:
+        line["dispatch"] = event["dispatch"]
+    # Environment-specific dicts (info, metrics, task data) may have integer keys.
+    return msgspec.json.encode(line, enc_hook=_json_enc_hook)
+
+
 def _group_id(episode: EpisodeHead) -> str | None:
     return episode.group.id if episode.group is not None else None
 
@@ -170,14 +185,20 @@ class FileMonitor(Monitor):
             if clear:
                 shutil.rmtree(live_dir, ignore_errors=True)
             pending_dir.mkdir(parents=True, exist_ok=True)
-            appends: dict[Path, list[bytes]] = {}
-            for event in events:
+            appends: dict[Path, list[dict[str, Any]]] = {}
+            # Short rollouts can start and finish in one flush. Skip files and
+            # encodings that a later event in this very batch would discard.
+            dispatched_at = {e["dispatched"]: i for i, e in enumerate(events) if "dispatched" in e}
+            done_at = {e["done"]: i for i, e in enumerate(events) if "done" in e}
+            for i, event in enumerate(events):
                 if "done" in event:
                     appends.pop(live_dir / f"{event['done']}.jsonl", None)
                     if _forget(self._live_traces, event["done"]):
                         (live_dir / f"{event['done']}.jsonl").unlink(missing_ok=True)
                     continue
                 if "pending" in event:
+                    if i < dispatched_at.get(event["pending"], -1):
+                        continue
                     dispatch = event["dispatch"]
                     if not self._samples(dispatch.get("kind"), dispatch.get("group")):
                         continue
@@ -193,6 +214,8 @@ class FileMonitor(Monitor):
                         (pending_dir / f"{event['dispatched']}.json").unlink(missing_ok=True)
                     continue
                 delta = event["delta"]
+                if i < done_at.get(delta["trace"], -1):
+                    continue
                 dispatch = event.get("dispatch") or {}
                 if not self._samples(dispatch.get("kind"), dispatch.get("group")):
                     continue
@@ -204,20 +227,13 @@ class FileMonitor(Monitor):
                     continue
                 if self._live_traces is not None:
                     self._live_traces.add(delta["trace"])
-                line = dict(delta)
-                if "nodes" in line:
-                    line["nodes"] = [
-                        {key: _live_value(value) for key, value in node.items() if key not in LIVE_NODE_EXCLUDE}
-                        for node in line["nodes"]
-                    ]
-                if "open" in delta:
-                    line["dispatch"] = event["dispatch"]
-                # env-defined dicts (`info`, `metrics`, task data) may be keyed by int
-                appends.setdefault(path, []).append(msgspec.json.encode(line, enc_hook=_json_enc_hook))
-            # one open per file per batch: a trace's deltas of the last half second land together
-            for path, lines in appends.items():
+                appends.setdefault(path, []).append(event)
+            # Group references, then encode one line at a time into a buffered file.
+            for path, changes in appends.items():
                 with path.open("ab") as f:
-                    f.write(b"".join(line + b"\n" for line in lines))
+                    for change in changes:
+                        f.write(_live_line(change))
+                        f.write(b"\n")
 
         await asyncio.to_thread(write)
 
