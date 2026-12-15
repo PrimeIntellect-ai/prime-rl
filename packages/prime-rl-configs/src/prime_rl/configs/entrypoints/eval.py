@@ -119,7 +119,9 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
         ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         components = {}
         for key, source in sources.items():
-            component = env_worker_pool_config(source, self.log, self.run_dir, ports[key])
+            component = env_worker_pool_config(
+                source, self.log, self.run_dir, ports[key], owner=self.env_worker_pool_owner
+            )
             pool = component.serve.pool
             # Only this one epoch feeds the pool. A manual target can exceed
             # the configured ceiling, but never the number of selected rollouts.
@@ -142,3 +144,8 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     def env_worker_pool_ports(self) -> dict[str, int]:
         """Port of each env worker pool that the eval starts, keyed like ``components()``."""
         return {key: pool.port for key, pool in self.components().items()}
+
+    @property
+    def env_worker_pool_owner(self) -> str:
+        """The owner that the eval's env worker pools name in their health answer: its run directory."""
+        return self.run_dir.as_posix()

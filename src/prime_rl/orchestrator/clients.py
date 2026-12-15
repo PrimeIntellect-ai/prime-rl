@@ -36,7 +36,7 @@ from verifiers.v1.configs.client import (
 from prime_rl.configs.base import copy_validated
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig, has_default_base_url
-from prime_rl.configs.blocks.endpoints import InferenceEndpoints
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints, reachable_host
 from prime_rl.orchestrator.inference_metrics import resolve_client_roles
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.wiring import Wiring
@@ -54,7 +54,8 @@ def wire_inference_client(
         return client, roles
     update: dict = {}
     if has_default_base_url(client):
-        update["base_url"] = f"http://{wiring.host('router')}:{inference.router_port}/v1"
+        router = reachable_host(wiring.host("router"), inference.router_host)
+        update["base_url"] = f"http://{router}:{inference.router_port}/v1"
     if client.admin_base_url is None:
         servers = [
             (url, engine.role) for engine in inference.engines for url in engine.urls(wiring.nodes(engine.component))

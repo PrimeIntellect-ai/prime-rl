@@ -131,6 +131,10 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     """Port of each env worker pool the run starts, keyed ``envs/eval/<source name>``. Each pool's replicas run on
     the hosts in ``PRL_HOSTS``."""
 
+    env_worker_pool_owner: str | None = None
+    """The run directory that the run's env worker pools name in their health answer. A pool that names another
+    run fails the start: another run's pool holds the port."""
+
     @model_validator(mode="after")
     def auto_setup_broadcasts_dir(self):
         if self.broadcasts_dir is None:

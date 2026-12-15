@@ -61,6 +61,15 @@ def bind_address(config: EnvWorkerPoolConfig) -> str:
     return f"tcp://{'127.0.0.1' if Wiring.from_env().is_local else '0.0.0.0'}:{config.port}"
 
 
+def sample_server_hosts(config: EnvWorkerPoolConfig) -> tuple[str, str]:
+    """The host the sample server binds and the host trainer ranks reach it at. A pool of a run on several machines
+    binds every interface and gives the address of its node in the wiring (``PRL_OWN_IP``), which its peers reach."""
+    wiring = Wiring.from_env()
+    if config.serve.address is None and not wiring.is_local:
+        return "0.0.0.0", wiring.own_ip
+    return payload_host(bind_address(config))
+
+
 def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> tuple[mp.Process, Connection, str, str]:
     """Spawn the replica's sample server, which holds its sample store (on disk under
     ``store_dir``, else in memory) and scores the samples its env workers keep. Returns the
@@ -72,7 +81,7 @@ def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> 
         target=run_sample_server,
         kwargs=dict(
             store_dir=store_dir,
-            hosts=payload_host(bind_address(config)),
+            hosts=sample_server_hosts(config),
             scoring=config.serve.scoring.model_dump(),
             setup=partial(setup_sample_server, config.log.level, config.log.json_logging, config.output_dir),
             ready=ready_write,
@@ -168,6 +177,7 @@ def run_pool(config: EnvWorkerPoolConfig):
         run_env_worker_pool(
             pool=config.serve.pool,
             eval_only=config.eval_only,
+            owner=config.owner,
             address=bind_address(config),
             worker_setup=partial(
                 setup_worker,

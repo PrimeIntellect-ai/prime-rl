@@ -453,7 +453,11 @@ class RLConfig(EntrypointConfig):
             )
         engines = self.engine_configs()
         inference = (
-            InferenceEndpoints(router_port=self.inference.server.port, engines=engine_endpoints(engines))
+            InferenceEndpoints(
+                router_port=self.inference.server.port,
+                router_host=self.inference.server.host,
+                engines=engine_endpoints(engines),
+            )
             if self.inference is not None
             else None
         )
@@ -468,6 +472,7 @@ class RLConfig(EntrypointConfig):
             env_worker_pool_ports=env_worker_pool_ports(
                 list(self.env_worker_pool_configs()), self.env_worker_pool_port
             ),
+            env_worker_pool_owner=self.run_dir.as_posix(),
         )
 
     def engine_configs(self) -> dict[str, EngineConfig]:
@@ -503,6 +508,7 @@ class RLConfig(EntrypointConfig):
                 self.orchestrator.log,
                 save_dir,
                 ports[key],
+                owner=self.run_dir.as_posix(),
                 store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
             )
             for key, (split, source) in sources.items()

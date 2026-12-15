@@ -235,8 +235,10 @@ class EnvWorker:
         config: EnvConfig,
         address: str,
         max_concurrent: int | None,
+        owner: str | None = None,
     ) -> None:
         self.address = address
+        self.owner = owner
         self.taskset_id = config.taskset.id
         self.env = load_environment(config)
         self.task_cls = type(self.env.taskset).task_type()
@@ -445,7 +447,7 @@ class EnvWorker:
             route = method.decode()
             raw = msgpack.unpackb(payload, raw=False)
             if route == "health":
-                response: BaseResponse = HealthResponse()
+                response: BaseResponse = HealthResponse(owner=self.owner)
             elif route == "run":
                 # Registered in the dispatch loop, before this task first runs
                 try:

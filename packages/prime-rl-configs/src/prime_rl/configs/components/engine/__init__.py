@@ -139,7 +139,9 @@ class EngineConfig(EngineSection, ComponentConfig):
     def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
         """The API servers that the engine ``component`` runs on each of its nodes."""
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
-        return EngineEndpoints(component=component, role=role, port=self.server.port, servers_per_node=servers)
+        return EngineEndpoints(
+            component=component, role=role, port=self.server.port, servers_per_node=servers, host=self.server.host
+        )
 
     @model_validator(mode="after")
     def auto_setup_layout(self):

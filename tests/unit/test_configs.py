@@ -2828,7 +2828,14 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             OrchestratorConfig,
             OrchestratorSection,
-            {"inference", "env_worker_pool_ports", "output_dir", "weight_broadcast", *RL_RUN_FIELDS},
+            {
+                "inference",
+                "env_worker_pool_ports",
+                "env_worker_pool_owner",
+                "output_dir",
+                "weight_broadcast",
+                *RL_RUN_FIELDS,
+            },
         ),
         (TrainerConfig, TrainerSection, {"output_dir", "weight_broadcast", "monitors", *RL_RUN_FIELDS}),
         (SFTTrainerConfig, SFTTrainerSection, set()),

@@ -94,6 +94,10 @@ class EnvWorkerPoolConfig(ComponentConfig):
     log: LogConfig = LogConfig()
     """Logging of the env worker pool process."""
 
+    owner: str | None = None
+    """The run that starts the pool, as its run directory. The pool names it in its health answer, so a client of
+    the run finds out when another run's pool holds the port."""
+
     output_dir: Path = Field(default_factory=default_output_dir)
     """The only directory under which the pool writes checkpoint files. ``rl`` sets it to the run's checkpoint directory, ``sft`` to the run directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
@@ -123,7 +127,13 @@ ENV_WORKER_POOL_BASE_PORT = 7400
 
 
 def env_worker_pool_config(
-    source: "EnvConfig", log: LogConfig, output_dir: Path, port: int, *, store_dir: Path | None = None
+    source: "EnvConfig",
+    log: LogConfig,
+    output_dir: Path,
+    port: int,
+    *,
+    owner: str | None = None,
+    store_dir: Path | None = None,
 ) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
@@ -136,6 +146,7 @@ def env_worker_pool_config(
             "env": source_dict["env"],
             "serve": source_dict.get("serve") or {},
             "port": port,
+            "owner": owner,
             "eval_only": isinstance(source, EvalSourceConfig),
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),

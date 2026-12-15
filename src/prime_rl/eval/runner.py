@@ -125,6 +125,7 @@ class EvalRunner:
         self.eval_envs = EvalEnvs(
             config.source,
             env_worker_pool_addresses(config.env_addresses, config.env_worker_pool_ports, Wiring.from_env()),
+            owner=config.env_worker_pool_owner,
         )
         if self.defer_workers:
             for env in self.eval_envs:

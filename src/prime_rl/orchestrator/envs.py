@@ -56,6 +56,8 @@ class Env:
         self.config = config
         self.addresses = addresses
         """The address of each replica of the source's env worker pool."""
+        self.pool_owner: str | None = None
+        """The run that must own the pool, when the run started it (``EnvWorkerPoolConfig.owner``)."""
         self.sampling = vf.SamplingConfig()
         self.num_tasks: int | None = 0
         """Task count; ``None`` means the selected tasks never end."""
@@ -92,7 +94,10 @@ class Env:
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
         await asyncio.gather(
-            *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
+            *(
+                client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT, owner=self.pool_owner)
+                for client in self.env_clients
+            )
         )
 
     async def _load_tasks(self) -> None:
@@ -376,6 +381,7 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
         *,
         clients,
         renderer_config=None,
+        owner: str | None = None,
     ):
         self._envs: dict[str, TrainEnv] = {}
         for config in configs:
@@ -387,6 +393,8 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
                 renderer_config,
                 build_algorithm(config.algo, clients),
             )
+            if config.serve.address is None:
+                env.pool_owner = owner
             self._envs[env.name] = env
 
     def reconfigure(self, update: ConfigUpdate) -> None:
@@ -409,10 +417,13 @@ class EvalEnvs(Envs[EvalEnv]):
         self,
         configs: Sequence[EvalSourceConfig],
         addresses: dict[tuple[str, str], list[str]],
+        owner: str | None = None,
     ):
         self._envs: dict[str, EvalEnv] = {}
         for config in configs:
             env = EvalEnv(config, addresses[("eval", config.resolved_name)])
+            if config.serve.address is None:
+                env.pool_owner = owner
             self._envs[env.name] = env
 
     async def start(self) -> None:
