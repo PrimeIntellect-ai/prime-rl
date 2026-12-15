@@ -98,6 +98,10 @@ class EntrypointConfig(BaseConfig):
     entrypoint: ClassVar[str]
     """The entrypoint's command (``rl``, ``sft``, ...)."""
 
+    launchable: ClassVar[bool] = True
+    """Whether a launcher can start the run from its launch files (``dump_launch``). False for an entrypoint whose
+    own process does the work, which no component of the launch files runs."""
+
     def components(self) -> dict[str, ComponentConfig]:
         """The config of every component process the entrypoint launches, keyed by the stem of the JSON file
         that a launcher writes it to (e.g. ``trainer``, ``engine-prefill``, ``envs/train/<source>``)."""
@@ -240,6 +244,8 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     Pure: an external launcher calls it from the CPU-only configs distribution and ships the files as they are.
     """
     name = config.entrypoint
+    if not type(config).launchable:
+        raise ValueError(f"A launcher cannot start {name} from launch files: run `{name}` itself")
     components = config.components()
     placement = config.placement()
     launch = Launch(

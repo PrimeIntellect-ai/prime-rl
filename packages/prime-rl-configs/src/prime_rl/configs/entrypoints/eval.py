@@ -35,6 +35,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     ``prime login``) with the concurrency pinned at 128."""
 
     entrypoint = "eval"
+    launchable = False
 
     mode: Literal["eval"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run eval`` accepts only

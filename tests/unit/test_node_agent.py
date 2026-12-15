@@ -322,6 +322,37 @@ def test_the_trainer_reads_the_dataset_snapshot_that_prepare_attempt_downloaded(
     assert [source["dataset"] for source in trainer["data"]["source"]] == [str(snapshot)]
 
 
+def test_an_eval_has_no_launch_files_since_its_own_process_runs_it():
+    # Its launch files would hold only the env worker pools: a launcher that started them would run no eval.
+    from prime_rl.configs.entrypoints.eval import EvalConfig
+
+    config = EvalConfig.model_validate({"source": [{"name": "rt", "env": {"taskset": REVERSE_TEXT}}]})
+    with pytest.raises(ValueError, match="cannot start eval from launch files"):
+        dump_launch(config)
+
+
+def test_an_agent_that_cannot_announce_the_stop_still_stops_its_processes(tmp_path, monkeypatch):
+    # A full or read-only shared run dir must not leave the processes of this node holding their GPUs.
+    def unwritable(self, code):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(NodeAgent, "announce_stop", unwritable)
+    path = launch(tmp_path, {"trainer": python(SLEEP)}) / LAUNCH_FILE
+    agent = NodeAgent(path, 0, ["localhost"], {"PATH": os.environ["PATH"]})
+    with pytest.raises(RuntimeError):
+        with agent:
+            agent.start()
+            raise RuntimeError("the agent failed")
+    assert agent.started[("trainer", 0)].poll() is not None
+
+
+def test_srun_ends_the_other_agents_only_after_the_longest_stop_grace(tmp_path):
+    from prime_rl.entrypoints.slurm import AGENT_WAIT_MARGIN_S, agent_wait_s
+
+    path = launch(tmp_path, {"trainer": python("pass", stop_grace_s=600), "router": python("pass", kind="service")})
+    assert agent_wait_s(Launch.read(path / LAUNCH_FILE)) == 600 + AGENT_WAIT_MARGIN_S
+
+
 def rl_config(**data) -> RLConfig:
     defaults = {
         "trainer": {},

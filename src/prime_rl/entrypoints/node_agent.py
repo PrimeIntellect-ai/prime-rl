@@ -280,12 +280,16 @@ class NodeAgent:
         if exc_type is not None and self.exit_code is None:
             self.exit_code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
             get_logger().warning(f"Stopping every process ({exc_type.__name__})")
-        if self.exit_code not in (None, 0):
-            self.announce_stop(self.exit_code)
         try:
-            self.stop()
+            if self.exit_code not in (None, 0):
+                self.announce_stop(self.exit_code)
+        except OSError as error:
+            get_logger().error(f"Could not tell the other nodes to stop the run: {error}")
         finally:
-            signal.signal(signal.SIGTERM, self.previous_handler)
+            try:
+                self.stop()
+            finally:
+                signal.signal(signal.SIGTERM, self.previous_handler)
 
 
 @contextmanager

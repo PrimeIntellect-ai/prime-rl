@@ -108,6 +108,7 @@ CLEANUP_SH
 # Run inference until the job ends or a process fails: one node agent per node starts
 # that node's processes from $CONFIG_DIR/launch.json. A failure on any node stops every
 # node through the agents.
-srun bash -s <<'LAUNCH_SH'
+# If an agent dies without telling the others (an OOM kill), srun ends them {{ agent_wait_s }}s later.
+srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

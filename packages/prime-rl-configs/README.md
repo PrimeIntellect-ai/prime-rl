@@ -112,6 +112,8 @@ config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node,
 dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.json": ...}: every file a launcher needs
 ```
 
+`eval` has no launch files: its own process runs the eval, so `dump_launch` refuses it.
+
 `launch.json` tells a launcher how to start the run:
 
 ```json

@@ -62,10 +62,6 @@ def entrypoint_run(name: str) -> EntrypointRun:
 
         config_class = {"sft": SFTConfig, "pretrain": PretrainConfig}[name]
         return EntrypointRun(config_class, lambda config: config.run_dir, _prepare_trained_run, prepare_attempt)
-    if name == "eval":
-        from prime_rl.configs.entrypoints.eval import EvalConfig
-
-        return EntrypointRun(EvalConfig, lambda config: config.run_dir, prepare_run, lambda config: None)
     if name == "inference":
         from prime_rl.configs.entrypoints.inference import InferenceConfig
 
@@ -79,7 +75,11 @@ def write_bundle(config: EntrypointConfig, run_dir: Path) -> Path:
     """Write the launch files of ``config`` (``dump_launch``) to ``<run_dir>/launcher/bundles/<run id>/resolved``,
     with the launch command and TOML next to them, and return that dir. Each submission has a bundle of its own, so
     a later submission or dry run does not change the files of a queued job."""
-    bundle = get_launcher_dir(run_dir) / "bundles" / ensure_run_id() / "resolved"
+    bundles = get_launcher_dir(run_dir) / "bundles"
+    bundle = bundles / ensure_run_id() / "resolved"
+    # Never delete outside the bundles dir, whatever the run ID.
+    if bundle.parent.resolve().parent != bundles.resolve():
+        raise ValueError(f"{bundle.parent} is not a bundle of {bundles}")
     shutil.rmtree(bundle.parent, ignore_errors=True)
     for name, content in dump_launch(config).items():
         path = bundle / name
