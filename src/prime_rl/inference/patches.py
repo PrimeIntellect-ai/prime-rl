@@ -55,6 +55,11 @@ def apply_shared_vllm_patches():
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_dspark_dp_compile_cache()
+    if os.environ.get("PRIME_RL_NIXL_RECONNECT") == "1":
+        from prime_rl.inference.vllm.nixl_reconnect import patch_nixl_reconnect
+
+        patch_nixl_reconnect()
+
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
