@@ -87,6 +87,7 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::dsv4_sparse_attn",
         "prime_rl::fp8_blockwise_bmm",
         "prime_rl::fp8_blockwise_mm",
+        "prime_rl::fp8_prequantized_mm",
         "prime_rl::mega_moe_forward",
         "prime_rl::llep_mega_moe_forward",
         "prime_rl::llep_plan",

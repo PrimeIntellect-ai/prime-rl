@@ -19,12 +19,14 @@ from prime_rl.env.worker import stamp_dispatch
 from prime_rl.monitors.file.monitor import FileMonitor, in_trace_sample
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_path
-from prime_rl.monitors.file.traces.index import index_record, index_row
+from prime_rl.monitors.file.traces.index import index_row, summarize_episode
 from prime_rl.monitors.file.traces.live import get_live_dir, read_live
 from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
+from prime_rl.orchestrator import dispatcher
 from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages
 from prime_rl.orchestrator.annotations import log_arrival, stamp_arrival, stamp_batch
+from prime_rl.utils.staging import StagingBuffer
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
 
 
@@ -44,6 +46,19 @@ def _assert_plain_streams(node: dict) -> None:
     for name in ("token_ids", "mask", "is_content", "logprobs", "advantages", "reference_logprobs"):
         if node.get(name) is not None:
             assert isinstance(node[name], list), name
+
+
+def test_eval_heads_keep_usage_and_records_without_training_layouts():
+    source = whole_episode([trace()])
+    trained = recorded_head(source).traces[0]
+    assert trained.has_sampled_tokens and trained.token_layout and trained.trainable_tokens == 2
+    for run in (vf.TrainRunInfo(id="r", work=vf.EvalWorkInfo(step=3)), vf.EvalRunInfo(id="eval")):
+        source.record_run(run)
+        head = recorded_head(source)
+        item = head.traces[0]
+        assert not item.token_layout and not item.trainable_tokens and not item.versions
+        assert item.reward == trained.reward and item.num_total_tokens == trained.num_total_tokens
+        assert head.take_record().json == source.to_json(float_decimals=None)
 
 
 def test_received_episode_writes_plain_records(tmp_path):
@@ -91,9 +106,18 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     """The file monitor writes the worker's record bytes as they are, with the index row of
     the record; the Prime SDK uploads the same bytes for a record that names its run."""
     source = whole_episode([trace(), trace()])
+    source.errors.append(vf.Error(type="Retry", message="recovered", traceback="frame " * 4096))
+    source.traces[0].metrics["test_score"] = 0.75
+    source.traces[0].timing.agent.start = 1.0
+    source.traces[0].timing.agent.end = 3.0
+    source.traces[0].timing.agent.model.duration = 1.5
     source.record_run(vf.TrainRunInfo(id="prime-run", work=vf.TrainWorkInfo(step=1)))
     received, _ = _over_the_wire(source)
     record = received.take_record()
+    assert "task" not in record.index
+    assert "traceback" not in record.index["errors"][0]
+    assert "metrics" not in record.index["traces"][0]
+    assert all("task" not in trace for trace in record.index["traces"])
     assert record.json == source.to_json()
 
     monitor = FileMonitor(FileMonitorConfig())
@@ -106,7 +130,14 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     for node in msgspec.json.decode(line)["traces"][0]["nodes"]:
         _assert_plain_streams(node)
     (row,) = get_index_path(stream).read_bytes().splitlines()
-    expected = index_row(1, index_record(source), 0, 0)
+    full = msgspec.json.decode(record.json)
+    detailed = summarize_episode(1, full, 0)
+    assert detailed["metrics"]["test_score"] == 0.75
+    assert detailed["timing"]["agent/model"] == 1.5
+    expected = index_row(1, full, 0, 0)
+    for field in ("metrics", "rewards", "timing"):
+        del detailed[field]
+    assert expected == {**detailed, "chunk": 0}
     assert msgspec.json.decode(row) == msgspec.json.decode(msgspec.json.encode(expected, enc_hook=str))
 
     # With the run recorded on the episode and its traces, as the env worker does, the SDK
@@ -124,6 +155,15 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     # Restamping onto a different run matches the SDK's `stamp_run` without decoding every field,
     # and preserves `run.work` so `RftSamplesSink` still keys the episode to its dispatch step.
     restamped = RecordUpload(received, record, run_id="other", run_type="train")
+    expected_json = restamped.to_json()
+    queue = StagingBuffer("eval uploads", len(record.json))
+    asyncio.run(queue.stage([upload.payload]))
+    asyncio.run(queue.stage([restamped.payload]))
+    assert upload.to_json() == record.json
+    assert upload.payload.data and not restamped.payload.data
+    # A retry after the queue owner has moved on must see the same record.
+    del queue
+    assert restamped.to_json() == expected_json
     assert names_run(restamped, "other", "train")
     assert restamped.run.work == received.run.work
     assert [t.run.work for t in restamped.traces] == [received.run.work, received.run.work]
@@ -218,3 +258,23 @@ def test_a_timed_out_train_rollout_is_recorded_as_failed():
     (written,) = msgspec.json.decode(record.json)["traces"]
     assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
     assert record.index["ok"] is False
+
+
+def test_large_eval_record_blocks_the_next_put_until_read(monkeypatch):
+    monkeypatch.setattr(dispatcher, "EVAL_QUEUE_BYTES", 1)
+    first, _ = _over_the_wire(whole_episode([trace()]))
+    second, _ = _over_the_wire(whole_episode([trace()]))
+
+    async def run():
+        queue = dispatcher._EvalQueue(maxsize=2)
+        await queue.put(first)
+        assert queue.record_bytes == first.record_bytes > 1
+        waiting = asyncio.create_task(queue.put(second))
+        await asyncio.sleep(0)
+        assert queue.full() and not waiting.done()
+        assert queue.get_nowait() is first
+        await asyncio.wait_for(waiting, timeout=1)
+        assert await queue.get() is second
+        assert queue.record_bytes == 0 and not queue.full()
+
+    asyncio.run(run())
