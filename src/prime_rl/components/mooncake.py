@@ -17,7 +17,6 @@ from typing import Any
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import cleanup_processes, wait_for_port
@@ -106,18 +105,6 @@ def build_standalone_store_config(
 
 def resolve_device_name(offload: MooncakeKVCacheOffloadConfig) -> str:
     return os.environ.get("MOONCAKE_DEVICE_NAME") or offload.device_name or ""
-
-
-def require_mooncake_store(inference: InferenceSection | None, *, slurm: object | None) -> None:
-    """Fail fast when a local launcher run enables Mooncake offload without SLURM or an external store."""
-    if slurm is not None or inference is None or inference.mooncake_master_config() is None:
-        return
-    if os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
-        return
-    raise ValueError(
-        "Mooncake KV cache offload requires SLURM ([slurm]) or an external Mooncake store "
-        "(MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH). Use type = 'native' for local runs."
-    )
 
 
 def _mbind_permitted() -> bool:
@@ -464,7 +451,7 @@ def setup_mooncake_client(
 def wired_master_host() -> str | None:
     """The host of the run's Mooncake master in ``PRL_HOSTS``, or None if the launcher wired no master."""
     wiring = Wiring.from_env()
-    if wiring.is_local or "mooncake" not in (wiring.hosts or {}):
+    if "mooncake" not in (wiring.hosts or {}):
         return None
     return wiring.host("mooncake")
 
@@ -484,12 +471,13 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
         )
         if master_host:
             wiring = Wiring.from_env()
-            local_ip = None if wiring.is_local else wiring.own_ip
+            local_ip = None if wiring.hosts is None else wiring.own_ip
             client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host, local_ip=local_ip)
         elif not store_configured:
             raise RuntimeError(
                 "Mooncake KV cache offload requires a mooncake host in PRL_HOSTS, MOONCAKE_MASTER_HOST or "
-                "MOONCAKE_CONFIG_PATH (run via `rl` on SLURM/Kubernetes, or start `mooncake` separately)"
+                "MOONCAKE_CONFIG_PATH (start the engine through `inference`, `rl` or `sft`, which start the master, or start "
+                "`mooncake` yourself)"
             )
     logger = get_logger()
     for proc in client_procs:

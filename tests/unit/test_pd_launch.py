@@ -291,9 +291,7 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
     from prime_rl.configs.components.mooncake import MooncakeMasterConfig
     from prime_rl.configs.entrypoints.rl import RLConfig
-    from prime_rl.entrypoints.inference import inference
     from prime_rl.entrypoints.mooncake import MooncakeMasterEntrypointConfig, resolve_mooncake_master_config
-    from prime_rl.entrypoints.rl import rl
     from prime_rl.utils.process import wait_for_port
 
     # Disaggregated InferenceConfig and RLConfig emit a strict mooncake component with max(lease_ttl_s).
@@ -442,24 +440,12 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     with pytest.raises(TimeoutError, match="Timed out"):
         wait_for_port("127.0.0.1", unused_port, timeout=0.1, poll_interval=0.02)
 
-    # Local engine/inference/rl fail fast without MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH.
+    # An engine started on its own has no master to join.
     monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
     monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("PRL_HOSTS", raising=False)
     with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
         engine(EngineConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
-    with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
-        inference(InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
-    run_dir = tmp_path / "run"
-    with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
-        rl(
-            RLConfig(
-                output_dir=run_dir,
-                trainer={},
-                orchestrator={},
-                inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}}},
-            )
-        )
-    assert not run_dir.exists()
 
 
 def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
@@ -612,3 +598,19 @@ def test_a_wired_engine_joins_the_mooncake_master_of_prl_hosts(monkeypatch):
     with mooncake.mooncake_client_context(offload):
         pass
     assert len(joined) == 1
+
+
+def test_a_local_run_starts_the_mooncake_master_and_its_engine_joins_it(monkeypatch):
+    import prime_rl.components.mooncake as mooncake
+
+    config = InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 4096}})
+    assert "mooncake" in config.components()
+    joined = []
+    monkeypatch.setattr(mooncake, "setup_mooncake_client", lambda offload, **kwargs: joined.append(kwargs) or [])
+    monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    for name, value in Wiring.local(config.placement()).env("engine").items():
+        monkeypatch.setenv(name, value)
+    with mooncake.mooncake_client_context(config.engine_configs()["engine"].kv_cache_offload):
+        pass
+    assert joined == [{"master_host": "localhost", "local_ip": "127.0.0.1"}]
