@@ -314,38 +314,50 @@ def test_budget_penalty_charges_budget_share_and_rule_breaks():
     tokens = [episode.traces[0].num_total_tokens for episode in group()]
     budget = 1000
 
-    def expected(charged, cost):
-        shaped = [r - (min(1.0, c) if on else 0.0) for r, on, c in zip([1.0, 1.0, 0.0, 0.0], charged, cost)]
-        return [s - sum(shaped) / 4 for s in shaped]
+    def centered(shaped):
+        return [s - sum(shaped) / len(shaped) for s in shaped]
 
     length = [0.5 * (t / budget) ** 1.5 for t in tokens]
     cfg = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5)
     # every rollout of a group with a success pays its own share of the budget: a long failure ranks below a short one
-    assert _grpo(group(), length_penalty=cfg) == pytest.approx(expected([True] * 4, length), abs=1e-6)
+    shaped = [r - min(1.0, c) for r, c in zip([1.0, 1.0, 0.0, 0.0], length)]
+    assert _grpo(group(), length_penalty=cfg) == pytest.approx(centered(shaped), abs=1e-6)
 
-    # rule breaks add gamma per counted break, capped at max_penalty, inside the same clip
-    with_breaks = BudgetLengthPenaltyConfig(
-        budget=budget, alpha=1.5, weight=0.5, penalty_metrics=["breaks"], penalty_weight=0.04, max_penalty=10
+    # charges: gamma per break and per turn of >= 300 tokens, capped together, inside the same clip
+    charged = BudgetLengthPenaltyConfig(
+        budget=budget,
+        alpha=1.5,
+        weight=0.5,
+        penalty_metrics=["breaks"],
+        penalty_weight=0.04,
+        long_turn_tokens=300,
+        long_turn_weight=0.1,
+        max_charge=0.4,
     )
-    cost = [c + 0.04 * min(10.0, b) for c, b in zip(length, [0.0, 3.0, 30.0, 0.0])]
-    assert _grpo(group(), length_penalty=with_breaks) == pytest.approx(expected([True] * 4, cost), abs=1e-6)
+    charges = [0.0, 0.04 * 3 + 0.1, 0.4, 0.1]
+    shaped = [r - min(1.0, c + q) for r, c, q in zip([1.0, 1.0, 0.0, 0.0], length, charges)]
+    assert _grpo(group(), length_penalty=charged) == pytest.approx(centered(shaped), abs=1e-6)
 
-    # apply_to = "solved" charges only rollouts with reward >= 1
-    solved = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5, apply_to="solved")
-    assert _grpo(group(), length_penalty=solved) == pytest.approx(
-        expected([True, True, False, False], length), abs=1e-6
-    )
+    # apply_to = "solved": failures pay their charges, not their length
+    solved = charged.model_copy(update={"apply_to": "solved"})
+    shaped = [1.0 - length[0], 1.0 - length[1] - charges[1], -0.4, -0.1]
+    assert _grpo(group(), length_penalty=solved) == pytest.approx(centered(shaped), abs=1e-6)
 
-    # a listed stop condition keeps its reward as is; an all-failed group is not charged
+    # an ungraded rollout takes the fixed reward; a listed stop condition keeps its reward as is
     episodes = group()
-    episodes[3].traces[0].stop("max_total_tokens")
-    exempt = BudgetLengthPenaltyConfig(budget=budget, weight=0.5, skip_stop_conditions=["max_total_tokens"])
-    length_15 = [0.5 * (t / budget) ** 1.5 for t in tokens]
-    assert _grpo(episodes, length_penalty=exempt) == pytest.approx(
-        expected([True, True, True, False], length_15), abs=1e-6
-    )
-    failed = [_make_episode(0.0, 99), _make_episode(0.0, 399)]
-    assert _grpo(failed, length_penalty=cfg) == pytest.approx([0.0, 0.0], abs=1e-6)
+    episodes[3].traces[0].info["scoring_skipped"] = "truncated"
+    episodes[2].traces[0].stop("max_total_tokens")
+    fixed = solved.model_copy(update={"ungraded_reward": -0.6, "skip_stop_conditions": ["max_total_tokens"]})
+    shaped = [1.0 - length[0], 1.0 - length[1] - charges[1], 0.0, -0.6]
+    assert _grpo(episodes, length_penalty=fixed) == pytest.approx(centered(shaped), abs=1e-6)
+
+    # a group where every rollout failed is charged only with charge_failed_groups
+    def failed():
+        return [_make_episode(0.0, 99), _make_episode(0.0, 399, metrics={"breaks": 2.0})]
+
+    assert _grpo(failed(), length_penalty=solved) == pytest.approx([0.0, 0.0], abs=1e-6)
+    every_group = solved.model_copy(update={"charge_failed_groups": True})
+    assert _grpo(failed(), length_penalty=every_group) == pytest.approx(centered([0.0, -0.08 - 0.1]), abs=1e-6)
 
 
 def test_max_rl_mean_normalized():
