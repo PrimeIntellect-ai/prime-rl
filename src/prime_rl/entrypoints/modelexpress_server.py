@@ -92,10 +92,13 @@ def launch_modelexpress_server(
 
 
 def serve_modelexpress(config: ModelExpressServerConfig) -> int:
-    """Run Valkey + modelexpress-server in the foreground; exit 0 on SIGTERM, 1 if either dies."""
+    """Run Valkey + modelexpress-server in the foreground; exit 128 + signum on SIGTERM/SIGINT, 1 if either dies."""
     shutdown = Event()
+    received_sig: list[int] = []
 
     def _handle_stop(signum: int, frame: object) -> None:
+        if not received_sig:
+            received_sig.append(signum)
         shutdown.set()
 
     processes = ProcessGroup()
@@ -107,7 +110,7 @@ def serve_modelexpress(config: ModelExpressServerConfig) -> int:
             if processes.stop_events["valkey"].is_set() or processes.stop_events["modelexpress"].is_set():
                 return 1
             shutdown.wait(timeout=0.5)
-        return 0
+        return 128 + received_sig[0] if received_sig else 1
     finally:
         processes.cleanup()
         signal.signal(signal.SIGTERM, prev_term)

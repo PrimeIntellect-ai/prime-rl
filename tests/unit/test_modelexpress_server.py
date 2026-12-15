@@ -19,7 +19,7 @@ def test_wait_for_port_returns_once_listening():
         wait_for_port("127.0.0.1", port, timeout=5)
 
 
-def test_serve_modelexpress_exits_0_on_sigterm_and_1_on_child_exit(tmp_path: Path, monkeypatch):
+def test_serve_modelexpress_exits_143_on_sigterm_and_1_on_child_exit(tmp_path: Path, monkeypatch):
     def _fake_start(processes, port, log_dir, base_env):
         processes.start("valkey", [sys.executable, "-c", "import time; time.sleep(60)"], base_env, log_dir / "v.log")
         processes.start(
@@ -35,7 +35,7 @@ def test_serve_modelexpress_exits_0_on_sigterm_and_1_on_child_exit(tmp_path: Pat
 
     t = threading.Thread(target=_send_term, daemon=True)
     t.start()
-    assert serve_modelexpress(cfg) == 0
+    assert serve_modelexpress(cfg) == 128 + signal.SIGTERM
     t.join()
 
     def _fake_crash(processes, port, log_dir, base_env):

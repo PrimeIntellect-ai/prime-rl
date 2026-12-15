@@ -1,4 +1,3 @@
-import os
 import resource
 import signal
 import socket
@@ -329,6 +328,29 @@ def run_llmd(config: RouterConfig) -> int:
         return exited.returncode or 1
 
 
+def run_vllm_router(config: RouterConfig) -> int:
+    """Run vllm-router and return a non-zero exit code: the router is a service, so any exit is a failure."""
+    process = subprocess.Popen(router_command(config))
+    received_sig: list[int] = []
+
+    def stop(signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        received_sig.append(signum)
+        process.terminate()
+
+    prev_term = signal.signal(signal.SIGTERM, stop)
+    prev_int = signal.signal(signal.SIGINT, stop)
+    try:
+        returncode = process.wait()
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+    if received_sig:
+        return 128 + received_sig[0]
+    return returncode or 1
+
+
 def main() -> None:
     config = cli(RouterConfig)
     # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
@@ -336,8 +358,7 @@ def main() -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
     if isinstance(config.router, LlmdRouterConfig):
         sys.exit(run_llmd(config))
-    cmd = router_command(config)
-    os.execvp(cmd[0], cmd)
+    sys.exit(run_vllm_router(config))
 
 
 if __name__ == "__main__":

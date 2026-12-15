@@ -6,7 +6,7 @@ import yaml
 from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components import router as router_module
-from prime_rl.components.router import llmd_commands, router_command, run_llmd
+from prime_rl.components.router import llmd_commands, router_command, run_llmd, run_vllm_router
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -129,9 +129,9 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     assert command[command.index("--prometheus-port") + 1] == "29000"
 
 
-@pytest.mark.parametrize(("router", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
-def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: list[str], exit_code: int | None):
-    """``uv run inference`` exits non-zero when its router exits first, and stops the router when it shuts down."""
+@pytest.mark.parametrize(("router", "router_failed"), [(["false"], True), (["sleep", "60"], False)])
+def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: list[str], router_failed: bool):
+    """``uv run inference`` exits non-zero when its router exits first or when the server returns, and stops the router."""
     import signal
     import subprocess
     import sys
@@ -141,7 +141,6 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
     from prime_rl.entrypoints import inference as inference_module
 
     stopped = threading.Event()
-    router_failed = exit_code is not None
 
     def server(config):
         if router_failed:
@@ -155,12 +154,64 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
         inference_module, "start_router", lambda path, token_var: started.append(subprocess.Popen(router)) or started[0]
     )
     try:
-        if router_failed:
-            with pytest.raises(SystemExit) as exc:
-                inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
-            assert exc.value.code == exit_code
-        else:
+        with pytest.raises(SystemExit) as exc:
             inference_module.inference_local(InferenceConfig(output_dir=tmp_path))
-            assert started[0].poll() is not None
+        assert exc.value.code == 1
+        assert started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_vllm_router_exits_143_on_sigterm_and_1_on_clean_exit(monkeypatch):
+    import os
+    import signal
+    import threading
+
+    cfg = RouterConfig(worker_urls=["http://127.0.0.1:1"])
+
+    monkeypatch.setattr(router_module, "router_command", lambda config: ["true"])
+    assert run_vllm_router(cfg) == 1
+
+    monkeypatch.setattr(router_module, "router_command", lambda config: ["sleep", "60"])
+
+    def _send_term() -> None:
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = threading.Thread(target=_send_term, daemon=True)
+    t.start()
+    rc = run_vllm_router(cfg)
+    t.join()
+    assert rc == 128 + signal.SIGTERM
+
+
+def test_engine_exits_nonzero_when_server_returns(monkeypatch):
+    import sys
+    import types
+
+    from prime_rl.components import engine as engine_module
+    from prime_rl.configs.components.engine import EngineConfig
+
+    monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
+    monkeypatch.setitem(
+        sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=lambda config: None)
+    )
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 1
+
+    def exit_zero(_config):
+        sys.exit(0)
+
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=exit_zero))
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 1
+
+    def exit_two(_config):
+        sys.exit(2)
+
+    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=exit_two))
+    with pytest.raises(SystemExit) as exc:
+        engine_module.engine(EngineConfig())
+    assert exc.value.code == 2
