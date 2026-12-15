@@ -9,7 +9,6 @@ the sublayer's RMSNorm, applied in the same kernel.
 """
 
 import torch
-
 import vllm.envs as envs
 from vllm.triton_utils import tl, tldevice, triton
 
@@ -145,11 +144,7 @@ def blend_rms_norm(
             # Few rows are latency-bound and gain from more warps per row. The
             # warp count sets the reduction order, so it stays fixed in
             # batch-invariant mode.
-            num_warps=(
-                16
-                if num_streams * num_tokens <= 256 and not envs.VLLM_BATCH_INVARIANT
-                else 8
-            ),
+            num_warps=(16 if num_streams * num_tokens <= 256 and not envs.VLLM_BATCH_INVARIANT else 8),
             # The blend is unfused (no FMA), as the reference.
             enable_fp_fusion=False,
         )

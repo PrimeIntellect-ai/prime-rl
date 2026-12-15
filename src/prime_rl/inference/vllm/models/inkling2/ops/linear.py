@@ -4,7 +4,6 @@
 reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
 
 import torch
-
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import is_flashinfer_autotuning
@@ -17,20 +16,14 @@ from . import use_sm100_kernels
 LOW_M_MAX_TOKENS = 32
 
 
-def linear(
-    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
-) -> torch.Tensor:
+def linear(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
     """bf16 `x @ weight.T` with fp32 accumulation (into `out` if given,
     batches over LOW_M_MAX_TOKENS only)."""
     if out is not None:
         assert x.shape[0] > LOW_M_MAX_TOKENS
         return torch.mm(x, weight.t(), out=out)
     # Autotuning would profile the CuTe DSL kernels past their 32-row limit.
-    if (
-        x.shape[0] > LOW_M_MAX_TOKENS
-        or is_flashinfer_autotuning()
-        or not use_sm100_kernels()
-    ):
+    if x.shape[0] > LOW_M_MAX_TOKENS or is_flashinfer_autotuning() or not use_sm100_kernels():
         return torch.nn.functional.linear(x, weight)
     from flashinfer import mm_bf16
 
@@ -41,9 +34,7 @@ def linear(
 def _unfused(acc):
     # Adding to a tl.dot result folds the addend into its MMA, which changes
     # the rounding order; this keeps the add separate.
-    return tl.inline_asm_elementwise(
-        "mov.b32 $0, $1;", "=f,f", [acc], dtype=tl.float32, is_pure=True, pack=1
-    )
+    return tl.inline_asm_elementwise("mov.b32 $0, $1;", "=f,f", [acc], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
@@ -102,16 +93,13 @@ def _k_group_tile(
 
 
 @triton.jit
-def _prefetch_k_group_tile(
-    W, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, pid_n, pid_k
-):
+def _prefetch_k_group_tile(W, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, pid_n, pid_k):
     # Pulls one K group's weight tile into L2, one 128-byte line per element.
     cols = pid_n * BN + tl.arange(0, BN)
     k = pid_k * 1024 + tl.arange(0, 16) * 64
     mask = (cols[:, None] < N) & (k[None, :] < K)
     tl.inline_asm_elementwise(
-        "{ .reg .pred p; setp.ne.b32 p, $2, 0; "
-        "@p prefetch.global.L2 [$1]; mov.b32 $0, 0; }",
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p prefetch.global.L2 [$1]; mov.b32 $0, 0; }",
         "=r,l,r",
         [W + cols[:, None] * K + k[None, :], mask.to(tl.int32)],
         dtype=tl.int32,

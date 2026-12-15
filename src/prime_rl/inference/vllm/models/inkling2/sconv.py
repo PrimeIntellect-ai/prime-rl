@@ -12,12 +12,11 @@ from typing import cast
 
 import torch
 from torch import nn
-
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
-from .conv_state import InklingConvState, InklingSconvMetadata
 
+from .conv_state import InklingConvState, InklingSconvMetadata
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
 
@@ -55,9 +54,7 @@ class Inkling2ShortConv(nn.Module):
         self.dynamic = dynamic_input_size is not None
         self.tp_rank = get_tensor_model_parallel_rank()
         if dynamic_input_size is not None:
-            self.static_w = nn.Parameter(
-                torch.empty(kernel_size, dim), requires_grad=False
-            )
+            self.static_w = nn.Parameter(torch.empty(kernel_size, dim), requires_grad=False)
             self.weight_proj = nn.Parameter(
                 torch.empty(num_heads * kernel_size, dynamic_input_size),
                 requires_grad=False,
@@ -65,9 +62,7 @@ class Inkling2ShortConv(nn.Module):
             set_weight_attrs(self.static_w, {"weight_loader": self._load_dim1})
             set_weight_attrs(self.weight_proj, {"weight_loader": self._load_dim0})
         else:
-            self.weight = nn.Parameter(
-                torch.empty(dim, 1, kernel_size), requires_grad=False
-            )
+            self.weight = nn.Parameter(torch.empty(dim, 1, kernel_size), requires_grad=False)
             set_weight_attrs(self.weight, {"weight_loader": self._load_dim0})
 
     def _load(self, param: nn.Parameter, loaded: torch.Tensor, dim: int) -> None:
@@ -143,4 +138,3 @@ class Inkling2ShortConv(nn.Module):
             residual,
             out,
         )
-

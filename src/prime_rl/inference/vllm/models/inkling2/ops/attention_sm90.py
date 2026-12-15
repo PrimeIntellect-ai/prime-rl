@@ -15,7 +15,6 @@ holds for every replay of a CUDA graph.
 """
 
 import torch
-
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -41,9 +40,7 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
     # A uint8 cache (no native E4M3 cvt, SM8x) decodes at 2^-8 scale.
     half = tl.arange(0, D // 2)
     pair = tl.load(
-        ptr.to(tl.pointer_type(tl.uint16))
-        + tl.multiple_of(offsets // 2, D // 2)[:, None]
-        + half[None, :],
+        ptr.to(tl.pointer_type(tl.uint16)) + tl.multiple_of(offsets // 2, D // 2)[:, None] + half[None, :],
         mask=mask[:, None],
         other=0,
     )
@@ -178,9 +175,7 @@ def _rel_attention_kernel(
         keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
         key_valid = keys < seqlen_k
         page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
-        kv_ptrs = (
-            page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
-        )
+        kv_ptrs = page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
         if K.dtype.element_ty.primitive_bitwidth == 8:
             k = _load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
         else:
@@ -223,10 +218,7 @@ def _rel_attention_kernel(
     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
     if MODE == 0:
         tl.store(
-            Out
-            + token[:, None] * stride_out_t
-            + head[:, None] * stride_out_h
-            + offs_d[None, :],
+            Out + token[:, None] * stride_out_t + head[:, None] * stride_out_h + offs_d[None, :],
             o,
             mask=row_valid[:, None],
         )

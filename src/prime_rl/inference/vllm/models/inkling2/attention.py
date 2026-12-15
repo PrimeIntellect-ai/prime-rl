@@ -10,7 +10,6 @@ from typing import cast
 import numpy as np
 import torch
 from torch import nn
-
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -23,9 +22,8 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.utils import refill_derived, set_weight_attrs
+from vllm.model_executor.utils import refill_derived
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
-from .conv_state import InklingConvState
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
@@ -49,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .configs import Inkling2ModelConfig
+from .conv_state import InklingConvState
 from .ops import use_sm100_kernels
 from .ops.attention import (
     _INKLING2_FA4_REL_ATTENTION_KERNEL,
@@ -97,9 +96,7 @@ class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
             md.num_prefill_reqs,
             md.num_decode_tokens,
             md.num_prefill_tokens,
-        ) = split_decodes_and_prefills(
-            common_attn_metadata, decode_threshold=self.reorder_batch_threshold
-        )
+        ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=self.reorder_batch_threshold)
         return md
 
 
@@ -116,9 +113,7 @@ def _kv_cache_spec(
     sliding_window: int | None,
 ) -> KVCacheSpec:
     block_size = vllm_config.cache_config.block_size
-    dtype = kv_cache_dtype_str_to_dtype(
-        vllm_config.cache_config.cache_dtype, vllm_config.model_config
-    )
+    dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
     if sliding_window is None:
         return FullAttentionSpec(
             block_size=block_size,
@@ -164,9 +159,7 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
         return Inkling2AttentionBackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return _kv_cache_spec(
-            vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window
-        )
+        return _kv_cache_spec(vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window)
 
 
 class Inkling2Attention(nn.Module, AttentionLayerBase):
@@ -196,16 +189,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         super().__init__()
         self.prefix = prefix
         self.is_local = is_local
-        num_heads = (
-            config.swa_num_attention_heads if is_local else config.num_attention_heads
-        )
-        num_kv_heads = (
-            config.swa_num_key_value_heads if is_local else config.num_key_value_heads
-        )
+        num_heads = config.swa_num_attention_heads if is_local else config.num_attention_heads
+        num_kv_heads = config.swa_num_key_value_heads if is_local else config.num_key_value_heads
         self.head_dim = config.swa_head_dim if is_local else config.head_dim
         self.d_rel = config.d_rel
         tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tensor_model_parallel_rank()
+        self.tp_rank = get_tensor_model_parallel_rank()
         assert num_heads % tp_size == 0 and num_kv_heads % tp_size == 0
         self.num_heads = num_heads // tp_size
         self.num_kv_heads = num_kv_heads // tp_size
@@ -250,24 +239,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             reduce_results=False,
             prefix=f"{prefix}.wo_ud",
         )
-        self.rel_logits_proj = nn.Parameter(
-            torch.empty(self.d_rel, self.rel_extent), requires_grad=False
-        )
-        self.q_scale = nn.Parameter(
-            torch.empty(self.num_heads, self.head_dim), requires_grad=False
-        )
-        self.r_scale = nn.Parameter(
-            torch.empty(self.num_heads, self.d_rel), requires_grad=False
-        )
-        for param in (self.q_scale, self.r_scale):
-            set_weight_attrs(
-                param,
-                {
-                    "weight_loader": lambda p, w: p.data.copy_(
-                        w.narrow(0, tp_rank * p.shape[0], p.shape[0])
-                    )
-                },
-            )
+        self.rel_logits_proj = nn.Parameter(torch.empty(self.d_rel, self.rel_extent), requires_grad=False)
+        # Full-head (replicated) clip scales: slicing per TP rank at use keeps
+        # the checkpoint's tensor layout so RL weight reloads stay in place.
+        self.q_scale = nn.Parameter(torch.empty(num_heads, self.head_dim), requires_grad=False)
+        self.r_scale = nn.Parameter(torch.empty(num_heads, self.d_rel), requires_grad=False)
 
         self.conv_state = conv_state
         self.conv_states = (conv_state, *pass_conv_states)
@@ -339,9 +315,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         cache = self.pass_caches[pass_idx - 1]
         return cache.prefix, cache.kv_cache
 
-    def _project(
-        self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
-    ) -> list[torch.Tensor]:
+    def _project(self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor) -> list[torch.Tensor]:
         # ``linear`` on the weight bypasses the layer (and a LoRA wrapper's
         # forward), so the LoRA deltas are added here (no-op without LoRA).
         weight = self.qkvr.weight
@@ -355,9 +329,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         v = linear(x_v, weight[k_end : k_end + kv_size])
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
 
-    def _split_kv_cache(
-        self, kv_cache: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _split_kv_cache(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.fp8_kv:
             # Every loop pass owns byte storage containing unit-scale E4M3 KV.
             kv_cache = kv_cache.view(torch.float8_e4m3fn)
@@ -439,15 +411,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             md = cast(Inkling2AttentionMetadata, attn_metadata[layer_name])
         num_decodes, num_decode_tokens, decode_splits = 0, 0, 0
         if md is not None:
-            num_decodes, num_decode_tokens, decode_splits = self._plan_decode(
-                md, num_tokens
-            )
+            num_decodes, num_decode_tokens, decode_splits = self._plan_decode(md, num_tokens)
         clipped_q = q.new_empty(q.shape)
         # Sheared for tml_fa4 (see attention_prologue); the decode kernels
         # read the same layout.
-        rel_logits = q.new_empty(
-            (num_tokens + 128, self.num_heads, self.rel_extent + 256)
-        )
+        rel_logits = q.new_empty((num_tokens + 128, self.num_heads, self.rel_extent + 256))
         if md is not None:
             conv_md = conv_metadata(conv_state)
             assert conv_md is not None
@@ -457,8 +425,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 r.view(num_tokens, self.num_heads, self.d_rel),
                 k,
                 v,
-                self.q_scale,
-                self.r_scale,
+                self.q_scale.narrow(0, self.tp_rank * self.num_heads, self.num_heads),
+                self.r_scale.narrow(0, self.tp_rank * self.num_heads, self.num_heads),
                 tau,
                 self.rel_proj_shifted,
                 self.k_sconv.conv_weight,
@@ -531,9 +499,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 output[num_decode_tokens:],
             )
 
-    def _plan_decode(
-        self, md: FlashAttentionMetadata, num_tokens: int
-    ) -> tuple[int, int, int]:
+    def _plan_decode(self, md: FlashAttentionMetadata, num_tokens: int) -> tuple[int, int, int]:
         """Return `(num_decodes, num_decode_tokens, num_splits)` for
         `rel_decode_attention`: the whole batch, or in a mixed batch the
         leading decode/verify requests."""
@@ -551,9 +517,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_decodes, num_decode_tokens = md.num_decode_reqs, md.num_decode_tokens
         if not 0 < num_decodes < num_reqs:
             return 0, 0, 0
-        max_query_len = min(
-            self.max_decode_query_len, num_decode_tokens - num_decodes + 1
-        )
+        max_query_len = min(self.max_decode_query_len, num_decode_tokens - num_decodes + 1)
         num_splits = plan(num_reqs=num_decodes, max_query_len=max_query_len)
         if not num_splits:
             return 0, 0, 0

@@ -23,10 +23,10 @@ RMS-normalizes V per head and writes both to the paged KV cache.
 """
 
 import torch
-
-from .norm import qr_clip_rel_tokens, rsqrt
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+from .norm import qr_clip_rel_tokens, rsqrt
 
 
 @triton.jit
@@ -163,22 +163,15 @@ def _tap_sum(
             )
         value = xt
         if dyn_ptr is not None:
-            w = tl.load(
-                weight_ptr + lag * stride_w0 + coff * stride_w1, mask=c_mask, other=0
-            ).to(tl.float32)
+            w = tl.load(weight_ptr + lag * stride_w0 + coff * stride_w1, mask=c_mask, other=0).to(tl.float32)
             dyn = tl.load(
-                dyn_ptr
-                + toff[:, None] * stride_dyn
-                + (coff // HEAD_DIM)[None, :] * W
-                + lag,
+                dyn_ptr + toff[:, None] * stride_dyn + (coff // HEAD_DIM)[None, :] * W + lag,
                 mask=tc_mask,
                 other=0,
             ).to(tl.float32)
             w = w[None, :] + dyn
         else:
-            w = tl.load(
-                weight_ptr + coff * stride_w0 + k * stride_w1, mask=c_mask, other=0
-            )
+            w = tl.load(weight_ptr + coff * stride_w0 + k * stride_w1, mask=c_mask, other=0)
             w = w.to(dtype).to(tl.float32)[None, :]
         acc = value * w if dyn_ptr is not None and k == 0 else tl.fma(value, w, acc)
     return acc

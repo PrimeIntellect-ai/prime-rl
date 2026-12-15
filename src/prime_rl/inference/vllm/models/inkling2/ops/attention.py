@@ -9,7 +9,6 @@ from typing import Any
 import numpy as np
 import torch
 from packaging import version
-
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -71,15 +70,11 @@ def plan_attention(
         (waves * cta_us / splits).max(axis=1),
         (ctas * cta_us).sum() / num_sms + cta_us[0] / (2 * splits[:, 0]),
     )
-    cost = span + np.where(
-        splits[:, 0] > 1, splits[:, 0] * partial_bytes / _FA4_MERGE_BYTES_PER_US, 0.0
-    )
+    cost = span + np.where(splits[:, 0] > 1, splits[:, 0] * partial_bytes / _FA4_MERGE_BYTES_PER_US, 0.0)
     return int(np.argmax(cost <= 1.02 * cost.min())) + 1, False
 
 
-class Inkling2FA4RelAttentionKernel(
-    VllmJitKernel["Inkling2FA4RelAttentionKernel.CompileKey"]
-):
+class Inkling2FA4RelAttentionKernel(VllmJitKernel["Inkling2FA4RelAttentionKernel.CompileKey"]):
     """tml_fa4 paged relative attention with fp32 output and the natural-log LSE.
 
     The relative bias is added before scaling: `(qk + bias / scale) * scale`.
@@ -154,17 +149,13 @@ class Inkling2FA4RelAttentionKernel(
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         dtype = vllm_config.model_config.dtype
-        kv_dtype = kv_cache_dtype_str_to_dtype(
-            vllm_config.cache_config.cache_dtype, vllm_config.model_config
-        )
+        kv_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         assert config.swa_num_attention_heads == config.num_attention_heads
         assert config.swa_num_key_value_heads == config.num_key_value_heads
         assert config.swa_head_dim == config.head_dim
         num_heads = config.num_attention_heads // tp_size
         num_kv_heads = config.num_key_value_heads // tp_size
-        warps_buckets = sorted(
-            {_num_warps_bucket(n) for n in range(1, max_num_reqs + 1)}
-        )
+        warps_buckets = sorted({_num_warps_bucket(n) for n in range(1, max_num_reqs + 1)})
         keys = []
         for is_local in (False, True):
             max_seqlen_q = 1
@@ -180,11 +171,7 @@ class Inkling2FA4RelAttentionKernel(
                             num_heads=num_heads,
                             num_kv_heads=num_kv_heads,
                             head_dim=config.head_dim,
-                            rel_extent=(
-                                config.sliding_window_size
-                                if is_local
-                                else config.rel_extent
-                            ),
+                            rel_extent=(config.sliding_window_size if is_local else config.rel_extent),
                             dtype=dtype,
                             kv_dtype=kv_dtype,
                             block_size=vllm_config.cache_config.block_size,
@@ -209,9 +196,7 @@ class Inkling2FA4RelAttentionKernel(
         with FakeTensorMode():
             device = torch.accelerator.current_accelerator()
             total_q = key.max_seqlen_q + num_reqs - 1
-            q = torch.empty(
-                total_q, num_heads, key.head_dim, dtype=key.dtype, device=device
-            )
+            q = torch.empty(total_q, num_heads, key.head_dim, dtype=key.dtype, device=device)
             kv = torch.empty(
                 1,
                 2,
@@ -359,15 +344,11 @@ def _log_scaling_tau_kernel(
     tl.store(Out + i, tau, i < n)
 
 
-def compute_log_scaling_tau(
-    positions: torch.Tensor, n_floor: int, alpha: float
-) -> torch.Tensor:
+def compute_log_scaling_tau(positions: torch.Tensor, n_floor: int, alpha: float) -> torch.Tensor:
     """Return fp32 `1 + alpha * log(max((positions + 1) / n_floor, 1))`."""
     output = torch.empty(positions.shape, device=positions.device, dtype=torch.float32)
     n = positions.numel()
-    _log_scaling_tau_kernel[(triton.cdiv(n, 256),)](
-        positions, output, n, n_floor, alpha, 256, enable_fp_fusion=False
-    )
+    _log_scaling_tau_kernel[(triton.cdiv(n, 256),)](positions, output, n, n_floor, alpha, 256, enable_fp_fusion=False)
     return output
 
 
@@ -432,16 +413,12 @@ _LG2_ASM = tl.constexpr("lg2.approx.ftz.f32 $0, $1;")
 
 @triton.jit
 def _ex2(x):
-    return tl.inline_asm_elementwise(
-        _EX2_ASM, "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
-    )
+    return tl.inline_asm_elementwise(_EX2_ASM, "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
 def _lg2(x):
-    return tl.inline_asm_elementwise(
-        _LG2_ASM, "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
-    )
+    return tl.inline_asm_elementwise(_LG2_ASM, "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
@@ -505,16 +482,12 @@ _bw = gl.nvidia.blackwell
 
 @gluon.jit
 def _gl_ex2(x):
-    return gl.inline_asm_elementwise(
-        _EX2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
+    return gl.inline_asm_elementwise(_EX2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1)
 
 
 @gluon.jit
 def _gl_ex2_emu(x):
-    return gl.inline_asm_elementwise(
-        _EX2_EMU_ASM, "=r,f", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
+    return gl.inline_asm_elementwise(_EX2_EMU_ASM, "=r,f", [x], dtype=gl.float32, is_pure=True, pack=1)
 
 
 @gluon.jit
@@ -540,16 +513,12 @@ def _gl_sigmoid(x):
 
 @gluon.jit
 def _gl_rcp(x):
-    return gl.inline_asm_elementwise(
-        _RCP_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
+    return gl.inline_asm_elementwise(_RCP_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1)
 
 
 @gluon.jit
 def _gl_lg2(x):
-    return gl.inline_asm_elementwise(
-        _LG2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1
-    )
+    return gl.inline_asm_elementwise(_LG2_ASM, "=f,f", [x], dtype=gl.float32, is_pure=True, pack=1)
 
 
 @gluon.jit
@@ -642,9 +611,7 @@ if TRITON_39:
     @gluon.jit
     def _verify_p(s_tmem, b, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
         """Alias bf16 P over the first half of S buffer `b`."""
-        layout: gl.constexpr = _bw.TensorMemoryLayout(
-            (BLOCK_M, 2 * BLOCK_N), col_stride=1
-        )
+        layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, 2 * BLOCK_N), col_stride=1)
         p = s_tmem.reinterpret(gl.bfloat16, [2, BLOCK_M, 2 * BLOCK_N], layout)
         return p.index(b).slice(0, BLOCK_N)
 
@@ -653,9 +620,7 @@ else:
     @gluon.jit
     def _verify_p(s_tmem, b, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
         """Alias bf16 P over the first half of S buffer `b`."""
-        layout: gl.constexpr = _bw.TensorMemoryLayout(
-            (BLOCK_M, 2 * BLOCK_N), col_stride=1
-        )
+        layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, 2 * BLOCK_N), col_stride=1)
         p = s_tmem._reinterpret(gl.bfloat16, [2, BLOCK_M, 2 * BLOCK_N], layout)
         return p.index(b).slice(0, BLOCK_N)
 
@@ -793,9 +758,7 @@ def _verify_softmax(
             bias = bias_next
             bias_next = gl.load(
                 b_ptrs + (n + num_splits) * BLOCK_N,
-                mask=row_valid[:, None]
-                & (n + num_splits >= n_bias)
-                & (i + 1 < num_iters),
+                mask=row_valid[:, None] & (n + num_splits >= n_bias) & (i + 1 < num_iters),
                 other=0.0,
             )
         _bw.mbarrier.wait(s_ready.index(i % 2), i // 2 & 1)
@@ -863,9 +826,7 @@ def _verify_softmax(
         sink = gl.convert_layout(sink.to(gl.float32), o_row_layout)
         col = gl.convert_layout(head * D, o_row_layout)[:, None] + offs_d[None, :]
         token_o = gl.convert_layout(token, o_row_layout)[:, None]
-        gate = gl.load(
-            Gate + token_o * stride_gate + col, mask=o_valid[:, None], other=0.0
-        )
+        gate = gl.load(Gate + token_o * stride_gate + col, mask=o_valid[:, None], other=0.0)
         y = o * _gl_sigmoid(gate.to(gl.float32))
         y = y * _gl_sigmoid(lse_e - sink)[:, None]
         gl.store(Y + token_o * (H * D) + col, y, mask=o_valid[:, None])
@@ -873,9 +834,7 @@ def _verify_softmax(
         out = (split * num_tokens + q_start + tok) * H + head
         gl.store(LsePart + out, lse, mask=row_valid)
         o_rows = gl.convert_layout(out, o_row_layout)
-        gl.store(
-            OPart + o_rows[:, None] * D + offs_d[None, :], o, mask=o_valid[:, None]
-        )
+        gl.store(OPart + o_rows[:, None] * D + offs_d[None, :], o, mask=o_valid[:, None])
 
 
 @gluon.jit
@@ -955,12 +914,8 @@ def _rel_verify_kernel(
     rel_base = gl.cdiv(seqlen_k, FA_BLOCK) * FA_BLOCK - REL_PAD
     num_iters = gl.maximum(gl.cdiv(gl.cdiv(seqlen_k, BLOCK_N) - n_first, num_splits), 0)
 
-    smem_layout: gl.constexpr = gl.NVMMASharedLayout(
-        swizzle_byte_width=128, element_bitwidth=16
-    )
-    q_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 8], [4, 8], [gl.num_warps(), 1], [1, 0]
-    )
+    smem_layout: gl.constexpr = gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16)
+    q_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [gl.num_warps(), 1], [1, 0])
     rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, q_layout))
     offs_d = gl.arange(0, D, gl.SliceLayout(0, q_layout))
     tok = rows // G
@@ -970,12 +925,8 @@ def _rel_verify_kernel(
 
     s_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, BLOCK_N), col_stride=1)
     o_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, D), col_stride=1)
-    k_smem = gl.allocate_shared_memory(
-        gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout
-    )
-    v_smem = gl.allocate_shared_memory(
-        gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout
-    )
+    k_smem = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout)
+    v_smem = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_N, D], kv_desc.layout)
     s_tmem = _bw.allocate_tensor_memory(gl.float32, [2, BLOCK_M, BLOCK_N], s_layout)
     o_tmem = _bw.allocate_tensor_memory(gl.float32, [BLOCK_M, D], o_layout)
     bar_layout: gl.constexpr = _bw.mbarrier.MBarrierLayout()
@@ -1022,9 +973,7 @@ def _rel_verify_kernel(
                 D,
                 STAGES,
             )
-    gl.inline_asm_elementwise(
-        "griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1
-    )
+    gl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1)
     q = gl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
     q_smem = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, D], smem_layout, q)
     _bw.fence_async_shared()
@@ -1250,12 +1199,8 @@ def _decode_attention(
     assert out.is_contiguous()
     # A single split writes the (gated) output itself.
     fuse_gate = num_splits == 1
-    o_part = q.new_empty(
-        (0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32
-    )
-    lse_part = q.new_empty(
-        (0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32
-    )
+    o_part = q.new_empty((0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32)
+    lse_part = q.new_empty((0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32)
     if use_sm100_kernels():
         _launch_rel_verify(
             q,
@@ -1358,9 +1303,7 @@ def _launch_rel_verify(
     else:
         assert head_stride % slot_stride == 0
         head_rows, head_cols = head_stride // slot_stride, 0
-    kv_rows = key_cache.as_strided(
-        (num_blocks * page_stride // slot_stride, slot_stride), (slot_stride, 1)
-    )
+    kv_rows = key_cache.as_strided((num_blocks * page_stride // slot_stride, slot_stride), (slot_stride, 1))
     block = [min(page, _FA4_BLOCK_N), head_dim]
     kv_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
         kv_rows, block, gl.NVMMASharedLayout.get_default_for(block, gl.bfloat16)
