@@ -40,6 +40,15 @@ def setup_engine_process(config: EngineConfig) -> None:
     # The launchers inject the same env into a server subprocess. config.env_vars wins over the defaults; the
     # existing os.environ loses.
     os.environ.update({**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars})
+    if config.pd_kv_transfer is not None and os.environ.get("UCX_NET_DEVICES", "all") in ("", "all"):
+        from prime_rl.utils.rdma import active_rdma_ports
+
+        # Match the Slurm launcher's InfiniBand preference. An Ethernet bond can
+        # advertise RDMA while lacking a usable address inside the pod.
+        ports = [name for name, _ in active_rdma_ports("InfiniBand") if not name.startswith("mlx5_bond_")]
+        if ports:
+            os.environ["UCX_NET_DEVICES"] = ",".join(ports)
+            print(f"[nixl] UCX_NET_DEVICES={os.environ['UCX_NET_DEVICES']}", flush=True)
     setup_vllm_env(config)
 
     # The router and the engine hold a socket per in-flight request; a 1024 soft limit runs out at ~500.
