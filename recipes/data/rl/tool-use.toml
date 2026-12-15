@@ -51,3 +51,7 @@ env.taskset.task.tools.runtime = { type = "prime", cpu = 1, memory = 2 }
 env.agent.harness.id = "null"
 env.agent.runtime = { type = "prime", cpu = 1, memory = 2 }
 env.agent.timeout.rollout = 3600
+
+[ckpt]
+interval = 10
+keep_last = 3

@@ -24,7 +24,7 @@ from prime_rl.configs.components.engine.deployment import (
     prefill_uses_deepep_high_throughput,
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
-from prime_rl.configs.components.mooncake_master import MOONCAKE_MASTER, mooncake_master_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterBackendConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import find_package_resource
 
@@ -271,6 +271,10 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
+        return mooncake_master_config(self.kv_cache_offload_by_role)
+
     def router_config(self, engines: dict[str, EngineConfig]) -> RouterConfig:
         deployment = self.deployment
         wired: dict[str, Any] = {}
@@ -333,11 +337,12 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     def components(self) -> dict[str, ComponentConfig]:
         engines = self.engine_configs(self.weight_broadcast.type)
-        others: dict[str, ComponentConfig] = {"router": self.router_config(engines)}
-        if (master := mooncake_master_config(engines.values())) is not None:
-            others[MOONCAKE_MASTER] = master
+        services: dict[str, ComponentConfig] = {"router": self.router_config(engines)}
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            services["mooncake"] = mooncake
         # The engines already carry env_vars; every other process of the deployment gets them too.
-        return {**engines, **with_run_env(others, self.env_vars)}
+        return {**engines, **with_run_env(services, self.env_vars)}
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment
@@ -347,8 +352,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             placement = self.engine_placement(1, 1, gpus)
         else:
             placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
-        first_engine = next(iter(placement))
-        placement["router"] = Placement(colocate=[first_engine])
-        if mooncake_master_config(self.engine_configs(self.weight_broadcast.type).values()) is not None:
-            placement[MOONCAKE_MASTER] = Placement(colocate=[first_engine])
-        return placement
+        first = next(iter(placement))
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement(colocate=[first])
+        return {**placement, "router": Placement(colocate=[first])}

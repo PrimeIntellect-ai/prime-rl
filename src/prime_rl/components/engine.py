@@ -1,19 +1,15 @@
-import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.components.engine import EngineConfig
-from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
-from prime_rl.configs.components.mooncake_master import CLIENT_PORT, MASTER_PORT, METADATA_PORT, MOONCAKE_MASTER
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -23,7 +19,6 @@ from prime_rl.utils.process import (
     get_physical_gpu_ids,
     set_proc_title,
     stop_process_groups,
-    wait_for_port,
 )
 from prime_rl.utils.rdma import rdma_net_devices
 from prime_rl.utils.startup import inference_env, start_component, unset_defaults
@@ -125,6 +120,8 @@ def serve_per_rank(config: EngineConfig) -> int:
             config_path = rpc_dir / "engine.json"
             config_path.write_text(server.config.model_dump_json())
             env = {**os.environ, **server.env, "VLLM_RPC_BASE_PATH": str(rpc_dir)}
+            # This process runs the node's mooncake_client; the servers only read the store config it wrote.
+            env.pop("MOONCAKE_MASTER_HOST", None)
             if config.pd_kv_transfer is not None and config.pd_kv_transfer.nic_affinity and len(server.gpus) == 1:
                 env |= unset_defaults(nic_env(server.gpus[0]), config)
             logger.info(f"Starting server on port {server.config.server.port} with GPUs {server.gpus}")
@@ -187,76 +184,6 @@ def setup_engine_process(config: EngineConfig) -> None:
     setup_vllm_env(config)
 
 
-def mooncake_store_config(offload: MooncakeKVCacheOffloadConfig, master: str) -> dict:
-    """The ``MOONCAKE_CONFIG_PATH`` JSON of vLLM's store connector, for the store whose master runs on ``master``."""
-    return {
-        "mode": "standalone-store",
-        "global_segment_size": 0,
-        "local_buffer_size": 4 * 1024**3,
-        "protocol": "rdma",
-        "device_name": offload.device_name,
-        "master_server_address": f"{master}:{MASTER_PORT}",
-        "metadata_server": f"http://{master}:{METADATA_PORT}/metadata",
-        "enable_offload": offload.disk is not None,
-    }
-
-
-def mooncake_client_command(offload: MooncakeKVCacheOffloadConfig, master: str, own_ip: str) -> list[str]:
-    assert offload.cpu is not None
-    command = [
-        "mooncake_client",
-        f"-host={own_ip}",
-        f"-port={CLIENT_PORT}",
-        f"-master_server_address={master}:{MASTER_PORT}",
-        f"-metadata_server=http://{master}:{METADATA_PORT}/metadata",
-        "-protocol=rdma",
-        f"-global_segment_size={offload.cpu.num_bytes}",
-    ]
-    if offload.device_name:
-        command.append(f"-device_names={offload.device_name}")
-    if offload.disk is not None:
-        command.append("-enable_offload=true")
-    return command
-
-
-@contextmanager
-def mooncake_store(config: EngineConfig, wiring: Wiring) -> Iterator[None]:
-    """Serve in the ``with`` block as a node of the run's Mooncake store, if the engine offloads KV to it: wait for
-    the master, and start this node's store client when the node contributes DRAM to the pool."""
-    offload = config.kv_cache_offload
-    if not isinstance(offload, MooncakeKVCacheOffloadConfig):
-        yield
-        return
-    assert offload.cpu is not None
-    master = wiring.host(MOONCAKE_MASTER)
-    for port in (MASTER_PORT, METADATA_PORT):
-        wait_for_port(master, port)
-    store_dir = Path(tempfile.mkdtemp(prefix="mooncake-"))
-    config_path = store_dir / "config.json"
-    config_path.write_text(json.dumps(mooncake_store_config(offload, master)))
-    os.environ |= {"PYTHONHASHSEED": "0", "MOONCAKE_CONFIG_PATH": str(config_path)}
-    if offload.cpu.num_bytes == 0:
-        yield
-        return
-    if offload.disk is not None:
-        offload.disk.path.mkdir(parents=True, exist_ok=True)
-        os.environ |= {
-            "MOONCAKE_OFFLOAD_FSDIR": str(offload.disk.path),
-            "MOONCAKE_OFFLOAD_FILE_STORAGE_PATH": str(offload.disk.path),
-            "MOONCAKE_OFFLOAD_ENABLE_EVICTION": "true",
-        }
-    log_dir = Path(os.environ.get("PRL_ATTEMPT_LOG_DIR", store_dir)) / "mooncake-client"
-    log_path = log_dir / f"{wiring.component or 'engine'}-node_{wiring.node_rank}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    command = mooncake_client_command(offload, master, wiring.own_ip)
-    get_logger().info(f"Starting the Mooncake store client (log: {log_path}): {' '.join(command)}")
-    with open(log_path, "a") as log:
-        client = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
-    with companion(client, "mooncake_client"):
-        wait_for_port(wiring.own_ip, CLIENT_PORT, timeout=60)
-        yield
-
-
 def pd_sidecar_command(config: EngineConfig) -> list[str]:
     """The llm-d pd-sidecar command line for the engine of ``config``."""
     assert config.pd_sidecar is not None
@@ -281,7 +208,7 @@ def engine(config: EngineConfig) -> None:
     """Serve the engine of this node: its one API server, or a server per rank."""
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     setup_engine_process(config)
-    with mooncake_store(config, Wiring.from_env()):
+    with mooncake_client_context(config.kv_cache_offload):
         if config.server_per_rank:
             sys.exit(serve_per_rank(config))
         serve(config)

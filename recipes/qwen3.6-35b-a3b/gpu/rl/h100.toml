@@ -20,3 +20,6 @@ tensor_parallel_size = 1
 data_parallel_size = 8
 enable_expert_parallel = true
 gpu_memory_utilization = 0.85
+# SM90 defaults to a 512-token prefill CUDA graph cap (vllm#65973); widen to 4096 and align DP prefill cadence.
+prefill_schedule_interval = 2
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }

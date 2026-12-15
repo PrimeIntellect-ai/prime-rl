@@ -5,8 +5,8 @@
 The image installs the third-party dependencies from uv.lock and every pyproject.toml, then the local packages
 (packages/ and the deps/ submodules) as editable installs. The source, tests and configs are added when a container
 starts, so a code change does not rebuild the image. Each group's compile caches (Triton, Inductor, vLLM, TileLang, C++
-extensions) persist in a Modal Volume, keyed by uv.lock, the GPU type and the suite, and so does its Hugging Face Hub
-cache (the models and datasets its tests download), keyed by the suite.
+extensions) persist in a Modal Volume, keyed by the locked compile stack (`COMPILE_STACK`), the GPU type and the suite,
+and so does its Hugging Face Hub cache (the models and datasets its tests download), keyed by the suite.
 
 A suite's group without paths runs every test with the suite's marker that no other group claims, so a new test
 always runs somewhere.
@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,9 @@ REMOTE_REPO = "/repo"
 CACHE = "/cache"
 OUTPUTS = "/tmp/outputs"
 IGNORE = ["**/.git", "**/.venv", "**/__pycache__", "**/*.pyc"]
+# The packages that write the compile caches. Each cache keys its entries by what it compiles and the compiler's
+# version, so other dependency bumps keep the caches warm: cold caches slow the full suite from ~10 min to over 45 min.
+COMPILE_STACK = ("torch", "triton", "vllm", "tilelang", "nvidia-cuda-nvcc")
 
 
 @dataclass(frozen=True)
@@ -206,16 +210,16 @@ def cached_files(root: Path) -> set[Path]:
     single_use_containers=True,
 )
 def run_group(
-    name: str, pytest_args: list[str], suite: str, lock_hash: str, ref_name: str
+    name: str, pytest_args: list[str], suite: str, stack_hash: str, ref_name: str
 ) -> tuple[int, bytes, float, float]:
     """Run one pytest group. Returns its exit code, a tarball of its logs, and its start time and duration."""
     started = time.time()
     compile_cache = Path("/root/.cache/compile")
     hub_cache = Path("/root/.cache/huggingface/hub")
     # A Volume reads small files slowly (50 ms to 0.5 s each, by region), so each cache moves as one tar file. Hub
-    # downloads are slow or fail in some regions, and the Hub cache depends on neither uv.lock nor the GPU.
+    # downloads are slow or fail in some regions, and the Hub cache depends on neither the compile stack nor the GPU.
     archives = {
-        compile_cache: Path(CACHE, f"{lock_hash}-{GPU}", suite, f"{name}.tar"),
+        compile_cache: Path(CACHE, f"{stack_hash}-{GPU}", suite, f"{name}.tar"),
         hub_cache: Path(CACHE, "huggingface", suite, f"{name}.tar"),
     }
     restored = {target: restore_cache(archive, target) for target, archive in archives.items()}
@@ -273,7 +277,9 @@ def run_group(
 @app.local_entrypoint()
 async def main(suite: str = "tiny", group: str = ""):
     """`group`: run only the suite's group of that name."""
-    lock_hash = hashlib.sha256((REPO / "uv.lock").read_bytes()).hexdigest()[:16]
+    lock = tomllib.loads((REPO / "uv.lock").read_text())
+    stack = sorted(f"{p['name']}=={p['version']}" for p in lock["package"] if p["name"] in COMPILE_STACK)
+    stack_hash = hashlib.sha256("\n".join(stack).encode()).hexdigest()[:16]
     ref_name = os.environ.get("GITHUB_REF_NAME", "local")
     artifacts_dir = REPO / "outputs" / "modal-ci"
     test_suite = SUITES[suite]
@@ -285,7 +291,7 @@ async def main(suite: str = "tiny", group: str = ""):
         )
         spawned = time.time()
         exit_code, artifacts, started, duration = await fn.remote.aio(
-            group.name, test_suite.pytest_args(group), suite, lock_hash, ref_name
+            group.name, test_suite.pytest_args(group), suite, stack_hash, ref_name
         )
         if (artifacts_dir / group.name).exists():
             shutil.rmtree(artifacts_dir / group.name)
