@@ -203,7 +203,7 @@ Under a [disaggregated](#pd-disaggregation) deployment, the router runs each `/v
 1. The router sends the request to a prefill engine, capped at one output token, not streamed, and with NIXL `kv_transfer_params` that keep the KV for a remote decode.
 2. The router sends the original request to a decode engine, with the `kv_transfer_params` that prefill returned. The decode engine pulls the KV over NIXL and streams the response back.
 
-Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). A request for `prompt_logprobs` skips prefill and runs whole on a decode engine: vLLM scores a prompt only by running it, so transferred KV would go unused. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
+Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). Some requests skip prefill and run whole on a decode engine: a request for `prompt_logprobs` (vLLM scores a prompt only by running it, so transferred KV would go unused), a `/v1/completions` batch of several prompts and a request with `n` > 1 (prefill returns one KV handle, which decode would apply to every prompt or sample), and every `/v1/responses` and `/v1/messages` request. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
 
 ### Admin fan-out
 
@@ -213,9 +213,9 @@ A request to `/admin/<path>` goes to every engine at `<path>`, with the same met
 - `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
 - `x-prl-timeout-s: <seconds>`: how long each engine may take.
 
-The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. A metrics scrape keeps the engines that answered.
+The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries an NCCL weight transfer: the trainer broadcasts once per step, so a replayed receive would wait for a broadcast that never comes. A metrics scrape keeps the engines that answered.
 
-The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics.
+The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
 
 ### Routes
 

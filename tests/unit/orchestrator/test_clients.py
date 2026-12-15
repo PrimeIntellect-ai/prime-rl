@@ -32,6 +32,14 @@ def test_is_retryable_lora_error_returns_true_for_500():
     assert _is_retryable_lora_error(error) is True
 
 
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_is_retryable_lora_error_retries_engines_the_router_did_not_reach(status):
+    response = MagicMock()
+    response.status_code = status
+    error = httpx.HTTPStatusError("Router error", request=MagicMock(), response=response)
+    assert _is_retryable_lora_error(error) is True
+
+
 def test_is_retryable_lora_error_returns_false_for_400():
     response = MagicMock()
     response.status_code = 400
@@ -53,9 +61,9 @@ def fake_router(admin_plane: AdminPlane, status: int = 200, body=None, statuses=
     statuses = list(statuses or [])
 
     def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
         if request.url.path == "/engines":
             return httpx.Response(200, json={"engines": ENGINES})
+        requests.append(request)
         engine_status = statuses.pop(0) if statuses else [status] * len(ENGINES)
         selected = request.headers.get("X-Prl-Engines")
         indices = [int(i) for i in selected.split(",")] if selected else range(len(ENGINES))
@@ -104,6 +112,61 @@ def test_load_lora_adapter_goes_through_the_router():
         "3",
     )
     assert json.loads(request.content) == {"lora_name": "test-lora", "lora_path": "/test/path"}
+
+
+def test_load_lora_adapter_retries_only_the_engines_without_the_adapter():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 404], [None, 200]])
+
+    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
+
+    assert [request.headers.get("X-Prl-Engines") for request in requests] == [None, "1"]
+
+
+@pytest.mark.parametrize(
+    ("transport", "statuses", "attempts"),
+    [
+        ("nccl", [[200, 200], [200, 503], [200, 200]], 1),
+        ("filesystem", [[200, 200], [200, 503], [None, 200], [200, 200]], 2),
+    ],
+)
+def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attempts):
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=statuses)
+
+    try:
+        asyncio.run(admin_plane.update_weights(Path("/w"), transport=transport, step=1))
+    except httpx.HTTPStatusError:
+        assert transport == "nccl"
+
+    transfers = [request for request in requests if request.url.path == "/admin/update_weights"]
+    assert len(transfers) == attempts
+
+
+def test_wait_for_ready_checks_the_model_on_every_engine():
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, body={"data": [{"id": "m"}]})
+    asyncio.run(admin_plane.wait_for_ready("m"))
+    with pytest.raises(ValueError, match="not found"):
+        asyncio.run(admin_plane.wait_for_ready("other"))
+
+
+def test_an_endpoint_without_a_router_is_one_engine():
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="vllm:num_requests_running 3\n")
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.client = httpx.AsyncClient(base_url="http://vllm:8000", transport=httpx.MockTransport(handle))
+
+    [result] = asyncio.run(admin_plane.fanout("GET", "/metrics", allow_failures=True))
+
+    assert (result["status"], result["role"], result["body"]) == (200, "server", "vllm:num_requests_running 3\n")
+    assert [request.url.path for request in requests] == ["/engines", "/metrics"]
 
 
 def test_admin_plane_initializes_nccl_with_a_rank_offset_per_engine():
