@@ -126,9 +126,9 @@ class EngineConfig(EngineSection, ComponentConfig):
     kind = "service"
 
     def admin_token_use(self) -> AdminTokenUse:
-        # An engine that does not require the run's token checks only one that its own environment sets, so a
-        # launcher must not make one that no client of a standalone server knows.
-        return AdminTokenUse(checks=self.server.admin_token_var if self.server.require_admin_token else None)
+        # A standalone server checks only a token that its operator supplies: a token the launcher made would lock
+        # out every client. A server that requires one fails to start without it.
+        return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
@@ -148,7 +148,9 @@ class EngineConfig(EngineSection, ComponentConfig):
     def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
         """The API servers that the engine ``component`` runs on each of its nodes."""
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
-        return EngineEndpoints(component=component, role=role, port=self.server.port, servers_per_node=servers)
+        return EngineEndpoints(
+            component=component, role=role, port=self.server.port, servers_per_node=servers, host=self.server.host
+        )
 
     @model_validator(mode="after")
     def auto_setup_layout(self):

@@ -70,6 +70,17 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
     assert all(len(kept) + missing == rollouts for _, kept, missing in plan)
 
 
+def test_queued_sources_skip_complete_groups_and_keep_partial_groups():
+    source = EvalSource([_env("done", ["a"]), _env("partial", ["b"], group_size=2), _env("empty", [])])
+    episodes = [vf.WireEpisode.model_validate(_record(name, key)) for name, key in [("done", "a"), ("partial", "b")]]
+    fired, restored = source.trigger(0, completed=episodes)
+    assert fired == ["done", "partial"]
+    assert restored == episodes
+    assert source.queued_sources() == {"partial"}
+    assert source.next_task().rollouts == 1
+    assert not source.queued_sources()
+
+
 def test_trigger_queues_only_owed_rollouts() -> None:
     source = EvalSource([_env("math", ["m0", "m1", "m1"], group_size=2), _env("code", ["m1"])])
     episodes = [vf.WireEpisode.model_validate(_record("math", key)) for key in ["m0", "m0", "m1"]]
@@ -97,7 +108,8 @@ def test_trigger_queues_only_owed_rollouts() -> None:
 
 
 @pytest.mark.parametrize("skip_checks", [False, True])
-def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks) -> None:
+@pytest.mark.parametrize("compress", [False, True])
+def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks, compress) -> None:
     config = EvalConfig(
         source=[{"env": {"id": "single_agent"}}], run={"name": "resume-test"}, resume={"skip_checks": skip_checks}
     )
@@ -106,9 +118,12 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks) -> None:
         resume.stamp_config(tmp_path, config.model_dump(mode="json"))
         if skip_checks:
             (get_file_monitor_dir(tmp_path) / resume.CONFIG_NAME).unlink()
-        stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=1 << 20, compress=False)
+        stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=100, compress=compress)
         for key in keys:
-            stream.append(msgspec.json.encode({**_record("math", key), "id": key}) + b"\n")
+            row = _record("math", key)
+            row["task"]["data"]["prompt"] = f"{key} from attempt {len(resume.archives(tmp_path))}"
+            stream.append(msgspec.json.encode({**row, "id": key}) + b"\n")
+        stream.append(b'{"torn":')
         stream.close()
 
     land("m0", "m1")
@@ -119,10 +134,16 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks) -> None:
     # the resumed attempt re-logged one episode and landed a new one before it died
     land("m0", "m2")
     landed = resume.take_landed(tmp_path, config)
-    source = EvalSource([_env("math", ["m0", "m1", "m2"], group_size=2)])
+    assert [episode.id for episode in landed] == ["m0", "m1", "m2"]
+    source = EvalSource([_env("math", ["m2", "m0", "m1"], group_size=2)])
     _, kept = source.trigger(0, completed=landed)
-    assert [episode.id for episode in kept] == ["m0", "m1", "m2"]
-    assert [request.rollouts for request in source.queue] == [1, 1, 1]
+    restored, sizes = zip(*resume.restored_episodes(kept), strict=True)
+    assert all(size > 0 for size in sizes)
+    assert [e.id for e in restored] == ["m2", "m0", "m1"]
+    assert [e.task.data.prompt for e in restored] == ["m2 from attempt 1", "m0 from attempt 0", "m1 from attempt 0"]
+    requests = list(iter(source.next_task, None))
+    assert [request.rollouts for request in requests] == [1, 1, 1]
+    assert [e.group.id for e in restored] == [request.group_id for request in requests]
     assert [path.name for path in resume.archives(tmp_path)] == ["file.attempt_1", "file.attempt_2"]
 
 

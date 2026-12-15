@@ -30,6 +30,9 @@ class ElasticPoolConfig(BaseConfig):
     """Episodes per worker for the scale-up trigger: add a worker once in-flight episodes
     reach 90% of `workers * multiplex`."""
 
+    def should_grow(self, workers: int, in_flight: int) -> bool:
+        return (self.max_workers is None or workers < self.max_workers) and in_flight >= 0.9 * workers * self.multiplex
+
 
 # Discriminated on `type` so the CLI selects with `--serve.pool.type static|elastic`.
 PoolConfig = Annotated[StaticPoolConfig | ElasticPoolConfig, Field(discriminator="type")]
@@ -82,6 +85,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     launchers give each pool its own port, where the orchestrator finds the pool's replicas on the hosts in
     ``PRL_HOSTS``."""
 
+    eval_only: bool = False
+    """Run without the training sample store and scoring server. Set for managed eval pools."""
+
     store_dir: Path | None = None
     """Keep finished episodes' training arrays as files in a directory of this pool's
     under ``store_dir``, served by one rollout store for the whole pool, instead of in
@@ -91,6 +97,10 @@ class EnvWorkerPoolConfig(ComponentConfig):
 
     log: LogConfig = LogConfig()
     """Logging of the env worker pool process."""
+
+    owner: str | None = None
+    """The run that starts the pool, as its run directory. The pool names it in its health answer, so a client of
+    the run finds out when another run's pool holds the port."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The only directory under which the pool writes checkpoint files. ``rl`` sets it to the run's checkpoint directory, ``sft`` to the run directory. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
@@ -121,17 +131,27 @@ ENV_WORKER_POOL_BASE_PORT = 7400
 
 
 def env_worker_pool_config(
-    source: "EnvConfig", log: LogConfig, output_dir: Path, port: int, *, store_dir: Path | None = None
+    source: "EnvConfig",
+    log: LogConfig,
+    output_dir: Path,
+    port: int,
+    *,
+    owner: str | None = None,
+    store_dir: Path | None = None,
 ) -> EnvWorkerPoolConfig:
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
     run's checkpoint root, where the pool keeps checkpoint files."""
+    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig
+
     source_dict = dump_resolved_config(source)
     return EnvWorkerPoolConfig.model_validate(
         {
             "env": source_dict["env"],
             "serve": source_dict.get("serve") or {},
             "port": port,
+            "owner": owner,
+            "eval_only": isinstance(source, EvalSourceConfig),
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
             "store_dir": store_dir.as_posix() if store_dir is not None else None,

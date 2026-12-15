@@ -207,3 +207,31 @@ def test_the_router_fails_when_an_engine_host_never_resolves(monkeypatch):
     config = RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://engine-0.run:8100"])
     with pytest.raises(ValueError, match="Cannot resolve the host of engine URL"):
         router_module.llmd_endpoints(config)
+
+
+def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
+    """A server bound to one interface does not answer on loopback, so a run on one machine dials that address."""
+    from prime_rl.components.engine import wire_engine
+    from prime_rl.configs.base import Placement
+    from prime_rl.configs.blocks.client import PolicyClientConfig
+    from prime_rl.configs.blocks.endpoints import EngineEndpoints, InferenceEndpoints
+    from prime_rl.configs.components.engine import EngineConfig
+    from prime_rl.orchestrator.clients import wire_inference_client
+
+    inference = InferenceEndpoints(
+        router_port=8000,
+        router_host="10.0.0.5",
+        engines=[EngineEndpoints(component="engine", port=8100, host="10.0.0.5")],
+    )
+    local = Wiring.local({"engine": Placement(), "router": Placement()})
+    client, _ = wire_inference_client(PolicyClientConfig(), None, inference, local)
+    assert client.base_url == "http://10.0.0.5:8000/v1"
+    assert client.admin_base_url == ["http://10.0.0.5:8100/v1"]
+    # On several machines, peers dial each node's host, and the engine binds every interface whatever it names.
+    remote = Wiring({"engine": ["n0"], "router": ["n1"]}, "engine", 0)
+    client, _ = wire_inference_client(PolicyClientConfig(), None, inference, remote)
+    assert client.base_url == "http://n1:8000/v1"
+    assert client.admin_base_url == ["http://n0:8100/v1"]
+    engine = EngineConfig(server={"host": "127.0.0.1"})
+    assert wire_engine(engine, remote).server.host == "0.0.0.0"
+    assert wire_engine(engine, local).server.host == "127.0.0.1"

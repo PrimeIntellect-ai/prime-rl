@@ -48,7 +48,7 @@ def node_agent_template_vars(
     return {
         "init_command": shlex.join([*launch.init.command, "@", str(bundle / launch.init.config)]),
         "node_map": node_map(launch.components, num_nodes),
-        "admin_token_var": launch.admin_token_vars[0] if launch.admin_token_vars else None,
+        "admin_token_var": launch.admin_token_vars[0] if launch.makes_admin_token else None,
         "ckpt_dir": ckpt_dir,
         "grace_period": grace_period,
     }

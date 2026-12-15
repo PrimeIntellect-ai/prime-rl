@@ -4,7 +4,7 @@
     ckpt_dir, grace_period. -#}
     cd $PROJECT_DIR
     [ -f .env ] && source .env
-    source .venv/bin/activate
+    source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
 
     # A non-zero exit of the agent on any node ends the step on every node (srun --kill-on-bad-exit=1).
     exec python -m prime_rl.entrypoints.node_agent $CONFIG_DIR/launch.json --node $SLURM_PROCID \
