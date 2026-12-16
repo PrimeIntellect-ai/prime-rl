@@ -154,7 +154,11 @@ def test_online_evals_share_the_launchers_run(sdk_runs, tmp_path):
     from prime_rl.monitors.prime import launch_run
 
     config = _sft_config(
-        {"eval": {"interval": 50, "source": [{"name": "rev", "env": {"taskset": {"id": "harbor"}}}]}, "inference": {}}
+        {
+            "eval": {"interval": 50, "source": [{"name": "rev", "env": {"taskset": {"id": "harbor"}}}]},
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+        }
     )
     eval_config = config.online_eval_config()
     # Same run dir: dashboard visibility for the eval artifacts.
