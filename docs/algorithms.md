@@ -377,17 +377,17 @@ This is intentionally simple — it does the right thing for most envs. Write a 
 
 RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
 
-A training source can narrow this further with a **pass-rate window**: `min_pass_rate` and `max_pass_rate` (per source, or as defaults on `[orchestrator.train]`). A group's pass rate is the fraction of its trainable rollouts with `reward >= 1` (the solved-all success definition), so it is a fraction even when errored rollouts make groups smaller than `group_size`. A group trains only if `min_pass_rate <= pass_rate <= max_pass_rate` (both bounds inclusive); a group outside the window is handled exactly like a solved-all or solved-none group: the curriculum observes it, but it is not scored, trained on, or charged a length penalty, and it adds nothing toward `batch_size`, so more groups are drawn to fill the batch. The default window `[0, 1]` filters nothing, which leaves only the solved-all/solved-none skip above. The window applies to every algorithm, so a distillation source can opt in too.
+Use `min_pass_rate` and `max_pass_rate` to filter training groups and control which tasks the difficulty pool draws again. Set defaults on `[orchestrator.train]` or override either bound per source. The pass rate is the fraction of trainable traces with `reward >= 1`. For example, if four traces survive and two pass, the rate is 0.5 regardless of the requested group size.
+
+The bounds are inclusive and default to `[0, 1]`. All algorithms apply the window, including distillation and `debug`. The curriculum observes groups outside the window. The orchestrator skips scoring and length penalties for those groups and draws replacements to fill the batch.
 
 ```toml
-[[orchestrator.train.source]]
-env = { taskset = { id = "my-taskset" } }
-group_size = 16
-min_pass_rate = 0.2  # 16 rollouts: train groups with 4-12 passes
-max_pass_rate = 0.8
+[orchestrator.train]
+group_size = 32
+max_pass_rate = 0.85  # Skip groups with 28 or more passes out of 32.
 ```
 
-Each finalized group with trainable rollouts adds to `train/{agg,<env>}/all/skipped_groups/{solved_all,solved_none,below_min_pass_rate,above_max_pass_rate}`, the number of groups skipped for each reason in the step's window (a group the solved-all/solved-none skip drops counts there, not under the window). Effective metrics cover only the groups that trained.
+The orchestrator counts skipped groups under `train/{agg,<env>}/all/skipped_groups/{solved_all,solved_none,below_min_pass_rate,above_max_pass_rate}`. The solved-all and solved-none checks take precedence, so each skipped group counts once. Effective metrics cover only the groups that trained.
 
 The `difficulty_pool` sampler also gives a task zero weight for new draws when its latest pass rate falls outside the window. The sampler uses the same trainable rollouts as the training filter and keeps the last rate across checkpoints. A group without trainable rollouts leaves that rate unchanged. A live change to either bound takes effect on the next draw, and an in-flight group can make a task eligible again. Tasks inside the window still use their configured mean-reward pool weights. With `min_pass_rate = 0`, for example, the default sampler can retry a task even when the training filter skips its solved-none group. If every task has zero weight, sampling raises an error. The `standard` sampler keeps cycling through tasks regardless of their results.
 
@@ -564,7 +564,7 @@ Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `
 
 Three small implementations are included:
 
-- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (below `1.0`) have weight `1.0`, and `easy` (`1.0`) has weight `0.0`: a task is no longer resampled once a group solves it fully (every rollout has reward `1.0`), while tasks that are partly solved or never solved keep being sampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `DifficultyPoolSampler` samples finite tasksets with replacement and is the default for finite RL sources excluding `debug`. Within the pass-rate window, a task's latest mean reward determines its pool. Each threshold is an inclusive upper bound, and the last pool also takes higher rewards. By default, `hard` (up to 0.25) and `normal` (above 0.25 and below 1) have weight 1. The `easy` pool (1 and above) has weight 0. For rewards in `[0, 1]`, only a fully solved group reaches that pool. For larger rewards, even `[2, 0]` has mean 1 and pass rate 0.5. Give `easy` a positive weight to keep such tasks eligible inside the pass-rate window. Unseen tasks use `unseen_weight`, which defaults to 1.
 - `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
 

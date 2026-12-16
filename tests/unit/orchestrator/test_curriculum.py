@@ -512,25 +512,27 @@ def test_train_source_loads_a_checkpoint_without_open_groups() -> None:
 
 
 def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhausted() -> None:
-    tasks = [make_task(i) for i in range(3)]
+    tasks = [make_task(i) for i in (0, 27, 28, 32)]
     curriculum = Curriculum(None, tasks)
     assert isinstance(curriculum.sampler, DifficultyPoolSampler)
     assert curriculum.sampler.pools["hard"].weight == 1.0
     assert curriculum.sampler.pools["normal"].weight == 1.0
     assert curriculum.sampler.pools["easy"].weight == 0.0
 
-    # A group mean just below 1 (e.g. 7 of 8 rollouts solved) still has signal, so its task stays in play.
-    curriculum.on_result(make_rollout(tasks[0], reward=0.0))
-    curriculum.on_result(make_rollout(tasks[1], reward=0.875))
-    curriculum.on_result(make_rollout(tasks[2], reward=1.0))
+    for task in tasks:
+        passed = task.data.idx
+        curriculum.on_result([make_rollout(task, reward=float(i < passed), advantage=0.0)[0] for i in range(32)])
     assert curriculum.sampler.task_pool(tasks[1].key) == "normal"
-    assert curriculum.sampler.task_pool(tasks[2].key) == "easy"
+    assert curriculum.sampler.task_pool(tasks[2].key) == "normal"
+    assert curriculum.sampler.task_pool(tasks[3].key) == "easy"
 
-    sampled = {next(curriculum.sampler).key for _ in range(30)}
-    assert sampled == {tasks[0].key, tasks[1].key}
+    assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27, 28}
+    curriculum.sampler.pass_rate_window = (0.0, 0.85)
+    assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27}
 
-    curriculum.on_result(make_rollout(tasks[0], reward=1.0))
-    curriculum.on_result(make_rollout(tasks[1], reward=1.0))
+    curriculum.sampler.pass_rate_window = (0.0, 1.0)
+    for task in tasks:
+        curriculum.on_result(make_rollout(task, reward=1.0, advantage=0.0))
     with pytest.raises(RuntimeError, match="no tasks in a pool with positive weight"):
         next(curriculum.sampler)
 
