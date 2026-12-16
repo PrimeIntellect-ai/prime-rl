@@ -76,7 +76,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         # and a nonce the worker draws once together are, without any knowledge of the inference layout.
         if getattr(self, "_mx_nonce", None) is None:
             self._mx_nonce = uuid.uuid4().hex[:8]
-        gpu_uuid = torch.cuda.get_device_properties(self.device).uuid
+        gpu_uuid = getattr(torch, self.device.type).get_device_properties(self.device).uuid
         worker_id = f"{session_id}:{gpu_uuid}:{os.getpid()}:{self._mx_nonce}"
         # Admin planes that discover engines call this before every update; the client the engine runs stays.
         previous = getattr(self, "_generator", None)

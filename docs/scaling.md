@@ -284,10 +284,10 @@ Launch:
 
 ```bash
 uv run rl @ base_rl.toml @ my_slurm.toml             # submits via sbatch
-uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + resolved config, exits
+uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + launch files, exits
 ```
 
-Every SLURM entrypoint stores its generated scripts and coordination files under `<run_dir>/launcher/`. SLURM stdout and stderr go to `launcher/logs/`. Local launches do not create `launcher/`.
+Every launch writes its launch files (`launch.json` and the resolved configs) under `<run_dir>/launcher/`. SLURM launches also keep their generated script and coordination files there, with stdout and stderr in `launcher/logs/`.
 
 ### `[deployment]` Block
 
