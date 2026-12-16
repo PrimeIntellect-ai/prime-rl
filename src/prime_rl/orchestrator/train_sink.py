@@ -405,8 +405,22 @@ class TrainSink(Reconfigurable):
                 self._close([group_id])
             self._record_group(group, failures, cancellation, env_name, admitted=False, cancelled=group)
             self._record_zero_output(group, [], n_owed, reason="cancelled")
+            fallback = (cancellation, *failures[:1])
+            task_key = next((t.task.key for t in traces if t.task.key is not None), None)
+            if task_key is None:
+                task_key = next((m.task_key for m in fallback if m.task_key is not None), None)
+            task_hash = next((t.task.hash for t in traces if t.task.hash is not None), None)
+            if task_hash is None:
+                task_hash = next((m.task_hash for m in fallback if m.task_hash is not None), None)
+            if getattr(env, "uses_live_policy", True):
+                policy_version = next((p.start for ep in group if (p := train_work(ep).policy) is not None), None)
+                if policy_version is None:
+                    policy_version = next((m.policy_version for m in fallback if m.policy_version is not None), None)
+            else:
+                policy_version = None
             get_logger().debug(
-                f"Dropped group | env={env_name} task_idx={task_idx} | "
+                f"Dropped group | env={env_name} task_idx={task_idx} task_key={task_key} "
+                f"task_hash={task_hash} policy_version={policy_version} | "
                 f"episodes={len(group)} traces={len(traces)} (errored={num_errored}) | "
                 f"reason=cancelled ({cancellation.reason})"
             )
