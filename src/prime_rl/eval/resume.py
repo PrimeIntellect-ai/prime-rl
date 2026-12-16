@@ -170,7 +170,8 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
     current = get_file_monitor_dir(run_dir)
     stream = get_trace_stream(run_dir).relative_to(current)
     directories = archives(run_dir)
-    rotated = current.with_name(f"file.attempt_{len(directories) + 1}")
+    last_attempt = int(directories[-1].name.rsplit("_", 1)[1]) if directories else 0
+    rotated = current.with_name(f"file.attempt_{last_attempt + 1}")
     if current.is_dir() or not directories:
         directories.append(current)
     # Enabling resume necessarily differs from the original launch.
