@@ -180,7 +180,7 @@ class Env:
                 model=model_name,
                 sampling=sampling,
                 on_delta=on_delta,
-                train=self.train_request(),
+                train=self.train_request(run),
                 run=run,
                 record=record,
                 live=live,
@@ -192,8 +192,8 @@ class Env:
         finally:
             self._in_flight[replica] -= 1
 
-    def train_request(self) -> TrainRequest | None:
-        """What a train run's worker needs to keep its samples; None for eval."""
+    def train_request(self, run: vf.RunInfo | None = None) -> TrainRequest | None:
+        """Training settings for the dispatched group. Eval uses the worker defaults."""
         return None
 
     async def save(self, directory: str, timeout: float) -> dict[str, RestoreRef]:
@@ -270,12 +270,17 @@ class TrainEnv(Env):
         self.sampling = self.build_sampling(config)
         # Sampling by the first step it applies to; live updates add entries.
         self.sampling_by_step: dict[int, vf.SamplingConfig] = {0: self.sampling}
+        self.token_limits_by_step = {0: config.token_limits()}
         # Truncated policy sampling must ship the sampling masks the trainer replays.
         self.requires_sampling_masks = config.sampling.truncates_distribution() and self.uses_live_policy
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
 
-    def train_request(self) -> TrainRequest:
-        return TrainRequest(algo=self.config.algo.model_dump(mode="json"))
+    def train_request(self, run: vf.RunInfo | None = None) -> TrainRequest:
+        step = run.work.step if isinstance(run, vf.TrainRunInfo) else max(self.token_limits_by_step)
+        start = max(start for start in self.token_limits_by_step if start <= step)
+        return TrainRequest(
+            algo=self.config.algo.model_dump(mode="json"), token_limits=self.token_limits_by_step[start]
+        )
 
     def build_sampling(self, config: TrainSourceConfig) -> vf.SamplingConfig:
         return vf.SamplingConfig(
@@ -288,13 +293,16 @@ class TrainEnv(Env):
         return self.sampling_by_step[max(start for start in self.sampling_by_step if start <= step)]
 
     def reconfigure(self, config: TrainSourceConfig, step: int) -> None:
-        """Adopt this source's new config. Its sampling applies to work dispatched from
+        """Adopt this source's new config. Sampling and token limits apply from
         ``step`` on; earlier groups keep sampling, and train, with the old settings. Its
         algorithm's length penalty applies to every group scored from now on, including
         groups that started before the update."""
         if config.sampling != self.config.sampling:
             self.sampling = self.build_sampling(config)
             self.sampling_by_step[step] = self.sampling
+        limits = config.token_limits()
+        if limits != self.config.token_limits():
+            self.token_limits_by_step[step] = limits
         if config.algo != self.config.algo:
             self.algorithm.reconfigure(config.algo)
         self.config = config

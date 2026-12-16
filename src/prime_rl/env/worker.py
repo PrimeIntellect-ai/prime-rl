@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -14,9 +15,10 @@ import msgpack
 import zmq
 import zmq.asyncio
 from verifiers.v1.clients import ModelContext
+from verifiers.v1.configs.agent import agent_config_fields
 from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.delta import DeltaStreamer
-from verifiers.v1.env import RunSlot
+from verifiers.v1.env import Env, RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
 from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
@@ -41,6 +43,7 @@ from prime_rl.env.types import (
     SaveRequest,
     SaveResponse,
     ScoreRequest,
+    TrainRequest,
 )
 from prime_rl.monitors.file.traces.index import index_record
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
@@ -227,6 +230,21 @@ def read_restore(path: str) -> tuple[str, dict] | None:
         return None
 
 
+def with_token_limits(env: Env, train: TrainRequest) -> Env:
+    """Share the serving resources, but never mutate the config used by concurrent episodes."""
+    agents = agent_config_fields(env.config)
+    overrides = {
+        name: agents[name].model_copy(update=limits)
+        for name, limits in train.token_limits.items()
+        if any(getattr(agents[name], key) != value for key, value in limits.items())
+    }
+    if not overrides:
+        return env
+    local = copy(env)
+    local.config = env.config.model_copy(update=overrides)
+    return local
+
+
 class EnvWorker:
     """Execute episodes through one Verifiers env and stream their traces over ZMQ."""
 
@@ -318,13 +336,14 @@ class EnvWorker:
         # No client is built or cached here — each rollout constructs its own from
         # `req.client` and closes it, so a training run's changing model leaves nothing behind.
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
+        env = with_token_limits(self.env, req.train) if req.train and req.train.token_limits else self.env
         task = self._build_task(req.task_data)
         restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
         if restored is not None:
             episode_id, point = restored
             slot = RunSlot(task, id=episode_id, restore=point)
         else:
-            (slot,) = self.env.slots(task)
+            (slot,) = env.slots(task)
 
         async def send_delta(delta: dict) -> None:
             if not req.live and (delta := progress_delta(delta)) is None:
@@ -337,7 +356,7 @@ class EnvWorker:
         self._slots[request_id.decode()] = slot
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
-                episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
+                episode = await env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the

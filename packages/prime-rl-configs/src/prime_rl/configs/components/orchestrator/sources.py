@@ -10,7 +10,7 @@ from prime_rl.configs.blocks.algorithm import AlgoConfig, GRPOAlgoConfig
 from prime_rl.configs.components.env_worker_pool import ServeConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
-from prime_rl.utils.diff import Frozen, Live
+from prime_rl.utils.diff import Frozen, Live, LiveChildren
 
 
 class EnvConfig(BaseConfig):
@@ -87,6 +87,24 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
 
 class TrainSourceConfig(EnvConfig):
     """One training source: an environment plus its sampling, group size, algorithm and curriculum."""
+
+    env: Annotated[
+        SerializeAsAny[vf.EnvConfig], LiveChildren(vf.AgentConfig, frozenset({"max_turn_tokens", "max_total_tokens"}))
+    ] = vf.SingleAgentEnvConfig()
+    """Each training role's reply and cumulative token limits are live. Other environment fields are fixed at launch."""
+
+    @model_validator(mode="after")
+    def validate_token_limits(self):
+        for name, agent in agent_config_fields(self.env).items():
+            if agent.max_total_tokens is not None and agent.max_total_tokens <= 0:
+                raise ValueError(f"Agent '{name}' needs a positive max_total_tokens or null")
+        return self
+
+    def token_limits(self) -> dict[str, dict[str, int | None]]:
+        return {
+            name: {"max_turn_tokens": agent.max_turn_tokens, "max_total_tokens": agent.max_total_tokens}
+            for name, agent in agent_config_fields(self.env).items()
+        }
 
     sampling: TrainSamplingConfig = TrainSamplingConfig()
     """Per-env sampling overrides. Unset fields inherit from the group-level train sampling config."""

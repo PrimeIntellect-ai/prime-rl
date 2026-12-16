@@ -1,11 +1,13 @@
 """Compare two configs for a live update: what changed, and which changes are frozen.
 
-A field is frozen unless it is ``Annotated`` with ``Live()``. A live field changes freely
+Fields default to frozen. ``LiveChildren`` selects allowed fields on child models.
+A field annotated with ``Live()`` changes freely
 with everything below it, including swapping its value for None or for another config
 class. An unmarked sub-config is compared field by field, and so is an unmarked list of
 sub-configs of the same length, by position: live fields below them stay live. Any other
 change to an unmarked field is frozen. A sub-config annotated with ``Frozen()`` is frozen
-with everything below it, live fields included."""
+with everything below it, live fields included. ``LiveChildren`` selects fields on
+child models owned by another package, without modifying their shared schema."""
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,12 +32,27 @@ class Frozen:
     live: bool = False
 
 
-def _live(info: FieldInfo, live: bool | None) -> bool | None:
-    """Whether a field below a field whose state is ``live`` is live: True, False, or
-    None while no marker has decided it."""
+@dataclass(frozen=True)
+class LiveChildren:
+    """Allow only ``fields`` on direct children of the given type to change."""
+
+    model: type[BaseModel]
+    fields: frozenset[str]
+
+
+_LiveScope = bool | LiveChildren | frozenset[str] | None
+
+
+def _live(model: BaseModel, name: str, info: FieldInfo, live: _LiveScope) -> _LiveScope:
+    if isinstance(live, LiveChildren):
+        return live.fields if isinstance(getattr(model, name), live.model) else False
+    if isinstance(live, frozenset):
+        return name in live
     if live is not None:
         return live
     for metadata in info.metadata:
+        if isinstance(metadata, LiveChildren):
+            return metadata
         marked = getattr(metadata, "live", None)
         if marked is not None:
             return marked
@@ -62,14 +79,14 @@ def diff_config(old: BaseModel, new: BaseModel) -> ConfigDiff:
     return diff
 
 
-def _diff_value(old: Any, new: Any, path: str, diff: ConfigDiff, live: bool | None = None) -> None:
+def _diff_value(old: Any, new: Any, path: str, diff: ConfigDiff, live: _LiveScope = None) -> None:
     """``live``: True at or below a LIVE field, False at or below a FROZEN one."""
     if old == new:
         return
     if isinstance(old, BaseModel) and type(old) is type(new):
         for name, info in type(old).model_fields.items():
             field_path = f"{path}.{name}" if path else name
-            _diff_value(getattr(old, name), getattr(new, name), field_path, diff, _live(info, live))
+            _diff_value(getattr(old, name), getattr(new, name), field_path, diff, _live(old, name, info, live))
         return
     if (
         isinstance(old, list)
@@ -81,22 +98,20 @@ def _diff_value(old: Any, new: Any, path: str, diff: ConfigDiff, live: bool | No
         for index, (old_item, new_item) in enumerate(zip(old, new)):
             _diff_value(old_item, new_item, f"{path}[{index}]", diff, live)
         return
-    if live:
+    if live is True:
         diff.changes.append(ConfigChange(path=path, old=to_jsonable_python(old), new=to_jsonable_python(new)))
     else:
         diff.frozen.append(path)
 
 
-def frozen_raw_changes(
-    model: BaseModel, dumped: dict, raw: dict, path: str = "", live: bool | None = None
-) -> list[str]:
+def frozen_raw_changes(model: BaseModel, dumped: dict, raw: dict, path: str = "", live: _LiveScope = None) -> list[str]:
     """Paths of frozen fields that ``raw`` (a submitted config dict) changes from ``dumped``
     (``model`` dumped to JSON). Unlike ``diff_config``, this needs no validated new config,
     so it still reports frozen changes that also make the new config invalid."""
     changes = []
     for name, info in type(model).model_fields.items():
-        field_live = _live(info, live)
-        if name not in raw or raw[name] == dumped[name] or field_live:
+        field_live = _live(model, name, info, live)
+        if name not in raw or raw[name] == dumped[name] or field_live is True:
             continue
         field_path = f"{path}.{name}" if path else name
         value, raw_value = getattr(model, name), raw[name]

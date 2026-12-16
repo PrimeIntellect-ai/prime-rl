@@ -1,6 +1,6 @@
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 from verifiers.v1.configs.client import ClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.trace import RunInfo
@@ -44,6 +44,11 @@ class TrainRequest(BaseModel):
 
     algo: dict
     """The source's dumped `AlgoConfig`."""
+
+    token_limits: dict[str, dict[Literal["max_turn_tokens", "max_total_tokens"], PositiveInt | None]] = Field(
+        default_factory=dict
+    )
+    """Per-role token caps for this group. A missing role keeps its worker default."""
 
 
 class SampleToScore(BaseModel):
