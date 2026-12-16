@@ -6,10 +6,8 @@ import pytest
 
 from prime_rl.inference import patches
 from prime_rl.inference.patches import (
-    monkey_patch_aux_output_pd_backport,
     monkey_patch_nixl_sliding_window_backoff,
-    monkey_patch_routed_experts_with_pd_connectors,
-    skip_remote_prefill_partial_block,
+    monkey_patch_warn_pd_decode_load_refused,
 )
 
 
@@ -28,8 +26,7 @@ def _kv_cache_manager(block_size=4):
 def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 
-    monkey_patch_aux_output_pd_backport()
-    monkey_patch_routed_experts_with_pd_connectors()
+    monkey_patch_warn_pd_decode_load_refused()
     connector = AuxOutputSchedulerConnector(_kv_cache_manager(), num_objects=24)
     refused = patches._PD_DECODE_LOADS_REFUSED
 
@@ -54,26 +51,6 @@ def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
     # unaligned load without retained rows: it recomputes the prompt to produce them, which is counted and logged.
     assert connector.cap_external_hit(decode(0), 0, 9) == 0
     assert refused["count"] == 1
-
-
-def test_remote_prefill_partial_first_block_is_not_buffered():
-    from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
-    from vllm.distributed.aux_output_connector.worker import _WorkerRequestState
-
-    rows = np.arange(12 * 3 * 2, dtype=np.uint8).reshape(12, 3, 2)
-    buffer = RoutedExpertsBuffer(np.dtype("uint8"), (3, 2), 4, 1, 8, 2)
-    state = _WorkerRequestState(emit_cursor=6)
-    worker = SimpleNamespace(_buffer=buffer, _requests={"r": state})
-    skip_remote_prefill_partial_block(worker)
-
-    # The first forward starts mid-block at token 6; without the skip the buffer asserts.
-    assert buffer.capture("r", 6, rows[6:7]) == []
-    state.capture_cursor = 7
-    assert buffer.capture("r", 7, rows[7:9]) == []
-    state.capture_cursor = 9
-    [(start, block)] = buffer.capture("r", 9, rows[9:12])
-    assert start == 8
-    np.testing.assert_array_equal(block, rows[8:12])
 
 
 def _generate_routed_experts(prompt_ids, output_ids, rows, prompt_start):

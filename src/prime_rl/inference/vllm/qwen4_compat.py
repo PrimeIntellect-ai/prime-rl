@@ -1,8 +1,8 @@
-"""Compatibility shim enabling Qwen4 MoE (``qwen4_moe``) on vLLM 0.34.
+"""Compatibility shim enabling Qwen4 MoE (``qwen4_moe``) on vLLM 0.35.
 
-Qwen4 MoE is architecturally identical to Qwen3.8 Flash Next (``qwen4_exp``), which vLLM 0.34
+Qwen4 MoE is architecturally identical to Qwen3.8 Flash Next (``qwen4_exp``), which vLLM 0.35
 already implements with generic Triton hyper-connection, GDN, QSA, and PLE kernels. Remove once
-prime-rl bumps to vLLM >= 0.35 (vllm-project/vllm#71659).
+prime-rl bumps to a vLLM release with vllm-project/vllm#71659 (merged after the 0.35 branch cut).
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def _patch_qwen4_config_loading() -> None:
 
 
 def patch_qwen4_moe() -> None:
-    """Register Qwen4 MoE (``Qwen4MoeForConditionalGeneration``) and ``qwen4`` parsers on vLLM 0.34."""
+    """Register Qwen4 MoE (``Qwen4MoeForConditionalGeneration``) and ``qwen4`` parsers on vLLM 0.35."""
     from vllm.config import engram as engram_cfg
     from vllm.config import vllm as vllm_cfg
     from vllm.model_executor.models import config as model_configs
@@ -174,13 +174,8 @@ def patch_qwen4_moe() -> None:
         "Qwen4MoeForConditionalGeneration",
         "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
     )
-    causal_cfg = getattr(
-        model_configs, "Qwen4ExpForCausalLMConfig", model_configs.Qwen4ExpForConditionalGenerationConfig
-    )
-    model_configs.MODELS_CONFIG_MAP.setdefault("Qwen4MoeForCausalLM", causal_cfg)
-    model_configs.MODELS_CONFIG_MAP.setdefault(
-        "Qwen4MoeForConditionalGeneration", model_configs.Qwen4ExpForConditionalGenerationConfig
-    )
+    for arch in _QWEN4_MOE_ARCHS:
+        model_configs.MODELS_CONFIG_MAP.setdefault(arch, model_configs.Qwen4ExpForConditionalGenerationConfig)
     for arch in _QWEN4_MOE_ARCHS:
         engram_cfg._NGRAM_LAYER_FIELDS.setdefault(arch, "ple_layer_ids")
     vllm_cfg.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = vllm_cfg.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | frozenset(

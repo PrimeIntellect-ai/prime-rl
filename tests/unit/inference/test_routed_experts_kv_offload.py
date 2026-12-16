@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.inference.patches import _first_loaded_block, _routed_experts_load_limit, _track_externally_loaded_blocks
+from prime_rl.inference.patches import _routed_experts_load_limit
 
 
 def _request(prompt_start, kv_transfer_params=None, num_output_tokens=0):
@@ -30,81 +30,6 @@ def test_routed_experts_load_limit(prompt_start, num_computed_tokens, kv_transfe
     assert _routed_experts_load_limit(request, num_computed_tokens, block_size=64) == limit
 
 
-def test_externally_loaded_blocks_cut_lower_start_hits():
-    import torch
-    from vllm.sampling_params import SamplingParams
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-    from vllm.v1.request import Request
-
-    bs = 16
-    init_none_hash(sha256)
-    spec = AttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
-    manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=bs, hash_block_size=bs)
-    loaded = _track_externally_loaded_blocks(manager, gid=0, block_size=bs)
-    hasher = get_request_block_hasher(bs, sha256)
-
-    def request(rid, tokens, start):
-        params = SamplingParams(max_tokens=1, routed_experts_prompt_start=start)
-        return Request(rid, tokens, params, None, block_hasher=hasher)
-
-    # A multi-turn request loads its 64-token prefix externally (the clamp allows it: start=64)...
-    prefix = list(range(64))
-    a = request("a", prefix + list(range(500, 520)), start=64)
-    manager.allocate_slots(a, 20, num_external_computed_tokens=64)
-    a.num_computed_tokens = a.num_tokens
-    manager.free(a)
-    # ...so a first-turn request (start=0) hitting that prefix locally must cut the hit at block 0,
-    # while a later turn (start=64) keeps it.
-    blocks, num_local, _ = manager.get_computed_blocks(request("b", prefix + [7, 7], start=0))
-    assert num_local == 64
-    assert _first_loaded_block(blocks.get_block_ids()[0], loaded, 0, bs) == 0
-    assert _first_loaded_block(blocks.get_block_ids()[0], loaded, 64, bs) is None
-    # Reallocating the blocks to a new owner clears them.
-    assert manager.allocate_slots(request("c", list(range(1000, 1176)), start=0), 176) is not None
-    assert not loaded
-
-
-def test_cut_patch_takes_upstream_max_cache_hit_length():
-    import torch
-    from vllm.sampling_params import SamplingParams
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-    from vllm.v1.request import Request
-
-    from prime_rl.inference.patches import monkey_patch_routed_experts_cut_loaded_prefix_hits
-
-    monkey_patch_routed_experts_cut_loaded_prefix_hits()
-    bs = 16
-    init_none_hash(sha256)
-    spec = AttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
-    manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=bs, hash_block_size=bs)
-    hasher = get_request_block_hasher(bs, sha256)
-    a = Request("a", list(range(70)), SamplingParams(max_tokens=1), None, block_hasher=hasher)
-    manager.allocate_slots(a, 70)
-    a.num_computed_tokens = a.num_tokens
-    manager.free(a)
-
-    # The scheduler passes the AuxOutput connector's cap positionally.
-    scheduler = SimpleNamespace(connector=None, kv_cache_manager=manager, _prime_rl_loaded_blocks=None)
-    b = Request("b", list(range(70)), SamplingParams(max_tokens=1), None, block_hasher=hasher)
-    _, num_local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, b, 32)
-    assert num_local == 32
-    _, num_local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, b)
-    assert num_local == 64
-
-
 def test_offload_loads_below_prompt_start_need_no_retained_rows():
     import torch
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -112,12 +37,8 @@ def test_offload_loads_below_prompt_start_need_no_retained_rows():
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-    from prime_rl.inference.patches import (
-        monkey_patch_aux_output_pd_backport,
-        monkey_patch_clamp_kv_offload_loads_for_routed_experts,
-    )
+    from prime_rl.inference.patches import monkey_patch_clamp_kv_offload_loads_for_routed_experts
 
-    monkey_patch_aux_output_pd_backport()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
     group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})

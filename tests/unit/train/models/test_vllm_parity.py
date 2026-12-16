@@ -454,7 +454,8 @@ CASES = [
                 kv_source_layer_ids=[1, 3],
                 index_source_layer_ids=[1, 3, 5],
                 candidate_source_layer_id=3,
-                candidate_topk_blocks=4,
+                # vLLM's sparse candidate scoring (on by default) needs at least 64 candidate entries.
+                candidate_topk_blocks=8,
                 candidate_block_size=8,
                 index_head_dim=128,
                 index_topk=16,
@@ -638,6 +639,9 @@ CASES = [
                 n_routed_experts=8,
                 num_experts_per_tok=2,
                 intermediate_size=128,
+                # vLLM's config defaults these to 0 (no cap); Inkling 2 checkpoints set them.
+                mlp_gate_softcap=4.0,
+                mlp_up_softcap=25.0,
             ),
             architectures=["Inkling2ForConditionalGeneration"],
         ),
@@ -667,6 +671,9 @@ CASES = [
                 n_routed_experts=8,
                 num_experts_per_tok=2,
                 intermediate_size=128,
+                # vLLM's config defaults these to 0 (no cap); Inkling 2 checkpoints set them.
+                mlp_gate_softcap=4.0,
+                mlp_up_softcap=25.0,
                 loop_config=dict(core_start=2, core_end=6, num_passes=3, gate_rank=16, is_varloop=False),
             ),
             architectures=["Inkling2LoopForConditionalGeneration"],

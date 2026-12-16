@@ -24,7 +24,8 @@ _topk_clamp: int | None = None
 _stock_init = kernel_sm90.FlashAttentionDSABackwardSm90.__init__
 _sm100_topk_clamp: int | None = None
 _sm100_stock_init = kernel_sm100.FlashAttentionDSABackwardSm100.__init__
-# The `generic_m64` backend's kernels: the stock one and deterministic / relay / rank subclasses.
+# The `generic_m64` backend's kernels: the stock one and, since cuDNN frontend 1.32, one deterministic subclass per
+# dKV shard count, relay cluster size or (1.33) conflict-rank dKV layout.
 _SM100_GENERIC_KERNELS = (
     kernel_sm100.FlashAttentionDSABackwardSm100,
     *kernel_sm100_deterministic._DETERMINISTIC_KERNELS.values(),
@@ -43,8 +44,6 @@ def topk_clamp(max_slots: int) -> int:
 
 
 def main_kernel_key(key: tuple) -> tuple:
-    # Since cuDNN frontend 1.33, the SM90 main compile key is a `_Sm90MainCompileKey` NamedTuple
-    # with `have_topk_length` and `max_topk` fields (rather than a plain tuple ending in them).
     if not isinstance(key, interface_sm90._Sm90MainCompileKey):
         raise RuntimeError(f"unexpected cuDNN SM90 DSA main-kernel key type {type(key).__name__}: {key}")
     if not key.have_topk_length:
@@ -94,12 +93,7 @@ class ExecutorCache(dict):
         normalized_key = self.normalize_key(key)
         dict.__setitem__(self, normalized_key, compiled)
         seconds = time.perf_counter() - self.miss_time
-        if self.max_topk_position is None:
-            max_topk = ""
-        elif hasattr(normalized_key, "max_topk"):
-            max_topk = f" with max_topk {normalized_key.max_topk}"
-        else:
-            max_topk = f" with max_topk {normalized_key[self.max_topk_position]}"
+        max_topk = "" if self.max_topk_position is None else f" with max_topk {normalized_key[self.max_topk_position]}"
         get_logger().info(f"Compiled the cuDNN DSA backward {self.kernel} kernel{max_topk} in {seconds:.2f}s")
 
 
@@ -142,11 +136,11 @@ def sm100_main_kernel_key(key: tuple) -> tuple:
 
 
 def _sm100_init_with_clamped_max_topk(
-    self, element_dtype, head_dim, head_dim_v, block_tile, max_topk=0, *args, **kwargs
+    self, element_dtype, head_dim, head_dim_v, block_tile, max_topk=0, pool_size=0
 ) -> None:
     if _sm100_topk_clamp is not None and type(self) in _SM100_GENERIC_KERNELS:
         max_topk = _sm100_topk_clamp
-    _sm100_stock_init(self, element_dtype, head_dim, head_dim_v, block_tile, max_topk, *args, **kwargs)
+    _sm100_stock_init(self, element_dtype, head_dim, head_dim_v, block_tile, max_topk, pool_size)
 
 
 def patch_sm100_compile_cache() -> None:

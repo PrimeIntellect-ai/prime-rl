@@ -23,18 +23,12 @@ def apply_shared_vllm_patches():
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
-    # Before the routed-experts patches below, which wrap the connector methods it replaces.
-    monkey_patch_aux_output_pd_backport()
-    monkey_patch_routed_experts_with_pd_connectors()
+    monkey_patch_aux_output_deferred_head_rows()
+    monkey_patch_warn_pd_decode_load_refused()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
-    if not routes_in_kv_enabled():
-        # Routes in the KV cache cap prefix hits at the emit start under a KV connector instead.
-        monkey_patch_routed_experts_cut_loaded_prefix_hits()
-    monkey_patch_routed_experts_layer_visits()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     monkey_patch_strip_routed_experts_from_chat()
     monkey_patch_skip_prompt_routing_for_chat()
-    monkey_patch_dp_coordinator_startup_timeout()
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
     monkey_patch_moe_runner_loads_score_correction_bias()
@@ -84,7 +78,6 @@ def apply_shared_vllm_patches():
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
-    monkey_patch_nixl_rehandshake_on_remote_disconnect()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     monkey_patch_drop_reservation_of_failed_kv_load()
@@ -97,127 +90,6 @@ def apply_shared_vllm_patches():
     # Set by `server()` when the LoRA target modules include no expert layers.
     if os.environ.get("PRIME_NO_MOE_LORA") == "1":
         monkey_patch_no_moe_lora()
-
-
-def _is_nixl_remote_disconnect(error: BaseException | None) -> bool:
-    if error is None:
-        return False
-    try:
-        from vllm.distributed import nixl_utils
-
-        disconnect_cls = getattr(nixl_utils, "nixlRemoteDisconnectError", None)
-    except Exception:
-        disconnect_cls = None
-    if (
-        isinstance(disconnect_cls, type)
-        and issubclass(disconnect_cls, BaseException)
-        and isinstance(error, disconnect_cls)
-    ):
-        return True
-    return type(error).__name__ == "nixlRemoteDisconnectError" or "NIXL_ERR_REMOTE_DISCONNECT" in str(error)
-
-
-def monkey_patch_nixl_rehandshake_on_remote_disconnect():
-    """Backport of vllm-project/vllm#68047 + #68227 for NIXL pull mode.
-
-    When a UCX endpoint between prefill and decode drops (e.g. peer restart or transport fault), NIXL reports
-    ``NIXL_ERR_REMOTE_DISCONNECT`` while keeping the dead peer's metadata loaded. Stock vLLM v0.34.0 only invalidates
-    a failed peer when ``check_remote_metadata`` reports it missing, so every subsequent pull from that peer fails
-    until process restart. Invalidating the peer on ``nixlRemoteDisconnectError`` lets vLLM's existing drain, backoff,
-    and re-handshake path reconnect automatically (skipping peers whose agents were already removed, per #68227).
-    """
-    import inspect
-    import logging
-    import time
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
-
-    cls = base_worker.NixlBaseConnectorWorker
-    if getattr(cls._cleanup_remote_engines, "_prime_rl_nixl_remote_disconnect", False):
-        return
-
-    logger = logging.getLogger(base_worker.__name__)
-    has_upstream_disconnect = "error" in inspect.signature(cls._handle_failed_transfer).parameters
-    original_cleanup_engines = cls._cleanup_remote_engines
-
-    if has_upstream_disconnect:
-        # vLLM already has #68047; keep only the #68227 guard so an engine whose agents were
-        # removed before a stale disconnect completes is never marked invalid.
-        def _cleanup_remote_engines_guard(self) -> None:
-            if self._TRANSFER_MODE == "pull":
-                disconnected = getattr(self, "_disconnected_remote_engines", None)
-                if disconnected:
-                    with self._handshake_lock:
-                        if self._handshake_futures:
-                            return
-                    disconnected.intersection_update(self._remote_agents.keys())
-            original_cleanup_engines(self)
-
-        _cleanup_remote_engines_guard._prime_rl_nixl_remote_disconnect = True
-        cls._cleanup_remote_engines = _cleanup_remote_engines_guard
-        return
-
-    original_log_failure = cls._log_failure
-    original_cleanup_engine = cls._cleanup_remote_engine
-
-    def _log_failure(
-        self,
-        failure_type: str,
-        req_id: str | None = None,
-        msg: str = "",
-        error: BaseException | None = None,
-        meta=None,
-        **kwargs,
-    ):
-        if (
-            self._TRANSFER_MODE == "pull"
-            and failure_type in ("transfer_exception", "transfer_setup_failed")
-            and _is_nixl_remote_disconnect(error)
-        ):
-            engine_id = kwargs.get("dst_engine_id")
-            if engine_id is None:
-                req_meta = (
-                    meta if meta is not None else (self._recving_metadata.get(req_id) if req_id is not None else None)
-                )
-                if req_meta is not None and req_meta.remote is not None:
-                    engine_id = req_meta.remote.engine_id
-            if engine_id is not None:
-                self.__dict__.setdefault("_disconnected_remote_engines", set()).add(engine_id)
-        return original_log_failure(self, failure_type, req_id, msg=msg, error=error, meta=meta, **kwargs)
-
-    def _cleanup_remote_engines(self) -> None:
-        if self._TRANSFER_MODE != "pull":
-            return original_cleanup_engines(self)
-        disconnected = getattr(self, "_disconnected_remote_engines", None)
-        if disconnected:
-            with self._handshake_lock:
-                if self._handshake_futures:
-                    return
-            now = time.perf_counter()
-            for engine_id in list(self._failed_remote_engines - self._invalid_remote_engines):
-                if engine_id in disconnected:
-                    # #68227: skip an engine whose agents were already removed (no NIXL state left).
-                    if engine_id in self._remote_agents:
-                        logger.warning("NIXL lost the connection to remote engine %s.", engine_id)
-                        self._mark_remote_engine_invalid(engine_id, now)
-                    self._failed_remote_engines.discard(engine_id)
-            disconnected.clear()
-        return original_cleanup_engines(self)
-
-    def _cleanup_remote_engine(self, engine_id, *args, **kwargs) -> None:
-        try:
-            return original_cleanup_engine(self, engine_id, *args, **kwargs)
-        finally:
-            disconnected = getattr(self, "_disconnected_remote_engines", None)
-            if disconnected is not None:
-                disconnected.discard(engine_id)
-
-    _log_failure._prime_rl_nixl_remote_disconnect = True
-    _cleanup_remote_engines._prime_rl_nixl_remote_disconnect = True
-    _cleanup_remote_engine._prime_rl_nixl_remote_disconnect = True
-    cls._log_failure = _log_failure
-    cls._cleanup_remote_engines = _cleanup_remote_engines
-    cls._cleanup_remote_engine = _cleanup_remote_engine
 
 
 def monkey_patch_nixl_bidirectional_single_pull():
@@ -830,28 +702,19 @@ ENGINE_GC_THRESHOLDS = (50_000, 20, 100)
 
 
 def monkey_patch_engine_gc():
-    """Freeze the startup heap and raise GC thresholds in EngineCore (vLLM only freezes) and the GPU workers."""
+    """Raise GC thresholds wherever vLLM freezes the startup heap: EngineCore and the GPU workers (vLLM only freezes)."""
     import gc
 
+    from vllm.utils import gc_utils
     from vllm.v1.engine import core
-    from vllm.v1.worker.gpu_worker import Worker
-
-    original_freeze_gc_heap = core.freeze_gc_heap
-    original_compile_or_warm_up_model = Worker.compile_or_warm_up_model
+    from vllm.v1.worker import gpu_worker
 
     def freeze_gc_heap():
-        original_freeze_gc_heap()
+        gc_utils.freeze_gc_heap()
         gc.set_threshold(*ENGINE_GC_THRESHOLDS)
-
-    def compile_or_warm_up_model(self, *args, **kwargs):
-        result = original_compile_or_warm_up_model(self, *args, **kwargs)
-        gc.collect()
-        gc.freeze()
-        gc.set_threshold(*ENGINE_GC_THRESHOLDS)
-        return result
 
     core.freeze_gc_heap = freeze_gc_heap
-    Worker.compile_or_warm_up_model = compile_or_warm_up_model
+    gpu_worker.freeze_gc_heap = freeze_gc_heap
 
 
 def monkey_patch_packed_aux_outputs():
@@ -992,80 +855,27 @@ def monkey_patch_minimax_m2_think_end_passthrough():
     minimax_m2.minimax_m2_config = _patched_config
 
 
-def monkey_patch_aux_output_pd_backport():
-    """Keep skipped partial-first-block rows on `AuxOutputWorkerConnector` for deferred emissions.
-
-    vLLM 0.35 includes vllm-project/vllm#62056 (scheduler rowless-block tracking and worker `buffer_start`),
-    so only the deferred-emission worker fix remains.
-    """
+def monkey_patch_aux_output_deferred_head_rows():
+    """Serve a deferred routed-experts emission after a mid-block KV load (`prime_rl.inference.vllm.aux_output_pd`)."""
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
     from prime_rl.inference.vllm import aux_output_pd
 
-    if getattr(AuxOutputWorkerConnector._commit_output, "_prime_rl_deferred_head", False):
-        return
-
-    orig_cleanup = getattr(AuxOutputWorkerConnector, "_cleanup_request", None)
-    if orig_cleanup is not None:
-
-        def _cleanup_request(self, request_id):
-            aux_output_pd._head_cache(self).pop(request_id, None)
-            return orig_cleanup(self, request_id)
-
-        AuxOutputWorkerConnector._cleanup_request = _cleanup_request
-
-    orig_reset = getattr(AuxOutputWorkerConnector, "reset", None)
-    if orig_reset is not None:
-
-        def _reset(self, *args, **kwargs):
-            aux_output_pd._head_cache(self).clear()
-            return orig_reset(self, *args, **kwargs)
-
-        AuxOutputWorkerConnector.reset = _reset
-
-    aux_output_pd._commit_output._prime_rl_deferred_head = True
     AuxOutputWorkerConnector._commit_output = aux_output_pd._commit_output
 
 
-def monkey_patch_routed_experts_with_pd_connectors():
-    """Let vLLM's routed-experts capture (AuxOutput connector) run on NIXL P/D instances.
+def monkey_patch_warn_pd_decode_load_refused():
+    """Warn when a P/D decode instance refuses a KV load because the request asks for rows from before its end.
 
-    vLLM 0.34 rejects routed-experts capture with P/D connectors; vllm-project/vllm#62056 removed that check
-    together with the scheduler and worker changes backported in `monkey_patch_aux_output_pd_backport`. Under
-    its protocol the prefill instance returns rows ``[start, R)``, where ``R`` stops short of the prompt by the
-    connector's prefill backoff, and the decode request asks for rows from ``R`` on
-    (``routed_experts_prompt_start``, set by the P/D router), so the decode instance's KV load ends at its emit
-    start and is admitted without rows. A decode load refused because the request asks for rows from earlier on
-    (an older router) is logged. Delete once vLLM includes #62056.
+    The prefill instance returns rows ``[start, R)``, where ``R`` stops short of the prompt by the connector's
+    prefill backoff, and the decode request asks for rows from ``R`` on (``routed_experts_prompt_start``, set by the
+    P/D router), so the decode instance's KV load ends at its emit start and is admitted without rows.
     """
-    from vllm.config.vllm import VllmConfig
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
-
-    original_verify = VllmConfig._verify_aux_output_compatibility
-    if getattr(original_verify, "_prime_rl_allows_pd", False):
-        return
-
-    def _verify_aux_output_compatibility(config):
-        kv_transfer_config = config.kv_transfer_config
-        if kv_transfer_config is None or not kv_transfer_config.has_connector("NixlConnector"):
-            return original_verify(config)
-        # The P/D connector check is the last one; every other check still runs.
-        config.kv_transfer_config = None
-        try:
-            return original_verify(config)
-        finally:
-            config.kv_transfer_config = kv_transfer_config
-
-    original_initialize_output_storage = AuxOutputWorkerConnector.initialize_output_storage
-
-    def initialize_output_storage(self, kv_cache_config):
-        # vLLM builds the buffer here once the KV cache layout is resolved, on the output rank only
-        original_initialize_output_storage(self, kv_cache_config)
-        if self._buffer is not None:
-            skip_remote_prefill_partial_block(self)
 
     original_cap_external_hit = AuxOutputSchedulerConnector.cap_external_hit
+    if getattr(original_cap_external_hit, "_prime_rl_warns_pd_decode", False):
+        return
 
     def cap_external_hit(self, request, num_local, num_external):
         num_admitted = original_cap_external_hit(self, request, num_local, num_external)
@@ -1073,10 +883,8 @@ def monkey_patch_routed_experts_with_pd_connectors():
             _warn_pd_decode_load_refused(request, num_local + num_external)
         return num_admitted
 
-    _verify_aux_output_compatibility._prime_rl_allows_pd = True
-    VllmConfig._verify_aux_output_compatibility = _verify_aux_output_compatibility
+    cap_external_hit._prime_rl_warns_pd_decode = True
     AuxOutputSchedulerConnector.cap_external_hit = cap_external_hit
-    AuxOutputWorkerConnector.initialize_output_storage = initialize_output_storage
 
 
 _PD_DECODE_LOADS_REFUSED = {"count": 0, "last_warning": -math.inf}
@@ -1106,27 +914,6 @@ def _warn_pd_decode_load_refused(request, load_end: int) -> None:
         "0.2.9 or later."
     )
     _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
-
-
-def skip_remote_prefill_partial_block(worker) -> None:
-    """Make an AuxOutput worker skip the mid-block start of a remotely prefilled request's first forward."""
-    from vllm.utils.math_utils import cdiv
-
-    buffer = worker._buffer
-    capture = buffer.capture
-    block_size = buffer.block_size
-    buffer_starts: dict[str, int] = {}
-
-    def _capture(request_id, token_start, rows):
-        state = worker._requests[request_id]
-        if state.capture_cursor is None and token_start % block_size and state.emit_cursor >= token_start:
-            # The rows before this token exist only on the prefill instance, so this block is never
-            # published. Buffer from the next block; this step's rows are still emitted directly.
-            buffer_starts[request_id] = cdiv(token_start, block_size) * block_size
-        skip = min(max(buffer_starts.get(request_id, 0) - token_start, 0), len(rows))
-        return capture(request_id, token_start + skip, rows[skip:])
-
-    buffer.capture = _capture
 
 
 def _is_pd_decode_request(request) -> bool:
@@ -1160,7 +947,7 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
     of every block in it, and it retains rows for at most twice the GPU KV cache's blocks. A CPU offload tier
     holds far more than that, so without the clamp nearly every multi-turn reload of an evicted prefix would be
     refused and recomputed. A clamped load ends at or before the emit start, so the scheduler admits it whole
-    and marks its blocks as having no rows (`monkey_patch_aux_output_pd_backport`).
+    and marks its blocks as having no rows.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
@@ -1201,121 +988,6 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
     _max_loadable_tokens._prime_rl_routed_experts_clamp = True
     OffloadingConnector._max_loadable_tokens = _max_loadable_tokens
     MooncakeStoreConnector.get_num_new_matched_tokens = _get_num_new_matched_tokens
-
-
-def _track_externally_loaded_blocks(kv_cache_manager, gid: int, block_size: int) -> set[int]:
-    """Live set of block ids (in KV cache group ``gid``) filled by an external KV load since their last allocation.
-
-    Such blocks enter the GPU prefix cache, but no forward pass on this instance stored their routing rows.
-    """
-    from vllm.utils.math_utils import cdiv
-
-    loaded: set[int] = set()
-    block_pool = kv_cache_manager.block_pool
-    get_new_blocks = block_pool.get_new_blocks
-    allocate_slots = kv_cache_manager.allocate_slots
-
-    def _get_new_blocks(num_blocks):
-        blocks = get_new_blocks(num_blocks)
-        loaded.difference_update(block.block_id for block in blocks)
-        return blocks
-
-    def _allocate_slots(request, num_new_tokens, *args, **kwargs):
-        blocks = allocate_slots(request, num_new_tokens, *args, **kwargs)
-        num_external = kwargs.get("num_external_computed_tokens", 0)
-        if blocks is not None and num_external:
-            start = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
-            block_ids = kv_cache_manager.get_block_ids(request.request_id)[gid]
-            loaded.update(block_ids[start // block_size : cdiv(start + num_external, block_size)])
-        return blocks
-
-    block_pool.get_new_blocks = _get_new_blocks
-    kv_cache_manager.allocate_slots = _allocate_slots
-    return loaded
-
-
-def _first_loaded_block(block_ids: list[int], loaded: set[int], prompt_start: int, block_size: int) -> int | None:
-    """Index of the first block in ``block_ids`` holding rows from ``prompt_start`` on that was filled by a load."""
-    return next((i for i in range(prompt_start // block_size, len(block_ids)) if block_ids[i] in loaded), None)
-
-
-def monkey_patch_routed_experts_cut_loaded_prefix_hits():
-    """Cut local prefix-cache hits at externally loaded blocks that a request needs routing rows from.
-
-    The load clamp keeps the loading request safe, but the loaded blocks then serve local prefix
-    hits. A later request with a lower ``routed_experts_prompt_start`` would need their rows, which
-    this instance never stored, and the engine step would fail with ``BlockObjectStoreError``. Such
-    hits are cut at the first loaded block, so the rest is recomputed. Requests with output (resumed
-    after preemption) and decode-side P/D requests need no prompt rows from the store.
-    """
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
-    if getattr(Scheduler._get_local_prefix_cache_hit, "_prime_rl_routed_experts_cut", False):
-        return
-
-    original_init = Scheduler.__init__
-    original_get_local_prefix_cache_hit = Scheduler._get_local_prefix_cache_hit
-
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self._prime_rl_loaded_blocks = None
-        if self.aux_output_connector is None or self.connector is None:
-            return
-        groups = self.kv_cache_config.kv_cache_groups
-        gid = next(
-            i for i, g in enumerate(groups) if not g.host_resident and issubclass(g.manager_cls, FullAttentionManager)
-        )
-        block_size = groups[gid].block_size
-        self._prime_rl_loaded_blocks = (
-            gid,
-            block_size,
-            _track_externally_loaded_blocks(self.kv_cache_manager, gid, block_size),
-        )
-
-    def _get_local_prefix_cache_hit(self, request, max_cache_hit_length=None):
-        hit = original_get_local_prefix_cache_hit(self, request, max_cache_hit_length)
-        if self._prime_rl_loaded_blocks is None or request.num_output_tokens or _is_pd_decode_request(request):
-            return hit
-        gid, block_size, loaded = self._prime_rl_loaded_blocks
-        start = request.sampling_params.routed_experts_prompt_start
-        cut = _first_loaded_block(hit[0].get_block_ids()[gid], loaded, start, block_size) if loaded else None
-        if cut is None:
-            return hit
-        # Redo the lookup capped at the cut, so every KV cache group (e.g. Mamba) agrees on the hit.
-        kv_cache_manager = self.kv_cache_manager
-        keep = cut * block_size // self.block_size * self.block_size
-        blocks, num_local, num_uncached = kv_cache_manager.coordinator.find_longest_cache_hit(
-            request.block_hashes, keep
-        )
-        boundary = num_local + num_uncached if num_uncached else 0
-        return kv_cache_manager.create_kv_cache_blocks(blocks), num_local, boundary, False
-
-    _get_local_prefix_cache_hit._prime_rl_routed_experts_cut = True
-    Scheduler.__init__ = __init__
-    Scheduler._get_local_prefix_cache_hit = _get_local_prefix_cache_hit
-
-
-def monkey_patch_routed_experts_layer_visits():
-    """Size the routed-experts capture buffer by layer visits when a model defines them.
-
-    The buffer has one row per hidden layer. A looped model (Inkling 2 Mini) runs some layers several
-    times and routes anew each time, so its text config exposes ``num_layer_visits`` and its MoE layers
-    capture to one row per visit.
-    """
-    from vllm.model_executor.layers.fused_moe import routed_experts_capturer
-
-    original = routed_experts_capturer._get_routed_experts_shape
-    if getattr(original, "_prime_rl_layer_visits", False):
-        return
-
-    def _get_routed_experts_shape(vllm_config):
-        num_layers, num_experts, num_experts_per_tok = original(vllm_config)
-        num_visits = getattr(vllm_config.model_config.hf_text_config, "num_layer_visits", None)
-        return num_visits or num_layers, num_experts, num_experts_per_tok
-
-    _get_routed_experts_shape._prime_rl_layer_visits = True
-    routed_experts_capturer._get_routed_experts_shape = _get_routed_experts_shape
 
 
 def monkey_patch_strip_routed_experts_from_chat():
@@ -1412,150 +1084,30 @@ def _patch_qwen35_moe_lora_format():
 def _patch_lora_key_prefix():
     """Accept both bare-suffix and fully-qualified expert module names in LoRA adapters.
 
-    Copy of vLLM 0.34.0's ``LoRAModel.from_local_checkpoint`` with one change: the
-    ``.experts`` branch of ``check_unexpected_modules`` accepts either the bare suffix
-    (``down_proj``) or the qualified per-expert name (``experts.N.down_proj``), where
-    upstream only accepts the qualified form. Our trainer's 2D per-expert adapters
-    (Qwen3.5-MoE) carry names whose qualified form is not in the expected set while
-    the bare suffix is; Qwen3-30B-A3B adapters go the other way. Upstream fix
+    vLLM's ``LoRAModel._validate_lora_modules`` accepts an expert module only by its qualified per-expert name
+    (``experts.N.down_proj``). Our trainer's 2D per-expert adapters (Qwen3.5-MoE) carry names whose qualified form is
+    not in the expected set while the bare suffix (``down_proj``) is; Qwen3-30B-A3B adapters go the other way. Expert
+    modules whose bare suffix is expected are accepted here; vLLM checks the rest. Upstream fix
     vllm-project/vllm#38522 was closed unmerged, so this stays.
     """
-    from vllm.lora.lora_model import (
-        LoRAModel,
-        MoEEPLoadSpec,
-        PEFTHelper,
-        WeightsMapper,
-        _is_remote_expert_key,
-        get_lora_id,
-        is_base_embedding_weights,
-        os,
-        parse_fine_tuned_lora_name,
-        safetensors,
-    )
+    from vllm.lora.lora_model import LoRAModel, is_base_embedding_weights, parse_fine_tuned_lora_name
 
-    def _patched_from_local_checkpoint(
-        cls,
-        lora_dir: str,
-        expected_lora_modules: set[str],
-        peft_helper: PEFTHelper,
-        *,
-        lora_model_id: int | None = None,
-        device: str = "cuda",
-        dtype: torch.dtype | None = None,
-        model_vocab_size: int | None = None,
-        weights_mapper: WeightsMapper | None = None,
-        skip_prefixes: list[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
-        unsupported_lora_modules: set[str] | None = None,
-    ) -> "LoRAModel":
-        """Create a LoRAModel from a local checkpoint.
+    original = LoRAModel._validate_lora_modules.__func__
+    if getattr(original, "_prime_rl_bare_expert_names", False):
+        return
 
-        Args:
-            lora_dir: The local path that has lora data.
-            expected_lora_modules: Name of modules that are expected to be
-                replaced by lora.
-            peft_helper: Loaded lora configuration information.
-            lora_model_id: LoRA model id. If not given, automatically set by
-                a global counter.
-            device: Device where the lora model is loaded.
-            dtype: dtype of the lora model weights.
-            skip_prefixes: List of module name prefixes to skip during loading.
-                Models can define this to skip modules not used in inference
-                (e.g., MTP layers). Format: ["mtp."]
-            moe_ep_spec: When 2D FusedMoE LoRA modules are present with
-                expert parallelism enabled, the (ep_rank, local, global)
-                slicing metadata shared across all MoE layers. Non-local
-                expert weights are skipped at read time instead of being
-                loaded and discarded later.
-            unsupported_lora_modules: Full names of model layers that match
-                expected_lora_modules but are not wrapped by LoRA, such as
-                BERT's pooler.dense. LoRA weights on them are unexpected.
+    def _validate_lora_modules(cls, module_names, expected_lora_modules, peft_helper, weights_mapper, *args):
+        def bare_expert(lora_module: str) -> bool:
+            if is_base_embedding_weights(lora_module) or "base_layer" in lora_module:
+                return False
+            module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
+            return ".experts" in module_name and module_name.rsplit(".", 1)[-1] in expected_lora_modules
 
-        Returns:
-            Loaded LoRA Model.
-        """
-        lora_tensor_path = os.path.join(lora_dir, "adapter_model.safetensors")
-        lora_bin_file_path = os.path.join(lora_dir, "adapter_model.bin")
-        lora_pt_file_path = os.path.join(lora_dir, "adapter_model.pt")
+        rest = [name for name in module_names if not bare_expert(name)]
+        return original(cls, rest, expected_lora_modules, peft_helper, weights_mapper, *args)
 
-        tensors: dict[str, torch.Tensor] = {}
-        unexpected_modules: list[list[str] | str] = []
-
-        def check_unexpected_modules(modules: dict):
-            for lora_module in modules.keys():  # noqa
-                if is_base_embedding_weights(lora_module):
-                    continue
-                # Handle PEFT file format where experts.base_layer is the
-                # gate_up_proj and experts is the down_proj
-                if "base_layer" in lora_module:
-                    continue
-                # Skip modules based on model-defined prefixes
-                if skip_prefixes and cls._should_skip_module(lora_module, skip_prefixes):
-                    continue
-                module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
-                base_name = module_name.rsplit(".", 1)[-1]
-                # Case for expert lora weights.
-                ## START PATCHED CODE (upstream only accepts the qualified form)
-                if ".experts" in module_name:
-                    expert_suffix = module_name.split(".")[-1]
-                    experts_qualified = "experts" + module_name.split(".experts", 1)[-1]
-                    if expert_suffix not in expected_lora_modules and experts_qualified not in expected_lora_modules:
-                        unexpected_modules.append(module_name)
-                ## END PATCHED CODE
-
-                elif base_name not in expected_lora_modules and base_name not in (peft_helper.modules_to_save or ()):
-                    unexpected_modules.append(module_name)
-
-                elif module_name in (unsupported_lora_modules or ()):
-                    unexpected_modules.append(f"{module_name} (not a LoRA layer)")
-
-            if unexpected_modules:
-                raise ValueError(
-                    f"While loading {lora_dir}, expected"
-                    f" target modules in {expected_lora_modules}"
-                    f" but received {unexpected_modules}."
-                    f" Please verify that the loaded LoRA module is correct"
-                )
-
-        if os.path.isfile(lora_tensor_path):
-            # Find unexpected modules.
-            # Use safetensor key as a source of truth to find expected modules.
-            # in peft if you have target_modules A, B, C and C does not exist
-            # in the model it won’t error and model will be trained with A, B
-            # loraified. C won’t exist in the safetensor but it will exist in
-            # the target_modules of the adapter_config.json.
-            unexpected_modules = []
-            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:  # type: ignore
-                # Load tensors if there are only expected modules.
-                check_unexpected_modules(f)
-                for module in f.keys():  # noqa
-                    if moe_ep_spec is not None and _is_remote_expert_key(module, moe_ep_spec):
-                        continue
-                    tensors[module] = f.get_tensor(module)
-        elif os.path.isfile(lora_bin_file_path) or os.path.isfile(lora_pt_file_path):
-            lora_file_path = lora_bin_file_path if os.path.isfile(lora_bin_file_path) else lora_pt_file_path
-            tensors = torch.load(lora_file_path, map_location=device, weights_only=True)
-            check_unexpected_modules(tensors)
-            if moe_ep_spec is not None:
-                # `.bin`/`.pt` adapters can't be lazy-loaded, but pruning
-                # the dict here still frees the non-local expert tensors
-                # before the dtype cast / pin_memory work that follows.
-                tensors = {k: v for k, v in tensors.items() if not _is_remote_expert_key(k, moe_ep_spec)}
-        else:
-            raise ValueError(f"{lora_dir} doesn't contain tensors")
-
-        return cls.from_lora_tensors(
-            lora_model_id=get_lora_id() if lora_model_id is None else lora_model_id,
-            tensors=tensors,
-            peft_helper=peft_helper,
-            device=device,
-            dtype=dtype,
-            model_vocab_size=model_vocab_size,
-            weights_mapper=weights_mapper,
-            skip_prefixes=skip_prefixes,
-        )
-
-    LoRAModel.from_local_checkpoint = classmethod(_patched_from_local_checkpoint)
+    _validate_lora_modules._prime_rl_bare_expert_names = True
+    LoRAModel._validate_lora_modules = classmethod(_validate_lora_modules)
 
 
 def monkey_patch_minimax_m2_for_lora():
@@ -1644,39 +1196,6 @@ def monkey_patch_no_moe_lora():
         self.is_lora_enabled = False
 
     FusedMoEConfig.__post_init__ = _patched__post_init__
-
-
-def monkey_patch_dp_coordinator_startup_timeout():
-    """Raise the DP coordinator startup timeout from vLLM's hard-coded 120s.
-
-    The coordinator child process is spawned on the DP-rank-0 API server while
-    every engine-core rank on the node is importing and loading weights, so its
-    own spawn-time re-import can exceed the hard-coded timeout under that CPU/IO
-    contention (seen on multi-node disaggregated GLM-5.1 launches). Configurable
-    via PRIME_DP_COORDINATOR_STARTUP_TIMEOUT (seconds, default 300).
-    """
-    import multiprocessing.connection
-    import os
-
-    from vllm.v1.engine.coordinator import DPCoordinator
-
-    timeout = float(os.environ.get("PRIME_DP_COORDINATOR_STARTUP_TIMEOUT", "300"))
-
-    def _patched_wait_for_zmq_addrs(self, zmq_addr_pipe):
-        try:
-            ready = multiprocessing.connection.wait([zmq_addr_pipe, self.proc.sentinel], timeout=timeout)
-            if not ready:
-                raise RuntimeError(
-                    f"DP Coordinator process failed to report ZMQ addresses within {timeout}s during startup."
-                )
-            try:
-                return zmq_addr_pipe.recv()
-            except EOFError:
-                raise RuntimeError("DP Coordinator process failed during startup.") from None
-        finally:
-            zmq_addr_pipe.close()
-
-    DPCoordinator._wait_for_zmq_addrs = _patched_wait_for_zmq_addrs
 
 
 def monkey_patch_minimax_m2_named_norm_loaders():
