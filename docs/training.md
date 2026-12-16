@@ -153,7 +153,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `--run.name <name>` | Run name, also the run directory name under `<output_dir>` (override the directory separately via `--run.dir`). Auto-generated as `<envs>--<model>--<short-id>` when unset, so every launch gets a fresh, readable run directory. Set an explicit name for a predictable path — required to resume the run later. |
 | `--clean` | Wipe the run directory before starting. Useful when re-running a named run during iteration. |
 | `--max-steps N` | Stop after `N` trainer steps. Overrides the config value. |
-| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. The fastest way to debug a misbehaving config. |
+| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. With `[slurm]`, they go to `<run_dir>/launcher/bundles/<run id>/resolved/`, since the job creates its attempt when it starts. The fastest way to debug a misbehaving config. |
 
 ### Algorithms
 
@@ -794,7 +794,8 @@ Each process copies its stdout and stderr into `<run_dir>/logs/attempt_<n>/<key>
 ├── engine.log                   # symlink → engine/node_0.log on multi-node
 ├── engine-{prefill,decode}.log  # per-role engines of a disaggregated deployment
 ├── router.log                   # the router in front of the engines
-├── modelexpress-server.log      # the job's ModelExpress server, if the run starts one
+├── modelexpress-server.log      # the run's ModelExpress server, if it starts one
+├── mooncake.log                 # the run's Mooncake master, if it starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
