@@ -1214,6 +1214,18 @@ def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_ch
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
 
 
+def test_sft_single_node_takes_no_inference_gpus_by_default():
+    config = SFTConfig.model_validate({})
+
+    assert config.deployment.num_infer_gpus == 0
+    assert {name: p.gpus_per_node for name, p in config.placement().items()} == {"trainer": 1}
+
+
+def test_sft_online_evals_with_inference_require_inference_gpus():
+    with pytest.raises(ValidationError, match="set deployment.num_infer_gpus"):
+        SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
+
+
 @pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
 def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     config = SFTConfig.model_validate(
@@ -2479,7 +2491,13 @@ def test_sft_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.entrypoints.launcher import write_configs
 
     config = SFTConfig.model_validate(
-        {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
+        {
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+            "resume": {"step": 5},
+            "output_dir": tmp_path,
+        }
     )
     write_configs(config, tmp_path / "configs", "sft")
 
@@ -2592,7 +2610,12 @@ def test_sft_sections_keep_the_values_the_user_wrote():
     assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
     scratch = SFTConfig.model_validate(
-        {"model": {"init": {"type": "scratch"}}, "eval": SFT_ONLINE_EVAL, "inference": {}}
+        {
+            "model": {"init": {"type": "scratch"}},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+        }
     )
     assert scratch.inference.vllm.load_format is None
     assert scratch.engine_configs()["engine"].vllm.load_format == "dummy"
