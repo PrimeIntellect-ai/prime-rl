@@ -12,15 +12,12 @@ from prime_rl.configs.blocks.algorithm import (
     MaxRLAlgoConfig,
     RAEAlgoConfig,
 )
-from prime_rl.configs.blocks.length_penalty import (
-    CostLengthPenaltyConfig,
-    LinearLengthPenaltyConfig,
-    LinearSubagentLengthPenaltyConfig,
-)
+from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig, ModelPricingConfig
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
+from prime_rl.orchestrator.algo.budget import evaluate_budget, extract_execution_graph
 from prime_rl.orchestrator.algo.echo import EchoAlgorithm
-from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
@@ -164,12 +161,6 @@ def _scalar(episode: vf.Episode) -> float:
     return advantage
 
 
-def _length_penalty_tokens(trace: vf.Trace, subagent_token_weight: float) -> tuple[float, float]:
-    """The output and new input tokens GRPO's length penalty weighs."""
-    output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
-    return output + subagent_token_weight * subagent_output, input + subagent_token_weight * subagent_input
-
-
 def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
     """Drive ``algo.score_group`` over the group's heads."""
     heads = [episode_head(episode) for episode in group]
@@ -224,55 +215,59 @@ def test_grpo_length_weighted_baseline():
     # per-token advantage is zero-mean across the group's trainable tokens
     assert 30 * advs[0] + 10 * advs[1] == pytest.approx(0.0, abs=1e-6)
     # with a length penalty, the weighted baseline applies to the shaped rewards:
-    # penalty = mean(r) * 0.5 * L / max(L) = [0.25, 1/12], shaped = [0.75, -1/12], b = (30 * 0.75 - 10 / 12) / 40
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+    # outputs = [30, 10], penalty = 0.01 * output = [0.3, 0.1], shaped = [0.7, -0.1]
+    # b = (30 * 0.7 + 10 * (-0.1)) / 40 = 20 / 40 = 0.5
+    cfg = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        model=ModelPricingConfig(output_cost_per_million=10_000.0),
+    )
     group = [
         _build_episode(1.0, sampled_lengths=[10, 20], obs_lengths=[5]),
         _build_episode(0.0, sampled_lengths=[10]),
     ]
     advs = _grpo(group, length_penalty=cfg, length_weighted_baseline=True)
-    assert advs == pytest.approx([0.75 - 65 / 120, -1 / 12 - 65 / 120])
+    assert advs == pytest.approx([0.7 - 0.5, -0.1 - 0.5])
 
 
-def _cost_shaped(group: list[vf.Episode], weight: float, w_out: float, w_in: float) -> list[float]:
-    """Each rollout's reward minus its own clipped cost: weight per weighted token."""
+def _budget_shaped(group: list[vf.Episode], cfg: LengthPenaltyConfig) -> list[float]:
     shaped = []
     for episode in group:
-        output, input, subagent_output, subagent_input = length_penalty_tokens(episode.traces[0])
-        cost = w_out * (output + subagent_output) + w_in * (input + subagent_input)
-        shaped.append(episode.traces[0].reward - min(1.0, weight * cost))
+        trace = episode.traces[0]
+        budget = evaluate_budget(extract_execution_graph(trace), cfg)
+        penalty = cfg.lambda_cost * budget.cost + cfg.lambda_time * budget.time
+        if cfg.max_penalty is not None:
+            penalty = min(penalty, cfg.max_penalty)
+        shaped.append(trace.reward - penalty)
     return shaped
 
 
-def test_cost_penalty_charges_each_rollout_its_own_cost():
+def test_budget_penalty_charges_each_rollout_its_own_cost():
     def group():
         return [_make_episode(1.0, 10), _make_episode(1.0, 40), _make_episode(0.0, 10), _make_episode(0.0, 40)]
 
-    lengths = [length_penalty_tokens(episode.traces[0]) for episode in group()]
-    assert lengths[0][0] < lengths[1][0] and lengths[0] == lengths[2] and lengths[1] == lengths[3]
-    cfg = CostLengthPenaltyConfig(weight=5e-3, num_output_tokens_weight=1.0, num_input_tokens_weight=0.25)
-    shaped = _cost_shaped(group(), 5e-3, 1.0, 0.25)
-    # solved and failed rollouts pay the same for the same length: no pass-rate scaling, no correctness gating
+    cfg = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        model=ModelPricingConfig(output_cost_per_million=5_000.0, input_cost_per_million=1_250.0),
+    )
+    shaped = _budget_shaped(group(), cfg)
+    # solved and failed rollouts pay the same for the same cost: no pass-rate scaling, no group normalization
     assert shaped[0] - shaped[1] == pytest.approx(shaped[2] - shaped[3]) and shaped[3] < shaped[2] < 0
     assert _grpo(group(), length_penalty=cfg) == pytest.approx([s - sum(shaped) / 4 for s in shaped], abs=1e-6)
 
     # a rollout's shaped reward does not depend on the rest of its group
     solo = [_make_episode(1.0, 10), _make_episode(0.0, 10)]
-    shaped_solo = _cost_shaped(solo, 5e-3, 1.0, 0.25)
-    assert shaped_solo[0] == pytest.approx(shaped[0])
+    assert _budget_shaped(solo, cfg)[0] == pytest.approx(shaped[0])
 
-    # the input weight only scales the input term
-    no_input = CostLengthPenaltyConfig(weight=5e-3, num_input_tokens_weight=0.0)
-    shaped_out = _cost_shaped(group(), 5e-3, 1.0, 0.0)
-    assert _grpo(group(), length_penalty=no_input) == pytest.approx(
-        [s - sum(shaped_out) / 4 for s in shaped_out], abs=1e-6
+    # max_penalty clips large penalties when set
+    clipped = LengthPenaltyConfig(
+        lambda_cost=1e6,
+        max_penalty=1.0,
+        model=ModelPricingConfig(output_cost_per_million=1_000.0),
     )
+    assert _grpo(group(), length_penalty=clipped) == pytest.approx([0.5, 0.5, -0.5, -0.5], abs=1e-6)
 
-    # the penalty is clipped at 1: past 1 / weight cost tokens, a success scores 0 and a failure -1
-    huge = CostLengthPenaltyConfig(weight=1e3)
-    assert _grpo(group(), length_penalty=huge) == pytest.approx([0.5, 0.5, -0.5, -0.5], abs=1e-6)
-    # weight 0 is plain GRPO
-    off = CostLengthPenaltyConfig(weight=0.0)
+    # lambda_cost = lambda_time = 0 reduces to plain GRPO
+    off = LengthPenaltyConfig(lambda_cost=0.0, lambda_time=0.0)
     assert _grpo(group(), length_penalty=off) == pytest.approx(_grpo(group()), abs=1e-6)
 
     # a group where every rollout failed is not charged
@@ -289,13 +284,17 @@ def test_cost_penalty_charges_each_rollout_its_own_cost():
         ("max_turn_tokens", [], False),
     ],
 )
-def test_cost_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, exempt):
+def test_budget_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, exempt):
     group = [_make_episode(1.0, 40), _make_episode(-1.0, 40)]
     group[1].traces[0].stop(stop)
-    cfg = CostLengthPenaltyConfig(weight=5e-3)
+    kwargs = dict(
+        lambda_cost=1.0,
+        model=ModelPricingConfig(output_cost_per_million=5_000.0, input_cost_per_million=5_000.0),
+    )
     if skip_stop_conditions is not None:
-        cfg = CostLengthPenaltyConfig(weight=5e-3, skip_stop_conditions=skip_stop_conditions)
-    shaped = _cost_shaped(group, 5e-3, 1.0, 1.0)
+        kwargs["skip_stop_conditions"] = skip_stop_conditions
+    cfg = LengthPenaltyConfig(**kwargs)
+    shaped = _budget_shaped(group, cfg)
     if exempt:
         shaped[1] = -1.0
     expected = [s - sum(shaped) / 2 for s in shaped]
@@ -324,25 +323,12 @@ def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
         assert sum(weights) == pytest.approx(1.0)
 
 
-# --------------------------------------------------------------------------
-# GRPO linear length penalty: pass_rate-scaled penalty before the baseline.
-# --------------------------------------------------------------------------
-
-
-def test_linear_equal_lengths_reduce_to_plain_grpo():
-    """Equal completion length and turns → every rollout takes the same penalty
-    fraction, so subtracting it leaves the centered advantages unchanged."""
-    penalized = _grpo(
-        _make_group(rewards=[1.0, 0.0, 1.0], completion_lengths=[10, 10, 10], num_turns=[2, 2, 2]),
-        length_penalty=LinearLengthPenaltyConfig(),
-    )
-    plain = _grpo(_make_group(rewards=[1.0, 0.0, 1.0], completion_lengths=[10, 10, 10], num_turns=[2, 2, 2]))
-    assert penalized == pytest.approx(plain, abs=1e-6)
-
-
 def test_grpo_reconfigure_applies_new_length_penalty():
     """A live update swaps the penalty for groups scored afterwards."""
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+    cfg = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        model=ModelPricingConfig(output_cost_per_million=10_000.0),
+    )
     algo = GRPOAlgorithm(GRPOAlgoConfig(), clients=None)
     algo.reconfigure(GRPOAlgoConfig(length_penalty=cfg))
     group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 0.0], completion_lengths=[10, 20, 30])]
@@ -354,216 +340,30 @@ def test_grpo_reconfigure_applies_new_length_penalty():
     )
 
 
-def test_linear_completion_term_penalizes_longer():
-    """With only the completion term, longer completions get a larger penalty and a
-    lower advantage; advantages stay zero-mean."""
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    advs = _grpo(_make_group(rewards=[0.5, 0.5, 0.5], completion_lengths=[10, 20, 30]), length_penalty=cfg)
-    assert advs[0] > advs[1] > advs[2]
-    assert sum(advs) == pytest.approx(0.0, abs=1e-6)
-
-
-def test_linear_context_term_penalizes_more_context():
-    """The context term penalizes non-completion (prompt / tool-response) tokens: at
-    equal completion length, more context tokens yields a lower advantage."""
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.0, num_input_tokens_weight=0.25, num_turns_weight=0.0)
-    group = [
-        _build_episode(0.5, sampled_lengths=[10], obs_lengths=[]),
-        _build_episode(0.5, sampled_lengths=[10], obs_lengths=[100]),
-    ]
-    advs = _grpo(group, length_penalty=cfg)
-    assert advs[0] > advs[1]
-    assert sum(advs) == pytest.approx(0.0, abs=1e-6)
-
-
-def test_linear_turns_term_penalizes_more_turns():
-    """The turns term penalizes higher turn counts at equal token lengths."""
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.0, num_input_tokens_weight=0.0, num_turns_weight=0.25)
-    advs = _grpo(
-        _make_group(rewards=[0.5, 0.5], completion_lengths=[100, 100], num_turns=[1, 4]),
-        length_penalty=cfg,
-    )
-    assert advs[0] > advs[1]
-    assert sum(advs) == pytest.approx(0.0, abs=1e-6)
-
-
-@pytest.mark.parametrize("subagent_token_weight", [0.0, 0.7, 1.0])
-@pytest.mark.parametrize("term", ["num_output_tokens_weight", "num_input_tokens_weight", "num_turns_weight"])
-def test_linear_subagent_tokens_follow_semantic_edges(subagent_token_weight, term):
-    episode = _build_episode(0.5, sampled_lengths=[1])
-    trace = episode.traces[0]
-    trace.nodes.clear()
-    trace.calls.clear()
-
-    def turn(parent, input_tokens, output_tokens, links=()):
-        prompt_id = len(trace.nodes)
-        trace.nodes.append(vf.MessageNode(parent=parent, message=vf.UserMessage(content="q")))
-        node_id = len(trace.nodes)
-        trace.nodes.append(
-            vf.MessageNode(
-                parent=prompt_id,
-                message=vf.AssistantMessage(content="a"),
-                sampled=True,
-                token_ids=[1] * output_tokens,
-                mask=[True] * output_tokens,
-                semantic_parents=[vf.ParentLink(node=source, type=kind) for source, kind in links],
-            )
-        )
-        trace.calls.append(
-            vf.ModelCall(
-                node=node_id,
-                usage=vf.Usage(prompt_tokens=input_tokens - 5, cached_input_tokens=5, completion_tokens=output_tokens),
-            )
-        )
-        return node_id
-
-    root = turn(None, 100, 10)
-    child = turn(None, 115, 20, [(root, "subagent_call")])
-    child_next = turn(child, 142, 30, [(child, "continuation")])
-    summary = turn(None, 200, 40, [(child_next, "compaction_attempt")])
-    resumed = turn(None, 60, 50, [(summary, "compaction")])
-    nested = turn(None, 70, 60, [(resumed, "subagent_call")])
-    root_next = turn(
-        root,
-        125,
-        80,
-        [(root, "continuation"), (resumed, "subagent_return"), (nested, "agent_message"), (child, "vendor:review")],
-    )
-    # A cancel closes a causal loop without changing which agent owns either turn.
-    trace.nodes[child_next].semantic_parents.append(vf.ParentLink(node=root_next, type="subagent_cancel"))
-
-    # Branches have separate physical roots; continued history is not recounted.
-    expected_output = 90 + 200 * subagent_token_weight
-    expected_input = 115 + 452 * subagent_token_weight
-    assert _length_penalty_tokens(trace, subagent_token_weight) == pytest.approx((expected_output, expected_input))
-    restored = vf.WireTrace.model_validate_json(trace.model_dump_json())
-    assert _length_penalty_tokens(restored, subagent_token_weight) == pytest.approx((expected_output, expected_input))
-
-    unlabelled = episode.model_copy(deep=True)
-    for node in unlabelled.traces[0].nodes:
-        node.semantic_parents.clear()
-    assert _length_penalty_tokens(unlabelled.traces[0], subagent_token_weight) == pytest.approx((290, 567))
-
-    cfg = LinearSubagentLengthPenaltyConfig(
-        num_output_tokens_weight=0.0,
-        num_input_tokens_weight=0.0,
-        num_turns_weight=0.0,
-        subagent_token_weight=subagent_token_weight,
-    )
-    setattr(cfg, term, 0.25)
-    expected = {"num_output_tokens_weight": expected_output / 290, "num_input_tokens_weight": expected_input / 567}
-    # both rollouts pass (pass rate 1): half the 0.25 penalty gap lands on each side of the baseline
-    advantage = 0.125 * (1 - expected.get(term, 1.0))
-    assert _grpo([episode, unlabelled], length_penalty=cfg) == pytest.approx([advantage, -advantage], abs=1e-6)
-    assert trace.reward == 0.5
-    assert trace.num_turns == 7
-    assert sum(sum(node.mask) for node in trace.nodes) == 290
-
-    # The plain linear penalty keeps its trace metrics and ignores semantic labels.
-    linear = LinearLengthPenaltyConfig.model_validate(
-        {k: v for k, v in cfg.model_dump().items() if k not in ("type", "subagent_token_weight")}
-    )
-    assert _grpo([episode, unlabelled], length_penalty=linear) == pytest.approx([0.0, 0.0], abs=1e-6)
-    peer = _build_episode(0.5, sampled_lengths=[10])
-    traces = [trace, peer.traces[0]]
-    counts = {
-        "num_output_tokens_weight": [t.num_output_tokens for t in traces],
-        "num_input_tokens_weight": [t.num_total_tokens - t.num_output_tokens for t in traces],
-        "num_turns_weight": [t.num_turns for t in traces],
-    }[term]
-    penalties = [0.25 * count / max(max(counts), 1) for count in counts]
-    mean_penalty = sum(penalties) / len(penalties)
-    assert _grpo([episode, peer], length_penalty=linear) == pytest.approx(
-        [mean_penalty - penalty for penalty in penalties], abs=1e-6
-    )
-
-
-@pytest.mark.parametrize("penalty_type", [LinearLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig])
-@pytest.mark.parametrize("term", ["num_output_tokens_weight", "num_input_tokens_weight", "num_turns_weight"])
-def test_length_penalty_ignores_discarded_compactions(penalty_type, term):
-    episode = _build_episode(0.5, sampled_lengths=[5])
-    trace = episode.traces[0]
-    trace.calls[0].usage = vf.Usage(prompt_tokens=10, completion_tokens=5)
-    trace.nodes.extend(
-        [
-            vf.MessageNode(parent=1, message=vf.UserMessage(content="summarize")),
-            vf.MessageNode(
-                parent=2,
-                message=vf.AssistantMessage(content="discarded"),
-                sampled=True,
-                token_ids=[1],
-                mask=[True],
-                semantic_parents=[vf.ParentLink(node=1, type="compaction_attempt")],
-            ),
-            vf.MessageNode(
-                parent=2,
-                message=vf.AssistantMessage(content="summary"),
-                sampled=True,
-                token_ids=[2] * 10,
-                mask=[True] * 10,
-                semantic_parents=[vf.ParentLink(node=1, type="compaction_attempt")],
-            ),
-            vf.MessageNode(parent=None, message=vf.UserMessage(content="summary")),
-            vf.MessageNode(
-                parent=5,
-                message=vf.AssistantMessage(content="answer"),
-                sampled=True,
-                token_ids=[3] * 15,
-                mask=[True] * 15,
-                semantic_parents=[vf.ParentLink(node=4, type="compaction")],
-            ),
-        ]
-    )
-    trace.calls.extend(
-        [
-            vf.ModelCall(node=3, usage=vf.Usage(prompt_tokens=1000, completion_tokens=1000)),
-            vf.ModelCall(node=4, usage=vf.Usage(prompt_tokens=20, completion_tokens=10)),
-            vf.ModelCall(node=6, usage=vf.Usage(prompt_tokens=30, completion_tokens=15)),
-        ]
-    )
-    assert _length_penalty_tokens(trace, 1.0) == pytest.approx((30, 45))
-    restored = vf.WireTrace.model_validate_json(trace.model_dump_json())
-    assert _length_penalty_tokens(restored, 1.0) == pytest.approx((30, 45))
-
-    # The same trained work and context, with no discarded generation.
-    peer = episode.model_copy(deep=True)
-    peer.traces[0].nodes[3].sampled = False
-    peer.traces[0].nodes[3].mask = [False]
-    peer.traces[0].calls[1].usage = vf.Usage(prompt_tokens=0, completion_tokens=0)
-    kwargs = dict(num_output_tokens_weight=0.0, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    kwargs[term] = 0.25
-    penalty = penalty_type(**kwargs)
-    assert _grpo([episode, peer], length_penalty=penalty) == pytest.approx([0.0, 0.0], abs=1e-6)
-
-
 # --------------------------------------------------------------------------
 # Shaped reward: the reward each advantage derives from, recorded with it.
 # --------------------------------------------------------------------------
 
-OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+OUTPUT_ONLY = LengthPenaltyConfig(
+    lambda_cost=1.0,
+    model=ModelPricingConfig(output_cost_per_million=10_000.0),
+)
 
 
 @pytest.mark.parametrize(
     "length_penalty,rewards,expected",
     [
         (None, [1.0, 0.0], [1.0, 0.0]),
-        # pass_rate * 0.5 * output / max output, with outputs [10, 40]
-        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
-        (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
-        # weight * output, whatever the rest of the group
-        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
+        # 0.01 * output_tokens on [10, 40] -> penalties [0.1, 0.4]
+        (OUTPUT_ONLY, [1.0, 0.0], [0.9, -0.4]),
         # groups where no rollout passed and no reward is above 0 are not charged
-        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
-        (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),
-        (CostLengthPenaltyConfig(weight=1e-2), [-0.2, -0.1], [-0.2, -0.1]),
-        # partial credit where no rollout passed is charged, as before Task.passed (the linear
-        # scale, the pass rate, is 0 there)
-        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [0.3, 0.4], [0.2, 0.0]),
-        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.3, 0.4], [0.3, 0.4]),
-        # a group where every rollout passed is charged in full
-        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.8], [0.875, 0.3]),
-        (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.8], [0.875, 0.3]),
-        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.8], [0.9, 0.4]),
+        (OUTPUT_ONLY, [0.0, 0.0], [0.0, 0.0]),
+        (OUTPUT_ONLY, [-0.2, -0.1], [-0.2, -0.1]),
+        # partial credit where no rollout passed is still charged
+        (OUTPUT_ONLY, [0.3, 0.4], [0.2, 0.0]),
+        # groups where every rollout passed are charged in full
+        (OUTPUT_ONLY, [1.0, 1.0], [0.9, 0.6]),
+        (OUTPUT_ONLY, [1.0, 0.8], [0.9, 0.4]),
     ],
 )
 def test_grpo_shaped_reward(length_penalty, rewards, expected):
@@ -576,9 +376,16 @@ def test_grpo_shaped_reward(length_penalty, rewards, expected):
     "length_penalty",
     [
         None,
-        LinearLengthPenaltyConfig(),
-        LinearSubagentLengthPenaltyConfig(subagent_token_weight=0.5),
-        CostLengthPenaltyConfig(weight=5e-3, num_input_tokens_weight=0.25),
+        LengthPenaltyConfig(
+            lambda_cost=1.0,
+            lambda_time=0.01,
+            model=ModelPricingConfig(
+                output_cost_per_million=5_000.0,
+                input_cost_per_million=1_250.0,
+                overhead_seconds=0.5,
+                output_tokens_per_second=100.0,
+            ),
+        ),
     ],
 )
 def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_weighted_baseline):
@@ -588,7 +395,7 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
         group = _make_group(rewards, completion_lengths=[10, 40, 25, 5], num_turns=[1, 3, 2, 1])
         traces = [head.traces[0] for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
         shaped = np.array([trace_shaped_reward(trace) for trace in traces])
-        skipped = length_penalty is None or all(r < 0.5 for r in rewards)
+        skipped = length_penalty is None or all(r <= 0.0 for r in rewards)
         if skipped:
             assert np.allclose(shaped, rewards)
         else:
@@ -646,23 +453,7 @@ def test_assign_advantage_zeros_non_trainable():
     assert train_trace(trace)[0].advantages == pytest.approx([0.0, 0.7, 0.0])
 
 
-def test_linear_penalty_scales_with_pass_rate_not_mean_reward():
-    # Signed rewards: the group mean is negative, but one rollout passed. Scaling the penalty by the
-    # mean reward would pay the longer rollout a bonus; the pass rate (1/2) charges it.
-    group = [_make_episode(-0.1, 10), _make_episode(-1.0, 40)]
-    group[0].traces[0].passed = True
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    # penalty = 0.5 * 0.5 * L / max(L) = [0.0625, 0.25], shaped = [-0.1625, -1.25]
-    assert _grpo(group, length_penalty=cfg) == pytest.approx([0.54375, -0.54375], abs=1e-6)
-
-
-@pytest.mark.parametrize(
-    "cfg",
-    [
-        LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0),
-        CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0),
-    ],
-)
+@pytest.mark.parametrize("cfg", [OUTPUT_ONLY])
 @pytest.mark.parametrize("rewards", [[1.0, 0.0], [1.2, 0.7], [0.7, 0.2]])
 def test_length_penalty_without_a_verdict_counts_reward_at_least_one(cfg, rewards):
     """A group without a verdict is shaped as if each reward >= 1 passed, rather than raising."""
@@ -676,13 +467,7 @@ def test_length_penalty_without_a_verdict_counts_reward_at_least_one(cfg, reward
     )
 
 
-@pytest.mark.parametrize(
-    "length_penalty",
-    [
-        LinearLengthPenaltyConfig(**OUTPUT_ONLY),
-        CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0),
-    ],
-)
+@pytest.mark.parametrize("length_penalty", [OUTPUT_ONLY])
 def test_echo_gives_a_uniform_reward_group_no_length_credit(length_penalty):
     """ECHO admits uniform-reward groups for its ce term; their rl advantage stays 0 under a length penalty."""
     group = _make_group([1.0, 1.0], completion_lengths=[10, 40])

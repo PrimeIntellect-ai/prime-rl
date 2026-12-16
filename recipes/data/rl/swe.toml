@@ -15,12 +15,15 @@ group_size = 8
 [orchestrator.train.algo]
 type = "grpo"
 
-# A small pass-rate-scaled penalty on length to prefer shorter episodes in mixed groups.
+# Linear production-aligned cost/time penalty to prefer cheaper, faster trajectories.
 [orchestrator.train.algo.length_penalty]
-type = "linear"
-num_output_tokens_weight = 0.01
-num_input_tokens_weight = 0.01
-num_turns_weight = 0.01
+lambda_cost = 0.05
+lambda_time = 0.0
+
+[orchestrator.train.algo.length_penalty.model]
+input_cost_per_million = 1.0
+cached_input_cost_per_million = 0.1
+output_cost_per_million = 4.0
 
 [[orchestrator.train.source]]
 name = "scaleswe"
