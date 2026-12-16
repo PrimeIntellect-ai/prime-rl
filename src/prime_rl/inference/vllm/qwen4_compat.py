@@ -77,6 +77,47 @@ def _register_qwen4_parsers() -> None:
         ToolParserManager.register_module(["qwen4"], module=Qwen4EngineToolParser)
 
 
+def _patch_qwen4_chat_template() -> None:
+    from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
+    from vllm.renderers import hf
+    from vllm.utils.func_utils import supports_kw
+
+    original = hf.safe_apply_chat_template
+    if getattr(original, "_prime_rl_qwen4", False):
+        return
+
+    # vLLM 0.34 rejects chat requests without a Jinja template before calling the tokenizer.
+    # Qwen4's native encoder can render messages without Jinja, so call it directly only
+    # when template resolution fails and the caller supplied no template.
+    @functools.wraps(original)
+    def apply_chat_template(model_config, tokenizer, conversation, **kwargs):
+        try:
+            return original(model_config, tokenizer, conversation, **kwargs)
+        except ChatTemplateResolutionError:
+            # vLLM subclasses the remote tokenizer to cache its vocabulary.
+            if kwargs.get("chat_template") is not None or not any(
+                cls.__name__ == "Qwen4Tokenizer" and cls.__module__.endswith(".tokenization_qwen4")
+                for cls in type(tokenizer).__mro__
+            ):
+                raise
+
+        # Forward only arguments the native encoder explicitly supports.
+        resolved = {
+            key: value
+            for key, value in kwargs.items()
+            if supports_kw(tokenizer.apply_chat_template, key, allow_var_kwargs=False)
+        }
+        if resolved.setdefault("tokenize", True):
+            resolved.setdefault("return_dict", False)
+        try:
+            return tokenizer.apply_chat_template(conversation=conversation, **resolved)
+        except (TypeError, ValueError) as exc:
+            raise VLLMValidationError(str(exc)) from exc
+
+    apply_chat_template._prime_rl_qwen4 = True
+    hf.safe_apply_chat_template = apply_chat_template
+
+
 def _patch_qwen4_config_loading() -> None:
     import huggingface_hub
     from transformers import AutoConfig, Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
@@ -166,6 +207,7 @@ def patch_qwen4_moe() -> None:
         return
 
     _patch_qwen4_config_loading()
+    _patch_qwen4_chat_template()
     ModelRegistry.register_model(
         "Qwen4MoeForCausalLM",
         "vllm.models.qwen4_exp:Qwen4ExpForCausalLM",
