@@ -21,6 +21,7 @@ from prime_rl.configs.components.orchestrator.curriculum import (
     DifficultyPoolSamplerConfig,
     StandardSamplerConfig,
 )
+from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import build_algorithm
 from prime_rl.orchestrator.curriculum import (
@@ -126,6 +127,8 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     config = SimpleNamespace(
         ratio=1.0,
         group_size=1,
+        min_pass_rate=0.0,
+        max_pass_rate=1.0,
         curriculum=CurriculumConfig(
             sampler=DifficultyPoolSamplerConfig(pools=pools),
             gates={
@@ -170,6 +173,39 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     assert source.on_result(make_rollout(sampled, reward=0.75, advantage=1.0)) is True
     assert source.metrics()["curriculum/test/admission_rate"] == 1.0
     assert source.curricula["test"].sampler.task_rewards == {sampled.key: 0.75}
+
+
+def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
+    config = SimpleNamespace(
+        resolved_name="test",
+        ratio=1.0,
+        group_size=4,
+        min_pass_rate=0.25,
+        max_pass_rate=0.75,
+        curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools)),
+    )
+    env = SimpleNamespace(name="test", tasks=tasks, num_tasks=len(tasks), config=config)
+    source = TrainSource([env])
+    for task, rewards in zip(tasks, [(0.5,) * 4, (1, 0, 0, 0), (1,) * 4]):
+        group = [make_rollout(task, reward=r, advantage=0.0)[0] for r in rewards]
+        dropped = make_rollout(task, reward=0, advantage=0.0)[0]
+        dropped.traces[0].dropped = "excluded"
+        source.on_result([*group, dropped])
+
+    restored = TrainSource([env])
+    restored.load_state_dict(source.state_dict())
+    assert {restored.next_task(step=1).task.key for _ in range(20)} == {tasks[1].key}
+
+    # An in-flight result at the upper bound makes the task eligible again.
+    restored.on_result([make_rollout(tasks[2], reward=r, advantage=0.0)[0] for r in (1, 1, 1, 0)])
+    assert {restored.next_task(step=2).task.key for _ in range(20)} == {tasks[1].key, tasks[2].key}
+
+    config.min_pass_rate, config.max_pass_rate = 0.0, 0.2
+    update = SimpleNamespace(train=SimpleNamespace(source=[config]))
+    restored.reconfigure(ConfigUpdate(revision=1, step=3, config=update, changes=()))
+    assert {restored.next_task(step=3).task.key for _ in range(20)} == {tasks[0].key}
 
 
 def test_difficulty_pools_stack_with_advantage_gate_and_resume_sampling() -> None:
@@ -505,7 +541,7 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             name="grpo",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None, min_pass_rate=0.0, max_pass_rate=1.0),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(

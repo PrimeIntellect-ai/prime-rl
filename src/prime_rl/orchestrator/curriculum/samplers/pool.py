@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
+from prime_rl.orchestrator.algo.base import iter_trainable_traces, pass_rate
 from prime_rl.orchestrator.curriculum.samplers.base import TaskSampler
 from prime_rl.utils.logger import get_logger
 
@@ -47,6 +48,8 @@ class DifficultyPoolSampler(TaskSampler):
         ordered = sorted(self.pools.items(), key=lambda item: item[1].threshold)
         self._ordered_pools = tuple(ordered)
         self.task_rewards: dict[str, float] = {}
+        self.task_pass_rates: dict[str, float] = {}
+        self.pass_rate_window = (0.0, 1.0)
 
     def task_pool(self, task_key: str) -> str | None:
         """Return the task's current pool, or ``None`` until it has a score."""
@@ -59,8 +62,13 @@ class DifficultyPoolSampler(TaskSampler):
         return self._ordered_pools[-1][0]
 
     def __next__(self) -> vf.Task:
+        lower, upper = self.pass_rate_window
         weights = []
         for key in self.keys:
+            rate = self.task_pass_rates.get(key)
+            if rate is not None and not lower <= rate <= upper:
+                weights.append(0.0)
+                continue
             pool = self.task_pool(key)
             weights.append(self.unseen_weight if pool is None else self.pools[pool].weight)
         if not any(weights):
@@ -83,11 +91,16 @@ class DifficultyPoolSampler(TaskSampler):
         if task.key is None:
             raise ValueError("A finalized group is missing Task.key")
         self.task_rewards[task.key] = sum(rewards) / len(rewards)
+        # Reward pools also observe traces without sampled tokens. The window uses only training survivors.
+        survivors = [trace for _, trace in iter_trainable_traces(group)]
+        if survivors:
+            self.task_pass_rates[task.key] = pass_rate(survivors)
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "rng": self.rng.getstate(),
             "task_rewards": dict(self.task_rewards),
+            "task_pass_rates": dict(self.task_pass_rates),
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -95,6 +108,9 @@ class DifficultyPoolSampler(TaskSampler):
         self.rng.setstate(state_dict["rng"])
         task_rewards = state_dict["task_rewards"]
         self.task_rewards = {key: reward for key, reward in task_rewards.items() if key in self.tasks_by_key}
+        self.task_pass_rates = {
+            key: rate for key, rate in state_dict.get("task_pass_rates", {}).items() if key in self.tasks_by_key
+        }
         if removed := len(task_rewards) - len(self.task_rewards):
             get_logger().info(f"Dropped the rewards of {removed} task(s) no longer in the taskset")
 

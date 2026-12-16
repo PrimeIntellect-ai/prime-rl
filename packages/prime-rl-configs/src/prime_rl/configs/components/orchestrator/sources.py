@@ -106,7 +106,9 @@ class TrainSourceConfig(EnvConfig):
     outside the window is skipped like a solved-all or solved-none group: not scored, not
     trained on, and not charged a length penalty. E.g. ``[0.2, 0.8]`` with 16 rollouts trains
     groups with 4-12 passes. The default ``[0, 1]`` filters nothing beyond the solved-all and
-    solved-none skip of RL algorithms. A live change applies to groups finalized after it."""
+    solved-none skip of RL algorithms. The difficulty-pool sampler gives tasks outside the
+    window zero weight based on their latest trainable group. A live change applies to
+    future draws and groups finalized after it."""
 
     max_pass_rate: Annotated[float, Live()] = Field(1.0, ge=0, le=1)
     """Inclusive upper bound of the pass-rate window (see ``min_pass_rate``)."""
