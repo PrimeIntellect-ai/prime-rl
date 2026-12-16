@@ -393,6 +393,33 @@ class InferenceMetricsCollector:
             # Time-keyed rows (step=None): inference metrics are sampled on wall
             # time, not the training step. Fans out to every registered monitor;
             # each monitor stamps its own timestamp.
+            # Keep wall-clock samples visible in hosted logs, including partial scrapes.
+            agg = "inference/agg/"
+            fields = (
+                "generation_tokens:rate/sum",
+                "prompt_tokens:rate/sum",
+                "request_success:rate/sum",
+                "num_requests_running/sum",
+                "num_requests_running/max",
+                "num_requests_waiting/sum",
+                "kv_cache_usage_perc/mean",
+                "kv_cache_usage_perc/max",
+                "num_preemptions:rate/sum",
+                "prefix_cache_hit_rate/pooled",
+                "spec_decode_acceptance_rate/pooled",
+                "spec_decode_acceptance_length/pooled",
+                "time_to_first_token_seconds/p50",
+                "time_to_first_token_seconds/p90",
+                "e2e_request_latency_seconds/p90",
+            )
+            summary = []
+            for field in fields:
+                value = metrics.get(agg + field)
+                if value is None and ":rate" in field:
+                    value = metrics.get(agg + field.replace(":rate", "_total:rate"))
+                if value is not None:
+                    summary.append(f"{field}={value:.6g}")
+            get_logger().info(f"EngineStats engines={len(samples)} " + " ".join(summary))
             await monitors.log(metrics, step=None)
 
     async def fetch_max_model_len(self, endpoint: MetricsEndpoint) -> None:
