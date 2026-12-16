@@ -525,7 +525,6 @@ def test_toml_discriminated_union_switch_variant(tmp_path):
                 "output_tokens_per_second": 100.0,
             },
             "tools": {
-                "parallel": True,
                 "default_cost": 0.001,
                 "costs": {"web_search": 0.005},
                 "latencies": {"web_search": 1.5},

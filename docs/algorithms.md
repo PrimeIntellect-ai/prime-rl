@@ -406,7 +406,7 @@ $$r' = r - (\lambda_{\text{cost}} \cdot C + \lambda_{\text{time}} \cdot T)$$
 optionally capped at `max_penalty` (unclipped by default). Neither term is normalized by the group mean/max or scaled by pass rate, avoiding late-stage cost collapse.
 
 - **Total cost ($C$):** additive across every committed model call (main agent, subagents, compaction) plus every tool call. Model calls use API-style pricing (`input_cost_per_million`, `cached_input_cost_per_million`, `output_cost_per_million`) with deterministic prefix-tree caching (uncached new input vs. cached prefix reads), plus optional `model_overrides` for heterogeneous subagent models. Tool calls use `tools.costs` (with harness-level `trace.info["tool_events"]` overrides or `tools.default_cost`).
-- **Critical-path time ($T$):** longest path over the rollout's causal execution DAG (`semantic_parents` when present, falling back to physical `MessageNode.parent` + wall-clock containment for unlinked branches), combining modeled model-call latency (`overhead_seconds`, `input_tokens_per_second`, `cached_input_tokens_per_second`, `output_tokens_per_second`) with hybrid tool latency: turns where every tool resolves to a modeled latency (via `tools.latencies`, harness-supplied `ToolEvent.latency_s`, or `tools.default_latency_seconds`) use modeled batch latency (`max` if `parallel = true`, `sum` if `false`); otherwise they use the checkpoint-freeze-adjusted wall-clock gap. Parallel tools and off-critical-path async subagents/background jobs do not double-count latency.
+- **Critical-path time ($T$):** longest path over the rollout's causal execution DAG (`semantic_parents` when present, falling back to physical `MessageNode.parent` + wall-clock containment for unlinked branches), combining modeled model-call latency (`overhead_seconds`, `input_tokens_per_second`, `cached_input_tokens_per_second`, `output_tokens_per_second`) with hybrid tool latency: turns where every tool resolves to a modeled latency (via `tools.latencies`, harness-supplied `ToolEvent.latency_s`, or `tools.default_latency_seconds`) use modeled batch latency (`max` across tool calls in the turn); otherwise they use the checkpoint-freeze-adjusted wall-clock gap. Parallel tools and off-critical-path async subagents/background jobs do not double-count latency.
 
 A rollout whose stop condition is in `skip_stop_conditions` (default `["max_turn_tokens"]`) keeps its reward as is, and groups where no rollout passed and no reward is above 0 are not charged.
 
@@ -427,7 +427,6 @@ cached_input_tokens_per_second = 200000.0
 output_tokens_per_second = 100.0
 
 [orchestrator.train.algo.length_penalty.tools]
-parallel = true
 default_cost = 0.0
 costs = { web_search = 0.005 }
 latencies = { web_search = 1.5 }
