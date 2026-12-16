@@ -84,6 +84,16 @@ keep_last = 2
 async_save = true
 ```
 
+To run the smoke with separate prefill and decode, replace the smoke file's final `[deployment]` table with the following table. Give the PrimeRun one four-GPU trainer and two four-GPU inference pods. The operator resolves the top-level deployment from those sizes.
+
+```toml
+[inference.deployment]
+type = "disaggregated"
+gpus_per_node = 4
+num_prefill_replicas = 1
+num_decode_replicas = 1
+```
+
 The orchestrator uses only the router URL. The router reads `PRL_INFERENCE_POOLS` as `inference=<service>:8000` or `prefill=<service>:8100,decode=<service>:8200`. Each headless Service resolves to the ready pods of its role. The router admits a pod after its first pull reaches the last reported policy floor. It warms a new routing process when membership changes and lets the previous process finish active HTTP requests. A change can invalidate session affinity.
 
 `GET /weight_version` on the router reports the lowest admitted policy version and replica counts by role. If a required pool is empty the version is null. Generation waits for capacity up to the router timeout. `GET /pool_metrics` supplies metrics under opaque worker IDs. The operator runs `python -m prime_rl.inference.vllm.switch_gate PORT` before terminating an engine to finish a weight read and prevent another during the drain.
