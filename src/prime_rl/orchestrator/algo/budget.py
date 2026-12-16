@@ -36,14 +36,20 @@ class ToolEvent(BaseModel):
     """Optional harness-supplied direct cost for this call (used when ``kind`` is not in ``tools.costs``)."""
     latency_s: float | None = None
     """Optional harness-supplied modeled latency in seconds (used when ``kind`` is not in ``tools.latencies``)."""
-    parallel: bool | None = None
-    """Optional per-event override for whether this turn's tools ran in parallel."""
     job_id: str | None = None
     """Optional background job identifier launched by this tool call."""
     awaits_job_id: str | None = None
     """Optional background job identifier awaited/joined by this tool call."""
     job_duration_s: float | None = None
     """Optional total duration in seconds of the awaited background job (from launch to completion)."""
+
+
+class CrossEdge(BaseModel):
+    """One causal edge crossing agent boundaries (subagent spawn/return, sequential wave, message)."""
+
+    src: int
+    gap_s: float = 0.0
+    """Checkpoint-adjusted actual wall-clock gap on this edge (e.g. pre-spawn or post-join local work)."""
 
 
 class AsyncToolEdge(BaseModel):
@@ -66,7 +72,7 @@ class CallNode(BaseModel):
     wall_start: float = 0.0
     wall_end: float = 0.0
     same_agent_prev: int | None = None
-    cross_parents: list[int] = Field(default_factory=list)
+    cross_edges: list[CrossEdge] = Field(default_factory=list)
     actual_gap_s: float = 0.0
     subagent_wait_overlap: bool = False
     trailing_gap_s: float = 0.0
@@ -177,6 +183,34 @@ def _nearest_ancestor_call(
     return None, intervening
 
 
+def _build_chains(same_agent_prev: list[int | None]) -> tuple[list[list[int]], dict[int, list[int]]]:
+    """Group calls into chains connected by ``same_agent_prev``."""
+    n = len(same_agent_prev)
+    children_of: dict[int, list[int]] = {}
+    for idx, prev in enumerate(same_agent_prev):
+        if prev is not None:
+            children_of.setdefault(prev, []).append(idx)
+
+    visited = [False] * n
+    chains: list[list[int]] = []
+    chain_by_root: dict[int, list[int]] = {}
+    for idx in range(n):
+        if same_agent_prev[idx] is None and not visited[idx]:
+            chain: list[int] = []
+            stack = [idx]
+            while stack:
+                cur = stack.pop()
+                if visited[cur]:
+                    continue
+                visited[cur] = True
+                chain.append(cur)
+                stack.extend(reversed(children_of.get(cur, [])))
+            chain.sort()
+            chains.append(chain)
+            chain_by_root[chain[0]] = chain
+    return chains, chain_by_root
+
+
 def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
     """Extract a compact causal execution skeleton from a finalized ``vf.Trace``."""
     nodes = trace.nodes
@@ -261,9 +295,9 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     # Build causal DAG edges from explicit semantic_parents first.
     same_agent_prev: list[int | None] = [None] * n
-    cross_parents: list[set[int]] = [set() for _ in range(n)]
+    spawn_parent: list[int | None] = [None] * n
     return_parents: list[set[int]] = [set() for _ in range(n)]
-    is_subagent_root: list[bool] = [False] * n
+    other_cross_parents: list[set[int]] = [set() for _ in range(n)]
     compaction_attempts_by_parent: dict[int, list[int]] = {}
 
     for idx, (_, call) in enumerate(selected):
@@ -280,13 +314,12 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 if same_agent_prev[idx] is None or src_idx > same_agent_prev[idx]:
                     same_agent_prev[idx] = src_idx
             elif link.type == "subagent_call":
-                is_subagent_root[idx] = True
-                cross_parents[idx].add(src_idx)
+                if spawn_parent[idx] is None or src_idx > spawn_parent[idx]:
+                    spawn_parent[idx] = src_idx
             elif link.type in _RETURN_SEMANTIC_TYPES:
-                cross_parents[idx].add(src_idx)
                 return_parents[idx].add(src_idx)
             else:
-                cross_parents[idx].add(src_idx)
+                other_cross_parents[idx].add(src_idx)
 
     # Chain sequential compaction_attempt retries for the same parent chronologically.
     for parent_idx, attempts in compaction_attempts_by_parent.items():
@@ -299,7 +332,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     # Physical MessageNode.parent fallback when continuation links are absent.
     for idx in range(n):
-        if same_agent_prev[idx] is None and not is_subagent_root[idx]:
+        if same_agent_prev[idx] is None and spawn_parent[idx] is None:
             anc = phys_prev[idx]
             if anc is not None and anc < idx:
                 same_agent_prev[idx] = anc
@@ -332,33 +365,16 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     # Wall-clock containment fallback for unlinked branches (e.g. Claude Code / Codex multi-agent
     # subagents or bash compaction without semantic_parents).
-    children_of: dict[int, list[int]] = {}
-    for idx in range(n):
-        prev = same_agent_prev[idx]
-        if prev is not None:
-            children_of.setdefault(prev, []).append(idx)
-
-    # Group calls into same_agent_prev chains.
-    chain_id_of: list[int] = [-1] * n
-    chains: list[list[int]] = []
-    for idx in range(n):
-        if same_agent_prev[idx] is None:
-            cid = len(chains)
-            chain: list[int] = []
-            stack = [idx]
-            while stack:
-                cur = stack.pop()
-                if chain_id_of[cur] != -1:
-                    continue
-                chain_id_of[cur] = cid
-                chain.append(cur)
-                stack.extend(reversed(children_of.get(cur, [])))
-            chain.sort()
-            chains.append(chain)
-
+    chains, chain_by_root = _build_chains(same_agent_prev)
     for cid, chain in enumerate(chains):
         root = chain[0]
-        if root == 0 or same_agent_prev[root] is not None or cross_parents[root]:
+        if (
+            root == 0
+            or same_agent_prev[root] is not None
+            or spawn_parent[root] is not None
+            or return_parents[root]
+            or other_cross_parents[root]
+        ):
             continue
         c_start = selected[root][1].time.start
         c_end = max(selected[k][1].time.end for k in chain)
@@ -366,7 +382,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             continue
 
         # Look for tightest enclosing (u, v) on an earlier chain (fork-join subagent).
-        best_enclosing: tuple[int, float, int, int] | None = None  # (is_non_adj, span, u, v)
+        best_enclosing: tuple[int, float, int, int] | None = None
         for other_cid, other_chain in enumerate(chains):
             if other_cid == cid or other_chain[0] >= root:
                 continue
@@ -388,10 +404,8 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
         if best_enclosing is not None:
             _, _, u, v = best_enclosing
-            cross_parents[root].add(u)
-            last_in_chain = chain[-1]
-            cross_parents[v].add(last_in_chain)
-            return_parents[v].add(last_in_chain)
+            spawn_parent[root] = u
+            return_parents[v].add(chain[-1])
         else:
             # No later turn encloses this chain: check if it sequentially continues an earlier
             # finished chain (e.g. bash harness context compaction).
@@ -407,23 +421,57 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             if best_prev is not None:
                 same_agent_prev[root] = best_prev[1]
 
-    # Compute checkpoint-adjusted inter-call gaps and trailing hung/timeout tool gaps.
-    has_same_agent_successor = [False] * n
-    has_cross_successor = [False] * n
-    for idx in range(n):
-        prev = same_agent_prev[idx]
-        if prev is not None:
-            has_same_agent_successor[prev] = True
-        for p in cross_parents[idx]:
-            has_cross_successor[p] = True
+    # Rebuild chains after compaction linking so every subagent root knows its last call.
+    _, chain_by_root = _build_chains(same_agent_prev)
 
-    agent_end = trace.timing.agent.end
-    call_nodes: list[CallNode] = []
+    # Resolve cross-agent edges with pre-spawn / inter-wave / post-join wall-clock gaps.
+    # Sibling subagents spawned by the SAME parent turn (e.g. inside one ipython script):
+    # - Overlapping siblings run in parallel (both attach to parent with pre-spawn gap).
+    # - Non-overlapping siblings (S2.start >= S1.end) chain as sequential waves
+    #   (earlier_last -> later_first with inter-wave gap), capturing sequential subagent calls
+    #   and local Python work between them without sibling wall-clock pollution.
+    cross_edges_map: list[dict[int, float]] = [{} for _ in range(n)]
+
+    def add_cross_edge(dst: int, src: int, gap_s: float) -> None:
+        if src < dst:
+            prev_gap = cross_edges_map[dst].get(src)
+            if prev_gap is None or gap_s > prev_gap:
+                cross_edges_map[dst][src] = gap_s
+
+    spawned_by: dict[int, list[int]] = {}
+    for idx, p in enumerate(spawn_parent):
+        if p is not None:
+            spawned_by.setdefault(p, []).append(idx)
+
+    for p, child_roots in spawned_by.items():
+        p_end = selected[p][1].time.end
+        spans: list[tuple[int, int, float, float]] = []
+        for r in child_roots:
+            chain = chain_by_root.get(r, [r])
+            last_idx = chain[-1]
+            c_start = selected[r][1].time.start
+            c_end = max(selected[k][1].time.end for k in chain)
+            spans.append((r, last_idx, c_start, c_end))
+
+        for r, _, c_start, _ in spans:
+            earlier = [
+                (er, elast, e_end) for er, elast, _, e_end in spans if er != r and elast < r and 0.0 < e_end <= c_start
+            ]
+            if earlier:
+                max_prev_end = max(e_end for _, _, e_end in earlier)
+                inter_gap = _adjusted_gap(max_prev_end, c_start, freezes)
+                for _, elast, _ in earlier:
+                    add_cross_edge(r, elast, inter_gap)
+            else:
+                spawn_gap = _adjusted_gap(p_end, c_start, freezes)
+                add_cross_edge(r, p, spawn_gap)
+
+    # Compute checkpoint-adjusted inter-call gaps, return edges, and trailing hung/timeout gaps.
+    actual_gaps = [0.0] * n
+    subagent_wait_overlaps = [False] * n
     for idx, (_, call) in enumerate(selected):
-        assert call.node is not None
         prev = same_agent_prev[idx]
-        actual_gap = 0.0
-        subagent_wait_overlap = False
+        post_join_tail = 0.0
         if prev is not None:
             u_end = selected[prev][1].time.end
             v_start = call.time.start
@@ -432,11 +480,30 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             ]
             if overlapping_returns:
                 max_r_end = max(selected[r][1].time.end for r in overlapping_returns)
-                actual_gap = _adjusted_gap(max_r_end, v_start, freezes)
-                subagent_wait_overlap = True
+                post_join_tail = _adjusted_gap(max_r_end, v_start, freezes)
+                actual_gaps[idx] = post_join_tail
+                subagent_wait_overlaps[idx] = True
             else:
-                actual_gap = _adjusted_gap(u_end, v_start, freezes)
+                actual_gaps[idx] = _adjusted_gap(u_end, v_start, freezes)
 
+        for r in return_parents[idx]:
+            add_cross_edge(idx, r, post_join_tail if subagent_wait_overlaps[idx] else 0.0)
+        for p in other_cross_parents[idx]:
+            add_cross_edge(idx, p, 0.0)
+
+    has_same_agent_successor = [False] * n
+    has_cross_successor = [False] * n
+    for idx in range(n):
+        prev = same_agent_prev[idx]
+        if prev is not None:
+            has_same_agent_successor[prev] = True
+        for src in cross_edges_map[idx]:
+            has_cross_successor[src] = True
+
+    agent_end = trace.timing.agent.end
+    call_nodes: list[CallNode] = []
+    for idx, (_, call) in enumerate(selected):
+        assert call.node is not None
         has_trailing_tools = False
         trailing_gap = 0.0
         if not has_same_agent_successor[idx] and not has_cross_successor[idx] and tools_per_call[idx]:
@@ -453,10 +520,10 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 output_tokens=output_toks[idx],
                 wall_start=call.time.start,
                 wall_end=call.time.end,
-                same_agent_prev=prev,
-                cross_parents=sorted(cross_parents[idx]),
-                actual_gap_s=actual_gap,
-                subagent_wait_overlap=subagent_wait_overlap,
+                same_agent_prev=same_agent_prev[idx],
+                cross_edges=[CrossEdge(src=src, gap_s=gap) for src, gap in sorted(cross_edges_map[idx].items())],
+                actual_gap_s=actual_gaps[idx],
+                subagent_wait_overlap=subagent_wait_overlaps[idx],
                 trailing_gap_s=trailing_gap,
                 has_trailing_tools=has_trailing_tools,
                 tools=tools_per_call[idx],
@@ -517,8 +584,8 @@ def _turn_tool_time(
     """Hybrid tool batch latency for the transition after ``call``.
 
     If every blocking tool event on ``call`` resolves to a modeled latency (via ``tools.latencies``,
-    harness-supplied ``event.latency_s``, or ``tools.default_latency_seconds``), return the modeled
-    batch latency (``max`` if parallel else ``sum``). Otherwise return the clipped actual gap.
+    harness-supplied ``event.latency_s``, or ``tools.default_latency_seconds``), return the max
+    across those parallel tool calls. Otherwise return the clipped actual gap.
     """
     clipped_actual = _clip_gap(actual_gap_s, config)
     has_matched_await = False
@@ -550,10 +617,7 @@ def _turn_tool_time(
         if lat is None:
             return clipped_actual
         resolved.append(lat)
-
-    parallel_flags = [ev.parallel for ev in blocking_events if ev.parallel is not None]
-    is_parallel = any(parallel_flags) if parallel_flags else config.tools.parallel
-    return max(resolved, default=0.0) if is_parallel else sum(resolved)
+    return max(resolved, default=0.0)
 
 
 def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> TraceBudget:
@@ -642,10 +706,10 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
                             d_bg = _clip_gap(raw_elapsed, config)
                         consider(launcher, d_bg)
 
-        for p in call.cross_parents:
-            if p < idx:
-                w = post_join_tail if call.subagent_wait_overlap else 0.0
-                consider(p, w)
+        for edge in call.cross_edges:
+            if edge.src < idx:
+                w = 0.0 if config.tools.default_latency_seconds is not None else _clip_gap(edge.gap_s, config)
+                consider(edge.src, w)
 
         for edge in async_by_dst.get(idx, ()):
             if edge.src < idx:

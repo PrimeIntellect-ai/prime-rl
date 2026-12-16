@@ -48,15 +48,11 @@ class ToolPricingConfig(BaseConfig):
 
     Tool timing is always hybrid: any turn where every tool resolves to a modeled latency (from
     ``latencies[kind]``, a harness-supplied ``ToolEvent.latency_s``, or ``default_latency_seconds``)
-    uses the modeled batch latency; otherwise it uses the checkpoint-adjusted actual wall-clock gap.
-    Leave ``default_latency_seconds = None`` for actual wall-clock timing (with optional per-tool
-    overrides), or set it to a float (e.g. ``0.0``) to replace all wall-clock tool timing with
-    modeled latencies.
+    uses the modeled batch latency (``max`` across parallel tool calls in the turn); otherwise it
+    uses the checkpoint-adjusted actual wall-clock gap. Leave ``default_latency_seconds = None``
+    for actual wall-clock timing (with optional per-tool overrides), or set it to a float (e.g.
+    ``0.0``) to replace all wall-clock tool timing with modeled latencies.
     """
-
-    parallel: bool = True
-    """For modeled tool batches within a single turn: True takes the max across tools (parallel
-    execution), False sums them (sequential execution)."""
 
     default_cost: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Default cost per tool call when neither ``costs[kind]`` nor a harness-supplied cost is set."""

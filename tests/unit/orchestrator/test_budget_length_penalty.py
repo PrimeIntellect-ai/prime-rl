@@ -181,10 +181,10 @@ def test_overhead_seconds_penalizes_more_sequential_turns():
     assert t3 == pytest.approx(4.5 + 3.0)
 
 
-def test_hybrid_tool_latency_actual_override_modeled_and_parallelism():
+def test_hybrid_tool_latency_actual_override_and_modeled():
     """Hybrid tool timing uses actual wall-clock gaps by default, switches to modeled latency
-    when all tools in a turn have overrides (or default_latency_seconds is set), and respects
-    parallel=True (max) vs parallel=False (sum) and max_actual_gap_seconds."""
+    (max across parallel tool calls in a turn) when all tools in a turn have overrides or
+    default_latency_seconds is set, and respects max_actual_gap_seconds."""
     b = _TraceBuilder()
     u = b.add_user(None)
     c0 = b.add_turn(
@@ -220,21 +220,14 @@ def test_hybrid_tool_latency_actual_override_modeled_and_parallelism():
     cfg_partial = LengthPenaltyConfig(model=base_model, tools=ToolPricingConfig(latencies={"web_search": 1.5}))
     assert evaluate_budget(graph, cfg_partial).time == pytest.approx(12.0)
 
-    # 4. Both tools have modeled latencies, parallel=True -> max(1.5, 2.5) = 2.5s
+    # 4. Both tools have modeled latencies -> max(1.5, 2.5) = 2.5s
     cfg_par = LengthPenaltyConfig(
         model=base_model,
-        tools=ToolPricingConfig(parallel=True, latencies={"web_search": 1.5, "fetch": 2.5}),
+        tools=ToolPricingConfig(latencies={"web_search": 1.5, "fetch": 2.5}),
     )
     assert evaluate_budget(graph, cfg_par).time == pytest.approx(2.0 + 2.5)
 
-    # 5. Sequential tool loop (parallel=False) -> sum(1.5, 2.5) = 4.0s
-    cfg_seq = LengthPenaltyConfig(
-        model=base_model,
-        tools=ToolPricingConfig(parallel=False, latencies={"web_search": 1.5, "fetch": 2.5}),
-    )
-    assert evaluate_budget(graph, cfg_seq).time == pytest.approx(2.0 + 4.0)
-
-    # 6. Pure modeled via default_latency_seconds=0.5 (replaces unoverridden fetch with 0.5s) -> max(1.5, 0.5) = 1.5s
+    # 5. Pure modeled via default_latency_seconds=0.5 (replaces unoverridden fetch with 0.5s) -> max(1.5, 0.5) = 1.5s
     cfg_default_lat = LengthPenaltyConfig(
         model=base_model,
         tools=ToolPricingConfig(default_latency_seconds=0.5, latencies={"web_search": 1.5}),
@@ -317,9 +310,64 @@ def test_sync_parallel_subagents_critical_path_no_sibling_pollution():
 
     # Cost is additive over all 4 calls: (100 + 800 + 200 + 100) = 1200 output tokens
     assert budget.cost == pytest.approx(1200 * 1000.0 / 1e6)
-    # Critical path: p0 (1.0) + max(A=8.0, B=2.0) + post-join tail (0.1) + p1 (1.0) = 10.1s!
+    # Critical path: p0 (1.0) + pre-spawn (0.1) + max(A=8.0, B=2.0) + post-join tail (0.1) + p1 (1.0) = 10.2s!
     # Crucially NOT polluted by (20.1 - 5.0 = 15.1s) waiting on sibling B!
-    assert budget.time == pytest.approx(10.1)
+    assert budget.time == pytest.approx(10.2)
+
+
+def test_ipython_pre_spawn_work_and_sequential_and_staged_subagent_waves():
+    """Inside a single ipython turn:
+    - Local Python work before subagent_call (pre-spawn gap) and after subagent_return (post-join gap) is preserved.
+    - Sequential subagents called one after another inside one ipython turn chain sequentially with inter-wave work.
+    - Parallel wave [S1, S2] followed by S3 takes max(S1, S2) + merge_gap + S3 without sibling pollution."""
+    cfg = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+
+    # 1. Pre-spawn (8s) + S1 (modeled 3s) + post-return (4s) inside one ipython call
+    b1 = _TraceBuilder()
+    u = b1.add_user(None)
+    p0 = b1.add_turn(
+        u,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="ipy1", name="ipython", arguments="df=load(); r=subagent(); plot(r)")],
+    )
+    s1u = b1.add_user(None)
+    s1 = b1.add_turn(s1u, input_tokens=100, output_tokens=300, start=9.0, end=15.0, links=[(p0, "subagent_call")])
+    b1.add_turn(
+        p0,
+        input_tokens=200,
+        output_tokens=100,
+        start=19.0,
+        end=20.0,
+        links=[(p0, "continuation"), (s1, "subagent_return")],
+    )
+    # p0(1) + pre-spawn(8) + s1(3) + post-return(4) + p1(1) = 17.0s
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(17.0)
+
+    # 2. Fork-join-then-fork in ONE ipython turn:
+    #    [S1, S2] run in parallel (S1 real 1.1->5.0 modeled 6s; S2 real 1.1->10.0 modeled 2s),
+    #    then 3s local merge (10.0->13.0), then S3 (real 13.0->18.0 modeled 4s), then 0.5s return (18.5).
+    b2 = _TraceBuilder()
+    u = b2.add_user(None)
+    p0 = b2.add_turn(u, input_tokens=100, output_tokens=100, start=0.0, end=1.0)
+    su1 = b2.add_user(None)
+    s1 = b2.add_turn(su1, input_tokens=100, output_tokens=600, start=1.1, end=5.0, links=[(p0, "subagent_call")])
+    su2 = b2.add_user(None)
+    s2 = b2.add_turn(su2, input_tokens=100, output_tokens=200, start=1.1, end=10.0, links=[(p0, "subagent_call")])
+    su3 = b2.add_user(None)
+    s3 = b2.add_turn(su3, input_tokens=100, output_tokens=400, start=13.0, end=18.0, links=[(p0, "subagent_call")])
+    b2.add_turn(
+        p0,
+        input_tokens=200,
+        output_tokens=100,
+        start=18.5,
+        end=19.5,
+        links=[(p0, "continuation"), (s1, "subagent_return"), (s2, "subagent_return"), (s3, "subagent_return")],
+    )
+    # p0(1) + pre(0.1) + max(S1=6, S2=2) + merge(3.0) + S3(4.0) + tail(0.5) + p1(1) = 15.6s!
+    assert evaluate_budget(extract_execution_graph(b2.build()), cfg).time == pytest.approx(15.6)
 
 
 def test_async_subagent_both_waiting_and_early_finish_cases():
@@ -344,8 +392,8 @@ def test_async_subagent_both_waiting_and_early_finish_cases():
         end=16.0,
         links=[(p1, "continuation"), (c0, "subagent_return")],
     )
-    # Parent path p0(1) + 0.5 + p1(1) + 0 + p2(1) = 3.5s; Child path p0(1) + c0(10) + 0 + p2(1) = 12.0s.
-    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(12.0)
+    # Parent path p0(1) + 0.5 + p1(1) + 0 + p2(1) = 3.5s; Child path p0(1) + spawn(0.1) + c0(10) + 0 + p2(1) = 12.1s.
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(12.1)
 
     # Case 2: Child finishes early (real 1.1 -> 2.0, modeled 2s) while parent does heavy p1 (5s modeled, real 1.5 -> 6.5)
     # and a 4s tool before p2 (real 10.5 -> 11.5, modeled 1s).
@@ -381,8 +429,8 @@ def test_unlinked_subagents_and_bash_compaction_without_semantic_parents():
     s2 = b.add_user(None)
     b.add_turn(s2, input_tokens=100, output_tokens=300, start=1.3, end=19.8)  # modeled 3s
     b.add_turn(p0, input_tokens=200, output_tokens=100, start=20.0, end=21.0)  # 0.2s post-join tail
-    # p0(1) + max(6, 3) + 0.2 + p1(1) = 8.2s
-    assert evaluate_budget(extract_execution_graph(b.build()), cfg).time == pytest.approx(8.2)
+    # p0(1) + pre-spawn(0.2) + max(6, 3) + 0.2 + p1(1) = 8.4s
+    assert evaluate_budget(extract_execution_graph(b.build()), cfg).time == pytest.approx(8.4)
 
     # Bash compaction: new root branch starting strictly after previous branch ended.
     bc = _TraceBuilder()
