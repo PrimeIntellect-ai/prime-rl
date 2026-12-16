@@ -379,8 +379,7 @@ class StreamingObjectStoreReader(StorageReader):
                     budget.release(span.length)
             if used_cuda:
                 torch.cuda.synchronize()
-                if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "memory"):
-                    torch.accelerator.memory.empty_host_cache()
+                torch.accelerator.memory.empty_host_cache()
         finally:
             stop.set()
             cancel_fetcher()

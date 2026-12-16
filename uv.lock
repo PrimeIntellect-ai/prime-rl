@@ -22,12 +22,8 @@ ai-dynamo-runtime = false
 certifi = false
 deep-ep = false
 deep-select = false
-fastokens = false
 flash-attn-3 = false
-flashinfer-python = false
 harbor = "2026-10-08T00:00:00Z"
-humming-kernels = false
-instanttensor = false
 modelexpress = false
 modelexpress-server = false
 nixl-cu13 = false
@@ -172,7 +168,6 @@ overrides = [
     { name = "datasets", specifier = ">=5.0.1" },
     { name = "nvidia-cuda-crt", marker = "sys_platform == 'linux'", specifier = "==13.0.*" },
     { name = "nvidia-cuda-nvcc", marker = "sys_platform == 'linux'", specifier = "==13.0.*" },
-    { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux'", specifier = ">=9.15" },
     { name = "nvidia-cutlass-dsl", specifier = "==4.8.0" },
     { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'", specifier = "==2.32.3" },
     { name = "nvidia-nvvm", marker = "sys_platform == 'linux'", specifier = "==13.0.*" },
