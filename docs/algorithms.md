@@ -389,7 +389,9 @@ max_pass_rate = 0.85  # Skip groups with 28 or more passes out of 32.
 
 The orchestrator counts skipped groups under `train/{agg,<env>}/all/skipped_groups/{solved_all,solved_none,below_min_pass_rate,above_max_pass_rate}`. The solved-all and solved-none checks take precedence, so each skipped group counts once. Effective metrics cover only the groups that trained.
 
-The `difficulty_pool` sampler also gives a task zero weight for new draws when its latest pass rate falls outside the window. The sampler uses the same trainable rollouts as the training filter and keeps the last rate across checkpoints. A group without trainable rollouts leaves that rate unchanged. A live change to either bound takes effect on the next draw, and an in-flight group can make a task eligible again. Tasks inside the window still use their configured mean-reward pool weights. With `min_pass_rate = 0`, for example, the default sampler can retry a task even when the training filter skips its solved-none group. If every task has zero weight, sampling raises an error. The `standard` sampler keeps cycling through tasks regardless of their results.
+The default `difficulty_pool` sampler stops drawing a task when all trainable traces pass or the pass rate falls outside the window. With `min_pass_rate = 0`, a task with zero passes remains eligible even though RL skips training on solved-none groups. In the example above, the sampler can retry tasks with 0–27 passes out of 32. A group with 1–27 passes also clears the RL training filter.
+
+The sampler keeps the latest trainable pass rate across checkpoints. A group without trainable traces leaves the rate unchanged. Live updates to either bound apply to the next draw. A result from an in-flight group can make a task eligible again. Sampling raises an error if every task has zero weight. The `standard` sampler continues cycling through tasks regardless of their results.
 
 Filtering on a group's own outcome biases the policy gradient because even a group with 14/16 passes carries learning signal. To adjust sampling frequency while retaining that signal, leave the window at `[0, 1]` and tune `curriculum.sampler.pools`.
 
@@ -564,25 +566,23 @@ Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `
 
 Three small implementations are included:
 
-- `DifficultyPoolSampler` samples finite tasksets with replacement and is the default for finite RL sources excluding `debug`. Within the pass-rate window, a task's latest mean reward determines its pool. Each threshold is an inclusive upper bound, and the last pool also takes higher rewards. By default, `hard` (up to 0.25) and `normal` (above 0.25 and below 1) have weight 1. The `easy` pool (1 and above) has weight 0. For rewards in `[0, 1]`, only a fully solved group reaches that pool. For larger rewards, even `[2, 0]` has mean 1 and pass rate 0.5. Give `easy` a positive weight to keep such tasks eligible inside the pass-rate window. Unseen tasks use `unseen_weight`, which defaults to 1.
+- `DifficultyPoolSampler` samples finite tasksets with replacement and is the default for finite RL sources excluding `debug`. Eligible tasks have weight 1. Tasks without a trainable result use `unseen_weight`, which defaults to 1. The sampler reports counts under `sampler/pool/{unseen,eligible,filtered}`. It uses each task's pass rate directly, so rewards `[2, 0]` give a 50% pass rate and `[1, 1]` give 100%.
 - `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
+
+For custom weights, define `curriculum.sampler.pools`. These pools replace the default weights inside the pass-rate window, including the weight of fully solved tasks. The sampler assigns each observed task to a named pool by its latest mean reward. Each threshold is an inclusive upper bound, and the highest pool also takes larger rewards. Tasks outside the pass-rate window always have zero weight. The example below gives tasks with a mean reward at most 0.5 twice the weight of other tasks inside the window.
 
 ```toml
 [orchestrator.train.source.curriculum.sampler]
 type = "difficulty_pool"
 
 [orchestrator.train.source.curriculum.sampler.pools.hard]
-threshold = 0.25
-weight = 1.0
-
-[orchestrator.train.source.curriculum.sampler.pools.normal]
-threshold = 0.9999999999999999  # largest float below 1.0
-weight = 1.0
+threshold = 0.5
+weight = 2.0
 
 [orchestrator.train.source.curriculum.sampler.pools.easy]
 threshold = 1.0
-weight = 0.0
+weight = 1.0
 
 [orchestrator.train.source.curriculum.gates.low_signal]
 type = "advantage_range"

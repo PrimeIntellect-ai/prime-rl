@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces, pass_rate
+from prime_rl.orchestrator.algo.base import is_solved_none, iter_trainable_traces, pass_rate, pass_rate_skip_reason
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -164,16 +164,9 @@ def skip_reason(
     """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
     window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends; groups the solved-all and
     solved-none skip drops count under that skip, not the window."""
-    if skip_solved and is_solved_all(survivors):
-        return "solved all"
     if skip_solved and is_solved_none(survivors):
         return "solved none"
-    rate = pass_rate(survivors)
-    if rate < min_pass_rate:
-        return "below min_pass_rate"
-    if rate > max_pass_rate:
-        return "above max_pass_rate"
-    return None
+    return pass_rate_skip_reason(pass_rate(survivors), min_pass_rate, max_pass_rate, skip_solved_all=skip_solved)
 
 
 class TrainSink(Reconfigurable):

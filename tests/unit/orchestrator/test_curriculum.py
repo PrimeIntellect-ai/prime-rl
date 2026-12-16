@@ -175,9 +175,10 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     assert source.curricula["test"].sampler.task_rewards == {sampled.key: 0.75}
 
 
-def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate() -> None:
+@pytest.mark.parametrize("custom_pools", [False, True])
+def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate(custom_pools: bool) -> None:
     tasks = [make_task(i) for i in range(3)]
-    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
+    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)} if custom_pools else None
     config = SimpleNamespace(
         resolved_name="test",
         ratio=1.0,
@@ -196,6 +197,7 @@ def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate() -> No
 
     restored = TrainSource([env])
     restored.load_state_dict(source.state_dict())
+    restored.on_result(make_rollout(tasks[2], reward=0.5))
     assert {restored.next_task(step=1).task.key for _ in range(20)} == {tasks[1].key}
 
     # An in-flight result at the upper bound makes the task eligible again.
@@ -374,17 +376,19 @@ def test_curriculum_matches_gates_by_name() -> None:
     assert loaded == ["kept"]
 
 
-def test_difficulty_pool_sampler_drops_rewards_of_removed_tasks() -> None:
+def test_difficulty_pool_sampler_drops_observations_of_removed_tasks() -> None:
     tasks = reload_tasks(list(range(3)))
-    config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig())
+    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
+    config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools))
     curriculum = Curriculum(config, tasks)
     for task in tasks:
-        curriculum.on_result(make_rollout(task, reward=0.5))
+        curriculum.on_result(make_rollout(task, reward=0.5, advantage=0.0))
     reloaded = reload_tasks([2, 0, 10])
     restored = Curriculum(config, reloaded)
     restored.load_state_dict(curriculum.state_dict())
 
     assert restored.sampler.task_rewards == {tasks[0].key: 0.5, tasks[2].key: 0.5}
+    assert restored.sampler.task_pass_rates == {tasks[0].key: 0.0, tasks[2].key: 0.0}
     assert restored.metrics()["sampler/pool/unseen"] == 1.0
 
 
@@ -515,26 +519,29 @@ def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhauste
     tasks = [make_task(i) for i in (0, 27, 28, 32)]
     curriculum = Curriculum(None, tasks)
     assert isinstance(curriculum.sampler, DifficultyPoolSampler)
-    assert curriculum.sampler.pools["hard"].weight == 1.0
-    assert curriculum.sampler.pools["normal"].weight == 1.0
-    assert curriculum.sampler.pools["easy"].weight == 0.0
+    assert curriculum.sampler.pools is None
 
     for task in tasks:
         passed = task.data.idx
         curriculum.on_result([make_rollout(task, reward=float(i < passed), advantage=0.0)[0] for i in range(32)])
-    assert curriculum.sampler.task_pool(tasks[1].key) == "normal"
-    assert curriculum.sampler.task_pool(tasks[2].key) == "normal"
-    assert curriculum.sampler.task_pool(tasks[3].key) == "easy"
-
     assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27, 28}
     curriculum.sampler.pass_rate_window = (0.0, 0.85)
     assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27}
+    assert curriculum.metrics() == {
+        "sampler/pool/unseen": 0.0,
+        "sampler/pool/eligible": 2.0,
+        "sampler/pool/filtered": 2.0,
+    }
 
     curriculum.sampler.pass_rate_window = (0.0, 1.0)
     for task in tasks:
-        curriculum.on_result(make_rollout(task, reward=1.0, advantage=0.0))
-    with pytest.raises(RuntimeError, match="no tasks in a pool with positive weight"):
+        curriculum.on_result([make_rollout(task, reward=1.0, advantage=0.0)[0] for _ in range(2)])
+    with pytest.raises(RuntimeError, match="no tasks with positive weight"):
         next(curriculum.sampler)
+
+    # Same mean reward as [1, 1], but only half the traces passed.
+    curriculum.on_result([make_rollout(tasks[0], reward=r, advantage=0.0)[0] for r in (2.0, 0.0)])
+    assert next(curriculum.sampler).key == tasks[0].key
 
 
 def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:

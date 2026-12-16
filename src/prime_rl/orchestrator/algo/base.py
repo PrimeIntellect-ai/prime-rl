@@ -51,11 +51,22 @@ def is_solved_none(traces: Iterable[TraceHead]) -> bool:
     return bool(items) and all(trace.reward <= 0.0 for trace in items)
 
 
-def pass_rate(traces: Iterable[TraceHead]) -> float:
-    """Fraction of the group's traces that solved the task (``reward >= 1``, as in
-    :func:`is_solved_all`)."""
-    items = list(traces)
-    return sum(trace.reward >= 1.0 for trace in items) / len(items)
+def pass_rate(traces: list[TraceHead]) -> float:
+    """Fraction of a nonempty group's trainable traces with reward at least one."""
+    return sum(trace.reward >= 1.0 for trace in traces) / len(traces)
+
+
+def pass_rate_skip_reason(
+    rate: float, min_pass_rate: float, max_pass_rate: float, *, skip_solved_all: bool
+) -> str | None:
+    """Shared eligibility check for training groups and subsequent task draws."""
+    if skip_solved_all and rate == 1.0:
+        return "solved all"
+    if rate < min_pass_rate:
+        return "below min_pass_rate"
+    if rate > max_pass_rate:
+        return "above max_pass_rate"
+    return None
 
 
 class Algorithm:
