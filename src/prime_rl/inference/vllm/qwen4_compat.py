@@ -101,6 +101,13 @@ def _patch_qwen4_chat_template() -> None:
             ):
                 raise
 
+        if kwargs.get("continue_final_message"):
+            raise VLLMValidationError("Qwen4's native chat encoder does not support continue_final_message=True")
+        if kwargs.get("reasoning_effort") == "none":
+            kwargs["reasoning_effort"] = "off"
+        if "thinking" in kwargs:
+            kwargs["enable_thinking"] = kwargs.pop("thinking")
+
         # Forward only arguments the native encoder explicitly supports.
         resolved = {
             key: value
