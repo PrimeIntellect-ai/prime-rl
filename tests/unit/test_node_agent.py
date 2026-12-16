@@ -325,7 +325,11 @@ def rl_config(**data) -> RLConfig:
         ),
         pytest.param(
             lambda: SFTConfig.model_validate(
-                {"eval": {"source": [{"name": "rt", "env": {"taskset": REVERSE_TEXT}}]}, "inference": {}}
+                {
+                    "eval": {"source": [{"name": "rt", "env": {"taskset": REVERSE_TEXT}}]},
+                    "inference": {},
+                    "deployment": {"num_infer_gpus": 1},
+                }
             ),
             1,
             id="sft-evals",
@@ -468,6 +472,7 @@ def test_sft_shares_one_wandb_run_only_with_its_online_evals():
         {
             "eval": {"source": [{"name": "rt", "env": {"taskset": REVERSE_TEXT}}]},
             "inference": {},
+            "deployment": {"num_infer_gpus": 1},
             "monitors": {"wandb": {}},
         }
     ).components()
