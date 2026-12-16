@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import time
 import traceback
 import uuid
@@ -50,6 +51,7 @@ from prime_rl import monitors
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import live
+from prime_rl.orchestrator.algo.base import in_solve_rate_range, iter_trainable_traces
 from prime_rl.orchestrator.clients import InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
@@ -981,6 +983,8 @@ class Dispatcher:
                     ),
                 )
             )
+            if meta.kind == "train":
+                await self._maybe_early_stop(meta.group_id)
             return
         episode: EpisodeHead = task.result()
 
@@ -1025,6 +1029,13 @@ class Dispatcher:
     ) -> None:
         """Stamp one completed episode with its dispatch provenance and emit it."""
         _validate_episode_task(episode, meta.task)
+        if meta.kind == "train" and group is not None:
+            for _, trace in iter_trainable_traces([episode]):
+                group.trainable_traces += 1
+                if trace.reward >= 1.0:
+                    group.solved_traces += 1
+                if trace.reward > 0.0:
+                    group.positive_reward_traces += 1
         policy_version = self.complete_group_member(meta, group)
 
         episode.env.name = meta.env_name
@@ -1042,6 +1053,36 @@ class Dispatcher:
             self.queued_train_rollouts += len(episode.traces)
             self.finished_train_rollouts += len(episode.traces)
         await self.emit(episode)
+        if meta.kind == "train":
+            await self._maybe_early_stop(meta.group_id)
+
+    async def _maybe_early_stop(self, group_id: uuid.UUID) -> bool:
+        """Cancel a train group's remaining rollouts once at least
+        ``min_done_fraction`` of the group has finished and the completed
+        rollouts fall inside the configured trainable solve-rate range."""
+        if self.train_envs is None:
+            return False
+        group = self.groups.get(group_id)
+        if group is None or group.kind != "train":
+            return False
+        env = self.train_envs.get(group.env_name)
+        early_stop = getattr(env.config, "early_stop", None)
+        if early_stop is None:
+            return False
+        min_done = math.ceil(early_stop.min_done_fraction * group.target_episodes)
+        if group.emitted < min_done or group.emitted >= group.target_episodes:
+            return False
+        if not in_solve_rate_range(
+            trainable_traces=group.trainable_traces,
+            solved_traces=group.solved_traces,
+            positive_reward_traces=group.positive_reward_traces,
+            min_solve_rate=early_stop.min_solve_rate,
+            max_solve_rate=early_stop.max_solve_rate,
+            skip_solved_all_and_none=env.algorithm.skip_solved_all_and_none,
+        ):
+            return False
+        await self.drop_group(group_id, reason="early_stop")
+        return True
 
     async def get(self) -> DispatchResult:
         """Take the next terminal result off ``out_q``."""

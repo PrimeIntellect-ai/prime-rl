@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import group_solve_rate, is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -419,6 +419,11 @@ class TrainSink(Reconfigurable):
                 skipped_outcome = "solved all"
             elif is_solved_none(survivors):
                 skipped_outcome = "solved none"
+        early_stop = getattr(env.config, "early_stop", None)
+        if survivors and skipped_outcome is None and early_stop is not None:
+            solve_rate = group_solve_rate(survivors)
+            if not (early_stop.min_solve_rate <= solve_rate <= early_stop.max_solve_rate):
+                skipped_outcome = "solve rate out of range"
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
