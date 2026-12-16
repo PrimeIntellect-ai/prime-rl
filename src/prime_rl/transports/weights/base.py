@@ -152,12 +152,16 @@ class WeightReceiver(ABC):
         config: WeightBroadcastConfig,
         admin_plane: AdminPlane,
         model_name: str,
+        *,
+        retain: bool = False,
     ) -> None:
         self.logger = get_logger()
         self.broadcast_dir = broadcast_dir
         self.config = config
         self.admin_plane = admin_plane
         self.model_name = model_name
+        # With retained rollouts a failed trainer is restarted on its own and offers its version again.
+        self.retain = retain
 
     engines_pull = False
     """Whether the engines move themselves onto each version (``weight_broadcast.pull``): the consumer then only
