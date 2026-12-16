@@ -12,7 +12,7 @@ from typing import Annotated, Literal, get_args
 import pytest
 import tomli_w
 import verifiers.v1 as vf
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
@@ -41,10 +41,11 @@ from prime_rl.configs.components.trainer.data import PretrainDataConfig, SFTData
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig, PretrainTrainerSection
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig, SFTTrainerSection
+from prime_rl.configs.entrypoints._supervised import SupervisedDeploymentConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection, ServingSection
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig
-from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.rl import RLConfig, RLDeploymentConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.utils.config import MODES, check_mode, cli
 
@@ -143,6 +144,42 @@ def test_launch_commands(entrypoint: str, stack: list[Path]):
     assert not missing, f"Launch command references missing files: {missing}"
     args = [arg for path in stack for arg in ("@", path.as_posix())]
     cli(SCRIPT_CONFIGS[entrypoint], args=args)
+
+
+def stated_gpus(deployment: dict, entrypoint: str) -> int:
+    """The GPUs a `[deployment]` table states on its own, with every field it leaves out at its default."""
+    adapter = TypeAdapter(RLDeploymentConfig if entrypoint == "rl" else SupervisedDeploymentConfig)
+    stated = adapter.validate_python({"type": "single_node", **deployment})
+    if stated.type == "single_node":
+        return stated.num_train_gpus + stated.num_infer_gpus
+    infer_nodes = (stated.num_infer_nodes or 0) * getattr(stated, "num_infer_replicas", 1)
+    return (stated.num_train_nodes + infer_nodes) * stated.gpus_per_node
+
+
+RECIPE_LAUNCHES = [
+    (location, entrypoint, stack)
+    for location, entrypoint, stack in LAUNCH_COMMANDS
+    if entrypoint in ("rl", "sft", "pretrain") and stack[0].parts[0] == "recipes"
+]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "stack"),
+    [(entrypoint, stack) for _, entrypoint, stack in RECIPE_LAUNCHES],
+    ids=[location for location, _, _ in RECIPE_LAUNCHES],
+)
+def test_recipe_deployment_states_the_gpus_it_places(entrypoint: str, stack: list[Path]):
+    """Tests that a recipe's `[deployment]` alone gives the GPUs the run takes, so a scheduler can read them there."""
+    deployment: dict = {}
+    for path in stack:
+        deployment.update(tomllib.loads(path.read_text()).get("deployment", {}))
+    args = [arg for path in stack for arg in ("@", path.as_posix())]
+    config = cli(SCRIPT_CONFIGS[entrypoint], args=args)
+    placed = sum(p.replicas * p.nodes * p.gpus_per_node for p in config.placement().values())
+    assert stated_gpus(deployment, entrypoint) == placed, (
+        f"[deployment] {deployment} states {stated_gpus(deployment, entrypoint)} GPUs but the run places {placed}: "
+        "set its fields to what the run starts, e.g. num_infer_nodes for disaggregated inference."
+    )
 
 
 CONFIGS_DIR = Path("packages/prime-rl-configs/src/prime_rl/configs")
@@ -1212,6 +1249,18 @@ def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_ch
 
 
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
+
+
+def test_sft_single_node_takes_no_inference_gpus_by_default():
+    config = SFTConfig.model_validate({})
+
+    assert config.deployment.num_infer_gpus == 0
+    assert {name: p.gpus_per_node for name, p in config.placement().items()} == {"trainer": 1}
+
+
+def test_sft_online_evals_with_inference_require_inference_gpus():
+    with pytest.raises(ValidationError, match="set deployment.num_infer_gpus"):
+        SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
 @pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
@@ -2479,7 +2528,13 @@ def test_sft_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.entrypoints.launcher import write_configs
 
     config = SFTConfig.model_validate(
-        {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
+        {
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+            "resume": {"step": 5},
+            "output_dir": tmp_path,
+        }
     )
     write_configs(config, tmp_path / "configs", "sft")
 
@@ -2592,7 +2647,12 @@ def test_sft_sections_keep_the_values_the_user_wrote():
     assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
     scratch = SFTConfig.model_validate(
-        {"model": {"init": {"type": "scratch"}}, "eval": SFT_ONLINE_EVAL, "inference": {}}
+        {
+            "model": {"init": {"type": "scratch"}},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+        }
     )
     assert scratch.inference.vllm.load_format is None
     assert scratch.engine_configs()["engine"].vllm.load_format == "dummy"
