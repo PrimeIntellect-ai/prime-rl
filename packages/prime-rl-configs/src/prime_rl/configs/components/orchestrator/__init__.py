@@ -124,6 +124,13 @@ class OrchestratorSection(BaseConfig):
     constant_trainer_batch_size: bool = True
     """Require each batch to reach its effective sample target."""
 
+    max_group_share: Annotated[dict[Literal["unsolved", "solved"], Annotated[float, Field(gt=0, le=1)]], Live()] = {}
+    """Caps on the share of a batch's rl weight held by groups where no rollout succeeded (``unsolved``: no positive
+    reward) or every rollout did (``solved``). Over its cap, a kind's advantages in the batch are scaled by
+    ``cap * W / W_kind`` (``W`` the batch's rl weight, ``W_kind`` the kind's), so its gradient counts as that share of
+    the batch. Scaling only shrinks: the trainer still divides by the unscaled weight, so the other groups keep
+    theirs. Needs advantages per trace, not per token."""
+
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
 
