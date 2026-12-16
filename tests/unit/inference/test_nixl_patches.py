@@ -556,7 +556,6 @@ def test_nixl_remote_disconnect_defers_while_handshake_in_flight(monkeypatch):
 
 def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
     """`kv_spill`'s `_handle_failed_transfer` wrapper forwards upstream kwargs like `error=e` (vllm#68047)."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
@@ -571,7 +570,7 @@ def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
 
     monkeypatch.setattr(NixlPullConnectorScheduler, "request_finished", NixlPullConnectorScheduler.request_finished)
     monkeypatch.setattr(
-        NixlBaseConnectorScheduler, "build_connector_meta", NixlBaseConnectorScheduler.build_connector_meta
+        NixlPullConnectorScheduler, "build_connector_meta", NixlPullConnectorScheduler.build_connector_meta
     )
     monkeypatch.setattr(
         NixlPullConnectorScheduler, "update_state_after_alloc", NixlPullConnectorScheduler.update_state_after_alloc
@@ -591,3 +590,125 @@ def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
     err = RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
     assert worker._handle_failed_transfer("req-1", 42, worker._recv_failures, error=err) is True
     assert seen == [{"error": err}]
+
+
+def test_prefill_lease_is_exported_and_heartbeated_before_next_round(monkeypatch):
+    import time
+
+    from vllm.v1.request import RequestStatus
+
+    from prime_rl.inference.vllm.nixl_lease import _patch_scheduler
+
+    class Scheduler(NixlPullConnectorScheduler):
+        pass
+
+    _patch_scheduler(Scheduler)
+    scheduler = object.__new__(Scheduler)
+    scheduler._kv_lease_duration = 30
+    scheduler._reqs_need_send = {}
+    scheduler._heartbeat_by_engine = {}
+    scheduler._heartbeat_req_engine = {}
+    scheduler._registration_generation = 0
+    scheduler.engine_id = "producer"
+    scheduler.side_channel_host = "localhost"
+    scheduler.side_channel_port = 5600
+    scheduler.transfer_tp_size = 1
+    scheduler.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, pipeline_parallel_size=1)
+    )
+    scheduler.get_exchange_clipped_blocks = lambda ids: ids
+    monkeypatch.setattr(time, "perf_counter", lambda: 100.0)
+    request = SimpleNamespace(
+        request_id="p",
+        kv_transfer_params={"do_remote_decode": True},
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=16,
+    )
+    hold, params = scheduler.request_finished(request, ([7],))
+    assert hold and params["remote_blocks_expiry_time"] == scheduler._reqs_need_send["p"] == 130
+    assert params["remote_lease_extension"] == 20
+
+    scheduler._last_heartbeat_time = 99
+    scheduler._heartbeat_interval = 5
+    scheduler.use_host_buffer = False
+    scheduler._reqs_need_recv = {}
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_not_processed = set()
+    scheduler.on_new_request(SimpleNamespace(request_id="d", kv_transfer_params=params))
+    first = scheduler.build_connector_meta(None)
+    assert not scheduler.build_connector_meta(None).heartbeat_by_engine
+    scheduler._stop_heartbeat("d")
+    assert not scheduler._heartbeat_by_engine
+    assert first.heartbeat_by_engine["producer"].leases == {"p": (130, 20)}
+
+
+def test_nixl_heartbeat_credits_only_complete_timely_rounds(monkeypatch):
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import HeartbeatInfo
+
+    from prime_rl.inference.vllm.nixl_lease import _send_heartbeats
+
+    def send(agent, notif_msg):
+        if agent == "offline":
+            raise RuntimeError("unreachable")
+
+    info = HeartbeatInfo({"live", "late", "bad,id"}, "localhost", 5600, 2)
+    info.leases = {"live": (117, 20), "late": (114, 20), "bad,id": (117, 20)}
+    worker = SimpleNamespace(
+        _ensure_handshake=lambda *a: None,
+        _hb_handshake_notif_only=False,
+        _engine_last_active={},
+        _remote_agents={"p": {0: "ok", 1: "offline"}},
+        _engine_clock_offset={"p": 10},
+        _lease_safety_margin=5,
+        _remote_leases={},
+        nixl_wrapper=SimpleNamespace(send_notif=send),
+    )
+    monkeypatch.setattr(time, "perf_counter", lambda: 100)
+    _send_heartbeats(worker, {"p": info})
+    assert not worker._remote_leases
+    worker._remote_agents["p"][1] = "ok"
+    _send_heartbeats(worker, {"p": info})
+    assert worker._remote_leases == {("p", "live"): 120}
+
+
+def test_nixl_declines_stale_reads_before_submission_and_after_completion(monkeypatch):
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
+
+    from prime_rl.inference.vllm.nixl_lease import _patch_worker
+
+    class Worker(NixlPullConnectorWorker):
+        pass
+
+    _patch_worker(Worker)
+    worker = object.__new__(Worker)
+    worker._remote_agents = {"p": {}}
+    worker._invalid_remote_engines = set()
+    worker._remote_registration_generations = {}
+    worker._engine_clock_offset = {"p": 10}
+    worker._remote_leases = {}
+    worker._lease_safety_margin = 5
+    worker._recv_failures = set()
+    worker.xfer_stats = SimpleNamespace(record_kv_expired_req=lambda: None)
+    remote = SimpleNamespace(engine_id="p", request_id="r", blocks_expiry_time=115, registration_generation=0)
+    meta = SimpleNamespace(remote=remote, local_physical_block_ids=([1],))
+    monkeypatch.setattr(time, "perf_counter", lambda: 100)
+    worker._read_blocks_for_req("late", meta)
+    assert worker._recv_failures == {"late"}
+    worker._remote_leases[("p", "r")] = 120
+    assert not worker._is_turn2_read_expired(meta)
+    worker._recving_transfers = {"in-flight": []}
+    worker._recving_metadata = {"in-flight": meta}
+    monkeypatch.setattr(time, "perf_counter", lambda: 116)
+    assert worker._pop_done_transfers(worker._recving_transfers) == ({"in-flight"}, {"in-flight"})
+    meta.local_physical_block_ids = ([],)
+    assert not worker._is_turn2_read_expired(meta)
+    meta.local_physical_block_ids = ([1],)
+    worker._engine_clock_offset.clear()
+    assert not worker._is_turn2_read_expired(meta)
+    worker._engine_clock_offset["p"] = 10
+    remote.blocks_expiry_time = None
+    assert not worker._is_turn2_read_expired(meta)

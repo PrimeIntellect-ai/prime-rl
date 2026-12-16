@@ -341,7 +341,6 @@ def hold_back_while_spilling(state: _State, done_sending: set[str]) -> None:
 def monkey_patch_nixl_spill_expiring_kv_to_store():
     """Install the spill on the NIXL pull connector. It stays inert on engines whose NIXL connector config carries
     no ``prime_rl_spill_lead_s`` (set from ``deployment.bidirectional_kv_transfer.spill_to_store``)."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
@@ -349,11 +348,15 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
     if getattr(NixlPullConnectorWorker.start_load_kv, "_prime_rl_spills_kv", False):
         return
     original_finished = NixlPullConnectorScheduler.request_finished
-    original_build_meta = NixlBaseConnectorScheduler.build_connector_meta
+    original_build_meta = NixlPullConnectorScheduler.build_connector_meta
     original_alloc = NixlPullConnectorScheduler.update_state_after_alloc
     original_start_load = NixlPullConnectorWorker.start_load_kv
     original_reap = NixlBaseConnectorWorker._reap_expired_send_leases
     original_read = NixlPullConnectorWorker._read_blocks_for_req
+    read_expired = (
+        getattr(NixlPullConnectorWorker, "_is_remote_read_expired", None)
+        or NixlPullConnectorWorker._is_turn2_read_expired
+    )
     original_results = NixlBaseConnectorWorker.get_transfer_results
     original_failed = NixlBaseConnectorWorker._handle_failed_transfer
 
@@ -362,6 +365,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
         if (
             delay_free
             and params
+            and params.get("do_remote_decode")
             and params.get("remote_blocks_expiry_time") is not None
             and spill_settings(self) is not None
         ):
@@ -453,7 +457,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
             # Fails (and then tries the store, see `_handle_failed_transfer`), or comes back here once the
             # handshake is done.
             return original_read(self, req_id, meta)
-        if self._bidirectional_kv_xfer_enabled and self._is_turn2_read_expired(meta):
+        if self._bidirectional_kv_xfer_enabled and read_expired(self, meta):
             state = _state(self)
             if state is not None:
                 # Only a turn that returns right at its deadline can find its put still in flight; later the
@@ -485,7 +489,10 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
                 # An aborted request is reported like any other: the scheduler keeps the blocks of a request
                 # waiting for remote KV until its load is reported, so the fetch never writes into freed blocks.
                 if fetch.result() and not failed:
-                    # No NIXL transfer outstanding: reported as received by the original below.
+                    # A store hit is independent of the remote GPU lease.
+                    meta = self._recving_metadata[req_id]
+                    if meta.remote is not None:
+                        meta.remote.blocks_expiry_time = None
                     self._recving_transfers[req_id] = []
                 else:
                     self._handle_failed_transfer(req_id, None, self._recv_failures, record_failed_transfer=False)
@@ -493,7 +500,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
 
     start_load_kv._prime_rl_spills_kv = True
     NixlPullConnectorScheduler.request_finished = request_finished
-    NixlBaseConnectorScheduler.build_connector_meta = build_connector_meta
+    NixlPullConnectorScheduler.build_connector_meta = build_connector_meta
     NixlPullConnectorScheduler.update_state_after_alloc = update_state_after_alloc
     NixlPullConnectorWorker.start_load_kv = start_load_kv
     NixlBaseConnectorWorker._reap_expired_send_leases = _reap_expired_send_leases
