@@ -19,6 +19,7 @@ from prime_rl.configs.components.orchestrator.curriculum import (
     CurriculumConfig,
     DifficultyPoolConfig,
     DifficultyPoolSamplerConfig,
+    HardTaskGroupSizeConfig,
     StandardSamplerConfig,
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
@@ -543,3 +544,93 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
     assert isinstance(source.curricula["debug"].sampler, StandardSampler)
     assert isinstance(source.curricula["opd"].sampler, StandardSampler)
     assert isinstance(source.curricula["sft"].sampler, StandardSampler)
+
+
+def hard_config(**kwargs) -> CurriculumConfig:
+    return CurriculumConfig(sampler=StandardSamplerConfig(), hard_tasks=HardTaskGroupSizeConfig(**kwargs))
+
+
+def rollouts(task: vf.Task, rewards: list[float]) -> list[EpisodeHead]:
+    return [episode for reward in rewards for episode in make_rollout(task, reward=reward, advantage=0.0)]
+
+
+def test_hard_tasks_classify_by_pooled_pass_rate_over_the_window() -> None:
+    task = make_task(0)
+    curriculum = Curriculum(hard_config(window=2, min_sightings=2), [task])
+    assert curriculum.group_size(task, 16) == 16  # unseen
+    curriculum.on_result(rollouts(task, [0.0] * 16))
+    assert curriculum.group_size(task, 16) == 16  # one sighting < min_sightings
+    curriculum.on_result(rollouts(task, [1.0] + [0.0] * 15))
+    assert curriculum.group_size(task, 16) == 32  # 1/32 <= 1/16
+    curriculum.on_result(rollouts(task, [1.0] * 2 + [0.0] * 14))
+    assert curriculum.group_size(task, 16) == 16  # window drops the 0/16 group: 3/32 > 1/16
+    curriculum.on_result(rollouts(task, [0.0] * 32), large=False)
+    assert curriculum.group_size(task, 16) == 32  # 2/48 <= 1/16
+
+
+def test_hard_tasks_draw_large_groups_and_log_outcomes() -> None:
+    tasks = [make_task(i) for i in range(2)]
+    config = SimpleNamespace(ratio=1.0, group_size=2, curriculum=hard_config())
+    source = TrainSource([SimpleNamespace(name="test", tasks=iter(tasks), num_tasks=2, config=config)])
+
+    def finalize(request, rewards):
+        group = rollouts(request.task, rewards)
+        for episode in group:
+            episode.group.id = request.group_id
+        source.on_result(group)
+        source.close_groups([request.group_id])
+
+    first, second = source.next_task(step=1), source.next_task(step=1)
+    assert (first.rollouts, second.rollouts) == (2, 2)
+    finalize(first, [0.0, 0.0])
+    finalize(second, [1.0, 0.0])
+    hard = source.next_task(step=1)
+    assert hard.task.key == tasks[0].key and hard.rollouts == source.group_size(hard.group_id) == 4
+    assert source.next_task(step=1).rollouts == 2
+    finalize(hard, [0.0, 1.0, 1.0, 1.0])
+    metrics = source.metrics()
+    assert {name: value for name, value in metrics.items() if "hard_tasks" in name} == {
+        "curriculum/test/hard_tasks/num_hard": 0.0,
+        "curriculum/test/hard_tasks/large_group_frac": 1 / 3,
+        "curriculum/test/hard_tasks/large/solved_none": 0.0,
+        "curriculum/test/hard_tasks/large/mixed": 1.0,
+        "curriculum/test/hard_tasks/large/solved_all": 0.0,
+        "curriculum/test/hard_tasks/normal/solved_none": 0.5,
+        "curriculum/test/hard_tasks/normal/mixed": 0.5,
+        "curriculum/test/hard_tasks/normal/solved_all": 0.0,
+    }
+    assert source.next_task(step=2).rollouts == 2  # 3/4 > 1/16: no longer hard
+
+
+def test_hard_task_history_round_trips_through_the_checkpoint() -> None:
+    tasks = [make_task(i) for i in range(2)]
+    config = SimpleNamespace(ratio=1.0, group_size=8, curriculum=hard_config(window=3))
+    source = TrainSource([SimpleNamespace(name="test", tasks=iter(tasks), num_tasks=2, config=config)])
+    source.on_result(rollouts(tasks[0], [0.0] * 8))
+    source.on_result(rollouts(tasks[1], [1.0] * 8))
+    state = source.state_dict()
+    assert state["envs"]["test"]["hard_tasks"] == {"history": {tasks[0].key: [(0.0, 8)], tasks[1].key: [(8.0, 8)]}}
+
+    restored = TrainSource([SimpleNamespace(name="test", tasks=iter(tasks), num_tasks=2, config=config)])
+    restored.load_state_dict(state)
+    hard_tasks = restored.curricula["test"].hard_tasks
+    assert hard_tasks.history == source.curricula["test"].hard_tasks.history
+    assert hard_tasks.history[tasks[0].key].maxlen == 3
+    assert [restored.next_task(step=2).rollouts for _ in range(2)] == [16, 8]
+
+    # A checkpoint from before the feature starts the history fresh.
+    del state["envs"]["test"]["hard_tasks"]
+    fresh = TrainSource([SimpleNamespace(name="test", tasks=iter(tasks), num_tasks=2, config=config)])
+    fresh.load_state_dict(state)
+    assert fresh.curricula["test"].hard_tasks.history == {}
+
+
+def test_hard_tasks_off_keeps_group_size_state_and_metrics() -> None:
+    tasks = [make_task(i) for i in range(2)]
+    config = SimpleNamespace(ratio=1.0, group_size=4, curriculum=CurriculumConfig())
+    source = TrainSource([SimpleNamespace(name="test", tasks=iter(tasks), num_tasks=2, config=config)])
+    assert source.curricula["test"].hard_tasks is None
+    source.on_result(rollouts(tasks[0], [0.0] * 4))
+    assert [source.next_task(step=1).rollouts for _ in range(4)] == [4, 4, 4, 4]
+    assert set(source.state_dict()["envs"]["test"]) == {"sampler_type", "sampler", "gates"}
+    assert not any("hard_tasks" in name for name in source.metrics())

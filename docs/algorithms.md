@@ -574,6 +574,16 @@ reject_min = -0.05
 reject_max = 0.05
 ```
 
+`curriculum.hard_tasks` draws hard tasks with a larger group. The curriculum keeps the reward sum and rollout count of each task's last `window` finalized groups. A task is hard once it has at least `min_sightings` groups and its pooled pass rate (mean reward of its trainable rollouts) is at most `max_pass_rate`. A fresh group of a hard task has `group_size * multiplier` rollouts; a group re-run on resume keeps the size it was drawn with. The history is checkpointed with the curriculum state. Each group still gets its own baseline, so a larger group is scored like any other group. Rollouts count toward `orchestrator.batch_size` one by one, so a larger group fills more of a batch and can span batches. Metrics under `curriculum/<env>/hard_tasks/` report the number of hard tasks, the fraction of finalized groups drawn large, and the solved-none / mixed / solved-all rates of large and normal groups.
+
+```toml
+[orchestrator.train.source.curriculum.hard_tasks]
+multiplier = 2
+max_pass_rate = 0.0625
+min_sightings = 1
+window = 4
+```
+
 ## Multi-Turn Trajectories
 
 For multi-turn rollouts (tool use, browser environments, long conversations), `prime-rl` records each LLM request/response as an independent **trajectory step** and merges them at training time using best-effort interleaving — with [renderers](#renderers) as the mechanism that keeps the merge safe by construction.

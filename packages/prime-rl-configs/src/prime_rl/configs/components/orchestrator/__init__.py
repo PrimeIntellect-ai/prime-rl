@@ -307,12 +307,19 @@ class OrchestratorSection(BaseConfig):
                 f"Batch size {self.batch_size} must be divisible by every train source's group_size {sorted(set(group_sizes))}"
             )
 
+        # A hard task's larger group need not divide the batch size: groups already split across batches.
+        largest = max(
+            [
+                source.group_size * source.curriculum.hard_tasks.multiplier
+                for source in self.train.source
+                if source.curriculum is not None and source.curriculum.hard_tasks is not None
+            ]
+            + group_sizes
+        )
         for field in ("max_inflight", "initial_inflight"):
             value = getattr(self.concurrency, field)
-            if value is not None and value < max(group_sizes):
-                raise ValueError(
-                    f"concurrency.{field} must be at least the largest train group_size ({max(group_sizes)})"
-                )
+            if value is not None and value < largest:
+                raise ValueError(f"concurrency.{field} must be at least the largest train group_size ({largest})")
 
         return self
 
