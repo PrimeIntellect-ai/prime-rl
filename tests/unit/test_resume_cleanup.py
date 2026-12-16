@@ -147,6 +147,7 @@ def test_online_eval_resumes_where_the_trainer_does(tmp_path: Path):
             {
                 "eval": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]},
                 "inference": {},
+                "deployment": {"num_infer_gpus": 1},
                 "resume": resume,
                 "ckpt": {"output_dir": str(tmp_path / "ckpts")},
                 "output_dir": str(tmp_path),
