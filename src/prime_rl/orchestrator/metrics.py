@@ -678,6 +678,10 @@ class RolloutWindow:
                 self.early_stopped += cancelled
                 self.metrics.count("rollout/early_stop/groups", 1.0)
                 self.metrics.count("rollout/early_stop/cancelled", float(cancelled))
+            elif cancellation.reason == "infeasible":
+                self.early_stopped += cancelled
+                self.metrics.count("rollout/early_stop/infeasible_groups", 1.0)
+                self.metrics.count("rollout/early_stop/infeasible_cancelled", float(cancelled))
         else:
             self.stale += sum(episode.id in episodes.cancelled for episode in discarded) + cancelled
         self.errored += len(failures) + sum(

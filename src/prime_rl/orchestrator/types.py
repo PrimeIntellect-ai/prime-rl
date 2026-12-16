@@ -37,7 +37,7 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown", "stale", "early_stop"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale", "early_stop", "infeasible"]
 
 
 @dataclass
@@ -155,9 +155,8 @@ class GroupState:
     emitted: int = 0
     policy_version_at_start: int = 0
     group_id: uuid.UUID | None = None
-    trainable_traces: int = 0
-    solved_traces: int = 0
-    positive_reward_traces: int = 0
+    trace_outcomes: list[tuple[float, bool | None]] = field(default_factory=list)
+    max_traces_per_episode: int = 0
 
 
 @dataclass

@@ -11,10 +11,11 @@ from typing import TYPE_CHECKING, Any
 import verifiers.v1 as vf
 
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
+from prime_rl.orchestrator.algo.base import iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.types import TaskRequest
-from prime_rl.orchestrator.utils import episode_env_name
+from prime_rl.orchestrator.utils import episode_env_name, episode_group_id
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -50,10 +51,13 @@ class TrainSource(Reconfigurable):
         self.weights = [float(env.config.ratio) for env in self.envs]
         self._admitted: dict[str, int] = defaultdict(int)
         self._rejected: dict[str, int] = defaultdict(int)
+        self._solved_none_retries: dict[str, int] = defaultdict(int)
         # Group id -> (env name, task key, group size), in draw order. The size is fixed at
         # draw time, so a live group size change never resizes an open group.
         self.open_groups: dict[str, tuple[str, str, int]] = {}
         self.reopened: deque[tuple[str, vf.Task, int]] = deque()
+        self._retries_remaining: dict[str, int] = {}
+        self._retry_queue: deque[tuple[str, vf.Task, int, int]] = deque()
 
     def reconfigure(self, update: ConfigUpdate) -> None:
         sources = {source.resolved_name: source for source in update.config.train.source}
@@ -65,12 +69,21 @@ class TrainSource(Reconfigurable):
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
             env_name, task, group_size = self.reopened.popleft()
+            early_stop = getattr(self.envs_by_name[env_name].config, "early_stop", None)
+            retries_left = early_stop.max_solved_none_retries if early_stop is not None else 0
+        elif self._retry_queue:
+            env_name, task, group_size, retries_left = self._retry_queue.popleft()
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
-            group_size = self.envs_by_name[env_name].config.group_size
+            env_config = self.envs_by_name[env_name].config
+            group_size = env_config.group_size
+            early_stop = getattr(env_config, "early_stop", None)
+            retries_left = early_stop.max_solved_none_retries if early_stop is not None else 0
         group_id = str(uuid.uuid4())
         self.open_groups[group_id] = (env_name, task.key, group_size)
+        if retries_left > 0:
+            self._retries_remaining[group_id] = retries_left
         return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
 
     def group_size(self, group_id: str) -> int | None:
@@ -82,15 +95,31 @@ class TrainSource(Reconfigurable):
         """Close groups that shipped samples or finalized without training."""
         for group_id in group_ids:
             self.open_groups.pop(group_id, None)
+            self._retries_remaining.pop(group_id, None)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Report a finalized group and return whether it should train."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         env_name = episode_env_name(group[0])
+        group_id = episode_group_id(group[0])
+        retries_left = self._retries_remaining.pop(group_id, 0)
         admitted = self.curricula[env_name].on_result(group)
         if not isinstance(admitted, bool):
             raise TypeError(f"Curriculum.on_result() must return bool, got {type(admitted).__name__}")
+        if retries_left > 0:
+            survivors = [trace for _, trace in iter_trainable_traces(group)]
+            if (
+                survivors
+                and not any(shaping_passed(survivors, env_name))
+                and all(trace.reward <= 0.0 for trace in survivors)
+            ):
+                task_key = group[0].task.key
+                task = self.curricula[env_name].sampler.find_task(task_key) if task_key is not None else None
+                if task is not None:
+                    size = self.group_size(group_id) or self.envs_by_name[env_name].config.group_size
+                    self._retry_queue.append((env_name, task, size, retries_left - 1))
+                    self._solved_none_retries[env_name] += 1
         if admitted:
             self._admitted[env_name] += 1
         else:
@@ -105,6 +134,9 @@ class TrainSource(Reconfigurable):
             total = admitted + rejected
             if total:
                 metrics[f"curriculum/{env_name}/admission_rate"] = admitted / total
+            retries = self._solved_none_retries.pop(env_name, 0)
+            if retries:
+                metrics[f"curriculum/{env_name}/solved_none_retries"] = float(retries)
             metrics |= {f"curriculum/{env_name}/{name}": float(value) for name, value in curriculum.metrics().items()}
         return metrics
 
@@ -116,6 +148,7 @@ class TrainSource(Reconfigurable):
             "open_groups": [
                 *self.open_groups.values(),
                 *((env_name, task.key, group_size) for env_name, task, group_size in self.reopened),
+                *((env_name, task.key, group_size) for env_name, task, group_size, _ in self._retry_queue),
             ],
         }
 
