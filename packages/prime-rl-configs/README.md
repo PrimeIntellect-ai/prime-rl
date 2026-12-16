@@ -120,12 +120,12 @@ dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.jso
   "init": {"command": ["prepare-attempt", "rl"], "config": "rl.json"},
   "components": {
     "trainer": {"role": "trainer", "command": ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"],
-                "kind": "task", "admin_token": {"sends": null, "checks": null},
+                "kind": "task", "admin_token": {"sends": null, "checks": null, "optional": false},
                 "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": [], "colocate_node": 0},
     "orchestrator": {"role": "orchestrator", "command": ["orchestrator"], "kind": "task",
-                     "admin_token": {"sends": "PRIME_RL_ADMIN_TOKEN", "checks": null}, ...},
+                     "admin_token": {"sends": "PRIME_RL_ADMIN_TOKEN", "checks": null, "optional": false}, ...},
     "engine": {"role": "engine", "command": ["engine"], "kind": "service",
-               "admin_token": {"sends": null, "checks": "PRIME_RL_ADMIN_TOKEN"}, "gpus_per_node": 8, ...},
+               "admin_token": {"sends": null, "checks": "PRIME_RL_ADMIN_TOKEN", "optional": true}, "gpus_per_node": 8, ...},
     "router": {"role": "router", "command": ["router"], "kind": "service", "colocate": ["engine"], ...}
   }
 }
@@ -142,7 +142,7 @@ A launcher runs a run in two steps, and adds no flag of its own:
 - Components write their state there: checkpoints, rollouts, weight broadcasts, logs. Each process copies its stdout and stderr to `logs/attempt_<n>/<key>.log`, or to `<key>/node_<rank>.log` for a component on several nodes (node 0 links `<key>.log` to its file), and still writes them to its stdout. A launcher does not need to capture output. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
 - The node agent writes a task's done marker to `configs/attempt_<n>/done/<key>.done`. A launcher that tracks exits itself does not need them.
 
-`role` says what a component is, whatever its key: `trainer`, `orchestrator`, `engine` (also `engine-prefill` and `engine-decode`), `router`, `env_worker_pool`, `modelexpress` or `online_eval`. A launcher picks networking, metrics and sandboxing by it, never by the key.
+`role` says what a component is, whatever its key: `trainer`, `orchestrator`, `engine` (also `engine-prefill` and `engine-decode`), `router`, `env_worker_pool`, `online_eval`, `modelexpress` or `mooncake`. A launcher picks networking, metrics and sandboxing by it, never by the key.
 
 `replicas`, `nodes` and `gpus_per_node` size each component. `colocate` is a hint, never a requirement: it packs a component onto the nodes of other ones, to save nodes. A launcher may give any component nodes of its own instead, e.g. untrusted ones such as the orchestrator and `envs/*` in sandboxed CPU pods: processes find each other through `PRL_HOSTS` either way.
 
@@ -157,7 +157,7 @@ A launcher gives each process only these environment variables:
 | `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
 | `PRL_RUN_ID` | The run's ID, the same for every process and every attempt of the run. |
 | `PRL_ADMIN_TOKEN` | The run's raw admin token, only to a component whose `admin_token.sends` is set. The process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. |
-| `PRL_ADMIN_TOKEN_SHA256` | The SHA-256 hex digest of the run's admin token, to a component that only checks it (`admin_token.checks` set, `sends` not). A component that does neither gets no token. |
+| `PRL_ADMIN_TOKEN_SHA256` | The SHA-256 hex digest of the run's admin token, to a component that only checks it (`admin_token.checks` set, `sends` not). A component that does neither gets no token. With `admin_token.optional`, a launcher makes no token just for this check: the component gets a digest only if the launcher's environment supplies a token or another component needs one. |
 
 A launcher may also set `PRL_OWN_IP`: the address that the other nodes reach the process at (on Kubernetes, the pod's `status.podIP`). Without it, the process finds the address itself.
 

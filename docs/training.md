@@ -794,7 +794,8 @@ Each process copies its stdout and stderr into `<run_dir>/logs/attempt_<n>/<key>
 ├── engine.log                   # symlink → engine/node_0.log on multi-node
 ├── engine-{prefill,decode}.log  # per-role engines of a disaggregated deployment
 ├── router.log                   # the router in front of the engines
-├── modelexpress-server.log      # the job's ModelExpress server, if the run starts one
+├── modelexpress-server.log      # the run's ModelExpress server, if it starts one
+├── mooncake.log                 # the run's Mooncake master, if it starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
