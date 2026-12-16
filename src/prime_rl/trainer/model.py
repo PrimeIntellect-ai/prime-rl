@@ -1038,6 +1038,29 @@ def _reset_runtime_moe_buffers(model: nn.Module) -> None:
             module.routing_confidence_sum.zero_()
 
 
+def _validate_flash_attn_2_installed(model: nn.Module) -> None:
+    from prime_rl.trainer.models.layers import attn as attn_layers
+
+    cuda_available = torch.cuda.is_available()
+    fa2_available = callable(attn_layers._flash_attn_varlen_forward) and callable(
+        attn_layers._flash_attn_varlen_backward
+    )
+    if cuda_available and fa2_available:
+        return
+    if not any(
+        getattr(m, "func", None) is attn_layers.flash_attn_2_varlen_op
+        or getattr(m, "flash_attention", None) is attn_layers.flash_attn_2_varlen_op
+        for m in model.modules()
+    ):
+        return
+    if not cuda_available:
+        raise ValueError("Flash attention 2 requires CUDA, but CUDA is not available.")
+    raise ValueError(
+        "Flash attention 2 requires a working flash-attn installation. "
+        "Re-sync with `--extra flash-attn` (e.g. `uv sync --extra gpu --extra flash-attn`)."
+    )
+
+
 def _is_flash_attn_3_available() -> bool:
     if importlib.util.find_spec("flash_attn_interface") is None or not torch.cuda.is_available():
         return False
@@ -1131,6 +1154,7 @@ def setup_model(
 
     # Build on the meta device; weights are materialized after FSDP sharding.
     model = get_model(config, dtype=DTYPE_MAP[config.optimization_dtype])
+    _validate_flash_attn_2_installed(model)
 
     if config.fusions.enabled and config.lora is not None:
         logger.warning("Skipping runtime model fusions because LoRA targets the unfused projections")
