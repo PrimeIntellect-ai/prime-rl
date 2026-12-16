@@ -524,8 +524,7 @@ def test_native_async_tool_call_id_edge():
     b.add_turn(t_async, input_tokens=200, output_tokens=100, start=10.0, end=11.0)
 
     graph = extract_execution_graph(b.build())
-    assert len(graph.async_tool_edges) == 1
-    assert (graph.async_tool_edges[0].src, graph.async_tool_edges[0].dst) == (0, 2)
+    assert any(e.src == 0 and e.dst == 2 and e.tool_refs == [(0, 0)] for e in graph.edges)
 
     # Modeled latency for deep_search = 15s (with default_latency_seconds = 0.0 for non-tool gaps)
     cfg = LengthPenaltyConfig(
@@ -695,7 +694,7 @@ def test_unlinked_bash_compaction_with_retries_and_subagent_compaction():
     assert (graph.calls[2].cached_input_tokens, graph.calls[2].uncached_input_tokens) == (1200, 100)
     assert (graph.calls[3].cached_input_tokens, graph.calls[3].uncached_input_tokens) == (0, 400)
     # Chain is strictly sequential: t0 -> C1 -> C2 -> v
-    assert [c.same_agent_prev for c in graph.calls] == [None, 0, 1, 2]
+    assert [(e.src, e.dst) for e in graph.edges] == [(0, 1), (1, 2), (2, 3)]
 
     cfg = LengthPenaltyConfig(
         model=ModelPricingConfig(output_tokens_per_second=100.0),
@@ -913,3 +912,51 @@ def test_subagent_turn_with_sibling_modeled_tool_and_harness_join_local_work():
     # Subagent path: p0(1.0) + 0.2 + s1(4.0) + post_join(0.2) = 5.4s
     # Critical path waits on local CPU work (7.5s > 5.4s): 7.5 + p2(1.0) = 8.5s!
     assert budget2.time == pytest.approx(8.5)
+
+
+def test_peer_to_peer_multi_agent_message_exchange():
+    """Concurrent peer agents communicating via agent_message run in parallel without
+    wall-clock containment falsely nesting one peer under another."""
+    b = _TraceBuilder()
+    # Peer A runs a0 -> a1 -> a2; Peer B runs concurrently b0 -> b1.
+    # a0 sends agent_message to b1; b1 replies via agent_message to a2.
+    ua = b.add_user(None, "peer A task")
+    a0 = b.add_turn(ua, input_tokens=500, output_tokens=200, start=0.0, end=2.0)  # modeled 2.0s
+    ub = b.add_user(None, "peer B task")
+    b0 = b.add_turn(ub, input_tokens=500, output_tokens=500, start=2.1, end=5.0)  # modeled 5.0s (starts AFTER a0!)
+    a1 = b.add_turn(a0, input_tokens=800, output_tokens=100, start=2.2, end=3.5, links=[(a0, "continuation")])  # 1.0s
+    # b1 waits on b0 and a0's message (already delivered before b0 ended -> b0 -> b1 keeps gap 0.2s)
+    b1 = b.add_turn(
+        b0,
+        input_tokens=1200,
+        output_tokens=400,
+        start=5.2,
+        end=9.0,
+        links=[(b0, "continuation"), (a0, "agent_message")],
+    )  # modeled 4.0s
+    # a2 blocks waiting on b1's reply (post_join_tail = 0.3s)
+    b.add_turn(
+        a1,
+        input_tokens=1000,
+        output_tokens=100,
+        start=9.3,
+        end=10.5,
+        links=[(a1, "continuation"), (b1, "agent_message")],
+    )  # modeled 1.0s
+
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0,
+            output_cost_per_million=10.0,
+            output_tokens_per_second=100.0,
+        )
+    )
+    graph = extract_execution_graph(b.build())
+    # Peer B's root b0 must NOT be attached as a child of a0 (no incoming edge into b0!)
+    assert not any(e.dst == 1 for e in graph.edges)
+
+    budget = evaluate_budget(graph, cfg)
+    # Critical path: b0(5.0) + gap(0.2) + b1(4.0) + post_join(0.3) + a2(1.0) = 10.5s
+    assert budget.time == pytest.approx(10.5)
+    # Total cost sums all 5 calls across both peers: (200+500+100+400+100)=1300 @ $10/M = $0.013
+    assert budget.cost == pytest.approx(0.013)
