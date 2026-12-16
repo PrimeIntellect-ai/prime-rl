@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.credit import trace_shaped_reward
+from prime_rl.orchestrator.credit import trace_budget_cost, trace_budget_time, trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
 from prime_rl.orchestrator.utils import (
     compute_pass_metrics,
@@ -266,6 +266,14 @@ class TraceMetrics(StatGroup):
         return Stat([value for trace in self.traces if (value := trace_shaped_reward(trace)) is not None])
 
     @property
+    def budget_cost(self) -> Stat:
+        return Stat([value for trace in self.traces if (value := trace_budget_cost(trace)) is not None])
+
+    @property
+    def budget_time(self) -> Stat:
+        return Stat([value for trace in self.traces if (value := trace_budget_time(trace)) is not None])
+
+    @property
     def timing(self) -> TimingMetrics:
         return TimingMetrics(self.records)
 
@@ -315,6 +323,8 @@ class TraceMetrics(StatGroup):
         for name in self.DISTRIBUTIONS:
             out.distribution(f"{prefix}/{name}", stats[name])
         out.distribution(f"{prefix}/shaped_reward", self.shaped_reward)
+        out.distribution(f"{prefix}/budget/cost", self.budget_cost)
+        out.distribution(f"{prefix}/budget/time", self.budget_time)
         for name in self.RATES:
             out.rate(f"{prefix}/{name}", {"mean": sum(stats[name].values)}, len(stats[name].values))
         for name, group in (("timing", self.timing), ("metrics", self.metrics), ("rewards", self.rewards)):
