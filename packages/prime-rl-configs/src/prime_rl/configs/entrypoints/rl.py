@@ -802,7 +802,7 @@ class RLConfig(EntrypointConfig):
     def auto_setup_weight_broadcast(self):
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
-        if self.weight_broadcast is None:
+        if self.weight_broadcast is None or not self.launches_orchestrator:
             self.weight_broadcast = FileSystemWeightBroadcastConfig()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(

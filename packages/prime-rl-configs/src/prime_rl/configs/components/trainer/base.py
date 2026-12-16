@@ -159,7 +159,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
     weight_broadcast: WeightBroadcastSection | None = None
-    """Trainer-to-inference weight transport for online evals. Defaults to NCCL; set
+    """Trainer-to-inference weight transport for online evals. Defaults to filesystem. Set
     ``type = "modelexpress"`` to send weights through ModelExpress. LoRA and external
     inference use filesystem broadcast."""
 

@@ -22,22 +22,20 @@ as one restarted from a checkpoint, the engines connect afresh before they read 
 """
 
 import asyncio
-import fcntl
 import os
 import random
 import signal
-import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol
 
 from modelexpress_rl import ModelExpressControlClient, WeightVersion, WeightVersionState
 from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
+
+from prime_rl.inference.vllm.switch_gate import SwitchGate
 
 logger = init_logger("vllm.inference.vllm.weight_pull")
 
@@ -253,37 +251,6 @@ class EngineGroup:
 
     async def load_draft(self, weight_dir: str) -> None:
         await self._post_all("/update_draft_weights", json={"weight_dir": weight_dir})
-
-
-class SwitchGate:
-    """Holds against this server's switches (``/weight_pull/hold``), across its API server processes: any of them
-    may take a hold, while one runs the puller. A hold waits out a switch in progress, and no switch starts while a
-    hold lasts. A file lock on the host, keyed by the server's port."""
-
-    def __init__(self, port: int):
-        self.path = Path(tempfile.gettempdir()) / f"prime-rl-weight-pull-{port}"
-
-    @asynccontextmanager
-    async def locked(self) -> AsyncIterator[int]:
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
-            yield fd
-        finally:
-            # Closing the file releases the lock
-            os.close(fd)
-
-    @staticmethod
-    def held(fd: int) -> bool:
-        os.lseek(fd, 0, os.SEEK_SET)
-        deadline = os.read(fd, 64)
-        return bool(deadline) and float(deadline) > time.monotonic()
-
-    @staticmethod
-    def hold(fd: int, seconds: float) -> None:
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, repr(time.monotonic() + seconds).encode())
 
 
 class WeightPuller:

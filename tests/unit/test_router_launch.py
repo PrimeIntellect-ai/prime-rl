@@ -6,6 +6,7 @@ import yaml
 from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components import router as router_module
+from prime_rl.components.elastic_router import Worker, admitted
 from prime_rl.components.router import llmd_commands, router_command, run_llmd
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
@@ -164,3 +165,15 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
             assert started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_elastic_router_waits_for_current_weights_and_both_pd_roles():
+    p = Worker("prefill", "http://prefill")
+    d = Worker("decode", "http://decode")
+    joining = Worker("decode", "http://joining")
+    roles = {"prefill", "decode"}
+    assert not admitted({p: 8}, roles, 7)
+    assert not admitted({p: 8, d: None}, roles, 7)
+    assert admitted({p: 8, d: 7, joining: 6}, roles, 7) == (d, p)
+    assert admitted({p: 8, joining: 8}, roles, 8) == (joining, p)
+    assert not admitted({p: 7, joining: 9}, roles, 8)

@@ -47,6 +47,7 @@ from prime_rl.utils.cp import (
     shard_for_cp,
     validate_cp_seq_lens,
 )
+from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, setup_logger
 from prime_rl.trainer.rl.loss import (
     compute_entropy,
@@ -402,7 +403,9 @@ def train(config: TrainerConfig):
     # serves the policies they produced: publish only what it has not finished publishing.
     published = -1
     if config.rollout_transport.retain and weight_sender is not None:
-        published = latest_finished_broadcast(config.output_dir)
+        # Every rank must make the same decision before rank zero resets the markers.
+        latest = str(latest_finished_broadcast(config.output_dir)).encode() if world.is_master else None
+        published = int(broadcast_bytes(latest))
         if config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.pull:
             # The prior trainer's memory disappeared. Refresh its latest snapshot
             # so a cold replica can join even if no new rollouts arrive.

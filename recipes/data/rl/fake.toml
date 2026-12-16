@@ -19,10 +19,6 @@ num_infer_nodes = 0
 [trainer]
 enable_router_replay = false
 
-# Without inference there is nothing to broadcast to; NCCL needs an inference world.
-[weight_broadcast]
-type = "filesystem"
-
 [trainer.model.init]
 type = "scratch"
 

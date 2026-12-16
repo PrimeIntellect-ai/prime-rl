@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from modelexpress_rl import WeightVersionState
 
-from prime_rl.inference.vllm import weight_pull
+from prime_rl.inference.vllm import switch_gate, weight_pull
 from prime_rl.inference.vllm.weight_pull import PullConfig, WeightPuller, mesh_key
 
 CONFIG = PullConfig(
@@ -231,7 +231,7 @@ def test_a_requested_draft_loads_after_the_target_and_a_failed_one_restores_the_
 
 def test_a_held_server_keeps_its_version_until_released(tmp_path, monkeypatch):
     """Online evals hold the engines on the version they evaluate (``/weight_pull/hold``)."""
-    monkeypatch.setattr(weight_pull.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(switch_gate.tempfile, "gettempdir", lambda: str(tmp_path))
     gate = weight_pull.SwitchGate(port=8100)
     engines = FakeEngines()
     pull = WeightPuller(engines, CONFIG, gate)

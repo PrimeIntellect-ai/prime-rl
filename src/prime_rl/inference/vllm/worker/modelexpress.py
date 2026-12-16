@@ -1,6 +1,7 @@
 """vLLM extension using the public ModelExpress generator client."""
 
 import atexit
+import inspect
 import os
 import threading
 import uuid
@@ -88,6 +89,11 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         model_name=None,
         staging_host_bytes=None,
     ):
+        if (
+            staging_host_bytes is not None
+            and "staging_host_bytes" not in inspect.signature(ModelExpressGeneratorConfig).parameters
+        ):
+            raise ValueError("staging_host_bytes requires a ModelExpress client with pinned host staging support")
         # The id names this worker's MX registration, version leases and NIXL agent, so it must be unique per worker.
         # vLLM's ranks and device indices are not: they restart in every data-parallel engine, every external-LB server
         # and every P/D role. Nor are process ids, across containers that share a GPU. The GPU's UUID, the process id
@@ -129,6 +135,9 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                 server_url=f"{host}:{port}",
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,
+                # The client renews an active lease every TTL/3. Bound the
+                # trainer's wait for a crashed reader on the pull path.
+                lease_ttl_seconds=30 if model_name is not None else None,
                 staging_buffer_bytes=staging_buffer_bytes,
                 staging_buffers_count=staging_buffers_count,
                 **({"staging_host_bytes": staging_host_bytes} if staging_host_bytes is not None else {}),

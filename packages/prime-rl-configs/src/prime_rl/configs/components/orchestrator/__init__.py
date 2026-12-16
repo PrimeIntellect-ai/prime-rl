@@ -392,7 +392,11 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
 
     @model_validator(mode="after")
     def validate_elastic_router(self):
-        if self.weight_broadcast.type == "modelexpress" and self.weight_broadcast.elastic:
+        if self.weight_broadcast.type != "modelexpress":
+            return self
+        if self.weight_broadcast.staging_host_bytes and self.model.client.dynamo:
+            raise ValueError("Dynamo does not support staging_host_bytes")
+        if self.weight_broadcast.elastic:
             if self.model.client.admin_base_url or self.inference_metrics_roles or self.model.client.dynamo:
                 raise ValueError("Elastic inference uses only model.client.base_url for routing and policy status")
             if self.speculative_decoding:

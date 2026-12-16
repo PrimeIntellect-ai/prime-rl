@@ -19,6 +19,8 @@ name = "PrimeIntellect/Inkling-2-Small-bf16"
 
 [weight_broadcast]
 type = "modelexpress"
+staging_buffer_bytes = 4294967296
+staging_buffers_count = 2
 timeout = 12000
 
 [trainer.model]

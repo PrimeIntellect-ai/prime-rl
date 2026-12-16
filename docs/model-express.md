@@ -59,6 +59,39 @@ pull = true
 - Dynamo: Dynamo workers do not run prime-rl's server, so the orchestrator runs a puller for each worker it discovers, through the worker's admin routes. Workers that join get one, and a worker whose engine restarted installs the newest version afresh.
 - A standalone `inference` deployment pulls too. On several nodes its launcher has the first rank of each expert-parallel DP group (in a P/D role or not) pull for the group, from the ModelExpress server of `weight_broadcast.host`.
 
+## Elastic inference on Kubernetes
+
+The [reverse-text smoke config](../dev/setup/elastic-mx.toml) runs 130 steps with a four-GPU trainer and an initial four-GPU replica. Use a PrimeRun operator that launches independent inference Deployments. Each pod hosts a whole data-parallel group. For example, allocate four GPUs to the pod and use four data-parallel ranks with one GPU each.
+
+```toml
+[weight_broadcast]
+type = "modelexpress"
+pull = true
+elastic = true
+
+[inference.vllm]
+data_parallel_size = 4
+tensor_parallel_size = 1
+
+[rollout_transport]
+retain = true
+
+[ckpt]
+interval = 5
+keep_last = 2
+
+[trainer.ckpt]
+async_save = true
+```
+
+The orchestrator uses only the router URL. The router reads `PRL_INFERENCE_POOLS` as `inference=<service>:8000` or `prefill=<service>:8100,decode=<service>:8200`. Each headless Service resolves to the ready pods of its role. The router admits a pod after its first pull reaches the last reported policy floor. It warms a new routing process when membership changes and lets the previous process finish active HTTP requests. A change can invalidate session affinity.
+
+`GET /weight_version` on the router reports the lowest admitted policy version and replica counts by role. If a required pool is empty the version is null. Generation waits for capacity up to the router timeout. `GET /pool_metrics` supplies metrics under opaque worker IDs. The operator runs `python -m prime_rl.inference.vllm.switch_gate PORT` before terminating an engine to finish a weight read and prevent another during the drain.
+
+Retaining rollouts lets a replacement trainer replay steps since its latest completed checkpoint while the orchestrator stays up. Retention consumes space until a checkpoint commits. An orchestrator failure still requires coordinated recovery. Use one pod per replica, the vLLM router, and a separate ModelExpress server per run. Elastic routing excludes Dynamo, live draft swaps and multi-pod expert-parallel groups.
+
+`staging_host_bytes` requires `staging_buffer_bytes` and a ModelExpress client with pinned host staging support. Leave it unset with version 0.8.0.
+
 ## Limitations
 
 LoRA requires `model.lora.merge_for_inference = true` and a copying `staging_mode`. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) are rejected at config validation: the trainer leaves them out of every update, but an MX refit must write every vLLM parameter. Pipeline parallelism is untested.
