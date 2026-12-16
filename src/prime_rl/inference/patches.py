@@ -45,6 +45,33 @@ def apply_shared_vllm_patches():
     if routes_in_kv_enabled():
         # Replaces vLLM's routed-experts connectors, which the patches above modify.
         monkey_patch_routed_experts_in_kv_cache()
+
+    from prime_rl.inference.vllm.engine_dp_sync_shm import (
+        engine_dp_sync_shm_enabled,
+        monkey_patch_engine_dp_sync_shared_memory,
+    )
+
+    if engine_dp_sync_shm_enabled():
+        monkey_patch_engine_dp_sync_shared_memory()
+    from prime_rl.inference.vllm.frontend_block_hashes import (
+        frontend_block_hashes_enabled,
+        monkey_patch_frontend_block_hashes,
+    )
+
+    if frontend_block_hashes_enabled():
+        monkey_patch_frontend_block_hashes()
+    from prime_rl.inference.vllm.fast_prefix_lookup import (
+        fast_prefix_lookup_enabled,
+        monkey_patch_fast_prefix_lookup,
+    )
+
+    if fast_prefix_lookup_enabled():
+        monkey_patch_fast_prefix_lookup()
+    from prime_rl.inference.vllm.fast_block_ids import fast_block_ids_enabled, monkey_patch_fast_block_ids
+
+    # Before the NIXL spill patch below, which wraps update_state_after_alloc again.
+    if fast_block_ids_enabled():
+        monkey_patch_fast_block_ids()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
@@ -57,6 +84,7 @@ def apply_shared_vllm_patches():
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    monkey_patch_nixl_rehandshake_on_remote_disconnect()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     monkey_patch_drop_reservation_of_failed_kv_load()
@@ -69,6 +97,127 @@ def apply_shared_vllm_patches():
     # Set by `server()` when the LoRA target modules include no expert layers.
     if os.environ.get("PRIME_NO_MOE_LORA") == "1":
         monkey_patch_no_moe_lora()
+
+
+def _is_nixl_remote_disconnect(error: BaseException | None) -> bool:
+    if error is None:
+        return False
+    try:
+        from vllm.distributed import nixl_utils
+
+        disconnect_cls = getattr(nixl_utils, "nixlRemoteDisconnectError", None)
+    except Exception:
+        disconnect_cls = None
+    if (
+        isinstance(disconnect_cls, type)
+        and issubclass(disconnect_cls, BaseException)
+        and isinstance(error, disconnect_cls)
+    ):
+        return True
+    return type(error).__name__ == "nixlRemoteDisconnectError" or "NIXL_ERR_REMOTE_DISCONNECT" in str(error)
+
+
+def monkey_patch_nixl_rehandshake_on_remote_disconnect():
+    """Backport of vllm-project/vllm#68047 + #68227 for NIXL pull mode.
+
+    When a UCX endpoint between prefill and decode drops (e.g. peer restart or transport fault), NIXL reports
+    ``NIXL_ERR_REMOTE_DISCONNECT`` while keeping the dead peer's metadata loaded. Stock vLLM v0.34.0 only invalidates
+    a failed peer when ``check_remote_metadata`` reports it missing, so every subsequent pull from that peer fails
+    until process restart. Invalidating the peer on ``nixlRemoteDisconnectError`` lets vLLM's existing drain, backoff,
+    and re-handshake path reconnect automatically (skipping peers whose agents were already removed, per #68227).
+    """
+    import inspect
+    import logging
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    cls = base_worker.NixlBaseConnectorWorker
+    if getattr(cls._cleanup_remote_engines, "_prime_rl_nixl_remote_disconnect", False):
+        return
+
+    logger = logging.getLogger(base_worker.__name__)
+    has_upstream_disconnect = "error" in inspect.signature(cls._handle_failed_transfer).parameters
+    original_cleanup_engines = cls._cleanup_remote_engines
+
+    if has_upstream_disconnect:
+        # vLLM already has #68047; keep only the #68227 guard so an engine whose agents were
+        # removed before a stale disconnect completes is never marked invalid.
+        def _cleanup_remote_engines_guard(self) -> None:
+            if self._TRANSFER_MODE == "pull":
+                disconnected = getattr(self, "_disconnected_remote_engines", None)
+                if disconnected:
+                    with self._handshake_lock:
+                        if self._handshake_futures:
+                            return
+                    disconnected.intersection_update(self._remote_agents.keys())
+            original_cleanup_engines(self)
+
+        _cleanup_remote_engines_guard._prime_rl_nixl_remote_disconnect = True
+        cls._cleanup_remote_engines = _cleanup_remote_engines_guard
+        return
+
+    original_log_failure = cls._log_failure
+    original_cleanup_engine = cls._cleanup_remote_engine
+
+    def _log_failure(
+        self,
+        failure_type: str,
+        req_id: str | None = None,
+        msg: str = "",
+        error: BaseException | None = None,
+        meta=None,
+        **kwargs,
+    ):
+        if (
+            self._TRANSFER_MODE == "pull"
+            and failure_type in ("transfer_exception", "transfer_setup_failed")
+            and _is_nixl_remote_disconnect(error)
+        ):
+            engine_id = kwargs.get("dst_engine_id")
+            if engine_id is None:
+                req_meta = (
+                    meta if meta is not None else (self._recving_metadata.get(req_id) if req_id is not None else None)
+                )
+                if req_meta is not None and req_meta.remote is not None:
+                    engine_id = req_meta.remote.engine_id
+            if engine_id is not None:
+                self.__dict__.setdefault("_disconnected_remote_engines", set()).add(engine_id)
+        return original_log_failure(self, failure_type, req_id, msg=msg, error=error, meta=meta, **kwargs)
+
+    def _cleanup_remote_engines(self) -> None:
+        if self._TRANSFER_MODE != "pull":
+            return original_cleanup_engines(self)
+        disconnected = getattr(self, "_disconnected_remote_engines", None)
+        if disconnected:
+            with self._handshake_lock:
+                if self._handshake_futures:
+                    return
+            now = time.perf_counter()
+            for engine_id in list(self._failed_remote_engines - self._invalid_remote_engines):
+                if engine_id in disconnected:
+                    # #68227: skip an engine whose agents were already removed (no NIXL state left).
+                    if engine_id in self._remote_agents:
+                        logger.warning("NIXL lost the connection to remote engine %s.", engine_id)
+                        self._mark_remote_engine_invalid(engine_id, now)
+                    self._failed_remote_engines.discard(engine_id)
+            disconnected.clear()
+        return original_cleanup_engines(self)
+
+    def _cleanup_remote_engine(self, engine_id, *args, **kwargs) -> None:
+        try:
+            return original_cleanup_engine(self, engine_id, *args, **kwargs)
+        finally:
+            disconnected = getattr(self, "_disconnected_remote_engines", None)
+            if disconnected is not None:
+                disconnected.discard(engine_id)
+
+    _log_failure._prime_rl_nixl_remote_disconnect = True
+    _cleanup_remote_engines._prime_rl_nixl_remote_disconnect = True
+    _cleanup_remote_engine._prime_rl_nixl_remote_disconnect = True
+    cls._log_failure = _log_failure
+    cls._cleanup_remote_engines = _cleanup_remote_engines
+    cls._cleanup_remote_engine = _cleanup_remote_engine
 
 
 def monkey_patch_nixl_bidirectional_single_pull():
