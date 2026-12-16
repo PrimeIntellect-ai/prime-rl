@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from torch.optim import AdamW, Optimizer
 
-from prime_rl.configs.components.trainer.model import OffloadMode
+from prime_rl.configs.components.trainer.model import OffloadMode, WeightRoundingMode
 from prime_rl.configs.components.trainer.optim import OptimizerConfig
 from prime_rl.trainer.models.fusions import get_model_packed_parameters
 from prime_rl.trainer.models.layers.ngram import NGramTable
@@ -28,6 +28,7 @@ def setup_optimizer(
     offload: OffloadMode = "none",
     model: nn.Module | None = None,
     full_offload_dtype_policy: dict[int, tuple[torch.dtype, torch.dtype]] | None = None,
+    weight_rounding: WeightRoundingMode = "nearest",
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
@@ -43,7 +44,7 @@ def setup_optimizer(
         if full_offload_dtype_policy is None:
             raise ValueError("CPU optimizer offload requires an explicit per-parameter dtype policy")
         optimizer_named_params, master_weights = _create_cpu_master_weights(
-            model, named_params, dtype_policy=full_offload_dtype_policy
+            model, named_params, dtype_policy=full_offload_dtype_policy, weight_rounding=weight_rounding
         )
 
     optimizer = _create_optimizer(
@@ -71,6 +72,7 @@ def setup_optimizer(
             master_weights=master_weights,
             dp_replicate=parallel_dims.dp_replicate,
             matrix_partitions=matrix_partitions,
+            weight_rounding=weight_rounding,
         )
         return optimizer, optimizer._gradient_manager
 

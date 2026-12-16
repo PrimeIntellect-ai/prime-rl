@@ -22,6 +22,8 @@ class TrainerSection(BaseTrainerConfig):
     auto_freeze_moe_router = True
     # RL optimizes the reward objective, not a fixed dataset; L2 decay toward zero fights it.
     auto_weight_decay = 0.0
+    # RL takes sub-ULP steps that round-to-nearest silently discards when casting FP32 masters to BF16.
+    auto_weight_rounding = "stochastic"
 
     data: DataLoaderConfig = DataLoaderConfig()
     """How the trainer loads the micro batches of each step."""

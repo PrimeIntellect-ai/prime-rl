@@ -14,6 +14,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW, Optimizer
 
+from prime_rl.configs.components.trainer.model import WeightRoundingMode
 from prime_rl.trainer.optim.base import OffloadOptimizer
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
 from prime_rl.trainer.optim.cpu_adam import copy_or_add_bfloat16_multi_ as native_copy_or_add_bfloat16_multi_
@@ -27,6 +28,7 @@ from prime_rl.trainer.optim.offload_muon import OffloadedMuon
 from prime_rl.trainer.optim.offload_muon import timings as muon_timings
 from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.utils import empty_pinned
+from prime_rl.trainer.weight_rounding import parameter_rounding_seed, stochastic_round_bf16_into
 from prime_rl.utils.logger import get_logger
 
 
@@ -84,6 +86,19 @@ class _MasterWeight:
     cpu_tensor: torch.Tensor
     compute_dtype: torch.dtype
     gradient_dtype: torch.dtype
+    rounding_seed: int = 0
+
+
+def _copy_master_to_compute(
+    dst: torch.Tensor,
+    master: _MasterWeight,
+    *,
+    stochastic_rounding: bool,
+) -> None:
+    if stochastic_rounding and dst.dtype == torch.bfloat16:
+        stochastic_round_bf16_into(dst, master.cpu_tensor, master.rounding_seed)
+    else:
+        dst.copy_(master.cpu_tensor)
 
 
 class GradientOffloadManager:
@@ -850,11 +865,13 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         master_weights: dict[int, _MasterWeight],
         dp_replicate: int = 1,
         matrix_partitions: dict[torch.Tensor, tuple[int, ...]] | None = None,
+        weight_rounding: WeightRoundingMode = "nearest",
     ):
         """``matrix_partitions`` maps each packed model parameter to the row counts of its matrices (Muon)."""
         self.optimizer = optimizer
         self._initialized = False
         self._master_weights = master_weights
+        self._stochastic_rounding = weight_rounding == "stochastic"
         self._chunks = self._build_chunks()
         # Reuse the transfer streams across steps: fresh streams each step land
         # their H2D/D2H staging in new per-stream allocator pools, growing
@@ -891,6 +908,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
                 num_threads=num_threads,
                 # The first step also compiles Newton-Schulz.
                 timeout=5 * self._TIMEOUT_SECONDS,
+                rounding_seeds=(
+                    {id(master.model_param): master.rounding_seed for master in master_weights.values()}
+                    if self._stochastic_rounding
+                    else None
+                ),
             )
             if self._muon
             else None
@@ -997,7 +1019,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         }
         for param, gradient, compute_param in zip(self._chunks[chunk_idx], gradients, compute_params):
             if gradient is None:
-                compute_param.copy_(self._master_weights[id(param)].cpu_tensor)
+                _copy_master_to_compute(
+                    compute_param, self._master_weights[id(param)], stochastic_rounding=self._stochastic_rounding
+                )
         for group, params in self._chunk_groups[chunk_idx]:
             params_with_grad = [param for param in params if id(param) in gradient_by_param_id]
             if not params_with_grad:
@@ -1018,6 +1042,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
                 weight_decay=group["weight_decay"],
                 eps=group["eps"],
                 gradient_scale=self._gradient_manager.gradient_scale,
+                rounding_seeds=(
+                    [self._master_weights[id(param)].rounding_seed for param in params_with_grad]
+                    if self._stochastic_rounding
+                    else None
+                ),
             )
 
     def _step_native_cpu_sign_sgd_chunk(
@@ -1039,7 +1068,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         }
         for param, gradient, compute_param in zip(self._chunks[chunk_idx], gradients, compute_params):
             if gradient is None:
-                compute_param.copy_(self._master_weights[id(param)].cpu_tensor)
+                _copy_master_to_compute(
+                    compute_param, self._master_weights[id(param)], stochastic_rounding=self._stochastic_rounding
+                )
         for group, params in self._chunk_groups[chunk_idx]:
             params_with_grad = [param for param in params if id(param) in gradient_by_param_id]
             if not params_with_grad:
@@ -1050,6 +1081,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
                 [compute_by_param_id[id(param)] for param in params_with_grad],
                 lr=group["lr"],
                 weight_decay=group["weight_decay"],
+                rounding_seeds=(
+                    [self._master_weights[id(param)].rounding_seed for param in params_with_grad]
+                    if self._stochastic_rounding
+                    else None
+                ),
             )
 
     def _step_native_cpu_chunk(
@@ -1134,7 +1170,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         # The Muon step uploads its BF16 matrices; the rest are the small AdamW parameters.
         for param_id, master in self._master_weights.items():
             if param_id not in self._muon_param_ids or master.compute_dtype != torch.bfloat16:
-                master.model_param.to_local().copy_(master.cpu_tensor)
+                _copy_master_to_compute(
+                    master.model_param.to_local(), master, stochastic_rounding=self._stochastic_rounding
+                )
         timings = manager.consume_timings()
         timings.update(muon_timings)
         muon_timings.clear()
@@ -1250,7 +1288,9 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         for i in range(len(self._chunks)):
             output_slots, compute_params = self._gradient_manager.acquire_output_chunk(i)
             for param, compute_param in zip(self._chunks[i], compute_params):
-                compute_param.copy_(self._master_weights[id(param)].cpu_tensor)
+                _copy_master_to_compute(
+                    compute_param, self._master_weights[id(param)], stochastic_rounding=self._stochastic_rounding
+                )
             self._update_compute_weights(i, self._h2d_stream, compute_params)
             self._gradient_manager.release_output_chunk(output_slots, self._h2d_stream)
         torch.cuda.current_stream().wait_stream(self._h2d_stream)
@@ -1319,6 +1359,7 @@ def _create_cpu_master_weights(
     named_params: list[tuple[str, nn.Parameter]],
     *,
     dtype_policy: dict[int, tuple[torch.dtype, torch.dtype]] | None = None,
+    weight_rounding: WeightRoundingMode = "nearest",
 ) -> tuple[list[tuple[str, nn.Parameter]], dict[int, _MasterWeight]]:
     trainable_params = [(name, model_param) for name, model_param in named_params if model_param.requires_grad]
     if not trainable_params:
@@ -1348,10 +1389,21 @@ def _create_cpu_master_weights(
             raise TypeError(f"Full offload does not support {compute_dtype} compute parameters ({name})")
         if gradient_dtype not in (torch.bfloat16, torch.float32):
             raise TypeError(f"Full offload does not support {gradient_dtype} gradients ({name})")
-        master_weights[id(master_param)] = _MasterWeight(model_param, cpu_tensor, compute_dtype, gradient_dtype)
+        master_weights[id(master_param)] = _MasterWeight(
+            model_param,
+            cpu_tensor,
+            compute_dtype,
+            gradient_dtype,
+            rounding_seed=parameter_rounding_seed(name, model_param),
+        )
     torch.cuda.synchronize()
 
     _cast_full_offload_compute_parameters(model, dtype_policy)
+    if weight_rounding == "stochastic":
+        for master in master_weights.values():
+            if master.compute_dtype == torch.bfloat16:
+                stochastic_round_bf16_into(master.model_param.to_local(), master.cpu_tensor, master.rounding_seed)
+        torch.cuda.synchronize()
     del local_param
     torch.cuda.empty_cache()
 

@@ -26,6 +26,7 @@ from prime_rl.trainer.ckpt import (
 )
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
+from prime_rl.trainer.weight_rounding import setup_weight_rounder
 from prime_rl.configs.components.trainer import TrainerConfig
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.rl.data import (
@@ -305,6 +306,7 @@ def train(config: TrainerConfig):
         offload=config.model.offload,
         model=model,
         full_offload_dtype_policy=(get_full_offload_dtype_policy(model) if config.model.offload == "full" else None),
+        weight_rounding=config.model.weight_rounding,
     )
     logger.debug(f"Initialized optimizer in {format_time(time.perf_counter() - t0)}")
 
@@ -344,6 +346,9 @@ def train(config: TrainerConfig):
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
+
+    weight_rounder = setup_weight_rounder(model, config.model)
+    weight_rounder.apply()
 
     # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
     # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
@@ -841,9 +846,10 @@ def train(config: TrainerConfig):
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
 
-        # Update the model parameters
-        optimizer.step()
-        optimizer.zero_grad()
+        # Update the FP32 master weights, then write the stochastically rounded BF16 weights back for broadcast and the next step
+        with weight_rounder.masters():
+            optimizer.step()
+            optimizer.zero_grad()
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -887,7 +893,9 @@ def train(config: TrainerConfig):
             controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], progress)
+            with weight_rounder.masters():
+                ckpt_manager.save(progress.step, model, [optimizer], progress)
+                ckpt_manager.wait_for_staging()
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
@@ -1020,8 +1028,9 @@ def train(config: TrainerConfig):
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress)
-        ckpt_manager.wait()
+        with weight_rounder.masters():
+            ckpt_manager.save(progress.step, model, [optimizer], progress)
+            ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
         if not paused:
             ckpt_manager.maybe_clean()

@@ -211,6 +211,7 @@ def _apply(
     staging: PinnedStagingRing,
     streams: Streams,
     upload: bool = True,
+    rounding_seeds: dict[int, int] | None = None,
 ):
     """Copy the orthogonalized shards to the CPU, apply them to the masters with the native Muon's arithmetic
     (``master = decay * master - adjusted_lr * U``) and upload the BF16 model parameters from the staged chunk each
@@ -225,6 +226,7 @@ def _apply(
             continue
         decay, ranges = scales_of(matrix)
         local = _local(matrix.param) if upload and matrix.param.dtype == torch.bfloat16 else None
+        base_seed = rounding_seeds.get(id(matrix.param)) if rounding_seeds is not None else None
         for start in range(0, master.numel(), staging.numel):
             end = min(start + staging.numel, master.numel())
             if len(pending) == len(staging):
@@ -238,6 +240,7 @@ def _apply(
             chunk_ranges = [
                 (max(a, start) - start, min(b, end) - start, s) for a, b, s in ranges if a < end and b > start
             ]
+            chunk_seed = ((base_seed + start) & 0xFFFFFFFF) if base_seed is not None else None
             pending.append(
                 (
                     master.view(-1)[start:end],
@@ -246,6 +249,7 @@ def _apply(
                     None if local is None else local.view(-1)[start:end],
                     decay,
                     chunk_ranges,
+                    chunk_seed,
                 )
             )
     while pending:
@@ -260,6 +264,7 @@ def _apply_chunk(
     local: Tensor | None,
     decay: float,
     ranges: list[tuple[int, int, float]],
+    chunk_seed: int | None,
     h2d: torch.cuda.Stream,
 ) -> None:
     start = time.perf_counter()
@@ -267,7 +272,15 @@ def _apply_chunk(
     apply_start = time.perf_counter()
     for low, high, scale in ranges:
         update = staged[low:high]
-        muon_apply_(master[low:high], update, decay=decay, scale=scale, compute=update if local is not None else None)
+        range_seed = ((chunk_seed + low) & 0xFFFFFFFF) if chunk_seed is not None else None
+        muon_apply_(
+            master[low:high],
+            update,
+            decay=decay,
+            scale=scale,
+            compute=update if local is not None else None,
+            rounding_seed=range_seed,
+        )
     timings["muon_d2h_wait"] += apply_start - start
     timings["muon_apply"] += time.perf_counter() - apply_start
     if local is not None:
@@ -365,6 +378,7 @@ class OffloadedMuon:
         matrix_partitions: dict[Tensor, tuple[int, ...]],
         num_threads: int,
         timeout: float,
+        rounding_seeds: dict[int, int] | None = None,
     ):
         """``optimizer`` holds the CPU masters, ``model_params`` maps each master's id to its FSDP2 model parameter
         (in the model's order), and ``matrix_partitions`` each packed model parameter to its matrices' row counts."""
@@ -373,6 +387,7 @@ class OffloadedMuon:
         self.optimizer = optimizer
         self._timeout = timeout
         self._model_params = model_params
+        self._rounding_seeds = rounding_seeds
         # By model parameter id: its master and the index of its param group
         self._masters: dict[int, Tensor] = {}
         self._group_index: dict[int, int] = {}
@@ -511,7 +526,17 @@ class OffloadedMuon:
 
     def _apply_now(self, unit, outputs, updated, scales_of, upload: bool = True) -> None:
         deque(
-            _apply(unit, outputs, updated, self._masters, scales_of, self._apply_staging, self._streams, upload),
+            _apply(
+                unit,
+                outputs,
+                updated,
+                self._masters,
+                scales_of,
+                self._apply_staging,
+                self._streams,
+                upload,
+                self._rounding_seeds,
+            ),
             maxlen=0,
         )
 

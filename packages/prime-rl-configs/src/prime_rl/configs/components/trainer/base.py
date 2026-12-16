@@ -15,7 +15,7 @@ from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastSection
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig, WeightRoundingMode
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
@@ -32,6 +32,7 @@ class BaseTrainerConfig(BaseConfig):
 
     auto_freeze_moe_router: ClassVar[bool]
     auto_weight_decay: ClassVar[float]
+    auto_weight_rounding: ClassVar[WeightRoundingMode]
 
     model: TrainerModelConfig = TrainerModelConfig()
     """The model to train, its parallelism, precision and kernels."""
@@ -79,6 +80,8 @@ class BaseTrainerConfig(BaseConfig):
             self.model.freeze_moe_router = self.auto_freeze_moe_router
         if self.optim.weight_decay == "auto":
             self.optim.weight_decay = self.auto_weight_decay
+        if self.model.weight_rounding == "auto":
+            self.model.weight_rounding = self.auto_weight_rounding
         return self
 
     @model_validator(mode="after")
@@ -145,6 +148,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
     auto_freeze_moe_router = False
     # Standard L2 regularization for supervised training.
     auto_weight_decay = 0.01
+    auto_weight_rounding = "nearest"
     data: BaseDataConfig
     """Training data and its batching."""
 

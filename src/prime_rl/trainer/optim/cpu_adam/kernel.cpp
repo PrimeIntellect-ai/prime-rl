@@ -5,10 +5,40 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
 namespace {
+
+inline uint32_t lowbias32(uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x7FEB352Du;
+  x ^= x >> 15;
+  x *= 0x846CA68Bu;
+  x ^= x >> 16;
+  return x;
+}
+
+inline at::BFloat16 float_to_bf16_stochastic(float value, uint32_t seed) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  if ((bits & 0x7F800000u) == 0x7F800000u) {
+    return at::BFloat16(value);
+  }
+  bits += lowbias32(seed) & 0xFFFFu;
+  return at::BFloat16(static_cast<uint16_t>(bits >> 16), at::BFloat16::from_bits());
+}
+
+inline void store_bf16_stochastic(
+    at::BFloat16* dst,
+    const float* src,
+    int64_t count,
+    uint32_t base_seed) {
+  for (int64_t k = 0; k < count; ++k) {
+    dst[k] = float_to_bf16_stochastic(src[k], base_seed + static_cast<uint32_t>(k));
+  }
+}
 
 struct TensorSpan {
   float* param;
@@ -18,6 +48,8 @@ struct TensorSpan {
   float* exp_avg_sq;
   bool grad_bfloat16;
   bool compute_param_bfloat16;
+  bool stochastic_rounding;
+  uint32_t rounding_seed;
   int64_t begin;
   int64_t end;
   float step_size;
@@ -30,6 +62,8 @@ struct SignSgdTensorSpan {
   void* compute_param;
   bool grad_bfloat16;
   bool compute_param_bfloat16;
+  bool stochastic_rounding;
+  uint32_t rounding_seed;
   int64_t begin;
   int64_t end;
 };
@@ -206,7 +240,15 @@ void adamw_span(
     const Vec param0 = update(i, grad0, count0);
     const Vec param1 = update(i + Vec::size(), grad1, count1);
     if (bfloat16_compute_param != nullptr) {
-      at::vec::convert_from_float<at::BFloat16>(param0, param1).store(bfloat16_compute_param + i, count);
+      if (span.stochastic_rounding) {
+        store_bf16_stochastic(
+            bfloat16_compute_param + i,
+            param + i,
+            count,
+            span.rounding_seed + static_cast<uint32_t>(begin + i));
+      } else {
+        at::vec::convert_from_float<at::BFloat16>(param0, param1).store(bfloat16_compute_param + i, count);
+      }
     } else if (float_compute_param != nullptr) {
       param0.store(float_compute_param + i, count0);
       param1.store(float_compute_param + i + Vec::size(), count1);
@@ -237,7 +279,8 @@ void adamw_step(
     double beta2,
     double weight_decay,
     double eps,
-    double gradient_scale) {
+    double gradient_scale,
+    const std::vector<int64_t>& rounding_seeds) {
   const auto count = params.size();
   TORCH_CHECK(grads.size() == count, "grads and params must have the same length");
   TORCH_CHECK(exp_avgs.size() == count, "exp_avgs and params must have the same length");
@@ -246,6 +289,9 @@ void adamw_step(
   TORCH_CHECK(
       compute_params.empty() || compute_params.size() == count,
       "compute_params must be empty or have the same length as params");
+  TORCH_CHECK(
+      rounding_seeds.empty() || rounding_seeds.size() == count,
+      "rounding_seeds must be empty or have the same length as params");
   if (count == 0) {
     return;
   }
@@ -286,6 +332,8 @@ void adamw_step(
         exp_avg_sqs[i].data_ptr<float>(),
         grads[i].scalar_type() == torch::kBFloat16,
         !compute_params.empty() && compute_params[i].scalar_type() == torch::kBFloat16,
+        !rounding_seeds.empty(),
+        rounding_seeds.empty() ? 0u : static_cast<uint32_t>(rounding_seeds[i]),
         total_numel,
         total_numel + numel,
         static_cast<float>(lr / bias_correction1),
@@ -383,7 +431,15 @@ void sign_sgd_span(
     const Vec param0 = update(i, grad0);
     const Vec param1 = update(i + Vec::size(), grad1);
     if (bfloat16_compute_param != nullptr) {
-      at::vec::convert_from_float<at::BFloat16>(param0, param1).store(bfloat16_compute_param + i);
+      if (span.stochastic_rounding) {
+        store_bf16_stochastic(
+            bfloat16_compute_param + i,
+            param + i,
+            block_size,
+            span.rounding_seed + static_cast<uint32_t>(begin + i));
+      } else {
+        at::vec::convert_from_float<at::BFloat16>(param0, param1).store(bfloat16_compute_param + i);
+      }
     } else if (float_compute_param != nullptr) {
       param0.store(float_compute_param + i);
       param1.store(float_compute_param + i + Vec::size());
@@ -400,7 +456,12 @@ void sign_sgd_span(
     param_value = std::fma(sign_value, minus_lr, param_value);
     param[i] = param_value;
     if (bfloat16_compute_param != nullptr) {
-      bfloat16_compute_param[i] = at::BFloat16(param_value);
+      if (span.stochastic_rounding) {
+        bfloat16_compute_param[i] =
+            float_to_bf16_stochastic(param_value, span.rounding_seed + static_cast<uint32_t>(begin + i));
+      } else {
+        bfloat16_compute_param[i] = at::BFloat16(param_value);
+      }
     } else if (float_compute_param != nullptr) {
       float_compute_param[i] = param_value;
     }
@@ -412,12 +473,16 @@ void sign_sgd_step(
     const std::vector<torch::Tensor>& grads,
     const std::vector<torch::Tensor>& compute_params,
     double lr,
-    double weight_decay) {
+    double weight_decay,
+    const std::vector<int64_t>& rounding_seeds) {
   const auto count = params.size();
   TORCH_CHECK(grads.size() == count, "grads and params must have the same length");
   TORCH_CHECK(
       compute_params.empty() || compute_params.size() == count,
       "compute_params must be empty or have the same length as params");
+  TORCH_CHECK(
+      rounding_seeds.empty() || rounding_seeds.size() == count,
+      "rounding_seeds must be empty or have the same length as params");
   if (count == 0) {
     return;
   }
@@ -446,6 +511,8 @@ void sign_sgd_step(
         compute_params.empty() ? nullptr : compute_params[i].data_ptr(),
         grads[i].scalar_type() == torch::kBFloat16,
         !compute_params.empty() && compute_params[i].scalar_type() == torch::kBFloat16,
+        !rounding_seeds.empty(),
+        rounding_seeds.empty() ? 0u : static_cast<uint32_t>(rounding_seeds[i]),
         total_numel,
         total_numel + numel,
     });
@@ -820,7 +887,8 @@ void muon_apply_(
     const torch::Tensor& delta,
     const c10::optional<torch::Tensor>& compute,
     double decay,
-    double scale) {
+    double scale,
+    const c10::optional<int64_t>& rounding_seed) {
   check_tensor(param, "param");
   TORCH_CHECK(delta.device().is_cpu(), "delta must be on CPU");
   TORCH_CHECK(delta.scalar_type() == torch::kBFloat16, "delta must be bfloat16");
@@ -842,6 +910,8 @@ void muon_apply_(
   const at::BFloat16* delta_data = delta.const_data_ptr<at::BFloat16>();
   const Vec decay_vec(static_cast<float>(decay));
   const Vec scale_vec(static_cast<float>(scale));
+  const bool stochastic_rounding = rounding_seed.has_value();
+  const uint32_t seed_base = stochastic_rounding ? static_cast<uint32_t>(*rounding_seed) : 0u;
 
   auto block = [&](int64_t i, int64_t count) {
     const int64_t count0 = std::min<int64_t>(count, Vec::size());
@@ -852,7 +922,11 @@ void muon_apply_(
     param0.store(param_data + i, count0);
     param1.store(param_data + i + Vec::size(), count1);
     if (compute_data != nullptr) {
-      at::vec::convert_from_float<at::BFloat16>(param0, param1).store(compute_data + i, count);
+      if (stochastic_rounding) {
+        store_bf16_stochastic(compute_data + i, param_data + i, count, seed_base + static_cast<uint32_t>(i));
+      } else {
+        at::vec::convert_from_float<at::BFloat16>(param0, param1).store(compute_data + i, count);
+      }
     }
   };
 

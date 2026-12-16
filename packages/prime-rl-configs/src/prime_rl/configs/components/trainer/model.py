@@ -57,6 +57,8 @@ class ActivationOffloadingConfig(BaseConfig):
 
 OffloadMode: TypeAlias = Literal["none", "optimizer", "full"]
 
+WeightRoundingMode: TypeAlias = Literal["nearest", "stochastic"]
+
 
 class CompileConfig(BaseConfig):
     """``torch.compile`` of the transformer blocks."""
@@ -258,6 +260,13 @@ class TrainerModelConfig(BaseModelConfig):
 
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""
+
+    weight_rounding: WeightRoundingMode | Literal["auto"] = "auto"
+    """How FP32 master weights are rounded to BF16 for forward, backward, and weight broadcast.
+    ``nearest`` uses round-to-nearest (which silently discards sub-ULP updates when training in FP32 with BF16
+    serving). ``stochastic`` applies unbiased deterministic stochastic rounding and trains on the exact served BF16
+    copy with straight-through gradients to the FP32 masters. ``auto`` enables ``stochastic`` for RL and ``nearest``
+    for supervised training."""
 
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for gradient/parameter reductions."""

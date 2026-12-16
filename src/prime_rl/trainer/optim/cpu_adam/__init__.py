@@ -87,6 +87,7 @@ def adamw_step(
     weight_decay: float,
     eps: float,
     gradient_scale: float,
+    rounding_seeds: list[int] | None = None,
 ) -> None:
     _extension().adamw_step(
         params,
@@ -101,6 +102,7 @@ def adamw_step(
         weight_decay,
         eps,
         gradient_scale,
+        rounding_seeds or [],
     )
 
 
@@ -171,9 +173,10 @@ def muon_apply_(
     decay: float,
     scale: float = 1.0,
     compute: torch.Tensor | None = None,
+    rounding_seed: int | None = None,
 ) -> None:
     """``param = decay * param + scale * delta``; with ``compute`` (which may be ``delta``), also its BF16 copy."""
-    _extension().muon_apply_(param, delta, compute, decay, scale)
+    _extension().muon_apply_(param, delta, compute, decay, scale, rounding_seed)
 
 
 @torch.no_grad()
@@ -184,6 +187,7 @@ def sign_sgd_step(
     *,
     lr: float,
     weight_decay: float,
+    rounding_seeds: list[int] | None = None,
 ) -> None:
     _extension().sign_sgd_step(
         params,
@@ -191,4 +195,5 @@ def sign_sgd_step(
         compute_params or [],
         lr,
         weight_decay,
+        rounding_seeds or [],
     )
