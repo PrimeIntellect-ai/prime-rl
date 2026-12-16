@@ -174,7 +174,10 @@ def patch_qwen4_moe() -> None:
         "Qwen4MoeForConditionalGeneration",
         "vllm.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
     )
-    model_configs.MODELS_CONFIG_MAP.setdefault("Qwen4MoeForCausalLM", model_configs.Qwen4ExpForCausalLMConfig)
+    causal_cfg = getattr(
+        model_configs, "Qwen4ExpForCausalLMConfig", model_configs.Qwen4ExpForConditionalGenerationConfig
+    )
+    model_configs.MODELS_CONFIG_MAP.setdefault("Qwen4MoeForCausalLM", causal_cfg)
     model_configs.MODELS_CONFIG_MAP.setdefault(
         "Qwen4MoeForConditionalGeneration", model_configs.Qwen4ExpForConditionalGenerationConfig
     )

@@ -81,3 +81,41 @@ def test_dsv4_cudnn_flashmla_backward_preallocates_outputs(major, stub_backward,
     check_outputs(calls[0])
     assert calls[0]["topk_length"] is not None
     assert dq.shape == q.shape and dkv.shape == kv.shape
+
+
+def test_sm90_main_kernel_key_clamps_namedtuple(monkeypatch):
+    import cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 as i90
+
+    from prime_rl.trainer.models.kernels import cudnn_dsa_patch
+
+    key = i90._Sm90MainCompileKey(
+        dtype="bf16",
+        head_dim=576,
+        head_dim_v=512,
+        qhead_per_kvhead=64,
+        m_block_size=64,
+        n_block_size=64,
+        num_threads=384,
+        kv_stage=1,
+        pds_stage=1,
+        sdp_swap_ab=False,
+        dkv_swap_ab=False,
+        dq_swap_ab=False,
+        have_topk_length=True,
+        max_topk=512,
+        emit_cli_target=False,
+        deterministic=False,
+        conflict_rank=False,
+        num_dkv_shards=1,
+        relay_cluster_size=1,
+        physical_relay_cluster_size=1,
+        q_wave_ctas=1,
+        conflict_rank_phases=2,
+        padded_head_dim=0,
+    )
+    monkeypatch.setattr(cudnn_dsa_patch, "_topk_clamp", 2048)
+    clamped = cudnn_dsa_patch.main_kernel_key(key)
+    assert isinstance(clamped, i90._Sm90MainCompileKey)
+    assert clamped.max_topk == 2048
+    assert clamped.have_topk_length is True
+    assert cudnn_dsa_patch.main_kernel_key(key._replace(have_topk_length=False)).max_topk == 512

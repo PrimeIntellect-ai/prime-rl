@@ -29,10 +29,10 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from vllm import LLM, ModelRegistry, SamplingParams
 from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
+from vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from vllm.plugins import load_general_plugins
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.inference.vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from prime_rl.inference.vllm.worker.weight_transfer import get_weight_model, load_weights_checkpoint_layerwise
 from prime_rl.trainer.model import forward, get_model, resolve_auto_attn
 from prime_rl.trainer.models.afmoe import AfmoeConfig

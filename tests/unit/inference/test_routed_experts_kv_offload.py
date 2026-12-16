@@ -36,13 +36,15 @@ def test_externally_loaded_blocks_cut_lower_start_hits():
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
     bs = 16
     init_none_hash(sha256)
-    spec = FullAttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["l0"], spec)])
+    spec = AttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
+    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
     manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=bs, hash_block_size=bs)
     loaded = _track_externally_loaded_blocks(manager, gid=0, block_size=bs)
     hasher = get_request_block_hasher(bs, sha256)
@@ -75,7 +77,8 @@ def test_cut_patch_takes_upstream_max_cache_hit_length():
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
     from prime_rl.inference.patches import monkey_patch_routed_experts_cut_loaded_prefix_hits
@@ -83,8 +86,9 @@ def test_cut_patch_takes_upstream_max_cache_hit_length():
     monkey_patch_routed_experts_cut_loaded_prefix_hits()
     bs = 16
     init_none_hash(sha256)
-    spec = FullAttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["l0"], spec)])
+    spec = AttentionSpec(block_size=bs, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
+    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
     manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=bs, hash_block_size=bs)
     hasher = get_request_block_hasher(bs, sha256)
     a = Request("a", list(range(70)), SamplingParams(max_tokens=1), None, block_hasher=hasher)
@@ -105,7 +109,8 @@ def test_offload_loads_below_prompt_start_need_no_retained_rows():
     import torch
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from prime_rl.inference.patches import (
         monkey_patch_aux_output_pd_backport,
@@ -114,10 +119,11 @@ def test_offload_loads_below_prompt_start_need_no_retained_rows():
 
     monkey_patch_aux_output_pd_backport()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["l0"], spec)])
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
+    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
     manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=16, hash_block_size=16)
-    connector = AuxOutputSchedulerConnector(manager, kv_connector=object())
+    connector = AuxOutputSchedulerConnector(manager, num_objects=24)
     request = SimpleNamespace(
         request_id="r",
         block_hashes=[],

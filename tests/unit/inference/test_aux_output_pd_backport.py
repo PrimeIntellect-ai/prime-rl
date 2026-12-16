@@ -42,7 +42,7 @@ def _kv_cache_manager(cached: dict, hashes_per_block: int = 1, num_blocks: int =
 def _connector(cached: dict, hashes_per_block: int = 1, capacity: int = 0):
     from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 
-    return AuxOutputSchedulerConnector(_kv_cache_manager(cached, hashes_per_block, capacity))
+    return AuxOutputSchedulerConnector(_kv_cache_manager(cached, hashes_per_block, capacity), num_objects=capacity)
 
 
 @dataclass

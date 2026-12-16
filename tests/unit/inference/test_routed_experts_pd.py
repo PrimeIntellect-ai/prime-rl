@@ -16,10 +16,12 @@ from prime_rl.inference.patches import (
 def _kv_cache_manager(block_size=4):
     import torch
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["l0"], spec)])
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
+    config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
     return KVCacheManager(config, max_model_len=1024, scheduler_block_size=block_size, hash_block_size=block_size)
 
 
@@ -28,7 +30,7 @@ def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
 
     monkey_patch_aux_output_pd_backport()
     monkey_patch_routed_experts_with_pd_connectors()
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(), kv_connector=object())
+    connector = AuxOutputSchedulerConnector(_kv_cache_manager(), num_objects=24)
     refused = patches._PD_DECODE_LOADS_REFUSED
 
     def decode(prompt_start):
@@ -129,19 +131,22 @@ def _router_merge(prefill, decode) -> tuple[int, np.ndarray]:
 def test_pd_routed_experts_cover_every_token_once(monkeypatch, backoff, prompt_start):
     from vllm import SamplingParams
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.request import Request
 
     monkeypatch.setattr(NixlBaseConnectorScheduler, "_prefill_backoff", NixlBaseConnectorScheduler._prefill_backoff)
     monkey_patch_nixl_sliding_window_backoff()
 
     # Prefill side: the NIXL scheduler truncates the prompt when a KV group is sliding-window (DeepSeek V4).
-    specs = [object.__new__(FullAttentionSpec)] + ([object.__new__(SlidingWindowMLASpec)] if backoff else [])
+    managers = [FullAttentionManager] + ([SlidingWindowManager] if backoff else [])
     scheduler = object.__new__(NixlBaseConnectorScheduler)
     scheduler._has_mamba = scheduler._bounded_replay = False
-    scheduler.vllm_config = SimpleNamespace(num_prefill_lookahead_tokens=1, num_hash_lookahead_tokens=0)
+    scheduler._mamba_checkpoint_backoff = 0
+    scheduler.vllm_config = SimpleNamespace(
+        num_reprefillable_tokens=0, num_prefill_lookahead_tokens=1, num_hash_lookahead_tokens=0
+    )
     scheduler.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for spec in specs], hash_block_size=4
+        kv_cache_groups=[SimpleNamespace(manager_cls=m) for m in managers], hash_block_size=4
     )
     assert scheduler._prefill_backoff() == backoff
 

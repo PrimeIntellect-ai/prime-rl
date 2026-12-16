@@ -263,7 +263,7 @@ def monkey_patch_nixl_sliding_window_backoff():
     caches are sliding-window specs). Backport of vllm-project/vllm#65584 (NIXL side).
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_scheduler
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
     cls = base_scheduler.NixlBaseConnectorScheduler
     original = cls._prefill_backoff
@@ -274,7 +274,7 @@ def monkey_patch_nixl_sliding_window_backoff():
         has_sliding_window = getattr(self, "_prime_rl_has_sliding_window", None)
         if has_sliding_window is None:
             has_sliding_window = any(
-                isinstance(group.kv_cache_spec, SlidingWindowSpec) for group in self.kv_cache_config.kv_cache_groups
+                issubclass(group.manager_cls, SlidingWindowManager) for group in self.kv_cache_config.kv_cache_groups
             )
             self._prime_rl_has_sliding_window = has_sliding_window
         return max(original(self), 1 if has_sliding_window else 0)
@@ -290,15 +290,14 @@ def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
     positions with null blocks), so the blocks to keep are the first ``cdiv(num_tokens, block_size)``. SSM groups hold
     one running state, not positions, and stay as they are.
     """
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     trimmed = []
     for group, blocks in zip(kv_cache_groups, block_ids, strict=True):
-        spec = group.kv_cache_spec
-        if isinstance(spec, MambaSpec):
+        if issubclass(group.manager_cls, MambaManager):
             trimmed.append(blocks)
             continue
-        keep = -(-num_tokens // spec.block_size)
+        keep = -(-num_tokens // group.block_size)
         trimmed.append(list(blocks)[:keep])
     return tuple(trimmed)
 
@@ -573,8 +572,8 @@ def monkey_patch_skip_store_lookup_after_match():
     track requests through this call. A request without a match is looked up in the store as before.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1 import multi_connector
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import MooncakeStoreScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
 
     cls = multi_connector.MultiConnector
     if getattr(cls.get_num_new_matched_tokens, "_prime_rl_skip_store_lookup", False):
@@ -632,11 +631,7 @@ def monkey_patch_block_outermost_mla_stride():
         bytes_per_block = original(kv_cache_groups, layout)
         if not layout.is_block_outermost:
             return bytes_per_block
-        specs = [
-            kv_cache_planning._get_per_layer_spec(group, name)
-            for group in kv_cache_groups
-            for name in group.layer_names
-        ]
+        specs = [spec for group in kv_cache_groups for spec in group.kv_cache_specs.values()]
         alignments = {alignment for spec in specs if (alignment := getattr(spec, "alignment", None))}
         if not alignments:
             return bytes_per_block
@@ -668,38 +663,35 @@ def monkey_patch_fit_sliding_window_pages():
     restores the target's capacity at the cost of more window blocks per request.
     """
     from vllm.v1.core import kv_cache_planning
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     original = kv_cache_planning._get_packed_kv_cache_groups
     if getattr(original, "_prime_rl_fits_sliding_window_pages", False):
         return
 
-    def layer_specs(group):
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            return dict(spec.kv_cache_specs)
-        return {name: spec for name in group.layer_names}
-
     def group_bytes(group):
-        return sum(spec.page_size_bytes for spec in layer_specs(group).values())
+        return sum(spec.page_size_bytes for spec in group.kv_cache_specs.values())
 
-    def _get_packed_kv_cache_groups(vllm_config, kv_cache_spec):
-        groups = original(vllm_config, kv_cache_spec)
+    def _get_packed_kv_cache_groups(*args, **kwargs):
+        groups = original(*args, **kwargs)
         if not groups or len(groups) == 1:
             return groups
         fitted = []
         for i, group in enumerate(groups):
-            specs = layer_specs(group)
+            specs = dict(group.kv_cache_specs)
             widest_other = max(group_bytes(other) for j, other in enumerate(groups) if j != i)
-            plain_swa = all(type(s) is SlidingWindowSpec and s.page_size_padded is None for s in specs.values())
-            block_size = next(iter(specs.values())).block_size
+            plain_swa = issubclass(group.manager_cls, SlidingWindowManager) and all(
+                type(s) is AttentionSpec and s.page_size_padded is None for s in specs.values()
+            )
+            block_size = group.block_size
             if plain_swa and group_bytes(group) > widest_other:
                 # An unpadded sliding-window page is linear in the block size.
                 bytes_per_token = group_bytes(group) // block_size
                 while block_size > 16 and bytes_per_token * block_size > widest_other:
                     block_size //= 2
                 specs = {name: replace(s, block_size=block_size) for name, s in specs.items()}
-                group = replace(group, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+                group = replace(group, kv_cache_specs=specs, block_size=block_size)
             fitted.append(group)
         return fitted
 
@@ -769,8 +761,8 @@ def monkey_patch_dspark_dp_compile_cache():
         return
 
     @wraps(original)
-    def _get_dspark_parallel_config(parallel_config, tensor_parallel_size, draft_model_config):
-        draft = original(parallel_config, tensor_parallel_size, draft_model_config)
+    def _get_dspark_parallel_config(parallel_config, *args, **kwargs):
+        draft = original(parallel_config, *args, **kwargs)
         # Config replacement reconstructs this init=False field from the local rank.
         draft.data_parallel_index = parallel_config.data_parallel_index
         return draft
@@ -941,8 +933,10 @@ def monkey_patch_kv_xfer_finished_tolerate_freed():
             # Stale notification for a request freed earlier this step (e.g. an
             # aborted request whose send completion freed it): only its load slot is left.
             if req_id not in self.requests:
+                self._kv_transfer_req_ids.discard(req_id)
                 self._aborted_kv_loads.discard(req_id)
                 continue
+            self._kv_transfer_req_ids.discard(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
@@ -999,47 +993,38 @@ def monkey_patch_minimax_m2_think_end_passthrough():
 
 
 def monkey_patch_aux_output_pd_backport():
-    """Backport of vllm-project/vllm#62056 (routed experts with P/D disaggregation) onto vLLM 0.34.
+    """Keep skipped partial-first-block rows on `AuxOutputWorkerConnector` for deferred emissions.
 
-    A hit needs routing rows only from the emit start on: external hits that end at or before it are admitted
-    whatever their alignment, and the KV blocks this instance holds no rows for (loaded ones, including the
-    block a load ends inside, and a prompt-end block computed from mid-block) are tracked by hash and never
-    count as rows-backed for later hits or retention. The worker does not buffer a mid-block first capture.
-    The code is upstream's (`prime_rl.inference.vllm.aux_output_pd`), plus one fix for a deferred emission after
-    such a capture (see that module); delete both once vLLM includes #62056 and that fix.
+    vLLM 0.35 includes vllm-project/vllm#62056 (scheduler rowless-block tracking and worker `buffer_start`),
+    so only the deferred-emission worker fix remains.
     """
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector, _WorkerRequestState
+    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
     from prime_rl.inference.vllm import aux_output_pd
 
-    if getattr(AuxOutputSchedulerConnector, "_prime_rl_pd_backport", False):
+    if getattr(AuxOutputWorkerConnector._commit_output, "_prime_rl_deferred_head", False):
         return
 
-    original_init = AuxOutputSchedulerConnector.__init__
+    orig_cleanup = getattr(AuxOutputWorkerConnector, "_cleanup_request", None)
+    if orig_cleanup is not None:
 
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        aux_output_pd.init_rowless_state(self)
+        def _cleanup_request(self, request_id):
+            aux_output_pd._head_cache(self).pop(request_id, None)
+            return orig_cleanup(self, request_id)
 
-    AuxOutputSchedulerConnector.__init__ = __init__
-    AuxOutputSchedulerConnector._emit_start = staticmethod(aux_output_pd._emit_start)
-    for name in (
-        "build_connector_meta",
-        "max_cache_hit",
-        "cap_external_hit",
-        "request_loading",
-        "_release_unheld",
-        "take_output",
-        "request_finished",
-        "reset",
-    ):
-        setattr(AuxOutputSchedulerConnector, name, getattr(aux_output_pd, name))
-    _WorkerRequestState.buffer_start = 0
-    _WorkerRequestState.head_start = 0
-    _WorkerRequestState.head_rows = None
+        AuxOutputWorkerConnector._cleanup_request = _cleanup_request
+
+    orig_reset = getattr(AuxOutputWorkerConnector, "reset", None)
+    if orig_reset is not None:
+
+        def _reset(self, *args, **kwargs):
+            aux_output_pd._head_cache(self).clear()
+            return orig_reset(self, *args, **kwargs)
+
+        AuxOutputWorkerConnector.reset = _reset
+
+    aux_output_pd._commit_output._prime_rl_deferred_head = True
     AuxOutputWorkerConnector._commit_output = aux_output_pd._commit_output
-    AuxOutputSchedulerConnector._prime_rl_pd_backport = True
 
 
 def monkey_patch_routed_experts_with_pd_connectors():
@@ -1130,14 +1115,15 @@ def skip_remote_prefill_partial_block(worker) -> None:
     buffer = worker._buffer
     capture = buffer.capture
     block_size = buffer.block_size
+    buffer_starts: dict[str, int] = {}
 
     def _capture(request_id, token_start, rows):
         state = worker._requests[request_id]
         if state.capture_cursor is None and token_start % block_size and state.emit_cursor >= token_start:
             # The rows before this token exist only on the prefill instance, so this block is never
             # published. Buffer from the next block; this step's rows are still emitted directly.
-            state.prime_rl_buffer_start = cdiv(token_start, block_size) * block_size
-        skip = min(max(getattr(state, "prime_rl_buffer_start", 0) - token_start, 0), len(rows))
+            buffer_starts[request_id] = cdiv(token_start, block_size) * block_size
+        skip = min(max(buffer_starts.get(request_id, 0) - token_start, 0), len(rows))
         return capture(request_id, token_start + skip, rows[skip:])
 
     buffer.capture = _capture
@@ -1176,7 +1162,7 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
     refused and recomputed. A clamped load ends at or before the emit start, so the scheduler admits it whole
     and marks its blocks as having no rows (`monkey_patch_aux_output_pd_backport`).
     """
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 
     if getattr(OffloadingConnector._max_loadable_tokens, "_prime_rl_routed_experts_clamp", False):
@@ -1263,7 +1249,7 @@ def monkey_patch_routed_experts_cut_loaded_prefix_hits():
     after preemption) and decode-side P/D requests need no prompt rows from the store.
     """
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.kv_cache_interface import is_full_attention_spec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     if getattr(Scheduler._get_local_prefix_cache_hit, "_prime_rl_routed_experts_cut", False):
         return
@@ -1277,8 +1263,10 @@ def monkey_patch_routed_experts_cut_loaded_prefix_hits():
         if self.aux_output_connector is None or self.connector is None:
             return
         groups = self.kv_cache_config.kv_cache_groups
-        gid = next(i for i, g in enumerate(groups) if not g.host_resident and is_full_attention_spec(g.kv_cache_spec))
-        block_size = groups[gid].kv_cache_spec.block_size
+        gid = next(
+            i for i, g in enumerate(groups) if not g.host_resident and issubclass(g.manager_cls, FullAttentionManager)
+        )
+        block_size = groups[gid].block_size
         self._prime_rl_loaded_blocks = (
             gid,
             block_size,
