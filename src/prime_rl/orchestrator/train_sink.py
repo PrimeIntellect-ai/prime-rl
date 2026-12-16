@@ -642,7 +642,7 @@ class TrainSink(Reconfigurable):
             weights, scales = cap_group_shares(samples, self.config.max_group_share)
             self.rollout_window.metrics.rate("batch/group_share", weights, sum(weights.values()))
             for outcome, scale in scales.items():
-                self.rollout_window.metrics.rate("batch/group_scale", {outcome: scale}, 1)
+                self.rollout_window.metrics.rate(f"batch/group_scale/{outcome}", {"": scale}, 1)
 
         shipped_ids = set(selected_by_trace)
         traces_by_episode: dict[str, list[TraceHead]] = defaultdict(list)
