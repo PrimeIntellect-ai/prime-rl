@@ -451,19 +451,35 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
-def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
-    rewards = [record.trace.reward for record in records]
-    if not set(rewards).issubset({0.0, 1.0}):
+def _group_pass_metrics(groups: dict[str, list[float]], group_size: int) -> dict[str, float]:
+    """Coverage is relative to groups with at least one effective trace for this agent.
+
+    Both estimators use the same eligible groups. Report zero coverage, but no
+    score, when none of the observed groups has k samples.
+    """
+    if not groups:
         return {}
-    by_example: dict = {}
+    by_metric: dict[str, list[float]] = {}
+    for rewards in groups.values():
+        for key, value in compute_pass_metrics(rewards).items():
+            by_metric.setdefault(key, []).append(value)
+    out = {key: sum(values) / len(values) for key, values in by_metric.items()}
+    k = 1
+    while k <= group_size or f"pass@{k}" in by_metric:
+        count = len(by_metric.get(f"pass@{k}", []))
+        out[f"pass@{k}_count"] = float(count)
+        out[f"pass@{k}_coverage"] = count / len(groups)
+        k *= 2
+    return out
+
+
+def pass_at_k(records: list[TraceRecord], group_size: int = 1) -> dict[str, float]:
+    by_example: dict[str, list[float]] = {}
     for record in records:
+        if record.trace.reward not in (0.0, 1.0):
+            return {}
         by_example.setdefault(episode_group_id(record.episode), []).append(record.trace.reward)
-    per_example = [compute_pass_metrics(group) for group in by_example.values()]
-    keys = sorted({key for result in per_example for key in result})
-    return {
-        key: sum(result[key] for result in per_example if key in result) / sum(key in result for result in per_example)
-        for key in keys
-    }
+    return _group_pass_metrics(by_example, group_size)
 
 
 class EvalMetrics(EpisodeMetrics):
@@ -481,7 +497,8 @@ class EvalMetrics(EpisodeMetrics):
             metric_prefix = f"{prefix}/{subset}/{agent}"
             out[f"{metric_prefix}/avg@{self.group_size}"] = traces.stats()["reward"].mean()
             if subset == "effective":
-                out |= {f"{metric_prefix}/{key}": value for key, value in pass_at_k(traces.records).items()}
+                for key, value in pass_at_k(traces.records, self.group_size).items():
+                    out[f"{metric_prefix}/{key}"] = value
         return out
 
 
@@ -816,11 +833,8 @@ class EvalAccumulator:
             prefix = f"{self.prefix}/effective/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
             if groups := self._eff_groups.get(agent):
-                per_example = [compute_pass_metrics(rs) for rs in groups.values()]
-                for key in sorted({k for r in per_example for k in r}):
-                    out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
-                        key in r for r in per_example
-                    )
+                for key, value in _group_pass_metrics(groups, self.group_size).items():
+                    out[f"{prefix}/{key}"] = value
 
         if total := self.total_attempts:
             fail_prefix = f"{self.prefix}/all"
