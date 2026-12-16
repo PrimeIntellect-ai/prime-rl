@@ -88,12 +88,15 @@ class GatheredCompute(ABC):
     def validate(self, experts) -> None:
         if experts.gate_up_proj is None:
             raise ValueError("The gathered expert compute needs the gate_up fusion (fused gate and up projections).")
-        from prime_rl.trainer.models.layers.activations import Silu
-
-        if experts.activation is not Silu:
-            raise ValueError("The gathered expert compute supports SwiGLU (silu) experts only.")
+        self.validate_activation(experts.activation)
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("The gathered expert compute supports bias-free experts only.")
+
+    def validate_activation(self, activation) -> None:
+        from prime_rl.trainer.models.layers.activations import Silu
+
+        if activation is not Silu:
+            raise ValueError(f"{type(self).__name__} supports SwiGLU (silu) experts only.")
 
     @abstractmethod
     def encoding(self, transfer: Transfer) -> RowEncoding:
