@@ -87,6 +87,32 @@ def pass_rate_skip_reason(
     return None
 
 
+def group_solve_rate(traces: Iterable[TraceHead]) -> float:
+    """Fraction of traces that solved the task (``reward >= 1``)."""
+    items = list(traces)
+    if not items:
+        return 0.0
+    return sum(trace.reward >= 1.0 for trace in items) / len(items)
+
+
+def in_solve_rate_range(
+    *,
+    trainable_traces: int,
+    solved_traces: int,
+    positive_reward_traces: int,
+    min_solve_rate: float,
+    max_solve_rate: float,
+    skip_solved_all_and_none: bool,
+) -> bool:
+    """Whether a group's trainable traces satisfy skip-solved rules and ``[min_solve_rate, max_solve_rate]``."""
+    if trainable_traces <= 0:
+        return False
+    if skip_solved_all_and_none and (solved_traces == trainable_traces or positive_reward_traces == 0):
+        return False
+    solve_rate = solved_traces / trainable_traces
+    return min_solve_rate <= solve_rate <= max_solve_rate
+
+
 class Algorithm:
     """An algorithm's training signal, computed where each part's data lives.
 

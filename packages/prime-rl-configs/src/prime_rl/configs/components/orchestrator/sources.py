@@ -85,6 +85,36 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
     return False, None
 
 
+class GroupEarlyStopConfig(BaseConfig):
+    """Cancel a train group's remaining rollouts once enough of the group is done and its
+    solve rate falls inside the trainable range.
+
+    Once at least ``ceil(min_done_fraction * group_size)`` rollouts of a group have
+    finished, the dispatcher checks the solve rate (fraction of trainable traces with
+    ``reward >= 1.0``) on every completion. If the group is trainable and its solve rate
+    is in ``[min_solve_rate, max_solve_rate]``, the remaining rollouts in the group are
+    cancelled and the completed subset trains. Otherwise the group keeps waiting for more
+    rollouts until either it enters the range or all ``group_size`` rollouts finish.
+    Groups that still fall outside ``[min_solve_rate, max_solve_rate]`` at completion are
+    skipped for training.
+    """
+
+    min_done_fraction: float = Field(gt=0.0, lt=1.0)
+    """Fraction of ``group_size`` that must complete before early stopping can trigger (0 < x < 1)."""
+
+    min_solve_rate: float = Field(0.0, ge=0.0, le=1.0)
+    """Inclusive lower bound of the trainable solve rate range."""
+
+    max_solve_rate: float = Field(1.0, ge=0.0, le=1.0)
+    """Inclusive upper bound of the trainable solve rate range."""
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.min_solve_rate > self.max_solve_rate:
+            raise ValueError("min_solve_rate must be less than or equal to max_solve_rate")
+        return self
+
+
 class TrainSourceConfig(EnvConfig):
     """One training source: an environment plus its sampling, group size, algorithm and curriculum."""
 
@@ -108,6 +138,10 @@ class TrainSourceConfig(EnvConfig):
     curriculum: CurriculumConfig = CurriculumConfig()
     """Task sampler, admission gates and pass-rate window for this env. Setting only some
     fields keeps the group's curriculum for the rest."""
+
+    early_stop: GroupEarlyStopConfig | None = None
+    """Optional partial-group early stopping: cancel remaining rollouts once at least
+    ``min_done_fraction`` of the group finishes and falls inside ``[min_solve_rate, max_solve_rate]``."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -222,6 +256,9 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    early_stop: GroupEarlyStopConfig | None = None
+    """Optional partial-group early stopping that every training source inherits unless it sets its own."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
