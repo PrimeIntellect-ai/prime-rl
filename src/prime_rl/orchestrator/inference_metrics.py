@@ -318,7 +318,9 @@ class InferenceMetricsCollector:
         roles: list[str | None] | None = None,
         on_load: Callable[[list[EngineLoadSample]], None] | None = None,
         log_metrics: bool = True,
+        elastic: bool = False,
     ):
+        self.elastic = elastic
         self.endpoints = build_metrics_endpoints(admin_clients, roles=roles)
         self.previous: dict[tuple[str, str], TimedSnapshot] = {}
         self.max_model_len_by_endpoint: dict[str, int] = {}
@@ -370,13 +372,26 @@ class InferenceMetricsCollector:
                 get_logger().debug(f"Failed to fetch metrics from {endpoint.client.base_url}: {e!r}")
                 return None
 
-        results = await asyncio.gather(*[fetch(endpoint) for endpoint in self.endpoints])
+        if self.elastic:
+            router = self.endpoints[0]
+            response = await router.client.get("/pool_metrics", timeout=FETCH_TIMEOUT)
+            response.raise_for_status()
+            readings = [
+                (MetricsEndpoint(router.client, item["role"], item["id"], item["id"]), item["metrics"])
+                for item in response.json()
+            ]
+            self.has_pd_roles = any(endpoint.role for endpoint, _ in readings)
+        else:
+            results = await asyncio.gather(*(fetch(endpoint) for endpoint in self.endpoints))
+            readings = list(zip(self.endpoints, results, strict=True))
         samples = [
             EngineSample(endpoint=endpoint, engine_label=engine_label, timestamp=now, snapshot=snapshot)
-            for endpoint, text in zip(self.endpoints, results)
+            for endpoint, text in readings
             if text is not None
             for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
         ]
+        if self.elastic:
+            self.previous = {sample.key: self.previous[sample.key] for sample in samples if sample.key in self.previous}
         if not samples:
             return
 
@@ -429,7 +444,9 @@ class InferenceMetricsCollector:
             engine_id=sample.engine_id,
             role=sample.endpoint.role,
             kv_capacity_tokens=kv_capacity_tokens,
-            max_model_len=self.max_model_len_by_endpoint.get(sample.endpoint.key),
+            max_model_len=self.max_model_len_by_endpoint.get(
+                self.endpoints[0].key if self.elastic else sample.endpoint.key
+            ),
             waiting=int(sample.snapshot.gauges.get("num_requests_waiting", 0.0)),
             finished_delta=counter_delta(sample, previous, ("request_success", "request_success_total")),
             generation_tokens_delta=counter_delta(sample, previous, ("generation_tokens", "generation_tokens_total")),

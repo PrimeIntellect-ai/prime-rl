@@ -49,6 +49,9 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     staging_buffer_bytes: int | None = Field(None, gt=0)
     """Receiver staging capacity per buffer. None stages a complete update."""
 
+    staging_host_bytes: int | None = Field(None, gt=0)
+    """Pinned host staging per GPU. Requires an MX build with host staging support."""
+
     staging_buffers_count: int = Field(1, ge=1)
     """Number of receiver buffers. Two overlap the next read with installation."""
 
@@ -57,6 +60,9 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     sets ``<model>@<run name>``: the engines follow only this run's trainer (a trainer resumed under the run's name
     included), a new trainer retires only this run's versions, and runs that share a ModelExpress server stay apart.
     Without ``pull`` versions go under the model's name."""
+
+    elastic: bool = False
+    """Discover independently scalable engine pods through the Kubernetes router. Requires pull."""
 
     pull: bool = False
     """The engines pull every version themselves instead of the orchestrator pausing them and pushing each update.
@@ -69,6 +75,10 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
 
     @model_validator(mode="after")
     def validate_model_name(self):
+        if self.elastic and not self.pull:
+            raise ValueError("Elastic inference requires weight_broadcast.pull")
+        if self.staging_host_bytes is not None and self.staging_buffer_bytes is None:
+            raise ValueError("weight_broadcast.staging_host_bytes needs staging_buffer_bytes")
         if self.model_name is not None and not self.pull:
             raise ValueError("weight_broadcast.model_name names the versions engines pull: set it only with pull")
         return self

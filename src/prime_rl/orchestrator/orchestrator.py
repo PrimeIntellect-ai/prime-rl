@@ -292,6 +292,7 @@ class Orchestrator:
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
             renderer_model_name=renderer_model_name,
+            router_sessions=config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.elastic,
         )
         self.admin_plane = setup_admin_plane(
             config.model.client, config.model.name, roles=config.inference_metrics_roles
@@ -493,6 +494,7 @@ class Orchestrator:
             self.admin_plane.clients,
             roles=config.inference_metrics_roles,
             on_load=self.concurrency.observe,
+            elastic=config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.elastic,
             log_metrics=config.collect_inference_metrics,
         )
         await self.inference_metrics.start()

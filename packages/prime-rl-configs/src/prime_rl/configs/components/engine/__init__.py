@@ -49,6 +49,9 @@ class EngineWeightBroadcastConfig(BaseConfig):
     """Receiver staging capacity per buffer. None stages a complete version while serving, in one more copy of the
     weights on each GPU, so the pause only installs it. Bounded buffers move the bytes during the pause."""
 
+    staging_host_bytes: int | None = Field(None, gt=0)
+    """Pinned host staging per GPU. Requires an MX build with host staging support."""
+
     staging_buffers_count: int = Field(1, ge=1)
     """Number of receiver buffers. Two overlap the next read with installation."""
 
@@ -74,7 +77,8 @@ def engine_weight_broadcast(section: WeightBroadcastSection | None, single_node:
         return EngineWeightBroadcastConfig(type=section.type)
     return EngineWeightBroadcastConfig(
         type="modelexpress",
-        pull=single_node,
+        pull=single_node or section.elastic,
+        staging_host_bytes=section.staging_host_bytes,
         model_name=section.model_name,
         host=section.host,
         port=section.port,

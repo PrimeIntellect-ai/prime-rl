@@ -404,7 +404,11 @@ def train(config: TrainerConfig):
     published = -1
     if config.rollout_transport.retain and weight_sender is not None:
         published = latest_finished_broadcast(config.output_dir)
-        logger.info(f"Policies up to v{published} are published; not broadcasting them again")
+        if config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.pull:
+            # The prior trainer's memory disappeared. Refresh its latest snapshot
+            # so a cold replica can join even if no new rollouts arrive.
+            published = max(-1, published - 1)
+        logger.info(f"Skipping already published policies through v{published}")
     max_peak_memory = 0.0
     # The newest step a commit released, with retained rollouts.
     committed_step = None

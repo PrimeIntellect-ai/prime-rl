@@ -36,6 +36,8 @@ def setup_engine_process(config: EngineConfig) -> None:
     from prime_rl.inference.server import setup_vllm_env
 
     apply_multi_node_dp_env(config)
+    if config.weight_broadcast.pull:
+        config.weight_broadcast.host = os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or config.weight_broadcast.host
 
     # The launchers inject the same env into a server subprocess. config.env_vars wins over the defaults; the
     # existing os.environ loses.

@@ -275,6 +275,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
             self.config.timeout,
             self.config.staging_buffer_bytes,
             self.config.staging_buffers_count,
+            **({"staging_host_bytes": self.config.staging_host_bytes} if self.config.staging_host_bytes else {}),
         )
 
     async def receive(self, step: int) -> None:
@@ -375,6 +376,7 @@ class ModelExpressPullWeightReceiver(WeightReceiver):
             model_name=self.config.model_name or self.model_name,
             staging_buffer_bytes=self.config.staging_buffer_bytes,
             staging_buffers_count=self.config.staging_buffers_count,
+            staging_host_bytes=self.config.staging_host_bytes,
             timeout=self.config.timeout,
         )
         self._pullers = asyncio.create_task(self.admin_plane.run_pullers(config), name="dynamo-weight-pullers")

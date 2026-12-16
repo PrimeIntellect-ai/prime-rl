@@ -90,6 +90,7 @@ class InferenceClient:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         renderer_model_name: str | None = None,
+        router_sessions: bool = False,
     ):
         """``renderer_model_name`` is where the renderer loads the tokenizer from, by default ``model_name``."""
         renderer_model_name = (renderer_model_name or model_name) if train_client_type == "renderer" else None
@@ -105,7 +106,7 @@ class InferenceClient:
         # bypasses the client-facing router. External and frozen clients do not.
         self._session_client_config = (
             client_config.model_copy(update={"admin_base_url": None})
-            if client_config.admin_base_url is not None
+            if router_sessions or client_config.admin_base_url is not None
             else None
         )
         self._session_client = (
@@ -407,6 +408,7 @@ class AdminPlane:
         timeout: int,
         staging_buffer_bytes: int | None,
         staging_buffers_count: int,
+        staging_host_bytes: int | None = None,
     ) -> None:
         # Every engine gets the same request: each worker names itself, so no inference layout is needed here.
         payload = {
@@ -416,6 +418,7 @@ class AdminPlane:
             "session_id": uuid.uuid4().hex,
             "staging_buffer_bytes": staging_buffer_bytes,
             "staging_buffers_count": staging_buffers_count,
+            **({"staging_host_bytes": staging_host_bytes} if staging_host_bytes is not None else {}),
         }
 
         async def initialize(client):

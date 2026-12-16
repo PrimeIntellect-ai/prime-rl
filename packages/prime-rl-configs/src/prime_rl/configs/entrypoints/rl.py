@@ -459,11 +459,18 @@ class RLConfig(EntrypointConfig):
                 client.base_url = f"http://{host}:{inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
             # ADMIN_URLS from the sbatch.
-            if self.deployment.type == "single_node" and client.admin_base_url is None:
+            if self.weight_pull and self.weight_broadcast.elastic:
+                if client.admin_base_url or client.dynamo or orchestrator.speculative_decoding:
+                    raise ValueError("Elastic inference uses only the router and does not support live draft swaps")
+                if inference.router.type != "vllm-router":
+                    raise ValueError("Elastic inference requires vllm-router")
+                orchestrator.inference_metrics_roles = None
+            elif self.deployment.type == "single_node" and client.admin_base_url is None:
                 client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
             pd = inference.deployment
             if (
                 self.deployment.type == "multi_node"
+                and not (self.weight_pull and self.weight_broadcast.elastic)
                 and pd.type == "disaggregated"
                 and orchestrator.inference_metrics_roles is None
             ):

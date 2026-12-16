@@ -1342,7 +1342,13 @@ def test_sft_online_evals_pull_on_one_node_and_through_group_leaders_on_several(
 
     pull = {"type": "modelexpress", "pull": True}
     config = SFTConfig.model_validate(
-        {"weight_broadcast": pull, "eval": SFT_ONLINE_EVAL, "inference": {}, "run": {"name": "sft-1"}}
+        {
+            "weight_broadcast": pull,
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+            "run": {"name": "sft-1"},
+        }
     )
     engine = config.engine_configs()["engine"].weight_broadcast
     assert engine.pull and engine.model_name == f"{config.model.name}@sft-1"
