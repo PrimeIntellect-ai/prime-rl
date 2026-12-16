@@ -20,15 +20,6 @@ class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
     type: Literal["filesystem"] = "filesystem"
 
 
-class NCCLWeightBroadcastSection(BaseWeightBroadcastConfig):
-    """Broadcast weights from the trainer to the inference workers over NCCL."""
-
-    type: Literal["nccl"] = "nccl"
-
-    port: int = 29501
-    """Port for the NCCL broadcast rendezvous."""
-
-
 class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     """Transfer weights from the trainer to the inference workers through ModelExpress (NIXL)."""
 
@@ -85,21 +76,10 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
 
 
 WeightBroadcastSection: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastSection | ModelExpressWeightBroadcastSection,
+    FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastSection,
     Field(discriminator="type"),
 ]
 """Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it."""
-
-
-class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
-    """``[weight_broadcast]`` over NCCL as a process takes it: the section plus the rendezvous host and the
-    transfer group size."""
-
-    host: str = "localhost"
-    """Rendezvous host: the address the trainer binds, and the trainer's address for the other processes."""
-
-    inference_world_size: int = Field(1, ge=1)
-    """Inference GPUs across all engines. Each one joins the transfer group."""
 
 
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
@@ -111,20 +91,15 @@ class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastConfig | ModelExpressWeightBroadcastConfig,
+    FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastConfig,
     Field(discriminator="type"),
 ]
 """Weight transfer from trainer to inference, as a process takes it."""
 
 
-def weight_broadcast_config(
-    section: WeightBroadcastSection, inference_world_size: int, nccl_host: str = "localhost"
-) -> dict[str, Any]:
-    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size and the
-    NCCL rendezvous host."""
+def weight_broadcast_config(section: WeightBroadcastSection, inference_world_size: int) -> dict[str, Any]:
+    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size."""
     config = dump_resolved_config(section)
     if section.type != "filesystem":
         config["inference_world_size"] = inference_world_size
-    if section.type == "nccl":
-        config["host"] = nccl_host
     return config

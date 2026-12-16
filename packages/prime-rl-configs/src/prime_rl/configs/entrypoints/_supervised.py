@@ -18,7 +18,6 @@ from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, Ba
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -164,11 +163,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
         return inference
 
-    def weight_broadcast_config(self, nccl_host: str = "localhost") -> dict | None:
+    def weight_broadcast_config(self) -> dict | None:
         """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
         if self.weight_broadcast is None:
             return None
-        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size, nccl_host)
+        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size)
 
     def trainer_config(self) -> SupervisedTrainerSection:
         """The trainer process's config: the trainer fields at the top level."""
@@ -300,10 +299,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
+            self.weight_broadcast = FileSystemWeightBroadcastConfig()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "

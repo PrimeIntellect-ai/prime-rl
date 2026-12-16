@@ -16,7 +16,7 @@ num_infer_nodes = 1
 num_infer_replicas = 1
 
 [weight_broadcast]
-type = "nccl"
+type = "filesystem"
 # The first broadcast waits on vLLM's online FP8 quantization of every expert.
 timeout = 12000
 

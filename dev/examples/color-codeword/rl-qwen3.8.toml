@@ -31,7 +31,7 @@ keep_last = 1
 keep_interval = 200
 
 [weight_broadcast]
-type = "nccl"
+type = "modelexpress"
 timeout = 7200
 
 [trainer]

@@ -1,11 +1,5 @@
 from prime_rl.configs.base import BaseConfig
 
-RETAIN_NCCL_ERROR = (
-    "rollout_transport.retain is not supported with weight_broadcast.type = 'nccl': the engines join the "
-    "trainer's NCCL group once at startup, so a restarted trainer cannot rejoin it. "
-    "Use weight_broadcast.type = 'modelexpress' or 'filesystem'."
-)
-
 
 class ZMQTransportConfig(BaseConfig):
     """Send rollouts from the orchestrator to the trainer over ZMQ."""

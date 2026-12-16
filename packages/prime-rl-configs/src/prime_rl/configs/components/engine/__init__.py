@@ -21,7 +21,7 @@ from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 class EngineWeightBroadcastConfig(BaseConfig):
     """Weight broadcast that an engine receives updated weights over."""
 
-    type: Literal["nccl", "filesystem", "modelexpress"] = "filesystem"
+    type: Literal["filesystem", "modelexpress"] = "filesystem"
     """Weight broadcast transport."""
 
     pull: bool = False

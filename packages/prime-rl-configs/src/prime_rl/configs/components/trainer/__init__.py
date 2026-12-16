@@ -5,7 +5,7 @@ from pydantic import Field, model_validator
 from prime_rl.configs.base import ComponentConfig, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
-from prime_rl.configs.blocks.transport import RETAIN_NCCL_ERROR, ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
@@ -88,7 +88,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
         lora, broadcast = self.model.lora, self.weight_broadcast
         if lora is None:
             return self
-        if not lora.merge_for_inference and broadcast.type in ("nccl", "modelexpress"):
+        if not lora.merge_for_inference and broadcast.type == "modelexpress":
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
@@ -113,6 +113,4 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
             return self
         if not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type == "nccl":
-            raise ValueError(RETAIN_NCCL_ERROR)
         return self

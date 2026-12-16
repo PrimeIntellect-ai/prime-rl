@@ -162,11 +162,6 @@ def write_slurm_script(
                 and config.weight_broadcast.type == "modelexpress"
                 and config.weight_broadcast.pull
             ),
-            use_nccl_broadcast=(
-                config.eval is not None
-                and config.weight_broadcast is not None
-                and config.weight_broadcast.type == "nccl"
-            ),
             entrypoint=entrypoint,
             **eval_vars,
             **modelexpress_vars,

@@ -258,9 +258,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
                 @ $CONFIG_DIR/online-eval.json \
                 --client.base-url $INFER_URLS \
                 --client.admin-base-url $ADMIN_URLS \
-{%- if use_nccl_broadcast %}
-                --weight-broadcast.host $MASTER_ADDR \
-{%- elif uses_modelexpress_server %}
+{%- if uses_modelexpress_server %}
                 --weight-broadcast.host $WEIGHT_BROADCAST_HOST \
 {%- endif %}
                 2>&1 | tee $LOG_DIR/eval.log

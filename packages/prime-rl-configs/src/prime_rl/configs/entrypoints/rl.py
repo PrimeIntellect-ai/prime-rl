@@ -24,10 +24,9 @@ from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
 from prime_rl.configs.blocks.monitors import FileMonitorStorageConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
-from prime_rl.configs.blocks.transport import RETAIN_NCCL_ERROR, ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
     WeightBroadcastSection,
     weight_broadcast_config,
 )
@@ -428,14 +427,13 @@ class RLConfig(EntrypointConfig):
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
         # Inference servers on other nodes connect to the trainer's rendezvous.
-        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
         return build_component_config(
             TrainerConfig,
             self.trainer,
             **self._run_fields(),
             ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
-            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
+            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
@@ -623,8 +621,7 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses NCCL with launcher-managed inference, and the filesystem without it, with LoRA, or with
-    ``rollout_transport.retain``."""
+    uses the filesystem."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -803,21 +800,10 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_weight_broadcast(self):
-        """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
-
-        Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
-        inference server is configured, or with ``rollout_transport.retain`` (a restarted
-        trainer cannot rejoin an NCCL group).
-        """
-        retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None or retain:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
+            self.weight_broadcast = FileSystemWeightBroadcastConfig()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -827,18 +813,6 @@ class RLConfig(EntrypointConfig):
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
-        if self.weight_broadcast.type == "nccl" and retain:
-            raise ValueError(RETAIN_NCCL_ERROR)
-        return self
-
-    @model_validator(mode="after")
-    def validate_enough_devices_for_nccl(self):
-        if self.deployment.type == "single_node":
-            if self.weight_broadcast.type == "nccl":
-                if self.deployment.num_train_gpus + self.deployment.num_infer_gpus < 2:
-                    raise ValueError(
-                        "NCCL weight broadcast requires at least 2 GPUs to build the broadcast process group."
-                    )
         return self
 
     @model_validator(mode="after")
