@@ -603,3 +603,313 @@ def test_grpo_stamps_budget_cost_and_time_on_trace_heads():
     assert trace_budget_cost(heads[1].traces[0]) == pytest.approx(0.005)
     assert trace_budget_time(heads[1].traces[0]) == pytest.approx(4.5)
     assert trace_shaped_reward(heads[1].traces[0]) == pytest.approx(0.0 - (10.0 * 0.005 + 0.05 * 4.5))
+
+
+def test_forked_subagents_with_and_without_semantic_parents():
+    """Forked subagents inherit the parent's physical KV prefix (getting cached input pricing),
+    and run in parallel without sibling wall-clock pollution even when semantic_parents are absent."""
+    # Case 1: Unlinked physical fork (e.g. Claude Code / Codex forked subagents, NO semantic_parents).
+    # Parent p0 calls fork_agents -> F1 and F2 both physically branch off p0 (via UserMessage fork
+    # prompt), while p1 continues p0 via a matching ToolMessage round-trip.
+    b = _TraceBuilder()
+    u0 = b.add_user(None)
+    p0 = b.add_turn(
+        u0,
+        input_tokens=1000,
+        output_tokens=100,
+        start=0.0,
+        end=2.0,
+        tool_calls=[ToolCall(id="tc_fork", name="fork_subagents", arguments="{}")],
+    )
+    # F1 forks off p0 (inherited 1100 cached tokens + 200 new fork-prompt tokens).
+    f1_prompt = b.add_user(p0, "fork task 1")
+    b.add_turn(f1_prompt, input_tokens=1300, output_tokens=300, start=2.2, end=8.0)  # modeled 3.0s
+    # F2 forks off p0 in parallel (inherited 1100 cached + 100 new).
+    f2_prompt = b.add_user(p0, "fork task 2")
+    b.add_turn(f2_prompt, input_tokens=1200, output_tokens=600, start=2.3, end=10.0)  # modeled 6.0s
+    # Parent p1 resumes via ToolMessage answering tc_fork (post_join_tail = 0.2s).
+    t_fork = b.add_tool_result(p0, "tc_fork", "fork_subagents")
+    b.add_turn(t_fork, input_tokens=1400, output_tokens=100, start=10.2, end=11.0)  # modeled 1.0s
+
+    graph = extract_execution_graph(b.build())
+    # Verify KV-cache prefix split: F1, F2, and p1 all reuse p0's 1100 tokens as cached input!
+    assert (graph.calls[1].cached_input_tokens, graph.calls[1].uncached_input_tokens) == (1100, 200)
+    assert (graph.calls[2].cached_input_tokens, graph.calls[2].uncached_input_tokens) == (1100, 100)
+    assert (graph.calls[3].cached_input_tokens, graph.calls[3].uncached_input_tokens) == (1100, 300)
+
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(
+            input_cost_per_million=10.0,
+            cached_input_cost_per_million=1.0,
+            output_cost_per_million=0.0,
+            output_tokens_per_second=100.0,
+        )
+    )
+    budget = evaluate_budget(graph, cfg)
+    # Time: p0(1.0) + max(0.2 + F1(3.0), 0.3 + F2(6.0)) + post_join(0.2) + p1(1.0) = 1.0 + 6.3 + 0.2 + 1.0 = 8.5s
+    assert budget.time == pytest.approx(8.5)
+    # Cost: uncached=(1000+200+100+300)=1600 @ $10/M ($0.016) + cached=(1100*3)=3300 @ $1/M ($0.0033) = $0.0193
+    assert budget.cost == pytest.approx(0.0193)
+
+    # Case 2: Unlinked fire-and-forget forked subagent (no later parent turn after F1 ends).
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    p0_2 = b2.add_turn(
+        u2,
+        input_tokens=1000,
+        output_tokens=100,
+        start=0.0,
+        end=2.0,
+        tool_calls=[ToolCall(id="tc_async_fork", name="spawn_fork", arguments="{}")],
+    )
+    t_async = b2.add_tool_result(p0_2, "tc_async_fork", "spawn_fork")
+    b2.add_turn(t_async, input_tokens=1200, output_tokens=100, start=2.5, end=4.0)  # parent finishes at t=4.0
+    f_prompt = b2.add_user(p0_2, "background fork")
+    b2.add_turn(f_prompt, input_tokens=1300, output_tokens=500, start=2.2, end=12.0)  # finishes AFTER parent
+    budget2 = evaluate_budget(extract_execution_graph(b2.build()), cfg)
+    # Parent path: p0(1.0) + 0.5 + p1(1.0) = 2.5s; Fork path: p0(1.0) + 0.2 + F(5.0) = 6.2s -> parallel max = 6.2s
+    assert budget2.time == pytest.approx(6.2)
+
+
+def test_unlinked_bash_compaction_with_retries_and_subagent_compaction():
+    """Unlinked bash-style compaction attempts branching off the same turn chain sequentially
+    (with KV-cache hits from the pre-compaction turn), followed by fresh uncached post-compaction
+    context; compaction inside a subagent stays on the subagent's causal chain."""
+    # Case 1: Bash-style unlinked compaction with 2 attempts (C1 rejected, C2 accepted) + fresh root v.
+    b = _TraceBuilder()
+    u = b.add_user(None)
+    t0 = b.add_turn(u, input_tokens=1000, output_tokens=200, start=0.0, end=2.0)  # modeled 2.0s, total=1200
+    # C1 branches physically off t0 via UserMessage(CHECKPOINT_COMPACTION_PROMPT), rejected.
+    cp1_prompt = b.add_user(t0, "summarize history")
+    b.add_turn(cp1_prompt, input_tokens=1300, output_tokens=100, start=2.1, end=3.5)  # modeled 1.0s
+    # C2 resamples off t0 after C1 ends (non-overlapping!), accepted.
+    cp2_prompt = b.add_user(t0, "summarize history")
+    b.add_turn(cp2_prompt, input_tokens=1300, output_tokens=200, start=3.6, end=5.5)  # modeled 2.0s
+    # Post-compaction turn v starts from a brand-new root (phys_prev=None).
+    v_root = b.add_user(None, "compacted summary")
+    b.add_turn(v_root, input_tokens=400, output_tokens=100, start=5.6, end=7.0)  # modeled 1.0s
+
+    graph = extract_execution_graph(b.build())
+    # C1 and C2 both get 1200 cached tokens from t0; v gets 0 cached tokens (fresh compacted context).
+    assert (graph.calls[1].cached_input_tokens, graph.calls[1].uncached_input_tokens) == (1200, 100)
+    assert (graph.calls[2].cached_input_tokens, graph.calls[2].uncached_input_tokens) == (1200, 100)
+    assert (graph.calls[3].cached_input_tokens, graph.calls[3].uncached_input_tokens) == (0, 400)
+    # Chain is strictly sequential: t0 -> C1 -> C2 -> v
+    assert [c.same_agent_prev for c in graph.calls] == [None, 0, 1, 2]
+
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=0.0),
+    )
+    # Sequential time: 2.0 + 1.0 + 2.0 + 1.0 = 6.0s (NOT parallel!)
+    assert evaluate_budget(graph, cfg).time == pytest.approx(6.0)
+
+    # Case 2: Compaction inside a subagent (explicit semantic_parents).
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    p0 = b2.add_turn(
+        u2,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=2.0,
+        tool_calls=[ToolCall(id="tc_sub", name="ipython", arguments="{}")],
+    )
+    s_root = b2.add_user(None, "subagent task")
+    s0 = b2.add_turn(
+        s_root,
+        input_tokens=500,
+        output_tokens=200,
+        start=2.5,
+        end=5.0,
+        links=[(p0, "subagent_call")],
+    )
+    s_att_prompt = b2.add_user(s0, "compact")
+    s_att = b2.add_turn(
+        s_att_prompt,
+        input_tokens=800,
+        output_tokens=100,
+        start=5.1,
+        end=7.0,
+        links=[(s0, "compaction_attempt")],
+    )
+    s1_root = b2.add_user(None, "subagent compacted summary")
+    s1 = b2.add_turn(
+        s1_root,
+        input_tokens=300,
+        output_tokens=300,
+        start=7.1,
+        end=10.0,
+        links=[(s_att, "compaction")],
+    )
+    t_sub = b2.add_tool_result(p0, "tc_sub", "ipython")
+    b2.add_turn(
+        t_sub,
+        input_tokens=700,
+        output_tokens=100,
+        start=10.2,
+        end=11.0,
+        links=[(p0, "continuation"), (s1, "subagent_return")],
+    )
+    budget2 = evaluate_budget(extract_execution_graph(b2.build()), cfg)
+    # Critical path: p0(1.0) -> s0(2.0) -> s_att(1.0) -> s1(3.0) -> p1(1.0) = 8.0s
+    assert budget2.time == pytest.approx(8.0)
+
+
+def test_cancelled_async_subagent_pays_cost_without_inflating_total_time():
+    """A background async subagent terminated by subagent_cancel still pays its full token cost,
+    but its dangling cancelled leaf does not inflate total_time past the parent's finish time."""
+    b = _TraceBuilder()
+    u = b.add_user(None)
+    p0 = b.add_turn(
+        u,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_bg", name="ipython", arguments="{}")],
+    )
+    t0 = b.add_tool_result(p0, "tc_bg", "ipython")
+    # Async subagent S1 ran a huge call (2000 output tokens -> modeled 20.0s) before being cancelled.
+    s_u = b.add_user(None, "bg research")
+    s1 = b.add_turn(
+        s_u,
+        input_tokens=1000,
+        output_tokens=2000,
+        start=1.2,
+        end=3.0,
+        links=[(p0, "subagent_call")],
+    )
+    # Parent finishes quickly at p1 and cancels S1.
+    p1 = b.add_turn(
+        t0,
+        input_tokens=600,
+        output_tokens=100,
+        start=1.5,
+        end=2.5,
+        links=[(p0, "continuation")],
+    )
+    b.nodes[s1].semantic_parents.append(vf.ParentLink(node=p1, type="subagent_cancel"))
+
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0,
+            output_cost_per_million=10.0,
+            output_tokens_per_second=100.0,
+        )
+    )
+    graph = extract_execution_graph(b.build())
+    assert graph.calls[1].is_cancelled is True
+    assert graph.calls[0].is_cancelled is False
+    assert graph.calls[2].is_cancelled is False
+
+    budget = evaluate_budget(graph, cfg)
+    # Cost includes S1's 2000 output tokens: (100 + 2000 + 100) * $10/M = $0.022
+    assert budget.cost == pytest.approx(0.022)
+    # Time follows the non-cancelled parent only: p0(1.0) + gap(0.5) + p1(1.0) = 2.5s (NOT 21.2s!)
+    assert budget.time == pytest.approx(2.5)
+
+
+def test_subagent_turn_with_sibling_modeled_tool_and_harness_join_local_work():
+    """On a subagent_wait_overlap turn, explicit modeled latencies on parallel sibling tools
+    (or harness-reported pre-await local CPU duration) lower-bound the parent edge without
+    letting default_latency_seconds override an in-trace subagent."""
+    # Case 1: Parent emits subagent + parallel web_search(latency=10s); subagent only takes 3s.
+    b = _TraceBuilder()
+    u = b.add_user(None)
+    p0 = b.add_turn(
+        u,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="tc_sub", name="subagent", arguments="{}"),
+            ToolCall(id="tc_web", name="web_search", arguments="{}"),
+        ],
+    )
+    s_u = b.add_user(None, "sub")
+    s1 = b.add_turn(
+        s_u,
+        input_tokens=300,
+        output_tokens=300,
+        start=1.1,
+        end=4.0,
+        links=[(p0, "subagent_call")],
+    )
+    t_sub = b.add_tool_result(p0, "tc_sub", "subagent")
+    t_web = b.add_tool_result(t_sub, "tc_web", "web_search")
+    b.add_turn(
+        t_web,
+        input_tokens=700,
+        output_tokens=100,
+        start=4.2,
+        end=5.0,
+        links=[(p0, "continuation"), (s1, "subagent_return")],
+    )
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"web_search": 10.0}),
+    )
+    budget = evaluate_budget(extract_execution_graph(b.build()), cfg)
+    # p0(1.0) + max(web_search=10.0, 0.1 + s1(3.0) + 0.2) + p1(1.0) = 12.0s
+    assert budget.time == pytest.approx(12.0)
+
+    # Pure default_latency_seconds does NOT override an in-trace subagent when no explicit latency exists.
+    cfg_default = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=8.0),
+    )
+    budget_default = evaluate_budget(extract_execution_graph(b.build()), cfg_default)
+    # Pure modeled mode drops wall-clock gaps -> p0(1.0) + s1(3.0) + p1(1.0) = 5.0s (not floored to 8.0s!)
+    assert budget_default.time == pytest.approx(5.0)
+
+    # Case 2: Async join turn where harness reports 5.0s of local ipython CPU work before await.
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    p0_2 = b2.add_turn(
+        u2,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_spawn", name="ipython", arguments="{}")],
+    )
+    s_u2 = b2.add_user(None, "async sub")
+    s1_2 = b2.add_turn(
+        s_u2,
+        input_tokens=300,
+        output_tokens=400,
+        start=1.2,
+        end=10.0,
+        links=[(p0_2, "subagent_call")],
+    )
+    t_spawn = b2.add_tool_result(p0_2, "tc_spawn", "ipython")
+    p1_2 = b2.add_turn(
+        t_spawn,
+        input_tokens=600,
+        output_tokens=100,
+        start=1.5,
+        end=2.5,
+        tool_calls=[ToolCall(id="tc_join", name="ipython", arguments="{}")],
+        links=[(p0_2, "continuation")],
+    )
+    t_join = b2.add_tool_result(p1_2, "tc_join", "ipython")
+    b2.add_turn(
+        t_join,
+        input_tokens=800,
+        output_tokens=100,
+        start=10.2,
+        end=11.0,
+        links=[(p1_2, "continuation"), (s1_2, "subagent_return")],
+    )
+    trace2 = b2.build()
+    trace2.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_join", "kind": "ipython", "latency_s": 5.0},
+    ]
+    cfg_plain = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+    budget2 = evaluate_budget(extract_execution_graph(trace2), cfg_plain)
+    # Parent path: p0(1.0) + 0.5 + p1(1.0) + local_cpu(5.0) = 7.5s
+    # Subagent path: p0(1.0) + 0.2 + s1(4.0) + post_join(0.2) = 5.4s
+    # Critical path waits on local CPU work (7.5s > 5.4s): 7.5 + p2(1.0) = 8.5s!
+    assert budget2.time == pytest.approx(8.5)

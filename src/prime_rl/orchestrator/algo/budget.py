@@ -77,6 +77,7 @@ class CallNode(BaseModel):
     subagent_wait_overlap: bool = False
     trailing_gap_s: float = 0.0
     has_trailing_tools: bool = False
+    is_cancelled: bool = False
     tools: list[ToolEvent] = Field(default_factory=list)
 
 
@@ -181,6 +182,25 @@ def _nearest_ancestor_call(
         intervening.append(cursor)
         cursor = nodes[cursor].parent
     return None, intervening
+
+
+def _is_tool_roundtrip(
+    nodes: list[vf.MessageNode],
+    anc_node_id: int,
+    intervening: list[int],
+) -> bool:
+    """True iff ``intervening`` consists strictly of ``ToolMessage``s answering ``anc_node_id``."""
+    anc_msg = nodes[anc_node_id].message
+    if not isinstance(anc_msg, AssistantMessage) or not anc_msg.tool_calls or not intervening:
+        return False
+    tool_call_ids = {tc.id for tc in anc_msg.tool_calls if tc.id}
+    if not tool_call_ids:
+        return False
+    for nid in intervening:
+        msg = nodes[nid].message
+        if not isinstance(msg, ToolMessage) or msg.tool_call_id not in tool_call_ids:
+            return False
+    return True
 
 
 def _build_chains(same_agent_prev: list[int | None]) -> tuple[list[list[int]], dict[int, list[int]]]:
@@ -299,10 +319,14 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
     return_parents: list[set[int]] = [set() for _ in range(n)]
     other_cross_parents: list[set[int]] = [set() for _ in range(n)]
     compaction_attempts_by_parent: dict[int, list[int]] = {}
+    cancelled_nodes: set[int] = set()
 
     for idx, (_, call) in enumerate(selected):
         assert call.node is not None
         for link in nodes[call.node].semantic_parents:
+            if link.type == "subagent_cancel":
+                cancelled_nodes.add(idx)
+                continue
             if link.type in _IGNORED_SEMANTIC_TYPES:
                 continue
             src_idx = node_to_idx.get(link.node)
@@ -331,11 +355,64 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             prev = att_idx
 
     # Physical MessageNode.parent fallback when continuation links are absent.
+    # Handles both linear chats and physical forks (forked subagents sharing parent KV prefix,
+    # and unlinked bash-style compaction attempts branching off the same pre-compaction turn).
+    existing_same_agent_succ = {prev for prev in same_agent_prev if prev is not None}
+    phys_children_by_anc: dict[int, list[int]] = {}
     for idx in range(n):
         if same_agent_prev[idx] is None and spawn_parent[idx] is None:
             anc = phys_prev[idx]
             if anc is not None and anc < idx:
-                same_agent_prev[idx] = anc
+                phys_children_by_anc.setdefault(anc, []).append(idx)
+
+    phys_fork_parent: dict[int, int] = {}
+    deferred_multi_groups: list[tuple[int, list[int]]] = []
+    for anc, children in phys_children_by_anc.items():
+        if anc in existing_same_agent_succ:
+            for c in children:
+                phys_fork_parent[c] = anc
+            continue
+        if len(children) == 1:
+            same_agent_prev[children[0]] = anc
+            continue
+        anc_node_id = selected[anc][1].node
+        assert anc_node_id is not None
+        rt_children = [c for c in children if _is_tool_roundtrip(nodes, anc_node_id, intervening_nodes[c])]
+        if rt_children:
+            # The latest tool-roundtrip child is the parent's continuation; other physical siblings
+            # are forked subagent branches sharing anc's prefix.
+            c_main = rt_children[-1]
+            same_agent_prev[c_main] = anc
+            for c in children:
+                if c != c_main:
+                    phys_fork_parent[c] = anc
+        else:
+            deferred_multi_groups.append((anc, children))
+
+    if deferred_multi_groups:
+        _, partial_chain_by_root = _build_chains(same_agent_prev)
+        for anc, children in deferred_multi_groups:
+            branch_spans: list[tuple[int, int, float, float]] = []
+            for c in children:
+                ch = partial_chain_by_root.get(c, [c])
+                b_start = selected[c][1].time.start
+                b_end = max(selected[k][1].time.end for k in ch)
+                branch_spans.append((c, ch[-1], b_start, b_end))
+            overlaps = any(
+                branch_spans[i][3] > branch_spans[i + 1][2] and branch_spans[i + 1][2] > 0.0
+                for i in range(len(branch_spans) - 1)
+            )
+            if overlaps:
+                # Concurrent physical forks (e.g. parallel forked subagents off a non-tool turn).
+                for c in children:
+                    phys_fork_parent[c] = anc
+            else:
+                # Strictly sequential retries off the same prefix (e.g. unlinked bash compaction
+                # attempts C1 -> C2): chain chronologically on the same agent.
+                prev = anc
+                for c, c_last, _, _ in branch_spans:
+                    same_agent_prev[c] = prev
+                    prev = c_last
 
     # Native async tool_call_id matching (ToolMessage arriving on a later turn than emitter+1).
     async_tool_edges: list[AsyncToolEdge] = []
@@ -364,8 +441,9 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 )
 
     # Wall-clock containment fallback for unlinked branches (e.g. Claude Code / Codex multi-agent
-    # subagents or bash compaction without semantic_parents).
+    # subagents, forked subagents without semantic_parents, or bash compaction).
     chains, chain_by_root = _build_chains(same_agent_prev)
+    chain_of_node = {k: chain for chain in chains for k in chain}
     for cid, chain in enumerate(chains):
         root = chain[0]
         if (
@@ -378,6 +456,20 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             continue
         c_start = selected[root][1].time.start
         c_end = max(selected[k][1].time.end for k in chain)
+
+        # Known physical fork parent: pin spawn_parent to the exact fork point and attach
+        # return_parents to the earliest enclosing turn on that parent's chain (if any).
+        if root in phys_fork_parent:
+            u = phys_fork_parent[root]
+            spawn_parent[root] = u
+            parent_chain = chain_of_node.get(u, ())
+            if c_end > 0.0:
+                for k in parent_chain:
+                    if k > chain[-1] and selected[k][1].time.start >= c_end:
+                        return_parents[k].add(chain[-1])
+                        break
+            continue
+
         if c_start <= 0.0 or c_end <= 0.0:
             continue
 
@@ -421,8 +513,14 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             if best_prev is not None:
                 same_agent_prev[root] = best_prev[1]
 
-    # Rebuild chains after compaction linking so every subagent root knows its last call.
-    _, chain_by_root = _build_chains(same_agent_prev)
+    # Rebuild chains after compaction linking so every subagent root knows its last call
+    # and cancelled contexts propagate across their entire chain.
+    chains, chain_by_root = _build_chains(same_agent_prev)
+    is_cancelled = [False] * n
+    for chain in chains:
+        if any(k in cancelled_nodes for k in chain):
+            for k in chain:
+                is_cancelled[k] = True
 
     # Resolve cross-agent edges with pre-spawn / inter-wave / post-join wall-clock gaps.
     # Sibling subagents spawned by the SAME parent turn (e.g. inside one ipython script):
@@ -526,6 +624,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 subagent_wait_overlap=subagent_wait_overlaps[idx],
                 trailing_gap_s=trailing_gap,
                 has_trailing_tools=has_trailing_tools,
+                is_cancelled=is_cancelled[idx],
                 tools=tools_per_call[idx],
             )
         )
@@ -571,6 +670,35 @@ def _resolve_tool_latency(event: ToolEvent, config: LengthPenaltyConfig) -> floa
 def _clip_gap(gap_s: float, config: LengthPenaltyConfig) -> float:
     cap = config.tools.max_actual_gap_seconds
     return min(gap_s, cap) if cap is not None else gap_s
+
+
+def _explicit_turn_tool_time(
+    call: CallNode,
+    config: LengthPenaltyConfig,
+    *,
+    excluded_tool_indices: set[int] | None = None,
+    active_job_ids: set[str] | None = None,
+) -> float:
+    """Max explicit modeled latency on ``call`` (``tools.latencies`` or harness ``latency_s``),
+    ignoring ``default_latency_seconds`` so in-trace subagents are not floored by a default."""
+    best = 0.0
+    for ti, ev in enumerate(call.tools):
+        if excluded_tool_indices is not None and ti in excluded_tool_indices:
+            continue
+        is_matched_await = (
+            ev.awaits_job_id is not None
+            and active_job_ids is not None
+            and ev.awaits_job_id in active_job_ids
+            and ev.latency_s is None
+            and ev.kind not in config.tools.latencies
+        )
+        if is_matched_await:
+            continue
+        if ev.kind in config.tools.latencies:
+            best = max(best, config.tools.latencies[ev.kind])
+        elif ev.latency_s is not None:
+            best = max(best, ev.latency_s)
+    return best
 
 
 def _turn_tool_time(
@@ -679,7 +807,13 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
         if call.same_agent_prev is not None:
             u = call.same_agent_prev
             if call.subagent_wait_overlap:
-                w = post_join_tail
+                explicit_lat = _explicit_turn_tool_time(
+                    calls[u],
+                    config,
+                    excluded_tool_indices=async_excluded_by_src.get(u),
+                    active_job_ids=active_job_ids,
+                )
+                w = max(post_join_tail, explicit_lat)
             else:
                 w = _turn_tool_time(
                     calls[u],
@@ -723,10 +857,15 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
         cp_tool[idx] = best_tool
 
     # 4. Critical-path completion including any hung/timeout trailing tool calls on leaves.
+    # Dangling cancelled subagent chains still pay full cost above, but do not inflate total_time
+    # past the non-cancelled rollout's finish time.
+    has_non_cancelled = any(not c.is_cancelled for c in calls)
     total_time = 0.0
     total_model_cp = 0.0
     total_tool_cp = 0.0
     for idx, call in enumerate(calls):
+        if has_non_cancelled and call.is_cancelled:
+            continue
         trail = (
             _turn_tool_time(
                 call,
