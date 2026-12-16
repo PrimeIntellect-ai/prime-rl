@@ -22,6 +22,7 @@ from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage
 from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.train_sink import TrainSink
+from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import (
     DispatchFailure,
     GroupCancellation,
@@ -111,6 +112,8 @@ def make_dispatcher_and_sink(
     *,
     group_size: int,
     early_stop: GroupEarlyStopConfig | None,
+    min_pass_rate: float = 0.0,
+    max_pass_rate: float = 1.0,
     batch_size: int = 100,
     algorithm: Algorithm | None = None,
     on_result=None,
@@ -118,7 +121,12 @@ def make_dispatcher_and_sink(
     algo = algorithm or CenteredRewardAlgo(GRPOAlgoConfig(), None)
     env = SimpleNamespace(
         name="test",
-        config=SimpleNamespace(group_size=group_size, early_stop=early_stop),
+        config=SimpleNamespace(
+            group_size=group_size,
+            min_pass_rate=min_pass_rate,
+            max_pass_rate=max_pass_rate,
+            early_stop=early_stop,
+        ),
         uses_live_policy=True,
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
@@ -225,43 +233,54 @@ def test_group_early_stop_config_validation_and_inheritance():
     with pytest.raises(ValidationError):
         GroupEarlyStopConfig(min_done_fraction=1.0)
     with pytest.raises(ValidationError):
-        GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.8, max_solve_rate=0.2)
+        GroupEarlyStopConfig(min_done_fraction=0.5, check_every=0)
+    with pytest.raises(ValidationError):
+        TrainConfig.model_validate({"min_pass_rate": 0.8, "max_pass_rate": 0.2})
 
     train_cfg = TrainConfig.model_validate(
         {
             "group_size": 8,
-            "early_stop": {"min_done_fraction": 0.5, "min_solve_rate": 0.1, "max_solve_rate": 0.8},
+            "min_pass_rate": 0.1,
+            "max_pass_rate": 0.8,
+            "early_stop": {"min_done_fraction": 0.5, "check_every": 2},
             "source": [
                 {"name": "inherited", "env": {"taskset": {"id": "harbor"}}},
                 {
                     "name": "overridden",
                     "env": {"taskset": {"id": "harbor"}},
-                    "early_stop": {"max_solve_rate": 0.6},
+                    "max_pass_rate": 0.6,
+                    "early_stop": {"abort_infeasible": False},
                 },
             ],
         }
     )
-    assert train_cfg.source[0].early_stop == GroupEarlyStopConfig(
-        min_done_fraction=0.5, min_solve_rate=0.1, max_solve_rate=0.8
-    )
+    assert train_cfg.source[0].min_pass_rate == 0.1
+    assert train_cfg.source[0].max_pass_rate == 0.8
+    assert train_cfg.source[0].early_stop == GroupEarlyStopConfig(min_done_fraction=0.5, check_every=2)
+    assert train_cfg.source[1].min_pass_rate == 0.1
+    assert train_cfg.source[1].max_pass_rate == 0.6
     assert train_cfg.source[1].early_stop == GroupEarlyStopConfig(
-        min_done_fraction=0.5, min_solve_rate=0.1, max_solve_rate=0.6
+        min_done_fraction=0.5, check_every=2, abort_infeasible=False
     )
 
     per_source = TrainSourceConfig.model_validate(
         {
             "name": "solo",
             "env": {"taskset": {"id": "harbor"}},
-            "early_stop": {"min_done_fraction": 0.25, "min_solve_rate": 0.2, "max_solve_rate": 0.9},
+            "min_pass_rate": 0.2,
+            "max_pass_rate": 0.9,
+            "early_stop": {"min_done_fraction": 0.25, "max_solved_none_retries": 1},
         }
     )
-    assert per_source.early_stop == GroupEarlyStopConfig(min_done_fraction=0.25, min_solve_rate=0.2, max_solve_rate=0.9)
+    assert per_source.early_stop == GroupEarlyStopConfig(min_done_fraction=0.25, max_solved_none_retries=1)
 
 
 def test_early_stop_cancels_remaining_and_trains_partial_group():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.1, max_solve_rate=0.8)
-        dispatcher, sink = make_dispatcher_and_sink(group_size=8, early_stop=early_stop, batch_size=4)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=8, early_stop=early_stop, min_pass_rate=0.1, max_pass_rate=0.8, batch_size=4
+        )
         task = make_task()
         # 6 in-flight + 2 unscheduled = 8 total.
         gid, handles = register_open_group(dispatcher, task=task, group_size=8, inflight_count=6)
@@ -295,20 +314,22 @@ def test_early_stop_cancels_remaining_and_trains_partial_group():
     asyncio.run(run())
 
 
-def test_waits_past_threshold_until_solve_rate_enters_range():
+def test_waits_past_threshold_until_pass_rate_enters_window():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.2, max_solve_rate=0.75)
-        dispatcher, sink = make_dispatcher_and_sink(group_size=8, early_stop=early_stop, batch_size=5)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=8, early_stop=early_stop, min_pass_rate=0.2, max_pass_rate=0.75, batch_size=5
+        )
         task = make_task()
         gid, handles = register_open_group(dispatcher, task=task, group_size=8, inflight_count=8)
 
-        # First 4 are all solved (1.0 > 0.75 and solved-all): must keep waiting.
+        # First 4 are all solved (1.0 > 0.75 and solved-all, still feasible since 4/8 = 0.50 <= 0.75): keep waiting.
         for i in range(4):
             await complete_handle(dispatcher, *handles[i], make_episode(task, reward=1.0, group_id=str(gid)))
         assert gid in dispatcher.groups
         assert dispatcher.current_inflight == 4
 
-        # 5th fails -> 4/5 = 0.80 still > 0.75: keep waiting.
+        # 5th fails -> 4/5 = 0.80 still > 0.75 (feasible since 4/8 = 0.50): keep waiting.
         await complete_handle(dispatcher, *handles[4], make_episode(task, reward=0.0, group_id=str(gid)))
         assert gid in dispatcher.groups
         assert dispatcher.current_inflight == 3
@@ -329,14 +350,91 @@ def test_waits_past_threshold_until_solve_rate_enters_range():
     asyncio.run(run())
 
 
+def test_check_every_only_checks_at_discrete_checkpoints():
+    async def run():
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, check_every=2, abort_infeasible=False)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=8, early_stop=early_stop, min_pass_rate=0.1, max_pass_rate=0.9, batch_size=6
+        )
+        task = make_task()
+        gid, handles = register_open_group(dispatcher, task=task, group_size=8, inflight_count=8)
+
+        # Checkpoint 1 (emitted=4): all 0.0 -> outside window, keep waiting.
+        for i in range(4):
+            await complete_handle(dispatcher, *handles[i], make_episode(task, reward=0.0, group_id=str(gid)))
+        assert gid in dispatcher.groups
+
+        # emitted=5: 1/5 = 0.20 is in window, but not a checkpoint (4 + 2 = 6) -> keep waiting.
+        await complete_handle(dispatcher, *handles[4], make_episode(task, reward=1.0, group_id=str(gid)))
+        assert gid in dispatcher.groups
+
+        # emitted=6 (checkpoint!): 1/6 = 0.167 in [0.1, 0.9] -> cancel remaining 2.
+        await complete_handle(dispatcher, *handles[5], make_episode(task, reward=0.0, group_id=str(gid)))
+        assert gid not in dispatcher.groups
+        assert handles[6][0].cancelled() and handles[7][0].cancelled()
+
+        batches = await drain_to_sink(dispatcher, sink)
+        assert len(batches) == 1
+        assert batches[0].cohort.num_traces == 6
+
+    asyncio.run(run())
+
+
+def test_infeasible_abort_cancels_doomed_easy_and_hard_groups():
+    async def run():
+        observed = []
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.75, abort_infeasible=True)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=8,
+            early_stop=early_stop,
+            min_pass_rate=0.25,
+            max_pass_rate=0.75,
+            batch_size=8,
+            on_result=lambda group: (observed.append(len(group)), True)[1],
+        )
+
+        # Too hard: 7 failures -> even if 8th succeeds, 1/8 = 0.125 < 0.25 -> abort at 7, cancel 8th.
+        task_hard = make_task(0)
+        gid_h, handles_h = register_open_group(dispatcher, task=task_hard, group_size=8, inflight_count=8)
+        for i in range(6):
+            await complete_handle(dispatcher, *handles_h[i], make_episode(task_hard, reward=0.0, group_id=str(gid_h)))
+        assert gid_h in dispatcher.groups  # 2/8 = 0.25 still reachable
+        await complete_handle(dispatcher, *handles_h[6], make_episode(task_hard, reward=0.0, group_id=str(gid_h)))
+        assert gid_h not in dispatcher.groups
+        assert handles_h[7][0].cancelled()
+
+        # Too easy: 7 passes -> even if 8th fails, 7/8 = 0.875 > 0.75 -> abort at 7, cancel 8th.
+        task_easy = make_task(1)
+        gid_e, handles_e = register_open_group(dispatcher, task=task_easy, group_size=8, inflight_count=8)
+        for i in range(6):
+            await complete_handle(dispatcher, *handles_e[i], make_episode(task_easy, reward=1.0, group_id=str(gid_e)))
+        assert gid_e in dispatcher.groups  # 6/8 = 0.75 still reachable
+        await complete_handle(dispatcher, *handles_e[6], make_episode(task_easy, reward=1.0, group_id=str(gid_e)))
+        assert gid_e not in dispatcher.groups
+        assert handles_e[7][0].cancelled()
+
+        batches = await drain_to_sink(dispatcher, sink)
+        assert not batches
+        assert observed == [7, 7]
+        window = sink.take_rollout_window(force=True)
+        metrics = window.metrics.to_dict()
+        assert metrics["rollout/early_stop/infeasible_groups"] == 2.0
+        assert metrics["rollout/early_stop/infeasible_cancelled"] == 2.0
+        assert window.early_stopped == 2
+
+    asyncio.run(run())
+
+
 def test_waits_when_solved_none_then_cancels_on_first_success():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.0, max_solve_rate=1.0)
-        dispatcher, sink = make_dispatcher_and_sink(group_size=6, early_stop=early_stop, batch_size=4)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=6, early_stop=early_stop, min_pass_rate=0.0, max_pass_rate=1.0, batch_size=4
+        )
         task = make_task()
         gid, handles = register_open_group(dispatcher, task=task, group_size=6, inflight_count=6)
 
-        # First 3 are all 0.0 -> solved-none is excluded for RL even with min_solve_rate=0.0.
+        # First 3 are all 0.0 -> solved-none is excluded for RL even with min_pass_rate=0.0.
         for i in range(3):
             await complete_handle(dispatcher, *handles[i], make_episode(task, reward=0.0, group_id=str(gid)))
         assert gid in dispatcher.groups
@@ -353,24 +451,21 @@ def test_waits_when_solved_none_then_cancels_on_first_success():
     asyncio.run(run())
 
 
-def test_full_group_outside_range_is_skipped_and_observed_by_curriculum():
+def test_full_group_outside_window_is_skipped_and_observed_by_curriculum():
     async def run():
         observed = []
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.25, max_solve_rate=0.75)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, abort_infeasible=False)
         dispatcher, sink = make_dispatcher_and_sink(
             group_size=4,
             early_stop=early_stop,
+            min_pass_rate=0.25,
+            max_pass_rate=0.7,
             batch_size=4,
             on_result=lambda group: (observed.append(len(group)), True)[1],
         )
         task = make_task()
         gid, handles = register_open_group(dispatcher, task=task, group_size=4, inflight_count=4)
 
-        # Rewards [1, 1, 1, 0]: at 2 done (1.0), 3 done (1.0), 4 done (0.75 -> wait: 3/4 IS 0.75!).
-        # Use [1, 1, 1, 1] or max_solve_rate=0.7 with [1, 1, 1, 0] -> stays outside [0.25, 0.70] the whole time.
-        dispatcher.train_envs.get("test").config.early_stop = GroupEarlyStopConfig(
-            min_done_fraction=0.5, min_solve_rate=0.25, max_solve_rate=0.7
-        )
         for i, reward in enumerate([1.0, 1.0, 1.0, 0.0]):
             await complete_handle(dispatcher, *handles[i], make_episode(task, reward=reward, group_id=str(gid)))
         assert gid not in dispatcher.groups  # finished all 4 naturally
@@ -379,15 +474,17 @@ def test_full_group_outside_range_is_skipped_and_observed_by_curriculum():
         assert not batches
         assert not sink.pending_batch
         assert observed == [4]
-        assert sink.zero_output_units["solve rate out of range"] == 4
+        assert sink.zero_output_units["above max pass rate"] == 4
 
     asyncio.run(run())
 
 
 def test_dispatch_failure_can_cross_min_done_and_trigger_early_stop():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.1, max_solve_rate=0.9)
-        dispatcher, sink = make_dispatcher_and_sink(group_size=6, early_stop=early_stop, batch_size=2)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
+        dispatcher, sink = make_dispatcher_and_sink(
+            group_size=6, early_stop=early_stop, min_pass_rate=0.1, max_pass_rate=0.9, batch_size=2
+        )
         task = make_task()
         gid, handles = register_open_group(dispatcher, task=task, group_size=6, inflight_count=6)
 
@@ -396,7 +493,7 @@ def test_dispatch_failure_can_cross_min_done_and_trigger_early_stop():
         await complete_handle(dispatcher, *handles[1], make_episode(task, reward=0.0, group_id=str(gid)))
         assert gid in dispatcher.groups
 
-        # 3rd fails at dispatch -> emitted == 3 >= min_done, trainable solve rate is 1/2 = 0.5 -> early stop!
+        # 3rd fails at dispatch -> emitted == 3 >= min_done, trainable pass rate is 1/2 = 0.5 -> early stop!
         await complete_handle(dispatcher, *handles[2], RuntimeError("env boom"))
         assert gid not in dispatcher.groups
         assert all(handles[i][0].cancelled() for i in (3, 4, 5))
@@ -408,9 +505,9 @@ def test_dispatch_failure_can_cross_min_done_and_trigger_early_stop():
     asyncio.run(run())
 
 
-def test_non_rl_algorithm_allows_zero_or_full_solve_rate_when_in_range():
+def test_non_rl_algorithm_allows_zero_or_full_pass_rate_when_in_window():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.0, max_solve_rate=1.0)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
         sft_algo = Algorithm(
             SFTAlgoConfig(teacher=FrozenModelConfig(name="teacher", base_url="http://localhost:8000/v1")), None
         )
@@ -427,10 +524,46 @@ def test_non_rl_algorithm_allows_zero_or_full_solve_rate_when_in_range():
     asyncio.run(run())
 
 
+def test_solved_none_retries_same_task_up_to_cap():
+    tasks = [make_task(0), make_task(1)]
+    env = SimpleNamespace(
+        name="test",
+        tasks=tasks,
+        num_tasks=len(tasks),
+        algorithm=CenteredRewardAlgo(GRPOAlgoConfig(), None),
+        config=SimpleNamespace(
+            ratio=1.0,
+            group_size=4,
+            curriculum=None,
+            early_stop=GroupEarlyStopConfig(min_done_fraction=0.5, max_solved_none_retries=1),
+        ),
+    )
+    source = TrainSource(FakeTrainEnvs(env))
+
+    first = source.next_task(step=1)
+    # Report a solved-none group for `first` -> should immediately re-queue the exact same task once.
+    failed_group = [make_episode(first.task, reward=0.0, group_id=first.group_id) for _ in range(4)]
+    source.on_result(failed_group)
+    source.close_groups([first.group_id])
+
+    retry = source.next_task(step=1)
+    assert retry.task.key == first.task.key
+    assert retry.group_id != first.group_id
+    assert source.metrics()["curriculum/test/solved_none_retries"] == 1.0
+
+    # If the retry ALSO fails solved-none, cap is reached: no second retry queued.
+    failed_retry = [make_episode(retry.task, reward=0.0, group_id=retry.group_id) for _ in range(4)]
+    source.on_result(failed_retry)
+    source.close_groups([retry.group_id])
+    assert not source._retry_queue
+
+
 def test_open_work_preserves_early_stop_counters():
     async def run():
-        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5, min_solve_rate=0.2, max_solve_rate=0.8)
-        dispatcher, _ = make_dispatcher_and_sink(group_size=6, early_stop=early_stop)
+        early_stop = GroupEarlyStopConfig(min_done_fraction=0.5)
+        dispatcher, _ = make_dispatcher_and_sink(
+            group_size=6, early_stop=early_stop, min_pass_rate=0.2, max_pass_rate=0.8
+        )
         task = make_task()
         gid, handles = register_open_group(dispatcher, task=task, group_size=6, inflight_count=6)
 
@@ -443,6 +576,7 @@ def test_open_work_preserves_early_stop_counters():
         assert groups[0].trainable_traces == 2
         assert groups[0].solved_traces == 1
         assert groups[0].positive_reward_traces == 1
+        assert groups[0].max_traces_per_episode == 1
         assert len(episodes) == 4
 
         # Clean up pending tasks so asyncio exits cleanly.

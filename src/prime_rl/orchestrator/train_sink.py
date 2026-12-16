@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import group_solve_rate, is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import group_pass_rate, is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -419,11 +419,14 @@ class TrainSink(Reconfigurable):
                 skipped_outcome = "solved all"
             elif is_solved_none(survivors):
                 skipped_outcome = "solved none"
-        early_stop = getattr(env.config, "early_stop", None)
-        if survivors and skipped_outcome is None and early_stop is not None:
-            solve_rate = group_solve_rate(survivors)
-            if not (early_stop.min_solve_rate <= solve_rate <= early_stop.max_solve_rate):
-                skipped_outcome = "solve rate out of range"
+        min_pass_rate = getattr(env.config, "min_pass_rate", 0.0)
+        max_pass_rate = getattr(env.config, "max_pass_rate", 1.0)
+        if survivors and skipped_outcome is None and (min_pass_rate > 0.0 or max_pass_rate < 1.0):
+            pass_rate = group_pass_rate(survivors)
+            if pass_rate < min_pass_rate:
+                skipped_outcome = "below min pass rate"
+            elif pass_rate > max_pass_rate:
+                skipped_outcome = "above max pass rate"
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False

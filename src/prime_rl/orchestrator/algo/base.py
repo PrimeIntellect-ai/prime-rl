@@ -51,7 +51,7 @@ def is_solved_none(traces: Iterable[TraceHead]) -> bool:
     return bool(items) and all(trace.reward <= 0.0 for trace in items)
 
 
-def group_solve_rate(traces: Iterable[TraceHead]) -> float:
+def group_pass_rate(traces: Iterable[TraceHead]) -> float:
     """Fraction of traces that solved the task (``reward >= 1``)."""
     items = list(traces)
     if not items:
@@ -59,22 +59,40 @@ def group_solve_rate(traces: Iterable[TraceHead]) -> float:
     return sum(trace.reward >= 1.0 for trace in items) / len(items)
 
 
-def in_solve_rate_range(
+def in_pass_rate_window(
     *,
     trainable_traces: int,
     solved_traces: int,
     positive_reward_traces: int,
-    min_solve_rate: float,
-    max_solve_rate: float,
+    min_pass_rate: float,
+    max_pass_rate: float,
     skip_solved_all_and_none: bool,
 ) -> bool:
-    """Whether a group's trainable traces satisfy skip-solved rules and ``[min_solve_rate, max_solve_rate]``."""
+    """Whether a group's trainable traces satisfy skip-solved rules and ``[min_pass_rate, max_pass_rate]``."""
     if trainable_traces <= 0:
         return False
     if skip_solved_all_and_none and (solved_traces == trainable_traces or positive_reward_traces == 0):
         return False
-    solve_rate = solved_traces / trainable_traces
-    return min_solve_rate <= solve_rate <= max_solve_rate
+    pass_rate = solved_traces / trainable_traces
+    return min_pass_rate <= pass_rate <= max_pass_rate
+
+
+def is_pass_rate_infeasible(
+    *,
+    trainable_traces: int,
+    solved_traces: int,
+    remaining_episodes: int,
+    min_pass_rate: float,
+    max_pass_rate: float,
+) -> bool:
+    """Whether remaining single-trace episodes can no longer bring the group's pass rate
+    into ``[min_pass_rate, max_pass_rate]``."""
+    if trainable_traces <= 0 or remaining_episodes <= 0:
+        return False
+    total = trainable_traces + remaining_episodes
+    max_possible = (solved_traces + remaining_episodes) / total
+    min_possible = solved_traces / total
+    return max_possible < min_pass_rate or min_possible > max_pass_rate
 
 
 class Algorithm:

@@ -87,32 +87,34 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
 
 class GroupEarlyStopConfig(BaseConfig):
     """Cancel a train group's remaining rollouts once enough of the group is done and its
-    solve rate falls inside the trainable range.
+    pass rate falls inside the source's ``[min_pass_rate, max_pass_rate]`` window.
 
     Once at least ``ceil(min_done_fraction * group_size)`` rollouts of a group have
-    finished, the dispatcher checks the solve rate (fraction of trainable traces with
-    ``reward >= 1.0``) on every completion. If the group is trainable and its solve rate
-    is in ``[min_solve_rate, max_solve_rate]``, the remaining rollouts in the group are
-    cancelled and the completed subset trains. Otherwise the group keeps waiting for more
-    rollouts until either it enters the range or all ``group_size`` rollouts finish.
-    Groups that still fall outside ``[min_solve_rate, max_solve_rate]`` at completion are
-    skipped for training.
+    finished, the dispatcher checks the pass rate (fraction of trainable traces with
+    ``reward >= 1.0``) every ``check_every`` completions. If the group is trainable and
+    its pass rate is in ``[min_pass_rate, max_pass_rate]``, the remaining rollouts in the
+    group are cancelled and the completed subset trains. Otherwise the group keeps waiting
+    until either it enters the window or all ``group_size`` rollouts finish.
+
+    When ``abort_infeasible`` is enabled, a group is also cancelled immediately (even before
+    ``min_done_fraction``) as soon as its remaining rollouts can no longer bring the pass
+    rate into ``[min_pass_rate, max_pass_rate]``.
     """
 
     min_done_fraction: float = Field(gt=0.0, lt=1.0)
     """Fraction of ``group_size`` that must complete before early stopping can trigger (0 < x < 1)."""
 
-    min_solve_rate: float = Field(0.0, ge=0.0, le=1.0)
-    """Inclusive lower bound of the trainable solve rate range."""
+    check_every: int = Field(1, ge=1)
+    """Check early-stop eligibility every N completions starting from ``ceil(min_done_fraction * group_size)``.
+    Larger values reduce optional-stopping bias by checking only at discrete checkpoints."""
 
-    max_solve_rate: float = Field(1.0, ge=0.0, le=1.0)
-    """Inclusive upper bound of the trainable solve rate range."""
+    abort_infeasible: bool = True
+    """Cancel remaining rollouts immediately when it is provably impossible for the group
+    to reach ``[min_pass_rate, max_pass_rate]`` (zero within-group bias on trained groups)."""
 
-    @model_validator(mode="after")
-    def validate_range(self):
-        if self.min_solve_rate > self.max_solve_rate:
-            raise ValueError("min_solve_rate must be less than or equal to max_solve_rate")
-        return self
+    max_solved_none_retries: int = Field(0, ge=0)
+    """When a group finishes solved-none (no positive reward), immediately sample another
+    fresh group for the same task up to this many extra times (finite tasksets only). 0 disables."""
 
 
 class TrainSourceConfig(EnvConfig):
@@ -129,6 +131,14 @@ class TrainSourceConfig(EnvConfig):
     train group's ``group_size`` for this env, so envs can use different sizes. A live
     change applies to groups drawn after it; open groups keep the size they started with."""
 
+    min_pass_rate: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
+    """Inclusive lower bound of the trainable pass-rate window (fraction of trainable traces
+    with ``reward >= 1.0``). Groups outside ``[min_pass_rate, max_pass_rate]`` are skipped for
+    training and used as the target range for ``early_stop``."""
+
+    max_pass_rate: Annotated[float, Live()] = Field(1.0, ge=0.0, le=1.0)
+    """Inclusive upper bound of the trainable pass-rate window (see ``min_pass_rate``)."""
+
     algo: AlgoConfig = GRPOAlgoConfig()
     """Training algorithm for this env: sampling plus the per-token training signal
     (credit assignment and loss routing, fused — its ``type`` names the algorithm).
@@ -142,7 +152,16 @@ class TrainSourceConfig(EnvConfig):
 
     early_stop: GroupEarlyStopConfig | None = None
     """Optional partial-group early stopping: cancel remaining rollouts once at least
-    ``min_done_fraction`` of the group finishes and falls inside ``[min_solve_rate, max_solve_rate]``."""
+    ``min_done_fraction`` of the group finishes and falls inside ``[min_pass_rate, max_pass_rate]``."""
+
+    @model_validator(mode="after")
+    def validate_pass_rate_window(self):
+        if self.min_pass_rate > self.max_pass_rate:
+            raise ValueError(
+                f"Train source '{self.resolved_name}' has min_pass_rate={self.min_pass_rate} "
+                f"> max_pass_rate={self.max_pass_rate}"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -252,11 +271,25 @@ class TrainConfig(SourceGroupConfig):
     """Rollouts generated per example that every training source inherits unless it
     sets its own. ``batch_size`` must be divisible by every source's group size."""
 
+    min_pass_rate: float = Field(0.0, ge=0.0, le=1.0)
+    """Inclusive lower bound of the pass-rate window that every training source inherits."""
+
+    max_pass_rate: float = Field(1.0, ge=0.0, le=1.0)
+    """Inclusive upper bound of the pass-rate window that every training source inherits."""
+
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
 
     early_stop: GroupEarlyStopConfig | None = None
     """Optional partial-group early stopping that every training source inherits unless it sets its own."""
+
+    @model_validator(mode="after")
+    def validate_pass_rate_window(self):
+        if self.min_pass_rate > self.max_pass_rate:
+            raise ValueError(
+                f"Train config has min_pass_rate={self.min_pass_rate} > max_pass_rate={self.max_pass_rate}"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):

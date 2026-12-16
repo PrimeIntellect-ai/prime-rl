@@ -51,7 +51,7 @@ from prime_rl import monitors
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import live
-from prime_rl.orchestrator.algo.base import in_solve_rate_range, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import in_pass_rate_window, is_pass_rate_infeasible, iter_trainable_traces
 from prime_rl.orchestrator.clients import InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
@@ -1030,12 +1030,16 @@ class Dispatcher:
         """Stamp one completed episode with its dispatch provenance and emit it."""
         _validate_episode_task(episode, meta.task)
         if meta.kind == "train" and group is not None:
+            ep_trainable = 0
             for _, trace in iter_trainable_traces([episode]):
+                ep_trainable += 1
                 group.trainable_traces += 1
                 if trace.reward >= 1.0:
                     group.solved_traces += 1
                 if trace.reward > 0.0:
                     group.positive_reward_traces += 1
+            if ep_trainable > group.max_traces_per_episode:
+                group.max_traces_per_episode = ep_trainable
         policy_version = self.complete_group_member(meta, group)
 
         episode.env.name = meta.env_name
@@ -1057,9 +1061,11 @@ class Dispatcher:
             await self._maybe_early_stop(meta.group_id)
 
     async def _maybe_early_stop(self, group_id: uuid.UUID) -> bool:
-        """Cancel a train group's remaining rollouts once at least
-        ``min_done_fraction`` of the group has finished and the completed
-        rollouts fall inside the configured trainable solve-rate range."""
+        """Cancel a train group's remaining rollouts when either:
+        1. ``abort_infeasible`` is enabled and remaining rollouts can no longer bring the
+           group's pass rate into ``[min_pass_rate, max_pass_rate]``, or
+        2. At least ``min_done_fraction`` of the group has finished (on a ``check_every``
+           checkpoint) and the completed rollouts fall inside the trainable pass-rate window."""
         if self.train_envs is None:
             return False
         group = self.groups.get(group_id)
@@ -1069,15 +1075,33 @@ class Dispatcher:
         early_stop = getattr(env.config, "early_stop", None)
         if early_stop is None:
             return False
-        min_done = math.ceil(early_stop.min_done_fraction * group.target_episodes)
-        if group.emitted < min_done or group.emitted >= group.target_episodes:
+        remaining = group.target_episodes - group.emitted
+        if remaining <= 0:
             return False
-        if not in_solve_rate_range(
+        min_pass_rate = getattr(env.config, "min_pass_rate", 0.0)
+        max_pass_rate = getattr(env.config, "max_pass_rate", 1.0)
+        if (
+            early_stop.abort_infeasible
+            and group.max_traces_per_episode <= 1
+            and is_pass_rate_infeasible(
+                trainable_traces=group.trainable_traces,
+                solved_traces=group.solved_traces,
+                remaining_episodes=remaining,
+                min_pass_rate=min_pass_rate,
+                max_pass_rate=max_pass_rate,
+            )
+        ):
+            await self.drop_group(group_id, reason="infeasible")
+            return True
+        min_done = math.ceil(early_stop.min_done_fraction * group.target_episodes)
+        if group.emitted < min_done or (group.emitted - min_done) % early_stop.check_every != 0:
+            return False
+        if not in_pass_rate_window(
             trainable_traces=group.trainable_traces,
             solved_traces=group.solved_traces,
             positive_reward_traces=group.positive_reward_traces,
-            min_solve_rate=early_stop.min_solve_rate,
-            max_solve_rate=early_stop.max_solve_rate,
+            min_pass_rate=min_pass_rate,
+            max_pass_rate=max_pass_rate,
             skip_solved_all_and_none=env.algorithm.skip_solved_all_and_none,
         ):
             return False
