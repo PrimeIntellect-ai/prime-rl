@@ -77,6 +77,7 @@ def _register_qwen4_parsers() -> None:
         ToolParserManager.register_module(["qwen4"], module=Qwen4EngineToolParser)
 
 
+# DELETE this function when upgrading to vLLM v0.36, which includes a native Qwen4 chat renderer.
 def _patch_qwen4_chat_template() -> None:
     from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
     from vllm.renderers import hf
