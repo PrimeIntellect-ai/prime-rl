@@ -37,7 +37,7 @@ executes them.
 from typing import Annotated, Any, ClassVar, Literal, TypeAlias
 
 import verifiers.v1 as vf
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig
@@ -166,14 +166,7 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Solved-all and solved-none groups are never trained on or charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
-
-    @field_validator("length_penalty", mode="before")
-    @classmethod
-    def default_length_penalty_type(cls, value: Any) -> Any:
-        if isinstance(value, dict):
-            return {"type": "linear", **value}
-        return value
+    """Linear cost + critical-path time penalty subtracted from each reward before the GRPO baseline: ``r - (lambda_cost * cost + lambda_time * time)``. ``cost`` sums all model token costs (uncached input, cached input, output) and per-tool costs across main agent and subagents; ``time`` computes critical-path latency over the causal execution DAG combining modeled model-call latency with actual or modeled tool latency. Solved-none groups and ``skip_stop_conditions`` are not charged. None disables it. Live-editable mid-run."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""

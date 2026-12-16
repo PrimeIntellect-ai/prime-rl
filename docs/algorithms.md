@@ -377,39 +377,41 @@ This is intentionally simple — it does the right thing for most envs. Write a 
 
 RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
 
-A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
+A **length penalty** (`length_penalty` on the `grpo`-family algorithms) subtracts an absolute linear cost and critical-path time penalty from each rollout's reward before the GRPO baseline:
+
+$$r' = r - (\lambda_{\text{cost}} \cdot C + \lambda_{\text{time}} \cdot T)$$
+
+optionally capped at `max_penalty` (unclipped by default). Neither term is normalized by the group mean/max or scaled by pass rate, avoiding late-stage cost collapse.
+
+- **Total cost ($C$):** additive across every committed model call (main agent, subagents, compaction) plus every tool call. Model calls use API-style pricing (`input_cost_per_million`, `cached_input_cost_per_million`, `output_cost_per_million`) with deterministic prefix-tree caching (uncached new input vs. cached prefix reads), plus optional `model_overrides` for heterogeneous subagent models. Tool calls use `tools.costs` (with harness-level `trace.info["tool_events"]` overrides or `tools.default_cost`).
+- **Critical-path time ($T$):** longest path over the rollout's causal execution DAG (`semantic_parents` when present, falling back to physical `MessageNode.parent` + wall-clock containment for unlinked branches), combining modeled model-call latency (`overhead_seconds`, `input_tokens_per_second`, `cached_input_tokens_per_second`, `output_tokens_per_second`) with hybrid tool latency: turns where every tool resolves to a modeled latency (via `tools.latencies`, harness-supplied `ToolEvent.latency_s`, or `tools.default_latency_seconds`) use modeled batch latency (`max` if `parallel = true`, `sum` if `false`); otherwise they use the checkpoint-freeze-adjusted wall-clock gap. Parallel tools and off-critical-path async subagents/background jobs do not double-count latency.
+
+A rollout whose stop condition is in `skip_stop_conditions` (default `["max_turn_tokens"]`) keeps its reward as is, and solved-none groups are not charged.
 
 ```toml
-[orchestrator.train.algo]
-type = "grpo"
-
 [orchestrator.train.algo.length_penalty]
-type = "linear"
-```
-
-The opt-in `linear-subagent` penalty uses the same coefficients and group normalization, summing output and newly introduced input tokens within each branch. It assumes branches do not share physical prefixes. Its `subagent_token_weight` defaults to `0`, excluding subagent input and output tokens; `1` counts them fully. An empty length-penalty block selects `linear`.
-
-```toml
-[orchestrator.train.algo.length_penalty]
-type = "linear-subagent"
-subagent_token_weight = 0.0
-num_turns_weight = 0.0
-```
-
-Subagent membership follows harness-declared `subagent_call`, `continuation`, `compaction_attempt`, and `compaction` edges, including nested subagents at the same weight. Return, cancel, message, and unknown edges do not propagate membership. Calls without subagent attribution count fully. Root coordination tokens still count. The multiplier does not change the turns term, training-token weights, or the length-weighted baseline's token counts; set `num_turns_weight = 0` to disable the turns term, as above.
-
-The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout in trained groups, solved or not, and does not scale with the group's pass rate; solved-none (no positive reward) and solved-all (every rollout has `reward >= 1`) groups are never trained on or charged. The penalty is linear, so a token budget would only rescale $\lambda$.
-
-A rollout whose stop condition is in `skip_stop_conditions` keeps its reward as is. List a framework limit or a `@vf.stop` name there, and give that stop a fixed reward in the env (`scoring.skip` or `@vf.stop(skip_scoring=...)`). The default is `["max_turn_tokens"]`: a rollout that hits the per-turn cap gets its fixed reward with no cost on top. Run-wide caps such as `max_turns` or the token budgets bound every rollout alike, so they keep the cost by default.
-
-```toml
-[orchestrator.train.source.algo.length_penalty]
-type = "cost"
-weight = 4e-6                # reward per cost token (lambda_e)
-num_output_tokens_weight = 1.0
-num_input_tokens_weight = 0.25
+lambda_cost = 0.5          # reward per unit cost (e.g. $1)
+lambda_time = 0.002        # reward per second of critical-path time
+max_penalty = null         # optional cap; null = pure linear
 skip_stop_conditions = ["max_turn_tokens"]
+
+[orchestrator.train.algo.length_penalty.model]
+input_cost_per_million = 1.0
+cached_input_cost_per_million = 0.1
+output_cost_per_million = 4.0
+overhead_seconds = 0.5
+input_tokens_per_second = 20000.0
+cached_input_tokens_per_second = 200000.0
+output_tokens_per_second = 100.0
+
+[orchestrator.train.algo.length_penalty.tools]
+parallel = true
+default_cost = 0.0
+costs = { web_search = 0.005 }
+latencies = { web_search = 1.5 }
 ```
+
+When active, `budget/cost` and `budget/time` distributions are logged alongside `shaped_reward`.
 
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 

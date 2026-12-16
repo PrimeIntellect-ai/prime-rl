@@ -2,62 +2,22 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import verifiers.v1 as vf
-from verifiers.v1.trace import min_new_input_tokens
-
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
-from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
-from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.budget import penalty_for_trace
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
+from prime_rl.orchestrator.credit import BUDGET_COST_KEY, BUDGET_TIME_KEY
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
-def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
-    """Output and new input tokens on trainable branches, counted once per call: those of
-    the main agent's calls, then those of sub-agent calls."""
-    subagents: set[int] = set()
-    successors: dict[int, list[int]] = {}
-    for node_id, node in enumerate(trace.nodes):
-        for link in node.semantic_parents:
-            if link.type == "subagent_call":
-                subagents.add(node_id)
-            # Return, cancel, and message edges cross agent boundaries.
-            if link.type in {"subagent_call", "continuation", "compaction_attempt", "compaction"}:
-                successors.setdefault(link.node, []).append(node_id)
-    pending = list(subagents)
-    while pending:
-        for child in successors.get(pending.pop(), []):
-            if child not in subagents:
-                subagents.add(child)
-                pending.append(child)
-
-    output = input = subagent_output = subagent_input = 0.0
-    seen: set[int] = set()
-    for branch in trace.branches:
-        if not branch.trainable:
-            continue
-        # Count increments before weighting: a discounted predecessor still
-        # contributes its full history to the next call's prompt.
-        for call, increment in min_new_input_tokens(branch.calls):
-            if id(call) in seen:
-                continue
-            seen.add(id(call))
-            if call.node in subagents:
-                subagent_output += call.usage.completion_tokens
-                subagent_input += increment
-            else:
-                output += call.usage.completion_tokens
-                input += increment
-    return output, input, subagent_output, subagent_input
-
-
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
-    policy per example; credit = reward minus the group mean (optionally
-    length-shaped); action tokens feed the ``rl`` loss."""
+    policy per example; credit = reward minus the group mean (optionally shaped
+    by a linear cost and critical-path time penalty); action tokens feed the
+    ``rl`` loss."""
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
@@ -69,59 +29,40 @@ class GRPOAlgorithm(Algorithm):
         self.length_penalty = config.length_penalty
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        import torch  # only the trainer-side extras ship torch; an eval process never scores a group
-
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        if not traces:
+            return
+
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
-            # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
-            shaped_rewards = rewards
-        elif isinstance(length_penalty, CostLengthPenaltyConfig):
-            # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
-            # Subagent tokens count like the main agent's.
-            lengths = [trace.length_tokens for trace in traces]
-            cost = torch.tensor(
-                [
-                    length_penalty.num_output_tokens_weight * (length.output + length.subagent_output)
-                    + length_penalty.num_input_tokens_weight * (length.input + length.subagent_input)
-                    for length in lengths
-                ],
-                dtype=torch.float64,
-            )
-            penalty = (length_penalty.weight * cost).clamp(0, 1)
-            exempt = torch.tensor(
-                [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
-            )
-            penalty = penalty.masked_fill(exempt, 0.0)
-            shaped_rewards = rewards - penalty.to(rewards.dtype)
+        if length_penalty is None or is_solved_none(traces):
+            # Solved-none groups are never trained on and are not charged a budget penalty.
+            shaped_rewards = [float(trace.reward) for trace in traces]
         else:
-            subagent_weight = (
-                length_penalty.subagent_token_weight
-                if isinstance(length_penalty, LinearSubagentLengthPenaltyConfig)
-                else 1.0
-            )
-            lengths = [trace.length_tokens for trace in traces]
-            output = torch.tensor(
-                [length.output + subagent_weight * length.subagent_output for length in lengths], dtype=rewards.dtype
-            )
-            input = torch.tensor(
-                [length.input + subagent_weight * length.subagent_input for length in lengths], dtype=rewards.dtype
-            )
-            turns = torch.tensor([trace.trainable_turns for trace in traces], dtype=rewards.dtype)
-            penalty_frac = (
-                length_penalty.num_output_tokens_weight * (output / output.max().clamp(min=1))
-                + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
-                + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
-            )
-            penalty = rewards.mean() * penalty_frac
-            shaped_rewards = rewards - penalty
-        baseline = shaped_rewards.mean()
+            shaped_rewards = []
+            for trace in traces:
+                penalty, budget = penalty_for_trace(
+                    trace.execution_graph,
+                    length_penalty,
+                    stop_condition=trace.stop_condition,
+                )
+                trace.info[BUDGET_COST_KEY] = float(budget.cost)
+                trace.info[BUDGET_TIME_KEY] = float(budget.time)
+                shaped_rewards.append(float(trace.reward) - penalty)
+
         if self.length_weighted_baseline:
-            lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
-            baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+            lengths = [trace.trainable_tokens for trace in traces]
+            total_len = sum(lengths)
+            baseline = (
+                sum(length * reward for length, reward in zip(lengths, shaped_rewards, strict=True)) / total_len
+                if total_len
+                else sum(shaped_rewards) / len(shaped_rewards)
+            )
+        else:
+            baseline = sum(shaped_rewards) / len(shaped_rewards)
+
+        for trace, shaped_reward in zip(traces, shaped_rewards, strict=True):
+            assign_reward_advantage(trace, shaped_reward, baseline)
+
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
