@@ -37,7 +37,9 @@ def setup_weight_sender(
 
         return NCCLWeightSender(output_dir, config, torch.cuda.current_device())
     elif config.type == "filesystem":
-        return FileSystemWeightSender(output_dir, config, lora_config)
+        # A merged adapter goes out inside the full weights
+        sends_adapter = lora_config is not None and not lora_config.merge_for_inference
+        return FileSystemWeightSender(output_dir, config, lora_config if sends_adapter else None)
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.modelexpress import ModelExpressWeightSender
 

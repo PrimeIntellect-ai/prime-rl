@@ -35,16 +35,17 @@ class Curriculum:
         from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler
 
         if config is None:
-            config = (
-                CurriculumConfig() if isinstance(tasks, Sequence) else CurriculumConfig(sampler=StandardSamplerConfig())
-            )
-        self.sampler_type = config.sampler.type
-        if isinstance(config.sampler, StandardSamplerConfig):
+            config = CurriculumConfig()
+        sampler_config = config.sampler
+        if sampler_config is None:
+            sampler_config = DifficultyPoolSamplerConfig() if isinstance(tasks, Sequence) else StandardSamplerConfig()
+        self.sampler_type = sampler_config.type
+        if isinstance(sampler_config, StandardSamplerConfig):
             self.sampler: TaskSampler = StandardSampler(tasks)
-        elif isinstance(config.sampler, DifficultyPoolSamplerConfig):
-            self.sampler = DifficultyPoolSampler(config.sampler, tasks)
+        elif isinstance(sampler_config, DifficultyPoolSamplerConfig):
+            self.sampler = DifficultyPoolSampler(sampler_config, tasks)
         else:
-            raise TypeError(f"Unsupported task sampler config: {type(config.sampler).__name__}")
+            raise TypeError(f"Unsupported task sampler config: {type(sampler_config).__name__}")
 
         self.gates: dict[str, AdmissionGate] = {}
         for name, gate_config in config.gates.items():

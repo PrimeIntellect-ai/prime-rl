@@ -4,11 +4,11 @@ import gc
 import io
 import json
 import math
-import pickle
 import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -22,7 +22,7 @@ import torch
 from obstore.exceptions import NotFoundError
 from obstore.store import ObjectStore, from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter, StorageReader
+from torch.distributed.checkpoint import FileSystemWriter, StorageReader
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
@@ -45,9 +45,11 @@ from prime_rl.configs.blocks.ckpt import ResumeConfig, ckpt_output_dir, is_remot
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.control.progress import Progress as LiveProgress
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import pull_model_files
 from prime_rl.trainer.data import load_dataloader_state, with_workers
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner, load_dcp_metadata
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -59,6 +61,7 @@ from prime_rl.trainer.models.fusions import (
 from prime_rl.trainer.models.layers.lora import LoRAGroupedExperts, LoRALinear, LoRAModule
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
+from prime_rl.trainer.sync_replies import SyncReplies
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
@@ -76,6 +79,7 @@ from prime_rl.utils.ckpt_store import (
     resolve_latest_step,
     trainer_metadata_key,
 )
+from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import (
     get_ckpt_dir,
@@ -661,22 +665,36 @@ def _read_remote_bytes(remote: ObjectStore, key: str) -> bytes | None:
         return None
 
 
-def _broadcast_from_master(fn: Callable[[], Any], *, error_context: str) -> Any:
-    """Run ``fn`` on rank 0, broadcast its result over ``get_dcp_group()``, and fail every rank if rank 0 raised."""
-    payload: list[Any] = [None, False]
+MAX_BROADCAST_FILE_BYTES = 2 * 1024**3
+
+
+def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str) -> bytes | None:
+    """Run ``fn`` on rank 0, broadcast the bytes or None it returns over ``get_dcp_group()``, and fail every rank if
+    rank 0 raised."""
+    group = get_dcp_group()
+    data: bytes | None = None
     master_error: BaseException | None = None
+    status: dict[str, Any] = {"error": None, "size": None}
     if get_world().is_master:
         try:
-            payload[0] = fn()
+            data = fn()
+            status["size"] = None if data is None else len(data)
         except BaseException as err:
             master_error = err
-            payload[1] = True
-    torch.distributed.broadcast_object_list(payload, src=0, group=get_dcp_group())
-    if payload[1]:
-        if master_error is not None:
-            raise master_error
-        raise RuntimeError(f"Rank 0 failed while {error_context}; see rank 0 logs")
-    return payload[0]
+            status["error"] = f"{type(err).__name__}: {err}"
+    status = json.loads(broadcast_bytes(json.dumps(status).encode(), group=group))
+    if master_error is not None:
+        raise master_error
+    if status["error"] is not None:
+        raise RuntimeError(f"Rank 0 failed while {error_context}: {status['error']}")
+    if status["size"] is None:
+        return None
+    if status["size"] > MAX_BROADCAST_FILE_BYTES:
+        raise ValueError(
+            f"Rank 0 read {status['size']} bytes while {error_context}, more than the {MAX_BROADCAST_FILE_BYTES} "
+            "bytes a broadcast takes"
+        )
+    return broadcast_bytes(data, group=group, max_bytes=MAX_BROADCAST_FILE_BYTES)
 
 
 class CheckpointManager:
@@ -730,7 +748,10 @@ class CheckpointManager:
         self.remote_steps: list[int] = []
         self.stale_remote_steps: set[int] = set()
         self.stale_orchestrator_versions: dict[int, str] = {}
+        self.live_progress = LiveProgress()
         self.sync: subprocess.Popen | None = None
+        self.replies: SyncReplies | None = None
+        self._reply_thread: threading.Thread | None = None
         self._remote_source: _RemoteCheckpointSource | None = None
         self._local_step_ready: dict[int, bool] = {}
         if config.remote is not None:
@@ -789,6 +810,8 @@ class CheckpointManager:
         self._send("exit")
         self.sync.stdin.close()
         exit_code = self.sync.wait()
+        if self._reply_thread is not None:
+            self._reply_thread.join()
         self.sync = None
         if exit_code != 0:
             raise RuntimeError(f"The checkpoint sync process exited with code {exit_code}, see its error above")
@@ -1092,20 +1115,20 @@ class CheckpointManager:
         self.logger.info(f"Streaming training checkpoint from {remote_source.label}")
         start_time = time.perf_counter()
 
-        def read_headers() -> tuple[bytes | None, bytes]:
-            config_bytes = _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/config.json")
-            metadata_bytes = _read_remote_bytes(remote_source.remote, trainer_metadata_key(remote_source.step))
-            if metadata_bytes is None:
-                raise FileNotFoundError(f"Committed trainer checkpoint not found at {remote_source.label}")
-            return config_bytes, metadata_bytes
-
-        config_bytes, metadata_bytes = _broadcast_from_master(
-            read_headers, error_context=f"reading remote checkpoint metadata from {remote_source.label}"
+        config_bytes = _broadcast_from_master(
+            lambda: _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/config.json"),
+            error_context=f"reading remote checkpoint config from {remote_source.label}",
         )
+        metadata_bytes = _broadcast_from_master(
+            lambda: _read_remote_bytes(remote_source.remote, trainer_metadata_key(remote_source.step)),
+            error_context=f"reading remote checkpoint metadata from {remote_source.label}",
+        )
+        if metadata_bytes is None:
+            raise FileNotFoundError(f"Committed trainer checkpoint not found at {remote_source.label}")
         saved_config = json.loads(config_bytes.decode()) if config_bytes is not None else None
         check_model_config_dict(self.model_files.config, saved_config, remote_source.label)
 
-        metadata = pickle.loads(metadata_bytes)
+        metadata = load_dcp_metadata(metadata_bytes)
         reader = self._streaming_reader(remote_source, metadata)
         _load_app_state(
             None,
@@ -1130,7 +1153,7 @@ class CheckpointManager:
             prefix=f"step_{remote_source.step}/trainer",
             metadata=metadata,
             step=remote_source.step,
-            progress_dir=self.ckpt_dir,
+            on_progress=self.live_progress.report_transfer,
             world_size=self.world.world_size,
             local_world_size=self.world.local_world_size,
             is_master=self.world.is_master,
@@ -1152,7 +1175,7 @@ class CheckpointManager:
             )
             if metadata_bytes is None:
                 raise FileNotFoundError(f"No committed trainer checkpoint at {step_url}")
-            metadata = pickle.loads(metadata_bytes)
+            metadata = load_dcp_metadata(metadata_bytes)
             reader = self._streaming_reader(remote_source, metadata)
             _load_app_state(
                 None, model, optimizers, progress=None, model_only=True, storage_reader=reader, metadata=metadata
@@ -1345,6 +1368,9 @@ class CheckpointManager:
         self.ckpt_steps = [step for step in self.ckpt_steps if step in steps_to_keep]
         self.remote_steps = [step for step in self.remote_steps if step in remote_steps_to_keep]
 
+    def released_uploads(self) -> set[int]:
+        return self.replies.released() if self.replies is not None else set()
+
     def _check_sync(self) -> None:
         if (exit_code := self.sync.poll()) is not None:
             raise RuntimeError(f"The checkpoint sync process exited with code {exit_code}, see its error above")
@@ -1353,7 +1379,8 @@ class CheckpointManager:
         """Block on the local sync process's answer. Only the local rank 0 owns one."""
         if self.sync is None:
             return
-        answer = self.sync.stdout.readline().strip()
+        assert self.replies is not None
+        answer = self.replies.answers.get()
         if answer != expected:
             self._check_sync()
             raise RuntimeError(f"The checkpoint sync process answered {answer!r} instead of {expected!r}")
@@ -1376,8 +1403,20 @@ class CheckpointManager:
             f"--node-rank={self.world.rank // self.world.local_world_size}",
             f"--num-nodes={self.world.num_nodes}",
             f"--ranks-per-node={self.world.local_world_size}",
+            "--report-progress",
         ]
-        return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        store = torch.distributed.distributed_c10d._get_default_store() if self.world.num_nodes > 1 else None
+        self.replies = SyncReplies(self.world.rank // self.world.local_world_size, self.world.num_nodes, store)
+        sync = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert sync.stdout is not None
+        self._reply_thread = threading.Thread(
+            target=self.replies.consume,
+            args=(sync.stdout, self.live_progress.report_transfer),
+            daemon=True,
+            name="ckpt-replies",
+        )
+        self._reply_thread.start()
+        return sync
 
 
 def prepare_resumed_model_files(
@@ -1550,13 +1589,14 @@ def _load_app_state(
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
 ) -> None:
+    if storage_reader is None:
+        storage_reader = SafeFileSystemReader(path)
     if model_only:
         saved_keys = None
     elif metadata is not None:
         saved_keys = set(metadata.state_dict_metadata)
     else:
-        reader = storage_reader if storage_reader is not None else FileSystemReader(path)
-        saved_keys = set(reader.read_metadata().state_dict_metadata)
+        saved_keys = set(storage_reader.read_metadata().state_dict_metadata)
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
     app_state = AppState(
@@ -1567,10 +1607,12 @@ def _load_app_state(
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
     )
-    if storage_reader is not None:
-        dcp_load(state_dict={"app": app_state}, storage_reader=storage_reader, process_group=get_dcp_group())
-    else:
-        dcp_load(state_dict={"app": app_state}, checkpoint_id=path, process_group=get_dcp_group())
+    dcp_load(
+        state_dict={"app": app_state},
+        storage_reader=storage_reader,
+        planner=SafeLoadPlanner(),
+        process_group=get_dcp_group(),
+    )
     # DCP materializes the optimizer state with a zero-grad step, which allocates a full set of
     # gradients. Left in the allocator cache, those blocks fragment the pool and the first step
     # reserves on top of them instead of reusing them.

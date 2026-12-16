@@ -1,0 +1,24 @@
+# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. ScaleSWE RL (5
+# steps): steady steps of 4-7.5 min, trainer waiting 73-87% of each step (more inference replicas
+# would help), mismatch KL 0.0055-0.0063, 93.5 GiB peak allocated. Math RL (5 steps): mismatch KL
+# 0.0076-0.0092, 93.5 GiB peak allocated. Trainer fit on fake 256k samples: 1 node, ep 8, cp 8:
+# 18.1k tok/s (2,262 per GPU), 93.4 GiB peak allocated.
+#
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 1
+num_infer_replicas = 1
+
+[trainer.model]
+cp = 8
+ep = 8
+
+# One DEP8 replica per node: attention data parallel, experts sharded 8 ways.
+[inference.vllm]
+tensor_parallel_size = 1
+data_parallel_size = 8
+prefill_schedule_interval = 2
+compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }

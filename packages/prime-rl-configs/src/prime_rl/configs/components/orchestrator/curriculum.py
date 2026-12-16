@@ -88,8 +88,10 @@ AdmissionGateConfig: TypeAlias = AdvRangeGateConfig
 class CurriculumConfig(BaseConfig):
     """Task sampler and admission gates of a training source."""
 
-    sampler: TaskSamplerConfig = Field(default_factory=DifficultyPoolSamplerConfig)
-    """Task selection policy. Uses difficulty pools with easy tasks excluded from resampling."""
+    sampler: TaskSamplerConfig | None = None
+    """Task selection policy. None uses the default difficulty-pool sampler on finite RL sources
+    (excluding ``debug``), and the standard sampler on streaming tasksets, ``debug``, and
+    distillation algorithms (``opd``, ``opsd``, ``sft``)."""
 
     gates: dict[str, AdmissionGateConfig] = Field(default_factory=dict)
     """Named admission policies. Every gate observes every finalized group,
