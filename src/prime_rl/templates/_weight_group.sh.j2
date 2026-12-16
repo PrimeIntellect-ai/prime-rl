@@ -1,0 +1,24 @@
+# Engines that pull their weights from ModelExpress switch per DP group: the ranks of an expert-parallel group (in a
+# P/D role or not) share every forward pass, so the group's first rank moves all of them through their admin routes. Groups
+# switch independently. A rank that is its own group pulls for itself. WEIGHT_PULL_ARGS holds the engine arguments of a
+# rank that pulls, empty when the engines do not pull.
+# group_admin_urls <first node> <nodes> <port> <ranks per node>: the admin URL of every DP rank on those nodes
+group_admin_urls() {
+    local first="$1" nodes="$2" port="$3" ranks="$4" n k
+    local -a hosts urls=()
+    read -ra hosts <<< "$HOSTNAMES_STR"
+    for ((n=first; n<first+nodes; n++)); do
+        for ((k=0; k<ranks; k++)); do urls+=("http://${hosts[$n]}:$((port + k))/v1"); done
+    done
+    echo "${urls[*]}"
+}
+# weight_group_args <rank in its DP group> [<admin URLs of the group's ranks>]: the first rank of a DP group of
+# several ranks gets their admin URLs, and with pull the args to pull for them
+weight_group_args() {
+    local rank="$1"; shift
+    [ "$rank" -eq 0 ] || return 0
+    local args="${WEIGHT_PULL_ARGS:-}"
+    # The URL list goes last: it takes every argument up to the next option
+    if [ "$#" -gt 1 ]; then args="$args --weight-broadcast.group $*"; fi
+    echo "$args"
+}
