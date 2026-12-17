@@ -2,11 +2,12 @@ import torch
 from torch import nn
 
 from prime_rl.trainer.models.layers.norms import ZeroCenteredRMSNorm
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import apply_rotary_embedding
 from prime_rl.utils.cp import CPContext, gather_for_cp
 
 
-class SparseAttentionIndexer(nn.Module):
+class SparseAttentionIndexer(SparseIndexer):
     def __init__(
         self,
         *,

@@ -4,14 +4,12 @@ import random
 import time
 
 import pytest
-import torch
 
 from prime_rl.inference.vllm import fast_prefix_lookup as fpl
 
 bp = pytest.importorskip("vllm.v1.core.block_pool")
 stm = pytest.importorskip("vllm.v1.core.single_type_kv_cache_manager")
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id  # noqa: E402
-from vllm.v1.kv_cache_interface import FullAttentionSpec  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -22,14 +20,15 @@ def patched():
     fpl.monkey_patch_fast_prefix_lookup()
     assert getattr(bp.BlockPool.get_cached_block, "_prime_fast", False)
     assert getattr(stm.FullAttentionManager.find_longest_cache_hit, "_prime_fast", False)
+    assert getattr(stm.SlidingWindowManager.find_longest_cache_hit, "_prime_fast", False)
     yield
     bp.BlockPool.get_cached_block = orig_get
     stm.FullAttentionManager.find_longest_cache_hit = orig_find
     stm.SlidingWindowManager.find_longest_cache_hit = orig_swa
 
 
-def _spec(block_size):
-    return FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+def _full(block_size):
+    return dict(block_size=block_size, manager_config=stm.FullAttentionManager.config())
 
 
 def _pool(rng, hashes, group_ids, hash_block_size, block_size, hole_p, num_blocks=40000):
@@ -72,25 +71,31 @@ def test_same_result_as_vllm(hash_block_size, block_size, alignment, group_ids):
         hashes = [rng.randbytes(32) for _ in range(n)]
         pool = _pool(rng, hashes, group_ids, hash_block_size, block_size, hole_p=rng.choice([0.0, 0.001, 0.05]))
         for max_length in {n * hash_block_size, max(0, n * hash_block_size - 1), rng.randint(0, n * hash_block_size)}:
-            for eagle in (False, True):
-                args = (hashes, max_length, group_ids, pool, _spec(block_size), eagle, alignment)
-                fpl.ACTIVE = True
-                fast = find_fast(*args)
-                ref = orig(stm.FullAttentionManager, *args)
-                assert _ids(fast) == _ids(ref), (trial, n, max_length, eagle)
-                # identical block objects, not just ids
-                assert all(a is b for fg, rg in zip(fast[0], ref[0]) for a, b in zip(fg, rg))
-                for h in rng.sample(hashes, min(len(hashes), 20)):
-                    a = pool.get_cached_block(h, group_ids)
-                    b = bp.BlockPool.get_cached_block.__wrapped__(pool, h, group_ids)
-                    assert (a is None and b is None) or [x.block_id for x in a] == [x.block_id for x in b]
+            kwargs = dict(
+                block_hashes=hashes,
+                max_length=max_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=pool,
+                alignment_tokens=alignment,
+                **_full(block_size),
+            )
+            fpl.ACTIVE = True
+            fast = find_fast(**kwargs)
+            ref = orig(stm.FullAttentionManager, **kwargs)
+            assert _ids(fast) == _ids(ref), (trial, n, max_length)
+            # identical block objects, not just ids
+            assert all(a is b for fg, rg in zip(fast[0], ref[0]) for a, b in zip(fg, rg))
+            for h in rng.sample(hashes, min(len(hashes), 20)):
+                a = pool.get_cached_block(h, group_ids)
+                b = bp.BlockPool.get_cached_block.__wrapped__(pool, h, group_ids)
+                assert (a is None and b is None) or [x.block_id for x in a] == [x.block_id for x in b]
 
 
 def test_inactive_and_verify_use_original():
     rng = random.Random(7)
     hashes = [rng.randbytes(32) for _ in range(500)]
     pool = _pool(rng, hashes, [0], 4, 64, 0.0)
-    args = (hashes, 2000, [0], pool, _spec(64), False, 4)
+    args = (hashes, 2000, [0], pool, 64, stm.FullAttentionManager.config(), 4)
     ref = _ids(stm.FullAttentionManager.find_longest_cache_hit.__wrapped__(stm.FullAttentionManager, *args))
     try:
         fpl.ACTIVE = False
@@ -109,7 +114,7 @@ def test_faster_on_long_prompt():
     pool = bp.BlockPool(30000, True, 4)
     for i, h in enumerate(hashes):
         pool.cached_block_hash_to_block.insert(make_block_hash_with_group_id(h, 0), pool.blocks[i])
-    args = (hashes, 19400 * 4, [0], pool, _spec(4), False, 4)
+    args = (hashes, 19400 * 4, [0], pool, 4, stm.FullAttentionManager.config(), 4)
     orig = stm.FullAttentionManager.find_longest_cache_hit.__wrapped__
 
     def best(f):
@@ -126,12 +131,8 @@ def test_faster_on_long_prompt():
     assert t_fast < t_ref
 
 
-def _swa_spec(block_size, window):
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
-
-    return SlidingWindowSpec(
-        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=window
-    )
+def _swa(window):
+    return stm.SlidingWindowManager.config(sliding_window=window)
 
 
 def _swa_pool(rng, keys, group_ids, hash_block_size, num_blocks=60000):
@@ -173,12 +174,11 @@ def test_sliding_window_same_result_as_vllm(hash_block_size, block_size, alignme
         pool = _swa_pool(rng, list(view), group_ids, hash_block_size)
         top = n * hash_block_size
         for max_length in {top, max(0, top - 5), rng.randint(0, top), (rng.randint(0, top) // 256) * 256}:
-            for eagle in (False, True):
-                args = (hashes, max_length, group_ids, pool, _swa_spec(block_size, window), eagle, alignment)
-                fast = find_fast(*args)
-                ref = orig(swa, *args)
-                assert _ids(fast) == _ids(ref), (trial, n, max_length, eagle)
-                assert all(a is b for fg, rg in zip(fast[0], ref[0]) for a, b in zip(fg, rg))
+            args = (hashes, max_length, group_ids, pool, block_size, _swa(window), alignment)
+            fast = find_fast(*args)
+            ref = orig(swa, *args)
+            assert _ids(fast) == _ids(ref), (trial, n, max_length)
+            assert all(a is b for fg, rg in zip(fast[0], ref[0]) for a, b in zip(fg, rg))
 
 
 def test_sliding_window_faster_on_uncached_tail():
@@ -187,7 +187,7 @@ def test_sliding_window_faster_on_uncached_tail():
     pool = bp.BlockPool(30000, True, 4)
     for i, h in enumerate(hashes[:4000]):  # cached prefix, uncached 15.4k-block tail
         pool.cached_block_hash_to_block.insert(make_block_hash_with_group_id(h, 0), pool.blocks[i + 1])
-    args = (hashes, 19400 * 4, [0], pool, _swa_spec(4, 128), False, 4)
+    args = (hashes, 19400 * 4, [0], pool, 4, _swa(128), 4)
     swa = stm.SlidingWindowManager
     orig = swa.find_longest_cache_hit.__wrapped__
 

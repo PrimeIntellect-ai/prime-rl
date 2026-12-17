@@ -52,7 +52,8 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.transports import payload
-from prime_rl.transports.payload import PayloadHook, delete_payloads, wait_for_deletes
+from prime_rl.transports.payload import delete_payloads, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils import pathing
 from prime_rl.utils.pathing import kept_ckpt_steps
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
@@ -343,6 +344,7 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
+    d._live_write = None
     d.out_q = asyncio.Queue()
     return d
 
