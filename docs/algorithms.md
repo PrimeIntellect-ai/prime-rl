@@ -27,6 +27,7 @@ This page covers the math and the configurable algorithmic components: the algor
   - [Best-Effort Interleaving](#best-effort-interleaving)
   - [Renderers](#renderers)
   - [Discontinuous Trajectories](#discontinuous-trajectories)
+- [Rollout Prefix Replay](#rollout-prefix-replay)
 
 ## The Algorithm Abstraction
 
@@ -671,3 +672,56 @@ For the full design rationale (failure modes ruled out, empirical token-identity
 ### Discontinuous Trajectories
 
 Some envs are discontinuous by design — e.g. a main agent delegating to a sub-agent and getting back only a summarized result, not the sub-agent's whole conversation. Best-effort interleaving handles this naturally: each agent's contiguous turns merge, the handoff starts a new sample. The trainer never sees fabricated extension where there is none.
+
+## Rollout Prefix Replay
+
+Rollout prefix replay starts a configured fraction of new task groups from a prefix (and optional sandbox checkpoint) emitted by a recent rollout, rather than from scratch. Pre-fork tokens are conditioned on with `loss_mask = 0` and stripped of `weight_versions`, so only the post-fork continuation contributes to loss and staleness.
+
+### Configuration
+
+`prefix_replay` is a `Live()` field on both `[orchestrator.train]` (default inherited by all sources) and `[[orchestrator.train.source]]` (per-env override). Set a single float to match any tag, or a `{tag = ratio}` table whose values sum to `<= 1.0` (`0.0` / `{}` disables):
+
+```toml
+# Catch-all ratio (any tag):
+# [orchestrator.train]
+# prefix_replay = 0.25
+
+# Or per-tag ratios directly under [orchestrator.train.prefix_replay]:
+[orchestrator.train.prefix_replay]
+post_compaction = 0.20
+end_of_rollout = 0.10
+
+[[orchestrator.train.source]]
+name = "scaleswe"
+ratio = 0.6
+env.taskset.id = "scaleswe"
+env.agent.harness.id = "bash"
+
+[[orchestrator.train.source]]
+name = "terminal"
+ratio = 0.3
+env.taskset.id = "terminal-bench"
+env.agent.harness.id = "bash"
+prefix_replay = { post_compaction = 0.15 }  # per-env override
+
+[[orchestrator.train.source]]
+name = "math"
+ratio = 0.1
+env.taskset.id = "math"
+prefix_replay = 0.0  # disabled
+```
+
+### Selection & Lifecycle
+
+- **Per-env draw**: `TrainSource` picks the env using configured env `ratio`s first, then draws once from that env's tag probabilities (remainder draws a fresh task), so one env's forks never starve another.
+- **Immediate latest pool**: candidates are forkable as soon as a group finishes; idle leftovers older than one completed step are evicted on step advance.
+- **Variance-weighted, non-recursive**: `MAX_FORK_DEPTH = 1`; uniform positive groups are skipped; mixed groups are sampled without replacement weighted by empirical within-group reward variance (equals $r(1-r)$ for binary rewards); non-positive zero-variance groups serve as uniform backfill. Within a selected group, one rollout is picked uniformly (including passing rollouts, avoiding sycophantic flipping on reflection prompts).
+- **Curriculum & snapshot GC**: forked groups skip difficulty-pool sampler updates (`observe_sampler=False`). Emitted sandbox snapshots register in `SnapshotLedger.orphan`, stay pinned via `held_ids` while live, and are swept outside `sink_lock`.
+
+### Emitting & Consuming Fork Points
+
+Tags are arbitrary env-defined strings. Append plain JSON dicts to `trace.info["prime_rl.fork_points"]` (no `prime_rl` import required) or use `prime_rl.env.fork.emit_fork_point`:
+
+- **Stateful sandbox (`verifiers.v1.restore`, e.g. `post_compaction`)**: attach `{"tag": "post_compaction", "restore": restore_point, "prefix_nodes": ckpt.node}`. `EnvWorker` spills `"restore"` to `<output_dir>/prefix_replay/<id>.restore`, preserves all snapshots for `SnapshotLedger` GC, restores `RunSlot(task, restore=...)` with fresh episode/trace IDs per sibling, and masks pre-fork nodes automatically.
+- **Message-only / end-of-rollout reflection**: attach `{"tag": "end_of_rollout", "messages": [*history, {"role": "user", "content": "..."}], "prefix_nodes": n}`. Inside the forked rollout, read `current_fork_point().messages`, seed the conversation, and call `acknowledge_fork_point()` (or set `trace.info["prime_rl.fork_applied"] = True`). For sandboxed harnesses resuming after finish with a new user message, `verifiers` needs to pair the restored checkpoint with `Rollout.step(messages=[...])` (`Harness.resume`).
+- **Conditional verifier**: `current_fork_point()` (including `.tag` and `.metadata`) stays bound through `run_slot()`, so an env can switch or augment its scorer on forked rollouts (e.g. grading a self-verification turn). Since GRPO advantages are computed within each forked group, all $G$ siblings share the new verifier cleanly.
