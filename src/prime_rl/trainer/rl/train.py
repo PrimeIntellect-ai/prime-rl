@@ -95,7 +95,7 @@ from prime_rl.trainer.utils import (
     setup_torch_distributed,
 )
 from prime_rl.trainer.world import get_world
-from prime_rl.trainer.lora import CheckpointAdapter, get_lora_state
+from prime_rl.trainer.lora import get_lora_state, setup_checkpoint_adapter
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl import monitors
 from prime_rl.utils.config import cli
@@ -230,7 +230,7 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    adapter = CheckpointAdapter(config.model.lora, source_model_name) if config.model.lora is not None else None
+    adapter = setup_checkpoint_adapter(config.model.lora, config.ckpt, source_model_name)
     ckpt_manager = setup_ckpt_manager(
         config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
     )
@@ -264,7 +264,9 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
     from_checkpoint = init_ckpt is not None
-    loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
+    # A LoRA run loads its base from model.name when it can, so it resumes from adapter-only checkpoints too
+    base_from_model_name = adapter is not None and adapter.base_loads_from_model_name
+    loading_from_ckpt_later = (checkpoint_step is not None and not base_from_model_name) or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
@@ -341,6 +343,8 @@ def train(config: TrainerConfig):
             f"Resuming from step {checkpoint_step} "
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
+    elif config.model.lora is not None and config.model.lora.init_from is not None:
+        ckpt_manager.init_adapter(config.model.lora.init_from, model, [optimizer])
     elif from_checkpoint:
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:

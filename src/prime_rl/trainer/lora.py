@@ -1,10 +1,14 @@
+import functools
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List
+from typing import Any, Callable, List
 
 import torch
 import torch.nn as nn
@@ -13,6 +17,7 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 from torch.distributed.tensor import DTensor
 from transformers.utils import ADAPTER_SAFE_WEIGHTS_NAME
 
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointSection
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.models.layers.lora import (
     LoRAGptOssGroupedExperts,
@@ -23,7 +28,8 @@ from prime_rl.trainer.models.layers.lora import (
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.weights import resolve_fqn, save_state_dict
+from prime_rl.utils.pathing import has_step_dir_name
+from prime_rl.utils.weights import resolve_fqn, safetensors_paths, save_state_dict
 
 
 class LoRAState:
@@ -271,23 +277,75 @@ def write_peft_adapter(
     save_lora_config(model, directory, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
 
 
-@dataclass
+@dataclass(frozen=True)
 class CheckpointAdapter:
-    """What a LoRA run's checkpoint steps record in ``adapter/``: the LoRA settings and the base model's name."""
+    """A LoRA run's checkpoint settings: what its steps record in ``adapter/``, and whether they hold the base."""
 
     lora: LoRAConfig
     base_model: str
+    """The configured ``model.name``."""
+    adapter_only: bool
+    """Leave the frozen base out of the trainer checkpoint."""
+
+    @property
+    def base_loads_from_model_name(self) -> bool:
+        """Whether the base loads from ``model.name`` itself: a Hub model or a model directory. A run that started from
+        another run's checkpoint step has no other copy of the base than its trainer checkpoints."""
+        return not has_step_dir_name(self.base_model)
 
 
-def base_model_revision(name: str) -> str | None:
-    """The Hub commit of the cached snapshot ``name`` loads from, or None for a local path or a model the cache does
-    not hold (a resume does not download the base)."""
-    if Path(name).exists():
+def setup_checkpoint_adapter(
+    lora: LoRAConfig | None, ckpt: TrainerCheckpointSection | None, base_model: str
+) -> CheckpointAdapter | None:
+    """The checkpoint settings of a LoRA run on ``base_model`` (the configured ``model.name``), None for other runs."""
+    adapter_only = ckpt is not None and ckpt.adapter_only
+    if lora is None:
+        if adapter_only:
+            raise ValueError("ckpt.adapter_only needs model.lora: only a LoRA run has a frozen base to leave out")
         return None
+    adapter = CheckpointAdapter(lora, base_model, adapter_only)
+    if not adapter.base_loads_from_model_name:
+        for name, value in (("ckpt.adapter_only", adapter_only), ("model.lora.init_from", lora.init_from)):
+            if value:
+                raise ValueError(
+                    f"{name} needs a base that loads from model.name, but {base_model} is a checkpoint step, whose "
+                    "base only its trainer checkpoint holds"
+                )
+    return adapter
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _hub_revision(name: str) -> str | None:
+    """The commit of the cached snapshot of Hub model ``name``, or None when the cache does not hold it."""
     try:
         return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True)).name
     except LocalEntryNotFoundError:
         return None
+
+
+@functools.cache
+def base_model_identity(name: str) -> dict[str, Any]:
+    """How a manifest identifies a base model: a model directory by the SHA-256 of each safetensors file, a Hub model
+    by the commit of its cached snapshot. Cached, since hashing reads the whole base."""
+    if Path(name).exists():
+        files = {path.name: _sha256(path) for path in safetensors_paths(Path(name))}
+        return {"name": name, "revision": None, "files": files}
+    return {"name": name, "revision": _hub_revision(name), "files": None}
+
+
+@functools.cache
+def prime_rl_commit() -> str | None:
+    """The git commit of the prime-rl checkout this module runs from, or None when it runs from an installed package
+    (images copy the source without ``.git``)."""
+    repo = Path(__file__).resolve().parents[3]
+    if not (repo / ".git").exists() or shutil.which("git") is None:
+        return None
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def adapter_layout(model: nn.Module) -> str:
@@ -297,35 +355,65 @@ def adapter_layout(model: nn.Module) -> str:
     return "prime-moe-experts" if any(isinstance(module, experts) for module in model.modules()) else "peft"
 
 
-def _sha256(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
 def write_checkpoint_adapter(
-    directory: Path,
-    model: nn.Module,
-    state_dict: dict[str, torch.Tensor],
-    adapter: CheckpointAdapter,
-    step: int,
-    *,
-    adapter_only: bool,
+    directory: Path, model: nn.Module, state_dict: dict[str, torch.Tensor], adapter: CheckpointAdapter, step: int
 ) -> None:
     """Write a checkpoint step's ``adapter/``: the PEFT adapter, then ``manifest.json``, which describes it and the
     base model it applies to."""
-    dtypes = sorted({str(tensor.dtype).removeprefix("torch.") for tensor in state_dict.values()})
+    dtypes = {tensor.dtype for tensor in state_dict.values()}
+    if len(dtypes) != 1:
+        raise ValueError(f"Adapter tensors have mixed dtypes {sorted(map(str, dtypes))}")
     write_peft_adapter(model, state_dict, directory, adapter.lora)
     manifest = {
         "format_version": ADAPTER_FORMAT_VERSION,
-        "adapter_only": adapter_only,
-        "base_model": {"name": adapter.base_model, "revision": base_model_revision(adapter.base_model)},
+        "adapter_only": adapter.adapter_only,
+        "base_model": base_model_identity(adapter.base_model),
         "rank": adapter.lora.rank,
         "alpha": adapter.lora.alpha,
         "target_modules": lora_target_modules(model),
-        "dtype": dtypes[0] if len(dtypes) == 1 else dtypes,
+        "dtype": str(dtypes.pop()).removeprefix("torch."),
         "adapter_sha256": _sha256(directory / ADAPTER_SAFE_WEIGHTS_NAME),
         "layout": adapter_layout(model),
         "prime_rl_version": importlib.metadata.version("prime-rl"),
+        "prime_rl_commit": prime_rl_commit(),
+        "run_id": os.environ.get("PRL_RUN_ID"),
         "step": step,
     }
     (directory / ADAPTER_MANIFEST).write_text(json.dumps(manifest, indent=2))
+
+
+def check_adapter_base(manifest: dict[str, Any], base_model: str, source: str) -> None:
+    """Raise unless ``base_model`` is the base the adapter of the manifest from ``source`` was trained on."""
+    saved = manifest["base_model"]
+    current = base_model_identity(base_model)
+    if saved["files"] is not None:
+        if current["files"] != saved["files"]:
+            raise ValueError(
+                f"{source} was trained on the base at {saved['name']}, and the weight files of model.name "
+                f"({base_model}) differ from it"
+            )
+    elif saved["revision"] is not None:
+        if current["revision"] != saved["revision"]:
+            raise ValueError(
+                f"{source} was trained on {saved['name']} at commit {saved['revision']}, but model.name is "
+                f"{base_model} at {current['revision'] or 'no cached commit'}"
+            )
+    elif saved["name"] != base_model:
+        raise ValueError(f"{source} was trained on {saved['name']}, but model.name is {base_model}")
+
+
+def check_adapter_init(manifest: dict[str, Any], model: nn.Module, adapter: CheckpointAdapter, source: str) -> None:
+    """Raise unless the adapter of the manifest from ``source`` can start this run's adapter: the same base, rank,
+    alpha, adapted modules and layout."""
+    check_adapter_base(manifest, adapter.base_model, source)
+    expected = {
+        "rank": adapter.lora.rank,
+        "alpha": adapter.lora.alpha,
+        "target_modules": lora_target_modules(model),
+        "layout": adapter_layout(model),
+    }
+    changed = [
+        f"{key} {manifest[key]!r} there, {value!r} here" for key, value in expected.items() if manifest[key] != value
+    ]
+    if changed:
+        raise ValueError(f"The adapter of {source} does not match model.lora: {'; '.join(changed)}")

@@ -513,7 +513,15 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
 
-A LoRA run's checkpoint step also holds the adapter in `step_<N>/adapter/`: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as in a filesystem weight broadcast, and `manifest.json`. The manifest records the base model (its name, and its Hub commit when the trainer loaded it from the Hub cache), the rank, alpha, target modules, dtype and SHA-256 of the adapter, its layout (`peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads) and the step. The adapter is written before `trainer/.metadata`, so every complete step has it.
+A LoRA run's checkpoint step also holds the adapter in `step_<N>/adapter/`: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as in a filesystem weight broadcast, and `manifest.json`. The adapter is written before `trainer/.metadata`, so every complete step has it. The manifest records:
+
+- the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
+- the adapter's rank, alpha, target modules, dtype and SHA-256;
+- its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
+- whether the trainer checkpoint holds the base (`adapter_only`);
+- the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
+
+With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress. That makes a checkpoint of a large base a small fraction of its full size. A LoRA run always loads its base from `model.name` when it resumes, so it can resume from either kind of step. Before it resumes from an adapter-only step, it checks that `model.name` is the base recorded in the manifest and stops if it is not. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
 
 ### Asynchronous Checkpoints
 

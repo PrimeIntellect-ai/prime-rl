@@ -15,7 +15,8 @@ from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
-from prime_rl.trainer.lora import CheckpointAdapter, apply_lora_to_model, get_lora_state
+from prime_rl.trainer.dcp_safety import SafeFileSystemReader
+from prime_rl.trainer.lora import apply_lora_to_model, base_model_identity, get_lora_state, setup_checkpoint_adapter
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.utils.logger import get_logger
@@ -152,24 +153,48 @@ def test_resume_rejects_optimizer_state_of_other_param_groups(tmp_path, process_
     assert train(resumed, RESUME_STEP, manager)["lrs"] == train(resumed, RESUME_STEP)["lrs"]
 
 
-def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group):
-    """A LoRA run's checkpoint step holds its PEFT adapter and a manifest of it and its base; other runs' do not."""
+def lora_model(rank: int = 2) -> torch.nn.Module:
+    """A one-layer LoRA model whose base is the same every time and whose adapter is random."""
+    torch.manual_seed(0)
     model = torch.nn.Module()
     model.config = SimpleNamespace(_name_or_path="base")
     model.q_proj = torch.nn.Linear(4, 4)
-    lora = LoRAConfig(rank=2, alpha=4.0, target_modules=["q_proj"])
-    apply_lora_to_model(model, lora)
+    apply_lora_to_model(model, LoRAConfig(rank=rank, alpha=4.0, target_modules=["q_proj"]))
+    torch.seed()
     torch.nn.init.normal_(model.q_proj.lora_B)
-    optimizer = torch.optim.AdamW([param for param in model.parameters() if param.requires_grad])
-    model_files = Mock(spec=ModelFiles, config=None)
+    return model
+
+
+def trainable_optimizer(model: torch.nn.Module) -> torch.optim.Optimizer:
+    return torch.optim.AdamW([param for param in model.parameters() if param.requires_grad])
+
+
+def save_lora(output_dir, model, base, *, adapter_only: bool, step: int = 3) -> None:
+    lora = LoRAConfig(rank=model.q_proj.rank, alpha=4.0, target_modules=["q_proj"])
+    config = TrainerCheckpointConfig(adapter_only=adapter_only)
+    manager = CheckpointManager(
+        output_dir, config, Mock(spec=ModelFiles, config=None), adapter=setup_checkpoint_adapter(lora, config, base)
+    )
+    manager.save(step, model, [trainable_optimizer(model)], Progress(step=step))
+    manager.close()
+
+
+@pytest.fixture
+def base(tmp_path):
     base = tmp_path / "base"
     base.mkdir()
+    (base / "model.safetensors").write_bytes(b"base weights")
+    return base
 
-    for run, adapter in (("lora", CheckpointAdapter(lora, str(base))), ("full", None)):
-        manager = CheckpointManager(tmp_path / run, TrainerCheckpointConfig(), model_files, adapter=adapter)
-        manager.save(3, model, [optimizer], Progress(step=3))
-        manager.wait()
-        manager.close()
+
+def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group, base, monkeypatch):
+    """A LoRA run's checkpoint step holds its PEFT adapter and a manifest of it and its base; other runs' do not."""
+    monkeypatch.setenv("PRL_RUN_ID", "run-1")
+    model = lora_model()
+    save_lora(tmp_path / "lora", model, str(base), adapter_only=False)
+    manager = CheckpointManager(tmp_path / "full", TrainerCheckpointConfig(), Mock(spec=ModelFiles, config=None))
+    manager.save(3, model, [trainable_optimizer(model)], Progress(step=3))
+    manager.close()
 
     adapter_dir = get_step_path(get_ckpt_dir(tmp_path / "lora"), 3) / "adapter"
     weights = adapter_dir / "adapter_model.safetensors"
@@ -180,17 +205,82 @@ def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group):
     peft_config = json.loads((adapter_dir / "adapter_config.json").read_text())
     assert (peft_config["r"], peft_config["lora_alpha"], peft_config["target_modules"]) == (2, 4.0, ["q_proj"])
     manifest = json.loads((adapter_dir / "manifest.json").read_text())
-    manifest.pop("prime_rl_version")
+    del manifest["prime_rl_version"], manifest["prime_rl_commit"]
     assert manifest == {
         "format_version": 1,
         "adapter_only": False,
-        "base_model": {"name": str(base), "revision": None},
+        "base_model": {
+            "name": str(base),
+            "revision": None,
+            "files": {"model.safetensors": hashlib.sha256(b"base weights").hexdigest()},
+        },
         "rank": 2,
         "alpha": 4.0,
         "target_modules": ["q_proj"],
         "dtype": "float32",
         "adapter_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
         "layout": "peft",
+        "run_id": "run-1",
         "step": 3,
     }
     assert not (get_step_path(get_ckpt_dir(tmp_path / "full"), 3) / "adapter").exists()
+
+
+@pytest.mark.parametrize("adapter_only", [True, False], ids=["adapter-only", "full"])
+def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, adapter_only):
+    """An adapter-only checkpoint holds no base weights, and a resume from it or from a full checkpoint restores the
+    adapter on the base the trainer loaded."""
+    saved = lora_model()
+    save_lora(tmp_path, saved, str(base), adapter_only=adapter_only)
+    metadata = SafeFileSystemReader(get_step_path(get_ckpt_dir(tmp_path), 3) / "trainer").read_metadata()
+
+    resumed = lora_model()
+    config = TrainerCheckpointConfig(adapter_only=adapter_only)
+    adapter = setup_checkpoint_adapter(LoRAConfig(rank=2, alpha=4.0, target_modules=["q_proj"]), config, str(base))
+    manager = CheckpointManager(tmp_path, config, Mock(spec=ModelFiles, config=None), adapter=adapter)
+    progress = Progress()
+    manager.load(3, resumed, [trainable_optimizer(resumed)], progress)
+    manager.close()
+
+    assert ("app.model.q_proj.base_layer.weight" in metadata.state_dict_metadata) is not adapter_only
+    assert progress.step == 3
+    assert all(torch.equal(a, b) for a, b in zip(saved.state_dict().values(), resumed.state_dict().values()))
+
+
+def test_adapter_only_resume_refuses_another_base(tmp_path, process_group, base):
+    save_lora(tmp_path, lora_model(), str(base), adapter_only=True)
+    (base / "model.safetensors").write_bytes(b"other weights")
+    base_model_identity.cache_clear()
+
+    resumed = lora_model()
+    config = TrainerCheckpointConfig(adapter_only=True)
+    adapter = setup_checkpoint_adapter(LoRAConfig(rank=2, alpha=4.0, target_modules=["q_proj"]), config, str(base))
+    manager = CheckpointManager(tmp_path, config, Mock(spec=ModelFiles, config=None), adapter=adapter)
+    with pytest.raises(ValueError, match="weight files of model.name"):
+        manager.load(3, resumed, [trainable_optimizer(resumed)], Progress())
+    manager.close()
+
+
+@pytest.mark.parametrize("rank, error", [(2, None), (4, "rank 2 there, 4 here")], ids=["same-rank", "other-rank"])
+def test_init_adapter_starts_from_a_matching_step(tmp_path, process_group, base, rank, error):
+    """``model.lora.init_from`` loads another run's adapter onto this run's base, and refuses other LoRA settings."""
+    source = lora_model()
+    save_lora(tmp_path / "source", source, str(base), adapter_only=True)
+    step_dir = str(get_step_path(get_ckpt_dir(tmp_path / "source"), 3))
+
+    model = lora_model(rank)
+    lora = LoRAConfig(rank=rank, alpha=4.0, target_modules=["q_proj"], init_from=step_dir)
+    config = TrainerCheckpointConfig()
+    manager = CheckpointManager(
+        tmp_path / "run",
+        config,
+        Mock(spec=ModelFiles, config=None),
+        adapter=setup_checkpoint_adapter(lora, config, str(base)),
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            manager.init_adapter(step_dir, model, [trainable_optimizer(model)])
+    else:
+        manager.init_adapter(step_dir, model, [trainable_optimizer(model)])
+        assert all(torch.equal(a, b) for a, b in zip(source.state_dict().values(), model.state_dict().values()))
+    manager.close()
