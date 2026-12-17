@@ -15,6 +15,65 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Builds the unit-test environment once per uv.lock and saves it, so later runs only restore it.
+  # It runs next to the shards rather than before them: on a miss the shards install for themselves,
+  # so a lockfile change costs no more wall-clock time than an uncached install.
+  unit-cpu-env:
+    name: Unit (CPU) environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+      - name: Look up the environment
+        id: lookup
+        uses: actions/cache/restore@v4
+        with:
+          # The venv links to uv's Python, so both are cached together.
+          path: &unit-env-paths |
+            .venv
+            ${{ runner.temp }}/uv-python-dir
+          key: &unit-env-key unit-env-${{ runner.os }}-${{ hashFiles('uv.lock', '.github/workflows/tests.yml') }}
+          lookup-only: true
+      - name: Init public submodules
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: &init-submodules |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --recursive -- deps/verifiers deps/renderers deps/prime-envs deps/pydantic-config
+      - name: Install uv
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          enable-cache: false
+      # Skips about 3.5 GB of GPU kernel binaries that no CPU test loads: flashinfer finds its
+      # cubins and JIT cache only when they are installed, and FA3 needs CUDA.
+      - name: Install dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: &install-unit-env >-
+          uv sync --all-extras --all-packages --locked
+          --no-install-package flash-attn-3
+          --no-install-package flashinfer-cubin
+          --no-install-package flashinfer-jit-cache
+          --no-install-package flashinfer-jit-cache-sm80
+          --no-install-package flashinfer-jit-cache-sm89
+          --no-install-package flashinfer-jit-cache-sm90a
+          --no-install-package flashinfer-jit-cache-sm100a
+          --no-install-package flashinfer-jit-cache-sm103a
+          --no-install-package flashinfer-jit-cache-sm110a
+          --no-install-package flashinfer-jit-cache-sm120f
+          --no-install-package flashinfer-jit-cache-sm121a
+      - name: Report the environment size
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: du -sh .venv "$UV_PYTHON_INSTALL_DIR" && df -h .
+      - name: Save the environment
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *unit-env-paths
+          key: *unit-env-key
+
   unit-cpu:
     name: Unit (CPU) ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
@@ -32,32 +91,21 @@ jobs:
           submodules: false
       - parallel:
           - name: Init public submodules
-            run: |
-              git config --global url."https://github.com/".insteadOf "git@github.com:"
-              git submodule update --init --recursive -- deps/verifiers deps/renderers deps/prime-envs deps/pydantic-config
-          # No uv cache: all jobs share one key, so this job restores only the slim job's
-          # small cache, and after a uv.lock change it spends minutes compressing a save
-          # that another job wins.
+            run: *init-submodules
+          # setup-uv's own cache is off: every job in this workflow shares its key, so it only
+          # ever holds the slim job's small environment.
           - name: Install uv
             uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
             with:
               enable-cache: false
-      # Skips about 3.5 GB of GPU kernel binaries that no CPU test loads: flashinfer finds its
-      # cubins and JIT cache only when they are installed, and FA3 needs CUDA.
+          - name: Restore the environment
+            uses: actions/cache/restore@v4
+            with:
+              path: *unit-env-paths
+              key: *unit-env-key
+      # A no-op on a restored environment; installs everything on a miss.
       - name: Install dependencies
-        run: >-
-          uv sync --all-extras --all-packages --locked
-          --no-install-package flash-attn-3
-          --no-install-package flashinfer-cubin
-          --no-install-package flashinfer-jit-cache
-          --no-install-package flashinfer-jit-cache-sm80
-          --no-install-package flashinfer-jit-cache-sm89
-          --no-install-package flashinfer-jit-cache-sm90a
-          --no-install-package flashinfer-jit-cache-sm100a
-          --no-install-package flashinfer-jit-cache-sm103a
-          --no-install-package flashinfer-jit-cache-sm110a
-          --no-install-package flashinfer-jit-cache-sm120f
-          --no-install-package flashinfer-jit-cache-sm121a
+        run: *install-unit-env
       - name: Run tests
         env:
           USERNAME_CI: CI_RUNNER
