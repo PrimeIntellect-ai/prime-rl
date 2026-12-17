@@ -89,6 +89,16 @@ def test_fanout_retries_only_the_engines_that_failed():
     assert requests[0].headers["X-Prl-Timeout-S"] == str(float(requests[0].extensions["timeout"]["read"] - 30.0))
 
 
+def test_a_pause_waits_for_prefill_and_then_decode_engines():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+
+    asyncio.run(admin_plane.fanout("POST", "/pause", timeout_s=300.0))
+
+    assert requests[0].headers["X-Prl-Timeout-S"] == "300.0"
+    assert requests[0].extensions["timeout"]["read"] > 2 * 300.0
+
+
 def test_fanout_raises_on_a_failed_engine_unless_failures_are_allowed():
     admin_plane = AdminPlane(ClientConfig())
     fake_router(admin_plane, statuses=[[200, 400], [200, 502]])

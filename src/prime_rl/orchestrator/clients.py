@@ -280,10 +280,12 @@ class AdminPlane:
     ) -> list[dict]:
         """Run ``method path`` on every engine through the router. Returns the per-engine results in ``/engines``
         order. Each engine gets ``timeout_s``. A failure that ``retry`` accepts reruns the request, for up to
-        ``retry_for_s`` (default ``2 * timeout_s``), on the engines that failed or were not reached only: an engine that succeeded must not, for example, load the
-        weights twice. Raises ``httpx.HTTPStatusError`` when an engine still failed, unless ``allow_failures``, which
+        ``retry_for_s`` (default ``2 * timeout_s``), on the engines that failed or were not reached only: an engine
+        that succeeded must not, for example, load the weights twice. Raises ``httpx.HTTPStatusError`` when an engine still failed, unless ``allow_failures``, which
         returns the failed engines' results too and never retries."""
         headers = {**(headers or {}), TIMEOUT_HEADER: str(timeout_s)}
+        # The router pauses prefill engines before decode engines, and each group gets the full timeout.
+        phases = 2 if path == "/pause" else 1
         engines = await self.engines()
         direct = engines[0].get("direct", False)
         if direct and headers.pop(FANOUT_HEADER, None) == "per-engine":
@@ -309,7 +311,7 @@ class AdminPlane:
                         f"/admin{path}",
                         headers=headers,
                         # Longer than the router's per-engine timeout, so the router reports which engine timed out.
-                        timeout=httpx.Timeout(connect=10.0, read=timeout_s + 30.0, write=60.0, pool=10.0),
+                        timeout=httpx.Timeout(connect=10.0, read=phases * timeout_s + 30.0, write=60.0, pool=10.0),
                         **kwargs,
                     )
                     try:
