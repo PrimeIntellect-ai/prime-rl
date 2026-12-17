@@ -83,6 +83,7 @@ Drop the modeling code under `src/prime_rl/trainer/models/<arch>/`, mirroring an
 - **Init**: override `_init_weights` for parameters the default init does not cover, calling `super()._init_weights(module)` first, and `init_buffers_post_meta` for buffers no checkpoint carries.
 - **Conversion**: `conversion_chain`, `is_hf_state_dict` and `is_prime_state_dict`, which map between the HF checkpoint and the training layout.
 - **Registration**: the config class / model class pair in `_CUSTOM_CAUSAL_LM_MODELS` (`models/__init__.py`), and the config class with `AutoConfig.register`. A VLM family also registers its composite `model_type` in `_CUSTOM_VLM_MAPPING`.
+- **Copied files** (optional): `copied_files` on the model class names files next to `config.json` that vLLM reads to serve the model, such as a prompt template. Checkpoint step directories and `tools/convert_dcp_to_bf16.py` exports copy them from the source model.
 
 ### Register a Mini Preset
 

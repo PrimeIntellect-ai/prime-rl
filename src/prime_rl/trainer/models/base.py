@@ -96,6 +96,10 @@ class PreTrainedModelPrimeRL(nn.Module):
     """Weights the export writes to one file outside the weight index without their prefix, as {state-dict prefix:
     file name}. Loading adds the prefix back."""
 
+    copied_files: ClassVar[tuple[str, ...]] = ()
+    """Files next to config.json that vLLM reads to serve the model, such as its prompt template. Step directories and
+    the export copy them from the source model."""
+
     def __init__(self, config) -> None:
         super().__init__()
         self.config = config
