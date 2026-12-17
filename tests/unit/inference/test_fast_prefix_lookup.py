@@ -31,16 +31,18 @@ def _full(block_size):
     return dict(block_size=block_size, manager_config=stm.FullAttentionManager.config())
 
 
-def _pool(rng, hashes, group_ids, hash_block_size, block_size, hole_p, num_blocks=40000):
+def _pool(rng, hashes, group_ids, hash_block_size, block_size, hole_p):
     """A block pool holding, per group, the blocks of the request's hashes viewed at block_size, with random holes
     (evicted blocks) and a random cached prefix length."""
-    pool = bp.BlockPool(num_blocks, True, hash_block_size)
     view = (
         stm.BlockHashListWithBlockSize(hashes, hash_block_size, block_size) if block_size != hash_block_size else hashes
     )
     keys = list(view)
     # fine-grained views also cache tail hashes at hash granularity
     keys += list(hashes) if block_size != hash_block_size else []
+    # Building a pool costs time per block, so it holds only the blocks the keys can take.
+    num_blocks = len(keys) * len(group_ids) + 1
+    pool = bp.BlockPool(num_blocks, True, hash_block_size)
     ids = iter(rng.sample(range(num_blocks), len(keys) * len(group_ids)))
     cached_upto = rng.randint(0, len(keys))
     for g in group_ids:
@@ -135,8 +137,9 @@ def _swa(window):
     return stm.SlidingWindowManager.config(sliding_window=window)
 
 
-def _swa_pool(rng, keys, group_ids, hash_block_size, num_blocks=60000):
+def _swa_pool(rng, keys, group_ids, hash_block_size):
     """Cache the keys (block-size view) in runs: long cached stretches, uncached stretches, single holes."""
+    num_blocks = len(keys) * len(group_ids) + 1
     pool = bp.BlockPool(num_blocks, True, hash_block_size)
     ids = iter(rng.sample(range(1, num_blocks), len(keys) * len(group_ids)))
     state = rng.random() < 0.5

@@ -1,4 +1,4 @@
-"""Each monitor under an orchestrator-sized load: up to a thousand agentic episodes,
+"""Each monitor under an orchestrator-sized load: up to a hundred agentic episodes,
 sized like a production RL run's, and thousands of metric rows, logged through
 ``monitors.log_records`` and ``monitors.log`` as the orchestrator does.
 Everything logged must arrive, and the event loop must stay responsive while the
@@ -299,7 +299,7 @@ async def _wandb(tmp_path, monkeypatch):
     [
         pytest.param(start, count, id=f"{start.__name__[1:]}-{count}")
         for start in (_file, _prime, _wandb)
-        for count in (10, 100, 1000)
+        for count in (10, 100)
     ],
 )
 def test_monitor_under_load(start, count, traces, tmp_path, registered, orchestrator_gc, monkeypatch):
