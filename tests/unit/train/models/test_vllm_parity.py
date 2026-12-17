@@ -454,7 +454,8 @@ CASES = [
                 kv_source_layer_ids=[1, 3],
                 index_source_layer_ids=[1, 3, 5],
                 candidate_source_layer_id=3,
-                candidate_topk_blocks=4,
+                # vLLM's sparse candidate scoring (on by default) needs at least 64 candidate entries.
+                candidate_topk_blocks=8,
                 candidate_block_size=8,
                 index_head_dim=128,
                 index_topk=16,
@@ -643,6 +644,8 @@ CASES = [
         ),
         max_abs=0.05,
         mismatch_kl=2e-5,
+        # vLLM's Inkling renderer, its default for this architecture, needs the tokenizer the test skips.
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
     ),
     Case(
@@ -673,6 +676,7 @@ CASES = [
         ),
         max_abs=0.15,
         mismatch_kl=1e-4,
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
         # A flipped route changes the input of every later visit, so agreement falls with depth: 0.87 over these
         # 16 layer visits, and 0.86 for a 16-layer model without a loop.

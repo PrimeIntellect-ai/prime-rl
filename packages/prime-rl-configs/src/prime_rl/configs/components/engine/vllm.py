@@ -81,6 +81,10 @@ class VllmConfig(BaseConfig):
     data_parallel_rpc_port: int = Field(13345, ge=1, le=65535)
     """RPC port for data parallel communication."""
 
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(300, gt=0)
+    """Seconds the API server waits for the DP coordinator to start. vLLM's default (120 s) is too short when every
+    engine rank on the node imports and loads weights at the same time."""
+
     api_server_count: Annotated[int, Field(ge=0)] | Literal["auto"] = "auto"
     """API servers to run. Set to 0 for headless mode. ``auto`` runs one per local data parallel rank, or one with
     LoRA."""
