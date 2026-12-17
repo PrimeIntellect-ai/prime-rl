@@ -117,6 +117,8 @@ SUITES = {
                     "tests/unit/train/models/test_deepseek_v4_kernels.py",
                     "tests/unit/train/models/test_fp8_indexer.py",
                     "tests/unit/train/models/test_fp8_utils.py",
+                    "tests/unit/train/models/test_fp8_grouped_gemm.py",
+                    "tests/unit/train/models/test_fp8_all_gather.py",
                     "tests/unit/train/models/test_deepseek_v41.py",
                 ),
             ),
