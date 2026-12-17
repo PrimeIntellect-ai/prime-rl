@@ -7,7 +7,14 @@ from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from tests.conftest import ProcessResult
 from tests.integration.dashboard_smoke import make_dashboard_test
-from tests.utils import check_hf_load, check_loss_goes_down, check_no_error, convert_checkpoint, strip_escape_codes
+from tests.utils import (
+    check_hf_load,
+    check_loss_goes_down,
+    check_no_error,
+    convert_checkpoint,
+    shared_gpu_args,
+    strip_escape_codes,
+)
 
 pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
@@ -157,6 +164,7 @@ def rl_from_checkpoint_process(
         output_dir.as_posix(),
         "--run.name",
         RL_FROM_CHECKPOINT_RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=RL_TIMEOUT)
 
