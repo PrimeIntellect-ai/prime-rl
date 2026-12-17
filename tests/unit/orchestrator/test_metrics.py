@@ -14,7 +14,7 @@ from prime_rl.orchestrator.metrics import (
     Stat,
     TrainEpisodes,
 )
-from prime_rl.orchestrator.utils import compute_pass_metrics
+from prime_rl.orchestrator.utils import compute_pass_metrics, group_passed
 
 _ids = count()
 
@@ -56,7 +56,7 @@ def mk(
     trace = SimpleNamespace(
         id=f"t{next(_ids)}",
         reward=reward,
-        passed=reward >= 0.5 if passed is None else passed,
+        passed=passed,
         rewards=rewards or {},
         num_total_tokens=num_total_tokens,
         num_input_tokens=num_input_tokens,
@@ -359,7 +359,9 @@ def test_eval_avg_at_k_and_pass_k():
     all_out = binary.metrics.to_wandb(prefix="eval/x", subset="all")
     assert all_out["eval/x/all/agent/avg@2"] == 0.5
     assert not any("pass@" in k or "pass^" in k for k in all_out)  # pass@k effective-only
-    signed = EvalEpisodes([mk(reward=-0.3, passed=True, group_id="g0"), mk(reward=2.0, group_id="g0")], group_size=2)
+    signed = EvalEpisodes(
+        [mk(reward=-0.3, passed=True, group_id="g0"), mk(reward=2.0, passed=True, group_id="g0")], group_size=2
+    )
     assert (
         signed.effective.metrics.to_wandb(prefix="eval/x", subset="effective")["eval/x/effective/agent/pass^2"] == 1.0
     )
@@ -456,3 +458,13 @@ def test_solve_rates_and_pass_at_k_follow_passed_for_any_reward_range():
     )
     assert rates == pytest.approx((1 / 3, 1 / 3, 1 / 3))
     assert compute_pass_metrics([True, False]) == {"pass@1": 0.5, "pass^1": 0.5, "pass@2": 1.0, "pass^2": 0.0}
+
+
+def test_groups_without_a_verdict_are_inferred_only_from_binary_rewards():
+    binary = [mk(reward=1.0, group_id="A"), mk(reward=0.0, group_id="A")]  # inferred: solved some
+    unknown = [mk(reward=0.7, group_id="B"), mk(reward=0.2, group_id="B")]  # no verdict: skipped
+    out = train_wandb(binary + unknown)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+    assert group_passed([None, None], [1.0, 0.0]) == [True, False]
+    assert group_passed([None, True], [0.7, 0.2]) is None
+    assert group_passed([False, True], [0.7, 0.2]) == [False, True]

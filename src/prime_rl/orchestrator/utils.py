@@ -5,7 +5,7 @@ import ctypes
 import logging
 import math
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -134,6 +134,17 @@ def trim_process_memory() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception as exc:
         get_logger().debug(f"malloc_trim(0) failed: {exc!r}")
+
+
+def group_passed(verdicts: Sequence[bool | None], rewards: Sequence[float]) -> list[bool] | None:
+    """Whether each rollout of a group solved its task: the env's verdicts (``Trace.passed``). A task
+    that gives none is inferred only when every reward is 0 or 1 (1 passed); otherwise the group has
+    no verdict (None)."""
+    if all(verdict is not None for verdict in verdicts):
+        return list(verdicts)
+    if all(reward in (0.0, 1.0) for reward in rewards):
+        return [reward == 1.0 if verdict is None else verdict for verdict, reward in zip(verdicts, rewards)]
+    return None
 
 
 def compute_pass_metrics(passed: list[bool]) -> dict[str, float]:

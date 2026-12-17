@@ -648,3 +648,17 @@ def test_linear_penalty_scales_with_pass_rate_not_mean_reward():
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
     # penalty = 0.5 * 0.5 * L / max(L) = [0.0625, 0.25], shaped = [-0.1625, -1.25]
     assert _grpo(group, length_penalty=cfg) == pytest.approx([0.54375, -0.54375], abs=1e-6)
+
+
+def test_length_penalty_needs_a_verdict_unless_rewards_are_binary():
+    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+    partial = [_make_episode(0.7, 10), _make_episode(0.2, 40)]
+    binary = [_make_episode(1.0, 10), _make_episode(0.0, 40)]
+    for group in (partial, binary):
+        for episode in group:
+            episode.traces[0].passed = None
+    with pytest.raises(ValueError, match="Task.passed"):
+        _grpo(partial, length_penalty=cfg)
+    # rewards of 0 and 1 give the verdict: pass rate 1/2, as with explicit verdicts
+    explicit = [_make_episode(1.0, 10), _make_episode(0.0, 40)]
+    assert _grpo(binary, length_penalty=cfg) == pytest.approx(_grpo(explicit, length_penalty=cfg))

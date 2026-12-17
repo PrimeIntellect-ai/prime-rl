@@ -39,12 +39,6 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
-def is_solved_none(traces: Iterable[TraceHead]) -> bool:
-    """Whether no trace in the group solved the task (``Trace.passed``)."""
-    items = list(traces)
-    return bool(items) and not any(trace.passed for trace in items)
-
-
 def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
     """Whether every trace in the group has the same reward, so the group carries no signal."""
     return len({trace.reward for trace in traces}) == 1

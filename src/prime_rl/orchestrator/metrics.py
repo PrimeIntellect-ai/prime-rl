@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
-from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id, eval_work
+from prime_rl.orchestrator.utils import (
+    compute_pass_metrics,
+    episode_env_name,
+    episode_group_id,
+    eval_work,
+    group_passed,
+)
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -292,18 +298,16 @@ class TraceMetrics(StatGroup):
         reasons = [trace.dropped for trace in self.traces if trace.dropped is not None]
         return {reason: reasons.count(reason) for reason in sorted(set(reasons))}
 
-    def solve_rates(self) -> dict[str, float]:
+    def solve_counts(self) -> tuple[dict[str, float], int]:
+        """How many groups solved none, all or some of their task, among the groups with a pass verdict
+        (``group_passed``), and how many groups have one."""
         groups: dict = {}
         for record in self.records:
             groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
-        num_groups = len(groups)
-        solved_none = sum(not any(trace.passed for trace in group) for group in groups.values())
-        solved_all = sum(all(trace.passed for trace in group) for group in groups.values())
-        return {
-            "solved_none": solved_none / num_groups,
-            "solved_all": solved_all / num_groups,
-            "solved_some": 1 - (solved_none + solved_all) / num_groups,
-        }
+        return solve_counts(
+            group_passed([trace.passed for trace in group], [trace.reward for trace in group])
+            for group in groups.values()
+        )
 
     def snapshot(self, prefix: str, *, subset: Subset, include_solve_rates: bool = True) -> MetricWindow:
         stats = self.stats()
@@ -325,8 +329,9 @@ class TraceMetrics(StatGroup):
             for reason, value in self.drop_reasons().items():
                 out.count(f"{prefix}/dropped/{reason}", float(value))
             if include_solve_rates:
-                num_groups = len({episode_group_id(record.episode) for record in self.records})
-                out.rate(prefix, {key: value * num_groups for key, value in self.solve_rates().items()}, num_groups)
+                counts, num_groups = self.solve_counts()
+                if num_groups:
+                    out.rate(prefix, counts, num_groups)
         # Truncation uses all traces; named stop conditions use only recorded conditions.
         out.rate(
             f"{prefix}/stop_condition/generation_truncated",
@@ -451,11 +456,29 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
+def solve_counts(groups: Iterable[list[bool] | None]) -> tuple[dict[str, float], int]:
+    """Counts of groups that passed none, all or some of their rollouts, skipping groups without a
+    verdict, and the number of groups counted."""
+    known = [passed for passed in groups if passed is not None]
+    solved_none = sum(not any(passed) for passed in known)
+    solved_all = sum(all(passed) for passed in known)
+    counts = {
+        "solved_none": solved_none,
+        "solved_all": solved_all,
+        "solved_some": len(known) - solved_none - solved_all,
+    }
+    return counts, len(known)
+
+
 def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
     by_example: dict = {}
     for record in records:
-        by_example.setdefault(episode_group_id(record.episode), []).append(bool(record.trace.passed))
-    per_example = [compute_pass_metrics(group) for group in by_example.values()]
+        by_example.setdefault(episode_group_id(record.episode), []).append(record.trace)
+    verdicts = (
+        group_passed([trace.passed for trace in group], [trace.reward for trace in group])
+        for group in by_example.values()
+    )
+    per_example = [compute_pass_metrics(passed) for passed in verdicts if passed is not None]
     keys = sorted({key for result in per_example for key in result})
     return {
         key: sum(result[key] for result in per_example if key in result) / sum(key in result for result in per_example)
@@ -705,8 +728,9 @@ class EvalAccumulator:
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
         self.missing_policy = False
-        self._all_groups: dict[str, dict[str, list[bool]]] = {}
-        self._eff_groups: dict[str, dict[str, list[bool]]] = {}
+        # agent -> group id -> (verdict, reward) of each trace
+        self._all_groups: dict[str, dict[str, list[tuple[bool | None, float]]]] = {}
+        self._eff_groups: dict[str, dict[str, list[tuple[bool | None, float]]]] = {}
         self._agents_all: set[str] = set()
         self._agents_eff: set[str] = set()
         # Running sums for console log line and prime_runs.metrics.from_episodes.
@@ -743,7 +767,9 @@ class EvalAccumulator:
             self._all_timeout[0] += float(trace.is_timeout)
             self._all_timeout[1] += 1
             if group_id is not None:
-                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(bool(trace.passed))
+                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(
+                    (trace.passed, reward)
+                )
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
             merged = {k: float(r.score) for k, r in trace.rewards.items() if r is not None} | {
@@ -769,7 +795,7 @@ class EvalAccumulator:
             self._eff_truncated[0] += float(trace.is_truncated)
             self._eff_truncated[1] += 1
             if group_id is not None:
-                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append(bool(trace.passed))
+                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((trace.passed, reward))
 
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1
@@ -797,19 +823,18 @@ class EvalAccumulator:
         for agent in sorted(self._agents_all):
             prefix = f"{self.prefix}/all/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            if groups := self._all_groups.get(agent):
-                num_groups = len(groups)
-                solved_none = sum(not any(passed) for passed in groups.values())
-                solved_all = sum(all(passed) for passed in groups.values())
-                out[f"{prefix}/solved_none"] = solved_none / num_groups
-                out[f"{prefix}/solved_all"] = solved_all / num_groups
-                out[f"{prefix}/solved_some"] = 1.0 - (solved_none + solved_all) / num_groups
+            counts, num_groups = solve_counts(
+                group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
+            )
+            if num_groups:
+                for key, count in counts.items():
+                    out[f"{prefix}/{key}"] = count / num_groups
 
         for agent in sorted(self._agents_eff):
             prefix = f"{self.prefix}/effective/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            if groups := self._eff_groups.get(agent):
-                per_example = [compute_pass_metrics(passed) for passed in groups.values()]
+            verdicts = (group_passed(*zip(*pairs, strict=True)) for pairs in self._eff_groups.get(agent, {}).values())
+            if per_example := [compute_pass_metrics(passed) for passed in verdicts if passed is not None]:
                 for key in sorted({k for r in per_example for k in r}):
                     out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
                         key in r for r in per_example
