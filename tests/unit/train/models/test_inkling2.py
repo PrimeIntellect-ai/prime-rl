@@ -14,10 +14,10 @@ from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.inkling2 import (
     Inkling2Config,
     Inkling2LoopConfig,
-    Inkling2LoopForCausalLM,
     Inkling2LoopTextConfig,
     modeling_inkling2,
 )
+from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2LoopForCausalLM
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
 
 # Blocks span 2 layers and layers 3 and 7 attend globally. The clip thresholds are sized for 16-dim heads, so

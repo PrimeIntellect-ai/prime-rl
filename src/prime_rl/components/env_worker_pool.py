@@ -20,7 +20,8 @@ from prime_rl.env.sample_server import run_sample_server
 from prime_rl.env.sandbox_owners import register_sandbox_pool
 from prime_rl.env.worker import set_sample_server
 from prime_rl.orchestrator.utils import setup_env_worker_pool_logging
-from prime_rl.transports.payload import PayloadHook, StoreClient, StoreWriter, payload_host
+from prime_rl.transports.payload import StoreClient, StoreWriter, payload_host
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import set_save_root

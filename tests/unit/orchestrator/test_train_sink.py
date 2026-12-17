@@ -34,7 +34,8 @@ from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Prog
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
 from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
-from prime_rl.transports.payload import PayloadHook, build_sample, sample_url, wait_for_deletes
+from prime_rl.transports.payload import build_sample, sample_url, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.logger import setup_logger
 
 setup_logger("warning")

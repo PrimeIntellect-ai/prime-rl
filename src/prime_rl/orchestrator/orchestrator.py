@@ -40,7 +40,6 @@ from verifiers.v1.runtimes import set_base_sandbox_labels
 if TYPE_CHECKING:
     from prime_rl.env.types import RestoreRef
     from prime_rl.orchestrator.ckpt import CheckpointManager
-import prime_rl._compat  # noqa: F401
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
@@ -102,7 +101,7 @@ from prime_rl.orchestrator.utils import (
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
 from prime_rl.transports.batch import BatchSender, StepBatch
-from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
+from prime_rl.transports.weights.receiver import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.ckpt_store import (
     RemoteSteps,
