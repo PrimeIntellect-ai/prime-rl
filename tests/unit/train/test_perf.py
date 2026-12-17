@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
@@ -7,7 +9,7 @@ from prime_rl.trainer.models import (
     Qwen3Config,
     custom_causal_lm_from_config,
 )
-from prime_rl.trainer.perf import FlopCounter
+from prime_rl.trainer.perf import FlopCounter, PerfCounter
 
 N = 256  # document length; sparse attention reads 32 tokens
 DIMS = dict(
@@ -73,3 +75,21 @@ def test_active_params_count_attention_and_mlp_weights():
     # Per layer: q/o 64x64, k/v 64x32, q/k norms 16, MLP 3x64x128, two norms 64; then final norm and lm_head.
     layer = 2 * 64 * 64 + 2 * 64 * 32 + 2 * 16 + 3 * 64 * 128 + 2 * 64
     assert model.num_active_params() == 2 * layer + 64 + 128 * 64
+
+
+@pytest.mark.parametrize(
+    "device_name, peak_flops",
+    [
+        ("NVIDIA H100 80GB HBM3", 989e12),
+        ("NVIDIA GB200", 2.5e15),
+        ("NVIDIA B200", 2.25e15),
+        ("NVIDIA Rubin", 4e15),
+        ("NVIDIA R200", 4e15),
+        ("NVIDIA VR NVL72", 4e15),
+    ],
+)
+def test_peak_flops_lookup(device_name: str, peak_flops: float):
+    perf_counter = PerfCounter.__new__(PerfCounter)
+    perf_counter._logger = MagicMock()
+    assert perf_counter._get_peak_flops(device_name) == peak_flops
+    perf_counter._logger.warning.assert_not_called()
