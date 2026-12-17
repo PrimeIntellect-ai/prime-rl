@@ -305,7 +305,7 @@ class TraceMetrics(StatGroup):
         for record in self.records:
             groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
         return solve_counts(
-            group_passed([trace.passed for trace in group], [trace.reward for trace in group])
+            group_passed([verdict(trace) for trace in group], [trace.reward for trace in group])
             for group in groups.values()
         )
 
@@ -456,6 +456,11 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
+def verdict(trace) -> bool | None:
+    """A trace's pass verdict for the solve metrics: an errored trace did not pass."""
+    return False if trace.has_error else trace.passed
+
+
 def solve_counts(groups: Iterable[list[bool] | None]) -> tuple[dict[str, float], int]:
     """Counts of groups that passed none, all or some of their rollouts, skipping groups without a
     verdict, and the number of groups counted."""
@@ -475,7 +480,7 @@ def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
     for record in records:
         by_example.setdefault(episode_group_id(record.episode), []).append(record.trace)
     verdicts = (
-        group_passed([trace.passed for trace in group], [trace.reward for trace in group])
+        group_passed([verdict(trace) for trace in group], [trace.reward for trace in group])
         for group in by_example.values()
     )
     per_example = [compute_pass_metrics(passed) for passed in verdicts if passed is not None]
@@ -768,7 +773,7 @@ class EvalAccumulator:
             self._all_timeout[1] += 1
             if group_id is not None:
                 self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(
-                    (trace.passed, reward)
+                    (verdict(trace), reward)
                 )
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
@@ -795,7 +800,7 @@ class EvalAccumulator:
             self._eff_truncated[0] += float(trace.is_truncated)
             self._eff_truncated[1] += 1
             if group_id is not None:
-                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((trace.passed, reward))
+                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((verdict(trace), reward))
 
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1

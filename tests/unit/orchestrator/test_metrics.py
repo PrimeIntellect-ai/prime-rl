@@ -468,3 +468,13 @@ def test_groups_without_a_verdict_are_inferred_only_from_binary_rewards():
     assert group_passed([None, None], [1.0, 0.0]) == [True, False]
     assert group_passed([None, True], [0.7, 0.2]) is None
     assert group_passed([False, True], [0.7, 0.2]) == [False, True]
+
+
+def test_an_errored_trace_does_not_hide_its_siblings_verdicts():
+    group = [
+        mk(reward=0.7, passed=True, group_id="A"),
+        mk(reward=0.4, passed=False, group_id="A"),
+        mk(reward=0.0, has_error=True, group_id="A"),  # failed before the env judged it
+    ]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
