@@ -232,7 +232,8 @@ def run_jobs(jobs: list[Job], env: dict[str, str], max_running: int) -> list[flo
             for job in list(waiting):
                 if sum(thread.is_alive() for thread in threads) >= max_running:
                     break
-                gpus = sorted(sorted(range(len(free)), key=lambda gpu: -free[gpu])[: job.gpus])
+                # The freest first: an RL run puts its inference, the larger part, on its first GPU
+                gpus = sorted(range(len(free)), key=lambda gpu: -min(free[gpu], reported[gpu]))[: job.gpus]
                 if all(min(free[gpu], reported[gpu] - 4) >= job.vram for gpu in gpus):
                     waiting.remove(job)
                     for gpu in gpus:
