@@ -509,6 +509,13 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
+            name="grpo_signed",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(GRPOAlgoConfig(reward_mode="signed"), None),
+        ),
+        SimpleNamespace(
             name="grpo_stream",
             tasks=iter(tasks),
             num_tasks=None,
@@ -539,6 +546,7 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
     ]
     source = TrainSource(envs)
     assert isinstance(source.curricula["grpo"].sampler, DifficultyPoolSampler)
+    assert isinstance(source.curricula["grpo_signed"].sampler, StandardSampler)
     assert isinstance(source.curricula["grpo_stream"].sampler, StandardSampler)
     assert isinstance(source.curricula["debug"].sampler, StandardSampler)
     assert isinstance(source.curricula["opd"].sampler, StandardSampler)

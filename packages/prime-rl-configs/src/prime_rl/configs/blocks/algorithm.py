@@ -41,7 +41,7 @@ from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig
-from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LengthPenaltyConfig
 from prime_rl.utils.diff import Live
 
 
@@ -165,8 +165,11 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
+    reward_mode: Literal["unit_interval", "signed"] = "unit_interval"
+    """Use success-based group filtering for rewards in [0, 1], or select ``signed`` to keep groups regardless of absolute reward. Signed mode supports no length penalty or the ``cost`` penalty."""
+
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Solved-all and solved-none groups are never trained on or charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
+    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Groups skipped by success-based filtering are not charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
 
     @field_validator("length_penalty", mode="before")
     @classmethod
@@ -174,6 +177,12 @@ class GRPOAlgoConfig(BaseAlgoConfig):
         if isinstance(value, dict):
             return {"type": "linear", **value}
         return value
+
+    @model_validator(mode="after")
+    def validate_reward_mode(self):
+        if self.reward_mode == "signed" and not isinstance(self.length_penalty, (CostLengthPenaltyConfig, type(None))):
+            raise ValueError("signed rewards require length_penalty.type='cost' or no length penalty")
+        return self
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""

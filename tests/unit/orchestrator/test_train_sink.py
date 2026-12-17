@@ -534,3 +534,27 @@ def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_
             wait_for_deletes()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("reward_mode", "rewards", "expected"),
+    [
+        ("unit_interval", [-0.20, -0.02], []),
+        ("signed", [-0.20, -0.02], [-0.09, 0.09]),
+        ("signed", [1.2, 1.5], [-0.15, 0.15]),
+        ("signed", [-0.20, -0.20], []),
+    ],
+)
+def test_grpo_reward_mode_controls_group_admission(reward_mode, rewards, expected):
+    async def run():
+        s = sink(algorithm=GRPOAlgorithm(GRPOAlgoConfig(reward_mode=reward_mode), None))
+        ep = episode([trace(reward=reward) for reward in rewards])
+        try:
+            await s.add(ep)
+            queued = [sample.ref.advantage for samples in s.pending_batch.values() for sample in samples]
+            assert sorted(queued) == pytest.approx(expected)
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
