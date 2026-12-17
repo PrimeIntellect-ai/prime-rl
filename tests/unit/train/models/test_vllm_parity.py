@@ -634,6 +634,7 @@ CASES = [
                 d_rel=16,
                 rel_extent=128,
                 sliding_window_size=128,
+                local_layer_ids=[0, 2],
                 n_layers_per_attn_res_block=2,
                 log_scaling_n_floor=64,
                 n_routed_experts=8,
@@ -647,6 +648,8 @@ CASES = [
         ),
         max_abs=0.05,
         mismatch_kl=2e-5,
+        # vLLM's Inkling renderer, its default for this architecture, needs the tokenizer the test skips.
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
     ),
     Case(
@@ -680,6 +683,7 @@ CASES = [
         ),
         max_abs=0.15,
         mismatch_kl=1e-4,
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
         # A flipped route changes the input of every later visit, so agreement falls with depth: 0.87 over these
         # 16 layer visits, and 0.86 for a 16-layer model without a loop.
