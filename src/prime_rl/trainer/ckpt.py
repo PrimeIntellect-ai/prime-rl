@@ -604,8 +604,7 @@ class AppState(Stateful):
         return state_dict
 
     def _state_dict_options(self) -> StateDictOptions:
-        # Without the frozen parameters, a load must not expect them in the model's state dict. They are dropped by
-        # _frozen_state_dict_keys, not torch's ignore_frozen_params, which misses LoRA's renamed base weights.
+        # An adapter-only state dict lacks the frozen parameters, so its load must not require them
         return StateDictOptions(strict=self.frozen_params)
 
     def async_state_dict(self) -> dict[str, Any]:
@@ -1039,8 +1038,8 @@ class CheckpointManager:
 
     @property
     def _base_loaded(self) -> bool:
-        """Whether the trainer loaded the base from ``model.name`` before a resume, as LoRA runs do when they can."""
-        return self.adapter is not None and self.adapter.base_loads_from_model_name
+        """Whether the trainer loaded a LoRA run's base from ``model.name`` before loading a checkpoint."""
+        return self.adapter is not None and self.adapter.base_from_model_name
 
     def _write_files(
         self,
@@ -1747,11 +1746,6 @@ def _frozen_state_dict_keys(model: nn.Module) -> set[str]:
     }
 
 
-def _frozen_param_keys(model: nn.Module) -> set[str]:
-    """The checkpoint keys of the model's frozen parameters."""
-    return {f"{MODEL_STATE_PREFIX}{key}" for key in _frozen_state_dict_keys(model)}
-
-
 def _load_app_state(
     path: Path | None,
     model: nn.Module,
@@ -1771,11 +1765,12 @@ def _load_app_state(
     if metadata is None:
         metadata = storage_reader.read_metadata()
     checkpoint_keys = set(metadata.state_dict_metadata)
-    frozen_params = not has_lora_layers(model) or not _frozen_param_keys(model).isdisjoint(checkpoint_keys)
+    frozen_keys = {f"{MODEL_STATE_PREFIX}{key}" for key in _frozen_state_dict_keys(model)}
+    frozen_params = not has_lora_layers(model) or not frozen_keys.isdisjoint(checkpoint_keys)
     if not frozen_params and not base_loaded:
         raise ValueError(
-            "The checkpoint holds only a LoRA adapter, and the model has no base to apply it to: the base loads from "
-            "model.name, which must be a model, not a checkpoint step"
+            "The checkpoint holds only a LoRA adapter and no base: resuming from it needs model.name to be an HF "
+            "model, not a checkpoint step"
         )
     saved_keys = None if model_only else checkpoint_keys
     if saved_keys is not None:

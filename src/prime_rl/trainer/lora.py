@@ -288,9 +288,9 @@ class CheckpointAdapter:
     """Leave the frozen base out of the trainer checkpoint."""
 
     @property
-    def base_loads_from_model_name(self) -> bool:
-        """Whether the base loads from ``model.name`` itself: a Hub model or a model directory. A run that started from
-        another run's checkpoint step has no other copy of the base than its trainer checkpoints."""
+    def base_from_model_name(self) -> bool:
+        """Whether the base loads from ``model.name`` (an HF model) rather than from a checkpoint step's trainer
+        checkpoint, its only copy of the base."""
         return not has_step_dir_name(self.base_model)
 
 
@@ -304,12 +304,12 @@ def setup_checkpoint_adapter(
             raise ValueError("ckpt.adapter_only needs model.lora: only a LoRA run has a frozen base to leave out")
         return None
     adapter = CheckpointAdapter(lora, base_model, adapter_only)
-    if not adapter.base_loads_from_model_name:
+    if not adapter.base_from_model_name:
         for name, value in (("ckpt.adapter_only", adapter_only), ("model.lora.init_from", lora.init_from)):
             if value:
                 raise ValueError(
-                    f"{name} needs a base that loads from model.name, but {base_model} is a checkpoint step, whose "
-                    "base only its trainer checkpoint holds"
+                    f"{name} needs model.name to be an HF model to load the base from, but {base_model} is a "
+                    "checkpoint step"
                 )
     return adapter
 

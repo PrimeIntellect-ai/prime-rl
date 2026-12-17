@@ -248,7 +248,7 @@ def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, b
     assert all(torch.equal(a, b) for a, b in zip(saved.state_dict().values(), resumed.state_dict().values()))
 
 
-def test_frozen_param_keys_name_lora_base_weights_as_saved():
+def test_frozen_state_dict_keys_name_lora_base_weights_as_saved():
     """A LoRA module saves its base weights without ``base_layer.``, linear and expert ones alike, and the frozen keys
     name them so: an adapter-only save drops exactly those."""
     model = torch.nn.Module()

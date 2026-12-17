@@ -201,8 +201,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     from_checkpoint = init_ckpt is not None
-    # A LoRA run loads its base from model.name when it can, so it resumes from adapter-only checkpoints too
-    base_from_model_name = adapter is not None and adapter.base_loads_from_model_name
+    # A LoRA run on an HF model loads its base before a resume too, so it can resume from adapter-only checkpoints
+    base_from_model_name = adapter is not None and adapter.base_from_model_name
     loading_from_ckpt_later = (checkpoint_step is not None and not base_from_model_name) or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
 

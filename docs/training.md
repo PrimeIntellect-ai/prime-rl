@@ -521,7 +521,7 @@ A LoRA run's checkpoint step also holds the adapter in `step_<N>/adapter/`: `ada
 - whether the trainer checkpoint holds the base (`adapter_only`);
 - the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
 
-With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress. That makes a checkpoint of a large base a small fraction of its full size. A LoRA run always loads its base from `model.name` when it resumes, so it can resume from either kind of step. Before it resumes from an adapter-only step, it checks that `model.name` is the base recorded in the manifest and stops if it is not. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
+With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. Before it resumes from an adapter-only step, it checks that `model.name` is the base recorded in the manifest and stops if it is not. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
 
 ### Asynchronous Checkpoints
 
