@@ -54,6 +54,8 @@ class ForkPoint(BaseModel):
     """Optional semantic label (e.g. ``"post_compaction"``, ``"end_of_rollout"``)."""
     prefix_nodes: int | None = None
     """Optional number of leading trace nodes belonging to the prefix (masked out of loss)."""
+    depth: int = 0
+    """Fork chain depth stamped on dispatch (0 = fresh, 1 = first fork, 2 = fork of fork, ...)."""
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Optional env-specific payload forwarded to the forked rollout."""
 

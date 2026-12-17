@@ -374,6 +374,7 @@ class EnvWorker:
             if fork_point is not None and not is_checkpoint_resume:
                 # Prefix-replay forks share a restore point across a group, so each rollout needs
                 # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
+                # Also strip inherited fork points so a forked rollout only emits new post-fork points.
                 if isinstance(point, dict) and "episode_point" in point:
                     forked_calls: list[dict] = []
                     for entry in point.get("calls") or ():
@@ -382,6 +383,10 @@ class EnvWorker:
                             trace = dict(entry["trace"])
                             new_trace_id = uuid.uuid4().hex
                             trace["id"] = new_trace_id
+                            if isinstance(trace.get("info"), dict):
+                                info = dict(trace["info"])
+                                info.pop(FORK_POINTS_KEY, None)
+                                trace["info"] = info
                             entry["trace"] = trace
                             restored_prefix_nodes[new_trace_id] = len(trace.get("nodes") or [])
                         forked_calls.append(entry)
@@ -395,6 +400,10 @@ class EnvWorker:
                     trace = dict(point)
                     restored_trace_id = uuid.uuid4().hex
                     trace["id"] = restored_trace_id
+                    if isinstance(trace.get("info"), dict):
+                        info = dict(trace["info"])
+                        info.pop(FORK_POINTS_KEY, None)
+                        trace["info"] = info
                     slot = RunSlot(task, restore=trace)
                     restored_prefix_nodes[restored_trace_id] = (
                         fork_point.prefix_nodes
@@ -431,11 +440,12 @@ class EnvWorker:
                                 bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
                             )
                 if fork_point is not None:
+                    fork_depth = max(1, int(fork_point.depth))
                     if is_checkpoint_resume:
                         # Checkpoint continuation of an already-forked episode: preserve identity
                         # and post-fork pre-checkpoint tokens, just keep the fork-depth stamp.
                         for trace in episode.traces:
-                            trace.info[FORK_DEPTH_KEY] = 1
+                            trace.info[FORK_DEPTH_KEY] = fork_depth
                     elif fork_acknowledged:
                         if restored_prefix_nodes:
                             for trace_id, count in restored_prefix_nodes.items():
@@ -444,7 +454,7 @@ class EnvWorker:
                         elif prefix_nodes > 0:
                             mask_prefix_nodes(episode, prefix_nodes)
                         for trace in episode.traces:
-                            trace.info[FORK_DEPTH_KEY] = 1
+                            trace.info[FORK_DEPTH_KEY] = fork_depth
                     elif not restored_prefix_nodes:
                         get_logger().warning(
                             f"Fork point dispatched without restore_path for env={req.env_name!r} was not "

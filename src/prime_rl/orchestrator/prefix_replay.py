@@ -2,8 +2,12 @@
 
 Stages finalized groups that emitted :class:`ForkPoint` entries per ``(env_name, tag)``,
 and immediately samples forks on demand inside ``TrainSource.next_task`` using each env's
-configured per-tag probabilities (weighted without replacement by empirical within-group
-reward variance, falling back to uniform non-positive zero-variance groups).
+configured per-tag probabilities and selection strategies (group, rollout, and position).
+
+Deep forking (forking from previously forked rollouts) is unlimited by default and stops
+naturally: ``EnvWorker`` strips inherited fork points on restore so prefixes strictly
+advance, solved groups (uniform positive) are always skipped, and forked branches that
+collapse to zero reward variance are not deepened further.
 
 Candidates are available as soon as a group finishes (no artificial wait for the next
 step), and unused leftovers older than one completed step are evicted on
@@ -16,6 +20,7 @@ Sandbox snapshots are registered immediately in ``SnapshotLedger`` via
 
 from __future__ import annotations
 
+import math
 import random
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -25,17 +30,26 @@ from typing import TYPE_CHECKING, Any
 import verifiers.v1 as vf
 
 from prime_rl.configs.components.orchestrator.sources import (
+    GroupSelectionStrategy,
+    PositionSelectionStrategy,
     PrefixReplayConfig,
-    prefix_replay_tag_ratios,
+    PrefixReplayTagConfig,
+    RolloutSelectionStrategy,
+    prefix_replay_tag_configs,
 )
 from prime_rl.env.fork import FORK_DEPTH_KEY, ForkPoint, extract_fork_points
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
 
-MAX_FORK_DEPTH = 1
 _MAX_IDLE_STEPS = 1
 _NO_TAG = object()
+
+
+@dataclass(frozen=True)
+class _RolloutCandidate:
+    reward: float
+    fork_point: ForkPoint
 
 
 @dataclass
@@ -45,10 +59,14 @@ class _Candidate:
     task: vf.Task
     group_size: int
     step: int
+    depth: int
     mean_reward: float
     reward_variance: float
-    # One emitted ForkPoint per rollout that emitted at least one matching fork point.
-    fork_points: list[ForkPoint]
+    # One position-selected ForkPoint per rollout that emitted at least one matching point.
+    rollouts: list[_RolloutCandidate]
+
+    def fork_points(self) -> list[ForkPoint]:
+        return [rc.fork_point for rc in self.rollouts]
 
 
 @dataclass(frozen=True)
@@ -71,17 +89,68 @@ def _episode_fork_depth(episode: EpisodeHead) -> int:
     return max((int(t.info.get(FORK_DEPTH_KEY, 0)) for t in episode.traces), default=0)
 
 
-def _group_reward_stats(group: list[EpisodeHead]) -> tuple[float, float]:
-    """Return ``(mean, variance)`` of per-episode rewards in ``group``.
+def _group_reward_stats(rewards: list[float]) -> tuple[float, float]:
+    """Return ``(mean, variance)`` of per-episode rewards in a group.
 
     For binary ``{0, 1}`` rewards, ``variance`` equals ``r * (1 - r)`` exactly; for
     continuous or arbitrary-scale rewards, it measures empirical within-group spread
     without assuming rewards lie in ``[0, 1]``.
     """
-    rewards = [_episode_reward(ep) for ep in group]
     mean = sum(rewards) / len(rewards)
     variance = sum((r - mean) ** 2 for r in rewards) / len(rewards)
     return mean, variance
+
+
+def _select_position(
+    fork_points: list[ForkPoint],
+    strategy: PositionSelectionStrategy,
+    rng: random.Random,
+) -> ForkPoint:
+    n = len(fork_points)
+    if n == 1 or strategy == "first":
+        return fork_points[0]
+    if strategy == "last":
+        return fork_points[-1]
+    if strategy == "early":
+        return rng.choices(fork_points, weights=[n - i for i in range(n)], k=1)[0]
+    if strategy == "late":
+        return rng.choices(fork_points, weights=[i + 1 for i in range(n)], k=1)[0]
+    return rng.choice(fork_points)
+
+
+def _group_weight(candidate: _Candidate, strategy: GroupSelectionStrategy) -> float:
+    if strategy == "uniform":
+        return 1.0
+    if strategy == "variance":
+        return candidate.reward_variance
+    if strategy == "inv_pass_rate":
+        floor = 1.0 / max(candidate.group_size, 1)
+        return 1.0 / max(candidate.mean_reward, floor)
+    return math.sqrt(candidate.reward_variance)
+
+
+def _select_rollout(
+    candidate: _Candidate,
+    strategy: RolloutSelectionStrategy,
+    rng: random.Random,
+) -> _RolloutCandidate:
+    rollouts = candidate.rollouts
+    if len(rollouts) == 1 or strategy == "uniform":
+        return rng.choice(rollouts)
+    if strategy == "best":
+        best = max(rc.reward for rc in rollouts)
+        return rng.choice([rc for rc in rollouts if rc.reward == best])
+    if strategy == "worst":
+        worst = min(rc.reward for rc in rollouts)
+        return rng.choice([rc for rc in rollouts if rc.reward == worst])
+    mean = candidate.mean_reward
+    if strategy == "adv_sq":
+        weights = [(rc.reward - mean) ** 2 for rc in rollouts]
+    else:
+        weights = [abs(rc.reward - mean) for rc in rollouts]
+    if sum(weights) <= 0.0:
+        return rng.choice(rollouts)
+    return rng.choices(rollouts, weights=weights, k=1)[0]
 
 
 class PrefixReplayPool:
@@ -108,6 +177,8 @@ class PrefixReplayPool:
         self._last_dispatched = 0
         self._dispatched_by_tag_this_step: Counter[str] = Counter()
         self._last_dispatched_by_tag: Counter[str] = Counter()
+        self._max_depth_this_step = 0
+        self._last_max_depth = 0
         self._backfilled_this_step = 0
         self._last_backfilled = 0
         self._snapshots_emitted_this_step = 0
@@ -115,21 +186,21 @@ class PrefixReplayPool:
 
     @property
     def enabled(self) -> bool:
-        return any(bool(prefix_replay_tag_ratios(cfg)) for cfg in self._configs.values())
+        return any(bool(prefix_replay_tag_configs(cfg)) for cfg in self._configs.values())
 
-    def _tag_ratios(self, env_name: str) -> dict[str | None, float]:
+    def _tag_configs(self, env_name: str) -> dict[str | None, PrefixReplayTagConfig]:
         cfg = self._configs.get(env_name)
-        return prefix_replay_tag_ratios(cfg) if cfg is not None else {}
+        return prefix_replay_tag_configs(cfg) if cfg is not None else {}
 
     def reconfigure(self, configs: dict[str, PrefixReplayConfig]) -> None:
         self._configs = dict(configs)
         # Drop any candidate buckets whose env/tag is no longer active.
         for bucket_key in list(self._candidates):
             env_name, tag_key = bucket_key
-            if tag_key not in self._tag_ratios(env_name):
+            if tag_key not in self._tag_configs(env_name):
                 dropped = self._candidates.pop(bucket_key)
                 for candidate in dropped.values():
-                    self._retire_restore_paths(candidate.fork_points)
+                    self._retire_restore_paths(candidate.fork_points())
 
     def set_step(self, step: int) -> None:
         """Align the pool's current step (e.g. after orchestrator resume)."""
@@ -149,6 +220,7 @@ class PrefixReplayPool:
         if not group:
             return
 
+        ep_rewards = [_episode_reward(ep) for ep in group]
         ep_fps_list: list[list[ForkPoint]] = [
             [fp for t in ep.traces for fp in extract_fork_points(t.info)] for ep in group
         ]
@@ -158,13 +230,17 @@ class PrefixReplayPool:
 
         self._register_emitted_snapshots(all_fps)
 
-        tag_ratios = self._tag_ratios(env_name)
+        tag_configs = self._tag_configs(env_name)
         depth = max((_episode_fork_depth(ep) for ep in group), default=0)
-        mean_reward, reward_variance = _group_reward_stats(group)
+        if is_fork and depth == 0:
+            depth = 1
+        mean_reward, reward_variance = _group_reward_stats(ep_rewards)
 
-        # Disabled for this env, already forked, or uniform positive (solved) -> retire immediately.
+        # Natural stopping: disabled env, uniform positive (solved), or a forked branch that
+        # collapsed to zero variance (dead end or solved) -> retire immediately.
         uniform_solved = reward_variance == 0.0 and mean_reward > 0.0
-        if not tag_ratios or is_fork or depth >= MAX_FORK_DEPTH or uniform_solved:
+        dead_fork_branch = depth > 0 and reward_variance == 0.0
+        if not tag_configs or uniform_solved or dead_fork_branch:
             self._retire_restore_paths(all_fps)
             return
 
@@ -172,13 +248,14 @@ class PrefixReplayPool:
         task_key = str(task.key)
         kept_ids: set[int] = set()
 
-        for tag_key in tag_ratios:
-            matching_per_rollout: list[ForkPoint] = []
-            for ep_fps in ep_fps_list:
+        for tag_key, tag_cfg in tag_configs.items():
+            matching_rollouts: list[_RolloutCandidate] = []
+            for ep_reward, ep_fps in zip(ep_rewards, ep_fps_list):
                 matched = [fp for fp in ep_fps if tag_key is None or fp.tag == tag_key]
                 if matched:
-                    matching_per_rollout.append(matched[-1])
-            if not matching_per_rollout:
+                    picked_fp = _select_position(matched, tag_cfg.position, self._rng)
+                    matching_rollouts.append(_RolloutCandidate(reward=ep_reward, fork_point=picked_fp))
+            if not matching_rollouts:
                 continue
 
             candidate = _Candidate(
@@ -187,35 +264,42 @@ class PrefixReplayPool:
                 task=task,
                 group_size=group_size,
                 step=recorded_step,
+                depth=depth,
                 mean_reward=mean_reward,
                 reward_variance=reward_variance,
-                fork_points=matching_per_rollout,
+                rollouts=matching_rollouts,
             )
             bucket = self._candidates.setdefault((env_name, tag_key), {})
             prev = bucket.get(task_key)
-            if prev is None or (candidate.step, candidate.reward_variance) >= (prev.step, prev.reward_variance):
+            if prev is None or (candidate.step, candidate.depth, candidate.reward_variance) >= (
+                prev.step,
+                prev.depth,
+                prev.reward_variance,
+            ):
                 if prev is not None:
-                    self._retire_restore_paths(prev.fork_points)
+                    self._retire_restore_paths(prev.fork_points())
                 bucket[task_key] = candidate
-                kept_ids.update(id(fp) for fp in matching_per_rollout)
+                kept_ids.update(id(rc.fork_point) for rc in matching_rollouts)
 
         self._retire_restore_paths(fp for fp in all_fps if id(fp) not in kept_ids)
 
     def sample_for_env(self, env_name: str, group_id: str) -> SelectedFork | None:
-        """Probabilistically pop one latest fork for ``env_name`` according to its tag ratios."""
-        tag_ratios = self._tag_ratios(env_name)
-        if not tag_ratios:
+        """Probabilistically pop one latest fork for ``env_name`` according to its tag configs."""
+        tag_configs = self._tag_configs(env_name)
+        if not tag_configs:
             return None
 
         u = self._rng.random()
         chosen_tag: Any = _NO_TAG
+        chosen_cfg: PrefixReplayTagConfig | None = None
         cumulative = 0.0
-        for tag_key, ratio in tag_ratios.items():
-            cumulative += ratio
+        for tag_key, tag_cfg in tag_configs.items():
+            cumulative += tag_cfg.ratio
             if u < cumulative:
                 chosen_tag = tag_key
+                chosen_cfg = tag_cfg
                 break
-        if chosen_tag is _NO_TAG:
+        if chosen_tag is _NO_TAG or chosen_cfg is None:
             return None
 
         bucket = self._candidates.get((env_name, chosen_tag))
@@ -227,11 +311,11 @@ class PrefixReplayPool:
         if mixed:
             chosen_key, chosen = self._rng.choices(
                 mixed,
-                weights=[c.reward_variance for _, c in mixed],
+                weights=[_group_weight(c, chosen_cfg.group) for _, c in mixed],
                 k=1,
             )[0]
         else:
-            zeros = [(key, c) for key, c in items if c.reward_variance == 0.0 and c.mean_reward <= 0.0]
+            zeros = [(key, c) for key, c in items if c.reward_variance == 0.0 and c.mean_reward <= 0.0 and c.depth == 0]
             if not zeros:
                 return None
             chosen_key, chosen = self._rng.choice(zeros)
@@ -241,18 +325,21 @@ class PrefixReplayPool:
         if not bucket:
             self._candidates.pop((env_name, chosen_tag), None)
 
-        picked = self._rng.choice(chosen.fork_points)
-        self._retire_restore_paths(fp for fp in chosen.fork_points if fp is not picked)
+        picked_rc = _select_rollout(chosen, chosen_cfg.rollout, self._rng)
+        self._retire_restore_paths(rc.fork_point for rc in chosen.rollouts if rc is not picked_rc)
+        next_depth = chosen.depth + 1
+        picked_fp = picked_rc.fork_point.model_copy(update={"depth": next_depth})
 
         fork = SelectedFork(
             env_name=chosen.env_name,
             task=chosen.task,
             group_size=chosen.group_size,
-            fork_point=picked,
+            fork_point=picked_fp,
             tag_key=chosen_tag,
         )
         self._in_use[group_id] = fork
         self._dispatched_this_step += 1
+        self._max_depth_this_step = max(self._max_depth_this_step, next_depth)
         if chosen_tag is not None:
             self._dispatched_by_tag_this_step[chosen_tag] += 1
         return fork
@@ -264,13 +351,13 @@ class PrefixReplayPool:
 
         for bucket_key in list(self._candidates):
             env_name, tag_key = bucket_key
-            active = tag_key in self._tag_ratios(env_name)
+            active = tag_key in self._tag_configs(env_name)
             bucket = self._candidates[bucket_key]
             for task_key in list(bucket):
                 candidate = bucket[task_key]
                 if not active or (next_step - candidate.step) > _MAX_IDLE_STEPS:
                     bucket.pop(task_key)
-                    self._retire_restore_paths(candidate.fork_points)
+                    self._retire_restore_paths(candidate.fork_points())
                 else:
                     remaining_candidates += 1
             if not bucket:
@@ -281,6 +368,8 @@ class PrefixReplayPool:
         self._dispatched_this_step = 0
         self._last_dispatched_by_tag = self._dispatched_by_tag_this_step
         self._dispatched_by_tag_this_step = Counter()
+        self._last_max_depth = self._max_depth_this_step
+        self._max_depth_this_step = 0
         self._last_backfilled = self._backfilled_this_step
         self._backfilled_this_step = 0
         self._last_snapshots_emitted = self._snapshots_emitted_this_step
@@ -307,7 +396,7 @@ class PrefixReplayPool:
     def _iter_live_fork_points(self) -> Iterator[ForkPoint]:
         for bucket in self._candidates.values():
             for c in bucket.values():
-                yield from c.fork_points
+                yield from c.fork_points()
         for fork in self._in_use.values():
             yield fork.fork_point
 
@@ -373,6 +462,8 @@ class PrefixReplayPool:
             "prefix_replay/snapshots_emitted": float(self._last_snapshots_emitted),
             "prefix_replay/in_use": float(len(self._in_use)),
         }
+        if self._last_max_depth > 0:
+            out["prefix_replay/max_depth"] = float(self._last_max_depth)
         for tag, count in self._last_dispatched_by_tag.items():
             out[f"prefix_replay/dispatched/{tag}"] = float(count)
         return out
