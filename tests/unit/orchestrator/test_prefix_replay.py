@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,7 +18,12 @@ from prime_rl.configs.components.orchestrator.curriculum import (
     CurriculumConfig,
     DifficultyPoolSamplerConfig,
 )
-from prime_rl.configs.components.orchestrator.sources import TrainConfig, prefix_replay_tag_ratios
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayTagConfig,
+    TrainConfig,
+    prefix_replay_tag_configs,
+    prefix_replay_tag_ratios,
+)
 from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
@@ -307,10 +313,13 @@ def test_pool_immediately_replays_latest_rollouts_without_waiting_for_next_step(
     assert picked.fork_point.snapshot == {"id": "s1"}
 
 
-def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
+def test_pool_natural_stopping_and_unlimited_deep_forking():
+    """Uniform-positive groups and zero-variance forked branches stop naturally;
+    mixed forked groups deepen cleanly without a max_depth cap."""
     seen: list[dict] = []
     pool = PrefixReplayPool({"env": 1.0}, on_snapshots_seen=seen.extend)
 
+    # Uniform positive at depth 0 -> stopped immediately.
     fp_one = ForkPoint(snapshot={"id": "s_all1"}, restore_path="/tmp/all1.restore")
     pool.record_group(
         "env",
@@ -319,23 +328,57 @@ def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
         [_make_episode("env", "g1", 1.0, [fp_one], ep_id="e1"), _make_episode("env", "g1", 1.0, [], ep_id="e2")],
     )
 
-    fp_d1 = ForkPoint(snapshot={"id": "s_d1"}, restore_path="/tmp/d1.restore")
+    # All-fail dead end at depth 1 -> stopped naturally (no backfill for depth > 0).
+    fp_dead = ForkPoint(snapshot={"id": "s_dead"}, restore_path="/tmp/dead.restore")
     pool.record_group(
         "env",
-        _make_task("t_d1"),
+        _make_task("t_dead"),
         2,
         [
-            _make_episode("env", "g2", 0.0, [fp_d1], fork_depth=1, ep_id="e3"),
-            _make_episode("env", "g2", 1.0, [], fork_depth=1, ep_id="e4"),
+            _make_episode("env", "g2", 0.0, [fp_dead], fork_depth=1, ep_id="e3"),
+            _make_episode("env", "g2", 0.0, [], fork_depth=1, ep_id="e4"),
         ],
         is_fork=True,
     )
 
+    # Mixed forked group at depth 1 -> eligible and deepens to depth 2 -> depth 3.
+    fp_d1 = ForkPoint(snapshot={"id": "s_d1"}, restore_path="/tmp/d1.restore")
+    pool.record_group(
+        "env",
+        _make_task("t_deep"),
+        2,
+        [
+            _make_episode("env", "g3", 0.0, [fp_d1], fork_depth=1, ep_id="e5"),
+            _make_episode("env", "g3", 1.0, [], fork_depth=1, ep_id="e6"),
+        ],
+        is_fork=True,
+    )
+
+    fork_d2 = pool.sample_for_env("env", "g-d2")
+    assert fork_d2 is not None
+    assert fork_d2.task.key == "t_deep"
+    assert fork_d2.fork_point.depth == 2
+
+    fp_d2 = ForkPoint(snapshot={"id": "s_d2"}, restore_path="/tmp/d2.restore")
+    pool.record_group(
+        "env",
+        _make_task("t_deep"),
+        2,
+        [
+            _make_episode("env", "g-d2", 0.0, [fp_d2], fork_depth=2, ep_id="e7"),
+            _make_episode("env", "g-d2", 1.0, [], fork_depth=2, ep_id="e8"),
+        ],
+        is_fork=True,
+    )
+    fork_d3 = pool.sample_for_env("env", "g-d3")
+    assert fork_d3 is not None
+    assert fork_d3.fork_point.depth == 3
+
     retired = pool.advance_step(next_step=1)
-    assert pool.sample_for_env("env", "g") is None
-    assert {s["id"] for s in seen} == {"s_all1", "s_d1"}
-    assert pool.live_snapshot_ids() == set()
-    assert retired == ["/tmp/all1.restore", "/tmp/d1.restore"]
+    assert {s["id"] for s in seen} == {"s_all1", "s_dead", "s_d1", "s_d2"}
+    assert pool.live_snapshot_ids() == {"s_d1", "s_d2"}
+    assert retired == ["/tmp/all1.restore", "/tmp/dead.restore"]
+    assert pool.metrics()["prefix_replay/max_depth"] == 3.0
 
 
 def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
@@ -1138,3 +1181,295 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
     orch.config = SimpleNamespace(output_dir=tmp_path)
     orch.cleanup_prefix_replay_files([spilled.restore_path])
     assert not (tmp_path / "prefix_replay" / f"{spilled.restore_path.rsplit('/', 1)[-1]}").exists()
+
+
+# ── Structured tag config, heuristics & deep-fork worker tests ────────────────
+
+
+def test_structured_prefix_replay_tag_config_validation_and_live_diff():
+    from prime_rl.utils.diff import diff_config
+
+    env = {"taskset": {"id": "harbor"}}
+    cfg = TrainConfig.model_validate(
+        {
+            "prefix_replay": {
+                "post_compaction": {
+                    "ratio": 0.25,
+                    "group": "inv_pass_rate",
+                    "rollout": "adv_sq",
+                    "position": "early",
+                },
+                "end_of_rollout": 0.10,
+            },
+            "source": [
+                {"name": "swe", "env": env},
+                {
+                    "name": "math",
+                    "env": env,
+                    "prefix_replay": {"end_of_rollout": {"ratio": 0.20, "position": "last"}},
+                },
+            ],
+        }
+    )
+
+    swe_tags = prefix_replay_tag_configs(cfg.source[0].prefix_replay)
+    assert set(swe_tags) == {"post_compaction", "end_of_rollout"}
+    assert swe_tags["post_compaction"] == PrefixReplayTagConfig(
+        ratio=0.25, group="inv_pass_rate", rollout="adv_sq", position="early"
+    )
+    assert swe_tags["end_of_rollout"] == PrefixReplayTagConfig(ratio=0.10)
+    assert prefix_replay_tag_ratios(cfg.source[0].prefix_replay) == {"post_compaction": 0.25, "end_of_rollout": 0.10}
+
+    math_tags = prefix_replay_tag_configs(cfg.source[1].prefix_replay)
+    assert set(math_tags) == {"end_of_rollout"}
+    assert math_tags["end_of_rollout"].position == "last"
+
+    # Reject sum > 1.0, bool ratio inside table, and unknown strategy.
+    with pytest.raises(ValueError, match="<= 1.0"):
+        TrainConfig.model_validate(
+            {
+                "prefix_replay": {"a": {"ratio": 0.7}, "b": 0.4},
+                "source": [{"env": env}],
+            }
+        )
+    with pytest.raises(ValueError, match="bool"):
+        TrainConfig.model_validate(
+            {
+                "prefix_replay": {"a": {"ratio": True}},
+                "source": [{"env": env}],
+            }
+        )
+    with pytest.raises(ValueError):
+        TrainConfig.model_validate(
+            {
+                "prefix_replay": {"a": {"ratio": 0.2, "rollout": "unknown"}},
+                "source": [{"env": env}],
+            }
+        )
+
+    # Live config diff accepts swapping strategy / float <-> table without frozen errors.
+    cfg2 = TrainConfig.model_validate(
+        {
+            "prefix_replay": {"post_compaction": {"ratio": 0.30, "rollout": "abs_adv", "position": "late"}},
+            "source": [
+                {"name": "swe", "env": env},
+                {"name": "math", "env": env, "prefix_replay": 0.0},
+            ],
+        }
+    )
+    diff = diff_config(cfg, cfg2)
+    assert not diff.frozen
+    assert any("prefix_replay" in c.path for c in diff.changes)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "expected_favored"),
+    [
+        ("inv_pass_rate", "hard"),
+        ("variance", "mid"),
+        ("abs_adv", "mid"),
+    ],
+)
+def test_pool_group_selection_strategies(strategy, expected_favored):
+    """Compare hard (1/16 pass) vs mid (8/16 pass) group selection under each strategy."""
+    counts = Counter()
+    for trial in range(400):
+        pool = PrefixReplayPool(
+            {"env": {"t": PrefixReplayTagConfig(ratio=1.0, group=strategy)}},
+            seed=trial,
+        )
+        hard_group = [
+            _make_episode("env", "gh", 1.0 if i == 0 else 0.0, [ForkPoint(tag="t")], ep_id=f"h{i}") for i in range(16)
+        ]
+        mid_group = [
+            _make_episode("env", "gm", 1.0 if i < 8 else 0.0, [ForkPoint(tag="t")], ep_id=f"m{i}") for i in range(16)
+        ]
+        pool.record_group("env", _make_task("hard"), 16, hard_group)
+        pool.record_group("env", _make_task("mid"), 16, mid_group)
+        picked = pool.sample_for_env("env", f"g-{trial}")
+        assert picked is not None
+        counts[picked.task.key] += 1
+
+    if expected_favored == "hard":
+        # inv_pass_rate: hard weight = 16, mid weight = 2 -> ~89% hard.
+        assert counts["hard"] > 300
+    elif strategy == "variance":
+        # variance: hard = 15/256 (~0.059), mid = 0.25 -> ~81% mid.
+        assert counts["mid"] > 280
+    else:
+        # abs_adv (std): hard = sqrt(15)/16 (~0.242), mid = 0.5 -> ~67% mid (flatter than variance).
+        assert 220 < counts["mid"] < 320
+
+    # uniform gives ~50/50 across mixed groups.
+    u_counts = Counter()
+    for trial in range(400):
+        pool = PrefixReplayPool({"env": {"t": PrefixReplayTagConfig(ratio=1.0, group="uniform")}}, seed=trial)
+        hard_group = [
+            _make_episode("env", "gh", 1.0 if i == 0 else 0.0, [ForkPoint(tag="t")], ep_id=f"h{i}") for i in range(16)
+        ]
+        mid_group = [
+            _make_episode("env", "gm", 1.0 if i < 8 else 0.0, [ForkPoint(tag="t")], ep_id=f"m{i}") for i in range(16)
+        ]
+        pool.record_group("env", _make_task("hard"), 16, hard_group)
+        pool.record_group("env", _make_task("mid"), 16, mid_group)
+        picked = pool.sample_for_env("env", f"g-{trial}")
+        assert picked is not None
+        u_counts[picked.task.key] += 1
+    assert 150 < u_counts["hard"] < 250
+
+
+def test_pool_rollout_selection_strategies():
+    """Verify abs_adv (50/50), adv_sq (rare outlier), best, worst, and uniform."""
+
+    def _run(strategy, n_pass, trials=500):
+        picked_pass = 0
+        for trial in range(trials):
+            pool = PrefixReplayPool(
+                {"env": {"t": PrefixReplayTagConfig(ratio=1.0, rollout=strategy)}},
+                seed=trial,
+            )
+            group = [
+                _make_episode(
+                    "env",
+                    "g",
+                    1.0 if i < n_pass else 0.0,
+                    [ForkPoint(tag="t", metadata={"passed": i < n_pass})],
+                    ep_id=f"e{i}",
+                )
+                for i in range(16)
+            ]
+            pool.record_group("env", _make_task("task"), 16, group)
+            fork = pool.sample_for_env("env", f"g-{trial}")
+            assert fork is not None
+            if fork.fork_point.metadata["passed"]:
+                picked_pass += 1
+        return picked_pass / trials
+
+    # abs_adv: exact 50/50 pass/fail on BOTH 1/16 (hard) and 15/16 (pass^k) groups.
+    assert 0.42 < _run("abs_adv", n_pass=1) < 0.58
+    assert 0.42 < _run("abs_adv", n_pass=15) < 0.58
+
+    # adv_sq: ~15/16 (93.75%) rare pass on 1/16; ~1/16 (6.25%) pass (~94% rare fail) on 15/16.
+    assert _run("adv_sq", n_pass=1) > 0.88
+    assert _run("adv_sq", n_pass=15) < 0.12
+
+    # uniform: follows group pass rate (~1/16).
+    assert _run("uniform", n_pass=1) < 0.12
+
+    # best / worst are deterministic on binary rewards.
+    assert _run("best", n_pass=1, trials=50) == 1.0
+    assert _run("worst", n_pass=15, trials=50) == 0.0
+
+
+def test_pool_position_selection_strategies_and_immediate_retirement():
+    """Verify first/last/early/late/uniform position selection and immediate retirement of unchosen restores."""
+
+    def _sample_positions(strategy, trials=400):
+        counts = Counter()
+        for trial in range(trials):
+            pool = PrefixReplayPool(
+                {"env": {"t": PrefixReplayTagConfig(ratio=1.0, position=strategy)}},
+                seed=trial,
+            )
+            fps = [ForkPoint(tag="t", metadata={"pos": i}, restore_path=f"/tmp/p{i}.restore") for i in range(4)]
+            group = [
+                _make_episode("env", "g", 1.0, fps, ep_id="e0"),
+                _make_episode("env", "g", 0.0, [], ep_id="e1"),
+            ]
+            pool.record_group("env", _make_task("task"), 2, group)
+            # Unchosen 3 positions are retired immediately at record_group time.
+            retired = pool.drain_restore_paths()
+            assert len(retired) == 3
+            fork = pool.sample_for_env("env", "g-out")
+            assert fork is not None
+            pos = fork.fork_point.metadata["pos"]
+            assert f"/tmp/p{pos}.restore" not in retired
+            counts[pos] += 1
+        return counts
+
+    assert _sample_positions("first", trials=20) == {0: 20}
+    assert _sample_positions("last", trials=20) == {3: 20}
+
+    early = _sample_positions("early")
+    assert early[0] > early[3] * 2
+
+    late = _sample_positions("late")
+    assert late[3] > late[0] * 2
+
+    uniform = _sample_positions("uniform")
+    assert all(60 < uniform[i] < 140 for i in range(4))
+
+
+@pytest.mark.asyncio
+async def test_worker_strips_inherited_fork_points_and_preserves_multi_depth(tmp_path):
+    """Deep forks strip inherited FORK_POINTS_KEY on restore and stamp fork_point.depth."""
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, write_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    restore_dir = tmp_path / "restores"
+    parent_point = {
+        "episode_point": 1,
+        "episode_id": "parent-ep",
+        "calls": [
+            {
+                "state": "running",
+                "trace": {
+                    "id": "parent-t1",
+                    "nodes": [{}, {}],
+                    "info": {
+                        FORK_POINTS_KEY: [{"tag": "post_compaction", "restore_path": "/old/stale.restore"}],
+                        "keep_me": True,
+                    },
+                },
+            }
+        ],
+    }
+    (restore_path,) = write_restores(restore_dir, [("parent-ep", parent_point)])
+    assert restore_path is not None
+
+    captured_slots = []
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        captured_slots.append(slot)
+        t = _make_real_trace(num_nodes=3, tokens_per_node=2)
+        t.id = slot.restore["calls"][0]["trace"]["id"]
+        return vf.Episode(
+            id=slot.id,
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[t],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    fp = ForkPoint(restore_path=str(restore_path), depth=3)
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+        fork_point=fp.model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-deep")
+    finally:
+        set_save_root(None)
+
+    restored_info = captured_slots[0].restore["calls"][0]["trace"]["info"]
+    assert FORK_POINTS_KEY not in restored_info
+    assert restored_info["keep_me"] is True
+    assert resp.head is not None
+    assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 3
+    assert resp.head["traces"][0]["trainable_tokens"] == 2

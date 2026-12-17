@@ -679,17 +679,25 @@ Rollout prefix replay starts a configured fraction of new task groups from a pre
 
 ### Configuration
 
-`prefix_replay` is a `Live()` field on both `[orchestrator.train]` (default inherited by all sources) and `[[orchestrator.train.source]]` (per-env override). Set a single float to match any tag, or a `{tag = ratio}` table whose values sum to `<= 1.0` (`0.0` / `{}` disables):
+`prefix_replay` is a `Live()` field on both `[orchestrator.train]` (default inherited by all sources) and `[[orchestrator.train.source]]` (per-env override). Set a single float to match any tag, a `{tag = ratio}` map, or a per-tag table customizing `group`, `rollout`, and `position` selection (ratios sum to `<= 1.0`; `0.0` / `{}` disables):
 
 ```toml
-# Catch-all ratio (any tag):
+# Shorthand (uses defaults: group="abs_adv", rollout="abs_adv", position="uniform"):
 # [orchestrator.train]
-# prefix_replay = 0.25
+# prefix_replay = { post_compaction = 0.20, end_of_rollout = 0.10 }
 
-# Or per-tag ratios directly under [orchestrator.train.prefix_replay]:
-[orchestrator.train.prefix_replay]
-post_compaction = 0.20
-end_of_rollout = 0.10
+# Or per-tag tables with tailored heuristics:
+[orchestrator.train.prefix_replay.post_compaction]
+ratio = 0.20
+group = "abs_adv"     # "abs_adv" | "variance" | "uniform" | "inv_pass_rate"
+rollout = "adv_sq"    # "abs_adv" | "adv_sq" | "uniform" | "best" | "worst"
+position = "uniform"  # "uniform" | "early" | "late" | "first" | "last"
+
+[orchestrator.train.prefix_replay.end_of_rollout]
+ratio = 0.10
+group = "abs_adv"
+rollout = "abs_adv"   # exact 50/50 pass/fail on binary groups (avoids sycophantic flipping)
+position = "last"
 
 [[orchestrator.train.source]]
 name = "scaleswe"
@@ -715,7 +723,11 @@ prefix_replay = 0.0  # disabled
 
 - **Per-env draw**: `TrainSource` picks the env using configured env `ratio`s first, then draws once from that env's tag probabilities (remainder draws a fresh task), so one env's forks never starve another.
 - **Immediate latest pool**: candidates are forkable as soon as a group finishes; idle leftovers older than one completed step are evicted on step advance.
-- **Variance-weighted, non-recursive**: `MAX_FORK_DEPTH = 1`; uniform positive groups are skipped; mixed groups are sampled without replacement weighted by empirical within-group reward variance (equals $r(1-r)$ for binary rewards); non-positive zero-variance groups serve as uniform backfill. Within a selected group, one rollout is picked uniformly (including passing rollouts, avoiding sycophantic flipping on reflection prompts).
+- **Heuristics**:
+  - *Group* (across mixed groups, without replacement): `abs_adv` (default, weighted by $\sigma = \sqrt{\text{Var}(r)}$), `variance` ($\text{Var}(r)$), `uniform`, or `inv_pass_rate` ($1/\bar{r}$, favors harder tasks). Non-positive zero-variance fresh groups (`depth == 0`) serve as uniform backfill.
+  - *Rollout* (within a group): `abs_adv` (default, $|r_i - \bar{r}|$ — exact 50/50 pass/fail on binary groups), `adv_sq` ($(r_i - \bar{r})^2$ — picks rare passes on hard tasks and rare fails on `pass^k` tail tasks), `uniform`, `best`, or `worst`.
+  - *Position* (within a rollout emitting multiple matching points): `uniform` (default), `early`, `late` (linearly weighted), `first`, or `last`. Unchosen positions' `.restore` files are retired immediately.
+- **Deep forking with natural stopping**: forked groups with mixed rewards can fork again across steps without a `max_depth` cap. `EnvWorker` strips inherited `prime_rl.fork_points` on restore so prefixes strictly advance, uniform-positive groups are always skipped, and forked branches (`depth > 0`) that collapse to zero reward variance stop automatically.
 - **Curriculum & snapshot GC**: forked groups skip difficulty-pool sampler updates (`observe_sampler=False`). Emitted sandbox snapshots register in `SnapshotLedger.orphan`, stay pinned via `held_ids` while live, and are swept outside `sink_lock`.
 
 ### Emitting & Consuming Fork Points

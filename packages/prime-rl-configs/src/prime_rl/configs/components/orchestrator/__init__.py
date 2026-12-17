@@ -35,6 +35,9 @@ from prime_rl.configs.components.orchestrator.sources import (
 from prime_rl.configs.components.orchestrator.sources import (
     PrefixReplayConfig as PrefixReplayConfig,
 )
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayTagConfig as PrefixReplayTagConfig,
+)
 from prime_rl.utils.diff import Live
 
 
