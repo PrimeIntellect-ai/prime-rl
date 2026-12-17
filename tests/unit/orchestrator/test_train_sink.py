@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import weakref
+from collections import defaultdict
 from types import SimpleNamespace
 
 import numpy as np
@@ -493,27 +494,37 @@ def test_truncated_sampling_requires_replayed_support(support):
     asyncio.run(run())
 
 
+def rae_off_baseline() -> RAEAlgorithm:
+    """RAE with a running baseline of 0.5, so each test reward earns a nonzero advantage."""
+    algorithm = RAEAlgorithm(RAEAlgoConfig(), None)
+    algorithm.baselines = defaultdict(lambda: 0.5)
+    return algorithm
+
+
 @pytest.mark.parametrize("reward", [1.0, 0.0, -1.0])
 @pytest.mark.parametrize(
-    ("algorithm", "expected_queued"),
+    ("make_algorithm", "expected_queued"),
     [
-        (GRPOAlgorithm(GRPOAlgoConfig(), None), False),
-        (EchoAlgorithm(EchoAlgoConfig(), None), False),
-        (RAEAlgorithm(RAEAlgoConfig(), None), True),
-        (DebugAlgorithm(DebugAlgoConfig(), None), True),
+        (lambda: GRPOAlgorithm(GRPOAlgoConfig(), None), False),
+        (lambda: EchoAlgorithm(EchoAlgoConfig(), None), False),
+        (rae_off_baseline, True),
+        (lambda: DebugAlgorithm(DebugAlgoConfig(), None), True),
         (
-            OPDAlgorithm(OPDAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None),
+            lambda: OPDAlgorithm(
+                OPDAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None
+            ),
             True,
         ),
         (
-            SFTDistillAlgorithm(
+            lambda: SFTDistillAlgorithm(
                 SFTAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None
             ),
             True,
         ),
     ],
 )
-def test_sink_skips_uniform_reward_for_group_relative_algorithms(algorithm, expected_queued, reward):
+def test_sink_skips_uniform_reward_for_group_relative_algorithms(make_algorithm, expected_queued, reward):
+    algorithm = make_algorithm()
     observed = []
     closed = []
 
