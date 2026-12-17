@@ -457,8 +457,10 @@ class TrainMetrics(EpisodeMetrics):
 
 
 def verdict(trace) -> bool | None:
-    """A trace's pass verdict for the solve metrics: an errored trace did not pass."""
-    return False if trace.has_error else trace.passed
+    """A trace's pass verdict for the solve metrics: an errored trace the env did not judge did not pass."""
+    if trace.passed is not None:
+        return trace.passed
+    return False if trace.has_error else None
 
 
 def solve_counts(groups: Iterable[list[bool] | None]) -> tuple[dict[str, float], int]:

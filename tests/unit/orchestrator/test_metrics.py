@@ -478,3 +478,10 @@ def test_an_errored_trace_does_not_hide_its_siblings_verdicts():
     ]
     out = train_wandb(group)
     assert out["train/agg/all/agent/solved_some"] == 1.0
+
+
+def test_an_errored_trace_keeps_the_verdict_the_env_gave_it():
+    # e.g. a rollout the env scored as solved, then marked errored by a later timeout
+    group = [mk(reward=0.7, passed=True, group_id="A"), mk(reward=0.8, passed=True, has_error=True, group_id="A")]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_all"] == 1.0
