@@ -103,7 +103,8 @@ class Package:
         return names
 
     def definitions(self) -> set[str]:
-        """Names the package defines: modules, functions, classes, parameters, and module or class attributes."""
+        """Names the package defines: modules, functions, classes, parameters, module or class attributes, and
+        names that a module imports, which others can reach as its attributes."""
         names = {part for module in self.sources for part in module.split(".")}
         for text in self.sources.values():
             tree = ast.parse(text)
@@ -116,6 +117,7 @@ class Package:
                     names.add(node.attr)
             for stmt in nested_statements(tree.body):
                 names.update(definitions(stmt))
+                names.update(import_bindings(stmt, "", False))
                 if isinstance(stmt, ast.ClassDef):
                     for member in nested_statements(stmt.body):
                         names.update(definitions(member))
@@ -318,11 +320,12 @@ def parameters(function: ast.AST) -> str:
 
 
 def code(function: ast.AST) -> str:
-    """The function without its docstring, so that a docstring edit is no change."""
+    """The whole function except its docstring, so that a docstring edit is no change."""
     body = function.body
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
         body = body[1:]
-    return "".join(ast.dump(node) for node in [*body, function.args, function.returns or ast.Pass()])
+    parts = [*function.decorator_list, function.args, function.returns or ast.Pass(), *body]
+    return type(function).__name__ + "".join(ast.dump(node) for node in parts)
 
 
 def section(title: str, lines: list[str]) -> None:

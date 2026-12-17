@@ -5,27 +5,25 @@ description: How to bump a core dependency of prime-rl - the method every bump s
 
 # Bump a core dependency
 
-Choose the dependency first, then apply the shared method below.
+Read the notes for the dependency first, then follow the steps below.
 
-- **vLLM**: see `bump-vllm/SKILL.md`. It has the most patches and its own GPU validation.
-- **torch**: vLLM pins it exactly, so it normally moves with vLLM. The `prime-kernels`, `deep-ep`,
+- `vllm`: see `bump-vllm/SKILL.md`. It has the most patches and its own GPU validation.
+- `torch`: vLLM pins it exactly, so it normally moves with vLLM. The `prime-kernels`, `deep-ep`,
   `deep-select` and `torchao` wheels must be rebuilt for it first (see the `kernels` skill). Almost
   every file imports torch, so work from the other sections of `check_bump.py`, not its file list. The
   check reads Python only: it does not see changes in `torch._C` or in op schemas.
-- **FlashInfer**: vLLM pins `flashinfer-python`. Move `flashinfer-cubin` and `flashinfer-jit-cache` to
+- `flashinfer`: vLLM pins `flashinfer-python`. Move `flashinfer-cubin` and `flashinfer-jit-cache` to
   the same version.
-- **nvidia-cudnn-frontend**: `trainer/models/kernels/cudnn_dsa_patch.py` patches its private API. Run
+- `nvidia-cudnn-frontend`: `trainer/models/kernels/cudnn_dsa_patch.py` patches its private API. Run
   `tests/unit/train/models/test_cudnn_dsa_call_contract.py` and the DSA cases of
   `tests/unit/train/models/test_vllm_parity.py`.
-- **transformers**: stay inside the range in vLLM's `Requires-Dist`.
-- **verifiers, renderers** (`deps/`): read `git -C deps/<name> log -p <old>..<new>` for API changes, then
+- `transformers`: stay inside the range in vLLM's `Requires-Dist`.
+- `verifiers`, `renderers` (`deps/`): read `git -C deps/<name> log -p <old>..<new>` for API changes, then
   move the submodule commit.
 
 When a dependency needs more than a few lines, give it its own sub-skill next to `bump-vllm`.
 
-## Shared method
-
-### Compare the two versions
+## Compare the two versions
 
 `check_bump.py` compares the Python sources of two versions with prime-rl's use of them. It takes an
 import name and two wheels, or two directories that hold the package:
@@ -51,14 +49,14 @@ The check compares names, not types. It misses an attribute that moved off one c
 on another, and a changed return value. For each file in scope, also read the upstream diff of the
 classes it uses. Short package names give more false alarms.
 
-### Delete or keep each patch, with evidence
+## Delete or keep each patch, with evidence
 
 - **Delete** a patch only when the new version contains the fix and the patch's test passes without it.
   If upstream covers part of the fix, keep only the rest.
 - **Keep** a patch only when it is still needed. Turn it into a no-op and show that its test fails. Put
   the result in the PR's `Change removed | Result` table.
 
-### Refresh pins and comments
+## Refresh pins and comments
 
 Update these in `pyproject.toml`:
 
