@@ -5,8 +5,9 @@ from pydantic import AfterValidator, Field
 from prime_rl.configs.base import BaseConfig
 
 # Launcher-managed env vars that a component's `env_vars` must not set: the process's GPUs, the
-# run's identity, which also names its W&B run, the wiring, the admin token and the attempt. A process sets its `env_vars` over the env its
-# launcher gives it, so they would override the launcher's values — reject them instead.
+# run's identity, which also names its W&B run, the wiring, the admin token and the attempt. A
+# process sets its `env_vars` over the env its launcher gives it, so they would override the
+# launcher's values — reject them instead.
 PROTECTED_ENV_VARS = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
