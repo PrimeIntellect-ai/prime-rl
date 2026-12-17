@@ -40,6 +40,8 @@ IGNORE = ["**/.git", "**/.venv", "**/__pycache__", "**/*.pyc"]
 # The packages that write the compile caches. Each cache keys its entries by what it compiles and the compiler's
 # version, so other dependency bumps keep the caches warm: cold caches slow the full suite from ~10 min to over 45 min.
 COMPILE_STACK = ("torch", "triton", "vllm", "tilelang", "nvidia-cuda-nvcc")
+# Jobs that run at once while the compile caches are cold
+COLD_MAX_RUNNING = 8
 
 
 def tracked_files(*paths: str) -> list[str]:
@@ -107,7 +109,7 @@ image = (
         " && rm src/prime_rl/_stub.py"
     )
 )
-for directory in ("src", "tests", "dev", "recipes", "tools"):
+for directory in ("src", "tests", "dev", "recipes", "tools", "scripts"):
     image = image.add_local_dir(REPO / directory, f"{REMOTE_REPO}/{directory}", ignore=IGNORE)
 image = image.add_local_python_source("gpu_ci")
 
@@ -152,9 +154,6 @@ class Job:
     timeout: int
     exit_code: int | None = None
     seconds: float = 0.0
-    peak_gib: float = 0.0
-    """The most GPU memory its processes held on one GPU"""
-    session: int | None = None
 
 
 def jobs_of(suite: Suite, group: Group) -> list[Job]:
@@ -186,7 +185,6 @@ def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) ->
             text=True,
             start_new_session=True,
         )
-        job.session = process.pid
         timer = threading.Timer(job.timeout, os.killpg, (process.pid, signal.SIGKILL))
         timer.start()
         for line in process.stdout:
@@ -200,42 +198,25 @@ def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) ->
     job.seconds = time.time() - started
 
 
-def gpu_memory() -> tuple[list[float], dict[int, dict[int, float]]]:
-    """Free GiB per GPU, and the GiB each process holds, by process id and GPU."""
-    gib = lambda mib: int(mib) / 1024  # noqa: E731
-    query = ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"]
-    gpus = [line.split(", ") for line in subprocess.run(query, capture_output=True, text=True).stdout.splitlines()]
-    index = {uuid: int(gpu) for gpu, uuid, _ in gpus}
-    query = ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits"]
-    held = {}
-    for line in subprocess.run(query, capture_output=True, text=True).stdout.splitlines():
-        pid, uuid, mib = line.split(", ")
-        held.setdefault(int(pid), {})[index[uuid]] = gib(mib)
-    return [gib(free) for _, _, free in gpus], held
+def gpu_memory(field: str) -> list[float]:
+    """`memory.free` or `memory.used` of each GPU, in GiB. Modal's sandbox hides which process holds the memory."""
+    query = ["nvidia-smi", f"--query-gpu={field}", "--format=csv,noheader,nounits"]
+    return [int(mib) / 1024 for mib in subprocess.run(query, capture_output=True, text=True, check=True).stdout.split()]
 
 
-def record_peaks(jobs: list[Job], done: threading.Event) -> None:
-    """Record each running job's peak GPU memory: its processes share its session id."""
+def record_peaks(peaks: list[float], done: threading.Event) -> None:
     while not done.wait(2):
-        _, held = gpu_memory()
-        by_session = {}
-        for pid, per_gpu in held.items():
-            with contextlib.suppress(ProcessLookupError):
-                session = by_session.setdefault(os.getsid(pid), {})
-                for gpu, gib in per_gpu.items():
-                    session[gpu] = session.get(gpu, 0.0) + gib
-        for job in jobs:
-            if job.session in by_session:
-                job.peak_gib = max(job.peak_gib, *by_session[job.session].values())
+        peaks[:] = map(max, peaks, gpu_memory("memory.used"))
 
 
-def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
-    """Run the jobs side by side, each as soon as its GPU memory is free: the memory the running jobs did not reserve
-    (`Group.vram`), and the memory the GPU reports free. The first jobs start first."""
-    free, _ = gpu_memory()
-    free = [gib - 4 for gib in free]
+def run_jobs(jobs: list[Job], env: dict[str, str], max_running: int) -> list[float]:
+    """Run the jobs side by side, at most `max_running` at once, each as soon as its GPU memory is free: the memory the
+    running jobs did not reserve (`Group.vram`), and the memory the GPU reports free. The first jobs start first.
+    Returns the peak GiB used on each GPU."""
+    free = [gib - 4 for gib in gpu_memory("memory.free")]
+    peaks = [0.0] * len(free)
     waiting, changed, done = list(jobs), threading.Condition(), threading.Event()
-    threading.Thread(target=record_peaks, args=(jobs, done), daemon=True).start()
+    threading.Thread(target=record_peaks, args=(peaks, done), daemon=True).start()
 
     def work(job: Job, gpus: list[int], port_offset: int) -> None:
         run_job(job, gpus, port_offset, env)
@@ -247,8 +228,10 @@ def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
     threads = []
     with changed:
         while waiting:
-            reported, _ = gpu_memory()
+            reported = gpu_memory("memory.free")
             for job in list(waiting):
+                if sum(thread.is_alive() for thread in threads) >= max_running:
+                    break
                 gpus = sorted(sorted(range(len(free)), key=lambda gpu: -free[gpu])[: job.gpus])
                 if all(min(free[gpu], reported[gpu] - 4) >= job.vram for gpu in gpus):
                     waiting.remove(job)
@@ -263,6 +246,7 @@ def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
     for thread in threads:
         thread.join()
     done.set()
+    return peaks
 
 
 @app.function(
@@ -273,8 +257,9 @@ def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
 )
 def run_groups(
     jobs: list[Job], gpu: str, suite: str, stack_hash: str, ref_name: str
-) -> tuple[list[Job], bytes, float, float]:
-    """Run the jobs. Returns them with their results, a tarball of their logs, and the start time and duration."""
+) -> tuple[list[Job], list[float], bytes, float, float]:
+    """Run the jobs. Returns them with their results, the peak GiB used per GPU, a tarball of their logs, and the start
+    time and duration."""
     started = time.time()
     compile_cache = Path("/root/.cache/compile")
     hub_cache = Path("/root/.cache/huggingface/hub")
@@ -310,7 +295,9 @@ def run_groups(
     gpus = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
     region = os.environ.get("MODAL_REGION")
     print(f"{', '.join(gpus.stdout.splitlines())} in {region}; caches restored in {time.time() - started:.0f}s")
-    run_jobs(jobs, env)
+    # Cold compile caches make every job compile on the CPU, and the jobs' own timeouts assume their share of it
+    warm = bool(restored[compile_cache])
+    peaks = run_jobs(jobs, env, max_running=len(jobs) if warm else COLD_MAX_RUNNING)
     for target, archive in archives.items():
         save_cache(archive, target, restored[target])
     cache.commit()
@@ -320,7 +307,7 @@ def run_groups(
         for path in Path(OUTPUTS).rglob("*.log"):
             if not path.is_symlink():
                 tar.add(path, arcname=path.relative_to(OUTPUTS))
-    return jobs, artifacts.getvalue(), started, time.time() - started
+    return jobs, peaks, artifacts.getvalue(), started, time.time() - started
 
 
 @app.local_entrypoint()
@@ -337,7 +324,7 @@ async def main(suite: str = "tiny", groups: str = ""):
     for group in [by_name[name] for name in groups.split(",")] if groups else test_suite.groups:
         by_gpu.setdefault(group.gpu, []).append(group)
 
-    async def run(gpu: str, selected: list[Group]) -> tuple[list[Job], float, float]:
+    async def run(gpu: str, selected: list[Group]) -> tuple[list[Job], list[float], float, float]:
         jobs = [job for group in selected for job in jobs_of(test_suite, group)]
         fn = run_groups.with_options(
             gpu=f"{gpu}:{max(job.gpus for job in jobs)}",
@@ -347,10 +334,10 @@ async def main(suite: str = "tiny", groups: str = ""):
             timeout=2 * max(job.timeout for job in jobs),
         )
         spawned = time.time()
-        jobs, artifacts, started, duration = await fn.remote.aio(jobs, gpu, suite, stack_hash, ref_name)
+        jobs, peaks, artifacts, started, duration = await fn.remote.aio(jobs, gpu, suite, stack_hash, ref_name)
         with tarfile.open(fileobj=io.BytesIO(artifacts)) as tar:
             tar.extractall(artifacts_dir, filter="data")
-        return jobs, started - spawned, duration
+        return jobs, peaks, started - spawned, duration
 
     if artifacts_dir.exists():
         shutil.rmtree(artifacts_dir)
@@ -362,16 +349,14 @@ async def main(suite: str = "tiny", groups: str = ""):
             failed = True
             print(f"\n{gpu}: error: {result!r}")
             continue
-        jobs, startup, duration = result
+        jobs, peaks, startup, duration = result
         failed |= any(job.exit_code != 0 for job in jobs)
         gpus = max(job.gpus for job in jobs)
-        print(
-            f"\n{gpus}x{gpu}: startup {startup:.0f}s, run {duration:.0f}s\n  {'job':<24}{'result':<10}{'time':>7}{'peak':>10}"
-        )
+        peak = ", ".join(f"{gib:.0f}" for gib in peaks)
+        print(f"\n{gpus}x{gpu}: startup {startup:.0f}s, run {duration:.0f}s, peak GPU memory {peak} GiB")
         for job in jobs:
-            # pytest exits with 5 when a shard holds no test
             status = "passed" if job.exit_code == 0 else f"exit {job.exit_code}"
-            print(f"  {job.name:<24}{status:<10}{job.seconds:>6.0f}s{job.peak_gib:>6.0f} GiB")
+            print(f"  {job.name:<24}{status:<10}{job.seconds:>6.0f}s")
     print(f"Suite {suite}: {'failed' if failed else 'passed'}. Logs: {artifacts_dir}")
     if failed:
         sys.exit(1)
