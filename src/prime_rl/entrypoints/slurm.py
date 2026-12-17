@@ -52,6 +52,7 @@ def node_agent_template_vars(
         "node_map": nodes,
         "engine_keys": engines,
         "admin_token_var": launch.admin_token_vars[0] if launch.makes_admin_token else None,
+        "admin_token_sent": launch.sends_admin_token,
         "is_disaggregated": "engine-prefill" in nodes,
         "ckpt_dir": ckpt_dir,
         "grace_period": grace_period,

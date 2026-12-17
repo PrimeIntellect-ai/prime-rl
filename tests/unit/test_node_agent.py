@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
+from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components.torchrun import torchrun_command
 from prime_rl.configs.base import LAUNCH_FILE, AdminTokenUse, Launch, LaunchComponent, dump_launch
@@ -22,6 +23,7 @@ from prime_rl.entrypoints import node_agent as node_agent_module
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.node_agent import NodeAgent, local_agent, node_map
 from prime_rl.utils.admin_token import admin_token_digest
+from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.startup import (
     ADMIN_TOKEN_DIGEST_VAR,
     ADMIN_TOKEN_VAR,
@@ -186,6 +188,41 @@ def test_a_run_whose_processes_only_check_the_token_takes_the_launchers_digest(t
     sender = {**engine, "orchestrator": python("pass", admin_token={"sends": "TOKEN"})}
     agent = NodeAgent(launch(tmp_path / "rl", sender) / LAUNCH_FILE, 0, ["n0"], {"TOKEN_SHA256": "digest"})
     assert agent.digest == admin_token_digest(agent.token)
+
+
+@pytest.mark.parametrize(
+    ("sent", "supplied", "token", "digest"),
+    [
+        (True, {}, "new", ""),
+        (True, {"TOKEN": "raw"}, "raw", ""),
+        (True, {"TOKEN_SHA256": "digest"}, "new", ""),  # a sender needs the token itself
+        (False, {}, "new", ""),
+        (False, {"TOKEN": "raw"}, "raw", ""),
+        (False, {"TOKEN_SHA256": "digest"}, "", "digest"),
+        (False, {"PRL_ADMIN_TOKEN_SHA256": "digest"}, "", "digest"),
+    ],
+)
+def test_a_batch_script_makes_a_token_only_when_the_supplied_one_does_not_do(sent, supplied, token, digest):
+    environment = Environment(loader=FileSystemLoader(find_package_resource("templates")), keep_trailing_newline=True)
+    script = environment.get_template("_admin_token.sh.j2").render(admin_token_var="TOKEN", admin_token_sent=sent)
+    script += 'echo "$PRL_ADMIN_TOKEN,${PRL_ADMIN_TOKEN_SHA256:-}"'
+    env = {"PATH": os.environ["PATH"], **supplied}
+    result = subprocess.run(["bash", "-euc", script], env=env, capture_output=True, text=True, check=True)
+    got_token, got_digest = result.stdout.strip().split(",")
+    assert ("new" if len(got_token) > 20 else got_token, got_digest) == (token, digest)
+
+
+def test_an_agent_sees_a_done_marker_that_nfs_still_caches_as_missing(tmp_path, monkeypatch):
+    components = {"trainer": python("pass"), "engine": python(SLEEP, kind="service")}
+    agent = NodeAgent(launch(tmp_path, components) / LAUNCH_FILE, 1, ["n0", "n1"], {})
+    agent.done_dir.mkdir()
+    (agent.done_dir / "trainer.done").touch()
+    # An NFS client answers "not found" from its cache until the directory is opened again.
+    revalidated = []
+    exists, open_dir = Path.exists, os.open
+    monkeypatch.setattr(Path, "exists", lambda path: path.parent in revalidated and exists(path))
+    monkeypatch.setattr(os, "open", lambda path, *args: revalidated.append(path) or open_dir(path, *args))
+    assert agent.done()
 
 
 def test_a_stop_reaches_the_children_of_a_process_that_exited(tmp_path):
