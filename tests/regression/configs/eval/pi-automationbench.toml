@@ -14,9 +14,15 @@ model = "internal/deepseek-v4.1-flash-1017-ci"
 group_size = 1
 dashboard = false
 
-# Upstream's setup: a bare tool-calling agent with at most 50 turns.
+# Upstream's setup: a bare tool-calling agent with at most 50 turns. A rare
+# rollout keeps generating for up to 30 min (400k+ output tokens), against an
+# episode p90 of about 6 min, and would set the time to finish alone. A 15 min
+# budget cuts it. A rollout that runs out of time gets reward 0 and does not
+# count as an error.
 [[source]]
 env.taskset.id = "pi-automationbench"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "prime"
 env.agent.max_turns = 50
+env.agent.timeout.rollout = 900
+env.agent.scoring.skip.timeout = 0.0
