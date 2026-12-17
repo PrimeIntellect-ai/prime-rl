@@ -99,12 +99,14 @@ jobs:
             with:
               enable-cache: false
           - name: Restore the environment
+            id: env
             uses: actions/cache/restore@v4
             with:
               path: *unit-env-paths
               key: *unit-env-key
-      # A no-op on a restored environment; installs everything on a miss.
+      # On a hit, uv sync would still re-resolve and rebuild every editable workspace package.
       - name: Install dependencies
+        if: steps.env.outputs.cache-hit != 'true'
         run: *install-unit-env
       - name: Run tests
         env:
@@ -120,7 +122,7 @@ jobs:
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           PYTEST_OUTPUT_DIR: /tmp/outputs
         # faulthandler_timeout dumps every thread's stack when a test hangs.
-        run: uv run pytest tests/unit -m "not gpu" --shard ${{ matrix.shard }}/4 --durations=15 -o faulthandler_timeout=600
+        run: uv run --no-sync pytest tests/unit -m "not gpu" --shard ${{ matrix.shard }}/4 --durations=15 -o faulthandler_timeout=600
       - name: Cleanup output_dir
         run: rm -rf /tmp/outputs
 
