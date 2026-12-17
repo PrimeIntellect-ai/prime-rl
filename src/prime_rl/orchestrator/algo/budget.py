@@ -357,38 +357,33 @@ def _resolve_causal_structure(
                     same_agent_prev[c] = prev
                     prev = c_last
 
-    # 3. Wall-clock containment fallback for unlinked chains (Claude Code, Codex, bash compaction).
+    # 3. Wall-clock fallback for unlinked chains (Claude Code, Codex, bash compaction).
+    # Pass 3a: merge sequential compaction continuations first (chains starting strictly after an
+    # earlier chain ended and not enclosed by any chain), updating chains in place so Pass 3b sees
+    # full post-compaction chains when resolving fork-join subagents.
     chains, _ = _build_chains(same_agent_prev)
-    chain_of_node = {k: chain for chain in chains for k in chain}
-    for cid, chain in enumerate(chains):
+
+    def _is_unlinked_candidate(chain: list[int]) -> bool:
         root = chain[0]
-        if (
+        return not (
             root == 0
             or same_agent_prev[root] is not None
             or spawn_parent[root] is not None
             or return_parents[root]
             or other_cross_parents[root]
             or any(k in nodes_with_semantic for k in chain)
-        ):
-            continue
+        )
+
+    def _find_best_enclosing(
+        cid: int, chain: list[int], cur_chains: list[list[int]]
+    ) -> tuple[int, float, int, int] | None:
+        root = chain[0]
         c_start = selected[root][1].time.start
         c_end = max(selected[k][1].time.end for k in chain)
-
-        if root in phys_fork_parent:
-            u = phys_fork_parent[root]
-            spawn_parent[root] = u
-            if c_end > 0.0:
-                for k in chain_of_node.get(u, ()):
-                    if k > chain[-1] and selected[k][1].time.start >= c_end:
-                        return_parents[k].add(chain[-1])
-                        break
-            continue
-
         if c_start <= 0.0 or c_end <= 0.0:
-            continue
-
-        best_enclosing: tuple[int, float, int, int] | None = None
-        for other_cid, other_chain in enumerate(chains):
+            return None
+        best: tuple[int, float, int, int] | None = None
+        for other_cid, other_chain in enumerate(cur_chains):
             if other_cid == cid or other_chain[0] >= root:
                 continue
             latest_u: int | None = None
@@ -404,14 +399,23 @@ def _resolve_causal_structure(
                 is_adj = same_agent_prev[earliest_v] == latest_u
                 span = selected[earliest_v][1].time.start - selected[latest_u][1].time.end
                 cand = (0 if is_adj else 1, span, latest_u, earliest_v)
-                if best_enclosing is None or cand < best_enclosing:
-                    best_enclosing = cand
+                if best is None or cand < best:
+                    best = cand
+        return best
 
-        if best_enclosing is not None:
-            _, _, u, v = best_enclosing
-            spawn_parent[root] = u
-            return_parents[v].add(chain[-1])
-        else:
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for cid, chain in enumerate(chains):
+            root = chain[0]
+            if root in phys_fork_parent or not _is_unlinked_candidate(chain):
+                continue
+            c_start = selected[root][1].time.start
+            c_end = max(selected[k][1].time.end for k in chain)
+            if c_start <= 0.0 or c_end <= 0.0:
+                continue
+            if _find_best_enclosing(cid, chain, chains) is not None:
+                continue
             best_prev: tuple[float, int] | None = None
             for other_cid, other_chain in enumerate(chains):
                 if other_cid == cid or other_chain[0] >= root:
@@ -423,6 +427,33 @@ def _resolve_causal_structure(
                         best_prev = (other_end, other_last)
             if best_prev is not None:
                 same_agent_prev[root] = best_prev[1]
+                chains, _ = _build_chains(same_agent_prev)
+                merged_any = True
+                break
+
+    # Pass 3b: link physical forks and wall-clock-enclosed subagents against the finalized chains.
+    chain_of_node = {k: chain for chain in chains for k in chain}
+    for cid, chain in enumerate(chains):
+        root = chain[0]
+        if not _is_unlinked_candidate(chain):
+            continue
+        c_end = max(selected[k][1].time.end for k in chain)
+
+        if root in phys_fork_parent:
+            u = phys_fork_parent[root]
+            spawn_parent[root] = u
+            if c_end > 0.0:
+                for k in chain_of_node.get(u, ()):
+                    if k > chain[-1] and selected[k][1].time.start >= c_end:
+                        return_parents[k].add(chain[-1])
+                        break
+            continue
+
+        best_enclosing = _find_best_enclosing(cid, chain, chains)
+        if best_enclosing is not None:
+            _, _, u, v = best_enclosing
+            spawn_parent[root] = u
+            return_parents[v].add(chain[-1])
 
     # Rebuild finalized chains and propagate cancellation across each cancelled agent chain.
     chains, chain_by_root = _build_chains(same_agent_prev)
@@ -450,7 +481,8 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
         latest_by_node[call.node] = (orig_idx, call)
 
     if not latest_by_node:
-        return ExecutionGraph()
+        _, _, trace_tools = _parse_harness_tool_events(trace.info.get(TOOL_EVENTS_INFO_KEY), {}, {})
+        return ExecutionGraph(trace_tools=trace_tools)
 
     selected = sorted(latest_by_node.values(), key=lambda pair: (pair[1].time.start, pair[0]))
     node_to_idx: dict[int, int] = {}
@@ -475,7 +507,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
     cached_in = [0] * n
     output_toks = [0] * n
     tools_per_call: list[list[ToolEvent]] = [[] for _ in range(n)]
-    tc_id_to_emitter: dict[str, tuple[int, int]] = {}
+    tc_id_to_emitter: dict[str, tuple[int, list[int]]] = {}
     job_launcher: dict[str, int] = {}
     # (call_idx, tool_idx, awaits_job_id, job_duration_s)
     await_specs: list[list[tuple[int, str, float | None]]] = [[] for _ in range(n)]
@@ -507,7 +539,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                     kind = f"{tc.namespace}:{tc.name}" if tc.namespace else tc.name
                     raw_list.append(_RawHarnessEvent(event=ToolEvent(kind=kind)))
                 if tc.id:
-                    tc_id_to_emitter[tc.id] = (idx, start_ti)
+                    tc_id_to_emitter[tc.id] = (idx, list(range(start_ti, len(raw_list))))
         if idx in harness_by_call_idx:
             raw_list.extend(harness_by_call_idx[idx])
 
@@ -540,15 +572,15 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             emitter = tc_id_to_emitter.get(msg.tool_call_id)
             if emitter is None:
                 continue
-            src_idx, ti = emitter
+            src_idx, tis = emitter
             if src_idx < idx and src_idx != same_agent_prev[idx]:
-                async_excluded_by_src.setdefault(src_idx, set()).add(ti)
+                async_excluded_by_src.setdefault(src_idx, set()).update(tis)
                 edges.append(
                     Edge(
                         src=src_idx,
                         dst=idx,
                         actual_gap_s=_adjusted_gap(selected[src_idx][1].time.end, selected[idx][1].time.start, freezes),
-                        tool_refs=[(src_idx, ti)],
+                        tool_refs=[(src_idx, ti) for ti in tis],
                     )
                 )
                 has_outgoing[src_idx] = True
@@ -665,14 +697,32 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 edges.append(Edge(src=p, dst=idx, actual_gap_s=0.0))
                 has_outgoing[p] = True
 
-    # 3d. Trailing hung/timeout tool edges on leaves (dst=None).
+    # 3d. Trailing hung/timeout tool edges and terminal background-job awaits on leaves (dst=None).
     agent_end = trace.timing.agent.end
     for idx, (_, call) in enumerate(selected):
         if not has_outgoing[idx] and tools_per_call[idx]:
-            excluded = async_excluded_by_src.get(idx, set()) | matched_await_by_call.get(idx, set())
+            leaf_awaits: set[int] = set()
+            for ti, job_id, job_duration_s in await_specs[idx]:
+                launcher = job_launcher.get(job_id)
+                if launcher is not None and launcher <= idx:
+                    leaf_awaits.add(ti)
+                    ev = tools_per_call[idx][ti]
+                    if ev.latency_s is None and job_duration_s is not None:
+                        tools_per_call[idx][ti] = ev.model_copy(update={"latency_s": job_duration_s})
+                    bg_gap = (
+                        _adjusted_gap(selected[launcher][1].time.end, agent_end, freezes)
+                        if agent_end > selected[launcher][1].time.end > 0.0
+                        else 0.0
+                    )
+                    edges.append(Edge(src=launcher, dst=None, actual_gap_s=bg_gap, tool_refs=[(idx, ti)]))
+
+            excluded = async_excluded_by_src.get(idx, set()) | matched_await_by_call.get(idx, set()) | leaf_awaits
             blocking_refs = [(idx, ti) for ti in range(len(tools_per_call[idx])) if ti not in excluded]
-            trailing_gap = _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
-            edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
+            if blocking_refs or not leaf_awaits:
+                trailing_gap = (
+                    _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
+                )
+                edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
 
     call_nodes = [
         CallNode(
@@ -756,15 +806,15 @@ def _edge_weight(edge: Edge, calls: list[CallNode], config: LengthPenaltyConfig)
 
 def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> TraceBudget:
     """Evaluate additive total cost and critical-path duration over ``graph``."""
+    tool_cost = sum(_resolve_tool_cost(ev, config) for ev in graph.trace_tools)
     calls = graph.calls
     if not calls:
-        return TraceBudget()
+        return TraceBudget(cost=tool_cost, tool_cost=tool_cost)
 
     n = len(calls)
 
     # 1. Total additive cost across every model call, turn tool event, and trace-level resource event.
     model_cost = 0.0
-    tool_cost = sum(_resolve_tool_cost(ev, config) for ev in graph.trace_tools)
     t_models = [0.0] * n
     for idx, call in enumerate(calls):
         pricing = config.model_overrides.get(call.model or "", config.model)
