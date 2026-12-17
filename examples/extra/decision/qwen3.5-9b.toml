@@ -1,0 +1,37 @@
+# Stock Qwen3.5 (NextToken) on typed-decisions, two GPUs. A record is a prompt per question, with the state in each, so a row holds
+# about four records: eight rows a step keep about three passes over the data in 100 steps. Make the records first:
+#   uv run python scripts/decision_parity.py data --dataset typed-decisions --out data/typed-decisions
+mode = "sft"
+max_steps = 100
+
+[ckpt] # Checkpoint at the end of training
+
+[model]
+name = "Qwen/Qwen3.5-9B"
+
+[data]
+type = "system_one"
+seq_len = 16384
+batch_size = 8
+
+[[data.source]]
+name = "typed-decisions"
+dataset = "data/typed-decisions"
+
+[val]
+interval = 25
+eval_on_start = true
+
+[[val.data.source]]
+name = "typed-decisions"
+dataset = "data/typed-decisions"
+split = "validation"
+
+[optim]
+lr = 1e-5
+
+[scheduler]
+type = "cosine"
+
+[deployment]
+num_train_gpus = 2
