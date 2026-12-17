@@ -29,10 +29,10 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from vllm import LLM, ModelRegistry, SamplingParams
 from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
-from vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from vllm.plugins import load_general_plugins
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.inference.vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from prime_rl.inference.vllm.worker.weight_transfer import get_weight_model, load_weights_checkpoint_layerwise
 from prime_rl.trainer.model import forward, get_model, resolve_auto_attn
 from prime_rl.trainer.models.afmoe import AfmoeConfig
@@ -634,15 +634,11 @@ CASES = [
                 d_rel=16,
                 rel_extent=128,
                 sliding_window_size=128,
-                local_layer_ids=[0, 2],
                 n_layers_per_attn_res_block=2,
                 log_scaling_n_floor=64,
                 n_routed_experts=8,
                 num_experts_per_tok=2,
                 intermediate_size=128,
-                # vLLM's config defaults these to 0 (no cap); Inkling 2 checkpoints set them.
-                mlp_gate_softcap=4.0,
-                mlp_up_softcap=25.0,
             ),
             architectures=["Inkling2ForConditionalGeneration"],
         ),
@@ -674,9 +670,6 @@ CASES = [
                 n_routed_experts=8,
                 num_experts_per_tok=2,
                 intermediate_size=128,
-                # vLLM's config defaults these to 0 (no cap); Inkling 2 checkpoints set them.
-                mlp_gate_softcap=4.0,
-                mlp_up_softcap=25.0,
                 loop_config=dict(core_start=2, core_end=6, num_passes=3, gate_rank=16, is_varloop=False),
             ),
             architectures=["Inkling2LoopForConditionalGeneration"],

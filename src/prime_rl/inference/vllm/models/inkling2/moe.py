@@ -20,7 +20,8 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.models.inkling2.configs import Inkling2ModelConfig
+
+from .configs import Inkling2ModelConfig
 
 
 class Inkling2RoutingCapture(nn.Module):
