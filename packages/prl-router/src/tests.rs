@@ -394,3 +394,16 @@ async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
     assert_eq!(first, "one");
     assert!(body.frame().await.unwrap().is_err());
 }
+
+#[test]
+fn the_host_can_be_an_address_or_a_name() {
+    for (host, expected) in [
+        ("0.0.0.0", "0.0.0.0:8000"),
+        ("::", "[::]:8000"),
+        ("[::1]", "[::1]:8000"),
+    ] {
+        assert_eq!(resolve(host, 8000).unwrap().to_string(), expected);
+    }
+    assert!(resolve("localhost", 8000).unwrap().ip().is_loopback());
+    assert!(resolve("no-such-host.invalid", 8000).is_err());
+}

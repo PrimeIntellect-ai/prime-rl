@@ -10,7 +10,7 @@ mod policy;
 mod upstream;
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -87,8 +87,8 @@ struct Args {
     /// How often a disaggregated turn reruns after a connection error.
     #[arg(long, default_value_t = 2)]
     pd_turn_retries: u32,
-    /// Serving threads (0 = one per core). One thread serves tens of thousands of requests per second.
-    #[arg(long, default_value_t = 4)]
+    /// Worker threads (0 = one per core). Idle workers take over tasks from busy ones.
+    #[arg(long, default_value_t = 0)]
     threads: usize,
     /// Bidirectional KV transfer: how long to keep a session's decode KV handle for its next
     /// prefill. Must be shorter than decode's `decoder_kv_blocks_ttl`. Unset disables it.
@@ -97,7 +97,6 @@ struct Args {
 }
 
 /// One engine process, as admin requests address it.
-#[derive(Clone)]
 struct Engine {
     base: String,
     role: &'static str,
@@ -119,8 +118,6 @@ struct Router {
     pd_turn_retries: u32,
     /// Decode KV handles per session, with bidirectional KV transfer.
     handles: Option<Arc<Handles>>,
-    /// Index of the runtime thread this router serves on: keeps request ids unique across threads.
-    thread: usize,
     next_request_id: AtomicU64,
 }
 
@@ -239,23 +236,8 @@ impl Router {
                 .pd_bidirectional_ttl_secs
                 .filter(|_| disaggregated)
                 .map(|ttl| Arc::new(Handles::new(Duration::from_secs(ttl), MAX_HANDLES))),
-            thread: 0,
             next_request_id: AtomicU64::new(0),
         })
-    }
-
-    /// A router for another runtime thread: the same pools and session state, its own upstream connections.
-    fn replica(&self, thread: usize) -> Self {
-        Self {
-            client: Upstream::default(),
-            pools: self.pools.clone(),
-            disaggregated: self.disaggregated,
-            engines: self.engines.clone(),
-            pd_turn_retries: self.pd_turn_retries,
-            handles: self.handles.clone(),
-            thread,
-            next_request_id: AtomicU64::new(0),
-        }
     }
 
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Resp, Infallible> {
@@ -375,8 +357,7 @@ impl Router {
         let streaming = fields.get("stream").is_some_and(|v| v.get() == "true");
         parts.headers.remove(CONTENT_LENGTH);
         let request_id = format!(
-            "prl-{}-{:x}",
-            self.thread,
+            "prl-{:x}",
             self.next_request_id.fetch_add(1, Ordering::Relaxed)
         );
         parts.headers.insert(
@@ -926,22 +907,20 @@ fn raise_open_file_limit() {
     }
 }
 
-/// Thread per core: each thread runs a single-threaded runtime with its own `SO_REUSEPORT` listener and
-/// upstream connections, so a request never wakes another thread. The threads share the session state.
 fn main() {
     let args = Args::parse();
     raise_open_file_limit();
     let router = match Router::new(&args) {
-        Ok(router) => router,
+        Ok(router) => Arc::new(router),
         Err(e) => {
             eprintln!("prl-router: {e}");
             std::process::exit(2);
         }
     };
-    let addr: SocketAddr = match format!("{}:{}", args.host, args.port).parse() {
+    let addr = match resolve(&args.host, args.port) {
         Ok(addr) => addr,
         Err(e) => {
-            eprintln!("prl-router: invalid --host/--port: {e}");
+            eprintln!("prl-router: --host {}: {e}", args.host);
             std::process::exit(2);
         }
     };
@@ -949,51 +928,30 @@ fn main() {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
     };
-    let (bound, binds) = std::sync::mpsc::channel();
-    for thread in 0..threads {
-        let router = Arc::new(router.replica(thread));
-        let bound = bound.clone();
-        std::thread::Builder::new()
-            .name(format!("prl-router-{thread}"))
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async move {
-                    match listen(addr) {
-                        Ok(listener) => {
-                            let _ = bound.send(Ok(()));
-                            serve(router, listener).await;
-                        }
-                        Err(e) => {
-                            let _ = bound.send(Err(e));
-                        }
-                    }
-                });
-            })
-            .unwrap();
-    }
-    for _ in 0..threads {
-        if let Err(e) = binds.recv().unwrap() {
-            eprintln!("prl-router: binding {addr}: {e}");
-            std::process::exit(1);
-        }
-    }
-    eprintln!(
-        "prl-router listening on {addr} with {threads} threads: {}",
-        router
-            .engines
-            .iter()
-            .map(|e| format!("{}={}", e.role, e.base))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("prl-router")
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
+        let listener = match listen(addr) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("prl-router: binding {addr}: {e}");
+                std::process::exit(1);
+            }
+        };
+        eprintln!(
+            "prl-router listening on {addr} with {threads} threads: {}",
+            router
+                .engines
+                .iter()
+                .map(|e| format!("{}={}", e.role, e.base))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        tokio::spawn(serve(router, listener));
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
@@ -1003,6 +961,15 @@ fn main() {
     });
 }
 
+/// The address to listen on: `host` is an IP address, also an IPv6 one without brackets, or a hostname.
+fn resolve(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::other("no address found"))
+}
+
 fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
@@ -1010,7 +977,6 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
         tokio::net::TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
-    socket.set_reuseport(true)?;
     socket.set_nodelay(true)?;
     socket.bind(addr)?;
     socket.listen(4096)

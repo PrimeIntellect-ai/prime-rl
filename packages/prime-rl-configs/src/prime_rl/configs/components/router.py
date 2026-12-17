@@ -14,9 +14,8 @@ class RouterSettings(BaseConfig):
     """Disaggregated P/D only: how often the router reruns a turn whose prefill or decode request failed with a
     connection error. 0 returns the first error to the client."""
 
-    threads: int = Field(4, ge=0)
-    """Serving threads of the router. 0 uses one per core. Each thread holds its own connections to the engines,
-    so more threads cost memory and help only past tens of thousands of requests per second."""
+    threads: int = Field(0, ge=0)
+    """Worker threads of the router. 0 uses one per core. Idle workers take over tasks from busy ones."""
 
 
 class RouterConfig(ComponentConfig):

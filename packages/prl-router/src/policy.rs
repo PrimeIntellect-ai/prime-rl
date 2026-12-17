@@ -83,7 +83,7 @@ impl Pool {
     pub fn acquire(self: &Arc<Self>, session: Option<&str>) -> Lease {
         let now = Instant::now();
         let mut state = self.state.lock();
-        if now.duration_since(state.last_sweep) >= SWEEP_INTERVAL {
+        if now.saturating_duration_since(state.last_sweep) >= SWEEP_INTERVAL {
             self.sweep(&mut state, now);
         }
         let worker = match session {
@@ -187,7 +187,7 @@ impl Pool {
             ..
         } = state;
         sessions.retain(|id, entry| {
-            let keep = entry.inflight > 0 || now.duration_since(entry.last) < self.ttl;
+            let keep = entry.inflight > 0 || now.saturating_duration_since(entry.last) < self.ttl;
             if !keep {
                 pinned[entry.worker as usize] -= 1;
                 *nested -= usize::from(id.contains(':'));

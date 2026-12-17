@@ -118,7 +118,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monk
         "--pd-turn-retries",
         "3",
         "--threads",
-        "4",
+        "0",
         "--prefill-urls",
         "http://p0:8100",
         "http://p1:8100",

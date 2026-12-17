@@ -35,7 +35,7 @@ def test_router_command_runs_the_prl_router(monkeypatch):
         "--pd-turn-retries",
         "2",
         "--threads",
-        "4",
+        "0",
         "--worker-urls",
         "http://w0:8100",
         "http://w1:8100",
