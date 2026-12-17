@@ -58,6 +58,19 @@ class SupervisedMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     """Inference nodes for online evals. These nodes share one SLURM allocation with the
     trainer nodes."""
 
+    infer_nodes_per_replica: int = Field(1, ge=1)
+    """Inference nodes per engine replica. An expert-parallel engine spans the nodes of its replica, so its
+    expert group holds ``infer_nodes_per_replica * gpus_per_node`` GPUs. Must divide ``num_infer_nodes``."""
+
+    @model_validator(mode="after")
+    def validate_infer_nodes_per_replica(self):
+        if self.num_infer_nodes % self.infer_nodes_per_replica != 0:
+            raise ValueError(
+                f"deployment.num_infer_nodes ({self.num_infer_nodes}) must be divisible by "
+                f"deployment.infer_nodes_per_replica ({self.infer_nodes_per_replica})."
+            )
+        return self
+
 
 SupervisedDeploymentConfig: TypeAlias = Annotated[
     SupervisedSingleNodeDeploymentConfig | SupervisedMultiNodeDeploymentConfig, Field(discriminator="type")
@@ -157,7 +170,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             inference.vllm.enable_lora = True
             set_max_lora_rank(inference.vllm, lora.rank)
         inference = copy_validated(inference)
-        if self.deployment.type == "multi_node":
+        if self.deployment.type == "multi_node" and inference.vllm.enable_expert_parallel:
+            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.deployment.infer_nodes_per_replica)
+        elif self.deployment.type == "multi_node":
             inference.fit_engines()
         else:
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
@@ -320,6 +335,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
+            if self.deployment.infer_nodes_per_replica > 1 and not self.inference.vllm.enable_expert_parallel:
+                raise ValueError(
+                    "deployment.infer_nodes_per_replica > 1 requires inference.vllm.enable_expert_parallel: only an "
+                    "expert-parallel engine spans several nodes."
+                )
             if self.inference.vllm.model != self.model.name:
                 raise ValueError(
                     f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "

@@ -36,6 +36,7 @@ export ROUTER_PORT={{ router_port }}
 export BACKEND_PORT={{ backend_port }}
 export RPC_PORT={{ data_parallel_rpc_port }}
 export DP_PER_NODE={{ dp_per_node }}
+export NODES_PER_INFER_REPLICA={{ nodes_per_infer_replica }}
 {%- endif %}
 
 # Paths
@@ -216,12 +217,22 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
 
     TP=$((GPUS_PER_NODE / DP_PER_NODE))
     EP={{ "1" if enable_expert_parallel else "0" }}
+    # For MoE the ranks of a replica (NODES_PER_INFER_REPLICA nodes) form one external-LB DP
+    # group, rooted on the replica head: its ranks reach the coordinator via LOCAL_IP, the
+    # ranks of other nodes via the head hostname.
+    read -ra INFER_HOSTS <<< "$HOSTNAMES_STR"
+    REPLICA_IDX=$((INFER_NODE_RANK / NODES_PER_INFER_REPLICA))
+    RANK_IN_REPLICA=$((INFER_NODE_RANK % NODES_PER_INFER_REPLICA))
+    REPLICA_HEAD_HOST="${INFER_HOSTS[$((REPLICA_IDX * NODES_PER_INFER_REPLICA))]}"
+    GROUP_DP=$((NODES_PER_INFER_REPLICA * DP_PER_NODE))
+    if [ "$RANK_IN_REPLICA" -eq 0 ]; then DP_ADDR="$LOCAL_IP"; else DP_ADDR="$REPLICA_HEAD_HOST"; fi
     for ((d=0; d<DP_PER_NODE; d++)); do
         RANK_GPUS=$(seq -s, $((d * TP)) $((d * TP + TP - 1)))
         RANK_LOG=$(rank_log "$INFER_NODE_RANK" "$d")
-        if [ "$EP" -eq 1 ] && [ "$DP_PER_NODE" -gt 1 ]; then
-            RANK_EXTRA="{\"data_parallel_rank\": $d, \"data_parallel_address\": \"$LOCAL_IP\"}"
-            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$DP_PER_NODE" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG"
+        if [ "$EP" -eq 1 ] && [ "$GROUP_DP" -gt 1 ]; then
+            GLOBAL_DP_RANK=$((RANK_IN_REPLICA * DP_PER_NODE + d))
+            RANK_EXTRA="{\"data_parallel_rank\": $GLOBAL_DP_RANK, \"data_parallel_address\": \"$DP_ADDR\"}"
+            launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" "$GROUP_DP" "$RPC_PORT" "$RANK_EXTRA" "" "$RANK_LOG"
         else
             launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG"
         fi

@@ -119,6 +119,7 @@ def write_slurm_script(
                 "data_parallel_rpc_port": config.inference.vllm.data_parallel_rpc_port,
                 "dp_per_node": config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
                 "enable_expert_parallel": config.inference.vllm.enable_expert_parallel,
+                "nodes_per_infer_replica": config.deployment.infer_nodes_per_replica,
                 "inference_env_vars": inference_env_vars,
                 "online_eval_env_vars": {
                     **DEFAULT_COMMON_ENV_VARS,

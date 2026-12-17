@@ -2920,6 +2920,77 @@ def test_sft_inference_takes_its_deployment_from_the_run():
     assert local.components()["router"].worker_urls == ["http://localhost:8100"]
 
 
+EP = {"vllm": {"enable_expert_parallel": True}}
+
+
+def multi_node_inference(nodes_per_replica: int, inference: dict = EP) -> InferenceConfig:
+    deployment = {"type": "multi_node", "num_nodes": 2, "nodes_per_replica": nodes_per_replica}
+    return InferenceConfig.model_validate({**inference, "deployment": deployment, "slurm": {}})
+
+
+def multi_node_sft(infer_nodes_per_replica: int, inference: dict = EP) -> SFTConfig:
+    deployment = {
+        "type": "multi_node",
+        "num_train_nodes": 1,
+        "num_infer_nodes": 2,
+        "infer_nodes_per_replica": infer_nodes_per_replica,
+    }
+    return SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": deployment, "max_steps": 10}
+    )
+
+
+@pytest.mark.parametrize("nodes_per_replica", [1, 2])
+def test_multi_node_expert_parallel_engine_spans_the_nodes_of_a_replica(nodes_per_replica):
+    """Like rl's infer_nodes_per_replica: an expert-parallel engine of inference and sft spans the nodes of its
+    replica, so its data parallel (and expert) group holds every GPU of the replica."""
+    inference = multi_node_inference(nodes_per_replica).engine_config().vllm
+    sft = multi_node_sft(nodes_per_replica).engine_configs()["engine"].vllm
+    for vllm in (inference, sft):
+        assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (nodes_per_replica * 8, 8)
+
+
+def test_nodes_per_replica_must_divide_the_nodes_and_needs_expert_parallel():
+    with pytest.raises(ValidationError, match=r"num_nodes \(2\) must be divisible by deployment.nodes_per_replica"):
+        multi_node_inference(3)
+    with pytest.raises(ValidationError, match=r"num_infer_nodes \(2\) must be divisible"):
+        multi_node_sft(3)
+    with pytest.raises(ValidationError, match="nodes_per_replica > 1 requires inference.vllm.enable_expert_parallel"):
+        multi_node_inference(2, inference={})
+    with pytest.raises(ValidationError, match="infer_nodes_per_replica > 1 requires"):
+        multi_node_sft(2, inference={})
+    with pytest.raises(ValidationError, match="rl ignores inference.deployment.nodes_per_replica"):
+        rl_config(
+            deployment={"type": "multi_node", "num_train_nodes": 1},
+            inference={"deployment": {"type": "multi_node", "num_nodes": 2, "nodes_per_replica": 2}, **EP},
+            slurm={},
+        )
+
+
+def test_multi_node_launch_scripts_root_each_replica_group_on_its_head(tmp_path):
+    from prime_rl.entrypoints.inference import write_slurm_script as write_inference_script
+    from prime_rl.entrypoints.launcher import write_slurm_script as write_sft_script
+
+    inference_script = tmp_path / "inference.sbatch"
+    write_inference_script(multi_node_inference(2), tmp_path / "engine.json", tmp_path / "logs", inference_script)
+    sft_script = tmp_path / "sft.sbatch"
+    write_sft_script(
+        multi_node_sft(2),
+        tmp_path / "sft.json",
+        tmp_path / "sft.json",
+        tmp_path / "logs",
+        sft_script,
+        "id",
+        False,
+        "sft",
+    )
+    for script, nodes_var in ((inference_script, "NODES_PER_REPLICA"), (sft_script, "NODES_PER_INFER_REPLICA")):
+        text = script.read_text()
+        assert f"export {nodes_var}=2" in text
+        assert f"GROUP_DP=$(({nodes_var} * DP_PER_NODE))" in text
+        assert '"$GROUP_DP" "$RPC_PORT" "$RANK_EXTRA"' in text
+
+
 def test_rl_validates_the_component_configs_it_builds():
     with pytest.raises(ValidationError, match="retain needs ckpt.interval"):
         rl_config(rollout_transport={"retain": True})

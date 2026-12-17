@@ -110,21 +110,21 @@ This configuration will run 2 independent vLLM replicas, each with `tensor_paral
 
 ### Wide-EP
 
-For huge, 200B+ scale models, you might want to use multi-node expert parallelism to maximize the KV-cache space. This deployment shape is defined by setting `inference.deployment.type = "multi_node"` and `inference.vllm.enable_expert_parallel = true`.
+For huge, 200B+ scale models, you might want to use multi-node expert parallelism to maximize the KV-cache space. This deployment shape is defined by setting `inference.deployment.type = "multi_node"`, `inference.vllm.enable_expert_parallel = true`, and `inference.deployment.nodes_per_replica` to the number of nodes one expert-parallel engine spans. `nodes_per_replica` must divide `num_nodes`, and defaults to 1 (one engine per node).
 
 ```toml
 [inference.deployment]
 type = "multi_node"
 num_nodes = 2
+nodes_per_replica = 2
 
 [inference.vllm]
 model = "PrimeIntellect/INTELLECT-3"
 enable_expert_parallel = true
 tensor_parallel_size = 2
-data_parallel_size = 8
 ```
 
-This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`.
+This configuration will run one engine of 8 data-parallel ranks (4 per node, each with `tensor_parallel_size = 2`), with expert parallelism spanning 2 nodes. The launcher sets `data_parallel_size = nodes_per_replica * gpus_per_node / tensor_parallel_size`. The requests are again routed to the per-rank endpoints via the `vllm-router`. In `rl`, set `deployment.num_infer_nodes` (nodes per replica) and `deployment.num_infer_replicas` instead.
 
 ## P/D Disaggregation
 
