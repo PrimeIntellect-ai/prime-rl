@@ -402,6 +402,8 @@ The `cost` penalty charges each rollout for its own cost instead of against its 
 
 A rollout whose stop condition is in `skip_stop_conditions` keeps its reward as is. List a framework limit or a `@vf.stop` name there, and give that stop a fixed reward in the env (`scoring.skip` or `@vf.stop(skip_scoring=...)`). The default is `["max_turn_tokens"]`: a rollout that hits the per-turn cap gets its fixed reward with no cost on top. Run-wide caps such as `max_turns` or the token budgets bound every rollout alike, so they keep the cost by default.
 
+With `solved_only = true` only rollouts with a positive reward pay the cost. Failed rollouts, truncated or penalized ones included, keep their reward, so the penalty ranks only successes by cost and never pushes a failed attempt to stop sooner.
+
 ```toml
 [orchestrator.train.source.algo.length_penalty]
 type = "cost"
