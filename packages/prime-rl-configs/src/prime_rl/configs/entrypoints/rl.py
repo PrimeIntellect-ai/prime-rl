@@ -644,6 +644,11 @@ class RLConfig(EntrypointConfig):
         if self.inference is None:
             inferred_nodes = 0
         elif self.inference.deployment.type == "multi_node":
+            if self.inference.deployment.nodes_per_replica != 1:
+                raise ValueError(
+                    "rl ignores inference.deployment.nodes_per_replica: an inference replica spans "
+                    "deployment.num_infer_nodes nodes. Set that instead, and deployment.num_infer_replicas."
+                )
             inferred_nodes = self.inference.deployment.num_nodes
         elif self.inference.deployment.type == "disaggregated":
             inferred_nodes = self.inference.deployment.num_nodes

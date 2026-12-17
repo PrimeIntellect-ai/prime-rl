@@ -89,6 +89,7 @@ def write_slurm_script(config: InferenceConfig, config_path: Path, log_dir: Path
             backend_port=config.backend_port,
             data_parallel_rpc_port=config.vllm.data_parallel_rpc_port,
             enable_expert_parallel=config.vllm.enable_expert_parallel,
+            nodes_per_replica=config.deployment.nodes_per_replica,
         )
 
     script = template.render(**template_vars)

@@ -82,14 +82,26 @@ class SingleNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     type: Literal["single_node"] = "single_node"
 
 
-# Multi-node inference: each node runs an independent vLLM replica.
 class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
-    """Inference on several nodes. Each node runs an independent vLLM replica."""
+    """Inference on several nodes. Each replica of ``nodes_per_replica`` nodes runs an independent vLLM engine."""
 
     type: Literal["multi_node"] = "multi_node"
 
     num_nodes: int = Field(2, ge=1)
     """Inference nodes."""
+
+    nodes_per_replica: int = Field(1, ge=1)
+    """Nodes per engine replica. An expert-parallel engine spans the nodes of its replica, so its expert group
+    holds ``nodes_per_replica * gpus_per_node`` GPUs. Must divide ``num_nodes``."""
+
+    @model_validator(mode="after")
+    def validate_nodes_per_replica(self):
+        if self.num_nodes % self.nodes_per_replica != 0:
+            raise ValueError(
+                f"deployment.num_nodes ({self.num_nodes}) must be divisible by "
+                f"deployment.nodes_per_replica ({self.nodes_per_replica})."
+            )
+        return self
 
 
 # Disaggregated prefill/decode inference. Each replica is split into separate

@@ -368,6 +368,8 @@ tensor_parallel_size = 8
 job_name = "my-run"
 ```
 
+With `inference.vllm.enable_expert_parallel`, set `deployment.infer_nodes_per_replica` to span one expert-parallel engine over several inference nodes, as in `rl`. It must divide `num_infer_nodes`.
+
 The shared script passes the trainer rank-0 hostname directly to the online-eval process for NCCL weight broadcasts. With ModelExpress, it starts the server on the trainer head node and points the trainer and the online-eval process at it. Each transfer is synchronous, but eval rollout execution overlaps with later training steps. The allocation remains active while the final eval finishes. Without `max_steps`, online-eval never sees a final broadcast, so the job remains active until walltime. Trainer and online-eval log to one shared W&B run. The trainer creates it, and online-eval finalizes it.
 
 ### SFT-Specific Knobs

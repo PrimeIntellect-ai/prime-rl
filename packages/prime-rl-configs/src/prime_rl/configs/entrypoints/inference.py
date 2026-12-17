@@ -273,9 +273,23 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
-        """An engine outside a disaggregated deployment runs the sizes of its config."""
-        if self.deployment.type != "disaggregated":
+        """An expert-parallel engine of a multi-node deployment spans the nodes of its replica. Any other engine
+        outside a disaggregated deployment runs the sizes of its config."""
+        deployment = self.deployment
+        if deployment.type == "multi_node" and self.vllm.enable_expert_parallel:
+            self.fit_engines(deployment.gpus_per_node, nodes=deployment.nodes_per_replica)
+        elif deployment.type != "disaggregated":
             self.fit_engines()
+        return self
+
+    @model_validator(mode="after")
+    def validate_nodes_per_replica(self):
+        if self.deployment.type == "multi_node" and self.deployment.nodes_per_replica > 1:
+            if not self.vllm.enable_expert_parallel:
+                raise ValueError(
+                    "deployment.nodes_per_replica > 1 requires inference.vllm.enable_expert_parallel: only an "
+                    "expert-parallel engine spans several nodes."
+                )
         return self
 
     @model_validator(mode="after")
