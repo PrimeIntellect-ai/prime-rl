@@ -12,6 +12,9 @@ on:
       - 'packages/prl-router/**'
       - '.github/workflows/prl-router.yml'
 
+permissions:
+  contents: read
+
 jobs:
   wheel:
     strategy:
