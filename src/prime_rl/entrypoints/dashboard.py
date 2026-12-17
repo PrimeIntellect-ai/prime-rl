@@ -16,7 +16,6 @@ to the actual server.
 
 import fcntl
 import functools
-import http.client
 import importlib.util
 import json
 import os
@@ -52,23 +51,18 @@ def registry_lock():
         yield
 
 
-def register_dirs(dirs: list[Path], *, resolved: bool = False) -> None:
+def register_dirs(dirs: list[Path]) -> None:
     """Add dirs to the shared registry (idempotent, atomic)."""
-    # Resolve each path once, before taking the shared launcher lock.
-    paths = [str(d if resolved else d.resolve()) for d in dirs]
     with registry_lock():
         try:
-            previous = json.loads(DIRS_FILE.read_text())
-        except (OSError, ValueError, RecursionError):
-            previous = []
-        # The server reads a list of strings. Repair malformed entries even
-        # when all requested paths are already present.
-        known = [p for p in previous if isinstance(p, str)] if isinstance(previous, list) else []
-        updated = list(dict.fromkeys(known + paths))
-        if updated == previous:
+            known = list(json.loads(DIRS_FILE.read_text()))
+        except (OSError, ValueError):
+            known = []
+        fresh = [str(d.resolve()) for d in dirs if str(d.resolve()) not in known]
+        if not fresh:
             return
         tmp = DIRS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(updated))
+        tmp.write_text(json.dumps(known + fresh))
         tmp.replace(DIRS_FILE)
 
 
@@ -76,22 +70,14 @@ def find_daemon(timeout: float = 1.0) -> dict | None:
     """The live daemon's record ({pid, url, ...}), or None."""
     try:
         info = json.loads(DAEMON_FILE.read_text())
-        pid, url = info["pid"], info["url"]
-        if type(pid) is not int or pid <= 0 or not isinstance(url, str) or not url.startswith(("http://", "https://")):
-            return None
-        os.kill(pid, 0)
-        if "instance" in info:
-            with urllib.request.urlopen(f"{url}/api/health", timeout=timeout) as response:
-                tag = response.headers.get("X-Prime-Dashboard")
-                return info if response.status == 204 and tag and tag == info["instance"] else None
-        # Older servers did not publish an instance tag. Request only
-        # one header when supported and read just the dashboard prefix.
-        with urllib.request.urlopen(f"{url}/api/runs?selected=", timeout=timeout) as response:
-            if response.status == 200 and response.read(32).lstrip().startswith(b'{"output_dir":'):
-                return info
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, http.client.HTTPException):
-        pass
-    return None
+        os.kill(info["pid"], 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        with urllib.request.urlopen(f"{info['url']}/api/runs", timeout=timeout):
+            return info
+    except OSError:
+        return None
 
 
 def ensure_dashboard(output_dir: Path, logger) -> str | None:

@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
+from prime_rl.monitors.file import FileMonitor
 from prime_rl.monitors.wandb import WandbMonitor
 from prime_rl.utils.logger import format_time, get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
     from prime_rl.env.types import RecordRequest
-    from prime_rl.monitors.file import FileMonitor
     from prime_rl.monitors.prime import EVAL_ID_VAR as EVAL_ID_VAR
     from prime_rl.monitors.prime import PrimeMonitor
 
@@ -39,11 +39,6 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """Reading trace files should not load the monitor writers or the platform SDK."""
-    if name == "FileMonitor":
-        from prime_rl.monitors.file import FileMonitor
-
-        return FileMonitor
     if name in ("PrimeMonitor", "EVAL_ID_VAR"):
         from prime_rl.monitors import prime
 
@@ -73,9 +68,6 @@ async def setup(
     no-ops. A monitor whose ``init`` raises crashes the run: a configured
     monitor must work.
     """
-    from prime_rl.monitors.file import FileMonitor
-    from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
-
     assert not MONITORS, "Monitors already set up. Call `setup` only once per process."
     rank = int(os.environ.get("RANK", os.environ.get("DP_RANK", "0")))
     if rank != 0:
@@ -83,6 +75,8 @@ async def setup(
 
     # A platform launch creates the run ($RUN_ID, or a hosted eval's $PRIME_RUNS_EVAL_ID) and builds
     # the component configs with the default, which leaves the monitor off: log to that run anyway.
+    from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
+
     if prime is None and (os.getenv("RUN_ID") or os.getenv(EVAL_ID_VAR)):
         prime = PrimeMonitorConfig()
 
@@ -138,7 +132,6 @@ def record_request(kind: Kind, group_id: str | None) -> RecordRequest | None:
     """What a group's episodes must carry back for the monitors that persist them: their
     records, serialized as the file monitor writes them; None if no monitor persists them."""
     from prime_rl.env.types import RecordRequest
-    from prime_rl.monitors.file.monitor import FileMonitor
 
     wanting = [monitor for monitor in MONITORS if monitor.wants_record(kind, group_id)]
     if not wanting:

@@ -102,24 +102,25 @@ class LiveFolds:
     since the last one and applies them to the assembly it already holds. Kept per process
     by a long-lived reader (the dashboard); the CLI folds from scratch."""
 
-    def __init__(self) -> None:
+    def __init__(self, factory=None) -> None:
+        if factory is None:
+            from verifiers.v1.delta import EpisodeAssembly as factory
+        self.factory = factory
         self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly]] = {}
         # the list and the single-trace endpoints serve from one cache on a thread pool:
         # a delta must fold once, and a caller serializes a copy, never the growing fold
         self._lock = threading.Lock()
 
     def read(self, path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        from verifiers.v1.delta import EpisodeAssembly
-
         with self._lock:
             try:
                 size = path.stat().st_size
             except FileNotFoundError:
                 self._folds.pop(path, None)
                 return None
-            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, EpisodeAssembly())
+            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, self.factory())
             if size < consumed:  # the file was replaced
-                consumed, dispatch, assembly = 0, {}, EpisodeAssembly()
+                consumed, dispatch, assembly = 0, {}, self.factory()
             if size > consumed:
                 try:
                     with path.open("rb") as f:
