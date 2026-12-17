@@ -40,8 +40,22 @@ jobs:
             with:
               enable-cache: true
               cache-dependency-glob: "uv.lock"
+      # Skips about 3.5 GB of GPU kernel binaries that no CPU test loads: flashinfer finds its
+      # cubins and JIT cache only when they are installed, and FA3 needs CUDA.
       - name: Install dependencies
-        run: uv sync --all-extras --all-packages --locked
+        run: >-
+          uv sync --all-extras --all-packages --locked
+          --no-install-package flash-attn-3
+          --no-install-package flashinfer-cubin
+          --no-install-package flashinfer-jit-cache
+          --no-install-package flashinfer-jit-cache-sm80
+          --no-install-package flashinfer-jit-cache-sm89
+          --no-install-package flashinfer-jit-cache-sm90a
+          --no-install-package flashinfer-jit-cache-sm100a
+          --no-install-package flashinfer-jit-cache-sm103a
+          --no-install-package flashinfer-jit-cache-sm110a
+          --no-install-package flashinfer-jit-cache-sm120f
+          --no-install-package flashinfer-jit-cache-sm121a
       - name: Run tests
         env:
           USERNAME_CI: CI_RUNNER
