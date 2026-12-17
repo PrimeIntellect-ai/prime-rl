@@ -3,17 +3,44 @@
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const api = async (path) => {
-  const res = await fetch(path.replace(/^\//, ""));
-  if (!res.ok) throw new Error(`${path}: ${res.status} ${await res.text()}`);
-  return res.json();
+const checkedFetch = async (path, options) => {
+  const meta = state.meta;
+  const res = await fetch(path.replace(/^\//, ""), options);
+  if (!res.ok) {
+    if (meta?.run_ref) path = path.replace("/" + meta.run_ref + "/", "/" + encodeURIComponent(meta.name) + "/");
+    throw Object.assign(new Error(`${path}: ${res.status} ${await res.text()}`), {status: res.status});
+  }
+  return res;
 };
+const api = async (path, options) => (await checkedFetch(path, options)).json();
 
 /* accent-first line palette, then the prime-context chart palette */
 const PALETTE = ["#b6ff3c", "#b7a6fa", "#78f8a5", "#fcdaa4", "#4a9eff", "#ff6b4a", "#bcbcbc"];
 const SINGLE_SERIES = "#b6ff3c";
 const POLL_MS = 5000;
-const prefs = JSON.parse(localStorage.getItem("prl-dash") || "{}");
+// A private browser or a stale preference must not prevent loading a run.
+function readPrefs() {
+  try {
+    const p = JSON.parse(localStorage.getItem("prl-dash") || "{}");
+    if (!p || typeof p !== "object" || Array.isArray(p)) return {};
+    for (const key of ["collapsedSections", "logComponents"])
+      if (!Array.isArray(p[key])) delete p[key];
+    for (const key of ["overviewSearch", "metricsSearch", "configSearch", "logSearch", "tokenSignal"])
+      if (typeof p[key] !== "string") delete p[key];
+    for (const [key, min, max] of [["smooth", 1, 50], ["paneMin", 220, 900], ["paneH", 90, 420]])
+      if (!Number.isInteger(p[key]) || p[key] < min || p[key] > max) delete p[key];
+    if (!p.paneOrder || typeof p.paneOrder !== "object" || Array.isArray(p.paneOrder) ||
+        !Object.values(p.paneOrder).every(Array.isArray)) delete p.paneOrder;
+    if (!["stream", "step"].includes(p.traceMode)) delete p.traceMode;
+    if (!["flat", "nested"].includes(p.allLayout)) delete p.allLayout;
+    if (!["messages", "rendered"].includes(p.traceViewMode)) delete p.traceViewMode;
+    if (!["merge", "split"].includes(p.logView)) delete p.logView;
+    return p;
+  } catch {
+    return {};
+  }
+}
+const prefs = readPrefs();
 
 const SORT_OPTIONS = new Set([
   "arrival:desc", "arrival:asc", "group:asc",
@@ -29,8 +56,8 @@ const state = {
   tab: "overview",
   live: true,
   metrics: {
-    loaded: false, offset: 0, byKey: new Map(),
-    charts: [], renderedKeys: -1, timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null,
+    ...metricCatalog(),
+    loaded: false, charts: [], renderedKeys: -1,
     collapsedSections: new Set(prefs.collapsedSections ?? []),
     searches: { overview: prefs.overviewSearch ?? "", metrics: prefs.metricsSearch ?? "" },
     smooth: prefs.smooth ?? 1, paneMin: prefs.paneMin ?? 300, paneH: prefs.paneH ?? 170,
@@ -38,10 +65,7 @@ const state = {
     paneOrder: prefs.paneOrder ?? {},
   },
   compare: { runs: [], data: new Map() },
-  config: {
-    loaded: false, attempt: "latest", latestAttempt: null, attempts: [],
-    files: [], file: null, fmt: "toml", commandText: "", cache: new Map(),
-  },
+  config: runConfig("toml"),
   logs: {
     loaded: false, attempt: "latest", attempts: [], files: [], paneFile: {},
     components: prefs.logComponents ? new Set(prefs.logComponents) : null,
@@ -73,7 +97,7 @@ const state = {
     },
     viewMode: prefs.tokenSignal === "rendered" ? "rendered" : (prefs.traceViewMode ?? "messages"),
   },
-  report: { loaded: false, files: [], file: null, wanted: null, text: null, mtime: null, citations: {}, order: [], verify: new Map() },
+  report: runReport(),
   follow: prefs.follow ?? true,
 };
 
@@ -102,17 +126,6 @@ function fmtCost(v) {
 }
 
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/* regex filter with a case-insensitive substring fallback for invalid patterns */
-function makeFilter(query) {
-  if (!query) return null;
-  try {
-    return new RegExp(query, "i");
-  } catch {
-    const needle = query.toLowerCase();
-    return { test: (s) => s.toLowerCase().includes(needle) };
-  }
-}
-
 function debounce(fn, ms = 200) {
   let t = 0;
   return () => {
@@ -123,7 +136,12 @@ function debounce(fn, ms = 200) {
 
 const rewardClass = (v) => (v == null ? "" : v > 0 ? "r-pos" : v < 0 ? "r-neg" : "r-zero");
 
-const preview = (text, n) => esc(text.replace(/\s+/g, " ").slice(0, n));
+function preview(text, n) {
+  for (let size = n * 2; ; size *= 2) {
+    const head = text.slice(0, size).replace(/\s+/g, " ");
+    if (head.length >= n || size >= text.length) return esc(head.slice(0, n));
+  }
+}
 
 const setActive = (sel, attr, value) =>
   document.querySelectorAll(`${sel} button`).forEach((b) => b.classList.toggle("active", b.dataset[attr] === value));
@@ -135,53 +153,389 @@ const emptyState = (title, detail = "") =>
 
 /* ------------------------------------------------------------------- runs */
 
+function runOptions(names) {
+  return names.map(name => {
+    const label = esc(name);
+    return `<option value="${label}">${label}</option>`;
+  }).join("");
+}
+
+// A launch normally inserts one run, and a touch moves one existing
+// run to the front. Neither should rebuild thousands of native options.
+function patchRunOptions(select, names) {
+  const prev = state.runs;
+  if (!prev.length || !names.length || select.length !== prev.length) return false;
+  let first = 0, right = prev.length, end = names.length;
+  while (first < Math.min(right, end) && prev[first].name === names[first]) first++;
+  while (right > first && end > first && prev[right - 1].name === names[end - 1]) { right--; end--; }
+  if (end - first + right - first <= 64) {
+    for (let i = first; i < right; i++) select.remove(first);
+    for (let i = first; i < end; i++) select.add(new Option(names[i], names[i]), i);
+    return true;
+  }
+  if (right !== end) return false;
+  if (names[first] === prev[end - 1].name) {
+    for (let i = first + 1; i < end; i++) if (names[i] !== prev[i - 1].name) return false;
+    select.insertBefore(select.options[end - 1], select.options[first]);
+    return true;
+  }
+  if (names[end - 1] === prev[first].name) {
+    for (let i = first; i < end - 1; i++) if (names[i] !== prev[i + 1].name) return false;
+    select.insertBefore(select.options[first], select.options[end] ?? null);
+    return true;
+  }
+  return false;
+}
+
+function replaceOptions(select, options) {
+  // Firefox otherwise selects the next option after each removal, so a
+  // full replacement can take quadratic time. Restore normal selection
+  // through the new options' selected attributes.
+  select.selectedIndex = -1;
+  if (typeof options === "string") select.innerHTML = options;
+  else select.replaceChildren(options);
+}
+
+async function fillRunOptions(select, names, request) {
+  if (patchRunOptions(select, names)) return;
+  if (!names.length) {
+    replaceOptions(select, "<option>no runs found</option>");
+    return;
+  }
+  if (names.length <= 3000) {
+    replaceOptions(select, runOptions(names));
+    return;
+  }
+  const range = document.createRange();
+  range.selectNodeContents(select);
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < names.length; i += 1200) {
+    if (i) {
+      await yieldToBrowser();
+      if (request !== pickerRequest) return;
+    }
+    fragment.appendChild(range.createContextualFragment(runOptions(names.slice(i, i + 1200))));
+  }
+  replaceOptions(select, fragment);
+}
+
+// Bound stalled startup and trace requests, including a speculative fetch
+// that may have started before this script loaded. A normal HTTP failure
+// keeps its usual handling. A deadline gets one slower second attempt.
+async function readView(path, signal, early = null, load = null) {
+  // The step bar and episode list race at startup. Only the exact
+  // request, including its sort and filters, can take the opening page.
+  const page = window.earlyPage;
+  if (page && !signal?.aborted && !early && page.path === path.replace(/^\//, "")) {
+    delete window.earlyPage;
+    if (!page.controller.signal.aborted) early = page;
+  }
+  // A newly registered project can rename an existing run, or reuse
+  // its former name. Pin subresources before the first read and any
+  // retries. Keep the public name for bookmarks and early-fetch matching.
+  if (state.meta?.run_ref && state.run) {
+    const root = path.startsWith("/") ? "/api/runs/" : "api/runs/";
+    const prefix = root + encodeURIComponent(state.run) + "/";
+    if (path.startsWith(prefix)) path = root + state.meta.run_ref + path.slice(prefix.length - 1);
+  }
+  for (const retry of [false, true]) {
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    const request = new ReadDeadline(retry, early?.controller);
+    const cancel = () => request.controller.abort();
+    signal?.addEventListener("abort", cancel, {once: true});
+    try {
+      const data = load ? await load(request, early, path) : early ? await early.data :
+        await api(path, {signal: request.controller.signal});
+      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+      if (!early || data != null) return data;
+    } catch (err) {
+      if (!request.expired || signal?.aborted) throw err;
+      if (retry) throw new Error("request timed out");
+    } finally {
+      request.stop();
+      signal?.removeEventListener("abort", cancel);
+    }
+    early = null;
+  }
+}
+
+// Large documents and log pages may take longer than a deadline overall.
+// Only restart a stalled transfer, keeping its original URL and cursor body.
+function readViewBody(path, signal, format, options) {
+  return readView(path, signal, null, async (request, initial, pinned) => {
+    const res = initial ? await initial.data : await checkedFetch(pinned, {...options, signal: request.controller.signal});
+    if (initial && !res?.ok) return null;
+    // Older servers return a JSON document even with plain=true.
+    const report = format === "report";
+    const json = format === "json" || (report && res.headers.get("content-type")?.includes("application/json"));
+    // A report's leading BOM belongs to the original document.
+    const decoder = format === "arrayBuffer" ? null : new TextDecoder("utf-8", {ignoreBOM: report && !json});
+    let { reader, buffer } = readChunks(res.body, decoder ? 65536 : 0);
+    if (!reader) {
+      if (report && !json) return decoder.decode(await res.arrayBuffer());
+      return json ? res.json() : res[format]();
+    }
+    const parts = [];
+    let length = 0;
+    request.progress();
+    while (true) {
+      const {value, done} = await reader.read(buffer);
+      if (done) break;
+      request.progress();
+      parts.push(decoder ? decoder.decode(value, {stream:true}) : value);
+      length += value.byteLength;
+      if (buffer) buffer = new Uint8Array(value.buffer);
+    }
+    if (!decoder) return concatBytes(parts, length).buffer;
+    parts.push(decoder.decode());
+    const text = parts.join("");
+    return json ? JSON.parse(text) : text;
+  });
+}
+
+function activeRun(name = state.run) {
+  return name === state.run ? state.meta?.run_ref ?? name : name;
+}
+
+function sameNames(left = [], right = []) {
+  return left.length === right.length && left.every((name, i) => name === right[i]);
+}
+
+let pickerRequest = 0;
 async function loadRuns() {
-  const data = await api("/api/runs");
-  state.runs = data.runs;
+  const request = ++pickerRequest;
+  const owner = state.meta;
+  const ref = owner?.run_ref ? "&ref=" + encodeURIComponent(owner.run_ref) : "";
+  const selected = state.run ?? new URLSearchParams(location.hash.slice(1)).get("run") ?? "";
+  const config = !state.run && state.tab === "config" ? "&config=true" : "";
+  const url = `api/picker?selected=${encodeURIComponent(selected)}&version=${state.pickerVersion ?? ""}${config}${ref}`;
+  const early = window.earlyPicker;
+  delete window.earlyPicker;
+  if (early && url !== early.url) early.controller.abort();
+  let data;
+  try {
+    const peers = [];
+    for (const {reader} of state.compare.data.values()) if (reader.source) peers.push(reader.source);
+    // Resolve comparison labels in the same snapshot as the primary,
+    // even when two catalogs straddle a scan that swaps public aliases.
+    data = peers.length ? await readViewBody(url, null, "json", postJSON(peers))
+      : await readView(url, null, url === early?.url ? early : null);
+  } catch (error) {
+    early?.metrics?.controller.abort();
+    throw error;
+  }
+  if (early?.metrics) {
+    if (request === pickerRequest && data.current?.name === early.metrics.run && state.tab === early.metrics.tab)
+      state.initialMetrics = early.metrics;
+    else early.metrics.controller.abort();
+  }
+  if (request !== pickerRequest) return;
   state.outputDir = data.output_dir;
   const sel = $("#run-select");
-  const current = state.run;
-  sel.disabled = !state.runs.length;
-  sel.innerHTML = state.runs.length
-    ? state.runs.map((r) => `<option value="${esc(r.name)}">${esc(r.name)}</option>`).join("")
-    : `<option>no runs found</option>`;
-  if (current && state.runs.some((r) => r.name === current)) sel.value = current;
-  syncDressedSelects();
-  const fresh = state.runs.find((r) => r.name === current);
-  if (fresh && state.meta) {
-    Object.assign(state.meta, fresh);
+  if (data.names) {
+    await fillRunOptions(sel, data.names, request);
+    if (request !== pickerRequest) return;
+    state.pickerVersion = data.version;
+    state.runs = data.names.map(name => ({ name }));
+    sel.disabled = !state.runs.length;
+  }
+  let changed = false;
+  if (owner === state.meta) {
+    state.pickerHeader = data.current;
+    state.pickerConfig = data.config;
+    if (owner?.run_ref) {
+      const missing = data.current?.run_ref !== owner.run_ref;
+      changed = !!owner.unavailable !== missing;
+      owner.unavailable = missing;
+      if (!missing && state.run !== data.current.name) {
+        if (pendingHighlight?.run === state.run) pendingHighlight.run = data.current.name;
+        if (reportOrigin?.run === state.run) reportOrigin.run = data.current.name;
+        state.run = data.current.name;
+        changed = true;
+        updateHash(0, true);
+      }
+    }
+  }
+  const movedPeer = data.peers && relabelComparisons(data.peers);
+  if (data.names || changed || movedPeer) {
+    if (state.meta?.unavailable) sel.selectedIndex = -1;
+    else if (state.run) sel.value = state.run;
+    const wrap = sel.closest(".dd-wrap");
+    if (wrap && !wrap.querySelector(".dd-menu").hidden) rebuildSelectMenu(wrap);
+    syncDressedSelects();
+    if (state.run) renderCompareMenu();
+  }
+  if (changed && owner.unavailable) {
+    owner.loadingStep?.abort();
     renderOverview();
   }
+  if (owner === state.meta && owner && !owner.unavailable && data.current?.name === state.run) {
+    const previous = { ...state.meta };
+    const renamed = previous.name !== data.current.name;
+    Object.assign(state.meta, data.current);
+    if (state.meta.type !== previous.type) {
+      // Config publication can identify an already displayed run as an
+      // eval. Change the controls and data source without closing a trace.
+      const m = state.metrics;
+      if (previous.type === "eval") {
+        clearTimeout(m.evalTimer);
+        m.evalRequest.abort();
+        m.evalCount = 0;
+        m.evalCost = m.evalSeries = m.evalByEnv = m.evalEtag = m.evalGeneration = null;
+        m.evalDistributions = null;
+        m.evalLoading = m.evalFailed = false;
+      }
+      applyRunTypeControls();
+      syncFilterControls();
+      if (state.tab === "traces" && state.traces.loaded) refreshTraces(true);
+      if (state.tab === "overview" && m.loaded) {
+        renderMetricsBody();
+        fetchMetrics();
+      } else if (state.meta.type === "eval") fetchEvalSeries();
+    } else syncHeaderViews(previous, renamed || movedPeer);
+    renderOverview();
+    refreshHeaderStep();
+  }
+}
+
+// Plans and configured environments may arrive without another metrics
+// page. Refresh the affected panels while preserving unrelated charts.
+function syncHeaderViews(previous, relabel) {
+  const {meta, metrics, filter} = state;
+  const plans = m => Object.keys(m.eval_expected || m.eval_plan || {});
+  const scopes = !sameNames(previous.train_envs, meta.train_envs) || !sameNames(previous.eval_envs, meta.eval_envs);
+  const namesChanged = scopes || !sameNames(plans(previous), plans(meta));
+  const selected = filter.env;
+  if (namesChanged) syncRunEnvs();
+  if (!metrics.loaded) return;
+  if (relabel && state.compare.runs.length && rowsChartHere()) return renderMetricsBody();
+  if (state.tab !== "overview") return;
+  if (selected !== filter.env) return renderMetricsBody();
+  if (meta.type === "eval") {
+    if (namesChanged && !sameNames(visibleEvalEnvs(previous), visibleEvalEnvs())) return renderMetricsBody();
+    const changed = env => evalExpected(env, previous) !== evalExpected(env);
+    if (filter.env ? changed(filter.env) : filter.envs.some(changed)) updateEvalLive(state.traces.live, previous);
+  } else if (scopes) renderMetricsBody();
+  else if (previous.max_steps !== meta.max_steps) {
+    const head = $("#overview-body .ov-head");
+    if (head?.firstElementChild) head.firstElementChild.outerHTML = trainProgressHtml();
+    if (head?.summary) head.summary.total = meta.max_steps;
+  }
+}
+
+// A run's metrics normally carry the step. Only touch the cohort index
+// when we need its fallback, independently of the active tab's first paint.
+function refreshHeaderStep() {
+  const meta = state.meta;
+  if (!meta) return;
+  if (meta.type === "eval" || !meta.has_traces) return setHeaderStep(null);
+  if (state.metrics.maxStep != null || state.tab === "traces" || meta.loadingStep) return;
+  const controller = meta.loadingStep = new AbortController();
+  readView(`/api/runs/${encodeURIComponent(state.run)}/rollouts?latest=true`, controller.signal)
+    .then(data => { if (meta === state.meta && !controller.signal.aborted) setHeaderStep(data.last_step); })
+    .catch(err => { if (!controller.signal.aborted) console.warn("could not read rollout progress", err); })
+    .finally(() => { if (meta.loadingStep === controller) meta.loadingStep = null; });
+}
+
+function setHeaderStep(step) {
+  // A full trace refresh supersedes any earlier fallback header request.
+  state.meta.loadingStep?.abort();
+  state.meta.loadingStep = null;
+  if (state.meta.last_step === step) return;
+  state.meta.last_step = step;
+  if (state.metrics.maxStep == null) {
+    renderOverview();
+    if (state.tab === "overview") updateTrainHead();
+  }
+}
+
+// Leave the native select intact. Mount the dressed list only while it
+// is open. Containment skips offscreen layout, keeping every label in the
+// document for native find and every checkbox reachable from the keyboard.
+function fillRunMenu(menu, rows) {
+  const top = menu.childElementCount ? menu.scrollTop : menu.lastTop;
+  const group = 48;
+  if (rows.length < 240) {
+    menu.innerHTML = rows.join("");
+    if (top) menu.scrollTop = top;
+    return;
+  }
+  let html = "";
+  for (let i = 0; i < rows.length; i += group) {
+    const items = rows.slice(i, i + group);
+    html += `<div class="run-group" style="--rows:${items.length}">${items.join("")}</div>`;
+  }
+  menu.innerHTML = html;
+  const head = menu.firstElementChild;
+  menu.style.setProperty("--run-row", head.getBoundingClientRect().height / group + "px");
+  if (top) menu.scrollTop = top;
+}
+
+// Some browsers select an offscreen result of native find without
+// scrolling its inner menu. Reveal single-row matches only.
+document.addEventListener("selectionchange", () => {
+  const selected = getSelection();
+  if (!selected || selected.isCollapsed || selected.focusNode !== selected.anchorNode) return;
+  const row = selected.focusNode?.parentElement?.closest(".dd-opt, .file-item");
+  const menu = row?.closest(".dd-menu");
+  if (!menu || menu.hidden || !groupedMenu(menu)) return;
+  const bounds = row.getBoundingClientRect(), clip = menu.getBoundingClientRect();
+  if (bounds.bottom < clip.top || bounds.top > clip.bottom) row.scrollIntoView({ block: "nearest", inline: "nearest" });
+});
+
+function groupedMenu(menu) {
+  return menu.id === "compare-menu" || menu.parentElement?.querySelector(
+    ":scope > :is(#run-select, #report-select, #config-attempt-select, .flt-env)"
+  );
+}
+
+function closeDropdown(menu) {
+  if (menu.hidden) return;
+  if (groupedMenu(menu)) {
+    menu.lastTop = menu.scrollTop;
+    menu.replaceChildren();
+    menu.list = null;
+  }
+  menu.hidden = true;
+  if (currentEpisode?._annotationsPending && menu.parentElement?.querySelector("#token-signal")) retrySignalCoverage();
 }
 
 function renderCompareMenu() {
   const menu = $("#compare-menu");
-  const others = state.runs.filter((r) => r.name !== state.run);
-  menu.innerHTML = others.length
-    ? others
-        .map(
-          (r) =>
-            `<label class="file-item"><input type="checkbox" data-compare="${esc(r.name)}"` +
-            `${state.compare.runs.includes(r.name) ? " checked" : ""}><span>${esc(r.name)}</span></label>`
-        )
-        .join("")
-    : `<div class="muted" style="padding:6px 8px">no other runs</div>`;
   const btn = $("#compare-btn");
   const n = state.compare.runs.length;
   btn.textContent = n ? `compare (${n})` : "compare";
   btn.classList.toggle("active", n > 0);
+  if (menu.hidden || (menu.list === state.runs && menu.run === state.run)) return;
+  const selected = new Set(state.compare.runs);
+  const rows = [];
+  for (const { name } of state.runs) {
+    if (name === state.run) continue;
+    const label = esc(name);
+    rows.push(`<label class="file-item"><input type="checkbox" data-compare="${label}"${selected.has(name) ? " checked" : ""}><span>${label}</span></label>`);
+  }
+  if (!rows.length) rows.push(`<div class="muted" style="padding:6px 8px">no other runs</div>`);
+  fillRunMenu(menu, rows);
+  menu.list = state.runs;
+  menu.run = state.run;
 }
 
 async function toggleCompare(name, on) {
-  const runs = state.compare.runs;
+  const compare = state.compare;
+  const runs = compare.runs;
   if (on && !runs.includes(name)) runs.push(name);
   if (!on) {
     state.compare.runs = runs.filter((r) => r !== name);
+    state.compare.data.get(name)?.reader?.destroy();
     state.compare.data.delete(name);
   }
   renderCompareMenu();
-  await fetchCompares();
-  renderMetricsBody();
+  const added = fetchCompares(name);
+  if (on) return added;
+  if (rowsChartHere()) {
+    renderMetricsBody();
+    metricProgress();
+  }
 }
 
 /* eval runs have no steps: the step bar, mode toggles and smoothing make no
@@ -199,46 +553,104 @@ function applyRunTypeControls() {
   if (isEval) state.traces.mode = "stream";
 }
 
+let runSelection = 0, pendingSelection = null;
 async function selectRun(name, deferTab = false) {
   if (!name) return;
+  state.traces.linkProbe?.abort();
+  const request = ++runSelection;
+  const listed = state.pickerHeader?.name === name ? state.pickerHeader : null;
+  pendingSelection?.abort();
+  let meta = listed;
+  if (!meta?.type) {
+    const controller = pendingSelection = new AbortController();
+    try {
+      meta = await readView(`/api/runs/${encodeURIComponent(name)}?progress=false&compact=true`, controller.signal);
+    } catch (error) {
+      if (request !== runSelection) return;
+      if (state.run) {
+        if (state.meta?.unavailable) $("#run-select").selectedIndex = -1;
+        else $("#run-select").value = state.run;
+        syncDressedSelects();
+      }
+      throw error;
+    } finally {
+      if (pendingSelection === controller) pendingSelection = null;
+    }
+    if (request !== runSelection) return;
+  }
+  // A picker poll started on the previous selection may have stale names.
+  pickerRequest++;
+  cancelTraceReads();
   if (!$("#trace-modal").hidden) closeDrawer();
+  disposeCharts();
+  clearTimeout(state.metrics.refreshTimer);
+  clearTimeout(state.metrics.evalTimer);
+  state.metrics.evalRequest?.abort();
+  for (const { store } of compareStores()) store.reader?.destroy({ chartsDisposed: true });
+  if (state.run && (name !== state.run || meta.run_ref !== state.meta?.run_ref)) {
+    // A slow first page must not leave the last run's rows clickable.
+    $("#episode-table tbody").replaceChildren();
+    $("#tm-list").replaceChildren();
+    $("#tm-count").textContent = "";
+    $("#trace-status").textContent = "";
+  }
   state.run = name;
   state.compare = { runs: [], data: new Map() };
   $("#run-select").value = name;
   syncDressedSelects();
-  state.meta = state.runs.find((r) => r.name === name) ?? (await api(`/api/runs/${encodeURIComponent(name)}`));
+  state.meta?.loadingStep?.abort();
+  state.meta = { ...meta, name };
+  // Carry preferences alone across runs. An in-flight eval promise belongs
+  // to its original stream, just like its data and generation.
+  const { collapsedSections, searches, smooth, paneMin, paneH, allLayout, paneOrder } = state.metrics;
   state.metrics = {
-    ...state.metrics,
-    loaded: false, fetching: false, offset: 0, byKey: new Map(), charts: [], renderedKeys: -1,
-    timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null,
-    evalEtag: null, evalCount: 0, evalCost: null, evalSeries: null, allStrips: new Set(),
+    collapsedSections, searches, smooth, paneMin, paneH, allLayout, paneOrder,
+    ...metricCatalog(),
+    loaded: false, fetching: false, charts: [], renderedKeys: -1,
+    reader: null, tiles: new Set(), refreshTimer: null, overviewKeys: null,
+    evalEtag: null, evalCount: 0, evalCost: null, evalSeries: null, allStrips: new Set(), evalRequest: new AbortController(),
   };
   // the env filter is per run: a name from the last run means nothing in this one
   state.filter = { ...state.filter, env: "", envs: [] };
-  state.config = {
-    loaded: false, attempt: "latest", latestAttempt: null, attempts: [],
-    files: [], file: null, fmt: state.config.fmt, commandText: "", cache: new Map(),
-  };
-  state.logs = {
-    ...state.logs, loaded: false, attempt: "latest", latestAttempt: null,
-    files: [], paneFile: {}, maximized: null, buffers: new Map(),
-  };
+  cancelConfig();
+  state.config = runConfig(state.config.fmt, listed && state.pickerConfig);
+  state.pickerConfig = state.pickerHeader = null;
+  if (state.initialMetrics) {
+    const { controller, catalog, run, tab } = state.initialMetrics;
+    // A rotation can change the run type between the two responses.
+    // Discard a mismatched page and retry the canonical endpoint.
+    if (deferTab || name !== run || state.tab !== tab) controller.abort();
+    else if (rowsChartHere()) state.metrics.initial = {
+      controller, catalog: catalog.then(data => data?.count != null ? null : data),
+    };
+    else state.metrics.initialEval = {
+      controller, data: catalog.then(data => data?.count != null ? data : null),
+    };
+    state.initialMetrics = null;
+  }
+  $("#config-view").replaceChildren();
+  $("#config-command-text").textContent = "";
+  $("#config-hits").textContent = "";
+  resetLogs("latest");
+  const {mode, sorts, viewMode} = state.traces;
   state.traces = {
-    ...state.traces,
-    loaded: false, fetching: false, steps: [], step: null, episodes: [], envs: [], etag: null,
-    key: null, total: 0, bin: null, hist: null, live: [], liveEtag: null, liveAt: 0, landing: new Map(),
+    mode, sorts, viewMode,
+    loaded: false, fetching: false, paging: false, liveInflight: false, livePartial: false,
+    steps: [], step: null, stepEtag: null, episodes: [], envs: [], etag: null,
+    key: null, total: 0, bin: null, hist: null,
+    live: [], liveEtag: null, liveAt: 0, liveCursor: "", liveSlots: new Map(), landing: new Map(),
   };
-  state.report = {
-    ...state.report,
-    loaded: false, files: [], file: null, text: null, mtime: null, citations: {}, order: [], verify: new Map(),
-  };
+  cancelReport(state.report);
+  $("#report-body").replaceChildren();
+  state.report = runReport(state.report.wanted);
   applyRunTypeControls();
   syncFilterControls();
   renderOverview();
   renderCompareMenu();
   updateHash();
-  if (state.meta?.type === "eval") fetchEvalSeries(); // populates the overview cost early
+  if (state.meta?.type === "eval" && (deferTab || state.tab !== "overview")) fetchEvalSeries();
   if (!deferTab) await activateTab(state.tab, true);
+  if (request === runSelection) refreshHeaderStep();
 }
 
 /* durations and counts read the way verifiers' format_time / format_count write
@@ -268,6 +680,7 @@ function currentStep() {
 
 function runStatus(step) {
   const meta = state.meta;
+  if (meta.unavailable) return "unavailable";
   if (meta.finished) return "completed";
   if (meta.updated && Date.now() / 1000 - meta.updated < 180) return "running";
   if (step != null && meta.max_steps && step >= meta.max_steps) return "completed";
@@ -282,6 +695,15 @@ function envListField(envs, empty = "n/a") {
   return `<span class="val" title="${esc(envs.join(", "))}">${esc(display)}</span>`;
 }
 
+function platformHref(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" || url.protocol === "http:") return url.href;
+  } catch { /* incomplete monitor file */ }
+  return null;
+}
+
 /* the top bar's link to the run on the Prime platform, from what the prime monitor left
    in monitors/prime/run.json: one link for a training run or a single uploaded
    evaluation, a menu when several epochs uploaded, a disabled button while none has */
@@ -290,26 +712,23 @@ function renderPlatformLink(meta) {
   const platform = meta?.platform;
   wrap.hidden = !meta;
   if (!meta) return;
-  if (!platform) {
-    // no prime monitor on this run: the button stays, and says what would light it up
-    link.hidden = false;
-    button.hidden = true;
-    link.classList.add("disabled");
-    link.removeAttribute("href");
-    link.title = "the prime monitor was off for this run (enable it with --monitors.prime)";
-    return;
-  }
-  const targets =
-    platform.kind === "train"
-      ? platform.url ? [["training run", platform.url]] : []
-      : Object.entries(platform.evaluations || {}).map(([env, e]) => [env, e.url]).filter(([, url]) => url);
+  const raw = !platform ? [] : platform.kind === "train"
+    ? [["training run", platform.url]]
+    : Object.entries(platform.evaluations || {}).map(([env, e]) => [env, e?.url]);
+  const targets = raw.map(([env, value]) => [env, platformHref(value)]).filter(([, url]) => url);
+  // An unchanged refresh should leave focused menu links alone.
+  const key = platform ? JSON.stringify(targets) : null;
+  if (wrap.platformKey === key) return;
+  wrap.platformKey = key;
   const single = targets.length <= 1;
   link.hidden = !single;
   button.hidden = single;
   if (single) {
     const url = targets[0]?.[1];
     link.classList.toggle("disabled", !url);
-    link.title = url ? "" : "the evaluation uploads when its epoch finishes";
+    link.title = url ? "" : platform
+      ? "the evaluation uploads when its epoch finishes"
+      : "the prime monitor was off for this run (enable it with --monitors.prime)";
     if (url) link.href = url;
     else link.removeAttribute("href");
   } else {
@@ -359,46 +778,97 @@ function renderOverview() {
     ["duration", `<span class="val">${duration}</span>`],
     ["created", `<span class="val">${fmtAgo(meta.created)}</span>`],
   ];
-  el.innerHTML =
+  const html =
     `<div class="ov-top">` +
     left.map(field).join("") +
     `<div class="spacer"></div>` +
     right.map(field).join("") +
     `</div>`;
+  if (el.headerHtml !== html) el.innerHTML = el.headerHtml = html;
 }
 
 let renderedHash = location.hash;
+let hashRetry;
 let initializing = true;
 
-function updateHash() {
+function updateHash(retry = 0, replace = false) {
   const parts = [`run=${encodeURIComponent(state.run || "")}`, `tab=${state.tab}`];
   if (state.tab === "report" && state.report.file) parts.push(`report=${encodeURIComponent(state.report.file)}`);
   const trace = currentLive || currentEpisode?.traces?.[currentTraceIdx]?.id;
   if (trace) parts.push(`trace=${encodeURIComponent(trace)}`);
-  renderedHash = `#${parts.join("&")}`;
+  const hash = `#${parts.join("&")}`;
+  clearTimeout(hashRetry);
   // Restoring the view on page load must not add navigation history.
-  if (initializing) history.replaceState(null, "", renderedHash);
-  else location.hash = renderedHash;
+  try {
+    if (hash !== location.hash) {
+      if (initializing || replace) history.replaceState(null, "", hash);
+      else location.hash = hash;
+    }
+  } catch (error) {
+    if (error.name !== "SecurityError") throw error;
+  }
+  // Rapid navigation can hit the browser's history rate limit. A prior
+  // hashchange still in the queue must not reload the page in that case.
+  renderedHash = location.hash;
+  if (hash !== renderedHash && retry < 4) {
+    hashRetry = setTimeout(() => {
+      if (location.hash === renderedHash) updateHash(retry + 1, replace);
+    }, 1000 * (1 << retry));
+  }
 }
 
-async function activateTab(tab, force = false) {
+async function activateTab(tab, force = false, deferTraces = false) {
   if (tab === state.tab && !force) return;
+  if (tab !== state.tab) {
+    state.traces.linkProbe?.abort();
+    if (isChartTab(tab) && rowsChartHere() && state.meta?.type !== "eval") {
+      for (const { store } of compareStores()) {
+        store.reader?.catalog?.prioritize();
+        store.reader?.page?.prioritize();
+      }
+    }
+    // A background header read can still be in flight on the first visit.
+    const evalChange = state.meta?.type === "eval" && (tab === "overview" || state.tab === "overview");
+    if (evalChange && state.metrics.evalPending) state.metrics.evalRequest.abort();
+    if (state.tab === "traces" || evalChange) cancelTraceReads();
+    if (state.tab === "config" && (state.config.request || state.config.document)) {
+      state.config.loaded = false;
+      cancelConfig();
+    }
+    if (state.tab === "logs") pauseLogReads();
+    if (state.tab === "report" && (state.report.request || state.report.listing)) {
+      state.report.loaded = false; // Retry on return, even while paused.
+      // Leave a completed document and its citation checks intact when
+      // only a listing refresh was pending.
+      if (state.report.request) cancelReport(state.report);
+      else state.report.listing.abort();
+    }
+  }
   state.tab = tab;
+  if (!isChartTab(tab)) disposeCharts();
+  // The run header still needs the episode count while Overview is hidden.
+  const m = state.metrics;
+  if (state.meta?.type === "eval" && tab !== "overview" && m.evalRequest.signal.aborted &&
+      (!m.evalSeries || m.evalLoading)) fetchEvalSeries();
   setActive("#tabs", "tab", tab);
   document.querySelectorAll("main > section").forEach((s) => (s.hidden = s.id !== `tab-${tab}`));
+  if (!state.run) return; // the picker will open the chosen tab after discovery
   updateHash();
   if (isChartTab(tab)) {
-    if (!state.metrics.loaded) await initMetrics();
+    if (!rowsChartHere() && m.evalLiveRetry) refreshEvalLive();
+    if (!m.loaded) await initMetrics();
     else {
       renderMetricsBody();
-      if (state.live) await fetchMetrics();
+      const retryEval = !rowsChartHere() && (m.evalRequest.signal.aborted || m.evalFailed || m.evalLoading || !m.evalSeries);
+      if (state.live || retryEval || compareStores().some(({ store }) => !store.reader?.complete || store.reader.failed))
+        await fetchMetrics();
     }
   }
   if (tab === "config" && !state.config.loaded) await initConfig();
   if (tab === "logs" && !state.logs.loaded) await initLogs();
-  if (tab === "traces") {
+  if (tab === "traces" && !deferTraces) {
     if (!state.traces.loaded) await initTraces();
-    else if (state.live || state.traces.key !== traceKey()) await refreshTraces(); // a filter set elsewhere
+    else if (state.live || state.traces.retryReads || state.traces.key !== traceKey()) await refreshTraces(); // a filter set elsewhere
   }
   if (tab === "report") {
     if (!state.report.loaded) await initReport();
@@ -462,138 +932,155 @@ const INFERENCE_PANELS = [
   ["dispatcher/inflight/train", "dispatcher/inflight/eval", "concurrency/max_inflight"],
 ];
 
-const TRAINER_KEY_RE = /^(perf|optim|loss|entropy|system|mismatch_kl|kl_ent_ratio|is_masked|masked_|unmasked_|max_vio|routing_|ref_kl|val)[/_]?/;
-const ORCHESTRATOR_KEY_RE = /^(train|batch|staleness|curriculum|eval)\//;
-
-function rowProducer(row, meta) {
-  if (typeof row.producer === "string") return row.producer; // stamped by FileMonitor
-  // legacy files predate the producer stamp: infer from key namespaces
-  if (meta?.type === "sft") return "trainer";
-  for (const key of Object.keys(row)) {
-    if (TRAINER_KEY_RE.test(key)) return "trainer";
-    if (ORCHESTRATOR_KEY_RE.test(key)) return "orchestrator";
-  }
-  return Object.keys(row).some((k) => k.startsWith("progress/")) ? "orchestrator" : "trainer";
-}
-
-/* store = {byKey, timeKeys, timeZero} — the primary run's is state.metrics,
-   compared runs get their own */
-function ingestInto(store, rows, meta) {
-  const touched = new Set();
-  for (const row of rows) {
-    // step=None rows are time-keyed (inference metrics): x = seconds since run start
-    const isWindow = typeof row["rollout/window"] === "number";
-    const isTime = row.step == null && !isWindow;
-    let x;
-    if (isTime) {
-      const t = row.time ?? row._timestamp;
-      if (typeof t !== "number") continue;
-      store.timeZero ??= meta?.started ?? t;
-      x = Math.max(0, t - store.timeZero);
-    } else {
-      if (typeof row.step !== "number") continue;
-      if (store.maxStep == null || row.step > store.maxStep) store.maxStep = row.step;
-      x = isWindow ? row["rollout/window"] : row.step;
-    }
-    const producer = isTime ? "infer" : rowProducer(row, meta);
-    for (const [key, value] of Object.entries(row)) {
-      if (key === "step" || key === "rollout/window" || key === "time" || key === "_timestamp" || key === "producer" || typeof value !== "number") continue;
-      let producers = store.byKey.get(key);
-      if (!producers) store.byKey.set(key, (producers = new Map()));
-      let series = producers.get(producer);
-      if (!series) producers.set(producer, (series = new Map()));
-      series.set(x, value);
-      touched.add(key);
-      if (isTime) store.timeKeys.add(key);
-      if (isWindow) store.windowKeys.add(key);
-    }
-  }
-  return touched;
-}
-
-/* the server caps each /metrics response, so a huge run streams in chunks: the
-   first charts paint immediately and a progress readout ticks up while the rest
-   loads, with the main thread yielding between chunks */
-async function fetchMetrics() {
+/* Index one bounded block per request. Chart reads are independent so a
+   filter, scroll or tab switch never waits for the rest of the file. */
+async function fetchMetrics(pendingOnly = false) {
   const m = state.metrics;
-  if (m.fetching) return 0;
+  if (!isChartTab()) return;
+  const evalOverview = !rowsChartHere();
+  if (!evalOverview) {
+    fetchCompares(undefined, pendingOnly);
+    if (pendingOnly && m.renderedKeys >= 0 && !m.pendingCatalog && m.reader?.deferBackfill()) return;
+  }
+  if (m.fetching) return;
   m.fetching = true;
   try {
-    if (state.meta?.type === "eval") await fetchEvalSeries();
-    if (state.metrics !== m) return 0;
-    return await fetchMetricRows(m);
+    if (evalOverview) {
+      await fetchEvalSeries();
+      if (state.metrics === m && m.renderedKeys === -1 && !rowsChartHere()) renderMetricsBody();
+      return;
+    }
+    m.reader ??= new MetricReader(activeRun(), m);
+    const step = currentStep();
+    const changed = await m.reader.advance();
+    if (m !== state.metrics || !rowsChartHere()) return;
+    if (step !== currentStep()) renderOverview();
+    m.pendingCatalog ||= changed;
+    // Group bursts of discoveries while the priority pass fills the same
+    // visible plots. Always paint the initial catalog and final batch.
+    if (m.renderedKeys < 0 || (m.pendingCatalog && (!m.reader.training || performance.now() - m.paintedAt > 550))) renderMetricsBody();
+    else {
+      if (step !== currentStep() && state.tab === "overview") updateTrainHead();
+      requestChartData();
+    }
+    metricProgress();
+  } catch (err) {
+    console.warn("metrics refresh failed", err);
+    if (m === state.metrics && isChartTab()) $(chartView().status).textContent = "could not load metrics";
   } finally {
     m.fetching = false;
+    if (m === state.metrics && isChartTab() &&
+        (evalOverview === rowsChartHere() || (!rowsChartHere() && m.evalRequest.signal.aborted))) queueMetricsRefresh();
   }
-}
-
-async function fetchMetricRows(m) {
-  let total = 0;
-  let showedProgress = false;
-  for (let first = true; ; first = false) {
-    const requestedOffset = m.offset;
-    const [data, compared] = await Promise.all([
-      api(`/api/runs/${encodeURIComponent(state.run)}/metrics?offset=${m.offset}`),
-      first ? fetchCompares() : false,
-    ]);
-    if (state.metrics !== m) return total; // the run changed mid-load
-    m.offset = data.offset;
-    total += data.rows.length;
-    let touched = null;
-    if (data.rows.length) {
-      touched = ingestInto(m, data.rows, state.meta);
-      renderOverview();
-    }
-    if ((data.rows.length || compared) && rowsChartHere()) {
-      if (m.byKey.size !== m.renderedKeys) renderMetricsBody();
-      else {
-        updateCharts(compared ? null : touched); // compares may touch any panel
-        updateTrainHead();
-      }
-    }
-    // A writer can leave one incomplete JSONL record at EOF. Wait for the
-    // next poll instead of repeatedly requesting the same partial record.
-    if (data.offset >= (data.size ?? data.offset) || data.offset === requestedOffset) break;
-    if (!rowsChartHere()) continue;
-    showedProgress = true;
-    $(chartView().status).textContent = `loading metrics · ${Math.round((data.offset / data.size) * 100)}%`;
-  }
-  if (showedProgress && metricsMode() === "overview") $(chartView().status).textContent = "";
-  return total;
 }
 
 /* an eval run's overview reads the episode series: the running distributions
    over the episodes so far */
-async function fetchEvalSeries() {
+function fetchEvalSeries() {
   const m = state.metrics;
-  const liveChanged = await loadLive({ render: state.tab === "traces" });
-  if (state.metrics !== m) return 0;
+  // Selecting a run and opening its first tab can request the same prefix.
+  const resume = m.evalRequest.signal.aborted;
+  if (!m.evalPending || resume) {
+    clearTimeout(m.evalTimer);
+    if (resume) m.evalRequest = new AbortController();
+    if (resume || !m.evalLoading || performance.now() - m.evalLiveAt > 2000) {
+      m.evalLiveAt = performance.now();
+      refreshEvalLive();
+    }
+    const { signal } = m.evalRequest;
+    m.evalPending = readEvalSeries(m, signal).finally(() => {
+      if (m.evalRequest.signal === signal) m.evalPending = null;
+    });
+  }
+  return m.evalPending;
+}
+
+async function readEvalSeries(m, signal) {
+  const qs = new URLSearchParams({ after: m.evalCount || 0, progressive: true, overview: true });
+  if (m.evalGeneration) qs.set("generation", m.evalGeneration);
+  if (m.evalEtag) qs.set("etag", m.evalEtag);
   let data;
   try {
-    const qs = new URLSearchParams({ after: m.evalCount || 0 });
-    if (m.evalEtag) qs.set("etag", m.evalEtag);
-    data = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/series?${qs}`);
-  } catch {
-    data = { unchanged: true };
-  }
-  if (data.unchanged) {
-    if (liveChanged && m.loaded && state.tab === "overview") renderMetricsBody();
+    const initial = m.initialEval;
+    m.initialEval = null;
+    data = await readView(`/api/runs/${encodeURIComponent(state.run)}/episodes/series?${qs}`, signal, initial);
+    // An early page can arrive before startup has yielded to user input.
+    if (initial && !signal.aborted) await new Promise(resolve => setTimeout(resolve, 0));
+  } catch (err) {
+    if (!signal.aborted && m === state.metrics && state.meta?.has_traces) {
+      console.warn("episode series refresh failed", err);
+      if (state.tab === "overview") {
+        $("#overview-status").textContent = "could not load episode metrics";
+        if (!m.evalFailed || m.evalLoading) {
+          m.evalTimer = setTimeout(() => {
+            if (m === state.metrics && state.tab === "overview" && m.evalFailed) fetchEvalSeries();
+          }, m.evalFailed ? POLL_MS : 300);
+        }
+        m.evalFailed = true;
+      }
+    }
     return 0;
   }
-  m.evalEtag = data.etag;
-  // merge the increment: keys new to this batch backfill nulls for earlier episodes
-  m.evalSeries ??= {};
-  for (const [key, values] of Object.entries(data.series)) {
-    const existing = m.evalSeries[key] ?? new Array(data.after).fill(null);
-    existing.length = data.after;
-    existing.push(...values);
-    m.evalSeries[key] = existing;
+  if (signal.aborted || state.metrics !== m) return 0;
+  const recovered = m.evalFailed;
+  m.evalFailed = false;
+  if (data.unchanged) {
+    if (recovered && state.tab === "overview") renderMetricsBody();
+    return 0;
   }
+  // Environments are indexed once on arrival. Retain the index alone
+  // and share adjacent task IDs across rollouts of the same task.
+  const { env: environments, group } = data.series;
+  delete data.series.env;
+  if (group) {
+    for (let j = 1; j < group.length; j++) {
+      if (group[j] === group[j - 1]) group[j] = group[j - 1];
+    }
+  }
+  const priorEnvs = m.evalByEnv?.size;
+  if (!data.after) {
+    m.evalSeries = data.series;
+    m.evalByEnv = new Map();
+    m.evalCost = null;
+  } else {
+    // Avoid the argument-count limit on long histories. Align a new series
+    // with all previous episodes before attaching its first values.
+    for (const [key, values] of Object.entries(data.series)) {
+      const dst = m.evalSeries[key] ??= new Array(data.after).fill(null);
+      dst.length = data.after;
+      for (const value of values) dst.push(value);
+    }
+  }
+  if (data.distributions && !m.evalDistributions && data.after) {
+    // The run may have crossed the threshold for loading charts separately.
+    for (const key of Object.keys(m.evalSeries)) {
+      if (key.startsWith("metrics/") || key.startsWith("rewards/")) delete m.evalSeries[key];
+    }
+  }
+  m.evalDistributions = data.distributions;
+  for (let i = data.after; i < data.count; i++) {
+    const cost = m.evalSeries.cost?.[i];
+    if (cost != null) m.evalCost = (m.evalCost ?? 0) + cost;
+    const env = environments?.[i - data.after];
+    if (!env) continue;
+    appendToGroup(m.evalByEnv, env, i);
+  }
+  m.phaseNames = null;
   m.evalCount = data.count;
-  const costs = (m.evalSeries.cost || []).filter((v) => v != null); // merged, not just the increment
-  m.evalCost = costs.length ? costs.reduce((a, b) => a + b, 0) : null;
+  m.evalGeneration = data.generation;
+  m.evalLoading = data.complete === false;
+  m.evalEtag = m.evalLoading ? null : data.etag;
+  if (!data.after || m.evalByEnv.size !== priorEnvs) syncRunEnvs();
   renderOverview();
-  if (m.loaded && state.tab === "overview") renderMetricsBody();
+  if (m.loaded && state.tab === "overview" && (!data.after || !m.evalLoading || performance.now() - m.evalPaintAt > 1200)) {
+    m.evalPaintAt = performance.now();
+    renderMetricsBody();
+  }
+  if (m.evalLoading) {
+    m.evalTimer = setTimeout(() => {
+      if (m === state.metrics && m.evalLoading) fetchEvalSeries();
+    }, data.count === data.after ? POLL_MS : state.tab === "overview" ? 15 : 125);
+  }
   return data.count;
 }
 
@@ -602,24 +1089,22 @@ async function fetchEvalSeries() {
    episode, then the distributions of everything the episodes carry (scores, env
    metrics, usage, timing) as swarms with their summary stats */
 
-function evalEnvs() {
-  const meta = state.meta || {};
-  const streamed = (state.metrics.evalSeries?.env || []).filter(Boolean);
-  return [...new Set([...(meta.eval_envs || []), ...Object.keys(meta.eval_plan || {}), ...streamed])];
+function evalEnvs(meta = state.meta || {}) {
+  const streamed = state.metrics.evalByEnv?.keys() || [];
+  return [...new Set([...(meta.eval_envs || []), ...Object.keys(meta.eval_expected || meta.eval_plan || {}), ...streamed])];
 }
 
 /* the episodes of one env, as indices into the series */
 function evalIndices(env) {
-  const column = state.metrics.evalSeries?.env || [];
-  const out = [];
-  for (let i = 0; i < column.length; i++) if (column[i] === env) out.push(i);
-  return out;
+  return state.metrics.evalByEnv?.get(env) || [];
 }
 
-function evalExpected(env) {
-  const plan = state.meta?.eval_plan?.[env];
+function evalExpected(env, meta = state.meta) {
+  const count = meta?.eval_expected?.[env];
+  if (typeof count === "number") return count;
+  const plan = meta?.eval_plan?.[env];
   if (plan) return Object.values(plan).reduce((a, b) => a + b, 0);
-  return state.meta?.eval_totals?.[env] ?? null; // no plan yet: what the config promises
+  return meta?.eval_totals?.[env] ?? null; // no plan yet: what the config promises
 }
 
 const EP_CELL_CAP = 400;
@@ -656,9 +1141,9 @@ function progressHtml(cells, done, total, { name = "" } = {}) {
 
 /* landed episodes in arrival order (click opens one), the live ones (click follows
    one), then what is still to come */
-function evalProgressHtml(env, idx, live) {
+function evalProgressCells(idx, live, total) {
   const series = state.metrics.evalSeries || {};
-  const total = evalExpected(env);
+  if (Math.max(total ?? 0, idx.length + live.length) > EP_CELL_CAP) return blockBarHtml(idx, live, total);
   const done = idx.map((i) => {
     const mark = outcomeClass(series, i);
     const reward = series.reward?.[i];
@@ -666,7 +1151,7 @@ function evalProgressHtml(env, idx, live) {
     return { cls: mark, attrs: `data-line="${series.line?.[i]}" title="#${series.line?.[i]} · reward ${reward != null ? fmtReward(reward) : "n/a"}${note}"` };
   });
   const running = live.map((r) => ({ attrs: `${r.trace ? `data-live="${esc(r.trace)}"` : ""} title="${esc(r.stage)} · ${esc(r.task ?? "")}"` }));
-  return progressHtml(blockBarHtml(done, running, total), idx.length, total, { name: esc(env) });
+  return blockBarHtml(done, running, total);
 }
 
 function quantile(sorted, q) {
@@ -675,16 +1160,67 @@ function quantile(sorted, q) {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
-function distStats(values) {
-  const sorted = values.filter((v) => typeof v === "number" && isFinite(v)).sort((a, b) => a - b);
+// One temporary sort buffer per environment or visible column batch.
+// Return only scalar statistics and counts, never a view of that buffer.
+function distStats(values, indices, scratch, counts) {
+  if (!values) return null;
+  if (!scratch.buffer || scratch.buffer.length < indices.length) scratch.buffer = new Float64Array(indices.length);
+  const buffer = scratch.buffer;
+  let n = 0;
+  for (const i of indices) if (Number.isFinite(values[i])) buffer[n++] = values[i];
+  const sorted = sortNumbers(buffer.subarray(0, n));
+  if (counts) {
+    // The first few sorted runs tell us whether to draw a chip, dots or
+    // a swarm. They also give exact dot counts without a second map pass.
+    for (let i = 0; i < n && counts.size <= DOTPLOT_MAX_VALUES;) {
+      const start = i++;
+      while (i < n && sorted[i] === sorted[start]) i++;
+      counts.set(sorted[start], i - start);
+    }
+  }
+  return sortedStats(sorted);
+}
+
+// Summary values often consist of small discrete counts (turns, tokens,
+// binary rewards). Fill sorted runs to keep identical quantiles and exactly
+// the same floating-point accumulation order as a full numeric sort.
+function sortNumbers(values) {
+  if (values.length < 8192) return values.sort();
+  if (!Number.isInteger(values[0])) {
+    // A fixed phase duration is another common constant.
+    let i = 1;
+    while (i < values.length && Object.is(values[i], values[0])) i++;
+    return i === values.length ? values : values.sort();
+  }
+  const counts = new Uint32Array(Math.min(values.length, 65536));
+  let max = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isInteger(v) || v < 0 || v >= counts.length || Object.is(v, -0)) return values.sort();
+    counts[v]++;
+    if (v > max) max = v;
+  }
+  let at = 0;
+  for (let v = 0; v <= max; v++) {
+    if (!counts[v]) continue;
+    values.fill(v, at, at + counts[v]);
+    at += counts[v];
+  }
+  return values;
+}
+
+function sortedStats(sorted) {
   if (!sorted.length) return null;
+  let sum = 0;
+  for (let i = 0; i < sorted.length; i++) sum += sorted[i];
   return {
     n: sorted.length,
-    sorted,
     min: sorted[0],
     p10: quantile(sorted, 0.1),
+    p25: quantile(sorted, 0.25),
     median: quantile(sorted, 0.5),
-    mean: sorted.reduce((a, b) => a + b, 0) / sorted.length,
+    mean: sum / sorted.length,
+    p75: quantile(sorted, 0.75),
     p90: quantile(sorted, 0.9),
     max: sorted[sorted.length - 1],
   };
@@ -696,19 +1232,85 @@ function distStats(values) {
 const swarmRegistry = new Map();
 const SWARM_MAX_POINTS = 1500;
 
+// Stable radix sort of finite float64 values. Flip the sign bit for
+// nonnegative keys and complement negative keys to put the bit patterns
+// in numeric order. Equal values keep arrival order for hover and clicks.
+function rankedRows(ids, value) {
+  const n = ids.length;
+  const compare = (a, b) => value(a) - value(b);
+  if (n < 8192) return ids.sort(compare);
+  const keys = new Float64Array(n);
+  const words = new Uint16Array(keys.buffer);
+  const signWord = new Uint8Array(new Uint16Array([1]).buffer)[0] ? 3 : 0;
+  let order = new Uint32Array(n), swap = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    const y = value(ids[i]);
+    if (!Number.isFinite(y)) return ids.sort(compare);
+    keys[i] = y || 0;
+    if (y < 0) {
+      for (let w = 0; w < 4; w++) words[4 * i + w] ^= 0xffff;
+    } else words[4 * i + signWord] ^= 0x8000;
+    order[i] = i;
+  }
+  const counts = new Uint32Array(65536);
+  for (let pass = 0; pass < 4; pass++) {
+    const w = signWord ? pass : 3 - pass;
+    counts.fill(0);
+    for (let i = 0; i < n; i++) counts[words[4 * i + w]]++;
+    if (counts[words[w]] === n) continue;
+    let at = 0;
+    for (let k = 0; k < counts.length; k++) {
+      const count = counts[k];
+      counts[k] = at;
+      at += count;
+    }
+    for (let i = 0; i < n; i++) {
+      const j = order[i];
+      swap[counts[words[4 * j + w]]++] = j;
+    }
+    [order, swap] = [swap, order];
+  }
+  for (let i = 0; i < n; i++) swap[i] = ids[order[i]];
+  return swap;
+}
+
 const DOTPLOT_MAX_VALUES = 8;
 
 /* a distribution renders by its shape: one value is a chip, up to eight distinct
    values a counted dot plot, anything wider a beeswarm */
-function swarmEntry(key, label, points, fmt, { headline, rows, shape: forced } = {}) {
-  const sorted = points.filter((p) => typeof p.v === "number" && isFinite(p.v)).sort((a, b) => a.v - b.v);
-  if (!sorted.length) return null;
-  const stats = distStats(sorted.map((p) => p.v));
-  stats.p25 = quantile(stats.sorted, 0.25);
-  stats.p75 = quantile(stats.sorted, 0.75);
-  const distinct = [...new Set(sorted.map((p) => p.v))];
-  const shape = forced ?? (distinct.length === 1 ? "constant" : distinct.length <= DOTPLOT_MAX_VALUES ? "dots" : "swarm");
-  return { key, label, points: sorted, fmt, stats, headline: headline ?? fmt(stats.mean), rows, shape, distinct };
+function episodeEntry(key, label, series, values, indices, fmt, scratch = { buffer: null }) {
+  const counts = new Map();
+  const stats = distStats(values, indices, scratch, counts);
+  if (!stats) return null;
+  const distinct = [...counts.keys()];
+  const shape = counts.size === 1 ? "constant" : counts.size <= DOTPLOT_MAX_VALUES ? "dots" : "swarm";
+  return {
+    key, label, fmt, stats, shape, distinct, counts, headline: fmt(stats.mean),
+    // Coordinates and clicks address a rank in stable value order. Only
+    // a mounted card needs the permutation, never a copy of every point.
+    point(rank) {
+      if (!this.order) {
+        const rows = values.length <= 65536 ? new Uint16Array(stats.n) : new Uint32Array(stats.n);
+        if (shape === "dots") {
+          // A dot plot has at most eight runs. Fill each in arrival
+          // order so tied values still identify the right episode.
+          const next = [0];
+          for (let j = 1; j < distinct.length; j++) next.push(next[j - 1] + counts.get(distinct[j - 1]));
+          for (const i of indices) {
+            const j = distinct.indexOf(values[i]);
+            if (j >= 0) rows[next[j]++] = i;
+          }
+          this.order = rows;
+        } else {
+          let n = 0;
+          for (const i of indices) if (Number.isFinite(values[i])) rows[n++] = i;
+          this.order = rankedRows(rows, i => values[i]);
+        }
+      }
+      const i = this.order[rank];
+      return { v: values[i], line: series.line?.[i], reward: series.reward?.[i], err: series.ok?.[i] === false, timeout: series.timeout?.[i] === true };
+    },
+  };
 }
 
 function constChipHtml(entry) {
@@ -722,10 +1324,9 @@ function constChipHtml(entry) {
    neighbouring columns when a stack outgrows the height, with the count and share
    of each value above its block */
 function dotPlotSvg(entry, W, H) {
-  const { points, distinct } = entry;
+  const { counts, distinct } = entry;
   const plotH = H - SWARM_AXIS_H - 16; // room for the count labels above
   const slotW = W / distinct.length;
-  const counts = new Map(distinct.map((v) => [v, points.filter((p) => p.v === v).length]));
   const biggest = Math.max(...counts.values());
   // the largest radius at which the biggest block fits its slot, else sample
   let r = 3.5;
@@ -739,13 +1340,16 @@ function dotPlotSvg(entry, W, H) {
   const cols = Math.max(1, Math.floor((slotW - 8) / (2 * r + 1)));
   const capacity = perCol * cols;
   const top = 16;
-  const byValue = new Map(distinct.map((v) => [v, []]));
-  points.forEach((p, i) => byValue.get(p.v).push([p, i]));
+  let start = 0;
   const parts = distinct.map((v, k) => {
-    const mine = byValue.get(v);
-    const step = Math.max(1, mine.length / capacity);
+    const count = counts.get(v);
+    const step = Math.max(1, count / capacity);
     const shown = [];
-    for (let j = 0; j < mine.length; j += step) shown.push(mine[Math.floor(j)]);
+    for (let j = 0; j < count; j += step) {
+      const rank = start + Math.floor(j);
+      shown.push([entry.point(rank), rank]);
+    }
+    start += count;
     const used = Math.ceil(shown.length / perCol);
     const x0 = k * slotW + slotW / 2 - (used * (2 * r + 1)) / 2 + r;
     const dots = shown
@@ -758,7 +1362,7 @@ function dotPlotSvg(entry, W, H) {
       .join("");
     const n = counts.get(v);
     const blockTop = top + plotH - Math.min(shown.length, perCol) * (2 * r + 1);
-    const label = `<text class="dp-count" style="text-anchor:middle" x="${(k * slotW + slotW / 2).toFixed(1)}" y="${(blockTop - 4).toFixed(1)}">${fmtCompact(n)} · ${Math.round((n / points.length) * 100)}%</text>`;
+    const label = `<text class="dp-count" style="text-anchor:middle" x="${(k * slotW + slotW / 2).toFixed(1)}" y="${(blockTop - 4).toFixed(1)}">${fmtCompact(n)} · ${Math.round((n / entry.stats.n) * 100)}%</text>`;
     const tick = `<text class="hax" style="text-anchor:middle" x="${(k * slotW + slotW / 2).toFixed(1)}" y="${H - 4}">${esc(entry.fmt(v))}</text>`;
     return dots + label + tick;
   });
@@ -797,6 +1401,9 @@ function niceTicks(min, max, width, fmt, time = false) {
   const ticks = [];
   let last = null;
   for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9; v += step) {
+    // The proposed spacing can be smaller than the distance to the next
+    // representable float, e.g. nearby nanosecond timestamps on a wide plot.
+    if (v + step === v) return ticks.length ? ticks : [min];
     const value = Math.abs(v) < step * 1e-9 ? 0 : v;
     const label = fmt(value);
     if (label === last) continue; // the formatter rounds two ticks together
@@ -816,14 +1423,14 @@ function tickLabel(v, fmt) {
 }
 
 function swarmSvg(entry, W, H) {
-  const { points, stats } = entry;
+  const { stats } = entry;
   const pad = 10;
   const plotH = H - SWARM_AXIS_H;
   const span = stats.max - stats.min || 1;
   const x = (v) => pad + ((v - stats.min) / span) * (W - 2 * pad);
-  const step = Math.max(1, points.length / SWARM_MAX_POINTS);
+  const step = Math.max(1, stats.n / SWARM_MAX_POINTS);
   const shown = [];
-  for (let k = 0; k < points.length; k += step) shown.push(Math.floor(k));
+  for (let k = 0; k < stats.n; k += step) shown.push(Math.floor(k));
   const r = Math.max(1.5, Math.min(plotH / 28, shown.length > 600 ? 2 : shown.length > 200 ? 2.5 : 3.5));
   const mid = plotH / 2;
   // dots stack in columns one diameter wide, alternating above and below the midline,
@@ -831,13 +1438,14 @@ function swarmSvg(entry, W, H) {
   const d = 2 * r + 1;
   const stacks = new Map();
   const circles = shown.map((i) => {
-    const px = x(points[i].v);
+    const point = entry.point(i);
+    const px = x(point.v);
     const column = Math.round(px / d);
     const k = stacks.get(column) || 0;
     stacks.set(column, k + 1);
     const offset = Math.ceil(k / 2) * d * (k % 2 ? -1 : 1);
     const y = Math.max(r, Math.min(plotH - r, mid + offset));
-    return `<circle data-i="${i}" class="${markClass(points[i])}" cx="${px.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}"></circle>`;
+    return `<circle data-i="${i}" class="${markClass(point)}" cx="${px.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}"></circle>`;
   });
   // the x axis: a baseline under the plot, round-valued ticks with grid lines
   const label = (v) => tickLabel(v, entry.fmt);
@@ -864,14 +1472,213 @@ function swarmSvg(entry, W, H) {
   return `<svg class="swarm" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><rect class="sw-bg" width="${W}" height="${H}"></rect>${axis}${box}<g class="sw-pts">${circles.join("")}</g></svg>`;
 }
 
-/* swarms are drawn to their host's pixel size, so they redraw with the panes */
-function drawSwarms() {
-  for (const card of document.querySelectorAll("#overview-body .swarm-card")) {
-    const entry = swarmRegistry.get(card.dataset.key);
-    const host = card.querySelector(".swarm-host");
-    if (!entry || !host?.clientWidth) continue;
-    host.innerHTML = (entry.shape === "dots" ? dotPlotSvg : swarmSvg)(entry, host.clientWidth, host.clientHeight);
+/* Large evals send the constant chips with the summary. Only plotted
+   distributions need their raw values. Group visible cards into one request
+   and drop both values and rank permutations when a card leaves the viewport. */
+class EvalDistributions {
+  constructor(m) {
+    this.run = encodeURIComponent(activeRun());
+    this.end = m.evalCount;
+    this.generation = m.evalGeneration;
+    this.series = m.evalSeries;
+    this.pending = new Map();
   }
+
+  destroy() {
+    this.controller?.abort();
+    clearTimeout(this.timer);
+    this.pending.clear();
+  }
+
+  show(host, entry) {
+    this.pending.set(host, entry);
+    if (!this.loading && !this.timer) this.timer = setTimeout(() => this.load(), 0);
+  }
+
+  // Keep a column download if another visible environment needs its fields.
+  prune() {
+    if (!this.fields || [...this.pending.values()].some(e => this.fields.includes(e.field))) return;
+    if (this.controller) this.controller.abort();
+    else if (this.timer) {
+      clearTimeout(this.timer);
+      this.fields = null;
+      this.retry = false;
+      this.timer = this.pending.size ? setTimeout(() => this.load(), 0) : null;
+    }
+  }
+
+  async load() {
+    this.timer = null;
+    if (!this.pending.size) return;
+    this.loading = true;
+    this.controller = new AbortController();
+    const signal = this.controller.signal;
+    const fields = [...new Set(Array.from(this.pending.values(), e => e.field))].slice(0, 16);
+    this.fields = fields;
+    let delay = 0;
+    try {
+      let columns;
+      for (let after = 0; after < this.end;) {
+        const qs = new URLSearchParams({ generation: this.generation, after, end: this.end });
+        const data = await readViewBody(`/api/runs/${this.run}/episodes/columns?${qs}`, signal, "json", postJSON(fields));
+        if (signal.aborted) return;
+        if (data.after !== after || data.count <= after || data.count > this.end ||
+            fields.some(field => data.series[field]?.length !== data.count - after))
+          throw new Error("missing episode columns");
+        if (!columns) columns = data.series;
+        else for (const field of fields) {
+          const dst = columns[field];
+          for (const v of data.series[field]) dst.push(v);
+        }
+        after = data.count;
+      }
+      const visible = [];
+      for (const [host, source] of this.pending) {
+        if (!columns[source.field]) continue;
+        this.pending.delete(host);
+        if (host.isConnected && host._shown) visible.push([host, source, host.clientWidth, host.clientHeight]);
+      }
+      const scratch = { buffer: null };
+      for (const [host, source, w, h] of visible) {
+        const { key, label, field, indices, fmt } = source;
+        const entry = episodeEntry(key, label, this.series, columns[field], indices, fmt, scratch);
+        if (!entry) continue;
+        entry.source = source;
+        swarmRegistry.set(key, entry);
+        host.closest(".swarm-card").querySelector(".chart-last").textContent = entry.headline;
+        queueSwarm(host, w, h);
+      }
+      paintSwarms();
+    } catch (err) {
+      if (signal.aborted) return;
+      const m = state.metrics;
+      if (err.status === 409 && performance.now() >= (m.evalRepairAfter ?? 0)) {
+        // A stale generation cannot recover by replaying the same request.
+        m.evalRepairAfter = performance.now() + POLL_MS;
+        if (m.evalPending) await m.evalPending;
+        if (signal.aborted) return;
+        m.evalEtag = null;
+        await fetchEvalSeries();
+        if (signal.aborted) return;
+      }
+      for (const host of this.pending.keys()) host.textContent = "retrying…";
+      delay = this.retry ? POLL_MS : 300;
+    } finally {
+      this.loading = false;
+      this.controller = null;
+      this.retry = delay > 0;
+      if (!this.retry) this.fields = null;
+      if (this.pending.size) this.timer = setTimeout(() => this.load(), delay);
+    }
+  }
+}
+
+function distributionEntries(env, idx, scratch) {
+  const m = state.metrics;
+  const { ok, error } = state.filter.outcome;
+  const scopes = m.evalDistributions?.[env];
+  const selected = [ok && scopes?.[0], error && scopes?.[1]].filter(Boolean);
+  const names = m.evalDistributions
+    ? [...new Set(selected.flatMap(Object.keys))]
+    : Object.keys(m.evalSeries || {});
+  const entries = [];
+  for (const [prefix, fmt] of [["rewards/", fmtReward], ["metrics/", fmtNum]]) {
+    const fields = names.filter(k => k.startsWith(prefix)).sort();
+    for (const field of fields) {
+      const key = `${env}|${field}`, label = field.slice(prefix.length);
+      if (!m.evalDistributions) {
+        entries.push(episodeEntry(key, label, m.evalSeries, m.evalSeries[field], idx, fmt, scratch));
+        continue;
+      }
+      // Absent means no data, null means varying, [count, value] a constant.
+      const shapes = selected.map(s => s[field]).filter(v => v !== undefined);
+      if (shapes.every(s => s && s[1] === shapes[0][1])) {
+        const stats = { n: shapes.reduce((n, s) => n + s[0], 0), min: shapes[0][1] };
+        entries.push({ key, label, fmt, shape: "constant", stats });
+      } else {
+        entries.push({ key, label, fmt, headline: "…", field, indices: idx });
+      }
+    }
+  }
+  return entries;
+}
+
+/* swarms are drawn to their host's pixel size, so they redraw with the panes */
+let swarmObserver, swarmResize, swarmFrame;
+const swarmQueue = new Map();
+
+function queueSwarm(host, width, height) {
+  const entry = swarmRegistry.get(host.closest(".swarm-card")?.dataset.key);
+  if (!entry || !width || !height) {
+    swarmQueue.delete(host);
+    return;
+  }
+  if (entry.field) return state.metrics.distributions.show(host, entry);
+  const same = host._width === width && host._height === height;
+  if (host._width && (!same || swarmQueue.has(host))) {
+    // Fit the previous viewBox immediately during a drag, including when
+    // the pointer returns to the original size before the next frame.
+    host.firstElementChild.setAttribute("width", width);
+    host.firstElementChild.setAttribute("height", height);
+  }
+  if (same) swarmQueue.delete(host);
+  else swarmQueue.set(host, { entry, width, height });
+}
+
+// Mount small cards together, but give layout and input a turn between
+// dense SVG batches. Resizes replace pending dimensions in the same queue.
+function paintSwarms() {
+  if (!swarmQueue.size || swarmFrame != null) return;
+  const start = performance.now();
+  for (const [host, { entry, width, height }] of swarmQueue) {
+    swarmQueue.delete(host);
+    if (!host.isConnected || !host._shown) continue;
+    host._width = width;
+    host._height = height;
+    host.innerHTML = (entry.shape === "dots" ? dotPlotSvg : swarmSvg)(entry, width, height);
+    if (swarmQueue.size && performance.now() - start >= 5) {
+      swarmFrame = requestAnimationFrame(() => {
+        swarmFrame = null;
+        paintSwarms();
+      });
+      break;
+    }
+  }
+}
+
+function drawSwarms() {
+  if (swarmObserver) return;
+  swarmResize = new ResizeObserver((changes, observer) => {
+    if (swarmResize !== observer) return;
+    for (const { target: host, contentRect } of changes) {
+      if (host.isConnected && host._shown) queueSwarm(host, Math.round(contentRect.width), Math.round(contentRect.height));
+    }
+    paintSwarms();
+  });
+  swarmObserver = new IntersectionObserver((changes, observer) => {
+    if (observer !== swarmObserver) return;
+    for (const { target: host, isIntersecting, boundingClientRect } of changes) {
+      if (!host.isConnected) continue;
+      host._shown = isIntersecting;
+      if (isIntersecting) {
+        swarmResize.observe(host);
+        queueSwarm(host, Math.round(boundingClientRect.width), Math.round(boundingClientRect.height));
+      } else {
+        swarmResize.unobserve(host);
+        state.metrics.distributions?.pending.delete(host);
+        const queued = swarmQueue.delete(host);
+        if (!queued && !host._width && !host.firstChild) continue;
+        host.replaceChildren();
+        host._width = 0;
+        const entry = swarmRegistry.get(host.closest(".swarm-card")?.dataset.key);
+        if (entry?.source) swarmRegistry.set(entry.key, entry.source);
+        else if (entry) entry.order = null;
+      }
+    }
+    state.metrics.distributions?.prune();
+    paintSwarms();
+  }, {root: $("#overview-body"), rootMargin: "240px"});
+  for (const host of document.querySelectorAll("#overview-body .swarm-host")) swarmObserver.observe(host);
 }
 
 const SWARM_STAT_ROWS = ["min", "p10", "median", "p90", "max"];
@@ -898,13 +1705,15 @@ function swarmTipHtml(entry, point) {
     return `<div class="tip-head">${point.group ? `task ${esc(point.group.slice(0, 8))}` : `episode #${point.line}`}</div>${rows.join("")}`;
   }
   const rows = entry.rows ?? SWARM_STAT_ROWS.map((k) => [k, entry.fmt(entry.stats[k])]);
-  return `<div class="tip-head">${esc(entry.label)} · ${fmtCompact(entry.stats.n)} ${entry.points[0]?.group ? "tasks" : "episodes"}</div>${rows.map(([k, v]) => row(k, v)).join("")}`;
+  return `<div class="tip-head">${esc(entry.label)} · ${fmtCompact(entry.stats.n)} episodes</div>${rows.map(([k, v]) => row(k, v)).join("")}`;
 }
 
 /* unbiased pass@k for one task's binary rewards, k over the powers of two up to n
    (the orchestrator's compute_pass_metrics) */
-function passAtK(rewards) {
-  const n = rewards.length, c = rewards.filter((r) => r === 1).length;
+function passAtK(n, c, k) {
+  if (!c) return 0;
+  if (n - c < k) return 1;
+  if (k === 1) return 1 - (n - c) / n;
   const comb = (a, b) => {
     if (b < 0 || b > a) return 0;
     b = Math.min(b, a - b);
@@ -912,50 +1721,64 @@ function passAtK(rewards) {
     for (let i = 1; i <= b; i++) out = (out * (a - b + i)) / i;
     return out;
   };
-  const out = {};
-  for (let k = 1; k <= n; k *= 2) out[k] = 1 - comb(n - c, k) / comb(n, k);
-  return out;
+  const denominator = comb(n, k);
+  if (Number.isFinite(denominator)) return 1 - comb(n - c, k) / denominator;
+  // Large rollout groups can overflow the binomial coefficients.
+  let miss = 1;
+  for (let i = 0; i < k && miss; i++) miss *= (n - c - i) / (n - i);
+  return 1 - miss;
 }
 
-function evalScoreEntries(idx, filter, env) {
+function evalScoreEntries(idx) {
   const series = state.metrics.evalSeries || {};
   const entries = [];
-  const byTask = new Map();
+  // Index tasks in arrival order. Parallel counts and sums avoid one
+  // object per task while preserving the order of both reductions.
+  const byTask = new Map(), counts = [], sums = [];
+  let binary = true, k = 0;
   for (const i of idx) {
-    // an errored episode carries no reward; when the filter lets it in, it scores 0
+    // An errored episode without a reward scores 0 when included.
     const reward = series.reward?.[i] ?? (series.ok?.[i] === false ? 0 : null);
     if (reward == null) continue;
     const task = series.group?.[i] ?? String(i);
-    if (!byTask.has(task)) byTask.set(task, { group: task, line: series.line?.[i], rewards: [], err: false, timeout: false });
-    const t = byTask.get(task);
-    t.rewards.push(reward);
-    if (series.ok?.[i] === false) t.err = true;
-    if (series.timeout?.[i] === true) t.timeout = true;
+    let j = byTask.get(task);
+    if (j === undefined) {
+      j = counts.length;
+      byTask.set(task, j);
+      counts.push(0);
+      sums.push(0);
+    }
+    sums[j] += reward;
+    k = Math.max(k, ++counts[j]);
+    if (reward !== 0 && reward !== 1) binary = false;
   }
-  const tasks = [...byTask.values()];
-  if (!tasks.length) return entries;
-  const k = Math.max(...tasks.map((t) => t.rewards.length));
-  const taskPoint = (t, v) => ({ v, group: t.group, line: t.line, n: t.rewards.length, err: t.err, timeout: t.timeout });
-  if (!filter || filter.test("avg@k"))
-    entries.push(swarmEntry(`${env}|avg@k`, `avg@${k}`, tasks.map((t) => taskPoint(t, t.rewards.reduce((a, b) => a + b, 0) / t.rewards.length)), fmtReward));
-  if ((!filter || filter.test("pass@k")) && tasks.every((t) => t.rewards.every((r) => r === 0 || r === 1))) {
-    const perTask = tasks.map((t) => ({ task: t, pass: passAtK(t.rewards) }));
-    const ks = [...new Set(perTask.flatMap((p) => Object.keys(p.pass).map(Number)))].sort((a, b) => a - b);
-    const mean = (kk) => {
-      const vals = perTask.map((p) => p.pass[kk]).filter((v) => v != null);
-      return vals.reduce((a, b) => a + b, 0) / vals.length;
-    };
-    const top = ks[ks.length - 1];
-    entries.push(
-      swarmEntry(`${env}|pass@k`, `pass@${top}`, perTask.map((p) => taskPoint(p.task, p.pass[top])), fmtReward, {
-        headline: fmtReward(mean(top)),
-        rows: ks.map((kk) => [`pass@${kk}`, fmtReward(mean(kk))]),
-      })
-    );
+  if (!counts.length) return entries;
+  const means = new Float64Array(counts.length);
+  let finite = 0;
+  for (let i = 0; i < counts.length; i++) {
+    const mean = sums[i] / counts[i];
+    if (Number.isFinite(mean)) means[finite++] = mean;
+  }
+  const avg = sortedStats(sortNumbers(means.subarray(0, finite)));
+  if (avg) entries.push({ label: `avg@${k}`, fmt: fmtReward, stats: avg, headline: fmtReward(avg.mean) });
+  if (binary) {
+    const rows = [];
+    let stats, headline;
+    for (let draws = 1; draws <= k; draws *= 2) {
+      let sum = 0, n = 0;
+      for (let j = 0; j < counts.length; j++) {
+        if (counts[j] < draws) continue;
+        sum += passAtK(counts[j], sums[j], draws);
+        n++;
+      }
+      headline = fmtReward(sum / n);
+      rows.push([`pass@${draws}`, headline]);
+      if (draws * 2 > k) stats = { n };
+    }
+    entries.push({ label: rows.at(-1)[0], fmt: fmtReward, stats, headline, rows });
   }
   return entries;
 }
-
 
 /* ------------------------------------------------------------ eval timing */
 /* one pane for the whole timing hierarchy: the phases are key paths (agent/model),
@@ -973,7 +1796,7 @@ const TOKEN_COLORS = { input: PHASE_COLORS.agent, output: PHASE_COLORS.harness }
 
 function phaseColor(name) {
   if (PHASE_COLORS[name]) return PHASE_COLORS[name];
-  const names = [...new Set(Object.keys(state.metrics.evalSeries || {}).filter((k) => k.startsWith("timing/")).map((k) => k.split("/").pop()))].sort();
+  const names = state.metrics.phaseNames ??= [...new Set(Object.keys(state.metrics.evalSeries || {}).filter((k) => k.startsWith("timing/")).map((k) => k.split("/").pop()))].sort();
   return PALETTE[names.indexOf(name) % PALETTE.length];
 }
 
@@ -1011,7 +1834,11 @@ function timingLeaves(series) {
     .filter((k) => k.startsWith("timing/"))
     .map((k) => k.slice("timing/".length))
     .sort(comparePhasePaths);
-  return paths.filter((p) => !paths.some((q) => q.startsWith(`${p}/`)));
+  const parents = new Set();
+  for (const path of paths) {
+    for (let k = path.indexOf("/"); k >= 0; k = path.indexOf("/", k + 1)) parents.add(path.slice(0, k));
+  }
+  return paths.filter((p) => !parents.has(p));
 }
 
 /* a composition pane's shell: a horizontal legend, then the plots (the section's
@@ -1023,51 +1850,71 @@ function compositionPaneHtml(key, parts, color) {
   return `<div class="chart-card comp-pane" data-model="${esc(key)}"><div class="tm-legend">${legend}</div><div class="tm-icicle"></div><div class="tm-strips"></div></div>`;
 }
 
+function composition(series, idx, kind, env, columns, names) {
+  const timing = kind === "timing";
+  const total = timing ? i => series.duration?.[i] : i => (columns[0]?.[i] ?? 0) + (columns[1]?.[i] ?? 0);
+  // Store a permutation, not an array of objects per phase and episode.
+  const rows = new Uint32Array(idx.length);
+  let n = 0;
+  for (const i of idx) {
+    if (timing ? total(i) != null : columns[0]?.[i] || columns[1]?.[i]) rows[n++] = i;
+  }
+  if (!n) return "";
+  let ids = n < rows.length / 2 ? rows.slice(0, n) : rows.subarray(0, n);
+  // Only the count and sampling stride affect the placeholder height.
+  // Wait for the pane to approach the viewport before sorting its rows.
+  let segments, meanTotal;
+  function prepare() {
+    if (segments) return;
+    ids = rankedRows(ids, i => -total(i));
+    let sum = 0;
+    for (const i of ids) sum += total(i);
+    meanTotal = sum / ids.length;
+    const used = timing ? new Float64Array(ids.length) : null;
+    const values = new Float64Array(ids.length);
+    segments = names.map((name, k) => {
+      const other = k === columns.length;
+      for (let j = 0; j < ids.length; j++) {
+        const i = ids[j];
+        values[j] = other ? Math.max(0, total(i) - used[j]) : columns[k]?.[i] ?? 0;
+        if (used && !other) used[j] += values[j];
+      }
+      const stats = sortedStats(sortNumbers(values));
+      return { name, stats, share: meanTotal ? stats.mean / meanTotal : 0 };
+    });
+  }
+  const key = `${kind}:${env}`;
+  const model = {
+    count: ids.length, kids: names, prepare,
+    get segments() { prepare(); return segments; },
+    get meanTotal() { prepare(); return meanTotal; },
+    row(rank) {
+      prepare();
+      const i = ids[rank];
+      const parts = columns.map((col, j) => ({ name: names[j], v: col?.[i] ?? 0 }));
+      if (timing) parts.push({ name: "other", v: Math.max(0, total(i) - parts.reduce((s, p) => s + p.v, 0)) });
+      return { i, line: series.line?.[i], err: series.ok?.[i] === false, timeout: series.timeout?.[i] === true, total: total(i), parts };
+    },
+    sample: [],
+  };
+  const step = Math.max(1, ids.length / TM_MAX_STRIPS);
+  for (let k = 0; k < ids.length; k += step) model.sample.push(Math.floor(k));
+  compModels.set(key, model);
+  return compositionPaneHtml(key, names, COMP_KINDS[kind].color);
+}
+
 function timingPaneHtml(idx, env) {
   const series = state.metrics.evalSeries || {};
   const leaves = timingLeaves(series);
   if (!leaves.length) return "";
-  const names = [...leaves.map((p) => p.split("/").pop()), "other"];
-  const rows = idx
-    .map((i) => {
-      const total = series.duration?.[i];
-      if (total == null) return null;
-      const parts = leaves.map((p) => ({ name: p.split("/").pop(), v: series[`timing/${p}`]?.[i] ?? 0 }));
-      parts.push({ name: "other", v: Math.max(0, total - parts.reduce((a, p) => a + p.v, 0)) });
-      return { i, line: series.line?.[i], err: series.ok?.[i] === false, timeout: series.timeout?.[i] === true, total, parts };
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.total - a.total);
-  if (!rows.length) return "";
-  const meanTotal = rows.reduce((a, r) => a + r.total, 0) / rows.length;
-  const segments = names.map((name, k) => {
-    const stats = distStats(rows.map((r) => r.parts[k].v));
-    return { name, stats, share: meanTotal ? stats.mean / meanTotal : 0, zoomable: false };
-  });
-  compModels.set(`timing:${env}`, { rows, segments, meanTotal, kids: names });
-  return compositionPaneHtml(`timing:${env}`, names, phaseColor);
+  const names = [...leaves.map(p => p.split("/").pop()), "other"];
+  return composition(series, idx, "timing", env, leaves.map(p => series[`timing/${p}`]), names);
 }
 
-/* usage: the same composition view over an episode's tokens, input beside output */
 function tokensPaneHtml(idx, env) {
   const series = state.metrics.evalSeries || {};
   if (!series.input_tokens && !series.output_tokens) return "";
-  const rows = idx
-    .map((i) => {
-      const input = series.input_tokens?.[i] ?? 0, output = series.output_tokens?.[i] ?? 0;
-      if (!input && !output) return null;
-      return { i, line: series.line?.[i], err: series.ok?.[i] === false, timeout: series.timeout?.[i] === true, total: input + output, parts: [{ name: "input", v: input }, { name: "output", v: output }] };
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.total - a.total);
-  if (!rows.length) return "";
-  const meanTotal = rows.reduce((a, r) => a + r.total, 0) / rows.length;
-  const segments = ["input", "output"].map((name, k) => {
-    const stats = distStats(rows.map((r) => r.parts[k].v));
-    return { name, path: null, stats, share: meanTotal ? stats.mean / meanTotal : 0, zoomable: false };
-  });
-  compModels.set(`tokens:${env}`, { rows, segments, meanTotal, kids: ["input", "output"] });
-  return compositionPaneHtml(`tokens:${env}`, ["input", "output"], (n) => TOKEN_COLORS[n]);
+  return composition(series, idx, "tokens", env, [series.input_tokens, series.output_tokens], ["input", "output"]);
 }
 
 const TM_MAX_STRIPS = 40;
@@ -1077,10 +1924,63 @@ const COMP_KINDS = {
   tokens: { fmt: (v) => fmtCompact(Math.round(v)), time: false, color: (n) => TOKEN_COLORS[n] || "#3a3a3a" },
 };
 
+let compositionObserver;
+const STRIP_PITCH = 19, STRIP_AXIS = 20, STRIP_VIEW = 560;
+
+function refreshComposition(pane) {
+  const kind = pane.dataset.model.split(":")[0];
+  const model = compModels.get(pane.dataset.model);
+  const more = model.count > TM_MAX_STRIPS;
+  const expanded = more && state.metrics.allStrips.has(kind);
+  const host = pane.querySelector(".tm-strips");
+  const ice = pane.querySelector(".tm-icicle");
+  // Reserve the exact block height so mounting panels never shifts the page.
+  host.style.height = `${expanded ? STRIP_VIEW : model.sample.length * STRIP_PITCH + STRIP_AXIS + (more ? 20 : 0)}px`;
+  if (!pane._shown) {
+    if (pane._width) {
+      pane._savedTop = host.scrollTop;
+      host.onscroll = null;
+      host.replaceChildren();
+      ice.replaceChildren();
+      pane._tips = null;
+      pane._width = 0;
+    }
+    return;
+  }
+  const width = ice.clientWidth;
+  if (!width || (width === pane._width && expanded === pane._expanded)) return;
+  pane._width = width;
+  pane._expanded = expanded;
+  drawComposition(pane, model, { kind, ...COMP_KINDS[kind] });
+}
+
 function drawTiming() {
+  if (compositionObserver) {
+    for (const pane of document.querySelectorAll("#overview-body .comp-pane")) refreshComposition(pane);
+    return;
+  }
+  compositionObserver = new IntersectionObserver((changes, observer) => {
+    if (observer !== compositionObserver) return;
+    for (const {target: pane, isIntersecting} of changes) {
+      if (!pane.isConnected) continue;
+      pane._shown = isIntersecting;
+      refreshComposition(pane);
+    }
+  }, {root: $("#overview-body"), rootMargin: "300px"});
   for (const pane of document.querySelectorAll("#overview-body .comp-pane")) {
-    const kind = pane.dataset.model.split(":")[0];
-    drawComposition(pane, compModels.get(pane.dataset.model), { kind, ...COMP_KINDS[kind] });
+    refreshComposition(pane);
+    compositionObserver.observe(pane);
+  }
+  // Warm large tables only after the last progressive render. A scrolled
+  // pane still prepares synchronously if it beats the idle callback.
+  if (!state.metrics.evalLoading && globalThis.requestIdleCallback) {
+    const observer = compositionObserver;
+    for (const [key, model] of compModels) {
+      if (model.count < 2048) continue;
+      requestIdleCallback(() => {
+        if (observer === compositionObserver) compModels.get(key)?.prepare();
+      });
+    }
   }
 }
 
@@ -1088,11 +1988,12 @@ function drawTiming() {
    carries its part's name so a hover can light one part up across the pane */
 function drawComposition(pane, model, { kind, fmt, time, color }) {
   if (!pane || !model) return;
-  const { rows, segments, meanTotal, kids } = model;
-  const tip = (html) => paneTips.push(html) - 1;
+  const { count, segments, meanTotal, sample } = model;
+  const tips = pane._tips = [];
+  const tip = (html) => tips.push(html) - 1;
   const rowTip = (k, v) => `<div class="tip-row"><span>${esc(k)}</span><span>${v}</span></div>`;
   const ice = pane.querySelector(".tm-icicle");
-  const W = ice.clientWidth, IH = 36;
+  const W = pane._width, IH = 36;
   if (!W) return;
   let x = 0;
   const iceSegs = segments
@@ -1120,22 +2021,20 @@ function drawComposition(pane, model, { kind, fmt, time, color }) {
   // past the cap they are sampled evenly unless the reader asked for all of them,
   // which scroll inside the pane
   const host = pane.querySelector(".tm-strips");
-  const all = state.metrics.allStrips.has(kind);
-  host.classList.toggle("scroll", all && rows.length > TM_MAX_STRIPS);
-  const step = all ? 1 : Math.max(1, rows.length / TM_MAX_STRIPS);
-  const shown = [];
-  for (let k = 0; k < rows.length; k += step) shown.push(rows[Math.floor(k)]);
-  const SH = 14, GAP = 5, PAD_L = 40, AX = 20;
-  const H = shown.length * (SH + GAP) + AX;
-  const maxTotal = Math.max(...shown.map((r) => r.total), 1e-9);
+  const all = pane._expanded;
+  host.classList.toggle("scroll", all);
+  const length = all ? count : sample.length;
+  const SH = 14, GAP = 5, PAD_L = 40, AX = STRIP_AXIS;
+  const H = length * STRIP_PITCH + AX;
+  const maxTotal = Math.max(model.row(0).total, 1e-9);
   const sx = (v) => (v / maxTotal) * (W - PAD_L - 8);
   // a row's hover shows every part of that episode; a hit rect behind the segments
   // catches the gaps and the label too
-  const strips = shown
-    .map((r, n) => {
-      const y = n * (SH + GAP);
+  const strip = (n) => {
+      const r = model.row(all ? n : sample[n]);
+      const y = n * STRIP_PITCH;
       let sxPos = PAD_L;
-      const parts = kids.length ? r.parts : [{ name: segments[0].name, v: r.total }];
+      const parts = r.parts;
       const t = tip(
         `<div class="tip-head">episode #${r.line} · ${fmt(r.total)}</div>` +
           parts.map((p) => rowTip(p.name, `${fmt(p.v)} · ${Math.round((p.v / (r.total || 1)) * 100)}%`)).join("") +
@@ -1154,20 +2053,42 @@ function drawComposition(pane, model, { kind, fmt, time, color }) {
         `<rect class="tm-row-hit" data-tip="${t}" data-row="${n}" data-line="${r.line}" x="0" y="${y - GAP / 2}" width="${W}" height="${SH + GAP}"></rect>` +
         `<text class="hax tm-line ${markClass(r)}" data-row="${n}" x="${PAD_L - 6}" y="${y + SH - 1}" style="text-anchor:end">#${r.line}</text>${segs}`
       );
-    })
-    .join("");
+  };
   const ticks = niceTicks(0, maxTotal, W - PAD_L - 8, (v) => tickLabel(v, fmt), time)
     .map((v) => {
       const tx = (PAD_L + sx(v)).toFixed(1);
       return `<line class="sw-grid" x1="${tx}" x2="${tx}" y1="0" y2="${H - AX}"></line><text class="hax" style="text-anchor:middle" x="${tx}" y="${H - 4}">${esc(tickLabel(v, fmt))}</text>`;
     })
     .join("");
-  host.innerHTML =
-    `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${ticks}<line class="sw-axis" x1="${PAD_L}" x2="${W}" y1="${H - AX + 0.5}" y2="${H - AX + 0.5}"></line>${strips}</svg>` +
-    (rows.length > TM_MAX_STRIPS
-      ? `<div class="muted tm-note">${all ? `all ${fmtCompact(rows.length)} episodes` : `${shown.length} of ${fmtCompact(rows.length)} episodes, evenly across the range`}` +
-        ` · <span class="tm-more" data-kind="${kind}">${all ? `show ${TM_MAX_STRIPS}` : "show all"}</span></div>`
-      : "");
+  const extent = Math.min(H, 16000000);
+  const note = count > TM_MAX_STRIPS
+    ? `<div class="muted tm-note">${all ? `all ${fmtCompact(count)} episodes` : `${length} of ${fmtCompact(count)} episodes, evenly across the range`}` +
+      ` · <span class="tm-more" data-kind="${kind}">${all ? `show ${TM_MAX_STRIPS}` : "show all"}</span></div>` : "";
+  const top = pane._savedTop ?? host.scrollTop;
+  pane._savedTop = null;
+  host.innerHTML = `<div style="position:relative;height:${extent}px"></div>${note}`;
+  const surface = host.firstElementChild;
+  const fixed = tips.length;
+  let first = -1;
+  const paint = () => {
+    const scroll = host.scrollTop;
+    const position = scroll * (H - STRIP_VIEW) / (extent - STRIP_VIEW || 1);
+    const start = all ? Math.max(0, Math.floor(position / STRIP_PITCH) - 15) : 0;
+    if (start === first && H === extent) return;
+    first = start;
+    const end = all ? Math.min(length, start + 62) : length;
+    const y = start * STRIP_PITCH;
+    const height = (end - start) * STRIP_PITCH + AX;
+    tips.length = fixed;
+    let strips = "";
+    for (let n = start; n < end; n++) strips += strip(n);
+    const axis = end === length
+      ? ticks + `<line class="sw-axis" x1="${PAD_L}" x2="${W}" y1="${H - AX + 0.5}" y2="${H - AX + 0.5}"></line>` : "";
+    surface.innerHTML = `<svg style="position:absolute;top:${scroll + y - position}px" width="${W}" height="${height}" viewBox="0 ${y} ${W} ${height}">${axis}${strips}</svg>`;
+  };
+  host.scrollTop = all ? top : 0;
+  host.onscroll = all ? paint : null;
+  paint();
 }
 
 /* hovering a legend entry or icicle segment lights that part up across the pane;
@@ -1197,7 +2118,7 @@ function tileHtml(label, value, tipHtml, { cls = "", corner = "" } = {}) {
   );
 }
 
-function summaryTilesHtml(idx, all, scoreEntries) {
+function summaryTilesHtml(idx, all, scoreEntries, scratch) {
   const series = state.metrics.evalSeries || {};
   const tiles = [];
   const tile = (label, value, tipHtml, opts) => tiles.push(tileHtml(label, value, tipHtml, opts));
@@ -1207,10 +2128,16 @@ function summaryTilesHtml(idx, all, scoreEntries) {
   }
   // failure rates count every landed episode, the errors filter notwithstanding;
   // the timeout rate reads yellow as soon as any episode timed out
+  let costs = 0, total = 0;
   if (all.length) {
-    const errored = all.filter((i) => series.ok?.[i] === false).length;
-    const truncated = all.filter((i) => series.truncated?.[i] === true).length;
-    const timedOut = all.filter((i) => series.timeout?.[i] === true).length;
+    let errored = 0, truncated = 0, timedOut = 0;
+    for (const i of all) {
+      if (series.ok?.[i] === false) errored++;
+      if (series.truncated?.[i] === true) truncated++;
+      if (series.timeout?.[i] === true) timedOut++;
+      const cost = series.cost?.[i];
+      if (Number.isFinite(cost)) { total += cost; costs++; }
+    }
     for (const [label, n, what, cls] of [
       ["error rate", errored, "errored", rateClass],
       ["truncation rate", truncated, "truncated", rateClass],
@@ -1220,42 +2147,56 @@ function summaryTilesHtml(idx, all, scoreEntries) {
       tile(label, `${Math.round(rate * 100)}%`, `<div class="tip-head">${esc(label)}</div>${rowTip(what, `${n} of ${all.length} episodes`)}`, { cls: cls(rate) });
     }
   }
-  const turns = distStats(idx.map((i) => series.turns?.[i]));
-  const branches = distStats(idx.map((i) => series.branches?.[i]));
+  const turns = distStats(series.turns, idx, scratch);
+  const branches = distStats(series.branches, idx, scratch);
   if (turns || branches) {
     const block = (name, stats) => (stats ? `<div class="tip-head">${name} · ${fmtCompact(stats.n)} episodes</div>${SWARM_STAT_ROWS.map((k) => rowTip(k, fmtNum(stats[k]))).join("")}` : "");
     tile("mean turns / branches", `${turns ? fmtNum(turns.mean) : "–"}/${branches ? fmtNum(branches.mean) : "–"}`, block("turns", turns) + block("branches", branches));
   }
-  const duration = distStats(idx.map((i) => series.duration?.[i]));
+  const duration = distStats(series.duration, idx, scratch);
   if (duration) tile("mean episode time", fmtDuration(duration.mean), `<div class="tip-head">episode time · ${fmtCompact(duration.n)} episodes</div>${SWARM_STAT_ROWS.map((k) => rowTip(k, fmtDuration(duration[k]))).join("")}`);
   const tok = (v) => fmtCompact(Math.round(v));
-  const inTok = distStats(idx.map((i) => series.input_tokens?.[i]));
-  const outTok = distStats(idx.map((i) => series.output_tokens?.[i]));
+  const inTok = distStats(series.input_tokens, idx, scratch);
+  const outTok = distStats(series.output_tokens, idx, scratch);
   if (inTok || outTok) {
     const block = (name, stats) => (stats ? `<div class="tip-head">${name} tokens · ${fmtCompact(stats.n)} episodes</div>${SWARM_STAT_ROWS.map((k) => rowTip(k, tok(stats[k]))).join("")}` : "");
     tile("mean in / out tokens", `${inTok ? tok(inTok.mean) : "–"}/${outTok ? tok(outTok.mean) : "–"}`, block("input", inTok) + block("output", outTok));
   }
   // cost is spent whether or not an episode errored, so the total covers every landed one
-  const costs = all.map((i) => series.cost?.[i]).filter((v) => typeof v === "number" && isFinite(v));
-  if (costs.length) {
-    const total = costs.reduce((a, b) => a + b, 0);
-    tile("total cost", `$${total.toFixed(2)}`, `<div class="tip-head">cost · ${fmtCompact(costs.length)} episodes</div>${rowTip("total", fmtCost(total))}${rowTip("mean per episode", fmtCost(total / costs.length))}`);
+  if (costs) {
+    tile("total cost", `$${total.toFixed(2)}`, `<div class="tip-head">cost · ${fmtCompact(costs)} episodes</div>${rowTip("total", fmtCost(total))}${rowTip("mean per episode", fmtCost(total / costs))}`);
   }
   return tiles.length ? `<div class="stat-grid sum-grid">${tiles.join("")}</div>` : "";
 }
 
 
+function evalLiveRows(rows) {
+  const groups = new Map();
+  for (const row of rows || []) {
+    appendToGroup(groups, row.env, row);
+  }
+  return groups;
+}
+
+function visibleEvalEnvs(meta) {
+  return evalEnvs(meta).filter(env => !state.filter.env || env === state.filter.env);
+}
+
 function renderEvalPane(body) {
-  const f = state.filter;
-  const filter = makeFilter(state.metrics.searches.overview.trim());
+  // The overview regex belongs to training runs. Its input is hidden on
+  // eval, so carrying a saved search over here would silently hide scores.
+  clearEvalTip();
+  state.metrics.evalPaintedCount = state.metrics.evalCount;
   swarmRegistry.clear();
   compModels.clear();
-  const envs = evalEnvs().filter((env) => !f.env || env === f.env);
+  if (state.metrics.evalDistributions) state.metrics.distributions = new EvalDistributions(state.metrics);
+  const envs = visibleEvalEnvs();
   if (!envs.length) {
     body.innerHTML = emptyState("no episodes yet", "metrics appear as episodes land");
     $("#overview-status").textContent = "";
     return;
   }
+  const groups = evalLiveRows(state.traces.live);
   let done = 0, live = 0;
   for (const env of envs) {
     // several envs follow one another as blocks; the progress head names each
@@ -1265,44 +2206,94 @@ function renderEvalPane(body) {
       host.className = "eval-env";
       body.appendChild(host);
     }
-    const counts = renderEvalEnv(host, env, filter);
+    const counts = renderEvalEnv(host, env, groups.get(env) || [], envs.length > 8 && env !== envs[0]);
     done += counts.done;
     live += counts.live;
   }
-  // the toolbar line reads like the traces tab's
-  $("#overview-status").textContent = [...(live ? [`${live} live`] : []), `${fmtCompact(done)} completed episode${done === 1 ? "" : "s"}`].join(" · ");
+  updateEvalStatus(done, live);
   drawSwarms();
   drawTiming();
 }
 
+let progressObserver;
+
+function insertEvalProgress(body, env, idx, live, defer = false) {
+  const total = evalExpected(env);
+  // Fixed-height bars with no live cells have a known footprint. Keep the
+  // first bar, wrapping rows and live updates synchronous.
+  const lazy = defer && Number.isInteger(total) && total > 0 && !live.length;
+  const cells = lazy ? "" : evalProgressCells(idx, live, total);
+  body.insertAdjacentHTML("afterbegin", progressHtml(cells, idx.length, total, { name: esc(env) }));
+  if (!body.classList.contains("eval-env")) return;
+  const bar = body.firstElementChild.querySelector(".ep-blocks");
+  const n = idx.length;
+  body.style.setProperty("--ep-cells", lazy ? Math.min(EP_CELL_CAP, Math.max(total, n)) : bar.childElementCount);
+  if (!lazy) return;
+  // Streaming may append indices before the next progressive render.
+  bar._cells = () => evalProgressCells(idx.length === n ? idx : idx.slice(0, n), live, total);
+  progressObserver ??= new IntersectionObserver((changes, observer) => {
+    if (observer !== progressObserver) return;
+    for (const {target, isIntersecting} of changes) {
+      if (!target.isConnected) continue;
+      if (isIntersecting) target.innerHTML = target._cells();
+      else if (target.firstChild) target.replaceChildren();
+    }
+  }, {root: $("#overview-body"), rootMargin: "300px"});
+  progressObserver.observe(bar);
+}
+
+function updateEvalLive(before, previous = null) {
+  if (!previous && !before?.length && !state.traces.live.length) return;
+  const m = state.metrics;
+  // Live turns only affect progress. Keep mounted swarms, pending column
+  // reads and the scroll positions of expanded composition panes intact.
+  if (m.evalLoading && m.evalPaintedCount !== m.evalCount) return; // next progressive paint owns these rows
+  const envs = visibleEvalEnvs();
+  const bars = document.querySelectorAll("#overview-body .eval-progress");
+  if (envs.length !== bars.length) return renderMetricsBody();
+  if (!envs.length) return;
+  const old = evalLiveRows(before), groups = evalLiveRows(state.traces.live);
+  let done = 0, live = 0;
+  for (const [i, env] of envs.entries()) {
+    const idx = evalIndices(env), prev = old.get(env) || [], rows = groups.get(env) || [];
+    done += idx.length;
+    live += rows.length;
+    if ((!previous || evalExpected(env, previous) === evalExpected(env)) && prev.length === rows.length) {
+      if (Math.max(evalExpected(env) ?? 0, idx.length + rows.length) > EP_CELL_CAP) continue;
+      if (rows.every((row, k) => row.trace === prev[k].trace)) {
+        // A turn on the same trace only changes the live cell's tooltip.
+        let cells;
+        for (let k = 0; k < rows.length; k++) {
+          const row = rows[k];
+          if (row.stage === prev[k].stage && row.task === prev[k].task) continue;
+          cells ??= bars[i].querySelector(".ep-blocks").children;
+          cells[idx.length + k].title = `${row.stage} · ${row.task ?? ""}`;
+        }
+        continue;
+      }
+    }
+    progressObserver?.unobserve(bars[i].querySelector(".ep-blocks"));
+    insertEvalProgress(bars[i].parentElement, env, idx, rows, envs.length > 8 && i > 0);
+    bars[i].remove();
+  }
+  updateEvalStatus(done, live);
+}
+
+function updateEvalStatus(done, live) {
+  // the toolbar line reads like the traces tab's
+  $("#overview-status").textContent = [...(live ? [`${live} live`] : []), `${fmtCompact(done)} completed episode${done === 1 ? "" : "s"}`].join(" · ");
+  if (state.metrics.evalLoading) $("#overview-status").textContent += " · loading more";
+  if (state.metrics.evalFailed) $("#overview-status").textContent += " · could not load episode metrics";
+}
+
 /* one env's block: its progress, summary tiles and the distributions of everything
    its episodes carry */
-function renderEvalEnv(body, env, filter) {
+function renderEvalEnv(body, env, live, deferProgress = false) {
   const series = state.metrics.evalSeries || {};
   const all = evalIndices(env);
-  const live = (state.traces.live || []).filter((r) => r.env === env);
-  body.insertAdjacentHTML("beforeend", evalProgressHtml(env, all, live));
+  insertEvalProgress(body, env, all, live, deferProgress);
   // the outcome filter picks the episodes the distributions read; errored ones read red
   const idx = all.filter((i) => (series.ok?.[i] === false ? state.filter.outcome.error : state.filter.outcome.ok));
-  const episodeEntry = (key, label, fmt, opts) =>
-    swarmEntry(
-      `${env}|${key}`,
-      label,
-      idx.map((i) => ({
-        v: series[key]?.[i],
-        line: series.line?.[i],
-        reward: series.reward?.[i],
-        err: series.ok?.[i] === false,
-        timeout: series.timeout?.[i] === true,
-      })),
-      fmt,
-      opts
-    );
-  const keyed = (prefix, fmt) =>
-    Object.keys(series)
-      .filter((k) => k.startsWith(prefix) && (!filter || filter.test(k)))
-      .sort()
-      .map((k) => episodeEntry(k, k.slice(prefix.length), fmt));
   // sections are flat: a muted heading, the constants as chips (a pane for a value
   // every episode shares would only take space), then the panes
   const evalSection = (name, inner) => {
@@ -1322,13 +2313,14 @@ function renderEvalEnv(body, env, filter) {
     return kept.length;
   };
   let shown = 0;
-  const scores = evalScoreEntries(idx, filter, env);
-  const summary = summaryTilesHtml(idx, all, scores);
+  const scores = evalScoreEntries(idx);
+  const scratch = { buffer: null };
+  const summary = summaryTilesHtml(idx, all, scores, scratch);
   if (summary) {
     evalSection("summary", summary);
     shown += 1;
   }
-  shown += section("env metrics", [...keyed("rewards/", fmtReward), ...keyed("metrics/", fmtNum)]);
+  shown += section("env metrics", distributionEntries(env, idx, scratch));
   const tokensHtml = tokensPaneHtml(idx, env);
   if (tokensHtml) {
     evalSection("usage", tokensHtml);
@@ -1343,26 +2335,36 @@ function renderEvalEnv(body, env, filter) {
   return { done: all.length, live: live.length };
 }
 
+let activeComposition = null;
+
+function focusComposition(pane, row, part) {
+  if (activeComposition) {
+    const old = activeComposition;
+    if (pane === old.pane && row === old.row && part === old.part) return;
+    for (const el of old.pane.querySelectorAll(".dim")) el.classList.remove("dim");
+  }
+  activeComposition = pane && (row || part) ? { pane, row, part } : null;
+  if (pane && row) highlightRow(pane, row);
+  else if (pane && part) highlightPart(pane, part);
+}
+
 $("#overview-body").addEventListener("mousemove", (e) => {
   const tip = $("#swarm-tip");
   const timed = e.target.closest("[data-tip]");
   const pane = e.target.closest(".comp-pane");
   const rowEl = e.target.closest("[data-row]");
   const part = rowEl ? null : e.target.closest("[data-part]");
-  document.querySelectorAll("#overview-body .comp-pane").forEach((p) => {
-    if (p === pane && rowEl) highlightRow(p, rowEl.dataset.row);
-    else highlightPart(p, p === pane && part ? part.dataset.part : null);
-  });
+  focusComposition(pane, rowEl?.dataset.row, part?.dataset.part);
   const svg = e.target.closest(".swarm");
   const entry = svg && swarmRegistry.get(svg.closest(".swarm-card")?.dataset.key);
   if (!entry && !timed) {
     tip.hidden = true;
     return;
   }
-  if (timed) tip.innerHTML = paneTips[+timed.dataset.tip] ?? "";
+  if (timed) tip.innerHTML = (pane?._tips || paneTips)[+timed.dataset.tip] ?? "";
   else {
     const dot = e.target.closest("circle");
-    tip.innerHTML = swarmTipHtml(entry, dot ? entry.points[+dot.dataset.i] : null);
+    tip.innerHTML = swarmTipHtml(entry, dot ? entry.point(+dot.dataset.i) : null);
   }
   tip.hidden = false;
   const host = $("#tab-overview").getBoundingClientRect();
@@ -1370,12 +2372,16 @@ $("#overview-body").addEventListener("mousemove", (e) => {
   tip.style.left = `${Math.max(4, left)}px`;
   tip.style.top = `${e.clientY - host.top + 14}px`;
 });
-$("#overview-body").addEventListener("mouseleave", () => {
+function clearEvalTip() {
   $("#swarm-tip").hidden = true;
-  document.querySelectorAll("#overview-body .comp-pane").forEach((p) => highlightPart(p, null));
-});
+  focusComposition(null);
+}
+
+$("#overview-body").addEventListener("mouseleave", clearEvalTip);
+$("#overview-body").addEventListener("scroll", clearEvalTip, true);
 
 $("#overview-body").addEventListener("click", (e) => {
+  clearEvalTip();
   const strip = e.target.closest(".tm-strip-seg[data-line], .tm-row-hit[data-line]");
   if (strip) {
     openEpisode(+strip.dataset.line);
@@ -1392,7 +2398,7 @@ $("#overview-body").addEventListener("click", (e) => {
   const dot = e.target.closest(".swarm circle");
   if (dot) {
     const entry = swarmRegistry.get(dot.closest(".swarm-card")?.dataset.key);
-    const line = entry?.points[+dot.dataset.i]?.line;
+    const line = entry?.point(+dot.dataset.i)?.line;
     if (line != null) openEpisode(line);
     return;
   }
@@ -1403,29 +2409,65 @@ $("#overview-body").addEventListener("click", (e) => {
   else openEpisode(+cell.dataset.line);
 });
 
-async function fetchCompares() {
-  const results = await Promise.all(
-    state.compare.runs.map(async (name) => {
-      let store = state.compare.data.get(name);
-      if (!store) {
-        store = { offset: 0, byKey: new Map(), timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null, meta: null };
-        state.compare.data.set(name, store);
-      }
-      try {
-        store.meta ??= await api(`/api/runs/${encodeURIComponent(name)}`);
-        const data = await api(`/api/runs/${encodeURIComponent(name)}/metrics?offset=${store.offset}`);
-        store.offset = data.offset;
-        if (data.rows.length) {
-          ingestInto(store, data.rows, store.meta);
-          return true;
-        }
-      } catch (err) {
-        console.warn(`compare fetch failed for ${name}`, err);
-      }
-      return false;
-    })
-  );
-  return results.some(Boolean);
+// A slow catalog must not block another run or grow a list of waiting
+// poll callbacks. Only the newly toggled run needs to delay its caller.
+function fetchCompares(selected, pendingOnly = false) {
+  const compare = state.compare;
+  let added;
+  // Don't queue the requested catalog behind every previously shown run.
+  const names = selected && compare.runs.includes(selected)
+    ? [selected, ...compare.runs.filter(name => name !== selected)] : compare.runs;
+  for (const name of names) {
+    let store = compare.data.get(name);
+    if (!store) {
+      store = {};
+      store.reader = new MetricReader(name, store);
+      compare.data.set(name, store);
+    }
+    if (store.reader.advancing || (pendingOnly && store.reader.deferBackfill())) continue;
+    const pending = refreshComparison(name, store, name === selected);
+    if (name === selected) added = pending;
+  }
+  return added;
+}
+
+function relabelComparisons(labels) {
+  const { runs, data } = state.compare;
+  const next = runs.map(name => labels[data.get(name)?.reader.source] ?? name);
+  if (!next.some((name, i) => name !== runs[i])) return false;
+  // A concurrent toggle or a newly missing run can temporarily occupy
+  // a destination. Apply a complete, unambiguous set on the next poll.
+  if (next.includes(state.run) || new Set(next).size !== runs.length) return false;
+  state.compare.runs = next;
+  state.compare.data = new Map(next.map((name, i) => [name, data.get(runs[i])]));
+  for (const [name, store] of state.compare.data) store.label = name;
+  $("#compare-menu").list = null;
+  return true;
+}
+
+async function refreshComparison(name, store, added) {
+  try {
+    const changed = await store.reader.advance();
+    name = store.label ?? name;
+    if (state.compare.data.get(name) !== store || !rowsChartHere()) return;
+    if (added) renderMetricsBody();
+    else {
+      // Several comparisons can discover new producers in the same frame.
+      state.metrics.rebuildComparison ||= changed;
+      requestChartData();
+    }
+    metricProgress();
+  } catch (err) {
+    name = store.label ?? name;
+    if (state.compare.data.get(name) !== store) return;
+    if (err.missingPeer) {
+      toastMsg(`${esc(name)} is no longer available · removed from comparison`);
+      $("#compare-menu").list = null;
+      return toggleCompare(name, false);
+    }
+    console.warn(`compare fetch failed for ${name}`, err);
+    if (rowsChartHere()) metricProgress();
+  }
 }
 
 function buildSections(meta) {
@@ -1559,29 +2601,81 @@ function compareStores() {
   return stores;
 }
 
+function metricPatternPrefix(pattern) {
+  // escRe quotes punctuation in configured environment names. Keep those
+  // literal path components even when they aren't simple ASCII identifiers.
+  let end = 0;
+  const syntax = /[.*+?^${}()|[\]\\]/;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\" && syntax.test(pattern[i + 1])) i++;
+    else if (syntax.test(c)) {
+      // A later alternative may not share any of the prefix.
+      if (pattern.includes("|", i)) return "";
+      break;
+    } else if (c === "/" && !"*?{".includes(pattern[i + 1])) {
+      // A separator with a zero-count quantifier might be absent.
+      end = i + 1;
+    }
+  }
+  return pattern.slice(0, end).replace(/\\(.)/g, "$1");
+}
+
+// Pending environments may never have a matching key. Compile only
+// when the catalog first reaches this literal namespace.
+function scanMetricKeys(keys, pattern, entry, matches) {
+  const prefix = entry.prefix ??= metricPatternPrefix(pattern);
+  for (let i = metricKeyIndex(keys, prefix); i < keys.length && keys[i].startsWith(prefix); i++) {
+    entry.re ??= new RegExp("^(?:" + pattern + ")$");
+    if (!entry.re.test(keys[i])) continue;
+    if (!matches) return true;
+    matches.push(keys[i]);
+  }
+  return !!matches?.length;
+}
+
+// Overview patterns start with a literal namespace. Binary-search the
+// ordered catalog before trying the full expression on candidate keys.
+function matchingKeys(store, pattern) {
+  const view = state.metrics.overviewKeys;
+  let entry = view?.patterns.get(pattern);
+  if (!entry) {
+    entry = {};
+    view?.patterns.set(pattern, entry);
+  }
+  if (!store.byKey.size) return [];
+  if (store.matches.has(pattern)) return store.matches.get(pattern);
+  const keys = store.sortedKeys ??= [...store.byKey.keys()].sort();
+  const matches = [];
+  scanMetricKeys(keys, pattern, entry, matches);
+  store.matches.set(pattern, matches);
+  return matches;
+}
+
 /* split panels fan a regex out into one card per matched key */
 function splitPanelKeys(panel) {
-  const re = new RegExp(`^(?:${panel.regex})$`);
   const keys = new Set();
   for (const { store } of compareStores())
-    for (const key of store.byKey.keys()) if (re.test(key) && (!activeFilter || activeFilter.test(key))) keys.add(key);
+    for (const key of matchingKeys(store, panel.regex)) if (!activeFilter || activeFilter.test(key)) keys.add(key);
   return [...keys].sort();
 }
 
 function resolvePanel(panel) {
+  const view = state.metrics.overviewKeys;
+  if (view && panel.metric != null) view.explicit.add(panel.metric);
+  if (view && panel.metrics) for (const key of panel.metrics) view.explicit.add(key);
   const series = [];
   for (const { run, store } of compareStores()) {
     let keys;
-    if (panel.metric) keys = store.byKey.has(panel.metric) ? [panel.metric] : [];
+    if (panel.metric != null) keys = store.byKey.has(panel.metric) ? [panel.metric] : [];
     else if (panel.metrics) keys = panel.metrics.filter((k) => store.byKey.has(k));
-    else {
-      const re = new RegExp(`^(?:${panel.regex})$`);
-      keys = [...store.byKey.keys()].filter((k) => re.test(k)).sort();
-    }
+    else keys = matchingKeys(store, panel.regex);
     if (activeFilter) keys = keys.filter((k) => activeFilter.test(k));
-    for (const key of keys)
-      for (const [producer, points] of store.byKey.get(key))
+    for (const key of keys) {
+      const group = store.byKey.get(key);
+      for (const {producer, points} of Array.isArray(group) ? group : [group])
         series.push({ key, producer, points, run, time: store.timeKeys.has(key), window: store.windowKeys.has(key) });
+    }
   }
   return series;
 }
@@ -1593,12 +2687,13 @@ const STAT_SUFFIXES = new Set(["mean", "median", "min", "max", "p10", "p50", "p9
 const MAIN_STAT_PRIORITY = ["mean", "sum", "pooled"];
 
 function statOf(key) {
-  const suffix = key.split("/").at(-1);
+  const suffix = key.slice(key.lastIndexOf("/") + 1);
   return STAT_SUFFIXES.has(suffix) ? suffix : null;
 }
 
 function familyOf(key) {
-  return statOf(key) ? key.split("/").slice(0, -1).join("/") : key;
+  const stat = statOf(key);
+  return stat ? key.slice(0, -stat.length - 1) : key;
 }
 
 function panelGroups(seriesList) {
@@ -1608,8 +2703,7 @@ function panelGroups(seriesList) {
     if (!groups.has(groupKey)) groups.set(groupKey, { run: s.run, strands: new Map() });
     const group = groups.get(groupKey);
     const producer = s.producer ?? "";
-    if (!group.strands.has(producer)) group.strands.set(producer, []);
-    group.strands.get(producer).push(s);
+    appendToGroup(group.strands, producer, s);
   }
   return [...groups.values()].map((group) => ({
     run: group.run,
@@ -1634,9 +2728,11 @@ function groupColors(groups) {
   return groups.length > 1 ? groups.map((_, i) => PALETTE[i % PALETTE.length]) : [SINGLE_SERIES];
 }
 
-function singletonPoints(series, color) {
+function singletonPoints(cols, color) {
+  // Follow the original source size, including sparse singletons on
+  // a shared axis. Teardown empties cols even if the plot is retained.
   return {
-    show: () => series.points.size === 1,
+    show: (_u, i) => cols[i - 1]?.s.points.size === 1,
     size: 6,
     width: 0,
     fill: color,
@@ -1648,8 +2744,8 @@ function buildChartLayout(entry, timeAxis) {
   const groups = panelGroups(entry.series);
   const colors = groupColors(groups);
   const mains = [];
-  groups.forEach((g, gi) => g.strands.forEach((strand) => mains.push({ strand, color: colors[gi] })));
-  const labels = seriesLabels(mains.map((m) => m.strand.main));
+  for (const group of groups) for (const strand of group.strands) mains.push(strand.main);
+  const labels = seriesLabels(mains);
   const cols = []; // parallel to uPlot series[1..]: {s, role: ghost|main|aux}
   const uSeries = [{ label: timeAxis ? "time" : entry.series.every((s) => s.window) ? "rollout window" : "step" }];
   const bands = [];
@@ -1659,7 +2755,7 @@ function buildChartLayout(entry, timeAxis) {
     const color = colors[gi];
     for (const [si, strand] of group.strands.entries()) {
       cols.push({ s: strand.main, role: "ghost" });
-      uSeries.push({ stroke: hexToRgba(color, 0.25), width: 1, spanGaps: true, points: { show: false } });
+      uSeries.push({ show: state.metrics.smooth > 1, stroke: hexToRgba(color, 0.25), width: 1, spanGaps: true, points: { show: false } });
       cols.push({ s: strand.main, role: "main" });
       uSeries.push({
         label: labels[mainIdx] || "value",
@@ -1667,7 +2763,7 @@ function buildChartLayout(entry, timeAxis) {
         width: 1.25,
         dash: si > 0 ? [6, 4] : undefined,
         spanGaps: true,
-        points: singletonPoints(strand.main, color),
+        points: singletonPoints(cols, color),
       });
       const m = { label: labels[mainIdx] || "value", stat: statOf(strand.main.key) ?? "value", color, dataIdx: cols.length };
       meta.push(m);
@@ -1682,7 +2778,7 @@ function buildChartLayout(entry, timeAxis) {
           width: 1,
           dash: [3, 3],
           spanGaps: true,
-          points: singletonPoints(s, auxColor),
+          points: singletonPoints(cols, auxColor),
         });
         if (s === strand.lo) bandIdx.lo = cols.length;
         if (s === strand.hi) bandIdx.hi = cols.length;
@@ -1698,16 +2794,38 @@ function buildChartLayout(entry, timeAxis) {
   return { cols, uSeries, bands, meta };
 }
 
-function layoutData(layout) {
-  const stepSet = new Set();
-  for (const c of layout.cols) for (const step of c.s.points.keys()) stepSet.add(step);
-  const steps = [...stepSet].sort((a, b) => a - b);
+function layoutData(layout, trim = false) {
+  const series = new Set(layout.cols.map(c => c.s.points));
+  let steps = trim && layout.alignment && extendSteps(series, layout.alignment);
+  const previous = steps ? layout.alignment.columns : null;
+  if (!steps) {
+    steps = NO_POINTS;
+    for (const p of series) {
+      steps = mergeSteps(steps, p.x);
+      // A sorted union no longer than the incoming series is identical.
+      // Share established axes across runs, preserving growAxis ownership.
+      if (steps !== p.x && steps.length === p.size && p.size >= 32 * 1024 && axisOwners.has(steps.buffer))
+        p.x = steps;
+    }
+  }
+  layout.alignment = trim && series.size > 1 && steps.length >= 32 * 1024
+    ? { steps, borrowed: [...series].some(p => p.x === steps), columns: new Map() }
+    : null;
   const window = state.metrics.smooth;
   const out = [steps];
+  let last, raw, prior;
   for (const c of layout.cols) {
-    const raw = steps.map((st) => c.s.points.get(st) ?? null);
-    if (c.role === "ghost") out.push(window > 1 ? raw : raw.map(() => null));
-    else out.push(rollingMean(raw, window));
+    if (c.role === "ghost" && window <= 1) {
+      out.push(NO_POINTS);
+      continue;
+    }
+    if (last !== c.s.points) {
+      last = c.s.points;
+      prior = previous?.get(last);
+      raw = alignPoints(steps, last, trim, prior);
+      if (layout.alignment) layout.alignment.columns.set(last, { size: last.size, revision: last.revision, raw });
+    }
+    out.push(c.role === "ghost" ? raw : rollingMean(raw, window, c, prior?.raw === raw));
   }
   return out;
 }
@@ -1715,39 +2833,148 @@ function layoutData(layout) {
 function seriesLabels(series) {
   const comparing = state.compare.runs.length > 0;
   if (series.length === 1 && !comparing) return [""];
-  const keyParts = series.map((s) => s.key.split("/"));
-  let start = 0;
-  while (keyParts.every((p) => p.length > start + 1 && p[start] === keyParts[0][start])) start++;
-  return series.map((s, i) => {
-    const tail = keyParts[i].slice(start).join("/");
-    const dupKey = series.some((o, j) => j !== i && o.key === s.key && o.run === s.run);
-    const label = dupKey ? `${tail} (${s.producer})` : tail;
-    if (!comparing) return label;
-    const runName = s.run.length > 24 ? `${s.run.slice(0, 22)}…` : s.run;
-    const multiKey = series.some((o) => o.key !== s.key);
-    return multiKey ? `${runName} · ${label}` : runName;
+  const runName = ({ run }) => run.length > 24 ? `${run.slice(0, 22)}…` : run;
+  if (comparing && series.every(s => s.key === series[0].key)) return series.map(runName);
+
+  // A producer suffix is only needed for a repeated key in the same run.
+  const duplicates = new Map();
+  let prefix = series[0]?.key ?? "";
+  for (const { run, key } of series) {
+    let keys = duplicates.get(run);
+    if (!keys) duplicates.set(run, keys = new Map());
+    keys.set(key, keys.has(key));
+    if (!key.startsWith(prefix)) {
+      let i = 0;
+      while (i < prefix.length && key[i] === prefix[i]) i++;
+      prefix = prefix.slice(0, i);
+    }
+  }
+  // Keep the leaf even when every matching key is identical.
+  const start = prefix.lastIndexOf("/") + 1;
+  return series.map((s) => {
+    const tail = s.key.slice(start);
+    const label = duplicates.get(s.run).get(s.key) ? `${tail} (${s.producer})` : tail;
+    return comparing ? `${runName(s)} · ${label}` : label;
   });
 }
 
+// Index complete blocks during a full smoothing pass. On append,
+// metricExtrema extends the existing index from its last whole block.
+function meanBlocks(length, first) {
+  if (first || length < 32 * 1024) return null;
+  const size = Math.floor(length / METRIC_BLOCK) * 2;
+  return new Float64Array(size + (size >> 2)).subarray(0, size);
+}
 
-function rollingMean(values, window) {
+function denseMeans(values, means, i, sum, window) {
+  const n = values.length;
+  // The initial, growing window must fit in the first indexed block.
+  const pairs = window <= METRIC_BLOCK ? meanBlocks(n, i) : null;
+  let lo = Infinity, hi = -Infinity;
+  for (; i < window && i < n; i++) {
+    sum += values[i];
+    const mean = sum / (i + 1);
+    means[i] = mean;
+    if (mean < lo) lo = mean;
+    if (mean > hi) hi = mean;
+  }
+  for (let k = 0; i < n; k += 2) {
+    const end = pairs ? Math.min(n, (k / 2 + 1) * METRIC_BLOCK) : n;
+    for (; i < end; i++) {
+      sum += values[i];
+      sum -= values[i - window];
+      const mean = sum / window;
+      means[i] = mean;
+      if (mean < lo) lo = mean;
+      if (mean > hi) hi = mean;
+    }
+    if (pairs && k < pairs.length) {
+      pairs[k] = lo;
+      pairs[k + 1] = hi;
+      lo = Infinity;
+      hi = -Infinity;
+    }
+  }
+  if (pairs) extremaCache.set(means, { pairs, origin: 0 });
+  return sum;
+}
+
+function rollingMean(values, window, col, sameArray) {
+  // Appends preserve the prefix and its rolling sum. A backfill or a
+  // correction increments the revision and replays in exact sample order.
+  const prev = col.mean;
+  col.mean = null;
   if (window <= 1) return values;
-  const out = new Array(values.length);
-  const inWindow = []; // non-null {i, v} pairs, head-trimmed as the window slides
-  let head = 0;
-  let sum = 0;
-  for (let i = 0; i < values.length; i++) {
+  if (values instanceof Float64Array) {
+    const revision = col.s.points.revision;
+    const sameSeries = prev && prev.revision === revision;
+    const reuse = sameSeries && prev.window === window;
+    const i = reuse ? prev.means.length : 0;
+    let sum = reuse ? prev.sum : 0;
+    // A new window or a backfill invalidates the sums and extrema, but
+    // a fresh view can reuse their storage. During backfills mirror only
+    // part of the input's spare space to limit memory on sparse histories.
+    const old = prev?.means;
+    const capacity = (values.buffer.byteLength - values.byteOffset) / 8;
+    const reserve = old?.length && !sameSeries ? Math.min(values.byteOffset / 8, values.length >> 1) : 0;
+    const means = old instanceof Float64Array && old.length <= values.length && old.buffer.byteLength >= values.byteLength
+      ? new Float64Array(old.buffer, 0, values.length)
+      : new Float64Array(capacity + reserve).subarray(0, values.length);
+    if (reuse && means.buffer !== prev.means.buffer) means.set(prev.means);
+    if (reuse) carryExtrema(prev.means, means);
+    sum = denseMeans(values, means, i, sum, window);
+    col.mean = { means, sum, revision, window };
+    return means;
+  }
+  const sameSeries = sameArray && prev;
+  const reuse = sameSeries && prev.window === window;
+  const holes = gappedNumbers.has(values);
+  // Preserve gap positions up front. Writing the first mean far into
+  // an empty array can trigger sparse storage in Firefox.
+  const out = sameSeries ? prev.means : values.slice();
+  const first = reuse ? out.length : 0;
+  if (holes) out.length = values.length;
+  // Sparse arrays retain their identity, so changing the window must
+  // explicitly discard the prior view's cached extrema.
+  if (sameSeries && !reuse) extremaCache.delete(out);
+  // Keep each column's partial window in independent numeric storage.
+  // After drawing dense lines, Chromium sometimes carried a neighboring
+  // sparse column's sum into the next append.
+  const tail = sameSeries ? prev.tail : new Float64Array(2);
+  let sum = reuse ? tail[0] : 0, count = reuse ? tail[1] : 0;
+  const n = values.length;
+  const pairs = meanBlocks(n, first);
+  let lo = Infinity, hi = -Infinity, k = 0;
+  for (let i = first; i < n; i++) {
     const v = values[i];
     if (v != null) {
-      inWindow.push({ i, v });
       sum += v;
+      count++;
     }
-    while (head < inWindow.length && inWindow[head].i <= i - window) {
-      sum -= inWindow[head].v;
-      head++;
+    if (i >= window) {
+      const prior = values[i - window];
+      if (prior != null) {
+        sum -= prior;
+        count--;
+      }
     }
-    out[i] = v == null ? null : sum / (inWindow.length - head);
+    if (v != null) {
+      const mean = sum / count;
+      out[i] = mean;
+      if (mean < lo) lo = mean;
+      if (mean > hi) hi = mean;
+    } else if (!holes && i >= out.length) out[i] = null;
+    if (pairs && (i + 1) % METRIC_BLOCK === 0) {
+      pairs[k++] = lo;
+      pairs[k++] = hi;
+      lo = Infinity;
+      hi = -Infinity;
+    }
   }
+  if (pairs) extremaCache.set(out, { pairs, origin: 0 });
+  tail[0] = sum;
+  tail[1] = count;
+  col.mean = { means: out, window, tail };
   return out;
 }
 
@@ -1812,6 +3039,14 @@ function unzoomPlugin() {
 function tooltipPlugin(meta, timeAxis, axisLabel = "step") {
   let tip;
   let dots;
+  const hide = () => {
+    tip.style.display = "none";
+    for (const dot of dots) dot.style.display = "none";
+  };
+  const write = (el, text) => {
+    if (!el.firstChild) el.textContent = text;
+    else if (el.firstChild.data !== text) el.firstChild.data = text;
+  };
   return {
     hooks: {
       init: (u) => {
@@ -1827,46 +3062,55 @@ function tooltipPlugin(meta, timeAxis, axisLabel = "step") {
           u.over.appendChild(dot);
           return dot;
         });
-        u.over.addEventListener("mouseleave", () => {
-          tip.style.display = "none";
-          for (const dot of dots) dot.style.display = "none";
-        });
+        u.over.addEventListener("mouseleave", hide);
       },
       setCursor: (u) => {
         const { left, idx } = u.cursor;
-        if (idx == null || left == null || left < 0) {
-          tip.style.display = "none";
-          for (const dot of dots) dot.style.display = "none";
-          return;
-        }
+        if (idx == null || left == null || left < 0) return hide();
         const x = u.data[0][idx];
-        let rows = `<div class="u-tip-x">${timeAxis ? fmtTickDur(x) : `${axisLabel} ${x}`}</div>`;
-        let any = false;
+        // Reuse the visible rows and their text nodes. Sparse strands may
+        // change which label, color and band each row represents.
+        let count = 0;
         meta.forEach((m) => {
-          const v = u.data[m.dataIdx][idx]; // the strand's main (smoothed) series
+          const v = u.data[m.dataIdx][idx];
           if (v == null) return;
-          any = true;
           const lo = m.lo ? u.data[m.lo.dataIdx][idx] : null;
           const hi = m.hi ? u.data[m.hi.dataIdx][idx] : null;
-          const row = (swatch, label, value) =>
-            `<div class="u-tip-row"><span class="sw${swatch ? "" : " sw-band"}" style="${
-              swatch ? `background:${m.color}` : `border-color:${m.color}`
-            }"></span>` +
-            `${label ? `<span class="u-tip-l">${esc(label)}</span>` : ""}<span class="u-tip-v">${fmtNum(value)}</span></div>`;
+          const row = (swatch, label, value) => {
+            if (!tip.firstChild) tip.innerHTML = '<div class="u-tip-x"></div>';
+            let line = tip.children[++count];
+            if (!line) {
+              line = document.createElement("div");
+              line.className = "u-tip-row";
+              line.innerHTML = '<span></span><span class="u-tip-v"></span>';
+              tip.appendChild(line);
+            }
+            const marker = line.firstChild;
+            const style = swatch ? `background:${m.color}` : `border-color:${m.color}`;
+            if (marker.getAttribute("style") !== style) {
+              marker.className = swatch ? "sw" : "sw sw-band";
+              marker.setAttribute("style", style);
+            }
+            if (label) {
+              if (line.childElementCount === 2) {
+                const el = document.createElement("span");
+                el.className = "u-tip-l";
+                line.insertBefore(el, line.lastChild);
+              }
+              // Preserve HTML's newline and null handling for metric names.
+              write(line.children[1], label.replace(/\r\n?/g, "\n").replaceAll("\0", ""));
+            } else if (line.childElementCount === 3) line.children[1].remove();
+            write(line.lastChild, fmtNum(value));
+          };
           if (lo != null && hi != null) {
-            // banded: three lines, hi over mean over lo
-            rows += row(false, m.hi.stat, hi);
-            rows += row(true, meta.length > 1 ? m.label : m.stat, v);
-            rows += row(false, m.lo.stat, lo);
-          } else {
-            rows += row(true, meta.length > 1 ? m.label : "", v);
-          }
+            row(false, m.hi.stat, hi);
+            row(true, meta.length > 1 ? m.label : m.stat, v);
+            row(false, m.lo.stat, lo);
+          } else row(true, meta.length > 1 ? m.label : "", v);
         });
-        if (!any) {
-          tip.style.display = "none";
-          return;
-        }
-        tip.innerHTML = rows;
+        if (!count) return hide();
+        write(tip.firstChild, timeAxis ? fmtTickDur(x) : axisLabel + " " + x);
+        while (tip.childElementCount > count + 1) tip.lastChild.remove();
         tip.style.display = "block";
         // anchor to the snapped data point (nearest x), not the mouse cursor,
         // with a highlight dot on each series' point
@@ -1893,7 +3137,121 @@ function tooltipPlugin(meta, timeAxis, axisLabel = "step") {
   };
 }
 
+// On long lines each pixel column can cover thousands of
+// samples. Match the bundled linear path's first, low, high and last
+// non-null vertices. Cursors still use every point.
+const linearMetricPath = uPlot.paths.linear();
+function metricPath(u, si, first, last, bound) {
+  const xs = u.data[0], ys = u.data[si];
+  last = Math.min(last, ys.length - 1);
+  if (!(ys instanceof Float64Array)) {
+    while (first <= last && ys[first] == null) first++;
+    while (first <= last && ys[last] == null) last--;
+  }
+  if (last - first < 32 * u.bbox.width || !u.bbox.width)
+    return linearMetricPath(u, si, first, last);
+  const { pairs, origin } = metricExtrema(ys) ?? {};
+  const stroke = new Path2D();
+  const round = u.series[si].pxRound;
+  const py = v => round(u.valToPos(v, "y", true));
+  for (let i = first; i <= last;) {
+    const x = round(u.valToPos(xs[i], "x", true));
+    const end = u.posToVal(x + 1, "x", true);
+    let initial = ys[i], final = initial;
+    let low = initial ?? Infinity, high = initial ?? -Infinity;
+    for (i++; i <= last && xs[i] < end;) {
+      const offset = pairs ? (i - origin + METRIC_BLOCK) % METRIC_BLOCK : -1;
+      if (offset === 0 && i + METRIC_BLOCK - 1 <= last && xs[i + METRIC_BLOCK - 1] < end) {
+        const k = ((i - origin) / METRIC_BLOCK) * 2;
+        if (pairs[k] <= pairs[k + 1]) {
+          if (initial == null) {
+            let j = i;
+            while (ys[j] == null) j++;
+            initial = ys[j];
+          }
+          let j = i + METRIC_BLOCK - 1;
+          while (ys[j] == null) j--;
+          final = ys[j];
+          low = Math.min(low, pairs[k]);
+          high = Math.max(high, pairs[k + 1]);
+        }
+        i += METRIC_BLOCK;
+        continue;
+      }
+      // Check alignment again only at the next block boundary.
+      const stop = pairs ? Math.min(last + 1, i + METRIC_BLOCK - offset) : last + 1;
+      for (; i < stop && xs[i] < end; i++) {
+        const value = ys[i];
+        if (value == null) continue;
+        initial ??= value;
+        final = value;
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
+    }
+    if (initial == null) continue;
+    const start = py(initial);
+    stroke.lineTo(x, start);
+    const a = py(low), b = py(high);
+    if (a === b) continue;
+    const finish = py(final);
+    if (a !== start && a !== finish) stroke.lineTo(x, a);
+    if (b !== start && b !== finish) stroke.lineTo(x, b);
+    stroke.lineTo(x, finish);
+  }
+  if (!bound) return { stroke, flags: 1 };
+
+  // Close the upper stroke to the bottom of the axis, then clip it
+  // with the area above the lower stroke. Each uses its own endpoints.
+  const area = new Path2D(stroke);
+  const x0 = round(u.valToPos(xs[first], "x", true));
+  const y = py(bound === "upper" ? u.scales.y.min : u.scales.y.max);
+  area.lineTo(round(u.valToPos(xs[last], "x", true)), y);
+  area.lineTo(x0, y);
+  if (bound === "upper") return { stroke, fill: area, flags: 1 };
+  area.lineTo(x0, py(ys[first]));
+  return { stroke, band: area, flags: 1 };
+}
+
+const upperMetricPath = (u, si, first, last) => metricPath(u, si, first, last, "upper");
+const lowerMetricPath = (u, si, first, last) => metricPath(u, si, first, last, "lower");
+
+// Use the same visible extrema and padding as uPlot's numeric scale.
+function metricRange(u) {
+  const [first, end] = u.series[0].idxs;
+  let lo = Infinity, hi = -Infinity;
+  if (end == null) return [null, null];
+  for (let si = 1; si < u.data.length; si++) {
+    const ys = u.data[si];
+    if (!u.series[si].show || !ys.length) continue;
+    const last = Math.min(end, ys.length - 1);
+    const { pairs, origin } = metricExtrema(ys) ?? {};
+    for (let i = first; i <= last; i++) {
+      if (pairs && (i - origin) % METRIC_BLOCK === 0 && i + METRIC_BLOCK - 1 <= last) {
+        const k = ((i - origin) / METRIC_BLOCK) * 2;
+        lo = Math.min(lo, pairs[k]);
+        hi = Math.max(hi, pairs[k + 1]);
+        i += METRIC_BLOCK - 1;
+      } else {
+        const y = ys[i];
+        if (y == null) continue;
+        if (y < lo) lo = y;
+        if (y > hi) hi = y;
+      }
+    }
+  }
+  return lo === Infinity ? [null, null] : uPlot.rangeNum(lo, hi, 0.1, true);
+}
+
 function makeChart(el, layout, width, timeAxis = false) {
+  for (let i = 1; i < layout.uSeries.length; i++) {
+    layout.uSeries[i].auto = false;
+    layout.uSeries[i].paths = metricPath;
+  }
+  for (const { series: [hi, lo] } of layout.bands) {
+    layout.uSeries[hi].paths = upperMetricPath;
+    layout.uSeries[lo].paths = lowerMetricPath;
+  }
   const axis = {
     stroke: "#767676",
     grid: { stroke: "rgba(255,255,255,0.06)", width: 1 },
@@ -1914,8 +3272,14 @@ function makeChart(el, layout, width, timeAxis = false) {
       width,
       height: chartHeight(),
       padding: [10, 12, 0, 0],
-      cursor: { points: { show: false }, drag: { x: true, y: false } },
-      scales: { x: { time: false } },
+      // The tooltip and dots use the exact step. Searching for an
+      // adjacent value can scan an entire missing run on each move.
+      cursor: {
+        dataIdx: (_u, _series, idx) => idx,
+        points: { show: false },
+        drag: { x: true, y: false },
+      },
+      scales: { x: { time: false }, y: { range: metricRange } },
       axes: [xAxis, { ...axis, size: 54, values: (u, vals) => vals.map(fmtAxis) }],
       legend: { show: false },
       bands: layout.bands,
@@ -1931,14 +3295,42 @@ function makeChart(el, layout, width, timeAxis = false) {
    mode renders hundreds of panels. */
 let lazyObserver = null;
 
-function mountChart(entry) {
+function unmountChart(entry) {
+  entry.pendingPaint = null;
+  smoothQueue.delete(entry);
+  if (!entry.u) return;
+  const canvas = entry.u.ctx.canvas;
+  // The browser can retain a destroyed plot through its property getters.
+  // Drop the aligned arrays and paths without scheduling a redraw.
+  entry.u.setData(entry.u.data.map(() => NO_POINTS), false);
+  entry.u.destroy();
+  entry.layout.cols.length = 0;
+  canvas.width = 0; // Release the bitmap before the next viewport is drawn.
+  entry.u = entry.layout = null;
+}
+
+// Keep every overview title searchable and draggable. Add the remaining
+// controls only as their plot approaches the viewport.
+function fillChartControls(entry) {
+  if (entry.pendingInfo === undefined) return;
+  entry.card.firstElementChild.insertAdjacentHTML("beforeend", entry.pendingInfo + '<div class="chart-last"></div>');
+  entry.card.insertAdjacentHTML("beforeend",
+    '<div class="rz rz-e" data-rz="x"></div><div class="rz rz-s" data-rz="y"></div>' +
+    '<div class="rz rz-se" data-rz="xy" title="drag to resize all panes"></div>');
+  entry.pendingInfo = undefined;
+}
+
+function mountChart(entry, width, remounts) {
   if (entry.u) return;
+  fillChartControls(entry);
   const plotEl = document.createElement("div");
   entry.card.appendChild(plotEl);
   const timeAxis = entry.series.every((s) => s.time);
   entry.layout = buildChartLayout(entry, timeAxis);
-  entry.u = makeChart(plotEl, entry.layout, chartWidth(entry.card), timeAxis);
-  updateChart(entry);
+  entry.u = makeChart(plotEl, entry.layout, width ?? chartWidth(entry.card), timeAxis);
+  if (remounts && entry.series.some(s => s.points.size >= FIRST_PAINT_POINTS)) remounts.push(entry);
+  else updateChart(entry);
+  requestChartData();
 }
 
 /* panel titles show the matched key(s), never the regex; the section's scope
@@ -1961,10 +3353,25 @@ function panelTitle(panel, series, sectionName) {
 
 let dragCard = null;
 
-function renderPanelCard(grid, panel, lazy = false) {
+// Text while the chart is waiting to mount.
+function addMetricCard(grid, key) {
+  const card = document.createElement("div");
+  const parent = grid.parentElement.dataset.name;
+  card.className = "chart-card";
+  card.dataset.title = metricTitle(key, parent);
+  card.textContent = card.dataset.title;
+  card.__metric = key;
+  grid.appendChild(card);
+  state.metrics.nearObserver?.observe(card);
+  lazyObserver.observe(card);
+  return card;
+}
+
+function renderPanelCard(grid, panel, card = null, width = null, remounts = null) {
   const series = resolvePanel(panel);
   if (!series.length && (panel.regex || panel.metrics || activeFilter)) return; // no matches (yet)
-  const card = document.createElement("div");
+  const deferred = !!card;
+  card ??= document.createElement("div");
   card.className = "chart-card";
   const sectionName = grid.parentElement?.dataset?.name;
   const title = panelTitle(panel, series, sectionName);
@@ -1976,24 +3383,12 @@ function renderPanelCard(grid, panel, lazy = false) {
   const label = described ? described.label + (panel.tagAgent && described.agent ? ` · ${described.agent}` : "") : title;
   const info = described ? `<span class="chart-info" data-tip="${paneTips.push(infoTipHtml(label, described.info, key)) - 1}">i</span>` : "";
   card.innerHTML =
-    `<div class="chart-head" draggable="true"><div class="chart-title" title="${esc(title)}">${esc(label)}</div>${info}<div class="chart-last"></div></div>` +
-    `<div class="rz rz-e" data-rz="x"></div><div class="rz rz-s" data-rz="y"></div>` +
-    `<div class="rz rz-se" data-rz="xy" title="drag to resize all panes"></div>`;
-  grid.appendChild(card);
-  const head = card.querySelector(".chart-head");
-  head.addEventListener("dragstart", (e) => {
-    dragCard = card;
-    e.dataTransfer.effectAllowed = "move";
-    card.classList.add("dragging");
-  });
-  head.addEventListener("dragend", () => {
-    card.classList.remove("dragging");
-    persistPaneOrder(card.parentElement);
-    dragCard = null;
-  });
-  const entry = { card, u: null, series };
+    `<div class="chart-head" draggable="true"><div class="chart-title" title="${esc(title)}">${esc(label)}</div></div>`;
+  if (!deferred) grid.appendChild(card);
+  const entry = { card, u: null, series, pendingInfo: info };
   state.metrics.charts.push(entry);
   if (!series.length) {
+    fillChartControls(entry);
     const empty = document.createElement("div");
     empty.className = "chart-empty";
     empty.style.height = `${chartHeight()}px`;
@@ -2001,13 +3396,8 @@ function renderPanelCard(grid, panel, lazy = false) {
     card.append(empty);
     return;
   }
-  if (lazy) {
-    card.style.minHeight = `${chartHeight() + 40}px`;
-    card.__entry = entry;
-    lazyObserver.observe(card);
-  } else {
-    mountChart(entry);
-  }
+  card.__entry = entry;
+  if (deferred) mountChart(entry, width, remounts);
 }
 
 function paneOrderKey(sectionName) {
@@ -2017,9 +3407,14 @@ function paneOrderKey(sectionName) {
 function persistPaneOrder(grid) {
   const sectionName = grid?.closest(".section")?.dataset?.name;
   if (!sectionName) return;
-  state.metrics.paneOrder[paneOrderKey(sectionName)] = [...grid.querySelectorAll(".chart-card")].map(
-    (c) => c.dataset.title
-  );
+  const group = grid.parentElement.__group;
+  if (group) {
+    const moved = [...grid.children].map(c => c.__metric);
+    group.keys.splice(grid.__from, moved.length, ...moved);
+  }
+  state.metrics.paneOrder[paneOrderKey(sectionName)] = group
+    ? group.keys.map(key => metricTitle(key, sectionName))
+    : [...grid.querySelectorAll(".chart-card")].map(c => c.dataset.title);
   savePrefs();
 }
 
@@ -2033,21 +3428,186 @@ function applyPaneOrder(grid) {
     .forEach((c) => grid.appendChild(c));
 }
 
+// A long comparison can spend over a frame smoothing a single chart.
+// A pending plot always uses the newest slider value. Keep insertion
+// order so continued input does not starve the last visible chart.
+const smoothQueue = new Map();
+let smoothScheduled = false;
+
+// Estimate the work on a shared step grid, counting at most one line
+// per run and allowing for missing comparisons.
+function chartSamples(entry) {
+  // A remount starts with an empty plot even when its full history
+  // is already loaded in the comparison stores.
+  let size = entry.u.data[0].length;
+  if (!size && state.compare.runs.length > 1)
+    for (const { points } of entry.series) size = Math.max(size, points.size);
+  return size * Math.min(entry.series.length, 1 + state.compare.runs.length);
+}
+
+function scheduleSmoothing() {
+  const plots = state.metrics.charts.filter(e => e.u);
+  if ((state.metrics.smooth <= 1 && state.compare.runs.length < 2) || plots.length < 2 ||
+      !plots.some(e => chartSamples(e) >= 256 * 1024)) {
+    for (const entry of plots) updateChart(entry);
+    return;
+  }
+  queueChartUpdates(plots);
+}
+
+function queueChartUpdates(plots) {
+  for (const entry of plots) {
+    if (smoothQueue.has(entry)) continue;
+    const { min, max } = entry.pendingPaint ?? entry.u.scales.x;
+    smoothQueue.set(entry, { min, max });
+  }
+  scheduleSmoothBatch();
+}
+
+function scheduleSmoothBatch() {
+  if (smoothScheduled || !smoothQueue.size) return;
+  smoothScheduled = true;
+  // A rejected scheduler task must not leave the queue blocked.
+  yieldForMetrics().then(drawSmoothBatch, drawSmoothBatch);
+}
+
+function drawSmoothBatch() {
+  smoothScheduled = false;
+  const batch = chartPaintBatch();
+  let samples = 0, count = 0;
+  for (const [entry, before] of smoothQueue) {
+    samples += chartSamples(entry);
+    drawPendingChart(entry, before);
+    if (++count >= batch || samples >= 256 * 1024) break;
+  }
+  if (count) state.metrics.stagedAt = performance.now();
+  scheduleSmoothBatch();
+}
+
+function drawPendingChart(entry, before) {
+  const { min, max } = entry.u.scales.x;
+  updateChart(entry);
+  // Keep zooms made while a slider or staged draw was pending.
+  if (min != null && max != null && (min !== before.min || max !== before.max))
+    entry.u.setScale("x", { min, max });
+}
+
 function updateChart(entry) {
+  entry.pendingPaint = null;
+  smoothQueue.delete(entry);
   if (!entry.u) return;
-  entry.u.setData(layoutData(entry.layout));
+  for (const [i, col] of entry.layout.cols.entries()) {
+    if (col.role === "ghost") entry.u.series[i + 1].show = state.metrics.smooth > 1;
+  }
+  entry.u.setData(layoutData(entry.layout, true));
   const last = entry.series[0]?.points;
   if (last?.size) {
-    let maxX = -Infinity;
-    for (const x of last.keys()) if (x > maxX) maxX = x;
-    entry.card.querySelector(".chart-last").textContent = fmtNum(last.get(maxX));
+    entry.card.querySelector(".chart-last").textContent = fmtNum(last.y[last.size - 1]);
   }
 }
 
-function updateCharts(touched = null) {
-  for (const entry of state.metrics.charts) {
-    if (touched && !entry.series.some((s) => touched.has(s.key))) continue;
-    updateChart(entry);
+const FIRST_PAINT_BATCH = 6;
+const FIRST_PAINT_POINTS = 256;
+
+// A comparison can multiply the cost of rasterizing each plot, much
+// of which happens after setData returns. Keep dense batches small.
+function chartPaintBatch() {
+  return Math.max(1, Math.min(FIRST_PAINT_BATCH, Math.floor(8 / (1 + state.compare.runs.length))));
+}
+
+// A handful of short lines cost less to draw together than to schedule.
+// Path cost levels off as many samples collapse into a single pixel.
+function denseChartBatch(plots) {
+  if (plots.length <= FIRST_PAINT_BATCH) return false;
+  const maxPerLine = 2048;
+  let samples = 0;
+  for (const { series } of plots) {
+    for (const { points } of series) {
+      samples += Math.min(points.size, maxPerLine);
+      if (samples > FIRST_PAINT_BATCH * maxPerLine) return true;
+    }
+  }
+  return false;
+}
+
+function updateCharts(touched = null, signal, immediate = false) {
+  const plots = state.metrics.charts.filter(e => e.u && (!touched || e.series.some(s => touched.has(s.key))));
+  // Several readers can update the same dense overlays before the next
+  // frame. Draw the latest points once, and start the next page now.
+  // In-place corrections still need to draw synchronously.
+  const runs = state.compare.runs.length;
+  // Two histories can be a page apart during backfill. Coalesce
+  // their draws before repeatedly aligning the temporary gaps.
+  const loadingPair = runs === 1 && state.metrics.reader?.reading &&
+    state.compare.data.get(state.compare.runs[0])?.reader?.reading;
+  if (!immediate && touched && runs &&
+      (runs > 1 ? plots.some(e => e.u.data[0].length >= 32 * 1024)
+                : plots.length > 1 && plots.some(e => e.u.data[0].length >= (loadingPair ? 128 * 1024 : 1 << 20)))) {
+    if (!smoothQueue.size && plots.length > 1) prioritizeVisibleCharts(plots);
+    return queueChartUpdates(plots);
+  }
+  // Many dense first draws can spend a full frame per few plots in
+  // native canvas rasterization, after the uPlot callbacks have returned.
+  if (!immediate && touched && plots.length > FIRST_PAINT_BATCH) {
+    const first = plots.some(e => e.u.data[0].length < FIRST_PAINT_POINTS &&
+      e.series.some(s => s.points.size >= FIRST_PAINT_POINTS));
+    const overlay = !first && state.compare.runs.length && denseChartBatch(plots) &&
+      plots.some(e => e.layout.cols.some((c, i) =>
+        c.role !== "ghost" && !e.u.data[i + 1].length && c.s.points.size >= FIRST_PAINT_POINTS));
+    if (first || overlay) return paintFirstCharts(plots, signal);
+  }
+  for (const entry of plots) updateChart(entry);
+}
+
+function prioritizeVisibleCharts(plots) {
+  // Render the actual viewport before the prefetch margin. Background
+  // tasks leave room for input and a paint between sets of canvases.
+  const view = $(chartView().body).getBoundingClientRect();
+  const visible = new Set(plots.filter(({ card }) => {
+    const bounds = card.getBoundingClientRect();
+    return bounds.top < view.bottom && bounds.bottom > view.top;
+  }));
+  plots.sort((a, b) => visible.has(b) - visible.has(a));
+}
+
+function redrawMountedCharts(plots) {
+  // A layout change can mount dozens of charts with data already present.
+  // Reuse the slider's queue so scrolling away or newer data cancels work.
+  const denseComparison = plots.length > 1 && state.compare.runs.length > 1 &&
+    plots.reduce((rows, e) => rows + chartSamples(e), 0) >= (1 << 20);
+  if (denseComparison || denseChartBatch(plots)) {
+    prioritizeVisibleCharts(plots);
+    const batch = denseComparison ? 1 : chartPaintBatch();
+    for (const entry of plots.splice(batch)) smoothQueue.set(entry, { min: null, max: null });
+    scheduleSmoothBatch();
+  }
+  for (const entry of plots) updateChart(entry);
+}
+
+async function paintFirstCharts(plots, signal) {
+  prioritizeVisibleCharts(plots);
+  const pending = plots.map(entry => {
+    smoothQueue.delete(entry);
+    const { min, max } = entry.pendingPaint ?? entry.u.scales.x;
+    entry.pendingPaint = { min, max };
+    return entry.pendingPaint;
+  });
+  try {
+    const batch = chartPaintBatch();
+    for (let i = 0; i < plots.length; i += batch) {
+      while (i < plots.length && plots[i].pendingPaint !== pending[i]) i++;
+      if (i === plots.length) return;
+      if (i) await yieldForMetrics(signal);
+      if (signal?.aborted) return;
+      for (let j = i; j < Math.min(i + batch, plots.length); j++) {
+        const entry = plots[j];
+        if (entry.pendingPaint === pending[j]) drawPendingChart(entry, pending[j]);
+      }
+    }
+  } finally {
+    // Discard the pending zoom anchor if a request was aborted.
+    for (const [i, entry] of plots.entries())
+      if (entry.pendingPaint === pending[i]) entry.pendingPaint = null;
   }
 }
 
@@ -2074,59 +3634,139 @@ function addSection(body, name, count, display = name) {
   return { div, grid };
 }
 
-/* all-mode: fully recursive sections along family path segments (train → agg →
-   all → agent → …). Every logged key gets its own pane — stats are never
-   overlaid, so min/p10/median/... show as raw separate plots. */
-/* one section per path prefix: the keys right under it are its panes, the deeper
-   ones nest as sections of their own */
-function renderKeyTree(parent, name, keys, depth) {
-  const display = depth === 1 ? name : name.split("/").pop();
-  const { div, grid } = addSection(parent, name, keys.length, display);
-  const children = new Map();
-  for (const key of keys) {
-    const segments = key.split("/");
-    // a bare key (no path) is a pane of its own top-level section
-    if (segments.length <= depth + 1) renderPanelCard(grid, { metric: key }, true);
-    else {
-      const segment = segments[depth];
-      if (!children.has(segment)) children.set(segment, []);
-      children.get(segment).push(key);
-    }
+function disposeCharts() {
+  cancelPaneResize?.();
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = 0;
+  const m = state.metrics;
+  if (!rowsChartHere()) for (const { store } of compareStores()) store.reader?.pause();
+  m.nearObserver?.disconnect();
+  m.nearObserver = m.nearCards = null;
+  lazyObserver?.disconnect();
+  lazyObserver = null;
+  activeComposition = null;
+  compositionObserver?.disconnect();
+  compositionObserver = null;
+  progressObserver?.disconnect();
+  progressObserver = null;
+  swarmObserver?.disconnect();
+  swarmResize?.disconnect();
+  swarmObserver = swarmResize = null;
+  if (swarmFrame != null) cancelAnimationFrame(swarmFrame);
+  swarmFrame = null;
+  swarmQueue.clear();
+  m.distributions?.destroy();
+  m.distributions = null;
+  m.grid?.destroy();
+  m.grid = dragCard = null;
+  m.tiles = new Set();
+  m.chartTips = null;
+  m.overviewKeys = null;
+  m.waitCharts = m.rebuildComparison = false;
+  m.remounting = isChartTab() && m.charts.length > 0;
+  for (const entry of m.charts) {
+    unmountChart(entry);
+    entry.card.__entry = null;
   }
-  if (grid.children.length) applyPaneOrder(grid);
-  else grid.remove();
-  for (const [segment, childKeys] of children) renderKeyTree(div, `${name}/${segment}`, childKeys, depth + 1);
+  m.charts = [];
+  m.renderedKeys = -1;
+  for (const body of chartBodies()) body.replaceChildren();
+  paneTips = [];
+  swarmRegistry.clear();
+  compModels.clear();
+  requestChartData();
+}
+
+function requestPanelPoints(cards) {
+  const points = new Set(state.metrics.tiles);
+  for (const card of cards) {
+    if (!card.isConnected) continue;
+    const series = card.__entry?.series ?? resolvePanel({ metric: card.__metric });
+    for (const s of series) points.add(s.points);
+  }
+  if (cards === state.metrics.nearCards) state.metrics.grid?.lookAhead(points, cards);
+  for (const { store } of compareStores()) store.reader?.demand(points, false);
+}
+
+function unmountPanel(card, removed) {
+  const entry = card.__entry;
+  if (!entry?.u) return;
+  const plot = entry.u.root.parentElement;
+  unmountChart(entry);
+  plot.remove();
+  if (card.__metric != null && card !== dragCard) {
+    card.textContent = card.dataset.title;
+    card.__entry = null;
+    removed.add(entry);
+  }
 }
 
 function renderMetricsBody() {
   const m = state.metrics;
-  for (const entry of m.charts) entry.u?.destroy();
-  m.charts = [];
+  const view = chartView();
+  const body = $(view.body);
+  const { scrollTop, clientHeight } = body;
+  let requested = false;
+  disposeCharts();
   if (!isChartTab()) {
     m.renderedKeys = -1; // nothing on screen: the next chart tab renders afresh
     return;
   }
   m.renderedKeys = m.byKey.size;
-  const view = chartView();
-  const body = $(view.body);
-  // a re-render (new episodes, new keys) keeps the reader where they were
-  const scrollTop = body.scrollTop;
-  for (const other of chartBodies()) other.innerHTML = ""; // the other tab's panes lost their charts above
-  paneTips = [];
-  lazyObserver?.disconnect();
-  lazyObserver = new IntersectionObserver(
-    (entries) => {
-      for (const en of entries)
-        if (en.isIntersecting) {
-          lazyObserver.unobserve(en.target);
-          mountChart(en.target.__entry);
+  m.pendingCatalog = false;
+  m.paintedAt = performance.now();
+  // In large grids, keep fetching and retaining zoom across the same
+  // 400px margin. Only allocate a new canvas closer to the viewport.
+  if (state.tab === "metrics" && !state.compare.runs.length && m.byKey.size > 256) {
+    const cards = new Set();
+    m.nearCards = cards;
+    m.nearObserver = new IntersectionObserver((entries, observer) => {
+      if (observer !== state.metrics.nearObserver) return;
+      const removed = new Set();
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting && target.isConnected) cards.add(target);
+        else {
+          cards.delete(target);
+          unmountPanel(target, removed);
         }
+      }
+      if (removed.size) m.charts = m.charts.filter(c => !removed.has(c));
+      requestPanelPoints(cards);
+    }, { root: body, rootMargin: "400px" });
+  }
+  lazyObserver = new IntersectionObserver(
+    (entries, observer) => {
+      if (observer !== lazyObserver) return;
+      const removed = new Set();
+      // Measure before adding any chart DOM to avoid a layout per card.
+      const widths = entries.map(e => (e.isIntersecting || e.target.__prime) ? chartWidth(e.target) : 0);
+      // Only one observer should start a request. The outer observer,
+      // when present, already covers all these cards.
+      if (!m.nearCards && m.waitCharts && !requested && !m.remounting && m.reader?.generation) {
+        const cards = entries.filter(e => e.isIntersecting || e.target.__prime).map(e => e.target);
+        requestPanelPoints(cards);
+      }
+      const remounts = m.remounting ? [] : null;
+      m.waitCharts = false;
+      for (const [i, { target: card, isIntersecting }] of entries.entries()) {
+        if (!card.isConnected) continue;
+        const entry = card.__entry;
+        if (isIntersecting || card.__prime) {
+          if (card.__prime) observer.unobserve(card);
+          if (entry) mountChart(entry, widths[i], remounts);
+          else renderPanelCard(card.parentElement, { metric: card.__metric }, card, widths[i], remounts);
+        } else if (!m.nearCards) unmountPanel(card, removed);
+      }
+      if (removed.size) m.charts = m.charts.filter(c => !removed.has(c));
+      m.remounting = false;
+      if (!m.nearCards) syncChartData();
+      if (remounts?.length && observer === lazyObserver) redrawMountedCharts(remounts);
     },
-    { root: body, rootMargin: "400px" }
+    { root: body, rootMargin: view.mode === "overview" ? "1400px" : m.nearCards ? "120px" : "400px" }
   );
   if (state.tab === "overview" && state.meta?.type === "eval") {
     renderEvalPane(body);
-    body.scrollTop = scrollTop;
+    if (scrollTop) body.scrollTop = scrollTop;
     return;
   }
   activeFilter = makeFilter(m.searches[state.tab].trim());
@@ -2136,9 +3776,10 @@ function renderMetricsBody() {
     return;
   }
   if (view.mode === "overview") {
+    m.overviewKeys = { explicit: new Set(), patterns: new Map() };
     $(view.status).textContent = "";
     const f = state.filter;
-    if (!activeFilter) body.insertAdjacentHTML("beforeend", `<div class="ov-head">${trainProgressHtml() + trainTilesHtml()}</div>`);
+    if (!activeFilter) body.insertAdjacentHTML("beforeend", `<div class="ov-head"></div>`);
     for (const section of buildSections(state.meta)) {
       // the filter narrows the rollout sections; the run-level ones always show
       if (section.kind && !f.kinds[section.kind]) continue;
@@ -2158,57 +3799,77 @@ function renderMetricsBody() {
     }
     if (activeFilter && !body.children.length)
       body.innerHTML = emptyState("no keys match", "no overview panels match the filter");
-    body.scrollTop = scrollTop;
+    if (!activeFilter) updateTrainHead();
+    // The first logged metrics may be far below a long list of pending
+    // training environments. Always prime a handful of real charts.
+    // Grab all first-frame widths from one observer delivery. Reading
+    // clientWidth here forces layout and starts a second, smaller request
+    // before the browser has told us which other plots are visible.
+    let primed = 0;
+    for (const entry of m.charts) {
+      if (!entry.series.length) continue;
+      if (++primed <= 5) entry.card.__prime = true;
+      lazyObserver.observe(entry.card);
+    }
+    m.waitCharts = primed > 0;
+    // The observer will mount every primed card. If that covers the
+    // entire view, we already know the exact first request.
+    if (primed && primed <= 5 && clientHeight && !document.hidden) {
+      requested = true;
+      requestPanelPoints(m.charts.filter(e => e.series.length).map(e => e.card));
+    }
+    if (scrollTop) body.scrollTop = scrollTop;
     return;
   }
   // all: one pane per key - flat lists a section per parent path, nested walks
   // the path segments as a tree of sections
-  const keys = [...m.byKey.keys()].filter((key) => !activeFilter || activeFilter.test(key)).sort();
+  let keys;
+  if (activeFilter && !m.sortedKeys) {
+    // Sort only the matches on a narrow deep link. Broad searches
+    // share the full sorted list with subsequent edits and resets.
+    const matches = [];
+    for (const key of m.byKey.keys()) {
+      if (activeFilter.test(key)) matches.push(key);
+      if (matches.length * 4 >= m.byKey.size) break;
+    }
+    if (matches.length * 4 < m.byKey.size) keys = matches.sort();
+  }
+  if (!keys) {
+    const all = m.sortedKeys ??= [...m.byKey.keys()].sort();
+    keys = activeFilter ? all.filter(key => activeFilter.test(key)) : all;
+  }
+  m.matched = keys.length;
   $(view.status).textContent = activeFilter ? `${keys.length} / ${m.byKey.size} keys` : "";
   if (!keys.length) {
     body.innerHTML = emptyState("no keys match", `0 of ${m.byKey.size} keys match the filter`);
     return;
   }
-  const bySegment = (keys, at) => {
-    const groups = new Map();
-    for (const key of keys) {
-      const segments = key.split("/");
-      const group = at(segments);
-      if (!groups.has(group)) groups.set(group, []);
-      groups.get(group).push(key);
-    }
-    return groups;
-  };
-  if (m.allLayout === "flat") {
-    // a bare key with no path is its own section
-    const sections = [...bySegment(keys, (segments) => segments.slice(0, -1).join("/") || segments[0])].sort(([a], [b]) => a.localeCompare(b));
-    for (const [parent, group] of sections) {
-      const { div, grid } = addSection(body, parent, group.length);
-      for (const key of group) renderPanelCard(grid, { metric: key }, true);
-      if (!grid.children.length) div.remove();
-      else applyPaneOrder(grid);
-    }
-    return;
+  m.grid = new MetricGrid(body, keys);
+  // A short grid fits entirely in the viewport before the first
+  // observer delivery. Taller grids still wait for intersections.
+  if (m.waitCharts && m.grid.visible?.at(-1)?.bottom <= clientHeight && !document.hidden) {
+    requested = true;
+    requestPanelPoints(m.grid.content.querySelectorAll(".chart-card"));
   }
-  for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
+  if (scrollTop) {
+    body.scrollTop = scrollTop;
+    m.grid.paint();
+  }
 }
 
 /* the latest value of a key with the first logged one as the base to read its change from */
 function keyTrend(key) {
-  const producers = state.metrics.byKey.get(key);
-  if (!producers?.size) return null;
-  const points = producers.values().next().value;
-  let minX = Infinity, maxX = -Infinity;
-  for (const x of points.keys()) {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-  }
-  return { key, x: maxX, v: points.get(maxX), baseX: minX, base: points.get(minX) };
+  const group = state.metrics.byKey.get(key);
+  const points = (Array.isArray(group) ? group[0] : group)?.points;
+  if (!points) return null;
+  state.metrics.tiles.add(points);
+  if (!points.size) return null;
+  const end = points.size - 1;
+  return { key, x: points.x[end], v: points.y[end], baseX: points.x[0], base: points.y[0] };
 }
 
 function keysMatching(regex) {
-  const re = new RegExp(`^(?:${regex})$`);
-  return [...state.metrics.byKey.keys()].filter((k) => re.test(k)).sort();
+  return matchingKeys(state.metrics, regex);
 }
 
 /* the change from the base value beside a tile's headline, green when it moved the right way */
@@ -2229,14 +3890,15 @@ function trainProgressHtml() {
   const step = currentStep();
   const total = meta.max_steps;
   const shown = step != null && total ? Math.min(step, total) : step;
-  const done = Array.from({ length: shown ?? 0 }, (_, i) => ({ attrs: `data-step="${i + 1}" title="step ${i + 1} · click for its batch"` }));
+  // Aggregated bars use only the count, even after millions of steps.
+  const done = shown > EP_CELL_CAP ? { length: Math.floor(shown) } : Array.from({ length: shown ?? 0 }, (_, i) => ({ attrs: `data-step="${i + 1}" title="step ${i + 1} · click for its batch"` }));
   return progressHtml(blockBarHtml(done, [], total), shown ?? 0, total);
 }
 
 /* the headline tiles of a training run: the scores the filter keeps (reward per train
    env, avg@k per eval env, each against its base value), the failure rates of the
    shown scope, and the run's pace: the step time, or for SFT the samples and tokens processed, throughput and MFU */
-function trainTilesHtml() {
+function trainTiles() {
   const meta = state.meta;
   const f = state.filter;
   const tiles = [];
@@ -2279,14 +3941,39 @@ function trainTilesHtml() {
     trendTiles("perf/throughput", () => "throughput", (v) => (v == null ? "n/a" : `${fmtCompact(Math.round(v))} tok/s`), { delta: false });
     trendTiles("perf/mfu", () => "MFU", (v) => (v == null ? "n/a" : `${fmtNum(v)}%`), { delta: false }); // logged in percent
   } else trendTiles("time/step", () => "step time", fmtDuration, { delta: false });
-  return tiles.length ? `<div class="eval-sec"><div class="eval-sec-title">summary</div><div class="stat-grid sum-grid">${tiles.join("")}</div></div>` : "";
+  return tiles;
 }
 
 /* new rows for known keys only redraw the charts; the step bar and tiles read the
    latest values, so they are rebuilt on their own (their hover cards join paneTips) */
 function updateTrainHead() {
   const head = document.querySelector("#overview-body .ov-head");
-  if (head) head.innerHTML = trainProgressHtml() + trainTilesHtml();
+  if (head) {
+    // Keep the indices of chart tips stable, but reuse the suffix for new tiles.
+    state.metrics.chartTips ??= paneTips.length;
+    paneTips.length = state.metrics.chartTips;
+    const previous = head.summary;
+    const tiles = trainTiles();
+    // Most of a large summary may be waiting for its first evaluation.
+    // Keep unchanged tiles in place, with bounded markup and mutation costs.
+    const step = currentStep(), total = state.meta.max_steps;
+    head.summary = tiles.length >= 32 && tiles.reduce((n, html) => n + html.length, 0) <= 256 * 1024
+      ? { tiles, step, total } : null;
+    if (previous?.tiles.length === tiles.length) {
+      const changed = [];
+      for (let i = 0; i < tiles.length && changed.length <= 16; i++) {
+        if (tiles[i] !== previous.tiles[i]) changed.push(i);
+      }
+      if (changed.length <= 16) {
+        if (previous.step !== step || previous.total !== total) head.firstElementChild.outerHTML = trainProgressHtml();
+        const grid = head.querySelector(".sum-grid");
+        for (const i of changed) grid.children[i].outerHTML = tiles[i];
+        return;
+      }
+    }
+    const summary = tiles.length ? `<div class="eval-sec"><div class="eval-sec-title">summary</div><div class="stat-grid sum-grid">${tiles.join("")}</div></div>` : "";
+    head.innerHTML = trainProgressHtml() + summary;
+  }
 }
 
 /* a step cell on the overview opens the batch shipped at that step */
@@ -2297,221 +3984,68 @@ async function openStep(step) {
   t.bin = null;
   savePrefs();
   await activateTab("traces", true);
-  if (t.loaded && !state.live) await refreshTraces();
 }
 
 async function initMetrics() {
   state.metrics.loaded = true;
   await fetchMetrics();
-  renderMetricsBody();
 }
 
 /* ----------------------------------------------------------------- config */
 
 
-/* config artifacts are fetched once per attempt, so format changes never wait
-   on the network */
-async function fetchConfigText(file) {
-  const cache = state.config.cache;
-  const key = `${state.config.attempt}:${file}`;
-  if (cache.has(key)) return cache.get(key);
-  const data = await api(
-    `/api/runs/${encodeURIComponent(state.run)}/config?file=${encodeURIComponent(file)}` +
-    `&attempt=${encodeURIComponent(state.config.attempt)}`
-  );
-  let text = data.content;
-  try {
-    text = JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    /* show raw content if not valid JSON */
-  }
-  cache.set(key, text);
+/* Only the selected attempt owns a cache and active requests. A later
+   switch must never display an earlier run's command or document. */
+function runConfig(fmt, preview = null) {
+  return {
+    loaded: false, attempt: "latest", latestAttempt: null, attempts: [],
+    files: [], file: null, fmt, commandText: "", cache: new Map(), preview,
+  };
+}
+
+function cancelConfig() {
+  stopConfigView(state.config);
+  state.config.request?.abort();
+  state.config.document?.abort();
+}
+
+function configError(error, retry) {
+  $("#config-view").innerHTML = emptyState("could not load config", esc(error.message)) +
+    `<button class="btn" data-retry-config="${retry}">retry</button>`;
+}
+
+async function fetchConfigText(file, signal) {
+  const config = state.config;
+  if (config.cache.has(file)) return config.cache.get(file);
+  // Pin the manifest's actual attempt even if the latest link moves.
+  const attempt = config.number ?? config.attempt;
+  const url = `api/runs/${encodeURIComponent(state.run)}/config/content?file=${encodeURIComponent(file)}&attempt=${encodeURIComponent(attempt)}`;
+  const text = await readViewBody(url, signal, "text").catch(error => {
+    if (error.status) throw new Error(`${file}: ${error.status}`);
+    throw error;
+  });
+  if (!signal.aborted && text.length <= 2 ** 20) config.cache.set(file, text);
   return text;
 }
 
 async function loadConfig() {
-  state.config.text = await fetchConfigText(state.config.file);
-  applyConfigSearch();
-}
-
-/* prune the config to matching subtrees: a matching key keeps its whole
-   subtree, a nested match keeps its ancestors for context */
-function pruneConfig(node, re) {
-  if (typeof node !== "object" || node === null) {
-    return re.test(String(node)) ? node : undefined;
-  }
-  if (Array.isArray(node)) {
-    const kept = node.map((v) => pruneConfig(v, re)).filter((v) => v !== undefined);
-    return kept.length ? kept : undefined;
-  }
-  const out = {};
-  for (const [key, value] of Object.entries(node)) {
-    if (re.test(key)) {
-      out[key] = value;
-      continue;
-    }
-    const kept = pruneConfig(value, re);
-    if (kept !== undefined) out[key] = kept;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
-/* collapsible JSON tree: object/array lines fold on click */
-function jsonLeafHtml(value) {
-  if (typeof value === "string") return `<span class="j-str">${esc(JSON.stringify(value))}</span>`;
-  if (typeof value === "number") return `<span class="j-num">${value}</span>`;
-  return `<span class="j-lit">${value === null ? "null" : value}</span>`;
-}
-
-function renderJsonNode(key, value, indent, isLast) {
-  const pad = "  ".repeat(indent);
-  const keyHtml = key != null ? `<span class="j-key">${esc(JSON.stringify(key))}</span><span class="j-punc">: </span>` : "";
-  const comma = isLast ? "" : ",";
-  if (value !== null && typeof value === "object") {
-    const isArray = Array.isArray(value);
-    const entries = isArray ? value.map((v) => [null, v]) : Object.entries(value);
-    const close = isArray ? "]" : "}";
-    if (!entries.length)
-      return `<div class="j-line">${pad}${keyHtml}<span class="j-punc">${isArray ? "[]" : "{}"}${comma}</span></div>`;
-    const children = entries
-      .map(([k, v], i) => renderJsonNode(k, v, indent + 1, i === entries.length - 1))
-      .join("");
-    return (
-      `<details class="j-fold" open><summary class="j-line">${pad}${keyHtml}<span class="j-punc">${isArray ? "[" : "{"}</span>` +
-      `<span class="j-ellip"> … ${entries.length} <span class="j-punc">${close}${comma}</span></span></summary>` +
-      children +
-      `<div class="j-line">${pad}<span class="j-punc">${close}${comma}</span></div></details>`
-    );
-  }
-  return `<div class="j-line">${pad}${keyHtml}${jsonLeafHtml(value)}<span class="j-punc">${comma}</span></div>`;
-}
-
-/* minimal TOML highlighting in the same palette as the JSON tree */
-function tomlValueHtml(value) {
-  const re = /("(?:[^"\\]|\\.)*"|'[^']*')|(#.*$)|(\btrue\b|\bfalse\b)|(-?\b\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?\b)/g;
-  let out = "";
-  let last = 0;
-  let m;
-  while ((m = re.exec(value))) {
-    out += esc(value.slice(last, m.index));
-    const cls = m[1] ? "j-str" : m[2] ? "j-punc" : m[3] ? "j-lit" : "j-num";
-    out += `<span class="${cls}">${esc(m[0])}</span>`;
-    last = m.index + m[0].length;
-  }
-  return out + esc(value.slice(last));
-}
-
-function tomlLineHtml(line) {
-  if (/^\s*#/.test(line)) return `<span class="j-punc">${esc(line)}</span>`;
-  if (/^\s*\[/.test(line)) return `<span class="t-section">${esc(line)}</span>`;
-  const kv = line.match(/^(\s*[\w."'-]+\s*)=([\s\S]*)$/);
-  if (kv) return `<span class="j-key">${esc(kv[1])}</span><span class="j-punc">=</span>${tomlValueHtml(kv[2])}`;
-  return tomlValueHtml(line);
-}
-
-function renderToml(text) {
-  return text
-    .split("\n")
-    .map((line) => `<div class="t-line">${tomlLineHtml(line)}</div>`)
-    .join("");
-}
-
-/* filter the config to matched subtrees, render the collapsible tree, then
-   mark every hit by walking text nodes (keeps syntax spans intact) */
-function applyConfigSearch() {
-  const view = $("#config-view");
-  const query = $("#config-search").value.trim();
-  const hitsEl = $("#config-hits");
-  hitsEl.textContent = "";
-  let parsed;
+  const config = state.config;
+  config.document?.abort();
+  stopConfigView(config);
+  const {signal} = config.document = new AbortController();
+  config.text = null;
+  $("#config-hits").textContent = "";
+  if (!config.cache.has(config.file)) $("#config-view").textContent = "loading…";
   try {
-    parsed = JSON.parse(state.config.text ?? "");
-  } catch {
-    parsed = undefined; // not valid JSON: plain highlighted text, no folding
+    const text = await fetchConfigText(config.file, signal);
+    if (signal.aborted) return;
+    config.text = text;
+    await applyConfigSearch();
+  } catch (error) {
+    if (!signal.aborted) configError(error, "document");
+  } finally {
+    if (config.document?.signal === signal) config.document = null;
   }
-  if (!query) {
-    if (parsed !== undefined) view.innerHTML = renderJsonNode(null, parsed, 0, true);
-    else view.innerHTML = renderToml(state.config.text ?? "");
-    return;
-  }
-  let re;
-  try {
-    re = new RegExp(query, "gi");
-  } catch {
-    re = new RegExp(escRe(query), "gi");
-  }
-  const test = (line) => {
-    re.lastIndex = 0;
-    return re.test(line);
-  };
-  const noHits = () => {
-    view.innerHTML = emptyState("no hits", "nothing in this config matches the filter");
-    hitsEl.textContent = "no hits";
-  };
-  if (parsed !== undefined) {
-    const pruned = pruneConfig(parsed, new RegExp(re.source, "i"));
-    if (pruned === undefined) return noHits();
-    view.innerHTML = renderJsonNode(null, pruned, 0, true);
-  } else {
-    // TOML (launch config): a matching line keeps itself (plus its [section]
-    // header for context); a matching [section] header keeps the whole section
-    const lines = (state.config.text ?? "").split("\n");
-    const kept = [];
-    let header = null;
-    let headerKept = false;
-    let sectionMatched = false;
-    for (const line of lines) {
-      if (/^\s*\[/.test(line)) {
-        header = line;
-        headerKept = false;
-        sectionMatched = test(line);
-        if (sectionMatched) {
-          kept.push(line);
-          headerKept = true;
-        }
-        continue;
-      }
-      if (sectionMatched || test(line)) {
-        if (header !== null && !headerKept) {
-          kept.push(header);
-          headerKept = true;
-        }
-        kept.push(line);
-      }
-    }
-    if (!kept.length) return noHits();
-    view.innerHTML = renderToml(kept.join("\n"));
-  }
-  const walker = document.createTreeWalker(view, NodeFilter.SHOW_TEXT);
-  const nodes = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode);
-  let hits = 0;
-  for (const node of nodes) {
-    const text = node.nodeValue;
-    re.lastIndex = 0;
-    if (!re.test(text)) continue;
-    re.lastIndex = 0;
-    const frag = document.createDocumentFragment();
-    let last = 0;
-    let match;
-    while ((match = re.exec(text))) {
-      if (match[0] === "") {
-        re.lastIndex++;
-        continue;
-      }
-      frag.append(text.slice(last, match.index));
-      const mark = document.createElement("mark");
-      mark.className = "hit";
-      mark.textContent = match[0];
-      frag.append(mark);
-      hits++;
-      last = match.index + match[0].length;
-    }
-    frag.append(text.slice(last));
-    node.replaceWith(frag);
-  }
-  hitsEl.textContent = hits ? `${hits} hit${hits === 1 ? "" : "s"}` : "no hits";
-  view.querySelector("mark.hit")?.scrollIntoView({ block: "center" });
 }
 
 /* TOML = launch config, JSON = resolved dumps */
@@ -2532,11 +4066,22 @@ function renderConfigFormat() {
 function renderConfigAttempts() {
   const config = state.config;
   const latest = config.latestAttempt == null ? "latest" : `latest (attempt ${config.latestAttempt})`;
-  $("#config-attempt-select").innerHTML =
-    `<option value="latest" ${config.attempt === "latest" ? "selected" : ""}>${latest}</option>` +
-    config.attempts
-      .map((a) => `<option value="${a}" ${String(a) === String(config.attempt) ? "selected" : ""}>attempt ${a}</option>`)
-      .join("");
+  const select = $("#config-attempt-select");
+  // Reusing the list avoids rebuilding every option when only the
+  // selection changes or a single attempt has been appended.
+  const old = select.attempts;
+  const append = old && select.length === old.length + 1 && old.length <= config.attempts.length &&
+    old.every((a, i) => a === config.attempts[i]);
+  const start = append ? old.length : 0;
+  const html = config.attempts.slice(start).map(a => `<option value="${a}">attempt ${a}</option>`).join("");
+  if (append) {
+    if (html) select.insertAdjacentHTML("beforeend", html);
+    if (select.options[0].textContent !== latest) select.options[0].textContent = latest;
+  } else replaceOptions(select, `<option value="latest">${latest}</option>` + html);
+  select.attempts = config.attempts;
+  select.selectedIndex = config.attempts.lastIndexOf(Number(config.attempt)) + 1;
+  const wrap = select.closest(".dd-wrap");
+  if (wrap && !wrap.querySelector(".dd-menu").hidden) rebuildSelectMenu(wrap);
   syncDressedSelects();
 }
 
@@ -2547,31 +4092,63 @@ function renderConfigCommand() {
   $("#config-command-copy").disabled = !command;
 }
 
+async function loadConfigCommand(config, signal) {
+  const file = configFileFor("command");
+  if (!file) return;
+  try {
+    const text = await fetchConfigText(file, signal);
+    if (signal.aborted) return;
+    try {
+      config.commandText = JSON.stringify(JSON.parse(text), null, 2);
+    } catch {
+      config.commandText = text;
+    }
+    renderConfigCommand();
+  } catch (error) {
+    if (signal.aborted) return;
+    $("#config-command-text").textContent = "command unavailable for this attempt";
+    console.warn("could not read launch command", error);
+  }
+}
+
 async function loadConfigAttempt() {
-  const data = await api(
-    `/api/runs/${encodeURIComponent(state.run)}/configs?attempt=${encodeURIComponent(state.config.attempt)}`
-  );
-  state.config.latestAttempt = state.config.attempt === "latest" ? data.attempt : state.config.latestAttempt;
-  state.config.attempts = data.attempts;
-  state.config.files = data.files;
-  renderConfigAttempts();
-  const commandFile = configFileFor("command");
-  state.config.commandText = commandFile ? await fetchConfigText(commandFile) : "";
-  renderConfigCommand();
-  if (!configFileFor("toml") && !configFileFor("json")) {
-    renderConfigFormat();
-    $("#config-view").innerHTML = emptyState("no configs", "this attempt has no config files");
-    return;
-  }
-  if (!configFileFor(state.config.fmt)) {
-    state.config.fmt = ["toml", "json"].find((fmt) => configFileFor(fmt));
-  }
-  state.config.file = configFileFor(state.config.fmt);
+  const config = state.config;
+  cancelConfig();
+  const {signal} = config.request = new AbortController();
+  config.commandText = "";
+  config.file = null;
+  config.files = [];
+  config.text = null;
+  config.cache.clear();
   renderConfigFormat();
-  await loadConfig();
-  for (const fmt of ["toml", "json"]) {
-    const file = configFileFor(fmt);
-    if (file && file !== state.config.file) fetchConfigText(file);
+  renderConfigCommand();
+  $("#config-hits").textContent = "";
+  $("#config-view").textContent = "loading…";
+  try {
+    const data = config.preview || await readView(
+      `/api/runs/${encodeURIComponent(state.run)}/configs?attempt=${encodeURIComponent(config.attempt)}&preview=true`, signal
+    );
+    if (signal.aborted) return;
+    config.preview = null;
+    config.number = data.attempt;
+    if (config.attempt === "latest") config.latestAttempt = data.attempt;
+    config.attempts = data.attempts;
+    config.files = data.files;
+    config.cache = new Map(Object.entries(data.content ?? {}));
+    renderConfigAttempts();
+    const command = loadConfigCommand(config, signal);
+    if (!configFileFor("toml") && !configFileFor("json")) {
+      $("#config-view").innerHTML = emptyState("no configs", "this attempt has no config files");
+      return await command;
+    }
+    if (!configFileFor(config.fmt)) config.fmt = configFileFor("toml") ? "toml" : "json";
+    config.file = configFileFor(config.fmt);
+    renderConfigFormat();
+    await Promise.all([loadConfig(), command]);
+  } catch (error) {
+    if (!signal.aborted) configError(error, "attempt");
+  } finally {
+    if (config.request?.signal === signal) config.request = null;
   }
 }
 
@@ -2582,77 +4159,43 @@ async function initConfig() {
 
 /* ------------------------------------------------------------------- logs */
 
-const ANSI_RE = /\x1b\[[0-9;]*m/g;
-const TEE_RE = /^\[[A-Za-z]+\d*\]:\s?/;
 const LEVEL_RANK = { DEBUG: 0, INFO: 1, SUCCESS: 1, WARNING: 2, ERROR: 3, CRITICAL: 3 };
-const TAIL_BYTES = 262144;
 
-function ansiToHtml(raw) {
+function ansiToHtml(raw, write) {
+  if (!write && !raw.includes("\x1b[")) return esc(raw);
   let out = "", bold = false, dim = false, fg = null, idx = 0, match;
   const re = /\x1b\[([0-9;]*)m/g;
   const flush = (text) => {
     if (!text) return;
-    const cls = [bold && "a-bold", dim && "a-dim", fg && `fg${fg}`].filter(Boolean).join(" ");
+    let cls = bold ? "a-bold" : "";
+    if (dim) cls += cls ? " a-dim" : "a-dim";
+    if (fg) cls += (cls ? " fg" : "fg") + fg;
+    if (write) return write(text, cls);
     out += cls ? `<span class="${cls}">${esc(text)}</span>` : esc(text);
   };
   while ((match = re.exec(raw))) {
     flush(raw.slice(idx, match.index));
     idx = re.lastIndex;
-    for (const code of (match[1] || "0").split(";").map(Number)) {
+    // Empty parameters reset the style. Parse in place so even a very
+    // long control sequence never allocates an array of parameters.
+    const params = match[1];
+    let code = 0;
+    for (let i = 0; i <= params.length; i++) {
+      if (i < params.length && params[i] !== ";") {
+        code = code * 10 + (params.charCodeAt(i) - 48);
+        continue;
+      }
       if (code === 0) { bold = dim = false; fg = null; }
       else if (code === 1) bold = true;
       else if (code === 2) dim = true;
       else if (code === 22) bold = dim = false;
       else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) fg = code;
       else if (code === 39) fg = null;
+      code = 0;
     }
   }
   flush(raw.slice(idx));
   return out;
-}
-
-function parseLines(text, file) {
-  const entries = [];
-  for (const rawLine of text.split("\n")) {
-    if (rawLine === "") continue;
-    const raw = rawLine.replace(TEE_RE, "");
-    const plain = raw.replace(ANSI_RE, "");
-    const timeMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?(\d\d):(\d\d):(\d\d)\b/);
-    const levelMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?\d\d:\d\d:\d\d\s+(DEBUG|INFO|SUCCESS|WARNING|ERROR|CRITICAL)\b/);
-    entries.push({
-      rawTime: timeMatch ? +timeMatch[1] * 3600 + +timeMatch[2] * 60 + +timeMatch[3] : null,
-      ownLevel: levelMatch ? levelMatch[1] : null,
-      router: plain.includes("vllm_router_rs"),
-      raw,
-      plain,
-      html: null,
-      component: file.component,
-      gseq: state.logs.gseq++,
-      t: 0,
-      level: null,
-    });
-  }
-  return entries;
-}
-
-function retime(buffer, from = 0) {
-  const s = from > 0 && buffer.tstate ? buffer.tstate : { lastSec: null, dayOffset: 0, lastLevel: null };
-  for (let i = from; i < buffer.lines.length; i++) {
-    const line = buffer.lines[i];
-    if (line.rawTime != null) {
-      if (s.lastSec != null && line.rawTime < s.lastSec - 12 * 3600) s.dayOffset++;
-      s.lastSec = line.rawTime;
-    }
-    line.t = s.dayOffset * 86400 + (line.rawTime ?? s.lastSec ?? 0);
-    if (line.ownLevel) s.lastLevel = line.ownLevel;
-    line.level = line.ownLevel ?? s.lastLevel; // continuation lines (tracebacks, noise) inherit
-  }
-  buffer.tstate = s;
-}
-
-async function fetchLogChunk(file, params) {
-  const qs = new URLSearchParams({ file: file.id, ...params });
-  return api(`/api/runs/${encodeURIComponent(state.run)}/log?${qs}`);
 }
 
 const BASE_LOG_PANES = [
@@ -2667,11 +4210,18 @@ const BASE_LOG_PANES = [
    (`env:<name>`), so a single env's log can be read on its own; "all envs" merges
    them all and is the default, the per-env panes are opted into */
 function logPanes() {
+  const logs = state.logs;
+  if (logs.groupedFiles === logs.files) return logs.panes;
+  const panes = BASE_LOG_PANES.map(p => ({ ...p, files: logs.files.filter(p.match) }));
   const envs = new Map();
-  for (const f of state.logs.files || [])
-    if (f.component.startsWith("env:") && !envs.has(f.component))
-      envs.set(f.component, { comp: f.component, title: f.label ?? f.component.slice(4), env: true, match: (g) => g.component === f.component });
-  return [...BASE_LOG_PANES, ...envs.values()];
+  for (const f of logs.files) {
+    if (!f.component.startsWith("env:")) continue;
+    if (!envs.has(f.component))
+      envs.set(f.component, { comp: f.component, title: f.label ?? f.component.slice(4), env: true, files: [] });
+    envs.get(f.component).files.push(f);
+  }
+  logs.groupedFiles = logs.files;
+  return logs.panes = panes.concat([...envs.values()]);
 }
 
 function paneEnabled(pane) {
@@ -2680,16 +4230,12 @@ function paneEnabled(pane) {
   return !pane.env; // per-env panes are opt-in
 }
 
-function paneFiles(pane) {
-  return state.logs.files.filter(pane.match);
-}
-
 function paneSelectedIds(pane) {
-  if (pane.merged) return paneFiles(pane).map((f) => f.id);
+  if (pane.merged) return pane.files.map((f) => f.id);
   const id = state.logs.paneFile[pane.comp];
   if (pane.comp === "infer" && id === "__router__") {
     // virtual selection: router lines live inside the single-node inference.log
-    const master = paneFiles(pane).find((f) => f.master);
+    const master = pane.files.find((f) => f.master);
     return master ? [master.id] : [];
   }
   return id ? [id] : [];
@@ -2702,11 +4248,11 @@ function allSelectedIds() {
 }
 
 function enabledPanes() {
-  return logPanes().filter((p) => paneFiles(p).length && paneEnabled(p));
+  return logPanes().filter((p) => p.files.length && paneEnabled(p));
 }
 
 function renderLogCompMenu() {
-  const available = logPanes().filter((p) => paneFiles(p).length);
+  const available = logPanes().filter((p) => p.files.length);
   const menu = $("#log-comp-menu");
   menu.innerHTML = available
     .map(
@@ -2740,11 +4286,12 @@ function renderLogPanes() {
   const panes = enabledPanes();
   // pick default files for every enabled component (used by both views)
   for (const pane of panes) {
-    const files = paneFiles(pane);
+    const files = pane.files;
     const isVirtual = pane.comp === "infer" && logs.paneFile[pane.comp] === "__router__";
     if (!pane.merged && !isVirtual && !files.some((f) => f.id === logs.paneFile[pane.comp]))
       logs.paneFile[pane.comp] = (files.find((f) => f.master) ?? files[0]).id;
   }
+  if (logs.maximized && !panes.some(p => p.comp === logs.maximized)) logs.maximized = null;
   if (!panes.length) {
     container.classList.remove("maxed");
     container.innerHTML = emptyState("no log files", "this run has no logs or every component is toggled off");
@@ -2756,7 +4303,7 @@ function renderLogPanes() {
     el.className = "log-pane merged";
     el.dataset.comp = "__merged__";
     el.innerHTML =
-      `<div class="log-pane-head"><span class="lp-title">${panes.map((p) => p.title).join(" \u00b7 ")}</span>` +
+      `<div class="log-pane-head"><span class="lp-title">${panes.map((p) => esc(p.title)).join(" \u00b7 ")}</span>` +
       `<span class="lp-count"></span><div class="spacer"></div></div>` +
       `<div class="log-pane-stream"></div>`;
     container.appendChild(el);
@@ -2764,12 +4311,12 @@ function renderLogPanes() {
   }
   container.classList.toggle("maxed", !!logs.maximized);
   for (const pane of panes) {
-    const files = paneFiles(pane);
+    const files = pane.files;
     const el = document.createElement("div");
     el.className = `log-pane${logs.maximized === pane.comp ? " maximized" : ""}`;
     el.dataset.comp = pane.comp;
     el.innerHTML =
-      `<div class="log-pane-head"><span class="lp-title">${pane.title}</span>` +
+      `<div class="log-pane-head"><span class="lp-title">${esc(pane.title)}</span>` +
       (pane.merged
         ? `<span class="lp-count muted">${files.length} file${files.length === 1 ? "" : "s"} merged</span>`
         : `<select class="lp-file">${files
@@ -2786,166 +4333,145 @@ function renderLogPanes() {
   }
 }
 
-/* filtered lines for one component, honoring its file selection and the
-   engine/router split of the single-node inference.log */
-function paneLines(pane, minRank, filter) {
-  const ids = paneSelectedIds(pane);
-  const selected = state.logs.paneFile[pane.comp];
-  const routerOnly = pane.comp === "infer" && selected === "__router__";
-  const engineOnly = pane.comp === "infer" && !routerOnly && /(^|\/)inference\.log$/.test(selected ?? "");
-  const lines = [];
-  for (const id of ids) {
-    const buffer = state.logs.buffers.get(id);
-    if (!buffer) continue;
-    for (const line of buffer.lines) {
-      if (engineOnly && line.router) continue;
-      if (routerOnly && !line.router) continue;
-      if (minRank && (LEVEL_RANK[line.level] ?? minRank) < minRank) continue;
-      if (filter && !filter.test(line.plain)) continue;
-      lines.push(line);
-    }
-  }
-  return lines;
-}
-
 function compName(component) {
   if (component.startsWith("env:")) return component.slice(4);
   return BASE_LOG_PANES.find((p) => p.comp === component)?.title ?? component;
 }
 
-function renderLogPane(el) {
-  const stream = el.querySelector(".log-pane-stream");
-  const minRank = LEVEL_RANK[state.logs.level] ?? 0;
-  const filter = makeFilter($("#log-search").value.trim());
-  let lines;
-  let multi;
-  if (el.dataset.comp === "__merged__") {
-    lines = enabledPanes().flatMap((pane) => paneLines(pane, minRank, filter));
-    multi = true;
-  } else {
-    const pane = logPanes().find((p) => p.comp === el.dataset.comp);
-    if (!pane) return;
-    lines = paneLines(pane, minRank, filter);
-    multi = paneSelectedIds(pane).length > 1;
+async function renderLogPane({ el, badge, panes }, logs, query, current, unpacked) {
+  const multi = badge || (panes.length && paneSelectedIds(panes[0]).length > 1);
+  const { shown, count } = selectLogRows(panes, multi, query, LEVEL_RANK[logs.level] ?? 0);
+  await paintLogRows(el.querySelector(".log-pane-stream"), shown, badge, current, unpacked);
+  if (current()) el.querySelector(".lp-count:not(.muted)").textContent = `${fmtCompact(count)} lines`;
+}
+
+async function renderLogGroup(changed, unpacked) {
+  const logs = state.logs;
+  if (logs.needsFull) { changed = null; logs.needsFull = false; }
+  if (logs.render) {
+    // The new render also owns any panes the previous one had yet to draw.
+    logs.render.abort();
+    changed = null;
   }
-  if (multi) lines.sort((a, b) => a.t - b.t || a.gseq - b.gseq);
-  const shown = lines.slice(-3000);
-  const badge = el.dataset.comp === "__merged__"; // merge view: minimal component prefix
-  // always follow: stick to the bottom unless the user scrolled up to read
-  const pinned = !stream.childElementCount || stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 40;
-  stream.innerHTML = shown
-    .map(
-      (line) =>
-        `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
-        `<span class="ltext">${(line.html ??= ansiToHtml(line.raw))}</span></div>`
-    )
-    .join("");
-  el.querySelector(".lp-count").textContent = `${fmtCompact(lines.length)} lines`;
-  if (pinned) stream.scrollTop = stream.scrollHeight;
+  const request = logs.render = new AbortController();
+  const { signal } = request;
+  const current = () => !signal.aborted && logs === state.logs;
+  const query = $("#log-search").value.trim();
+  const views = [];
+  for (const el of document.querySelectorAll("#log-panes .log-pane")) {
+    const comp = el.dataset.comp;
+    if (logs.view !== "merge" && logs.maximized && logs.maximized !== comp) continue;
+    const badge = comp === "__merged__";
+    const panes = badge ? enabledPanes() : logPanes().filter(p => p.comp === comp);
+    if (!changed || panes.some(p => paneSelectedIds(p).some(id => changed.has(id))))
+      views.push({ el, badge, panes });
+  }
+  try {
+    if (query) await searchLogBlocks(views.flatMap(v => v.panes), query, signal, unpacked ??= new Map());
+    if (current()) await Promise.all(views.map(view => renderLogPane(view, logs, query, current, unpacked)));
+  } catch (err) {
+    if (current()) console.warn("could not render logs", err);
+  } finally {
+    if (logs.render === request) logs.render = null;
+  }
 }
 
 function renderAllLogPanes() {
-  document.querySelectorAll("#log-panes .log-pane").forEach(renderLogPane);
-}
-
-async function pollLogs(render = true) {
-  const logs = state.logs;
-  const changed = new Set();
-  await Promise.all(
-    [...allSelectedIds()].map(async (id) => {
-      const file = logs.files.find((f) => f.id === id);
-      if (!file) return;
-      let buffer = logs.buffers.get(id);
-      if (!buffer) {
-        const chunk = await fetchLogChunk(file, { tail: TAIL_BYTES });
-        buffer = { file, lines: parseLines(chunk.text, file), headStart: chunk.start, end: chunk.end };
-        retime(buffer);
-        logs.buffers.set(id, buffer);
-        changed.add(id);
-      } else {
-        const chunk = await fetchLogChunk(file, { start: buffer.end });
-        if (chunk.end > buffer.end) {
-          const appended = parseLines(chunk.text, file);
-          buffer.lines.push(...appended);
-          buffer.end = chunk.end;
-          if (buffer.lines.length > 20000) {
-            buffer.lines.splice(0, buffer.lines.length - 20000);
-            buffer.headStart = Math.max(buffer.headStart, 1); // older data no longer contiguous
-          }
-          retime(buffer, buffer.lines.length - appended.length);
-          changed.add(id);
-        }
-      }
-    })
-  );
-  if (changed.size && render) renderChangedLogPanes(changed);
-}
-
-/* only re-render the panes whose files actually grew */
-function renderChangedLogPanes(ids) {
-  document.querySelectorAll("#log-panes .log-pane").forEach((el) => {
-    const pane = logPanes().find((p) => p.comp === el.dataset.comp);
-    const paneIds = el.dataset.comp === "__merged__" ? [...allSelectedIds()] : pane ? paneSelectedIds(pane) : [];
-    if (paneIds.some((id) => ids.has(id))) renderLogPane(el);
-  });
-}
-
-async function loadOlder() {
-  await Promise.all(
-    [...state.logs.buffers.values()].map(async (buffer) => {
-      if (buffer.headStart <= 0) return;
-      const start = Math.max(0, buffer.headStart - TAIL_BYTES);
-      const chunk = await fetchLogChunk(buffer.file, { start, end: buffer.headStart });
-      buffer.lines.unshift(...parseLines(chunk.text, buffer.file));
-      buffer.headStart = start;
-      retime(buffer);
-    })
-  );
-  renderAllLogPanes();
+  return renderLogGroup(null);
 }
 
 async function loadLogfiles() {
   const logs = state.logs;
-  const data = await api(`/api/runs/${encodeURIComponent(state.run)}/logfiles?attempt=${logs.attempt}`);
+  const {signal} = logs.request;
+  const path = "api/runs/" + encodeURIComponent(state.run) + "/logfiles?attempt=" + encodeURIComponent(logs.attempt);
+  const initial = !logs.components;
+  const url = initial ? path + "&initial=true&pack=" + (typeof DecompressionStream === "function") : path;
+  const page = initial && decodeLogPage(new Uint8Array(await readViewBody(url, signal, "arrayBuffer")));
+  const data = page ? page.listing : await readView(url, signal);
+  if (logs !== state.logs || signal.aborted) return;
+  if (page?.count) logs.initialPage = page;
   logs.attempts = data.attempts;
   if (logs.attempt === "latest") logs.latestAttempt = data.attempt;
   logs.files = data.files;
+  logs.byId = new Map(data.files.map(f => [f.id, f]));
+  logs.listed = true;
   renderLogPanes();
   dressLogPaneSelects();
 }
 
 async function initLogs() {
   state.logs.loaded = true;
-  await loadLogfiles();
   await pollLogs();
 }
 
 /* ----------------------------------------------------------------- traces */
 
-async function loadRollouts() {
-  const traces = state.traces;
-  const previousTarget = traces.steps.at(-1);
-  const wasFollowing = traces.step == null || traces.step === previousTarget?.step;
-  const data = await api(`/api/runs/${encodeURIComponent(state.run)}/rollouts`);
-  traces.steps = data.steps;
-  const target = data.steps.at(-1);
-  // Follow new work while the user is on the latest preferred step. Keep a
-  // manually selected historical step stable, especially while its modal is open.
-  if (target && wasFollowing && $("#trace-modal").hidden) traces.step = target.step;
-  clampStep();
-  renderStepControl();
+// The table and live list can outlive their tab. A stalled read must
+// not keep the next visit, or the dashboard's poll loop, waiting for it.
+async function readTracePage(traces, path, stream = false) {
+  const controller = new AbortController();
+  const pending = traces.reads ??= new Set();
+  pending.add(controller);
+  try {
+    if (stream) return await readViewBody(path, controller.signal, "json");
+    return await readView(path, controller.signal);
+  } catch (err) {
+    if (!controller.signal.aborted && err.status !== 404) traces.retryReads = true;
+    throw err;
+  } finally {
+    pending.delete(controller);
+  }
 }
 
-function stepInfo(step) {
-  return state.traces.steps.find((s) => s.step === step);
+function cancelTraceReads() {
+  const traces = state.traces;
+  if (!traces.reads?.size) return;
+  for (const controller of traces.reads) controller.abort();
+  traces.reads.clear();
+  traces.fetching = traces.liveInflight = traces.paging = false;
+  traces.histRequest = traces.preview = null;
+  traces.episodeRequest = (traces.episodeRequest ?? 0) + 1;
+  traces.retryReads = true;
+}
+
+async function loadRollouts() {
+  const traces = state.traces;
+  const request = traces.fetching;
+  const previousStep = traces.step;
+  const previousTarget = traces.steps.at(-1);
+  const wasFollowing = traces.step == null || traces.step === previousTarget?.step;
+  const version = traces.stepEtag ? "&etag=" + encodeURIComponent(traces.stepEtag) : "";
+  const path = `/api/runs/${encodeURIComponent(state.run)}/rollouts?compact=true${version}`;
+  const data = await readTracePage(traces, path, true);
+  if (traces !== state.traces || traces.fetching !== request) return;
+  if (!data.unchanged) {
+    let steps = data.steps; // Older servers return the ordinary list.
+    if (data.ranges) {
+      steps = [];
+      for (const [start, count, kinds] of data.ranges)
+        for (let i = 0; i < count; i++) steps.push({step: start + i, kinds});
+    }
+    traces.steps = steps;
+    traces.stepEtag = data.etag;
+  }
+  const target = traces.steps.at(-1);
+  setHeaderStep(target?.step ?? null);
+  // Follow new work while the user is on the latest preferred step. Keep a
+  // manually selected historical step stable, especially while its modal is open.
+  if (target && wasFollowing && traces.step === previousStep && $("#trace-modal").hidden) traces.step = target.step;
+  clampStep();
+  if (pendingHighlight && pendingHighlight.line === currentLine && pendingHighlight.step === previousStep)
+    pendingHighlight.step = traces.step;
+  renderStepControl();
+  if (!$("#trace-modal").hidden) renderModalStep();
 }
 
 /* a step is only meaningful once a cohort shipped at it; the latest stands in for
    one that has not */
 function clampStep() {
   const traces = state.traces;
-  const steps = traces.steps.map((s) => s.step);
-  if (traces.mode === "step" && !steps.includes(traces.step)) traces.step = steps.at(-1) ?? null;
+  const steps = traces.steps;
+  if (traces.mode === "step" && !steps.some(s => s.step === traces.step)) traces.step = steps.at(-1)?.step ?? null;
 }
 
 function renderStepControl() {
@@ -2967,14 +4493,14 @@ function renderStepControl() {
     );
   }
   if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
-  const signature = cells.join("");
+  const blocks = cells.join("");
+  const hasEval = steps[idx]?.kinds.includes("eval");
+  const signature = `${idx}|${traces.step}|${steps.length}|${steps.at(-1)?.step}|${hasEval}|${blocks}`;
   if (signature === traces.stepControlSignature) return;
   traces.stepControlSignature = signature;
-  $("#step-blocks").innerHTML = signature;
+  $("#step-blocks").innerHTML = blocks;
   $("#step-prev").disabled = idx <= 0;
   $("#step-next").disabled = idx < 0 || idx >= steps.length - 1;
-  const info = stepInfo(traces.step);
-  const hasEval = info?.kinds.includes("eval");
   $("#step-label").innerHTML =
     traces.step == null
       ? `<span class="muted">no steps yet</span>`
@@ -2994,6 +4520,7 @@ function selectStepByIndex(index) {
 // the table chrome stays in place; the message renders as a spanning row so
 // arriving traces cause no layout shift
 function showTraceEmpty(title, detail) {
+  state.traces.tableWindow = state.traces.tableHtml = null;
   $("#episode-table tbody").innerHTML = `<tr class="empty"><td colspan="11">${emptyState(title, detail)}</td></tr>`;
 }
 
@@ -3006,13 +4533,46 @@ function liveMatches(r) {
 }
 
 function liveRows() {
-  return (state.traces.live || []).filter(liveMatches);
+  const t = state.traces;
+  const { env } = state.filter;
+  const kind = activeKind(), outcome = activeOutcome();
+  const cache = t.matching;
+  if (cache && cache.source === t.live && cache.env === env && cache.kind === kind && cache.outcome === outcome)
+    return cache.rows;
+  const rows = outcome == null ? newestLiveRows(t.live || [], kind, env) : [];
+  t.matching = { source: t.live, env, kind, outcome, rows };
+  return rows;
+}
+
+// LiveTable emits ascending dispatch times. Walk backwards by timestamp
+// group so equal times keep the server's pending-first order.
+function newestLiveRows(source, kind, env) {
+  const rows = kind || env ? [] : new Array(source.length);
+  let count = 0;
+  for (let end = source.length; end > 0;) {
+    let i = end - 1;
+    const time = source[i].started ?? 0;
+    while (i > 0 && (source[i - 1].started ?? 0) === time) i--;
+    if (typeof time !== "number" || (i > 0 && (source[i - 1].started ?? 0) > time))
+      return source.filter(liveMatches).sort(newestFirst);
+    for (let j = i; j < end; j++) {
+      const row = source[j];
+      if ((!kind || row.kind === kind) && (!env || row.env === env)) rows[count++] = row;
+    }
+    end = i;
+  }
+  return rows;
+}
+
+function newestFirst(a, b) {
+  return (b.started ?? 0) - (a.started ?? 0);
 }
 
 function traceStatusText(total) {
   const live = liveRows().length;
   const parts = [];
   if (live && state.filter.status.live) parts.push(`${live} live`);
+  if (state.traces.livePartial && state.filter.status.live && state.traces.mode === "stream") parts.push("loading live traces…");
   if (state.filter.status.done) {
     const n = total ?? state.traces.total ?? 0;
     parts.push(`${fmtCompact(n)} completed episode${n === 1 ? "" : "s"}`);
@@ -3070,7 +4630,28 @@ function activeFilters() {
 /* what a loaded table answers to: the run and the exact query that produced it, so
    the query itself decides whether a load continues the table or replaces it */
 function traceKey() {
-  return `${state.run}|${state.traces.mode}|${traceQuery()}`;
+  return `${activeRun()}|${state.traces.mode}|${traceQuery()}`;
+}
+
+function addTraceIds(ids, episodes) {
+  for (const ep of episodes) for (const id of ep.trace_ids || []) ids.add(id);
+}
+
+function setTracePage(t, episodes, append = false) {
+  // Pinned pages extend the same snapshot. Touch only the arriving rows.
+  if (append) {
+    t.episodes.push(...episodes);
+    if (t.loadedTraces) addTraceIds(t.loadedTraces, episodes);
+    // A newly finished row may hide a duplicate in the live prefix.
+    const cache = t.tableRows;
+    if (cache?.episodes === t.episodes && !cache.live.some(r => t.loadedTraces.has(r.trace)))
+      cache.length += episodes.length;
+    else t.tableRows = null;
+  } else {
+    t.episodes = episodes;
+    t.loadedTraces = t.tableRows = null;
+  }
+  t.sidebar = null;
 }
 
 /* the table holds one page at a time and grows as the reader scrolls, so a run of
@@ -3079,55 +4660,103 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
   const traces = state.traces;
   syncFilterControls();
   if (traces.mode === "step" && traces.step == null) {
+    setTracePage(traces, []);
+    traces.total = 0;
+    traces.etag = traces.key = null;
     $("#trace-status").textContent = "";
     showTraceEmpty("no shipped batches yet");
     return;
   }
   const key = traceKey();
+  // A background first-page poll must not supersede a requested next page.
+  if (poll && traces.paging?.key === key) return;
+  const request = traces.episodeRequest = (traces.episodeRequest ?? 0) + 1;
+  const obsolete = () => state.traces !== traces || traceKey() !== key || request !== traces.episodeRequest;
   const fresh = !append || traces.key !== key;
+  if (fresh) traces.paging = false;
   const offset = fresh ? 0 : traces.episodes.length;
   if (!fresh && offset >= traces.total) return;
   // a later page is pinned to the stream length the first page saw, so a live run
   // growing at the head cannot shift what the offset addresses
   const qs = traceQuery(fresh ? { offset, limit: PAGE } : { offset, limit: PAGE, upto: traces.lines });
-  // etag = the stream size the client last saw: an unchanged run answers a poll
-  // with {unchanged} instead of a page
+  // The tag covers both the episode index and every producer.
   if (fresh && traces.key === key && traces.etag && !append) qs.set("etag", traces.etag);
-  let data;
+  if (!traces.key && !append) {
+    qs.set("preview", "true");
+    const linked = traces.linkProbe?.trace;
+    if (linked && linked.length <= 1024 && new URLSearchParams({ preview_trace: linked }).toString().length <= 1024)
+      qs.set("preview_trace", linked);
+  }
+  const url = `/api/runs/${encodeURIComponent(state.run)}/episodes?`;
+  let data, previewed = false;
   try {
-    data = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes?${qs}`);
-  } catch {
+    data = await readTracePage(traces, url + qs);
+    if (data.preview && !obsolete()) {
+      previewed = true;
+      setTracePage(traces, data.episodes);
+      $("#trace-status").textContent = "loading cohorts…";
+      renderEpisodeRows(true);
+      qs.delete("preview");
+      const path = `/api/runs/${encodeURIComponent(activeRun())}/episodes?${qs}`;
+      const ready = traces.preview = readTracePage(traces, path);
+      traces.followLink?.();
+      try {
+        data = await ready;
+      } finally {
+        if (traces.preview === ready) {
+          traces.preview = null;
+          if (state.traces === traces && currentEpisode?.pendingInfo && episodeController)
+            finishEpisodeInfo(currentEpisode, currentLine, episodeController.signal);
+        }
+      }
+    }
+  } catch (err) {
+    if (obsolete()) return;
+    if (err.status !== 404) {
+      console.warn("could not load episodes", err);
+      $("#trace-status").textContent = "could not load episodes";
+      return;
+    }
     // no finished stream yet: the live rollouts (if any) are the whole table
-    traces.episodes = [];
+    setTracePage(traces, []);
     traces.total = 0;
+    traces.etag = traces.key = traces.hist = null;
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh);
     syncTraceChart();
     return;
   }
-  if (data.unchanged) return;
+  if (obsolete() || data.unchanged) return;
   // A live run answers every poll with a new first page. Rebuilding from it would
   // drop the pages a reader has scrolled through and send them back to the top, so
   // while they are scrolled only the count moves. The etag is deliberately left
   // behind: the next poll after they return to the top refreshes for real.
-  if (poll && !append && traces.key === key && $("#episode-table-wrap").scrollTop > 0) {
+  if (poll && !append && traces.key === key && (
+    $("#episode-table-wrap").scrollTop > 0 ||
+    (!currentLive && !$("#trace-modal").hidden && $("#tm-list").scrollTop > 0)
+  )) {
     $("#trace-status").textContent = traceStatusText(data.total);
     return;
   }
-  traces.etag = data.etag;
   traces.key = key;
   traces.total = data.total;
   traces.runKinds = data.kinds;
   traces.envs = data.envs;
-  if (fresh) traces.lines = data.lines;
-  traces.episodes = fresh ? data.episodes : traces.episodes.concat(data.episodes);
+  if (fresh) {
+    // Pinned later pages may already carry the next stream version.
+    // Only the head can acknowledge that it displayed those new rows.
+    traces.etag = data.etag;
+    traces.lines = data.lines;
+  }
+  setTracePage(traces, data.episodes, !fresh);
+  traces.followLink?.(data.linked);
   syncFilterControls();
   if (!data.total) {
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh); // live rollouts, or the empty state
     return;
   }
-  renderEpisodeRows(fresh);
+  renderEpisodeRows(fresh && !previewed);
   if (!$("#trace-modal").hidden) renderRolloutWindow();
   // the count is the run's, not the page's: a later page reports the pinned snapshot
   if (fresh) $("#trace-status").textContent = traceStatusText(data.total);
@@ -3137,15 +4766,16 @@ function episodeCount(n) {
   return `${fmtCompact(n)} episode${n === 1 ? "" : "s"}`;
 }
 
-async function loadMoreEpisodes() {
+function loadMoreEpisodes() {
   const traces = state.traces;
-  if (traces.paging || traces.episodes.length >= traces.total) return;
-  traces.paging = true;
-  try {
-    await loadEpisodes({ append: true });
-  } finally {
-    traces.paging = false;
-  }
+  if (traces.episodes.length >= traces.total) return;
+  const key = traceKey();
+  if (traces.key !== key) return;
+  if (traces.paging?.key === key) return traces.paging.promise;
+  const paging = traces.paging = { key };
+  return paging.promise = loadEpisodes({ append: true }).finally(() => {
+    if (traces.paging === paging) traces.paging = false;
+  });
 }
 
 /* episodes finished per time bin: the stream's shape, and the thing you click to
@@ -3158,12 +4788,14 @@ async function loadHistogram() {
   qs.delete("end");
   qs.delete("sort");
   qs.delete("order");
+  traces.histRequest = qs;
   let data;
   try {
-    data = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/histogram?${qs}`);
+    data = await readTracePage(traces, `/api/runs/${encodeURIComponent(state.run)}/episodes/histogram?${qs}`);
   } catch {
     return;
   }
+  if (state.traces !== traces || traces.mode !== "stream" || traces.histRequest !== qs) return;
   traces.hist = data;
   renderHistogram();
 }
@@ -3262,9 +4894,13 @@ function histTipHtml(start, count, bin) {
   );
 }
 
-const fmtClock = (t, seconds = true) =>
-  new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }) });
-const fmtDay = (t) => new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+// Constructing a formatter per cell dominates scrolling a table of live rows.
+const clockHM = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+const clockHMS = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const dayShort = new Intl.DateTimeFormat([], { month: "short", day: "numeric" });
+const fmtTime = (format, t) => Math.abs(t * 1000) <= 8.64e15 ? format.format(t * 1000) : "Invalid Date";
+const fmtClock = (t, seconds = true) => fmtTime(seconds ? clockHMS : clockHM, t);
+const fmtDay = (t) => fmtTime(dayShort, t);
 
 function fmtBin(seconds) {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -3283,14 +4919,13 @@ function fmtStamp(epoch) {
 function fmtSpan(dispatched, arrived, elapsed) {
   if (!dispatched && !arrived) return "";
   const took = elapsed != null ? ` <span class="muted">(${fmtDuration(elapsed)})</span>` : "";
-  const time = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
-  const stamp = (epoch) => `<span class="day">${fmtDay(epoch)}</span>${new Date(epoch * 1000).toLocaleTimeString([], time)}`;
+  const stamp = (epoch) => `<span class="day">${fmtDay(epoch)}</span>${fmtClock(epoch)}`;
   const from = dispatched ? new Date(dispatched * 1000) : null;
   const to = arrived ? new Date(arrived * 1000) : null;
   const left = from ? stamp(dispatched) : "–";
   if (!to) return `${left} → –${took}`;
   const sameDay = from && from.toDateString() === to.toDateString();
-  return `${left} → ${sameDay ? to.toLocaleTimeString([], time) : stamp(arrived)}${took}`;
+  return `${left} → ${sameDay ? fmtClock(arrived) : stamp(arrived)}${took}`;
 }
 
 function episodeRowHtml(ep) {
@@ -3299,8 +4934,8 @@ function episodeRowHtml(ep) {
   const failed = !ep.ok;
   const phase = failed ? "error" : "done";
   const dispatched = ep.dispatch ?? (ep.arrival != null && ep.duration != null ? ep.arrival - ep.duration : null);
-  return `<tr data-line="${ep.line}" class="${episodeRowClass(ep)}" title="${esc(episodeRowTitle(ep))}">
-        <td class="muted">${ep.line}</td>
+  return `<tr data-line="${esc(ep.line)}" class="${episodeRowClass(ep)}" title="${esc(episodeRowTitle(ep))}">
+        <td class="muted">${esc(ep.line)}</td>
         <td><span class="badge stage stage-${phase}">${phase}</span></td>
         <td class="muted nowrap">${fmtSpan(dispatched, ep.arrival, ep.duration)}</td>
         <td class="muted">${esc(ep.kind ?? "")}</td>
@@ -3311,8 +4946,8 @@ function episodeRowHtml(ep) {
             ? `<span class="muted">in</span> ${fmtCompact(ep.input_tokens ?? 0)} <span class="muted">· out</span> ${fmtCompact(ep.output_tokens ?? 0)}`
             : ""
         }</td>
-        <td>${ep.turns ?? ""}</td>
-        <td>${ep.branches ?? ""}</td>
+        <td>${esc(ep.turns ?? "")}</td>
+        <td>${esc(ep.branches ?? "")}</td>
         <td class="muted">${esc(ep.stop_condition ?? "")}</td>
         <td class="${rewardClass(ep.reward)}">${fmtReward(ep.reward)}</td>
       </tr>`;
@@ -3329,8 +4964,8 @@ function liveRowHtml(r) {
         <td>${esc(r.env ?? "?")}</td>
         <td class="muted" title="${esc(r.group ?? "")}">${r.group ? esc(r.group.slice(0, 8)) : ""}</td>
         <td>${r.turns ? `<span class="muted">in</span> ${fmtCompact(r.input_tokens ?? 0)} <span class="muted">· out</span> ${fmtCompact(r.output_tokens ?? 0)}` : ""}</td>
-        <td>${r.turns ?? ""}</td>
-        <td>${r.branches ?? ""}</td>
+        <td>${esc(r.turns ?? "")}</td>
+        <td>${esc(r.branches ?? "")}</td>
         <td class="muted">${esc(r.stop_condition ?? "")}</td>
         <td></td>
       </tr>`;
@@ -3338,23 +4973,91 @@ function liveRowHtml(r) {
 
 /* the table's rows: live rollouts first (stream mode, newest dispatch on top),
    then the finished episodes, as the status filter allows */
+const NO_ROWS = [];
 function traceRows() {
   const t = state.traces;
-  const streaming = state.filter.status.live && t.mode === "stream";
-  // an episode already in the table hides its live row (the done event may trail it)
-  const loaded = new Set((t.episodes || []).flatMap((ep) => ep.trace_ids || []));
-  const live = streaming ? [...liveRows(), ...landingRows().filter(liveMatches)].filter((r) => !loaded.has(r.trace)).sort((a, b) => (b.started ?? 0) - (a.started ?? 0)) : [];
-  const episodes = state.filter.status.done ? t.episodes || [] : [];
-  return [...live.map((r) => ({ live: r })), ...episodes.map((ep) => ({ ep }))];
+  const episodes = state.filter.status.done ? t.episodes || NO_ROWS : NO_ROWS;
+  const live = state.filter.status.live && t.mode === "stream" ? liveRows() : NO_ROWS;
+  if (live === NO_ROWS || (!live.length && !t.landing.size)) return { live, episodes, length: episodes.length };
+
+  // Build the lookup on demand and extend it on append. The filtered live array keeps its
+  // identity across turns that do not change membership or dispatch order.
+  if (!t.loadedTraces) {
+    t.loadedTraces = new Set();
+    addTraceIds(t.loadedTraces, t.episodes || []);
+  }
+  const loaded = t.loadedTraces;
+  if (t.landing.size) pruneLandings(loaded);
+  const cached = t.tableRows;
+  if (cached && cached.source === live && cached.loaded === loaded && cached.episodes === episodes)
+    return cached;
+  const rows = loaded.size || t.landing.size ? live.filter(r => !loaded.has(r.trace)) : live;
+  if (t.landing.size) {
+    for (const row of t.landing.values()) if (liveMatches(row)) rows.push(row);
+    rows.sort(newestFirst);
+  }
+  const result = { source: live, loaded, live: rows, episodes, length: rows.length + episodes.length };
+  t.tableRows = result;
+  return result;
 }
 
-function traceRowHtml(row) {
-  return row.live ? liveRowHtml(row.live) : episodeRowHtml(row.ep);
+function traceRowHtml(rows, i) {
+  return i < rows.live.length ? liveRowHtml(rows.live[i]) : episodeRowHtml(rows.episodes[i - rows.live.length]);
 }
 
 /* windowed table: only rows in (and around) the viewport exist in the DOM, spacer
    rows stand in for the rest, and the page itself grows as the reader scrolls */
 let episodeRowH = 0;
+
+// On most live polls the same rows are still visible. Replace only a
+// changed turn. The clock labels can advance without replacing their rows.
+function refreshTraceWindow(tbody, rows, start, end) {
+  const view = state.traces.tableWindow;
+  // Existing rows on pinned pages are immutable. Live tables track which rows
+  // changed since their last paint. Reuse just their shared interval.
+  if (!view || (rows.live.length ? view !== rows.window : view.finished !== rows.episodes) ||
+      view.length > rows.length || start >= view.end || end <= view.start) return false;
+  if (view.start !== start || view.end !== end || view.length !== rows.length) {
+    if (view.start) tbody.firstElementChild.remove();
+    if (view.end < view.length) tbody.lastElementChild.remove();
+    for (let i = view.start; i < start; i++) tbody.firstElementChild.remove();
+    for (let i = end; i < view.end; i++) tbody.lastElementChild.remove();
+    const before = traceSpacer(start) + traceRange(rows, start, view.start);
+    const after = traceRange(rows, view.end, end) + traceSpacer(rows.length - end);
+    if (before) tbody.insertAdjacentHTML("afterbegin", before);
+    if (after) tbody.insertAdjacentHTML("beforeend", after);
+    view.start = start;
+    view.end = end;
+    view.length = rows.length;
+    state.traces.tableHtml = null;
+  }
+  if (!rows.live.length) return true;
+  state.traces.tableHtml = null;
+  const stop = Math.min(end, rows.live.length);
+  for (let i = start, j = start ? 1 : 0; i < stop; i++, j++) {
+    const row = rows.live[i], tr = tbody.rows[j];
+    if (!tr) return false;
+    if (view.changed?.has(row)) tr.outerHTML = liveRowHtml(row);
+    else if (row.started && row.elapsed != null) {
+      const text = tr.cells[2]?.querySelector(".muted")?.firstChild;
+      if (!text) return false;
+      const elapsed = `(${fmtDuration(liveElapsed(row))})`;
+      if (text.data !== elapsed) text.data = elapsed;
+    }
+  }
+  view.changed = null;
+  return true;
+}
+
+function traceSpacer(count) {
+  return count ? `<tr class="vpad"><td colspan="11" style="height:${count * episodeRowH}px"></td></tr>` : "";
+}
+
+function traceRange(rows, start, end) {
+  let html = "";
+  for (let i = start; i < end; i++) html += traceRowHtml(rows, i);
+  return html;
+}
 
 function renderEpisodeRows(reset = false) {
   const wrap = $("#episode-table-wrap");
@@ -3371,13 +5074,20 @@ function renderEpisodeRows(reset = false) {
     return;
   }
   if (!episodeRowH) {
-    tbody.innerHTML = traceRowHtml(rows[0]);
+    tbody.innerHTML = traceRowHtml(rows, 0);
     episodeRowH = tbody.firstElementChild?.offsetHeight || 28;
   }
-  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 20);
+  const start = Math.min(rows.length - 1, Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 20));
   const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 40);
-  const pad = (h) => (h > 0 ? `<tr class="vpad"><td colspan="11" style="height:${h}px"></td></tr>` : "");
-  tbody.innerHTML = pad(start * episodeRowH) + rows.slice(start, end).map(traceRowHtml).join("") + pad((rows.length - end) * episodeRowH);
+  if (!reset && refreshTraceWindow(tbody, rows, start, end)) return;
+  state.traces.tableWindow = rows.window = {
+    start, end, length: rows.length, finished: rows.live.length ? null : rows.episodes,
+  };
+  const html = traceSpacer(start) + traceRange(rows, start, end) + traceSpacer(rows.length - end);
+  if (reset || html !== state.traces.tableHtml) {
+    tbody.innerHTML = html;
+    state.traces.tableHtml = html;
+  }
 }
 
 async function initTraces() {
@@ -3390,39 +5100,130 @@ async function initTraces() {
 /* the env worker pools stream every live rollout turn by turn; the run's file
    monitor keeps one file of deltas per live trace and drops it when the episode
    lands in the stream, so this table is exactly what is running right now */
-let liveInflight = false;
+function refreshEvalLive() {
+  return loadLive({ render: state.tab === "traces" });
+}
+
+// The filtered table and sidebar both reference the live row objects.
+// A turn can update them in place only if every row keeps its identity,
+// filter membership and dispatch order. Eval compares before/after snapshots.
+function patchLiveRows(traces, data) {
+  if (data.order || state.tab !== "traces" || !traces.liveCursor) return false;
+  const slots = traces.liveSlots;
+  for (let i = 0; i < data.slots.length; i++) {
+    const old = slots.get(data.slots[i]), row = data.rows[i];
+    if (!old || !row || Object.hasOwn(row, "__proto__") || old.trace !== row.trace || old.kind !== row.kind ||
+        old.env !== row.env || old.started !== row.started) return false;
+  }
+  for (let i = 0; i < data.slots.length; i++) {
+    const old = slots.get(data.slots[i]), row = data.rows[i];
+    for (const key in old) if (!Object.hasOwn(row, key)) delete old[key];
+    Object.assign(old, row);
+    if (traces.tableWindow) (traces.tableWindow.changed ??= new WeakSet()).add(old);
+  }
+  return true;
+}
+
 async function loadLive({ render = true } = {}) {
   const traces = state.traces;
-  if (liveInflight) return false; // one poll at a time: answers never land out of order
-  liveInflight = true;
+  if (traces.liveInflight) return false;
+  const request = traces.liveInflight = {};
+  // A paused overview must resume a failed or interrupted initial scan.
+  if (state.meta?.type === "eval") state.metrics.evalLiveRetry = true;
   let data;
   try {
-    const qs = traces.liveEtag ? `?etag=${encodeURIComponent(traces.liveEtag)}` : "";
-    data = await api(`/api/runs/${encodeURIComponent(state.run)}/live${qs}`);
+    const qs = "?progressive=true&cursor=" + encodeURIComponent(traces.liveCursor) + (traces.liveEtag ? `&etag=${encodeURIComponent(traces.liveEtag)}` : "");
+    data = await readTracePage(traces, `/api/runs/${encodeURIComponent(state.run)}/live${qs}`);
+    if (traces.liveInflight !== request) return false;
   } catch {
     return false; // a failed poll keeps the rows it had; the next one refreshes them
   } finally {
-    liveInflight = false;
+    if (traces.liveInflight === request) traces.liveInflight = false;
   }
   if (state.traces !== traces) return false;
+  traces.livePartial = !!data.partial;
+  if (state.meta?.type === "eval") state.metrics.evalLiveRetry = traces.livePartial;
+  if (data.partial) {
+    // Complete the initial scan without blocking access to finished episodes.
+    setTimeout(() => {
+      if (state.traces !== traces || !traces.livePartial) return;
+      if (state.tab === "traces" && traces.mode === "stream" && state.filter.status.live) loadLive();
+      else if (state.tab === "overview" && state.meta?.type === "eval") refreshEvalLive();
+    }, 30);
+  }
+  // Eval Overview polls live rows without ever drawing the trace table.
+  // Age out finished rows there too, including during an idle interval.
+  if (data.unchanged && traces.landing.size) pruneLandings();
   if (!data.unchanged) {
     // a live row that vanished has finished: it stays in place as "landing" until its
     // episode is in the table, and the table is refreshed now rather than at the next poll
-    const rows = data.rows || [];
-    const still = new Set(rows.map((r) => r.trace));
+    let rows = data.rows || [];
+    let stable = false, sameProgress = false;
+    if (data.cursor && patchLiveRows(traces, data)) {
+      stable = true;
+      rows = traces.live;
+      traces.liveCursor = data.cursor;
+    } else if (data.cursor) {
+      // Slots are stable while visible. A fresh snapshot, an addition or a
+      // removal also carries the complete display order. A normal turn only
+      // replaces a few rows and keeps the insertion order of the Map.
+      let slots = traces.liveSlots;
+      // On first load the payload already follows the full display order.
+      const initial = !slots.size && data.order?.length === data.slots.length &&
+        data.order.every((slot, i) => slot === data.slots[i]);
+      // The server sends order on additions and removals. A changed slot
+      // may still replace its trace, so verify those identities as well.
+      stable = !data.order;
+      sameProgress = stable && state.tab === "overview" && state.meta?.type === "eval";
+      for (let i = 0; i < data.slots.length; i++) {
+        const slot = data.slots[i], row = rows[i];
+        if (stable) {
+          const before = slots.get(slot);
+          stable = !!before && !!row && before.trace === row.trace;
+          sameProgress &&= stable && before.env === row.env && before.stage === row.stage && before.task === row.task;
+        }
+        slots.set(slot, row);
+      }
+      if (!initial || slots.size !== rows.length) {
+        if (data.order) {
+          const ordered = new Map();
+          for (const slot of data.order) ordered.set(slot, slots.get(slot));
+          slots = ordered;
+        }
+        rows = Array.from(slots.values());
+      }
+      if (rows.includes(undefined)) {
+        traces.liveEtag = null;
+        traces.liveCursor = "";
+        traces.liveSlots.clear();
+        return false;
+      }
+      traces.liveCursor = data.cursor;
+      traces.liveSlots = slots;
+    }
+    const still = !stable && (traces.live.length || traces.landing.size) ? new Set(rows.map(r => r.trace)) : null;
+    if (traces.landing.size) pruneLandings(still);
     let landed = false;
-    for (const r of traces.live || []) {
-      if (r.trace && !still.has(r.trace)) {
-        traces.landing.set(r.trace, { ...r, stage: "done", landedAt: Date.now() });
-        landed = true;
+    if (still) {
+      for (const r of traces.live || []) {
+        if (r.trace && !still.has(r.trace)) {
+          traces.landing.set(r.trace, { ...r, stage: "done", landedAt: Date.now() });
+          landed = true;
+        }
       }
     }
+    const previous = traces.live;
     traces.live = rows;
-    traces.liveEtag = data.etag;
+    traces.followLink?.();
+    if (rows !== previous) traces.matching = traces.tableRows = traces.sidebar = null;
+    traces.liveEtag = data.etag ?? null;
     traces.liveAt = Date.now();
+    traces.liveTime = data.time;
+    // A request begun on Traces may finish after the switch to Overview.
+    if (!sameProgress && state.tab === "overview" && state.meta?.type === "eval" && state.metrics.loaded) updateEvalLive(previous);
     if (landed && render && !traces.fetching) loadEpisodes({ poll: true });
   }
-  if (render) renderLiveRows(); // an unchanged set still ticks its elapsed times
+  if (render && state.tab === "traces" && traces.mode === "stream") renderLiveRows();
   return !data.unchanged;
 }
 
@@ -3430,74 +5231,152 @@ const LANDING_MS = 15000;
 
 /* live rows whose episode has not reached the table yet; a row whose episode is
    loaded, or that waited too long, is dropped */
-function landingRows() {
-  const t = state.traces;
-  const loaded = new Set((t.episodes || []).flatMap((ep) => ep.trace_ids || []));
+function pruneLandings(visible) {
+  const rows = state.traces.landing;
   const now = Date.now();
-  for (const [trace, row] of t.landing) if (loaded.has(trace) || now - row.landedAt > LANDING_MS) t.landing.delete(trace);
-  return [...t.landing.values()];
+  for (const [trace, row] of rows) {
+    if (visible?.has(trace) || now - row.landedAt > LANDING_MS) {
+      rows.delete(trace);
+      state.traces.tableRows = null;
+    }
+  }
 }
 
-/* the server stamps elapsed at the last full answer; the row keeps counting from there */
+/* A reused row shares the same server clock as newly received rows. */
 function liveElapsed(r) {
-  return r.elapsed == null ? null : r.elapsed + (Date.now() - state.traces.liveAt) / 1000;
+  if (r.elapsed == null) return null;
+  const t = state.traces;
+  const elapsed = t.liveTime && r.started ? t.liveTime - r.started : r.elapsed;
+  return elapsed + (Date.now() - t.liveAt) / 1000;
 }
 
 function renderLiveRows() {
   renderEpisodeRows();
-  $("#trace-status").textContent = traceStatusText();
-  if (!$("#trace-modal").hidden) renderRolloutList(); // the sidebar lists the live rollouts too
-  // a live trace open in the viewer follows its stream, and once its episode is in
-  // the table the viewer moves over to the finished record
-  if (currentLive && !$("#trace-modal").hidden) {
-    if ((state.traces.live || []).some((r) => r.trace === currentLive)) openLiveTrace(currentLive, { refresh: true });
-    else {
-      const landed = (state.traces.episodes || []).find((ep) => (ep.trace_ids || []).includes(currentLive));
-      if (landed) openEpisode(landed.line, { traceId: currentLive });
-      else $("#tm-live-label").textContent = "finished · now in the stream";
-    }
+  const status = $("#trace-status"), text = traceStatusText();
+  if (status.textContent !== text) status.textContent = text;
+  if ($("#trace-modal").hidden) return;
+  const listed = renderRolloutList();
+  if (currentLive) {
+    if (listed || state.traces.livePartial || state.traces.live.some((r) => r.trace === currentLive))
+      openLiveTrace(currentLive, { refresh: true });
+    else finishLiveTrace(currentLive);
   }
+}
+
+function findCompletedTrace(run, trace, signal) {
+  const query = new URLSearchParams({ trace, limit: 1 });
+  return readView(`/api/runs/${encodeURIComponent(run)}/episodes?${query}`, signal);
+}
+
+// A burst of completions, filter, or pinned table can leave the finished
+// trace outside the loaded page. Its old live messages are already gone.
+let landingRequest = null;
+async function finishLiveTrace(traceId) {
+  const landed = state.traces.episodes.find(ep => ep.trace_ids?.includes(traceId));
+  if (landed) return openEpisode(landed.line, { traceId });
+  $("#tm-live-label").textContent = "finished · now in the stream";
+  if (landingRequest && performance.now() < landingRequest.retryAt) return;
+  const misses = landingRequest?.misses ?? 0;
+  const lookup = landingRequest = { retryAt: Infinity, misses };
+  const signal = episodeController.signal;
+  let data;
+  try {
+    data = await findCompletedTrace(state.run, traceId, signal);
+    if (!data.episodes.length) lookup.misses++;
+  } catch (error) {
+    if (error.status === 404) lookup.misses++; // the first episode may still be publishing
+    else if (!signal.aborted) console.warn("could not find finished trace", error);
+  } finally {
+    // The writer may publish the index just after removing the live file.
+    // Try the next two live polls before backing off on a discarded trace.
+    const soon = misses < 2 && lookup.misses > misses;
+    lookup.retryAt = performance.now() + (soon ? LIVE_POLL_MS / 2 : POLL_MS);
+  }
+  if (landingRequest === lookup && currentLive === traceId && data?.episodes.length)
+    return openEpisode(data.episodes[0].line, { traceId });
 }
 
 let currentLive = null;
 let currentLiveEtag = null;
 
-async function openLiveTrace(traceId, { refresh = false } = {}) {
+function extendLiveTrace(episode, update) {
+  // The server checked every link against the node count at that point
+  // in the stream. A retry or a replacement is always a fresh snapshot.
+  let trace = episode.traces[0];
+  for (const change of update.changes) {
+    for (const [index, parents] of Object.entries(change.links ?? {})) {
+      const target = trace.nodes.at(Number(index));
+      for (const parent of parents) target.semantic_parents.push(parent);
+    }
+    for (const node of change.nodes || []) {
+      node.semantic_parents ??= [];
+      trace.nodes.push(node);
+    }
+    for (const field of ["calls", "request_rewrites", "response_rewrites"])
+      for (const item of change[field] || []) trace[field].push(item);
+    if (change.set) trace = { ...trace, ...change.set };
+    if ("pending" in change) trace.pending = change.pending;
+  }
+  if (update.bodyTag) {
+    // As an open trace grows, release messages outside its small inline
+    // tail. Visible bodies stay available in the active page cache.
+    for (let i = episode.deferUntil || 0; i < update.deferUntil; i++) {
+      const node = trace.nodes[i];
+      if (!node.message || node.deferred) continue;
+      if (messagePages) messagePages.bodies.set(i, node.message);
+      const { role, content, tool_call_id, tool_calls } = node.message;
+      if (content?.length > 49152) node.messageBytes = content.length;
+      node.message = { role, tool_call_id, tool_calls: Array.isArray(tool_calls) ? tool_calls.map(call => ({ id: call?.id })) : undefined };
+      node.deferred = true;
+    }
+    episode.bodyTag = update.bodyTag;
+    episode.deferUntil = update.deferUntil;
+  }
+  return { ...episode, etag: update.etag, live: { ...episode.live, stage: update.stage }, traces: [trace] };
+}
+
+async function openLiveTrace(traceId, { refresh = false, resync = false } = {}) {
+  if (refresh && (currentLive !== traceId || (!resync && liveRequest === traceId))) return;
   if (!refresh) {
     currentLiveEtag = null;
     traceView = "transcript"; // the timeline and token views read the finished stream
-    stopReplay();
-    episodeEnrichmentVersion++;
+    releaseEpisodeView();
+    episodeController = new AbortController();
     $("#trace-modal").hidden = false;
     $("#drawer-backdrop").hidden = false;
-    currentLine = null;
-    currentEpisode = null;
     currentTraceIdx = 0;
     currentBranchIdx = 0;
     currentEvidenceView = null;
-    currentTimeline = null;
-    pendingTimelineNode = null;
-    pendingTimelineCall = null;
-    semanticSelection = null;
-    semanticExpandedRuns.clear();
-    clearSemanticTranscriptOrigin();
-    $("#sg-inspector").hidden = true;
     resetTranscript(`<div class="chart-empty">loading live trace…</div>`);
-    $("#tm-timeline").innerHTML = "";
-    $("#tm-meta").innerHTML = "";
   }
   currentLive = traceId;
   if (!refresh) updateHash();
   const requestVersion = ++episodeOpenVersion;
+  liveRequest = traceId;
   let episode;
   try {
-    const qs = refresh && currentLiveEtag ? `?etag=${encodeURIComponent(currentLiveEtag)}` : "";
-    episode = await api(`/api/runs/${encodeURIComponent(state.run)}/live/${encodeURIComponent(traceId)}${qs}`);
-  } catch {
-    if (currentLive === traceId) $("#tm-live-label").textContent = "finished · now in the stream";
+    const qs = "?compact=true&updates=true&paged=true" + (refresh && !resync && currentLiveEtag ? `&etag=${encodeURIComponent(currentLiveEtag)}` : "");
+    episode = await readViewBody(`/api/runs/${encodeURIComponent(state.run)}/live/${encodeURIComponent(traceId)}${qs}`, episodeController.signal, "json");
+  } catch (error) {
+    if (currentLive === traceId && requestVersion === episodeOpenVersion) {
+      if (!currentEpisode) resetTranscript(emptyState("live trace unavailable", "this trace may have finished"));
+      if (error.status === 404) await finishLiveTrace(traceId);
+      else $("#tm-live-label").textContent = "live trace unavailable";
+    }
     return;
+  } finally {
+    if (requestVersion === episodeOpenVersion) liveRequest = null;
   }
-  if (currentLive !== traceId || requestVersion !== episodeOpenVersion || episode.unchanged) return;
+  if (currentLive !== traceId || requestVersion !== episodeOpenVersion) return;
+  landingRequest = null;
+  if (episode.unchanged) return;
+  if (episode.changes) episode = extendLiveTrace(currentEpisode, episode);
+  if (resync && messagePages && episode.bodyTag) {
+    // Keep the measured page sizes and the reader's position while the
+    // server recreates an expired offset index.
+    messagePages.tag = episode.bodyTag;
+    messagePages.bodies.clear();
+  }
   currentLiveEtag = episode.etag;
   currentEpisode = episode;
   const live = episode.live || {};
@@ -3514,20 +5393,28 @@ async function openLiveTrace(traceId, { refresh = false } = {}) {
   messages.scrollTop = pinned ? messages.scrollHeight : scrollTop;
 }
 
-async function refreshTraces() {
+async function refreshTraces(force = false) {
   const traces = state.traces;
-  if (traces.fetching) return;
-  traces.fetching = true;
+  if (traces.fetching && !force) return;
+  if (force && traces.fetching) cancelTraceReads();
+  const request = traces.fetching = {};
+  traces.retryReads = false;
   try {
-    await loadLive();
-    if (state.traces !== traces) return;
-    await loadRollouts();
-    if (state.traces !== traces) return;
-    await loadEpisodes({ poll: true });
-    if (state.traces !== traces) return;
-    await loadHistogram();
+    if (traces.mode === "stream" && state.filter.status.live) loadLive();
+    const rollouts = loadRollouts();
+    if (traces.mode === "step" && traces.step != null) {
+      // A known cohort can load in parallel with the step bar. On a
+      // rewrite, clampStep may redirect to a different cohort.
+      const asked = traces.step;
+      await Promise.all([rollouts, loadEpisodes({ poll: !force })]);
+      if (asked === traces.step) return;
+    } else if (traces.mode === "step") await rollouts;
+    if (state.traces !== traces || traces.fetching !== request) return;
+    await Promise.all([rollouts, loadEpisodes({ poll: !force }), loadHistogram()]);
+  } catch (err) {
+    if (traces.fetching === request) console.warn("trace refresh failed", err);
   } finally {
-    traces.fetching = false;
+    if (traces.fetching === request) traces.fetching = false;
   }
 }
 
@@ -3540,7 +5427,11 @@ let currentBranchIdx = 0;
 let currentEvidenceView = null;
 let episodeOpenVersion = 0;
 let episodeEnrichmentVersion = 0;
+let episodeController = null;
+let timelineRequest = null;
+let timelineError = null;
 let currentTimeline = null;
+let timelineScroll = null;
 let preferredTraceView = ["timeline", "semantic"].includes(prefs.traceView) ? prefs.traceView : "transcript";
 let traceView = preferredTraceView;
 let pendingTimelineNode = null;
@@ -3554,6 +5445,58 @@ function clearSemanticTranscriptOrigin() {
   semanticTranscriptOrigin = null;
 }
 let replay = null;
+let liveRequest = null;
+
+function releaseEpisodeView() {
+  state.traces.linkProbe?.abort();
+  episodeOpenVersion++;
+  episodeEnrichmentVersion++;
+  episodeController?.abort();
+  episodeController = null;
+  timelineRequest = null;
+  timelineError = null;
+  currentEpisode?._tokensPending?.controller.abort();
+  clearTimeout(currentEpisode?._coverageTimer);
+  releaseTimelineWindow();
+  timelineScroll = null;
+  branchBar = null;
+  $("#tm-branch-tabs").replaceChildren();
+  $("#tm-trace-tabs").replaceChildren();
+  releaseTokenView();
+  stopReplay();
+  replay = null;
+  liveRequest = null;
+  landingRequest = null;
+  entriesObserver?.disconnect();
+  entriesObserver = null;
+  releaseMessagePages();
+  semanticNodeDetails.clear();
+  semanticScopeDetails.clear();
+  semanticSelection = null;
+  semanticExpandedRuns.clear();
+  clearSemanticTranscriptOrigin();
+  currentLive = null;
+  currentLine = null;
+  currentEpisode = null;
+  currentTimeline = null;
+  pendingTimelineNode = null;
+  pendingTimelineCall = null;
+  $("#tm-live-label").textContent = "";
+  $("#tm-tabs-row").hidden = true;
+  $("#trace-modal").classList.remove("semantic-view");
+  $("#tm-semantic-nav").hidden = true;
+  $("#tm-messages").hidden = false;
+  $("#tm-meta").replaceChildren();
+  const canvas = $("#tm-timeline");
+  canvas.hidden = true;
+  canvas.replaceChildren();
+  canvas.classList.remove("semantic-canvas");
+  delete canvas.dataset.semanticEpisode;
+  $("#sg-inspector").hidden = true;
+  $("#sg-inspector-body").replaceChildren();
+  tokTip.hidden = true;
+  timelineTip.hidden = true;
+}
 
 const TRAINER_SIGNALS = new Set(["entropy", "mismatch_kl", "stable_mask"]);
 
@@ -3579,9 +5522,32 @@ function copyText(text, el) {
    mode), then the finished episodes */
 function filteredRollouts() {
   const t = state.traces;
-  const live = t.mode === "stream" && state.filter.status.live ? liveRows().filter((r) => r.trace).sort((a, b) => (b.started ?? 0) - (a.started ?? 0)) : [];
-  const episodes = state.filter.status.done ? t.episodes || [] : [];
-  return [...live.map((r) => ({ live: r })), ...episodes];
+  const live = t.mode === "stream" && state.filter.status.live ? liveRows() : NO_ROWS;
+  const episodes = state.filter.status.done ? t.episodes || NO_ROWS : NO_ROWS;
+  if (t.sidebar?.source === live && t.sidebar.episodes === episodes) return t.sidebar;
+  // Keep active and completed rows separate. Only the viewport needs
+  // wrapped items, and an unchanged selection need not search either list.
+  const active = live.every(r => r.trace) ? live : live.filter(r => r.trace);
+  t.sidebar = {
+    source: live, episodes, active, length: active.length + episodes.length,
+    at(index) {
+      if (index < 0) return;
+      return index < active.length ? { live: active[index] } : episodes[index - active.length];
+    },
+    selected() {
+      if (this.trace === currentLive && this.line === currentLine && this.index != null) return this.index;
+      this.trace = currentLive;
+      this.line = currentLine;
+      let index = currentLive == null ? -1 : active.findIndex(r => r.trace === currentLive);
+      if (index < 0 && currentLine != null) {
+        index = episodes.findIndex(ep => ep.line === currentLine);
+        if (index >= 0) index += active.length;
+      }
+      this.index = index;
+      return index;
+    },
+  };
+  return t.sidebar;
 }
 
 function rolloutActive(item) {
@@ -3608,43 +5574,59 @@ function tmItemHtml(item) {
 /* windowed like the episode table — only the visible slice is in the DOM */
 let tmItemH = 0;
 
-function renderRolloutWindow() {
+function renderRolloutWindow(activeIdx = -1) {
   const list = $("#tm-list");
   const episodes = filteredRollouts();
-  const live = episodes.filter((item) => item.live).length;
-  $("#tm-count").textContent = (live ? `${live} live + ` : "") + fmtCompact(state.traces.total || episodes.length - live);
+  const live = episodes.active.length;
+  const count = $("#tm-count");
+  const text = (live ? `${live} live + ` : "") + fmtCompact(state.traces.total || episodes.length - live);
+  if (count.textContent !== text) count.textContent = text;
   if (!episodes.length) {
     list.innerHTML = "";
     return;
   }
   if (!tmItemH) {
-    list.innerHTML = tmItemHtml(episodes[0]);
+    list.innerHTML = tmItemHtml(episodes.at(0));
     tmItemH = list.firstElementChild?.offsetHeight || 33;
   }
-  const start = Math.max(0, Math.floor(list.scrollTop / tmItemH) - 20);
-  const end = Math.min(episodes.length, start + Math.ceil(list.clientHeight / tmItemH) + 40);
-  list.innerHTML =
-    `<div style="height:${start * tmItemH}px"></div>` +
-    episodes.slice(start, end).map(tmItemHtml).join("") +
-    `<div style="height:${(episodes.length - end) * tmItemH}px"></div>`;
+  // Measure before choosing the slice. A first open has no row height
+  // or scroll range until the list (including its spacers) is mounted.
+  const height = list.clientHeight, previous = list.scrollTop;
+  // A filter can remove the selected row and shrink a long list to a
+  // handful of items. Do not leave a spacer taller than the new list.
+  let scroll = previous >= episodes.length * tmItemH ? Math.max(0, episodes.length * tmItemH - height) : previous;
+  if (activeIdx >= 0) {
+    const top = activeIdx * tmItemH;
+    if (top < scroll || top + tmItemH > scroll + height)
+      scroll = Math.max(0, Math.min(top - height / 2, episodes.length * tmItemH - height));
+  }
+  const start = Math.max(0, Math.floor(scroll / tmItemH) - 20);
+  const end = Math.min(episodes.length, start + Math.ceil(height / tmItemH) + 40);
+  const old = episodes.visible, items = [];
+  for (let i = start; i < end; i++) items.push(tmItemHtml(episodes.at(i)));
+  if (old?.start === start && old.items.length === items.length && list.children.length === items.length + 2) {
+    for (let i = 0; i < items.length; i++)
+      if (old.items[i] !== items[i]) list.children[i + 1].outerHTML = items[i];
+  } else {
+    list.innerHTML =
+      `<div style="height:${start * tmItemH}px"></div>` + items.join("") +
+      `<div style="height:${(episodes.length - end) * tmItemH}px"></div>`;
+  }
+  episodes.visible = { start, items };
+  if (scroll !== previous) list.scrollTop = scroll;
 }
 
 function renderRolloutList() {
-  const list = $("#tm-list");
   const episodes = filteredRollouts();
-  const activeIdx = episodes.findIndex(rolloutActive);
-  if (activeIdx >= 0 && tmItemH) {
-    const top = activeIdx * tmItemH;
-    if (top < list.scrollTop || top + tmItemH > list.scrollTop + list.clientHeight)
-      list.scrollTop = Math.max(0, top - list.clientHeight / 2);
-  }
-  renderRolloutWindow();
+  const activeIdx = episodes.selected();
+  renderRolloutWindow(activeIdx);
+  return activeIdx >= 0 && activeIdx < episodes.active.length;
 }
 
 function renderSemanticEpisodeNav() {
   const episodes = filteredRollouts();
-  const index = episodes.findIndex(rolloutActive);
-  const episode = episodes[index];
+  const index = episodes.selected();
+  const episode = episodes.at(index);
   $("#tm-episode-label").textContent = episode
     ? episode.live
       ? `live · ${episode.live.task ?? episode.live.env ?? ""}`
@@ -3652,18 +5634,22 @@ function renderSemanticEpisodeNav() {
     : "episode";
   $("#tm-episode-prev").disabled = index <= 0;
   const hasLoadedNext = index >= 0 && index < episodes.length - 1;
-  const hasUnloadedNext = index >= 0 && episodes.length < state.traces.total;
+  const hasUnloadedNext = index >= 0 && state.filter.status.done && state.traces.episodes.length < state.traces.total;
   $("#tm-episode-next").disabled = !hasLoadedNext && !hasUnloadedNext;
 }
 
 async function stepRollout(delta) {
   let episodes = filteredRollouts();
-  const idx = episodes.findIndex(rolloutActive);
+  let idx = episodes.selected();
   if (delta > 0 && idx + delta >= episodes.length) {
+    const version = episodeOpenVersion, key = traceKey();
     await loadMoreEpisodes();
+    if (version !== episodeOpenVersion || key !== traceKey() || $("#trace-modal").hidden) return;
     episodes = filteredRollouts();
+    idx = episodes.selected();
+    if (idx < 0) return;
   }
-  const next = episodes[idx + delta];
+  const next = episodes.at(idx + delta);
   if (!next) return;
   if (next.live) openLiveTrace(next.live.trace);
   else openEpisode(next.line);
@@ -3688,65 +5674,178 @@ async function modalStep(delta) {
   const idx = traces.steps.findIndex((s) => s.step === traces.step);
   const target = traces.steps[idx + delta];
   if (!target) return;
+  const version = episodeEnrichmentVersion;
   traces.step = target.step;
   clampStep();
   renderStepControl();
   await loadEpisodes();
-  renderModalStep();
-  const first = filteredRollouts()[0];
-  if (first) {
-    openEpisode(first.line);
-  } else {
-    currentLine = null;
-    currentEpisode = null;
-    updateHash();
-    renderRolloutList();
-    resetTranscript(emptyState("no episodes", "this step has no rollouts for the current filters"));
-    $("#tm-meta").innerHTML = "";
+  if (state.traces === traces && traces.step === target.step && version === episodeEnrichmentVersion)
+    await reopenFirstEpisode("this step has no rollouts for the current filters");
+}
+
+function fetchEpisode(line, signal, highlight) {
+  const preview = state.traces.preview || highlight ? "&preview=true" : "";
+  return readViewBody(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}?compact=true&paged=true&framed=true${preview}`, signal, "json");
+}
+
+async function finishEpisodeInfo(ep, line, signal) {
+  // Only the currently displayed preview gets a follow-up when the
+  // table is ready. Do not keep discarded episodes alive on its promise.
+  if (ep._infoLoading || signal.aborted) return;
+  ep._infoLoading = true;
+  ep._infoError = false;
+  try {
+    const data = await readViewBody(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/info`, signal, "json");
+    if (signal.aborted || currentEpisode !== ep) return;
+    if ((ep.id ?? null) !== data.id || ep.traces.length !== data.traces.length ||
+        ep.traces.some((t, i) => (t.id ?? null) !== data.traces[i].id)) throw new Error("episode changed");
+    for (let i = 0; i < ep.traces.length; i++) {
+      const trace = ep.traces[i];
+      if (data.traces[i].info != null) trace.info = data.traces[i].info;
+      if (trace.train_annotations) trace.train_annotations.step = trace.info?.ship?.step;
+    }
+    delete ep.pendingInfo;
+  } catch (error) {
+    if (signal.aborted || currentEpisode !== ep) return;
+    console.warn("could not load training details", error);
+    ep._infoError = true;
+  } finally {
+    ep._infoLoading = false;
   }
+  // No transcript replacement. Keep folds, selection and scroll position.
+  const trace = ep.traces[currentTraceIdx];
+  const branches = trace ? traceBranches(trace) : [];
+  renderMeta(ep, trace, branches);
+  refreshEvidenceTabs(trace, branches);
+  if (trace?._scales) resolveSignal(trace, currentPath(trace, branches), episodeSignalScales(trace));
 }
 
-function fetchEpisode(line, withTokens, withRendered = false) {
-  const params = new URLSearchParams();
-  if (withTokens) params.set("tokens", "true");
-  if (withRendered) params.set("rendered", "true");
-  const qs = params.size ? `?${params}` : "";
-  return api(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}${qs}`);
-}
-
-function fetchEpisodeTimeline(line) {
-  return api(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/timeline`);
+function fetchEpisodeTimeline(line, signal) {
+  return readViewBody(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/timeline?compact=true`, signal, "json");
 }
 
 function timelineHasSemantic(timeline = currentTimeline) {
   return (timeline?.semantic_lanes || []).some((lane) => lane.context);
 }
 
-async function ensureTimeline() {
-  if (currentTimeline || currentLine == null) return;
-  const line = currentLine;
-  const requestVersion = episodeOpenVersion;
-  const timeline = await fetchEpisodeTimeline(line);
-  if (line !== currentLine || requestVersion !== episodeOpenVersion) return;
-  currentTimeline = timeline;
+// Timeline and semantic share one projection. Release it with the episode,
+// and only let the latest view selection paint the completed request.
+let traceViewVersion = 0;
+async function showTraceView(fallback = false) {
+  const version = ++traceViewVersion;
+  const controller = episodeController;
+  if ((traceView === "timeline" || traceView === "semantic") && !currentTimeline && controller) {
+    if (!timelineRequest) {
+      timelineError = null;
+      timelineRequest = fetchEpisodeTimeline(currentLine, controller.signal)
+        .then(data => { if (!controller.signal.aborted) currentTimeline = data; })
+        .catch(error => { if (!controller.signal.aborted) timelineError = error.message; })
+        .finally(() => { if (!controller.signal.aborted) timelineRequest = null; });
+    }
+    renderEpisode();
+    await timelineRequest;
+    if (controller.signal.aborted || version !== traceViewVersion) return;
+    if (fallback && currentTimeline && traceView === "semantic" && !timelineHasSemantic()) traceView = "transcript";
+  }
+  renderEpisode();
 }
 
-/* token strings multiply the payload of a big episode, so they are fetched only
-   for token signals or the rendered-token view — the plain view ships the raw record */
-async function ensureTokens() {
-  if (!currentEpisode || currentLive) return; // token enrichments come from the stream
-  const wantsPieces = !!$("#token-signal").value;
-  const wantsRendered = state.traces.viewMode === "rendered";
-  if ((!wantsPieces || currentEpisode._hasTokens) && (!wantsRendered || currentEpisode._hasRendered)) return;
-  const line = currentLine;
-  const withTokens = wantsPieces || !!currentEpisode._hasTokens;
-  const withRendered = wantsRendered || !!currentEpisode._hasRendered;
-  const requestVersion = ++episodeEnrichmentVersion;
-  const episode = await fetchEpisode(line, withTokens, withRendered);
-  if (line !== currentLine || requestVersion !== episodeEnrichmentVersion) return;
-  episode._hasTokens = withTokens;
-  episode._hasRendered = withRendered;
-  currentEpisode = episode;
+// A compact transcript carries token counts. Resolve menu availability and
+// normalization for every branch without transferring token-level streams.
+async function signalCoverage(episode, line, force = false, previous = null) {
+  if (force) delete episode._coverage;
+  else if (!previous && episode._signalVersion && !episode._coverage) return;
+  let url = `/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/signals?menu=true` + (packedDeltas ? "&packed=true" : "");
+  if (previous) url += "&previous=" + encodeURIComponent(previous);
+  const request = episode._coverage ??= signalApi(url, { signal: episodeController?.signal });
+  let data;
+  try {
+    data = await request;
+  } catch (err) {
+    if (request === episode._coverage) delete episode._coverage;
+    throw err;
+  }
+  if (episode._coverage !== request) return;
+  delete episode._coverage;
+  if (episode !== currentEpisode || data.unchanged) return;
+  if (data.pending && !episode._annotationsPending) episode._coverageAttempt = 0;
+  episode._annotationsPending = !!data.pending;
+  if (data.pending || episode._coverageTimer) retrySignalCoverage();
+  if (data.version === episode._signalVersion) return;
+  for (const [i, trace] of episode.traces.entries()) {
+    const coverage = data.traces[i];
+    if (!coverage || coverage.flags.length !== trace.nodes.length) throw new Error("episode changed while loading token coverage");
+    const maxKl = mismatchScale(coverage.deltas);
+    const { maxAbsAdv, maxEntropy, eps, annotated } = coverage;
+    trace._scales = { maxAbsAdv, maxEntropy, maxKl, eps, deferred: coverage.deferred };
+    trace.train_annotations = annotated ? { nodes: annotated, eps, step: trace.info?.ship?.step } : null;
+    trace.nodes.forEach((node, index) => { node._flags = coverage.flags[index]; });
+  }
+  if (episode._tokenError?.key === "overlay") delete episode._tokenError;
+  episode._signalVersion = data.version;
+  episode._pageSize = data.pageSize;
+  episode._shortParts = data.shortParts;
+}
+
+// An annotation index may arrive before its JSON or float data. Retry
+// only while the reader can see the menu or overlay, with a finite budget.
+function retrySignalCoverage() {
+  const episode = currentEpisode;
+  if (!episode) return;
+  const select = $("#token-signal"), wrap = select.closest(".dd-select"), menu = wrap.querySelector(".dd-menu");
+  const visible = () => !document.hidden && !wrap.hidden && (select.value || !menu.hidden);
+  if (!episode._annotationsPending || !visible()) {
+    clearTimeout(episode._coverageTimer);
+    episode._coverageTimer = null;
+    return;
+  }
+  const delay = [750, 2000, 5000, 12000][episode._coverageAttempt];
+  if (!delay || episode._coverageTimer || episode._coverage) return;
+  episode._coverageTimer = setTimeout(async () => {
+    episode._coverageTimer = null;
+    if (episode !== currentEpisode || !visible()) return;
+    const version = episode._signalVersion;
+    episode._coverageAttempt++;
+    try {
+      await signalCoverage(episode, currentLine, false, version);
+      if (episode !== currentEpisode) return;
+      if (episode._signalVersion !== version) refreshSignalMenu(episode, wrap, true);
+    } catch { /* Keep the current transcript available on a transient failure. */ }
+    if (episode === currentEpisode) retrySignalCoverage();
+  }, delay);
+}
+
+function refreshSignalMenu(episode, wrap, repaint) {
+  const active = episode.traces[currentTraceIdx];
+  resolveSignal(active, currentPath(active, traceBranches(active)), episodeSignalScales(active));
+  if (!wrap.querySelector(".dd-menu").hidden) rebuildSelectMenu(wrap);
+  if (repaint && tokenTarget() && $("#token-signal").value) renderEpisode();
+}
+
+async function prepareSignalMenu(wrap) {
+  const episode = currentEpisode;
+  const trace = episode?.traces?.[currentTraceIdx];
+  if (!trace?.nodes?.some(n => n.token_count) || currentLive) return;
+  const previous = episode._signalVersion;
+  const menu = wrap.querySelector(".dd-menu");
+  const version = episodeEnrichmentVersion;
+  if (!previous) menu.innerHTML = '<div class="dd-note">loading token coverage…</div>';
+  try {
+    // The first producer can appear after an unannotated episode opened.
+    // Keep the existing choices usable during the conditional read.
+    await signalCoverage(episode, currentLine, false, previous);
+    if (currentEpisode !== episode || version !== episodeEnrichmentVersion) return;
+    if (previous && previous === episode._signalVersion) {
+      if (episode._annotationsPending) retrySignalCoverage();
+      return;
+    }
+    refreshSignalMenu(episode, wrap, !!previous);
+  } catch (err) {
+    if (currentEpisode !== episode) return;
+    if (err.status === 409)
+      menu.innerHTML = '<div class="dd-note">Episode changed. Reopen it to view the new signals.</div>';
+    else if (!previous) menu.innerHTML = `<div class="dd-note">${esc(err.message)}</div>`;
+  }
 }
 
 /* Every path that replaces the transcript with a placeholder goes through here, so the
@@ -3759,104 +5858,145 @@ function resetTranscript(html) {
 }
 
 async function openEpisode(line, target = {}) {
-  currentLive = null;
-  $("#tm-live-label").textContent = "";
-  stopReplay();
-  const requestVersion = ++episodeOpenVersion;
-  episodeEnrichmentVersion++;
+  releaseEpisodeView();
+  const requestVersion = episodeOpenVersion;
   $("#trace-modal").hidden = false;
   $("#drawer-backdrop").hidden = false;
   currentLine = line;
-  currentEpisode = null;
   renderModalStep();
-  renderRolloutList();
   resetTranscript(`<div class="chart-empty">loading episode…</div>`);
-  const timelineTarget = $("#tm-timeline");
-  timelineTarget.classList.remove("semantic-canvas");
-  delete timelineTarget.dataset.semanticEpisode;
-  timelineTarget.innerHTML = `<div class="chart-empty">loading timeline…</div>`;
-  $("#tm-meta").innerHTML = "";
-  currentTimeline = null;
-  pendingTimelineNode = null;
-  pendingTimelineCall = null;
-  semanticSelection = null;
-  semanticExpandedRuns.clear();
-  clearSemanticTranscriptOrigin();
-  $("#sg-inspector").hidden = true;
-  const withTokens = !!$("#token-signal").value;
-  const withRendered = state.traces.viewMode === "rendered";
-  const episode = await fetchEpisode(line, withTokens, withRendered);
+  // A fast response can replace the loading state before layout resets
+  // the previous episode's scroll position.
+  $("#tm-messages").scrollTop = 0;
+  renderRolloutList();
+  let episode, index;
+  episodeController = new AbortController();
+  const { signal } = episodeController;
+  try {
+    episode = target.record ?? await fetchEpisode(line, signal, target.highlight).catch(err => {
+      if (target.traceId && err.status === 404) return null;
+      throw err;
+    });
+    if (target.traceId) {
+      index = episode?.traces?.findIndex(trace => trace.id === target.traceId) ?? -1;
+      if (index < 0) {
+        // Rotation can replace a line between the table and the transcript.
+        // Resolve the ID once more. Never display an unrelated trace.
+        if (!target.rechecked && !signal.aborted) {
+          const latest = await findCompletedTrace(state.run, target.traceId, signal);
+          if (signal.aborted || requestVersion !== episodeOpenVersion) return;
+          const next = latest.episodes[0]?.line;
+          if (Number.isSafeInteger(next) && next > 0)
+            return openEpisode(next, { traceId: target.traceId, rechecked: true });
+        }
+        throw new Error("linked trace is no longer in this episode");
+      }
+    }
+  } catch (err) {
+    if (requestVersion === episodeOpenVersion) {
+      $("#tm-timeline").hidden = true;
+      $("#tm-messages").hidden = false;
+      resetTranscript(emptyState("could not load episode", err.message));
+    }
+    return;
+  }
   if (line !== currentLine || requestVersion !== episodeOpenVersion) return;
-  episode._hasTokens = withTokens;
-  episode._hasRendered = withRendered;
   currentEpisode = episode;
-  currentTraceIdx = target.traceId
-    ? episode.traces.findIndex((trace) => trace.id === target.traceId)
-    : target.trace ?? traceOrder(episode.traces)[0] ?? 0;
+  if (target.messageRetry) episode._messageRetry = target.messageRetry;
+  currentTraceIdx = index ?? target.trace ?? traceOrder(episode.traces)[0] ?? 0;
   currentBranchIdx = target.branch ?? 0;
   currentEvidenceView = target.evidence ?? null;
-  traceView = currentEvidenceView == null ? preferredTraceView : "transcript";
-  if (traceView === "timeline" || traceView === "semantic") await ensureTimeline();
-  if (line !== currentLine || requestVersion !== episodeOpenVersion) return;
-  if (traceView === "semantic" && !timelineHasSemantic()) traceView = "transcript";
-  renderEpisode();
-  if (traceView === "replay") return;
-  await ensureTokens();
-  if (line === currentLine && requestVersion === episodeOpenVersion) renderEpisode();
+  traceView = !target.highlight && !target.messageRetry && currentEvidenceView == null ? preferredTraceView : "transcript";
+  if (episode.pendingInfo && !state.traces.preview) finishEpisodeInfo(episode, line, episodeController.signal);
+  await showTraceView(true);
+  await episode._tokensPending?.promise;
 }
 
 function closeDrawer() {
-  currentLive = null;
-  $("#tm-live-label").textContent = "";
-  stopReplay();
-  episodeOpenVersion++;
-  episodeEnrichmentVersion++;
+  releaseEpisodeView();
+  resetTranscript("");
   $("#trace-modal").hidden = true;
   $("#drawer-backdrop").hidden = true;
   $("#tm-back").hidden = true;
-  currentEpisode = null;
-  currentTimeline = null;
-  pendingTimelineNode = null;
-  pendingTimelineCall = null;
-  semanticSelection = null;
-  semanticExpandedRuns.clear();
-  clearSemanticTranscriptOrigin();
-  $("#sg-inspector").hidden = true;
-  currentLine = null;
+  reportOrigin = null;
   pendingHighlight = null;
   updateHash();
 }
 
+// Child indexes in write order give the same lexicographic fork order as
+// sorting every full path. Keep just the leaf and first descendant branch
+// of each node. A common prefix can be many thousands of messages long.
+const branchIndexes = new WeakMap();
 function traceBranches(trace) {
   const nodes = trace.nodes || [];
-  const hasChild = new Set();
-  nodes.forEach((n) => { if ("parent" in n) hasChild.add(n.parent); });
-  const leaves = nodes.map((_, i) => i).filter((i) => !hasChild.has(i));
-  const paths = leaves.map((leaf) => {
-    const path = [];
-    for (let i = leaf; i != null; i = "parent" in nodes[i] ? nodes[i].parent : null) path.push(i);
-    return path.reverse();
-  });
-  // in fork order rather than leaf order, so a branch keeps its number while the
-  // trace is still growing (a sub-agent's leaf can land before the root's)
-  return paths.sort((a, b) => {
-    for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
-    return a.length - b.length;
-  });
+  const n = nodes.length;
+  const cached = branchIndexes.get(nodes);
+  if (cached?.count === n) return cached;
+  // Parents are immutable in live deltas. Appends change the node count,
+  // and a replacement snapshot has its own nodes array.
+  const parent = new Int32Array(n);
+  const child = new Int32Array(n).fill(-1);
+  const sibling = new Int32Array(n);
+  const first = new Int32Array(n).fill(-1);
+  const stack = [], leaves = [];
+  for (let i = 0; i < n; i++) {
+    const p = nodes[i]?.parent;
+    if (Number.isInteger(p) && p >= 0 && p < n) {
+      parent[i] = p;
+      sibling[i] = child[p];
+      child[p] = i;
+    } else {
+      parent[i] = -1;
+      stack.push(i);
+    }
+  }
+  stack.reverse();
+  function walk() {
+    while (stack.length) {
+      const i = stack.pop();
+      first[i] = leaves.length;
+      const depth = stack.length;
+      for (let j = child[i]; j >= 0; j = sibling[j]) if (first[j] < 0) stack.push(j);
+      if (stack.length === depth) leaves.push(i);
+    }
+  }
+  walk();
+  // A malformed cycle lacks a root. Cut the cycle for display rather
+  // than trapping the browser in an unbounded parent walk.
+  for (let i = 0; i < n; i++) if (first[i] < 0) {
+    parent[i] = -1;
+    stack.push(i);
+    walk();
+  }
+  let last, path;
+  const index = {
+    count: n, length: leaves.length, first,
+    path(branch) {
+      const leaf = leaves[branch];
+      if (leaf == null) return;
+      if (leaf === last) return path;
+      path = [];
+      for (let i = leaf; i >= 0; i = parent[i]) path.push(i);
+      last = leaf;
+      return path.reverse();
+    },
+  };
+  branchIndexes.set(nodes, index);
+  return index;
 }
 
 /* branch -1 = the concatenated conversation view: every node once, top to bottom
    in write order, so shared prefixes never repeat */
 function currentPath(trace, branches) {
   if (currentBranchIdx === -1) return (trace.nodes || []).map((_, i) => i);
-  return branches[Math.min(currentBranchIdx, branches.length - 1)] || [];
+  return branches.path(Math.min(currentBranchIdx, branches.length - 1)) || [];
 }
 
 function messageText(message) {
   const content = message?.content;
   if (typeof content === "string") return content;
   if (Array.isArray(content))
-    return content.map((part) => (part.type === "text" ? part.text : `[${part.type}]`)).join("");
+    return content.map((part) => (part == null ? "[null]" : part.type === "text" ? part.text : `[${part.type}]`)).join("");
   return content == null ? "" : JSON.stringify(content);
 }
 
@@ -3880,6 +6020,7 @@ function alignedSignal(node, values) {
 /* per-episode normalization constants for the token-signal overlays, plus the
    run's IPO eps for the stable mask (server-stamped on annotated traces) */
 function episodeSignalScales(trace) {
+  if (trace._scales) return trace._scales;
   let maxAbsAdv = 0, maxEntropy = 0, maxKl = 0;
   for (const node of trace.nodes || []) {
     for (const a of node.advantages || []) maxAbsAdv = Math.max(maxAbsAdv, Math.abs(a));
@@ -3906,7 +6047,14 @@ const SIGNAL_LABELS = {
 
 /* how many of a node's tokens the signal would actually colour. ``limit`` stops the
    walk early for callers that only need to know whether it colours anything at all */
+const SIGNAL_BITS = { mask: 1, is_content: 2, advantage: 4, entropy: 8, mismatch_kl: 16, stable_mask: 16 };
 function paintedCount(node, signal, scales, limit = Infinity) {
+  if (node._flags != null && !node.token_ids) {
+    if (signal === "advantage" && !scales.maxAbsAdv) return 0;
+    if (signal === "entropy" && !scales.maxEntropy) return 0;
+    if (signal === "mismatch_kl" && !scales.maxKl) return 0;
+    return (node._flags & SIGNAL_BITS[signal]) ? 1 : 0;
+  }
   const n = node.token_ids?.length || 0;
   const count = (at) => {
     let painted = 0;
@@ -3925,13 +6073,28 @@ function paintedCount(node, signal, scales, limit = Infinity) {
   return count((i) => (trainerAt(i) != null && logprobAt(i) != null ? 1 : null));
 }
 
+// Compact coverage is a set of availability bits, with one scale
+// per trace. Union the bits once, including the zero-advantage marker.
+// Older transcripts with inline streams still need per-node alignment.
+function signalNodes(trace, path) {
+  let tokens = 0, flags = 0;
+  for (const index of path) {
+    const node = trace.nodes[index];
+    if (!node) continue;
+    if (node.token_ids) return path.map(i => trace.nodes[i]).filter(Boolean);
+    tokens += node.token_count ?? 0;
+    flags |= node._flags;
+    if (node.advantages?.length) flags |= 32;
+  }
+  return [{token_count: tokens, _flags: flags}];
+}
+
 /* Why the selected signal coloured nothing, or null when it coloured something. An
    overlay that paints nothing is indistinguishable from a broken one, so each way of
    coming up empty names itself rather than leaving the reader to guess. */
-function signalNote(trace, path, signal, scales) {
+function signalNote(trace, nodes, signal, scales) {
   if (!signal) return null;
-  const nodes = path.map((index) => trace.nodes[index]).filter(Boolean);
-  const tokens = nodes.reduce((total, node) => total + (node.token_ids?.length || 0), 0);
+  const tokens = nodes.reduce((total, node) => total + (node.token_count ?? node.token_ids?.length ?? 0), 0);
   if (nodes.some((node) => paintedCount(node, signal, scales, 1))) return null;
   const label = SIGNAL_LABELS[signal] || signal;
   const isEval = trace.info?.kind === "eval";
@@ -3954,7 +6117,7 @@ function signalNote(trace, path, signal, scales) {
   if (TRAINER_SIGNALS.has(signal)) {
     // the stable mask paints wherever both logprobs exist, so it reads coverage
     // without a scale - a zero mismatch is only news once the tokens are covered
-    if (signal !== "entropy" && nodes.some((node) => paintedCount(node, "stable_mask", scales)))
+    if (signal !== "entropy" && nodes.some((node) => paintedCount(node, "stable_mask", scales, 1)))
       return ["no mismatch", "The trainer's logprobs match the sampling logprobs exactly on every token here."];
     return [
       "not covered on this branch",
@@ -3962,7 +6125,7 @@ function signalNote(trace, path, signal, scales) {
     ];
   }
   if (signal === "advantage")
-    return nodes.some((node) => node.advantages?.length)
+    return nodes.some((node) => node.advantages?.length || (node._flags & 32))
       ? ["every advantage is 0", "Every member of this trace's group scored the same reward, so the group carries no learning signal."]
       : [
           "no advantage assigned",
@@ -3979,9 +6142,11 @@ function signalNote(trace, path, signal, scales) {
    plain text here and picks the choice back up on an episode that carries it. */
 function resolveSignal(trace, path, scales) {
   const select = $("#token-signal");
+  const compact = !trace._scales && trace.nodes?.some((node) => node.token_count);
+  const nodes = compact ? null : signalNodes(trace, path);
   let unavailable = 0;
   for (const option of select.options) {
-    const note = option.value ? signalNote(trace, path, option.value, scales) : null;
+    const note = option.value && !compact ? signalNote(trace, nodes, option.value, scales) : null;
     option.disabled = !!note;
     if (note) {
       option.dataset.reason = note[0];
@@ -3996,10 +6161,10 @@ function resolveSignal(trace, path, scales) {
   if (unavailable === select.options.length - 1) select.dataset.note = "no token overlay available";
   else delete select.dataset.note;
   syncDressedSelects();
-  return select.selectedOptions[0]?.disabled ? "" : select.value;
+  return compact || select.selectedOptions[0]?.disabled ? "" : select.value;
 }
 
-function renderTokenNode(node, signal, scales) {
+function renderTokenNode(node, signal, scales, offset = 0) {
   const ids = node.token_ids || [];
   const strs = node.token_strs;
   const logprobAt = alignedSignal(node, node.logprobs);
@@ -4032,7 +6197,7 @@ function renderTokenNode(node, signal, scales) {
     } else if (signal === "is_content" && node.is_content?.[i]) {
       bg = "background:rgba(252,218,164,0.28)";
     }
-    let tip = `#${i} id=${id}`;
+    let tip = `#${offset + i} id=${id}`;
     if (signal === "advantage" && advantage != null) tip += ` adv=${fmtNum(advantage)}`;
     else if (signal === "entropy" && entropy != null) tip += ` H=${entropy.toFixed(4)} nats`;
     else if (signal === "mismatch_kl" && kl != null)
@@ -4059,13 +6224,40 @@ function pyLiteral(value) {
   return JSON.stringify(value);
 }
 
-function toolCallHtml(toolCall, results = "") {
-  return `<div class="tool-call">${esc(toolCallText(toolCall))}${results}</div>`;
+function toolCallHtml(toolCall, results = "", blocks) {
+  return `<div class="tool-call">${entryText(toolCallText(toolCall), blocks)}${results}</div>`;
 }
 
+// A partial record can have a missing call between two valid ones.
+// Keep the original indices for result links, copy and timeline jumps.
+const NO_CALLS = Object.freeze([]);
+const callList = value => Array.isArray(value) ? value : NO_CALLS;
+
 function toolCallText(toolCall) {
+  if (toolCall == null) return "[null]";
   const name = toolCall.function?.name ?? toolCall.name ?? "?";
   const raw = toolCall.function?.arguments ?? toolCall.arguments;
+  // A single string argument is shown as a JSON literal. Reuse its spelling
+  // if every character is already canonical. Unusual JSON, Unicode escapes
+  // and surrogate pairs use the regular parse/stringify path below.
+  if (typeof raw === "string" && raw.length >= 65536 && raw.endsWith('"}')) {
+    const start = /^\{"[^"\\\x00-\x1f]{1,128}": ?"/.exec(raw)?.[0].length;
+    const end = raw.length - 2;
+    if (start && start <= end) {
+      const part = /^[^"\\\x00-\x1f\ud800-\udfff]*(?:\\["\\bfnrt][^"\\\x00-\x1f\ud800-\udfff]*)*$/;
+      // Bound regex stack usage. Only an escape pair can cross a valid cut.
+      let i = start;
+      while (i < end) {
+        let next = Math.min(i + 16384, end);
+        if (!part.test(raw.slice(i, next))) {
+          if (next === end || raw[next - 1] !== "\\" || !part.test(raw.slice(i, next + 1))) break;
+          next++;
+        }
+        i = next;
+      }
+      if (i === end) return `${name}(${raw.slice(start - 1, end + 1)})`;
+    }
+  }
   let args;
   try {
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -4080,15 +6272,14 @@ function toolCallText(toolCall) {
   return `${name}(${args})`;
 }
 
-function reasoningBlock(content, marks = null) {
-  const text = reasoningText(content);
-  // a highlight whose quote lives in the reasoning marks it and opens the block
-  const marked = (marks || []).some((h) => h.quote && findQuote(text, h.quote, h.prefix, h.suffix));
+function reasoningBlock(text, ranges, blocks) {
+  // A highlight in the reasoning opens the block.
+  const marked = !!ranges;
   return (
     `<details class="sub"${marked ? " open" : ""}><summary><span class="sub-name">Reasoning</span>` +
     `<span class="entry-preview">${preview(text, 140)}</span>` +
     `<span class="entry-chev">›</span></summary>` +
-    `<div class="entry-body">${marked ? quoteMarkedHtml(text, marks) : esc(text)}</div></details>`
+    `<div class="entry-body">${marked ? quoteMarkedHtml(text, ranges, blocks) : entryText(text, blocks)}</div></details>`
   );
 }
 
@@ -4108,6 +6299,32 @@ function toolParts(tool, index) {
   };
 }
 
+// HTML drops one leading newline after a pre start tag.
+const preText = (s) => s.replace(/^\0*(?:\r\n?|\n)/, "");
+
+// Headers and tails keep their markup across live updates, outside the
+// paged message body. Defer their giant wrapped fields in the same way.
+function detailHtml(value, { prefix = "", pre = false } = {}) {
+  const text = String(value);
+  const escape = (s) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+  if (text.length < ENTRY_TEXT_LIMIT) return prefix + escape(text);
+  const body = pre ? preText(text) : text;
+  const sections = [];
+  for (let from = 0; from < body.length;) {
+    const to = textBlockEnd(body, from);
+    const part = body.slice(from, to);
+    // Separate adjacent text nodes for shaping. An empty comment keeps
+    // native selection and Find connected across the inline runs.
+    const html = textRuns(part)?.map(escape).join("<!---->") ?? escape(part);
+    const lines = Math.max(Math.ceil(part.length / 80), part.split("\n").length - 1);
+    const budget = TRANSCRIPT_RESERVE * part.length / body.length;
+    const height = lines * 18 > budget ? budget + "px" : "auto " + lines + "lh";
+    sections.push(`<span class="entry-text-section" style="contain-intrinsic-block-size:${height}">${from ? "" : prefix}${html}</span>`);
+    from = to;
+  }
+  return sections.join("");
+}
+
 function toolDefinitionsHtml(trace) {
   const tools = normalizedTools(trace.tools);
   if (!tools.length) return "";
@@ -4121,7 +6338,7 @@ function toolDefinitionsHtml(trace) {
       `<span class="entry-preview">${preview(parts.description, 140)}</span>` +
       `<button class="icon-btn" data-copy-tool="${i}" title="copy full tool definition">${COPY_SVG}</button>` +
       `<span class="entry-chev">›</span></summary>` +
-      `<div class="tool-description">${esc(parts.description)}</div>` +
+      `<div class="tool-description">${detailHtml(parts.description)}</div>` +
       `<div class="schema-head"><span>Parameters / JSON schema</span>` +
       `<button class="icon-btn" data-copy-schema="${i}" title="copy parameters/schema">${COPY_SVG}</button></div>` +
       `<pre class="tool-schema">${esc(schema)}</pre></details>`
@@ -4148,7 +6365,13 @@ function evidenceText(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function taskEvidenceHtml(trace) {
+function evidencePre(text, blocks) {
+  if (!blocks || text.length < ENTRY_TEXT_LIMIT) return esc(text);
+  const value = preText(text);
+  return value.length < ENTRY_TEXT_LIMIT ? esc(text) : entryText(value, blocks);
+}
+
+function taskEvidenceHtml(trace, blocks) {
   const data = trace.task?.data;
   if (!data || typeof data !== "object") return "";
   const fields = Object.entries(data)
@@ -4164,7 +6387,7 @@ function taskEvidenceHtml(trace) {
       ([key, value]) =>
         `<section class="evidence-field"><header><span>${esc(key)}</span>` +
         `<button class="icon-btn" data-copy-task="${esc(key)}" title="copy ${esc(key)}">${COPY_SVG}</button></header>` +
-        `<pre>${esc(evidenceText(value))}</pre></section>`
+        `<pre>${evidencePre(evidenceText(value), blocks)}</pre></section>`
     )
     .join("");
   return (
@@ -4174,14 +6397,27 @@ function taskEvidenceHtml(trace) {
   );
 }
 
-function judgeEvidenceHtml(trace) {
+function judgeEvidenceHtml(trace, blocks) {
   const records = Array.isArray(trace.info?.judge_calls) ? trace.info.judge_calls : [];
   if (!records.length) return "";
   const calls = records
     .map((record, index) => {
-      const request = record.request;
-      const response = record.response;
-      const messages = request.messages;
+      const header =
+        `<details class="entry judge-entry" open><summary><span class="entry-num">J${String(index + 1).padStart(2, "0")}</span>` +
+        `<span class="entry-role">${esc(record?.name)}</span>`;
+      const controls =
+        `<button class="icon-btn" data-copy-judge="${index}" title="copy judge call">${COPY_SVG}</button>` +
+        `<span class="entry-chev">›</span></summary>`;
+      const request = record?.request;
+      const response = record?.response;
+      const messages = request?.messages;
+      const invalid = message => message == null || (Array.isArray(message.content) && message.content.includes(null));
+      if (!Array.isArray(messages) || !response || messages.some(invalid) || (response.message && invalid(response.message))) {
+        // A partial record should not hide the other judge calls.
+        const raw = JSON.stringify(record, null, 2) ?? "null";
+        return header + '<span class="entry-preview">incomplete judge call</span>' + controls +
+          `<section class="judge-result"><pre>${evidencePre(raw, blocks)}</pre></section></details>`;
+      }
       const responseText = messageText(response.message);
       const { input, cached, output } = normalizedCallUsage(response.usage);
       const chips = [];
@@ -4189,26 +6425,32 @@ function judgeEvidenceHtml(trace) {
       if (input != null) chips.push(`${fmtCompact(input)} in`);
       if (cached != null) chips.push(`${fmtCompact(cached)} cache`);
       if (output != null) chips.push(`${fmtCompact(output)} out`);
-      const prompt = messages
-        .map(
-          (message, messageIndex) =>
-            `<section class="judge-message"><header><span>${String(messageIndex + 1).padStart(2, "0")}</span>` +
-            `<strong>${esc(message.role || "message")}</strong></header>` +
-            `<div>${esc(messageText(message))}</div></section>`
-        )
-        .join("");
+      // A judge prompt can repeat the whole transcript. Estimate row
+      // heights before layout so a Find jump stays close to its match.
+      const cols = messages.length > 40 ? Math.max(20, ($("#tm-messages").clientWidth - 170) / 7) : 0;
+      const prompt = messages.map((message, messageIndex) => {
+        const text = messageText(message);
+        let style = "";
+        if (cols) {
+          let lines = 1;
+          for (let i = text.indexOf("\n"); i >= 0 && lines < 1024; i = text.indexOf("\n", i + 1)) lines++;
+          const height = Math.min(TRANSCRIPT_RESERVE / messages.length, 18 + 17 * Math.max(lines, Math.ceil(text.length / cols)));
+          style = ` style="contain-intrinsic-block-size:auto ${height}px"`;
+        }
+        return `<section class="judge-message"${style}><header><span>${String(messageIndex + 1).padStart(2, "0")}</span>` +
+          `<strong>${esc(message.role || "message")}</strong></header>` +
+          `<div>${entryText(text, blocks)}</div></section>`;
+      }).join("");
       const parsed = response.parsed == null
         ? ""
-        : `<section class="judge-result parsed"><header>Parsed verdict</header><pre>${esc(evidenceText(response.parsed))}</pre></section>`;
+        : `<section class="judge-result parsed"><header>Parsed verdict</header><pre>${evidencePre(evidenceText(response.parsed), blocks)}</pre></section>`;
       return (
-        `<details class="entry judge-entry" open><summary><span class="entry-num">J${String(index + 1).padStart(2, "0")}</span>` +
-        `<span class="entry-role">${esc(record.name)}</span>` +
+        header +
         `<span class="entry-preview">${preview(responseText, 180)}</span>` +
         chips.map((chip) => `<span class="chip">${esc(chip)}</span>`).join("") +
-        `<button class="icon-btn" data-copy-judge="${index}" title="copy judge call">${COPY_SVG}</button>` +
-        `<span class="entry-chev">›</span></summary>` +
+        controls +
         `<div class="judge-call-grid"><section class="judge-request"><header>Judge prompt</header>${prompt}</section>` +
-        `<section class="judge-result"><header>Judge response</header><pre>${esc(responseText)}</pre></section>${parsed}</div>` +
+        `<section class="judge-result"><header>Judge response</header><pre>${evidencePre(responseText, blocks)}</pre></section>${parsed}</div>` +
         `</details>`
       );
     })
@@ -4220,29 +6462,27 @@ function judgeEvidenceHtml(trace) {
 }
 
 function renderedTokensHtml(trace, branches) {
-  const rendered = trace.rendered_tokens;
+  const rendered = renderedSelection(currentEpisode) ?? { status: "missing_token_ids" };
   const errors = scopedErrorsHtml("trace", scopedErrors(currentEpisode, trace).trace);
-  if (!rendered) return errors + emptyState("rendered text not loaded", "select this view again to load recorded token IDs");
   const path = currentPath(trace, branches);
-  const tokenCount = path.reduce((count, index) => count + (trace.nodes[index]?.token_ids?.length || 0), 0);
+  const tokenCount = path.reduce((count, index) => count + (trace.nodes[index]?.token_count || 0), 0);
   const unavailable = {
     missing_token_ids: ["no recorded token IDs", "This trace cannot provide post-renderer text because its nodes have no token_ids."],
     missing_model: ["tokenizer model unavailable", "Neither renderer_model_name nor the run model was recorded."],
     tokenizer_unavailable: ["tokenizer unavailable", `Could not load the recorded renderer tokenizer${rendered.model ? ` (${rendered.model})` : ""}. Token IDs remain authoritative.`],
     decode_error: ["recorded tokens could not be decoded", "The tokenizer was found, but it could not decode this recorded sequence."],
   };
-  const selected = currentBranchIdx === -1 ? rendered.all_nodes : rendered.paths?.[currentBranchIdx];
   const scales = episodeSignalScales(trace);
   const signal = resolveSignal(trace, path, scales);
   if (signal && tokenCount) {
-    const body = path.map((index) => renderTokenNode(trace.nodes[index], signal, scales)).join("");
-    return errors + renderedBoxHtml(tokenCount, body, selected?.text != null);
+    const body = renderedTokenHosts(trace, path);
+    return errors + renderedBoxHtml(tokenCount, body, rendered.text != null);
   }
-  if (selected?.text == null) {
+  if (rendered.text == null) {
     const [title, detail] = unavailable[rendered.status] ?? ["rendered text unavailable", "The recorded token sequence could not be decoded."];
     return errors + emptyState(title, detail);
   }
-  return errors + renderedBoxHtml(selected.token_count, esc(selected.text), true);
+  return errors + renderedBoxHtml(tokenCount, "", true);
 }
 
 /* the whole point of this view is the sequence, so it is always open and leads with
@@ -4289,10 +6529,11 @@ function errorEntryHtml(scope, record) {
   const type = record.type ?? "Error";
   const message = record.message ?? "No error message";
   const traceback = Array.isArray(record.traceback) ? record.traceback.join("") : record.traceback;
+  const prefix = `<span class="trace-error-scope">${scope} error</span><span class="trace-error-type">${esc(type)}</span> `;
   return (
-    `<div class="trace-error-message"><span class="trace-error-scope">${scope} error</span><span class="trace-error-type">${esc(type)}</span> ${esc(message)}</div>` +
+    `<div class="trace-error-message">${detailHtml(message, { prefix })}</div>` +
     (traceback
-      ? `<details class="trace-error-tb"><summary><span>traceback</span><span class="entry-chev">›</span></summary><pre>${esc(traceback)}</pre></details>`
+      ? `<details class="trace-error-tb"><summary><span>traceback</span><span class="entry-chev">›</span></summary><pre>${detailHtml(traceback, { pre: true })}</pre></details>`
       : "")
   );
 }
@@ -4325,7 +6566,8 @@ function episodeRowTitle(ep) {
 }
 
 
-function normalizedCallUsage(usage = {}) {
+function normalizedCallUsage(usage) {
+  usage ??= {};
   let input = usage.prompt_tokens;
   let cached = usage.cached_input_tokens;
   if (cached == null) {
@@ -4351,61 +6593,136 @@ function modelCallErrorHtml(call) {
   return error ? `<div class="model-call-error">${errorEntryHtml("model call", error)}</div>` : "";
 }
 
+// Keep a detached summary of an oversized immutable message. A token
+// overlay needs only the summary unless the user requests a copy.
+const overlayPreviews = new WeakMap();
+
+// A missing call, or an ID present only on another branch, can force
+// a walk to the root for every result. For such traces index all links
+// in one traversal, restoring shadowed IDs whenever we leave a branch.
+function toolOwners(nodes) {
+  const root = nodes.length;
+  const child = new Int32Array(root + 1).fill(-1), sibling = new Int32Array(root);
+  for (let i = 0; i < root; i++) {
+    const p = nodes[i].parent;
+    const parent = Number.isInteger(p) && p >= 0 && p < root ? p : root;
+    sibling[i] = child[parent];
+    child[parent] = i;
+  }
+  const owners = new Array(root), path = new Map(), todo = [root];
+  while (todo.length) {
+    const i = todo.pop();
+    if (i < 0) {
+      for (const call of nodes[~i].message.tool_calls) path.set(call?.id, path.get(call?.id).outer);
+      continue;
+    }
+    const message = nodes[i]?.message;
+    if (message?.role === "tool") owners[i] = path.get(message.tool_call_id) ?? null;
+    const calls = callList(message?.tool_calls);
+    if (calls.length) {
+      todo.push(~i);
+      // Match the first occurrence when a single node repeats an ID.
+      for (let j = calls.length - 1; j >= 0; j--) {
+        const call = calls[j];
+        path.set(call?.id, {parent: i, call, outer: path.get(call?.id)});
+      }
+    }
+    for (let j = child[i]; j >= 0; j = sibling[j]) todo.push(j);
+  }
+  return owners;
+}
+
+function linkToolResults(nodes, messagePath) {
+  const toolResults = new Map(), resultOwners = new Map();
+  let budget = 2 * nodes.length + 64, owners;
+  for (const idx of messagePath) {
+    const node = nodes[idx];
+    if (node.message?.role !== "tool" || !node.message.tool_call_id) continue;
+    if (budget <= 0) owners ??= toolOwners(nodes);
+    const match = owners?.[idx];
+    let parent = match?.parent, call = match?.call;
+    // Ordinary results are adjacent to their call. Keep that path cheap
+    // and retain the bounded walk for malformed cycles outside the tree.
+    if (match === undefined) {
+      let remaining = nodes.length;
+      for (let p = node.parent; p != null && nodes[p] && remaining--; p = nodes[p].parent) {
+        const calls = callList(nodes[p].message?.tool_calls);
+        budget -= 1 + calls.length;
+        call = calls.find(c => c?.id === node.message.tool_call_id);
+        if (call) {
+          parent = p;
+          break;
+        }
+      }
+    }
+    if (!call) continue;
+    appendToGroup(toolResults, call, idx);
+    resultOwners.set(idx, parent);
+  }
+  return {toolResults, resultOwners};
+}
+
 function renderMessages(ep, trace, branches) {
+  releaseTokenView();
+  if (messagePages && (!currentLive || !trace || currentEvidenceView || messagePages.branch !== currentBranchIdx || (messagePages.tag && messagePages.tag !== ep.bodyTag))) releaseMessagePages();
   const container = $("#tm-messages");
   entriesObserver?.disconnect();
+  entriesObserver = null;
   const errorsHtml = scopedErrorsHtml("trace", scopedErrors(ep, trace).trace);
   if (!trace) {
     container.innerHTML = errorsHtml + emptyState("no traces", "this episode carries no trace data");
     return;
   }
   if (currentEvidenceView === "task") {
-    container.innerHTML = errorsHtml + (taskEvidenceHtml(trace) || emptyState("no task data", "this trace carries no task-specific evidence"));
+    const blocks = [];
+    container.innerHTML = errorsHtml + (taskEvidenceHtml(trace, blocks) || emptyState("no task data", "this trace carries no task-specific evidence"));
+    fillEntryText(container, blocks);
     return;
   }
   if (currentEvidenceView === "judge") {
-    const judgesHtml = judgeEvidenceHtml(trace);
+    const blocks = [];
+    const judgesHtml = judgeEvidenceHtml(trace, blocks);
     container.innerHTML = errorsHtml + (judgesHtml ? `<div class="judging-view">${judgesHtml}</div>` : emptyState("no judge calls", "this trace has no recorded judge evidence"));
+    fillEntryText(container, blocks);
     return;
   }
-  if (state.traces.viewMode === "rendered") {
+  if (!currentLive && loadTranscriptTokens(ep, container)) return;
+  if (!currentLive && state.traces.viewMode === "rendered") {
     container.innerHTML = renderedTokensHtml(trace, branches);
+    const pre = container.querySelector(".rendered-text");
+    if (pre && !pre.hasChildNodes()) showRenderedText(pre, container, ep);
+    else if (pre) observeTokenHosts(container, ep, $("#token-signal").value, episodeSignalScales(trace));
     return;
   }
   const path = currentPath(trace, branches);
   const concatenated = currentBranchIdx === -1;
   const pending = currentLive ? trace.pending || [] : [];
-  const nodes = [...trace.nodes, ...pending.map((message, i) => ({
+  const nodes = !pending.length ? trace.nodes : [...trace.nodes, ...pending.map((message, i) => ({
     message, parent: i ? trace.nodes.length + i - 1 : path.at(-1),
   }))];
-  const messagePath = [...path, ...pending.map((_, i) => trace.nodes.length + i)];
-  const positions = new Map(messagePath.map((idx, i) => [idx, i]));
-  const toolResults = new Map();
-  const resultOwners = new Map();
-  for (const idx of messagePath) {
-    const node = nodes[idx];
-    if (node.message?.role !== "tool" || !node.message.tool_call_id) continue;
-    // Follow parents so repeated call IDs in sibling branches cannot share results.
-    for (let parent = node.parent; parent != null; parent = nodes[parent].parent) {
-      const call = nodes[parent].message?.tool_calls?.find((call) => call.id === node.message.tool_call_id);
-      if (!call) continue;
-      if (!toolResults.has(call)) toolResults.set(call, []);
-      toolResults.get(call).push(idx);
-      resultOwners.set(idx, parent);
-      break;
-    }
-  }
-  const entryPath = messagePath.filter((idx) => !resultOwners.has(idx));
+  const messagePath = !pending.length ? path : [...path, ...pending.map((_, i) => trace.nodes.length + i)];
+  const positions = new Int32Array(nodes.length);
+  for (let i = 0; i < messagePath.length; i++) positions[messagePath[i]] = i;
+  const {toolResults, resultOwners} = linkToolResults(nodes, messagePath);
+  const entryPath = resultOwners.size ? messagePath.filter((idx) => !resultOwners.has(idx)) : messagePath;
   const toolsHtml = toolDefinitionsHtml(trace);
   const systemPosition = path.findIndex((idx) => trace.nodes[idx]?.message?.role === "system");
-  const scales = episodeSignalScales(trace);
-  const signal = resolveSignal(trace, path, scales);
-  const indexedCalls = (trace.calls || []).map((call, index) => ({ call, index }));
-  const callsByNode = new Map();
-  for (const item of indexedCalls) {
-    const calls = callsByNode.get(item.call.node) || [];
-    calls.push(item);
-    callsByNode.set(item.call.node, calls);
+  const scales = currentLive ? null : episodeSignalScales(trace);
+  const signal = currentLive ? "" : resolveSignal(trace, path, scales);
+  // Index calls by node without allocating one array and object per
+  // call. Reverse insertion keeps the original order of retries.
+  const calls = callList(trace.calls);
+  const firstCall = calls.length ? new Int32Array(nodes.length) : null;
+  const nextCall = new Int32Array(calls.length);
+  const unlinked = [];
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const idx = calls[i]?.node;
+    if (Number.isInteger(idx) && idx >= 0 && idx < nodes.length) {
+      nextCall[i] = firstCall[idx];
+      firstCall[idx] = i + 1; // zero ends the chain
+    }
+    if (!Number.isInteger(idx) || idx < 0 || idx >= trace.nodes.length)
+      unlinked.push({call: calls[i] ?? {}, index: i});
   }
   const callChipHtml = ({ call, index }) => {
     const fields = [`call ${index + 1}`];
@@ -4434,12 +6751,25 @@ function renderMessages(ep, trace, branches) {
       : null;
   const hlByNode = new Map();
   for (const h of hl?.highlights || []) {
-    if (!hlByNode.has(h.node)) hlByNode.set(h.node, []);
-    hlByNode.get(h.node).push(h);
+    appendToGroup(hlByNode, h.node, h);
   }
-  const entryHtml = (idx) => {
-    const node = nodes[idx];
-    const i = positions.get(idx);
+  const required = (roots) => {
+    const indices = [...roots];
+    for (const idx of indices) {
+      for (const call of callList(nodes[idx].message?.tool_calls))
+        for (const result of toolResults.get(call) || []) indices.push(result);
+    }
+    return indices.filter((i) => {
+      const node = nodes[i];
+      if (!node.deferred) return false;
+      if (!signal || !node.token_count || hlByNode.has(i) || node.message?.tool_calls?.length) return true;
+      return !resultOwners.has(i) && !overlayPreviews.has(node);
+    });
+  };
+  const entryHtml = (idx, blocks) => {
+    const stored = nodes[idx];
+    const node = stored.deferred ? { ...stored, message: messagePages.bodies.get(idx) ?? stored.message } : stored;
+    const i = positions[idx];
     const isPending = idx >= trace.nodes.length;
     const role = node.message?.role ?? "?";
     const marks = hlByNode.get(idx) || [];
@@ -4447,38 +6777,41 @@ function renderMessages(ep, trace, branches) {
     if (isPending) chips.push("awaiting model");
     if (concatenated && node.parent != null && node.parent !== idx - 1) chips.push(`↳ branches from ${node.parent + 1}`);
     if (node.sampled) chips.push("sampled");
-    const nodeCalls = callsByNode.get(idx) || [];
-    if (!nodeCalls.length && node.token_ids?.length) chips.push(`${node.token_ids.length} tok`);
+    const nodeCalls = [];
+    for (let ref = firstCall?.[idx]; ref; ref = nextCall[ref - 1])
+      nodeCalls.push({call: calls[ref - 1], index: ref - 1});
+    const tokenCount = node.token_count ?? node.token_ids?.length;
+    if (!nodeCalls.length && tokenCount) chips.push(`${tokenCount} tok`);
     const text = messageText(node.message);
-    const contentMarks = marks.filter((h) => !h.field || h.field === "content");
-    const contentMarked = contentMarks.some((h) => h.quote && findQuote(text, h.quote, h.prefix, h.suffix));
-    const reasoningMarks = marks.filter((h) => !h.field || h.field === "reasoning");
+    const contentMarks = quoteRanges(text, marks, "content");
     const reasoning = node.message?.reasoning_content ?? node.message?.reasoning;
-    const reasoningMarked = reasoningMarks.some(
-      (h) => h.quote && findQuote(reasoningText(reasoning), h.quote, h.prefix, h.suffix)
-    );
-    const marked = contentMarked || reasoningMarked;
     // a node with no recorded token ids carries nothing to colour - it still shows its
     // message, whole, and says why it is uncoloured
-    const overlayable = !!node.token_ids?.length;
-    const showingTokens = !contentMarked && signal && overlayable;
+    const overlayable = !!(node.token_count || node.token_ids?.length);
+    const showingTokens = !contentMarks && signal && overlayable;
+    const showReason = reasoning && (!signal || (!contentMarks && !showingTokens));
+    const reasonText = showReason || marks.some(h => !h.field || h.field === "reasoning") ? reasoningText(reasoning) : "";
+    const reasoningMarks = quoteRanges(reasonText, marks, "reasoning");
+    const marked = !!(contentMarks || reasoningMarks);
     // mark the entries a signal skipped. A prompt entry carries no sampled token, so
     // leaving it uncoloured is the expected result, not a gap.
     if (signal) {
       if (!overlayable) chips.push("no tokens to overlay");
       else if (node.sampled && !paintedCount(node, signal, scales, 1)) chips.push("not covered");
     }
-    const whole = reasoning ? `${reasoningText(reasoning)}\n\n${text}`.trim() : text;
-    const body = contentMarked
-      ? quoteMarkedHtml(text, contentMarks)
-      : showingTokens ? renderTokenNode(node, signal, scales) : esc(signal ? whole : text);
+    const whole = signal && !contentMarks && !showingTokens && reasoning ? `${reasonText}\n\n${text}`.trim() : text;
+    const body = contentMarks
+      ? quoteMarkedHtml(text, contentMarks, blocks)
+      : !showingTokens ? entryText(whole, blocks)
+      : ep._signalVersion ? tokenHost(idx, tokenCount)
+      : renderTokenNode(node, signal, scales);
     const subs = [];
     subs.push(...nodeCalls.map(({ call }) => modelCallErrorHtml(call)));
     // Reasoning is parsed into its own box only in the text view; under a signal the
     // recorded sequence is what is being read, so it stays inline with the message.
-    if (reasoning && !signal) subs.push(reasoningBlock(reasoning, reasoningMarks));
-    const toolCalls = (node.message?.tool_calls || []).map((call) =>
-      toolCallHtml(call, (toolResults.get(call) || []).map(entryHtml).join(""))
+    if (reasoning && !signal) subs.push(reasoningBlock(reasonText, reasoningMarks, blocks));
+    const toolCalls = callList(node.message?.tool_calls).map((call, j) =>
+      toolCallHtml(call, (toolResults.get(stored.message.tool_calls[j]) || []).map((i) => entryHtml(i, blocks)).join(""), blocks)
     );
     const copyButton = isPending ? "" : `<button class="icon-btn" data-copy="${idx}" title="copy message">${COPY_SVG}</button>`;
     if (resultOwners.has(idx)) {
@@ -4487,11 +6820,20 @@ function renderMessages(ep, trace, branches) {
         chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("") + nodeCalls.map(callChipHtml).join("") + copyButton + `<span class="entry-chev">›</span></summary>` +
         subs.join("") + `<div class="entry-body">${body}</div></details>`;
     }
+    let summary = overlayPreviews.get(stored);
+    if (summary == null) {
+      summary = preview(text, 180);
+      if (!currentLive && stored.deferred && stored.messageBytes >= ENTRY_TEXT_LIMIT &&
+          overlayable && !stored.message?.tool_calls?.length) {
+        // A sliced string can keep the full decoded body alive in V8.
+        overlayPreviews.set(stored, Array.from(summary).join(""));
+      }
+    }
     const messageHtml =
       `<details class="entry ${esc(role)}${isPending ? " pending" : ""}${marked ? " hl-entry" : ""}" data-node="${idx}"${(role === "system" || role === "tool") && !marked ? "" : " open"}>` +
       `<summary><span class="entry-num">${String(i + 1).padStart(2, "0")}</span>` +
       `<span class="entry-role">${esc(role)}</span>` +
-      `<span class="entry-preview">${preview(text, 180)}</span>` +
+      `<span class="entry-preview">${summary}</span>` +
       chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("") +
       nodeCalls.map(callChipHtml).join("") +
       copyButton +
@@ -4506,51 +6848,59 @@ function renderMessages(ep, trace, branches) {
   // hundreds of turns paints the first screen immediately; a highlight past the
   // first chunk forces enough entries into the DOM to scroll to
   const CHUNK = 30;
-  const lastMark = Math.max(-1, ...[...hlByNode.keys()].map((n) => entryPath.indexOf(resultOwners.get(n) ?? n)));
+  const marks = [...hlByNode.keys()].map(n => entryPath.indexOf(resultOwners.get(n) ?? n)).filter(i => i >= 0);
+  const lastMark = Math.max(-1, ...marks);
   const targetPosition = pendingTimelineNode == null ? -1 : entryPath.indexOf(resultOwners.get(pendingTimelineNode) ?? pendingTimelineNode);
-  // a live trace re-renders as it grows, so it renders whole: chunks loaded by scrolling
-  // would be dropped by the next refresh
   let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(CHUNK, lastMark + 3, targetPosition + 1));
-  const unlinkedCallsHtml = indexedCalls
-    .filter(({ call }) => !Number.isInteger(call.node) || call.node < 0 || call.node >= (trace.nodes || []).length)
-    .map((item) => {
+  // Preserve native Find even for collapsed call JSON and tracebacks.
+  // Defer layout in small groups, keeping expanded groups visible.
+  const groupCalls = unlinked.length > 256, groupSize = 24;
+  const unlinkedCallsHtml = unlinked.reverse()
+    .map((item, i) => {
       const error = modelCallError(item.call);
       const description = error ? `${error.type || "Error"}: ${error.message || "No error message"}` : item.call.model || "unlinked call";
       return (
+        (groupCalls && i % groupSize === 0
+          ? `<div class="model-calls" style="--rows:${Math.min(groupSize, unlinked.length - i)}">` : "") +
         `<details class="entry model-call${error ? " failed" : ""}" data-call-index="${item.index}">` +
         `<summary><span class="entry-num">C${String(item.index + 1).padStart(2, "0")}</span>` +
         `<span class="entry-role">${error ? "failed model call" : "model call"}</span><span class="entry-preview">${esc(description)}</span>` +
         `${callChipHtml(item)}<span class="entry-chev">›</span></summary>` +
         modelCallErrorHtml(item.call) +
-        `<pre class="entry-body">${esc(JSON.stringify(item.call, null, 2))}</pre></details>`
+        `<pre class="entry-body">${detailHtml(JSON.stringify(calls[item.index], null, 2))}</pre></details>` +
+        (groupCalls && ((i + 1) % groupSize === 0 || i + 1 === unlinked.length) ? "</div>" : "")
       );
     })
     .join("");
+  const head = errorsHtml + (systemPosition === -1 ? toolsHtml : "");
+  if (ep.bodyTag || (currentLive ? messagePages || entryPath.length > 4 * MESSAGE_PAGE : entryPath.length > 256)) {
+    const target = targetPosition >= 0 ? targetPosition : hl?.scrolled || !marks.length ? -1 : Math.min(...marks);
+    const estimate = ep.bodyTag && (!currentLive || ((!messagePages || messagePages.size > 1) &&
+      nodes.some(n => n.messageBytes || n.message?.content?.length > 49152)));
+    const layout = estimate ? transcriptPageSize(nodes, entryPath, container.clientWidth, !!currentLive) : null;
+    renderMessagePages(container, entryPath, entryHtml, required, head, unlinkedCallsHtml, { target, signal, scales, hl, ...layout });
+    return;
+  }
+  const blocks = [];
   container.innerHTML =
-    errorsHtml +
-    (systemPosition === -1 ? toolsHtml : "") +
-    entryPath.slice(0, rendered).map(entryHtml).join("") +
+    head +
+    entryPath.slice(0, rendered).map((i) => entryHtml(i, blocks)).join("") +
     (rendered < entryPath.length ? `<div id="tm-more" class="chart-empty">scroll for ${entryPath.length - rendered} more entries</div>` : "") +
     unlinkedCallsHtml;
-  if (hl && !hl.scrolled) {
-    const first = container.querySelector(".hl-entry");
-    // consume the one-shot flag only when the scroll lands: openEpisode renders
-    // twice (enrichment re-render), which detaches the first render's node
-    // before its scheduled scroll fires
-    if (first)
-      requestAnimationFrame(() => {
-        if (!first.isConnected) return;
-        hl.scrolled = true;
-        first.scrollIntoView({ block: "start", behavior: "smooth" });
-      });
-  }
+  fillEntryText(container, blocks);
+  blocks.length = 0;
+  observeTokenHosts(container, ep, signal, scales);
+  showTranscriptTarget(container, hl);
   if (rendered < entryPath.length) {
     const sentinel = container.querySelector("#tm-more");
-    entriesObserver = new IntersectionObserver((hits) => {
-      if (!hits.some((h) => h.isIntersecting)) return;
-      const next = entryPath.slice(rendered, rendered + CHUNK).map(entryHtml).join("");
+    entriesObserver = new IntersectionObserver((hits, observer) => {
+      if (entriesObserver !== observer || !hits.some((h) => h.isIntersecting)) return;
+      const next = entryPath.slice(rendered, rendered + CHUNK).map((i) => entryHtml(i, blocks)).join("");
       rendered += CHUNK;
       sentinel.insertAdjacentHTML("beforebegin", next);
+      fillEntryText(container, blocks);
+      blocks.length = 0;
+      observeTokenHosts(container, ep, signal, scales);
       if (rendered >= entryPath.length) {
         entriesObserver.disconnect();
         sentinel.remove();
@@ -4579,8 +6929,8 @@ function branchTokens(trace, path) {
   let input = null;
   let output = null;
   let previous = 0;
-  for (const call of trace.calls || []) {
-    if (!onPath.has(call.node) || !call.usage) continue;
+  for (const call of callList(trace.calls)) {
+    if (!call?.usage || !onPath.has(call.node)) continue;
     const usage = normalizedCallUsage(call.usage);
     if (usage.input == null) continue;
     const prompt = usage.input + (usage.cached ?? 0);
@@ -4599,7 +6949,11 @@ function renderMeta(ep, trace, branches) {
     `${value != null ? fmtReward(value) : "n/a"}</span></div>`;
   const rewardValue = trace && Object.keys(trace.rewards || {}).length ? trace.reward ?? null : null;
   parts.push(headline("reward", rewardValue));
-  parts.push(headline("advantage", trace?.info?.advantage ?? null));
+  if (ep.pendingInfo) {
+    parts.push(ep._infoError
+      ? '<button class="chip" data-retry-info>retry training details</button>'
+      : '<div class="meta-row muted">loading training details…</div>');
+  } else parts.push(headline("advantage", trace?.info?.advantage ?? null));
 
   if (trace) {
     const rewards = Object.entries(trace.rewards || {});
@@ -4645,7 +6999,7 @@ function renderMeta(ep, trace, branches) {
 
     if (branches.length > 1 && currentBranchIdx !== -1) {
       const branchIdx = Math.min(currentBranchIdx, branches.length - 1);
-      const path = branches[branchIdx] || [];
+      const path = branches.path(branchIdx) || [];
       const tokens = branchTokens(trace, path);
       parts.push(`<div class="meta-sec">branch ${branchIdx}</div>`);
       const nodes = path.map((i) => trace.nodes[i]);
@@ -4742,7 +7096,7 @@ function aggregateTimelineUsage(items) {
     .map((usage) => usage?.latest_context_tokens)
     .filter((value) => typeof value === "number");
   aggregate.latest_context_tokens = latestContextLengths.at(-1) ?? null;
-  aggregate.max_context_tokens = contextLengths.length ? Math.max(...contextLengths) : null;
+  aggregate.max_context_tokens = contextLengths.length ? contextLengths.reduce((a, b) => Math.max(a, b)) : null;
   return aggregate;
 }
 
@@ -4770,9 +7124,7 @@ function semanticUsageRows(usage, compact = true) {
 }
 
 function timelineSpanHtml(lane, span, start, total) {
-  const partial = span.started_at == null || span.ended_at == null;
-  const left = span.started_at == null ? 0 : Math.max(0, Math.min(100, ((span.started_at - start) / total) * 100));
-  const width = partial ? 0.35 : Math.max(0.35, Math.min(100 - left, ((span.ended_at - span.started_at) / total) * 100));
+  const { partial, left, width } = spanGeometry(span, start, total);
   const rows = [
     ["start", span.started_at == null ? "unknown" : timelineClock(span.started_at)],
     ["end", span.ended_at == null ? (span.status === "running" ? "open" : "unknown") : timelineClock(span.ended_at)],
@@ -4799,9 +7151,9 @@ function timelineSpanHtml(lane, span, start, total) {
   );
 }
 
-function timelineLaneHtml(lane, start, total) {
+function timelineLaneHtml(lane, start, total, strips) {
   const grids = [25, 50, 75].map((left) => `<i class="tl-gridline" style="left:${left}%"></i>`).join("");
-  const spans = (lane.spans || []).map((span) => timelineSpanHtml(lane, span, start, total)).join("");
+  const spans = timelineMarks(lane, start, total, strips);
   const duration = lane.started_at == null || lane.ended_at == null ? "—" : fmtDuration(lane.ended_at - lane.started_at);
   const ended = lane.ended_at == null ? (lane.status === "running" ? "open" : "unknown") : timelineClock(lane.ended_at);
   const model = lane.model
@@ -4851,6 +7203,7 @@ function timelineLegendHtml(edges) {
 }
 
 function renderTimeline() {
+  releaseTimelineWindow();
   const target = $("#tm-timeline");
   target.classList.remove("semantic-canvas");
   const timeline = currentTimeline;
@@ -4863,19 +7216,31 @@ function renderTimeline() {
     target.innerHTML = emptyState("no timeline", "this episode carries no agent traces");
     return;
   }
-  const starts = lanes.map((lane) => lane.started_at).filter((value) => value != null);
-  const ends = lanes.map((lane) => lane.ended_at ?? lane.started_at).filter((value) => value != null);
-  const start = starts.length ? Math.min(...starts) : 0;
-  const end = ends.length ? Math.max(...ends) : start + 1;
+  let start = Infinity, end = -Infinity;
+  for (const lane of lanes) {
+    if (lane.started_at != null) start = Math.min(start, lane.started_at);
+    const stop = lane.ended_at ?? lane.started_at;
+    if (stop != null) end = Math.max(end, stop);
+  }
+  if (start === Infinity) start = 0;
+  if (end === -Infinity) end = start + 1;
   const total = Math.max(1, end - start);
   const axis = [0, 0.25, 0.5, 0.75, 1]
     .map((fraction) => `<span style="left:${fraction * 100}%">${fraction ? fmtDuration(total * fraction) : "0"}</span>`)
     .join("");
+  const render = (lane, strips) => timelineLaneHtml(physicalBranch(lane, timeline, true), start, total, strips);
+  const strips = [];
+  const paged = lanes.length > 64;
   target.innerHTML =
     `<div class="tl-shell physical">` +
     `<div class="tl-head"><span>branches</span><div class="tl-axis">${axis}</div><span>duration / end</span><span>state / outcome</span></div>` +
-    lanes.map((lane) => timelineLaneHtml(lane, start, total)).join("") +
+    (paged ? '<div class="tl-window"></div>' : lanes.map(lane => render(lane, strips)).join("")) +
     `</div>`;
+  if (paged) mountTimelineLanes(target, lanes, render);
+  else if (strips.length) {
+    mountActivityStrips(target, strips);
+    watchTimeline(target, () => resizeActivityStrips(target));
+  }
 }
 
 const semanticNodeDetails = new Map();
@@ -4913,6 +7278,7 @@ function semanticNodeTip(event) {
 }
 
 function renderSemanticGraph() {
+  releaseTimelineWindow();
   const target = $("#tm-timeline");
   const wasSemantic = target.classList.contains("semantic-canvas");
   target.classList.add("semantic-canvas");
@@ -4988,18 +7354,17 @@ function renderSemanticGraph() {
       (left.startedAt ?? Infinity) - (right.startedAt ?? Infinity) ||
       left.label.localeCompare(right.label)
   );
-  for (const agent of agents) {
+  for (const [index, agent] of agents.entries()) {
+    agent.color = PALETTE[index % PALETTE.length];
+    agent.events = [];
+    agent.firstRow = Infinity;
+    agent.lastRow = -Infinity;
     agent.segments.sort((left, right) => left.contextIndex - right.contextIndex);
     agent.contextSegments = agent.segments.filter((segment) => !segment.compactionAttempt);
     agent.usage = aggregateTimelineUsage(agent.segments.map((segment) => segment.lane.usage));
     agent.contextUsage = new Map();
     const segmentsByContext = new Map();
-    for (const segment of agent.segments) {
-      if (!segmentsByContext.has(segment.contextIndex)) {
-        segmentsByContext.set(segment.contextIndex, []);
-      }
-      segmentsByContext.get(segment.contextIndex).push(segment);
-    }
+    for (const segment of agent.segments) appendToGroup(segmentsByContext, segment.contextIndex, segment);
     for (const [contextIndex, contextSegments] of segmentsByContext) {
       agent.contextUsage.set(
         contextIndex,
@@ -5022,6 +7387,7 @@ function renderSemanticGraph() {
       left.traceIndex - right.traceIndex ||
       left.nodeIndex - right.nodeIndex
   );
+  for (const event of events) if (!event.compactionAttempt) event.agent.events.push(event);
   if (!events.length) {
     target.innerHTML = emptyState("no semantic graph", "this trace has semantic contexts but no model calls");
     return;
@@ -5040,40 +7406,14 @@ function renderSemanticGraph() {
     targets.add(targetKey);
     indegree.set(targetKey, indegree.get(targetKey) + 1);
   };
-  const hasCausalPath = (sourceKey, targetKey) => {
-    const pending = [sourceKey];
-    const visited = new Set();
-    while (pending.length) {
-      const key = pending.pop();
-      if (key === targetKey) return true;
-      if (visited.has(key)) continue;
-      visited.add(key);
-      pending.push(...outgoing.get(key));
-    }
-    return false;
-  };
   edges.forEach((edge) => {
     addCausalLink(
       semanticNodeKey(edge.trace_index, edge.source_node),
       semanticNodeKey(edge.trace_index, edge.target_node)
     );
   });
-  for (const agent of agents) {
-    const agentEvents = events
-      .filter((event) => event.agent === agent && !event.compactionAttempt)
-      .sort(
-        (left, right) =>
-          (left.span.started_at ?? Infinity) - (right.span.started_at ?? Infinity) ||
-          left.nodeIndex - right.nodeIndex
-      );
-    for (let index = 1; index < agentEvents.length; index++) {
-      const sourceKey = agentEvents[index - 1].key;
-      const targetKey = agentEvents[index].key;
-      if (!hasCausalPath(sourceKey, targetKey) && !hasCausalPath(targetKey, sourceKey)) {
-        addCausalLink(sourceKey, targetKey);
-      }
-    }
-  }
+  // Each agent's events are a chronological subsequence of events.
+  connectAgentEvents(agents, events, eventByKey, outgoing, addCausalLink);
   const eventOrder = (leftKey, rightKey) => {
     const left = eventByKey.get(leftKey);
     const right = eventByKey.get(rightKey);
@@ -5084,24 +7424,20 @@ function renderSemanticGraph() {
     );
   };
   const ranks = new Map(events.map((event) => [event.key, 0]));
-  const ready = events
-    .filter((event) => indegree.get(event.key) === 0)
-    .map((event) => event.key)
-    .sort(eventOrder);
+  const ready = new TimelineHeap(eventOrder);
+  for (const event of events) if (indegree.get(event.key) === 0) ready.push(event.key);
   const ranked = new Set();
   while (ready.length) {
-    const sourceKey = ready.shift();
+    const sourceKey = ready.pop();
     ranked.add(sourceKey);
     for (const targetKey of outgoing.get(sourceKey)) {
       ranks.set(targetKey, Math.max(ranks.get(targetKey), ranks.get(sourceKey) + 1));
       indegree.set(targetKey, indegree.get(targetKey) - 1);
-      if (indegree.get(targetKey) === 0) {
-        ready.push(targetKey);
-        ready.sort(eventOrder);
-      }
+      if (indegree.get(targetKey) === 0) ready.push(targetKey);
     }
   }
-  let fallbackRank = Math.max(0, ...ranks.values()) + 1;
+  let fallbackRank = 1;
+  for (const rank of ranks.values()) fallbackRank = Math.max(fallbackRank, rank + 1);
   for (const event of events) {
     if (!ranked.has(event.key)) ranks.set(event.key, fallbackRank++);
   }
@@ -5112,6 +7448,8 @@ function renderSemanticGraph() {
     const row = rowByRank.get(ranks.get(event.key));
     row.events.push(event);
     event.row = row.index;
+    event.agent.firstRow = Math.min(event.agent.firstRow, row.index);
+    event.agent.lastRow = Math.max(event.agent.lastRow, row.index);
   }
 
   segments.forEach((segment) => {
@@ -5193,40 +7531,13 @@ function renderSemanticGraph() {
     (row) => row.events.some((event) => !collapsedEventKeys.has(event.key)) || collapsedRunRows.has(row.index)
   );
 
-  // The earliest, shallowest agent owns the centered execution spine. Other
-  // agents occupy symmetric, reusable fan-out slots around it.
-  for (const agent of agents) {
-    const agentEvents = events.filter((event) => event.agent === agent);
-    agent.firstRow = Math.min(...agentEvents.map((event) => event.row));
-    agent.lastRow = Math.max(...agentEvents.map((event) => event.row));
-  }
   const rootAgent = agents[0];
   for (const agent of agents) {
     agent.displayLabel = agent === rootAgent
       ? agent.label === "agent" ? "root agent" : `root · ${agent.label}`
       : agent.label;
   }
-  rootAgent.offset = 0;
-  const assignedAgents = [];
-  const fanOffset = (slot) => (slot % 2 === 0 ? -(slot / 2 + 1) : (slot + 1) / 2);
-  for (const agent of agents
-    .filter((candidate) => candidate !== rootAgent)
-    .sort((left, right) => left.firstRow - right.firstRow || left.depth - right.depth)) {
-    let slot = 0;
-    let offset = fanOffset(slot);
-    while (
-      assignedAgents.some(
-        (other) =>
-          other.offset === offset &&
-          other.firstRow <= agent.lastRow &&
-          agent.firstRow <= other.lastRow
-      )
-    ) {
-      offset = fanOffset(++slot);
-    }
-    agent.offset = offset;
-    assignedAgents.push(agent);
-  }
+  const radius = placeAgents(agents);
 
   const sidePadding = 44;
   const laneMinWidth = 340;
@@ -5236,7 +7547,6 @@ function renderSemanticGraph() {
   const turnLabelOffset = turnMarkWidth / 2 + 9;
   const turnHitWidth = 124;
   const turnHitHeight = 40;
-  const radius = Math.max(...agents.map((agent) => Math.abs(agent.offset)), 0);
   const slotCount = radius * 2 + 1;
   const viewportWidth = Math.max(320, target.clientWidth);
   const laneWidth = Math.min(
@@ -5272,8 +7582,7 @@ function renderSemanticGraph() {
     if (edge.type !== "compaction_attempt") continue;
     const sourceKey = semanticNodeKey(edge.trace_index, edge.source_node);
     const targetKey = semanticNodeKey(edge.trace_index, edge.target_node);
-    if (!attemptsBySource.has(sourceKey)) attemptsBySource.set(sourceKey, []);
-    attemptsBySource.get(sourceKey).push(targetKey);
+    appendToGroup(attemptsBySource, sourceKey, targetKey);
   }
   const attemptSpread = Math.min(96, laneWidth * 0.27);
   for (const [sourceKey, targetKeys] of attemptsBySource) {
@@ -5346,63 +7655,63 @@ function renderSemanticGraph() {
       `H${targetX}`
     );
   };
-  const paths = edges
-    .map((edge) => {
-      if (edge.type === "continuation") return "";
-      const source = positions.get(semanticNodeKey(edge.trace_index, edge.source_node));
-      const destination = positions.get(semanticNodeKey(edge.trace_index, edge.target_node));
-      if (!source || !destination) return "";
-      const kind = semanticEdgeKind(edge.type);
-      let path;
-      if (source.x === destination.x) {
-        const portY = turnMarkHeight / 2 + 1;
-        path = `M${source.x} ${source.y + portY}L${destination.x} ${destination.y - portY}`;
-      } else if (edge.type === "subagent_return") {
-        path = roundedReturnPath(source, destination);
-      } else {
-        const direction = Math.sign(destination.x - source.x);
-        const portX = turnMarkWidth / 2 + 1;
-        const portY = turnMarkHeight * 0.35;
-        const sourceX = source.x + direction * portX;
-        const sourceY = source.y + portY;
-        const targetX = destination.x - direction * portX;
-        const targetY = destination.y - portY;
-        const handle = Math.min(laneWidth * 0.3, Math.max(70, Math.abs(targetX - sourceX) * 0.35));
-        path = `M${sourceX} ${sourceY}C${sourceX + direction * handle} ${sourceY},${targetX - direction * handle} ${targetY},${targetX} ${targetY}`;
-      }
-      return `<path class="sg-edge ${kind}" d="${path}" marker-end="url(#sg-arrow-${kind})"></path>`;
-    })
-    .join("");
+  const paths = [];
+  for (const edge of edges) {
+    if (edge.type === "continuation") continue;
+    const source = positions.get(semanticNodeKey(edge.trace_index, edge.source_node));
+    const destination = positions.get(semanticNodeKey(edge.trace_index, edge.target_node));
+    if (!source || !destination) continue;
+    const kind = semanticEdgeKind(edge.type);
+    let path;
+    if (source.x === destination.x) {
+      const portY = turnMarkHeight / 2 + 1;
+      path = `M${source.x} ${source.y + portY}L${destination.x} ${destination.y - portY}`;
+    } else if (edge.type === "subagent_return") {
+      path = roundedReturnPath(source, destination);
+    } else {
+      const direction = Math.sign(destination.x - source.x);
+      const portX = turnMarkWidth / 2 + 1;
+      const portY = turnMarkHeight * 0.35;
+      const sourceX = source.x + direction * portX;
+      const sourceY = source.y + portY;
+      const targetX = destination.x - direction * portX;
+      const targetY = destination.y - portY;
+      const handle = Math.min(laneWidth * 0.3, Math.max(70, Math.abs(targetX - sourceX) * 0.35));
+      path = `M${sourceX} ${sourceY}C${sourceX + direction * handle} ${sourceY},${targetX - direction * handle} ${targetY},${targetX} ${targetY}`;
+    }
+    paths.push({ path, source, destination, kind });
+  }
   const collapsedRunsBySegment = new Map(segments.map((segment) => [segment.key, []]));
   for (const run of collapseRuns) {
     if (!run.expanded) collapsedRunsBySegment.get(run.segment.key).push(run);
   }
-  const lifelines = segments
-    .map((segment) => {
-      if (segment.compactionAttempt || !segment.firstEvent || !segment.lastEvent) return "";
-      const first = positions.get(segment.firstEvent.key);
-      const last = positions.get(segment.lastEvent.key);
-      const color = PALETTE[agents.indexOf(segment.agent) % PALETTE.length];
-      const gaps = collapsedRunsBySegment
-        .get(segment.key)
-        .map((run) => rows[run.firstEvent.row].y)
-        .sort((left, right) => left - right);
-      const startY = first.y - 13;
-      const endY = last.y + 16;
-      const gapHalfHeight = 14;
-      let cursorY = startY;
-      let path = "";
-      for (const gapY of gaps) {
-        const gapStart = Math.max(cursorY, gapY - gapHalfHeight);
-        const gapEnd = Math.min(endY, gapY + gapHalfHeight);
-        if (gapStart > cursorY) path += `M${first.x} ${cursorY}V${gapStart}`;
-        cursorY = gapEnd;
-      }
-      if (cursorY < endY) path += `M${first.x} ${cursorY}V${endY}`;
-      return `<path class="sg-lifeline" d="${path}" style="--lane-color:${color}"></path>`;
-    })
-    .join("");
-  const laneBands = Array.from({ length: slotCount }, (_, index) => {
+  const lifelines = [];
+  for (const segment of segments) {
+    if (segment.compactionAttempt || !segment.firstEvent || !segment.lastEvent) continue;
+    const first = positions.get(segment.firstEvent.key);
+    const last = positions.get(segment.lastEvent.key);
+    const color = segment.agent.color;
+    const gaps = collapsedRunsBySegment
+      .get(segment.key)
+      .map((run) => rows[run.firstEvent.row].y)
+      .sort((left, right) => left - right);
+    const startY = first.y - 13;
+    const endY = last.y + 16;
+    const gapHalfHeight = 14;
+    let cursorY = startY;
+    let path = "";
+    for (const gapY of gaps) {
+      const gapStart = Math.max(cursorY, gapY - gapHalfHeight);
+      const gapEnd = Math.min(endY, gapY + gapHalfHeight);
+      if (gapStart > cursorY) path += `M${first.x} ${cursorY}V${gapStart}`;
+      cursorY = gapEnd;
+    }
+    if (cursorY < endY) path += `M${first.x} ${cursorY}V${endY}`;
+    lifelines.push({ path, first, last, color });
+  }
+  const laneBands = area => Array.from({ length: slotCount }, (_, index) => {
+    const x = graphLeft + index * laneWidth;
+    if (area && (x + laneWidth < area.left || x > area.right)) return "";
     const offset = index - radius;
     return (
       `<div class="sg-lane-band ${offset === 0 ? "root" : ""}" ` +
@@ -5410,12 +7719,13 @@ function renderSemanticGraph() {
     );
   })
     .join("");
-  const agentLabels = segments
+  const agentLabels = area => segments
     .filter((segment) => !segment.compactionAttempt)
     .map((segment) => {
       if (!segment.firstEvent) return "";
       const position = positions.get(segment.firstEvent.key);
-      const color = PALETTE[agents.indexOf(segment.agent) % PALETTE.length];
+      if (area && !area.contains(position, 220 + 16 * segment.agent.displayLabel.length)) return "";
+      const color = segment.agent.color;
       const successor = segment.unlinked
         ? "semantic link missing"
         : segment.isCompacted ? "new compacted context" : `context ${segment.contextIndex}`;
@@ -5457,11 +7767,12 @@ function renderSemanticGraph() {
       );
     })
     .join("");
-  const turns = events
-    .filter((event) => !collapsedEventKeys.has(event.key))
+  const turns = area => events
     .map((event) => {
+      if (collapsedEventKeys.has(event.key)) return "";
       const position = positions.get(event.key);
-      const color = PALETTE[agents.indexOf(event.agent) % PALETTE.length];
+      if (area && !area.contains(position)) return "";
+      const color = event.agent.color;
       const attemptClass = event.compactionAttempt
         ? ` compaction-attempt ${event.compactionAttempt.accepted ? "accepted" : "rejected"}`
         : "";
@@ -5478,13 +7789,14 @@ function renderSemanticGraph() {
       );
     })
     .join("");
-  const runControls = collapseRuns
+  const runControls = area => collapseRuns
     .map((run) => {
-      const color = PALETTE[agents.indexOf(run.segment.agent) % PALETTE.length];
+      const color = run.segment.agent.color;
       const position = positions.get(run.firstEvent.key) || {
         x: rootX + run.segment.agent.offset * laneWidth,
         y: rows[run.firstEvent.row].y,
       };
+      if (area && !area.contains(position)) return "";
       const width = 58;
       const height = 20;
       const centerX = position.x;
@@ -5501,14 +7813,13 @@ function renderSemanticGraph() {
     })
     .join("");
 
+  const controls = area => laneBands(area) + semanticLinks(area, width, height, markers, lifelines, paths) +
+    agentLabels(area) + turns(area) + runControls(area);
+  const paged = positions.size + segments.length > 320;
   target.innerHTML =
     timelineLegendHtml(edges) +
     `<div class="sg-shell" style="width:${width}px;height:${height}px">` +
-    laneBands +
-    `<svg class="sg-edge-layer" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true"><defs>${markers}</defs>${lifelines}${paths}</svg>` +
-    agentLabels +
-    turns +
-    runControls +
+    (paged ? '<div class="sg-controls"></div>' : controls(null)) +
     `</div>`;
   if (preserveViewport) {
     target.scrollLeft = previousScrollLeft;
@@ -5519,6 +7830,7 @@ function renderSemanticGraph() {
     target.scrollLeft = Math.max(0, rootX - visibleCenter);
     target.scrollTop = 0;
   }
+  if (paged) mountSemanticWindow(target, controls);
 }
 
 function semanticInspectorRows(rows) {
@@ -5595,227 +7907,14 @@ function openSemanticScopeInspector(scope) {
   $("#sg-inspector").hidden = false;
 }
 
-function replayClock(seconds) {
-  const safe = Math.max(0, seconds || 0);
-  const minutes = Math.floor(safe / 60);
-  return `${minutes}:${(safe % 60).toFixed(1).padStart(4, "0")}`;
-}
-
-function replayEvents(trace, branches, skipInference = false) {
-  const path = currentPath(trace, branches);
-  const callsByNode = new Map();
-  (trace.calls || []).forEach((call) => {
-    if (Number.isInteger(call.node) && !callsByNode.has(call.node)) callsByNode.set(call.node, call);
-  });
-  const raw = path.map((nodeIndex) => {
-    const node = trace.nodes[nodeIndex];
-    const linked = callsByNode.get(nodeIndex);
-    const callStart = linked?.time?.start;
-    const callEnd = linked?.time?.end;
-    const timestamp = node.timestamp;
-    const start = callStart > 0 ? callStart : timestamp > 0 ? timestamp : null;
-    const end = callEnd > 0 ? callEnd : start;
-    return { node, linked, start, end, timed: start != null };
-  });
-  // Prompt nodes can be committed at response time even though the model saw
-  // them before the request. Place that context no later than its call start.
-  let previousCall = -1;
-  for (let i = 0; i < raw.length; i++) {
-    const callStart = raw[i].linked?.time?.start;
-    if (!(callStart > 0)) continue;
-    for (let j = previousCall + 1; j < i; j++) {
-      if (raw[j].start == null || raw[j].start > callStart) raw[j].start = raw[j].end = callStart;
-    }
-    previousCall = i;
-  }
-  const timestamps = raw.flatMap((event) => [event.start, event.end]).filter((value) => value != null);
-  const origin = timestamps.length ? Math.min(...timestamps) : 0;
-  let cursor = 0;
-  let events = raw.map((event) => {
-    const at = event.start == null ? cursor : Math.max(cursor, event.start - origin);
-    const end = event.end == null ? at : Math.max(at, event.end - origin);
-    cursor = end;
-    return { ...event, at, end };
-  });
-  if (skipInference) {
-    let virtualClock = 0;
-    let previous = null;
-    events = events.map((event) => {
-      const role = event.node.message?.role;
-      if (role === "tool" && previous) virtualClock += Math.max(0, event.at - previous.end);
-      previous = event;
-      return { ...event, at: virtualClock, end: virtualClock };
-    });
-  }
-  return {
-    events,
-    duration: events.reduce((maximum, event) => Math.max(maximum, event.end), 0),
-    hasTiming: events.some((event) => event.timed),
-  };
-}
-
-function replayNodeHtml(event, elapsed, pendingTools) {
-  const message = event.node.message || {};
-  const role = message.role || "unknown";
-  const complete = elapsed >= event.end;
-  const duration = event.end - event.at;
-  const progress = complete || duration <= 0 ? 1 : Math.max(0, Math.min(1, (elapsed - event.at) / duration));
-  const content = messageText(message);
-  const reasoning = replay?.showThinking ? reasoningText(message.reasoning_content ?? message.reasoning) : "";
-  const streamed = reasoning ? `thinking\n${reasoning}\n\n${content}` : content;
-  const visible = event.linked && !complete ? streamed.slice(0, Math.floor(streamed.length * progress)) : streamed;
-  const stamp = event.timed ? `+${replayClock(event.at)}` : "untimed";
-  const callDuration = event.end - event.at;
-  let body = "";
-  if (role === "system") body = `<span class="replay-system"># system\n${esc(visible)}</span>`;
-  else if (role === "user") body = `<span class="replay-user">❯ ${esc(visible)}</span>`;
-  else if (role === "tool") body = `<span class="replay-output">${esc(visible)}</span>`;
-  else body = `<span class="replay-assistant">${esc(visible)}</span>`;
-  if (event.linked && !complete) {
-    const usage = normalizedCallUsage(event.linked.usage);
-    const details = [event.linked.model, usage.output == null ? null : `${fmtCompact(usage.output)} output tok`]
-      .filter(Boolean)
-      .join(" · ");
-    body =
-      `<div class="replay-model-wait"><span>model responding${details ? ` · ${esc(details)}` : ""}</span>` +
-      `<span>${fmtDuration(elapsed - event.at)} / ${fmtDuration(callDuration)}</span>` +
-      `<i><b style="width:${(progress * 100).toFixed(2)}%"></b></i></div>` +
-      body;
-  }
-  if (complete) {
-    for (const call of message.tool_calls || []) {
-      const id = call.id ?? call.tool_call_id;
-      if (id) pendingTools.set(id, toolCallText(call));
-      body += `<span class="replay-command">$ ${esc(toolCallText(call))}</span>`;
-    }
-    const resultId = message.tool_call_id;
-    if (resultId) pendingTools.delete(resultId);
-    else if (role === "tool" && pendingTools.size) pendingTools.delete(pendingTools.keys().next().value);
-  }
-  return `<div class="replay-event ${esc(role)}"><span class="replay-stamp">${stamp}</span><div>${body}</div></div>`;
-}
-
-function paintReplay(force = false) {
-  if (!replay) return;
-  const output = $("#replay-output");
-  if (!output) return;
-  const frame = Math.floor(replay.elapsed * 20);
-  if (!force && frame === replay.lastFrame) return;
-  replay.lastFrame = frame;
-  const previousScrollTop = output.scrollTop;
-  const pendingTools = new Map();
-  let html = "";
-  for (const event of replay.events) {
-    if (event.at > replay.elapsed) break;
-    html += replayNodeHtml(event, replay.elapsed, pendingTools);
-  }
-  if (pendingTools.size)
-    html += [...pendingTools.values()]
-      .map((command) => `<div class="replay-running"><span class="replay-spinner"></span>${esc(command)} running</div>`)
-      .join("");
-  output.innerHTML = html || `<div class="replay-wait">waiting for the first recorded event…</div>`;
-  const progress = $("#replay-progress");
-  if (progress) progress.value = replay.duration ? String((replay.elapsed / replay.duration) * 1000) : "1000";
-  const time = $("#replay-time");
-  if (time) time.textContent = `${replayClock(replay.elapsed)} / ${replayClock(replay.duration)}`;
-  const play = $("#replay-play");
-  if (play) play.textContent = replay.playing ? "pause" : replay.elapsed >= replay.duration ? "replay" : "play";
-  output.scrollTop = replay.followOutput ? output.scrollHeight : previousScrollTop;
-}
-
-function stopReplay() {
-  if (!replay) return;
-  replay.playing = false;
-  if (replay.raf) cancelAnimationFrame(replay.raf);
-  replay.raf = null;
-}
-
-function setReplayThinking(show) {
-  if (!replay) return;
-  replay.showThinking = show;
-  const control = $("#replay-show-thinking");
-  if (control) control.checked = show;
-  replay.lastFrame = -1;
-  paintReplay(true);
-}
-
-function setReplayFollow(follow) {
-  if (!replay) return;
-  replay.followOutput = follow;
-  const output = $("#replay-output");
-  if (output) output.scrollTop = follow ? output.scrollHeight : 0;
-  $("#replay-top")?.classList.toggle("active", !follow);
-  $("#replay-live")?.classList.toggle("active", follow);
-}
-
-function replayTick(now) {
-  if (!replay?.playing) return;
-  replay.elapsed = Math.min(replay.duration, ((now - replay.wallStarted) / 1000) * replay.speed);
-  if (replay.elapsed >= replay.duration) stopReplay();
-  paintReplay();
-  if (replay?.playing) replay.raf = requestAnimationFrame(replayTick);
-}
-
-function playReplay() {
-  if (!replay) return;
-  if (replay.elapsed >= replay.duration) replay.elapsed = 0;
-  replay.playing = true;
-  replay.wallStarted = performance.now() - (replay.elapsed / replay.speed) * 1000;
-  replay.raf = requestAnimationFrame(replayTick);
-  paintReplay(true);
-}
-
-function renderReplay(trace, branches) {
-  const container = $("#tm-messages");
-  entriesObserver?.disconnect();
-  if (!trace) {
-    container.innerHTML = emptyState("no trace to replay", "this episode carries no trace data");
-    return;
-  }
-  stopReplay();
-  const timing = replayEvents(trace, branches);
-  replay = {
-    ...timing,
-    trace,
-    branches,
-    skipInference: false,
-    showThinking: true,
-    followOutput: true,
-    elapsed: 0,
-    speed: 8,
-    playing: false,
-    raf: null,
-    lastFrame: -1,
-    wallStarted: 0,
-  };
-  container.innerHTML =
-    `<div class="replay-shell"><div class="replay-bar"><span class="replay-lights">● ● ●</span>` +
-    `<span class="replay-title">${esc(trace.agent?.name || "agent")} · terminal replay</span>` +
-    `<span id="replay-timing-badge" class="chip">${timing.hasTiming ? "recorded timing · inferred token cadence" : "untimed trace"}</span></div>` +
-    `<div class="replay-controls"><button id="replay-restart" class="btn">↺</button><button id="replay-play" class="btn">play</button>` +
-    `<button id="replay-top" class="btn" title="scroll to the beginning (Home)">↑ top</button>` +
-    `<button id="replay-live" class="btn active" title="follow new output (End)">↓ live</button>` +
-    `<input id="replay-progress" type="range" min="0" max="1000" value="0" aria-label="replay position">` +
-    `<span id="replay-time">${replayClock(0)} / ${replayClock(timing.duration)}</span>` +
-    `<label class="replay-skip"><input id="replay-skip-inference" type="checkbox"> skip inference</label>` +
-    `<label class="replay-skip" title="Press T"><input id="replay-show-thinking" type="checkbox" checked> thinking <kbd>T</kbd></label>` +
-    `<span class="replay-control-label">speed</span>` +
-    `<select id="replay-speed" aria-label="replay speed"><option value="0.5">0.5×</option><option value="1">1×</option>` +
-    `<option value="2">2×</option><option value="4">4×</option><option value="8" selected>8×</option>` +
-    `<option value="16">16×</option><option value="32">32×</option></select></div>` +
-    `<div id="replay-output" class="replay-output-pane"></div></div>`;
-  paintReplay(true);
-  playReplay();
-}
-
 async function setTraceView(view, { persist = true } = {}) {
   if (persist && view !== "replay") preferredTraceView = view;
   stopReplay();
+  replay = null;
   traceView = view;
   setActive("#tm-view", "view", view);
-  if (view === "timeline" || view === "semantic") await ensureTimeline();
-  renderEpisode();
   savePrefs();
+  await showTraceView();
 }
 
 /* trace indices in the order their agents started */
@@ -5824,15 +7923,38 @@ function traceOrder(traces) {
   return traces.map((_, i) => i).sort((a, b) => start(traces[a]) - start(traces[b]));
 }
 
+function refreshEvidenceTabs(trace, branches) {
+  const traceTabs = $("#tm-trace-tabs");
+  const graph = traceView === "timeline" || traceView === "semantic";
+  const evidence = currentEvidenceView != null;
+  const branchTabs = $("#tm-branch-tabs");
+  const taskFields = Object.entries(trace?.task?.data || {}).filter(([key, value]) => !TASK_SCAFFOLD_FIELDS.has(key) && value != null);
+  const judgeCalls = Array.isArray(trace?.info?.judge_calls) ? trace.info.judge_calls : [];
+  const hasEvidence = taskFields.length > 0 || judgeCalls.length > 0;
+  branchTabs.hidden = branches.length <= 1 && !hasEvidence;
+  const evidenceTabs = $("#tm-evidence-tabs");
+  evidenceTabs.hidden = !hasEvidence;
+  evidenceTabs.innerHTML =
+    (taskFields.length
+      ? `<button data-evidence="task" class="${currentEvidenceView === "task" ? "active" : ""}">task data</button>`
+      : "") +
+    (judgeCalls.length
+      ? `<button data-evidence="judge" class="${currentEvidenceView === "judge" ? "active" : ""}">judging · ${judgeCalls.length}</button>`
+      : "");
+  $("#tm-tabs-row").hidden = graph || (traceTabs.hidden && branchTabs.hidden && evidenceTabs.hidden);
+  showBranchTabs(branchTabs, branches.length, evidence ? null : currentBranchIdx);
+}
+
 function renderEpisode() {
   const ep = currentEpisode;
   if (!ep) return;
   const traces = ep.traces || [];
-  if (currentTraceIdx >= traces.length) currentTraceIdx = traceOrder(traces)[0] ?? 0;
+  if (currentTraceIdx < 0 || currentTraceIdx >= traces.length) currentTraceIdx = traceOrder(traces)[0] ?? 0;
   const trace = traces[currentTraceIdx];
   updateHash();
   const branches = trace ? traceBranches(trace) : [];
   if (currentBranchIdx >= branches.length) currentBranchIdx = 0;
+  cancelStaleTokens(ep);
   // the episode's own errors sit above the agent and branch selectors: they belong to
   // the whole episode, not to whichever trace is open
   const episodeErrors = $("#tm-episode-errors");
@@ -5847,36 +7969,22 @@ function renderEpisode() {
           .map(([trace, i]) => `<button data-trace="${i}" class="${i === currentTraceIdx ? "active" : ""}${trace.is_timeout ? " timeout" : trace.ok ? "" : " err"}">${esc(trace.agent?.name || "agent")}</button>`)
           .join("")
       : "";
-  const branchTabs = $("#tm-branch-tabs");
-  const taskFields = Object.entries(trace?.task?.data || {}).filter(([key, value]) => !TASK_SCAFFOLD_FIELDS.has(key) && value != null);
-  const judgeCalls = Array.isArray(trace?.info?.judge_calls) ? trace.info.judge_calls : [];
-  const hasEvidence = taskFields.length > 0 || judgeCalls.length > 0;
-  branchTabs.hidden = branches.length <= 1 && !hasEvidence;
-  branchTabs.innerHTML =
-    !branchTabs.hidden
-      ? branches
-          .map((_, i) => `<button data-branch="${i}" class="${currentEvidenceView == null && i === currentBranchIdx ? "active" : ""}">branch ${i}</button>`)
-          .join("") +
-        (branches.length > 1
-          ? `<button data-branch="-1" class="${currentEvidenceView == null && currentBranchIdx === -1 ? "active" : ""}" title="all branches concatenated top to bottom">all</button>`
-          : "")
-      : "";
-  const evidenceTabs = $("#tm-evidence-tabs");
-  evidenceTabs.hidden = !hasEvidence;
-  evidenceTabs.innerHTML =
-    (taskFields.length
-      ? `<button data-evidence="task" class="${currentEvidenceView === "task" ? "active" : ""}">task data</button>`
-      : "") +
-    (judgeCalls.length
-      ? `<button data-evidence="judge" class="${currentEvidenceView === "judge" ? "active" : ""}">judging · ${judgeCalls.length}</button>`
-      : "");
   setActive("#trace-view-mode", "mode", state.traces.viewMode);
-  renderRolloutList();
   const timeline = traceView === "timeline";
   const semantic = traceView === "semantic";
   const replaying = traceView === "replay";
   const graph = timeline || semantic;
   const evidence = currentEvidenceView != null;
+  if (graph || replaying) {
+    releaseTokenView();
+    releaseMessagePages();
+    entriesObserver?.disconnect();
+    entriesObserver = null;
+    clearSemanticTranscriptOrigin();
+    // Drop the old transcript before sidebar and tab measurements
+    // can force the browser to lay it out again.
+    $("#tm-messages").replaceChildren();
+  }
   const semanticAvailable = timelineHasSemantic();
   const semanticButton = $('#tm-view [data-view="semantic"]');
   semanticButton.disabled = currentTimeline != null && !semanticAvailable;
@@ -5898,22 +8006,53 @@ function renderEpisode() {
   $("#trace-modal").classList.toggle("semantic-view", semantic);
   $("#tm-semantic-nav").hidden = !semantic;
   if (semantic) renderSemanticEpisodeNav();
-  $("#tm-tabs-row").hidden = graph || (traceTabs.hidden && branchTabs.hidden && evidenceTabs.hidden);
+  else renderRolloutList();
+  refreshEvidenceTabs(trace, branches);
+  const canvas = $("#tm-timeline");
+  timelineTip.hidden = true;
+  if (!graph && !canvas.hidden) {
+    timelineScroll = {
+      semantic: canvas.classList.contains("semantic-canvas"),
+      left: canvas.scrollLeft,
+      top: canvas.scrollTop,
+    };
+  }
   $("#tm-messages").hidden = graph;
-  $("#tm-timeline").hidden = !graph;
+  canvas.hidden = !graph;
   $("#trace-view-mode").hidden = graph || evidence || replaying || live;
   $("#token-signal").closest(".dd-select").hidden = graph || evidence || replaying || live;
+  if (ep._annotationsPending) retrySignalCoverage();
   $("#tm-collapse").hidden = graph || evidence || replaying;
   $("#tm-expand").hidden = graph || evidence || replaying;
+  if (!graph) {
+    releaseTimelineWindow();
+    canvas.replaceChildren();
+  }
   if (!semantic) {
+    semanticNodeDetails.clear();
+    semanticScopeDetails.clear();
+    $("#sg-inspector-body").replaceChildren();
     semanticSelection = null;
     $("#sg-inspector").hidden = true;
   }
   setActive("#tm-view", "view", traceView);
-  if (timeline) renderTimeline();
+  if (graph && !currentTimeline) {
+    releaseTimelineWindow();
+    canvas.classList.remove("semantic-canvas");
+    canvas.innerHTML = timelineError
+      ? emptyState("could not load timeline", timelineError) + '<button class="chip" data-retry-timeline>retry</button>'
+      : '<div class="chart-empty">loading timeline…</div>';
+  } else if (timeline) renderTimeline();
   else if (semantic) renderSemanticGraph();
   else if (replaying) renderReplay(trace, branches);
   else renderMessages(ep, trace, branches);
+  if (graph && currentTimeline && timelineScroll) {
+    if (timelineScroll.semantic === semantic) {
+      canvas.scrollLeft = timelineScroll.left;
+      canvas.scrollTop = timelineScroll.top;
+    }
+    timelineScroll = null;
+  }
   renderMeta(ep, trace, branches);
 }
 
@@ -5922,6 +8061,10 @@ function renderEpisode() {
    addressed: [^id] markers reference JSON citation lines, each one a trace
    address plus a verbatim quote the frontend re-checks against the files. */
 
+function runReport(wanted = null) {
+  return {loaded: false, files: [], file: null, wanted, citations: {}, order: [], verify: new Map()};
+}
+
 async function initReport() {
   state.report.loaded = true;
   await refreshReport();
@@ -5929,66 +8072,297 @@ async function initReport() {
 
 async function refreshReport() {
   const rep = state.report;
-  const data = await api(`/api/runs/${encodeURIComponent(state.run)}/reports`);
-  if (state.report !== rep) return;
-  rep.files = data.reports;
+  rep.listing?.abort();
+  const request = rep.listing = new AbortController();
+  const params = new URLSearchParams({ version: rep.version || "", selected: rep.wanted || rep.file || "" });
+  const current = !rep.wanted && rep.files.find(f => f.file === rep.file);
+  if (rep.version && current?.version) params.set("previous", current.version);
+  let data;
+  try {
+    const path = `api/runs/${encodeURIComponent(state.run)}/reports?${params}`;
+    data = await readView(path, request.signal);
+  } catch (err) {
+    if (request.signal.aborted) return;
+    throw err;
+  } finally {
+    if (rep.listing === request) rep.listing = null;
+  }
+  if (request.signal.aborted) return;
+  if (data.updated) {
+    const from = rep.files.indexOf(current);
+    rep.files.splice(from, 1);
+    rep.files.splice(data.index, 0, data.updated);
+    rep.version = data.version;
+    if (from !== data.index || current.title !== data.updated.title) renderReportSelect(from, data.index);
+  } else if (data.reports) {
+    rep.files = data.reports;
+    rep.version = data.version;
+  } else if (!rep.wanted && (rep.document || !rep.files.length)) return;
+
   if (!rep.files.length) {
+    clearReport(rep);
     rep.file = null;
-    rep.text = null;
     renderReportSelect();
-    $("#report-verify").textContent = "";
-    $("#report-status").textContent = "";
     $("#report-body").innerHTML = emptyState("no reports yet", "markdown files in <run>/reports/ appear here");
     return;
   }
-  const wanted = rep.wanted && rep.files.find((f) => f.file === rep.wanted)?.file;
+  const entry = (rep.wanted && rep.files.find((f) => f.file === rep.wanted))
+    || rep.files.find((f) => f.file === rep.file) || rep.files[0];
   rep.wanted = null;
-  const target = wanted || (rep.file && rep.files.find((f) => f.file === rep.file)?.file) || rep.files[0].file;
-  const entry = rep.files.find((f) => f.file === target);
-  const changed = target !== rep.file || entry.mtime !== rep.mtime;
-  rep.file = target;
-  renderReportSelect();
-  if (changed) await loadReport();
+  const changed = rep.file !== entry.file;
+  rep.file = entry.file;
+  if (changed || data.reports) renderReportSelect();
+  if (rep.document === entry.version || rep.request?.version === entry.version) return;
+  await loadReport(data.preview);
 }
 
-async function loadReport() {
+async function loadReport(preview) {
   const rep = state.report;
   const file = rep.file;
-  const data = await api(`/api/runs/${encodeURIComponent(state.run)}/report?file=${encodeURIComponent(file)}`);
-  if (state.report !== rep || rep.file !== file) return;
-  rep.text = data.text;
-  rep.mtime = data.mtime;
-  renderReport();
-  if (state.tab === "report") updateHash();
+  const entry = rep.files.find((f) => f.file === file);
+  if (!entry) return;
+  clearReport(rep, file);
+  const request = rep.request = new AbortController();
+  request.version = entry.version;
+  try {
+    const data = preview?.file === file ? preview :
+      await readViewBody(`/api/runs/${encodeURIComponent(state.run)}/report?file=${encodeURIComponent(file)}&plain=true`, request.signal, "report");
+    if (request.signal.aborted) return;
+    await renderReport(typeof data === "string" ? data : data.text);
+    if (request.signal.aborted) return;
+    rep.document = entry.version;
+    if (state.tab === "report") updateHash();
+  } catch (err) {
+    if (request.signal.aborted) return;
+    $("#report-body").innerHTML = emptyState("report unavailable", "reload this report to try again");
+    toastMsg(esc(String(err)));
+  } finally {
+    if (rep.request === request) rep.request = null;
+  }
 }
 
-function renderReportSelect() {
+function renderReportSelect(from = -1, to = -1) {
   const rep = state.report;
   const sel = $("#report-select");
   sel.disabled = !rep.files.length;
-  sel.innerHTML = rep.files.length
-    ? rep.files
-        .map((f) => `<option value="${esc(f.file)}" ${f.file === rep.file ? "selected" : ""}>${esc(f.title || f.file)}</option>`)
-        .join("")
-    : `<option>no reports</option>`;
+  if (from >= 0 && sel.options[from]?.value === rep.file) {
+    const option = sel.options[from];
+    option.textContent = rep.files[to].title || rep.file;
+    if (from !== to) sel.insertBefore(option, sel.options[to + Number(from < to)] ?? null);
+    sel.selectedIndex = to;
+  } else {
+    replaceOptions(sel, rep.files.length
+      ? rep.files
+          .map((f) => `<option value="${esc(f.file)}" ${f.file === rep.file ? "selected" : ""}>${esc(f.title || f.file)}</option>`)
+          .join("")
+      : `<option>no reports</option>`);
+  }
+  const wrap = sel.closest(".dd-wrap");
+  const menu = wrap?.querySelector(".dd-menu");
+  if (menu && !menu.hidden) {
+    // A live edit can reorder the files. Never keep stale option indices.
+    if (sel.disabled) closeDropdown(menu);
+    else rebuildSelectMenu(wrap);
+  }
   syncDressedSelects();
 }
 
-function renderReport() {
+function clearReport(rep, file = "") {
+  cancelReport(rep);
+  rep.document = null;
+  rep.citations = {};
+  rep.order = [];
+  rep.verify.clear();
+  $("#report-verify").textContent = "";
+  $("#report-status").textContent = file;
+  $("#report-body").replaceChildren();
+}
+
+function cancelReport(rep) {
+  rep.lookup?.controller.abort();
+  rep.request?.abort();
+  rep.listing?.abort();
+  rep.lookup = rep.request = rep.listing = null;
+}
+
+// A browser Find result may land inside a scroll pane without revealing
+// it. Leave visible ranges, cross-block copies and pointer drags alone.
+document.addEventListener("selectionchange", () => {
+  if (state.tab !== "report") return;
+  const selection = getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return;
+  const {anchorNode: anchor, focusNode: focus} = selection;
+  const body = $("#report-body");
+  if (anchor.nodeType !== Node.TEXT_NODE || focus.nodeType !== Node.TEXT_NODE ||
+      !body.contains(focus) || body.matches(":active")) return;
+  const block = "p,li,h1,h2,h3,h4,h5,h6,th,td,pre";
+  const row = focus.parentElement?.closest(block);
+  if (!row || (focus !== anchor && anchor.parentElement?.closest(block) !== row)) return;
+  const wrap = $("#report-wrap");
+  if (!wrap.clientHeight) return;
+  const rect = selection.getRangeAt(0).getBoundingClientRect();
+  const clip = wrap.getBoundingClientRect();
+  if (rect.bottom < clip.top || rect.top > clip.bottom)
+    wrap.scrollTop += (rect.top - clip.top) / (wrap.currentCSSZoom || 1) - wrap.clientHeight / 2;
+  const pane = row.closest(".md-code, .md-table-wrap") || wrap;
+  const bounds = pane === wrap ? clip : pane.getBoundingClientRect();
+  if (rect.right < bounds.left || rect.left > bounds.right)
+    pane.scrollLeft += (rect.left - bounds.left) / (pane.currentCSSZoom || 1) - pane.clientWidth / 2;
+});
+
+// The browser supplies a tab between cells in copied text. Restore the
+// omitted trailing separators only for rows that intersect the selection.
+document.addEventListener("copy", event => {
+  const selected = getSelection();
+  if (event.defaultPrevented || selected?.rangeCount !== 1 || selected.isCollapsed) return;
+  const range = selected.getRangeAt(0), report = $("#report-body");
+  if (range.commonAncestorContainer.nodeType === Node.TEXT_NODE || !report || !range.intersectsNode(report)) return;
+  const cells = [];
+  let total = 0;
+  for (const table of report.querySelectorAll(".md-table.sparse")) {
+    const body = table.tBodies[0];
+    if (!range.intersectsNode(body)) continue;
+    // Testing intersectsNode on every row can walk a long chain of
+    // siblings each time. The intersecting rows are a contiguous slice.
+    const rows = body.rows, width = table.tHead.rows[0].cells.length;
+    const boundary = (node, offset, end) => {
+      if (node === body) return offset; // Only tr children, no whitespace.
+      const row = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest("tr");
+      if (row?.parentElement === body) return row.sectionRowIndex + Number(end);
+      return end ? rows.length : 0;
+    };
+    const from = boundary(range.startContainer, range.startOffset, false);
+    const to = boundary(range.endContainer, range.endOffset, true);
+    for (let i = from; i < to; i++) {
+      const row = rows[i], n = width - row.cells.length;
+      if (!n || row.querySelector(".md-pad")) continue;
+      total += n;
+      // A small document can imply gigabytes of empty columns. For
+      // extreme copies keep all explicit cells, skipping implicit tabs.
+      if (total > (16 << 20)) return;
+      cells.push([row.lastElementChild, n, /^[ \t\n\f\r]*$/.test(row.textContent)]);
+    }
+  }
+  if (!total) return;
+
+  // Keep native rich copy for ordinary selections. For large ones insert
+  // markers and expand them in plain text to avoid laying out every tab.
+  const compact = total > (1 << 20);
+  // Markdown text passes through HTML parsing, which strips or replaces
+  // NULs. Only the temporary text nodes below can contain literal NULs.
+  if (compact && (!event.clipboardData || selected.toString().includes("\x00"))) return;
+  const pads = [];
+  const start = range.startContainer;
+  const first = start.childNodes[range.startOffset];
+  for (const entry of cells) {
+    const [cell, , blank] = entry;
+    const pad = document.createElement("span");
+    pad.className = "md-pad";
+    let target = cell;
+    if (blank) {
+      // Don't give an empty row a line box. Chromium omits interior
+      // empty rows on copy, while Firefox preserves their separators.
+      pad.style.position = "absolute";
+      const row = cell.parentElement;
+      if (row.contains(start) || first === row) {
+        // Selection may start after collapsed inline whitespace. Let
+        // the browser decide whether to emit the first separator.
+        target = row.insertCell();
+        entry[1]--;
+      } else pad.style.overflow = "hidden";
+    }
+    pad.textContent = compact ? "\x00" + pads.length + "\x00" : "\t".repeat(entry[1]);
+    target.append(pad);
+    pads.push(target === cell ? pad : target);
+  }
+  const clear = () => { for (const pad of pads) pad.remove(); };
+  if (!compact) {
+    setTimeout(clear, 0);
+    return;
+  }
+  try {
+    report.classList.add("md-plain-copy");
+    // A marker identifies a measured row, never a repeat count from
+    // the selection. Visit each row at most once, in document order.
+    let last = -1;
+    // Match native plain-text copy before expanding the missing columns.
+    const plain = selected.toString().replaceAll("\u00a0", " ");
+    const text = plain.replace(/\x00(\d{1,8})\x00/g, (marker, id) => {
+      const i = Number(id);
+      if (i <= last || i >= cells.length) return marker;
+      last = i;
+      return "\t".repeat(cells[i][1]);
+    });
+    if (last < 0 || text.includes("\x00")) return;
+    event.clipboardData.setData("text/plain", text);
+    event.preventDefault();
+  } finally {
+    report.classList.remove("md-plain-copy");
+    clear();
+  }
+});
+
+async function renderReport(text) {
   const rep = state.report;
-  const { title, body, citations } = parseReport(rep.text || "");
+  rep.lookup?.controller.abort();
+  const { title, body, citations } = parseReport(text || "");
   rep.citations = citations;
   rep.verify = new Map();
-  rep.lookup = { summaries: new Map(), episodes: new Map() };
+  rep.lookup = { controller: new AbortController(), chips: new Map(), summaries: new Map(), episodes: new Map() };
   const ctx = { citations, order: [] };
-  const html = mdToHtml(body, ctx);
   rep.order = ctx.order;
-  $("#report-body").innerHTML =
-    (title ? `<h1 class="report-title">${esc(title)}</h1>` : "") +
-    (html || emptyState("empty report", "this report has no content yet"));
+  const target = $("#report-body");
+  const heading = title ? `<h1 class="report-title">${esc(title)}</h1>` : "";
+  if (body.length < 24000) {
+    target.innerHTML = heading + (mdToHtml(body, ctx) || emptyState("empty report", "this report has no content yet"));
+  } else {
+    // Keep the semantic HTML and native find/copy. Hand the browser
+    // independent sections so it can skip layout far outside the viewport.
+    const signal = rep.lookup.controller.signal;
+    target.innerHTML = heading;
+    let group = [], count = 0, until = performance.now() + 8;
+    let hasLargeBlock = false;
+    function append(height = group.length * 34 - 10) {
+      if (count) target.append("\n");
+      const page = document.createElement("div");
+      page.className = "report-page";
+      page.style.setProperty("--report-height", `${height}px`);
+      page.innerHTML = group.join("\n");
+      target.append(page);
+      count++;
+      group = [];
+    }
+    for (const block of markdownBlocks(body, ctx)) {
+      // A single table or code block may be taller than a page of prose.
+      // Isolate it without splitting text inside a mixed or Unicode fence.
+      const large = typeof ResizeObserver !== "undefined" && block.length >= 24000;
+      const table = large && block.startsWith('<div class="md-table-wrap">');
+      const code = large && block.startsWith('<pre class="md-code');
+      if ((table || code) && group.length) append();
+      group.push(block);
+      if (table || code) {
+        hasLargeBlock = true;
+        let rows = code && !block.endsWith("\n</code></pre>") ? 1 : 0;
+        const token = code ? "\n" : "<tr";
+        for (let at = block.indexOf(token); at >= 0; at = block.indexOf(token, at + token.length)) rows++;
+        // Reserve the unwrapped height, including padding and borders.
+        append(code ? rows * 18.6 + 26 : rows * 33.4);
+      } else if (group.length === 48) append();
+      else continue;
+      if (performance.now() >= until) {
+        await yieldToBrowser();
+        if (signal.aborted) return;
+        until = performance.now() + 8;
+      }
+    }
+    if (group.length) append();
+    if (hasLargeBlock && count > 1) preserveReportEnd(target, signal);
+    if (!count) target.innerHTML = heading + emptyState("empty report", "this report has no content yet");
+  }
   const entry = rep.files.find((f) => f.file === rep.file);
   $("#report-status").textContent = entry ? `${rep.file} · ${fmtAgo(entry.mtime)}` : (rep.file ?? "");
   $("#report-verify").textContent = rep.order.length ? "verifying citations…" : "";
+  observeReportTables(target, rep.lookup.controller.signal);
   verifyCitations();
 }
 
@@ -6002,7 +8376,7 @@ function parseReport(text) {
     const t = /^title:\s*(.+)$/m.exec(fm[1]);
     if (t) title = t[1].trim().replace(/^["']|["']$/g, "");
   }
-  const citations = {};
+  const citations = Object.create(null);
   body = body.replace(/^\[\^([\w-]+)\]:[ \t]*(\{.*\})[ \t]*$/gm, (_, id, json) => {
     try {
       citations[id] = JSON.parse(json);
@@ -6017,65 +8391,321 @@ function parseReport(text) {
 /* markdown subset renderer (headings, lists, tables, fences, quotes, inline
    marks) over fully escaped text — reports never inject markup */
 function mdToHtml(src, ctx) {
-  const lines = src.split("\n");
-  const out = [];
+  return Array.from(markdownBlocks(src, ctx)).join("\n");
+}
+
+function* markdownBlocks(src, ctx) {
+  for (const block of reportBlocks(src.split("\n"), ctx)) {
+    if (typeof block === "string") {
+      yield block;
+      continue;
+    }
+    // Model output can contain thousands of nested quotes. Keep the
+    // render stack explicit and emit the entire quote as one page unit.
+    const stack = [reportBlocks(block, ctx)];
+    const html = ["<blockquote>"];
+    while (stack.length) {
+      const {value, done} = stack.at(-1).next();
+      if (done) {
+        html.push("</blockquote>");
+        stack.pop();
+        continue;
+      }
+      if (html.at(-1) !== "<blockquote>") html.push("\n");
+      if (typeof value === "string") html.push(value);
+      else {
+        html.push("<blockquote>");
+        stack.push(reportBlocks(value, ctx));
+      }
+    }
+    yield html.join("");
+  }
+}
+
+// Page large rectangular tables only when the body consists of simple
+// monospace fields. Leave inline markup, citations and Unicode to the
+// regular table algorithm. The longest value and the longest unbreakable
+// part of a value determine each column's preferred and minimum widths.
+function pagedReportTable(head, rows) {
+  if (rows.length < 512 || head.length > 32 || rows.length * head.length < 4096 ||
+      typeof ResizeObserver === "undefined" || !globalThis.CSS?.supports("content-visibility", "auto") ||
+      !CSS.supports("contain-intrinsic-block-size", "1px") ||
+      !head.every(text => /^[A-Za-z0-9]+(?:[ -][A-Za-z0-9]+)*$/.test(text))) return null;
+  const widest = Array(head.length).fill(""), words = widest.slice();
+  for (const row of rows) {
+    if (row.length !== head.length) return null;
+    for (let j = 0; j < row.length; j++) {
+      const value = row[j];
+      if (!/^(?:[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?|[+-]?\d+(?:\.\d+)?)$/.test(value)) return null;
+      if (value.length > widest[j].length) widest[j] = value;
+      const split = value.indexOf("-") + 1;
+      const word = split <= 1 ? value : split * 2 >= value.length ? value.slice(0, split) : value.slice(split);
+      if (word.length > words[j].length) words[j] = word;
+    }
+  }
+  const parts = [`<div class="md-table-wrap"><table class="md-table md-paged" aria-rowcount="${rows.length + 1}" ` +
+    `aria-colcount="${head.length}"><thead><tr aria-rowindex="1">`];
+  head.forEach((text, j) => parts.push(`<th scope="col" aria-colindex="${j + 1}" data-wide="${esc(widest[j])}" ` +
+    `data-word="${esc(words[j])}"><span>${esc(text)}</span></th>`));
+  parts.push("</tr></thead>");
+  // Each lazy tbody contains one table grid. Size its columns only on
+  // the first row and let following rows share those measurements.
+  const sized = head.map((_, j) => `<td aria-colindex="${j + 1}" style="width:var(--col${j})">`);
+  const ordinary = head.map((_, j) => `<td aria-colindex="${j + 1}">`);
+  for (let i = 0; i < rows.length; i++) {
+    if (i % 128 === 0) {
+      if (i) parts.push("</tbody>");
+      parts.push(`<tbody role="rowgroup" style="--rows:${Math.min(128, rows.length - i)}">`);
+    }
+    const cells = i % 128 ? ordinary : sized;
+    let tr = `<tr aria-rowindex="${i + 2}">`;
+    for (let j = 0; j < head.length; j++) tr += cells[j] + esc(rows[i][j]) + "</td>";
+    parts.push(tr + "</tr>");
+  }
+  parts.push("</tbody></table></div>");
+  return parts.join("");
+}
+
+// If End put the reader at the bottom, keep them there when a newly
+// visible section wraps onto more lines. Otherwise leave scrolling alone.
+function preserveReportEnd(target, signal) {
+  const wrap = $("#report-wrap");
+  let height;
+  const observer = new ResizeObserver(() => {
+    if (signal.aborted) return;
+    const next = wrap.scrollHeight;
+    if (height > wrap.clientHeight && next > height && Math.abs(wrap.scrollTop + wrap.clientHeight - height) <= 1)
+      wrap.scrollTop = next;
+    height = next;
+  });
+  observer.observe(target);
+  signal.addEventListener("abort", () => observer.disconnect(), {once: true});
+}
+
+function observeReportTables(target, signal) {
+  const heads = target.querySelectorAll(".md-table.md-paged thead");
+  if (!heads.length) return;
+  const observer = new ResizeObserver(entries => {
+    if (signal.aborted) return;
+    for (const {target: head, contentRect} of entries) {
+      if (!contentRect.width) continue;
+      const table = head.closest("table"), cells = Array.from(head.rows[0].cells);
+      // Client rectangles include CSS zoom. Custom properties are CSS
+      // lengths, so the browser will scale them again during layout.
+      const zoom = table.currentCSSZoom || 1;
+      const edge = getComputedStyle(cells[0]).borderBottomWidth;
+      const widths = cells.map(cell => cell.getBoundingClientRect().width / zoom);
+      // A wrapped sizing example means the rows no longer have a common
+      // height. Let the browser lay out all groups in a narrow viewport.
+      const oneLine = parseFloat(getComputedStyle(cells[0], "::after").lineHeight);
+      const inset = parseFloat(getComputedStyle(cells[0]).paddingTop);
+      const wrap = cells.some(cell => cell.scrollHeight - cell.firstElementChild.offsetHeight > inset + 1.5 * oneLine);
+      table.classList.toggle("md-wrapped", wrap);
+      table.style.setProperty("--edge", edge);
+      table.style.setProperty("--total", `${head.getBoundingClientRect().width / zoom}px`);
+      widths.forEach((w, i) => table.style.setProperty(`--col${i}`, `${w}px`));
+      const height = table.tBodies[0].rows[0].getBoundingClientRect().height / zoom;
+      table.style.setProperty("--row", height ? `${height}px` : "");
+    }
+  });
+  heads.forEach(head => observer.observe(head));
+  signal.addEventListener("abort", () => observer.disconnect(), {once: true});
+}
+
+// Blink can walk an entire mixed code fence for every Find hit. Limit
+// this optimization to Blink. Gecko can miss overlapping, repeated Find
+// patterns across adjacent text nodes, even without any intervening tags.
+const splitCodeRuns = globalThis.navigator?.userAgent?.includes("Chrome/");
+
+// Keep native Find and selection across runs. A comment gives the HTML
+// parser a text-node boundary without creating another layout context.
+function reportCodeText(text) {
+  const runs = splitCodeRuns && text.length > 65536 && typeof textRuns === "function" && textRuns(text);
+  return runs ? runs.map(esc).join("<!---->") : esc(text);
+}
+
+function longCodeLine(line) {
+  return line.length > 128 * 1024 || (line.length > 8192 && line.includes("\t"));
+}
+
+// Lay out off-screen sections lazily. End at a natural separator so
+// native Find can still match a whole token. Before another tab, keep
+// the next section aligned with the default eight-column tab stops.
+function reportCodeLine(line) {
+  if (!longCodeLine(line)) return reportCodeText(line);
+  const cr = line.endsWith("\r") ? "\r" : "";
+  if (cr) line = line.slice(0, -1);
+  if (/[^\t -~]/.test(line)) return reportCodeText(line) + cr;
+  const lastTab = line.lastIndexOf("\t");
+  const pieces = [];
+  const target = 32768;
+  for (let from = 0; from < line.length;) {
+    let end = from, columns = 0, gap = 0, gapColumns = 0;
+    while (end < line.length && columns < 512 * 1024) {
+      const c = line[end++];
+      columns += c === "\t" ? 8 - columns % 8 : 1;
+      if (end <= lastTab && columns % 8) continue;
+      if (c === "\t" || c === " " || c === "," || c === ";" || c === "|") {
+        gap = end;
+        gapColumns = columns;
+        if (columns >= target) break;
+      }
+    }
+    if (end < line.length && gap) { end = gap; columns = gapColumns; }
+    // Avoid a separate Find boundary just before a small trailing field.
+    // No tabs remain, so each extra character advances exactly one column.
+    const tail = line.length - end;
+    if (end > lastTab && tail <= target / 4 && columns + tail <= 512 * 1024) {
+      columns += tail;
+      end = line.length;
+    }
+    // Smaller inline runs bound shaping work within a long token.
+    // Find, selection and clipboard can all cross these inner spans.
+    let text = "";
+    for (let i = from; i < end; i += target) {
+      text += "<span>" + esc(line.slice(i, Math.min(end, i + target))) + "</span>";
+    }
+    pieces.push('<span class="md-wide" style="--columns:' + columns + '">' + text + '</span>');
+    from = end;
+  }
+  return '<span class="md-long-row">' + pieces.join("") + '</span>' + cr;
+}
+
+// Large monospace logs can spend more time laying out offscreen lines
+// than parsing the entire report. Keep actual newlines between sections
+// so text selection and copying work across the boundary.
+function reportCode(lines, language) {
+  const lang = language ? ` data-lang="${esc(language)}"` : "";
+  const wide = lines.some(longCodeLine);
+  const supported = (wide || lines.length >= 4096) && globalThis.CSS?.supports("content-visibility", "auto") &&
+    CSS.supports("contain-intrinsic-block-size", "1lh");
+  const horizontal = supported && wide && CSS.supports("contain-intrinsic-inline-size", "auto 1ch");
+  if (horizontal || !supported || lines.some(line => line.length > 4096 || /[^ -~]/.test(line))) {
+    // Prefer existing line boundaries.
+    const pieces = [];
+    for (let start = 0; start < lines.length;) {
+      let end = start;
+      for (let size = 0; end < lines.length && (!splitCodeRuns || size < 8192); end++) size += lines[end].length + 1;
+      const part = !start && end === lines.length ? lines : lines.slice(start, end);
+      pieces.push(horizontal ? part.map(reportCodeLine).join("\n") : reportCodeText(part.join("\n")));
+      start = end;
+    }
+    return `<pre class="md-code"${lang}><code>${pieces.join("\n<!---->")}</code></pre>`;
+  }
+  let widest = "";
+  for (const line of lines) if (line.length > widest.length) widest = line;
+  const pages = [];
+  for (let start = 0; start < lines.length;) {
+    let end = start + 1024;
+    if (lines.length - end < 256) end = lines.length;
+    else {
+      // Prefer a blank line where there is one. Native multiline Find
+      // may stop at an inline-block boundary.
+      for (let i = Math.min(end + 128, lines.length - 256); i >= end - 128; i--) {
+        if (/^ *$/.test(lines[i - 1])) {
+          end = i;
+          break;
+        }
+      }
+    }
+    const count = end - start - Number(end === lines.length && lines[end - 1] === "");
+    pages.push(`<span class="md-page" style="--count:${count}">${esc(lines.slice(start, end).join("\n"))}</span>`);
+    start = end;
+  }
+  return `<pre class="md-code md-pages" data-width="${esc(widest)}"${lang}><code>${pages.join("\n")}</code></pre>`;
+}
+
+function* reportBlocks(lines, ctx) {
   let para = [];
   const flush = () => {
-    if (para.length) out.push(`<p>${renderInline(para.join(" "), ctx)}</p>`);
+    const text = para.join(" ");
     para = [];
+    return `<p>${renderInline(text, ctx)}</p>`;
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = /^(```|~~~)\s*(\S*)\s*$/.exec(line);
+    // Commit to the end of each whitespace run. Otherwise a malformed
+    // line can rescan its suffix for every possible split.
+    const fence = /^(```|~~~)\s*(?!\s)(\S*)\s*$/.exec(line);
     if (fence) {
-      flush();
+      if (para.length) yield flush();
       const buf = [];
       for (i++; i < lines.length && !lines[i].startsWith(fence[1]); i++) buf.push(lines[i]);
-      out.push(`<pre class="md-code"${fence[2] ? ` data-lang="${esc(fence[2])}"` : ""}><code>${esc(buf.join("\n"))}</code></pre>`);
+      yield reportCode(buf, fence[2]);
       continue;
     }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const heading = /^(#{1,6})\s+(?!\s)(.*)$/.exec(line);
     if (heading) {
-      flush();
+      if (para.length) yield flush();
       const level = heading[1].length;
-      out.push(`<h${level}>${renderInline(heading[2], ctx)}</h${level}>`);
+      yield `<h${level}>${renderInline(heading[2], ctx)}</h${level}>`;
       continue;
     }
     if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line) && !para.length) {
-      out.push("<hr>");
+      yield "<hr>";
       continue;
     }
     if (/^\s*>/.test(line)) {
-      flush();
+      if (para.length) yield flush();
       const buf = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) buf.push(lines[i].replace(/^\s*>\s?/, ""));
       i--;
-      out.push(`<blockquote>${mdToHtml(buf.join("\n"), ctx)}</blockquote>`);
+      if (buf.length === 1 && /^\s*>/.test(buf[0])) {
+        let inner = buf[0], depth = 1;
+        do {
+          inner = inner.replace(/^\s*>\s?/, "");
+          depth++;
+        } while (/^\s*>/.test(inner));
+        // A single line with no remaining quote prefix cannot recurse.
+        yield "<blockquote>".repeat(depth) + mdToHtml(inner, ctx) + "</blockquote>".repeat(depth);
+      } else yield buf;
       continue;
     }
-    if (line.includes("|") && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1] || "") && (lines[i + 1] || "").includes("-")) {
-      flush();
+    if (line.includes("|") && /^[\s:|-]+$/.test(lines[i + 1] || "") && (lines[i + 1] || "").includes("-")) {
+      if (para.length) yield flush();
       const cells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
       const head = cells(line);
       const rows = [];
       for (i += 2; i < lines.length && lines[i].includes("|"); i++) rows.push(cells(lines[i]));
       i--;
-      out.push(
-        `<div class="md-table-wrap"><table class="md-table"><thead><tr>` +
-          head.map((h) => `<th>${renderInline(h, ctx)}</th>`).join("") +
+      const paged = pagedReportTable(head, rows);
+      if (paged) {
+        yield paged;
+        continue;
+      }
+      // Padding ragged rows can turn a few kilobytes of Markdown into
+      // millions of empty cells, including a border grid inside the browser.
+      const slots = rows.length * head.length;
+      const sparse = slots > 8192 &&
+        rows.reduce((count, row) => count + Math.max(0, head.length - row.length), 0) > slots / 2;
+      const attrs = sparse ? ` class="md-table sparse" aria-colcount="${head.length}"` : ' class="md-table"';
+      yield (
+        `<div class="md-table-wrap"><table${attrs}><thead><tr>` +
+          head.map(h => {
+            const title = renderInline(h, ctx);
+            return sparse ? `<th><span>${title}</span></th>` : `<th>${title}</th>`;
+          }).join("") +
           `</tr></thead><tbody>` +
-          rows.map((r) => `<tr>${head.map((_, j) => `<td>${renderInline(r[j] ?? "", ctx)}</td>`).join("")}</tr>`).join("") +
+          rows.map(row => {
+            const width = sparse ? Math.min(row.length, head.length) : head.length;
+            let html = "<tr>";
+            for (let j = 0; j < width; j++) {
+              const value = renderInline(row[j] ?? "", ctx);
+              html += sparse ? `<td aria-colindex="${j + 1}">${value}</td>` : `<td>${value}</td>`;
+            }
+            return html + "</tr>";
+          }).join("") +
           `</tbody></table></div>`
       );
       continue;
     }
-    const li = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    const li = /^(\s*)([-*+]|\d+[.)])\s+(?!\s)(.*)$/.exec(line);
     if (li) {
-      flush();
+      if (para.length) yield flush();
       const ordered = /\d/.test(li[2][0]);
       const items = [];
       for (; i < lines.length; i++) {
-        const m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+        const m = /^(\s*)([-*+]|\d+[.)])\s+(?!\s)(.*)$/.exec(lines[i]);
         if (!m) {
           // indented continuation lines fold into the previous item
           if (/^\s{2,}\S/.test(lines[i]) && items.length) {
@@ -6089,7 +8719,7 @@ function mdToHtml(src, ctx) {
       }
       i--;
       const tag = ordered ? "ol" : "ul";
-      out.push(
+      yield (
         `<${tag}>` +
           items
             .map(
@@ -6104,75 +8734,263 @@ function mdToHtml(src, ctx) {
       continue;
     }
     if (!line.trim()) {
-      flush();
+      if (para.length) yield flush();
       continue;
     }
     para.push(line.trim());
   }
-  flush();
-  return out.join("\n");
+  if (para.length) yield flush();
+}
+
+// Scan each label once. All '[' inside it have the same next ']'. A
+// destination ending at whitespace also rules out starts inside that run.
+function reportLinks(text) {
+  const label = /\[([^\]]+)(?:\]|$)/g;
+  const target = /\((https?:\/\/[^)\s]+|#[^)\s]*)/y;
+  let html = "", from = 0, failed = 0;
+  for (let match; (match = label.exec(text));) {
+    if (label.lastIndex < failed) continue;
+    target.lastIndex = label.lastIndex;
+    const url = target.exec(text);
+    if (!url) continue;
+    if (text[target.lastIndex] !== ")") {
+      failed = target.lastIndex;
+      continue;
+    }
+    html += text.slice(from, match.index) + `<a href="${url[1]}" target="_blank" rel="noopener">${match[1]}</a>`;
+    from = label.lastIndex = target.lastIndex + 1;
+  }
+  return from ? html + text.slice(from) : text;
 }
 
 function renderInline(text, ctx) {
+  if (!/[&<>"`*_\[]/.test(text)) return text;
   let s = esc(text);
+  // Keep literal NULs distinct from inline code placeholders. Otherwise
+  // a short run of input markers can repeat a huge code span many times.
+  const nul = s.includes("\x00") && s.includes("`");
+  if (nul) s = s.replaceAll("\x00", "\x00:");
   const codes = [];
   s = s.replace(/`([^`]+)`/g, (_, c) => {
     codes.push(c);
     return `\x00${codes.length - 1}\x00`;
   });
   s = s.replace(/\[\^([\w-]+)\]/g, (_, id) => citeChipHtml(id, ctx));
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+|#[^)\s]*)\)/g, `<a href="$2" target="_blank" rel="noopener">$1</a>`);
+  if (s.includes("](")) {
+    if (s.length < 512) s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+|#[^)\s]*)\)/g, `<a href="$2" target="_blank" rel="noopener">$1</a>`);
+    else s = reportLinks(s);
+  }
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   s = s.replace(/(^|[\s(])_([^_\n]+)_/g, "$1<em>$2</em>");
-  s = s.replace(/\x00(\d+)\x00/g, (_, i) => `<code>${codes[+i]}</code>`);
-  return s;
+  if (codes.length) s = s.replace(/\x00(\d+)\x00/g, (_, i) => `<code>${codes[+i]}</code>`);
+  return nul ? s.replaceAll("\x00:", "\x00") : s;
 }
 
 function citeChipHtml(id, ctx) {
-  let n = ctx.order.indexOf(id) + 1;
-  if (!n) n = ctx.order.push(id);
+  const numbers = (ctx.numbers ??= new Map());
+  if (!numbers.has(id)) numbers.set(id, ctx.order.push(id));
+  const n = numbers.get(id);
   if (!ctx.citations[id])
     return `<sup class="cite-chip missing" data-cite="${esc(id)}" title="[^${esc(id)}] has no citation definition">?</sup>`;
   return `<sup class="cite-chip" data-cite="${esc(id)}" title="citation ${esc(id)}">${n}</sup>`;
+}
+
+// Two-way substring search computes the maximal suffix in both alphabet
+// orders. The later starting suffix gives the critical split.
+function quoteSplit(term, reverse) {
+  let left = -1, right = 0, offset = 1, period = 1;
+  while (right + offset < term.length) {
+    const a = term.charCodeAt(right + offset), b = term.charCodeAt(left + offset);
+    if (a === b) {
+      if (offset === period) { right += period; offset = 1; }
+      else offset++;
+    } else if ((a < b) !== reverse) {
+      right += offset;
+      offset = 1;
+      period = right - left;
+    } else {
+      left = right++;
+      offset = period = 1;
+    }
+  }
+  return {cut: left + 1, period};
+}
+
+// Candidate positions advance strictly. For overlapping candidates, scan
+// once through the original text, keeping only a reusable matched suffix.
+function quoteCheck(text, term) {
+  const n = term.length;
+  let close = 0, overlaps = 0, cut, step, reuse = 0, pos, known = 0;
+  return at => {
+    if (at < 0 || at + n > text.length) return false;
+    if (!step) {
+      // Spaced at n/8 or farther, direct checks cost linear time.
+      // Pay the split cost only after several closely spaced candidates.
+      if (at >= close || ++overlaps <= 3) {
+        close = at + n / 8;
+        return text.slice(at, at + n) === term;
+      }
+      const a = quoteSplit(term, false), b = quoteSplit(term, true);
+      const split = a.cut > b.cut ? a : b;
+      cut = split.cut;
+      step = split.period;
+      let periodic = true;
+      for (let i = 0; i < cut && periodic; i++) periodic = term.charCodeAt(i) === term.charCodeAt(i + step);
+      // The right half's period permits reusing the overlap only if
+      // it extends to the left half. Otherwise use the longer side's
+      // non-periodic shift and compare the next window from scratch.
+      if (periodic) reuse = n - step;
+      else step = Math.max(cut - 1, n - cut) + 1;
+      pos = at;
+    }
+    if (pos + n <= at) { pos = at; known = 0; }
+    let matched = false;
+    while (pos <= at) {
+      let i = Math.max(cut, known);
+      while (i < n && text.charCodeAt(pos + i) === term.charCodeAt(i)) i++;
+      if (i < n) {
+        // A right-side mismatch rules out starts through pos + i - cut.
+        pos += i - cut + 1;
+        known = 0;
+        continue;
+      }
+      // A matching right side always allows a period shift. Compare
+      // the left side just for the requested start, skipping known text.
+      if (pos === at) {
+        i = cut;
+        while (i > known && text.charCodeAt(pos + i - 1) === term.charCodeAt(i - 1)) i--;
+        matched = i <= known;
+      }
+      pos += step;
+      known = reuse;
+    }
+    return matched;
+  };
 }
 
 /* Whitespace-insensitive exact quote search; returns [start, end) ranges in
    the original text so highlights survive reflowed whitespace. When the quote
    repeats inside the text, optional prefix/suffix (verbatim adjacent text) pick
    the right occurrence. */
-function findQuotes(text, quote, prefix = "", suffix = "") {
-  const map = [];
-  let normed = "";
-  for (let i = 0; i < text.length; i++) {
-    const ws = /\s/.test(text[i]);
-    if (ws && (!normed || normed.endsWith(" "))) continue;
-    normed += ws ? " " : text[i];
-    map.push(i);
+function findQuotes(text, quote, prefix = "", suffix = "", limit = Infinity) {
+  return matchQuote(text, {quote, prefix, suffix}, limit);
+}
+
+function matchQuote(text, terms, limit) {
+  const {quote, prefix, suffix} = terms;
+  function collapse(s) {
+    if (s.length < 65536) return s.replace(/\s+/g, " ");
+    // Bound the temporary match list even when most characters alternate
+    // between whitespace and text. Merge runs crossing a chunk boundary.
+    const parts = [];
+    for (let at = 0; at < s.length; at += 65536) {
+      let part = s.slice(at, at + 65536).replace(/\s+/g, " ");
+      if (part[0] === " " && parts.at(-1)?.endsWith(" ")) part = part.slice(1);
+      if (part) parts.push(part);
+    }
+    return parts.join("");
   }
-  const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
-  const q = norm(quote);
+  const norm = s => collapse(String(s ?? "")).trim();
+  if (!text) return [];
+  if (text === quote && !prefix && !suffix) {
+    const start = text.search(/\S/);
+    return start < 0 ? [] : [[start, text.trimEnd().length]];
+  }
+  // A formatted citation can search every field in an episode. Collapse
+  // the same phrase and optional context once for the entire search.
+  const q = terms.q ??= norm(quote);
   if (!q) return [];
-  const pre = norm(prefix);
-  const post = norm(suffix);
+  const pre = terms.pre ??= norm(prefix);
+  const post = terms.post ??= norm(suffix);
+  const width = pre.length + q.length + post.length;
+  if (width > text.length) return [];
+  // Keep a possible single leading/trailing space. The query and its
+  // context never start or end in whitespace.
+  const whitespaceMatters = !!pre || !!post || q.includes(" ");
+  const normalize = whitespaceMatters && /[^\S ]|  /.test(text);
+  if (normalize && text.length >= 65536 && q.length + pre.length + post.length <= 512 &&
+      (q + pre + post).split(" ").length <= 10) {
+    // Match bounded literal phrases in the source. Each gap between
+    // non-space characters is a single normalized run, and optional
+    // context may touch the quote. Keep overlapping occurrences and
+    // avoid long chains of repeated words on the regex path.
+    const pattern = s => escRe(s).replaceAll(" ", "\\s+");
+    const re = new RegExp("(" + (pre ? pattern(pre) + "\\s*" : "") + ")(" + pattern(q) + ")" +
+      (post ? "\\s*" + pattern(post) : ""), "g");
+    const ranges = [];
+    for (let m; (m = re.exec(text)); re.lastIndex = m.index + 1) {
+      const start = m.index + m[1].length;
+      ranges.push([start, start + m[2].length]);
+      if (ranges.length >= limit) break;
+    }
+    return ranges;
+  }
+  const normed = normalize ? collapse(text) : text;
+  if (width > normed.length) return [];
   const ranges = [];
-  for (let at = normed.indexOf(q); at >= 0; at = normed.indexOf(q, at + 1)) {
-    if (pre && !normed.slice(0, at).trimEnd().endsWith(pre)) continue;
-    if (post && !normed.slice(at + q.length).trimStart().startsWith(post)) continue;
-    ranges.push([map[at], map[at + q.length - 1] + 1]);
+  const key = q.length < 64 ? q : q.slice(0, 32);
+  const check = q.length !== key.length && quoteCheck(normed, q);
+  let from = pre.length;
+  if (check) {
+    // The first matching suffix bounds the earliest possible start.
+    const offset = q.length - key.length;
+    from = normed.indexOf(q.slice(offset), offset + from) - offset;
+    if (from < 0) return [];
+  }
+  const before = pre.length >= 64 && quoteCheck(normed, pre);
+  const after = post.length >= 64 && quoteCheck(normed, post);
+  const last = normed.length - q.length - post.length;
+  for (let at = normed.indexOf(key, from); at >= 0 && at <= last; at = normed.indexOf(key, at + 1)) {
+    if (check && !check(at)) continue;
+    const end = at + q.length;
+    if (pre) {
+      const left = normed[at - 1] === " " ? at - 1 : at;
+      if (before ? !before(left - pre.length) : !normed.endsWith(pre, left)) continue;
+    }
+    if (post) {
+      const right = normed[end] === " " ? end + 1 : end;
+      if (after ? !after(right) : !normed.startsWith(post, right)) continue;
+    }
+    ranges.push([at, end]);
+    if (ranges.length >= limit) break;
+  }
+  if (normed.length !== text.length && ranges.length) {
+    // Start and end offsets each increase, even for overlapping matches.
+    // Restore their original UTF-16 positions in two forward passes,
+    // without retaining an offset (or allocating a string) per character.
+    for (const edge of [0, 1]) {
+      const spaces = /\s{2,}/g;
+      let run = spaces.exec(text);
+      let removed = 0;
+      for (const range of ranges) {
+        while (run && run.index < range[edge] + removed) {
+          removed += run[0].length - 1;
+          run = spaces.exec(text);
+        }
+        range[edge] += removed;
+      }
+    }
   }
   return ranges;
 }
 
-const findQuote = (...args) => findQuotes(...args)[0] || null;
+const findQuote = (text, quote, prefix, suffix) => findQuotes(text, quote, prefix, suffix, 1)[0] || null;
 
-function quoteMarkedHtml(text, marks) {
+// Match each field once. Reuse the same ranges to open the right entry,
+// select the text view and paint the highlights, even for giant bodies.
+function quoteRanges(text, marks, field) {
+  if (!text || !marks.length) return null;
   const ranges = [];
+  let previous;
   for (const h of marks) {
+    if (h.field && h.field !== field) continue;
+    if (previous && h.quote === previous.quote && h.prefix === previous.prefix && h.suffix === previous.suffix) continue;
+    previous = h;
     const r = h.quote ? findQuote(text, h.quote, h.prefix, h.suffix) : null;
     if (r) ranges.push([...r, h.reason]);
   }
-  if (!ranges.length) return esc(text);
+  if (!ranges.length) return null;
   ranges.sort((a, b) => a[0] - b[0]);
   const merged = [];
   for (const r of ranges) {
@@ -6180,6 +8998,11 @@ function quoteMarkedHtml(text, marks) {
     if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
     else merged.push([...r]);
   }
+  return merged;
+}
+
+function quoteMarkedHtml(text, merged, blocks) {
+  if (blocks && text.length >= ENTRY_TEXT_LIMIT) return entryText(text, blocks, merged);
   let out = "";
   let pos = 0;
   for (const [s, e, tip] of merged) {
@@ -6189,15 +9012,15 @@ function quoteMarkedHtml(text, marks) {
   return out + esc(text.slice(pos));
 }
 
-/* Citation resolution uses the same read endpoints as the trace viewer. Lookup
-   promises live only for the current report render: duplicate references share
-   work, while a changed report or rewritten trace never inherits stale evidence. */
+/* Each report owns its lookups. Validation and uncommon message formatting
+   stay here. For ordinary text the server returns just the verdict and
+   address, without downloading the conversation or retaining it in JS. */
 const CITATION_KEYS = new Set([
   "run", "step", "kind", "subset", "episode", "trace", "branch",
   "node", "field", "quote", "prefix", "suffix", "note",
 ]);
 
-async function resolveCitation(c, cache) {
+function validateCitation(c) {
   if (!c) return { matched: false, reason: "missing citation definition" };
   if (typeof c !== "object" || c._invalid) return { matched: false, reason: "invalid citation JSON" };
   const unknown = Object.keys(c).filter((key) => !CITATION_KEYS.has(key));
@@ -6217,91 +9040,284 @@ async function resolveCitation(c, cache) {
   if (typeof c.note !== "string" || !c.note.trim()) return { matched: false, reason: "citation needs a note" };
   for (const key of ["prefix", "suffix"])
     if (c[key] != null && typeof c[key] !== "string") return { matched: false, reason: `${key} must be a string` };
+  return null;
+}
+
+function quoteQuery(c) {
+  return {
+    episode: c.episode, trace: c.trace ?? 0, branch: c.branch ?? -1, node: c.node ?? null,
+    field: c.field ?? null, quote: c.quote, prefix: c.prefix ?? "", suffix: c.suffix ?? "",
+  };
+}
+
+async function citationBatch(run, queries, cache) {
+  const path = `/api/runs/${encodeURIComponent(run)}/citations`;
+  return readViewBody(path, cache.controller.signal, "json", postJSON(queries));
+}
+
+async function resolveCitation(c, cache) {
+  const invalid = validateCitation(c);
+  if (invalid) return invalid;
+  let verdict;
+  try {
+    [verdict] = await citationBatch(c.run || state.run, [quoteQuery(c)], cache);
+  } catch (err) {
+    if (cache.controller.signal.aborted) throw err;
+  }
+  return verdict ?? resolveFormattedCitation(c, cache);
+}
+
+function formattedSearch({quote, prefix, suffix}) {
+  return {quote, prefix, suffix};
+}
+
+async function resolveFormattedCitation(c, cache) {
+  const [verdict] = await resolveFormattedCitations(c, [formattedSearch(c)], cache);
+  return verdict;
+}
+
+async function resolveFormattedCitations(c, searches, cache, run = activeRun(c.run || state.run)) {
+  const all = verdict => searches.map(() => verdict);
+  const signal = cache.controller.signal;
   const base = `/api/runs/${encodeURIComponent(run)}/episodes`;
   const summaryKey = `${base}?episode=${encodeURIComponent(c.episode)}&limit=2`;
   if (!cache.summaries.has(summaryKey))
     cache.summaries.set(
       summaryKey,
-      api(summaryKey).catch((err) => {
+      readView(summaryKey, signal).catch((err) => {
         cache.summaries.delete(summaryKey);
         throw err;
       })
     );
   const list = await cache.summaries.get(summaryKey);
-  if (!list.total) return { matched: false, reason: `episode ${c.episode} not found` };
-  if (list.total > 1) return { matched: false, reason: `episode ${c.episode} is not unique` };
+  if (cache.summaries.size > 64) cache.summaries.delete(cache.summaries.keys().next().value);
+  if (!list.total) return all({ matched: false, reason: `episode ${c.episode} not found` });
+  if (list.total > 1) return all({ matched: false, reason: `episode ${c.episode} is not unique` });
   const line = list.episodes[0].line;
-  const epKey = `${base}/${line}`;
+  const epKey = `${base}/${line}?compact=true&paged=true&framed=true`;
   if (!cache.episodes.has(epKey))
     cache.episodes.set(
       epKey,
-      api(epKey).catch((err) => {
+      readViewBody(epKey, signal, "json").catch((err) => {
         cache.episodes.delete(epKey);
         throw err;
       })
     );
   const ep = await cache.episodes.get(epKey);
+  if (cache.episodes.size > 2) cache.episodes.delete(cache.episodes.keys().next().value);
   const trace = (ep.traces || [])[c.trace ?? 0];
-  if (!trace) return { matched: false, reason: "trace not found", line };
-  let nodes = c.node != null ? [[c.node, (trace.nodes || [])[c.node]]] : (trace.nodes || []).map((n, i) => [i, n]);
-  nodes = nodes.filter(([, n]) => n);
+  if (!trace) return all({ matched: false, reason: "trace not found", line });
+  let members;
   if (c.branch != null && c.branch !== -1) {
-    const branch = traceBranches(trace)[c.branch];
-    if (!branch) return { matched: false, reason: "branch not found", line };
-    nodes = nodes.filter(([i]) => branch.includes(i));
+    const branch = traceBranches(trace).path(c.branch);
+    if (!branch) return all({ matched: false, reason: "branch not found", line });
+    members = new Set(branch);
   }
-  if (!nodes.length) return { matched: false, reason: `node ${c.node} not found`, line };
-  const matches = [];
-  for (const [i, node] of nodes) {
-    const fields = [
-      ["content", messageText(node.message)],
-      ["reasoning", reasoningText(node.message?.reasoning_content ?? node.message?.reasoning)],
-    ].filter(([field]) => !c.field || c.field === field);
-    for (const [field, text] of fields) {
-      for (const _ of findQuotes(text, c.quote, c.prefix, c.suffix)) matches.push({ nodeIdx: i, field });
+  const nodes = trace.nodes || [];
+  const count = c.node == null ? nodes.length : 1;
+  const path = `${base}/${line}/messages?trace=${c.trace ?? 0}&version=${ep.bodyTag}`;
+  let active = searches.length, checks = 0, until = performance.now() + 8;
+  const fields = ["content", "reasoning"].filter(field => !c.field || field === c.field);
+  let seen = false, after = 0, bodies;
+  scan: for (let pos = 0; pos < count; pos++) {
+    const i = c.node ?? pos;
+    const node = nodes[i];
+    if (!node || (members && !members.has(i))) continue;
+    seen = true;
+    let message = node.message;
+    if (node.deferred) {
+      if (pos >= after) {
+        // Start small in case a repeated quote is immediately ambiguous.
+        // Keep unknown and oversized bodies in requests of their own.
+        const limit = after ? 128 : 8, budget = (after ? 256 : 32) * 1024;
+        const indices = [];
+        let bytes = 0;
+        for (after = pos; after < count && indices.length < limit; after++) {
+          const index = c.node ?? after;
+          const next = nodes[index];
+          if (!next?.deferred || (members && !members.has(index))) continue;
+          const size = next.messageBytes > 0 ? next.messageBytes : Infinity;
+          if (indices.length && bytes + size > budget) break;
+          indices.push(index);
+          bytes += size;
+        }
+        bodies = await messageBatch(path, indices, signal);
+        until = performance.now() + 8;
+      }
+      message = bodies[i];
+      delete bodies[i];
+    }
+    for (const field of fields) {
+      const text = field === "content"
+        ? messageText(message)
+        : reasoningText(message?.reasoning_content ?? message?.reasoning);
+      for (const search of searches) {
+        if (search.verdict) continue;
+        // A single page can contain enough text to occupy several frames
+        // when checked against a whole batch. Sample time less often on
+        // short fields so the clock itself doesn't dominate the search.
+        if (searches.length > 1 && (++checks % 128 === 0 || text.length >= 4096) && performance.now() >= until) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (signal.aborted) throw signal.reason;
+          until = performance.now() + 8;
+        }
+        const hits = matchQuote(text, search, search.match ? 1 : 2);
+        if (!hits.length) continue;
+        if (search.match || hits.length > 1) {
+          search.verdict = { matched: false, reason: "quote is ambiguous — add node and prefix or suffix", line };
+          if (--active === 0) break scan;
+        } else search.match = {nodeIdx: i, field};
+      }
     }
   }
-  if (!matches.length)
+  if (!seen) return all({ matched: false, reason: `node ${c.node} not found`, line });
+  return searches.map(({match, verdict}) => {
+    if (verdict) return verdict;
+    if (match) return { matched: true, line, ...match };
     return { matched: false, reason: c.node != null ? "quote not found in node" : "quote not found in any node", line };
-  if (matches.length > 1) return { matched: false, reason: "quote is ambiguous — add node and prefix or suffix", line };
-  return { matched: true, line, ...matches[0] };
+  });
 }
 
 function paintCitation(id, res) {
-  document.querySelectorAll(`.cite-chip[data-cite="${CSS.escape(id)}"]`).forEach((el) => {
+  state.report.lookup.chips.get(id)?.forEach((el) => {
     el.classList.toggle("ok", !!res.matched);
     el.classList.toggle("bad", !res.matched);
     el.title = res.matched ? "quote verified against the trace" : `⚠ ${res.reason || "quote not found"}`;
   });
 }
 
+// Long, near-identical quotes can share the browser's string hash. Sort
+// the normalized queries directly without making extra JSON keys.
+function compareCitationJobs(a, b) {
+  for (const key in a.query) {
+    const x = a.query[key], y = b.query[key];
+    if (x === y) continue;
+    if (x === null || y === null) return x === null ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
 async function verifyCitations() {
   const rep = state.report;
-  const citations = rep.citations;
   const cache = rep.lookup;
-  const ids = rep.order;
-  if (!ids.length) return;
+  const signal = cache.controller.signal;
+  if (!rep.order.length) return;
   let verified = 0;
   let broken = 0;
-  for (const id of ids) {
-    let res;
-    try {
-      res = await resolveCitation(citations[id], cache);
-    } catch (err) {
-      res = { matched: false, reason: String(err) };
+  function publish(ids, verdict) {
+    for (const id of ids) {
+      rep.verify.set(id, verdict);
+      if (verdict.matched) verified++;
+      else broken++;
+      paintCitation(id, verdict);
     }
-    if (state.report !== rep || rep.lookup !== cache) return;
-    rep.verify.set(id, res);
-    if (res.matched) verified++;
-    else broken++;
-    paintCitation(id, res);
-    $("#report-verify").textContent = `${verified}/${ids.length} verified${broken ? ` · ${broken} broken` : ""}`;
   }
+  function progress() {
+    $("#report-verify").textContent = `${verified}/${rep.order.length} verified${broken ? ` · ${broken} broken` : ""}`;
+  }
+
+  // A repeated footnote and several quotes from the same episode each
+  // need only one lookup. Grouping keeps that record hot across batches.
+  for (const el of $("#report-body").querySelectorAll(".cite-chip")) {
+    const key = el.dataset.cite;
+    appendToGroup(cache.chips, key, el);
+  }
+  const groups = new Map();
+  for (const id of rep.order) {
+    const c = rep.citations[id];
+    const invalid = validateCitation(c);
+    if (invalid) {
+      publish([id], invalid);
+      continue;
+    }
+    const run = activeRun(c.run || state.run);
+    if (!groups.has(run)) groups.set(run, new Map());
+    const episodes = groups.get(run);
+    appendToGroup(episodes, c.episode, { query: quoteQuery(c), ids: [id] });
+  }
+  if (broken) progress();
+  for (const [run, episodes] of groups) {
+    const jobs = [];
+    for (const quotes of episodes.values()) {
+      if (quotes.length > 1) {
+        // Stable sort preserves id order. Send batches in original order.
+        let previous;
+        for (const job of quotes.slice().sort(compareCitationJobs)) {
+          if (previous && compareCitationJobs(previous, job) === 0) {
+            previous.ids.push(job.ids[0]);
+            job.ids = null;
+          } else previous = job;
+        }
+      }
+      for (const job of quotes) if (job.ids) jobs.push(job);
+    }
+    episodes.clear();
+    let pos = 0;
+    while (pos < jobs.length) {
+      const batch = jobs.slice(pos, pos + 128);
+      let verdicts;
+      try {
+        const pending = citationBatch(run, batch.map((job) => job.query), cache);
+        cache.verifying = { batch, pending };
+        verdicts = await pending;
+        if (!verdicts?.length) verdicts = [null];
+      } catch {
+        verdicts = batch.map(() => null);
+      } finally {
+        cache.verifying = null;
+      }
+      if (signal.aborted) return;
+      let limit = verdicts.length;
+      for (let i = 0; i < verdicts.length;) {
+        if (verdicts[i]) {
+          publish(jobs[pos++].ids, verdicts[i++]);
+          continue;
+        }
+        // Share deferred message reads for adjacent unresolved quotes on
+        // the same fields. Keep query and result order unchanged.
+        const first = rep.citations[jobs[pos].ids[0]];
+        const group = [];
+        let size = 0;
+        for (let k = 0; k < limit && i + k < verdicts.length && !verdicts[i + k]; k++) {
+          const c = rep.citations[jobs[pos + k].ids[0]];
+          size += c.quote.length + (c.prefix?.length ?? 0) + (c.suffix?.length ?? 0);
+          if (k && (c.episode !== first.episode || c.trace !== first.trace || c.branch !== first.branch ||
+              c.node !== first.node || c.field !== first.field || size > 65536)) break;
+          group.push(formattedSearch(c));
+        }
+        let checked;
+        try {
+          checked = await resolveFormattedCitations(first, group, cache, run);
+        } catch (err) {
+          if (signal.aborted) return;
+          // Queries with two hits already have final verdicts. Report the
+          // error for the first query still waiting on the failed page,
+          // then continue individually with the normal read retry policy.
+          limit = 1;
+          checked = [];
+          for (const {verdict} of group) {
+            checked.push(verdict || { matched: false, reason: String(err) });
+            if (!verdict) break;
+          }
+        }
+        if (signal.aborted) return;
+        for (const verdict of checked) publish(jobs[pos++].ids, verdict);
+        i += checked.length;
+      }
+      progress();
+    }
+  }
+  cache.episodes.clear();
+  cache.summaries.clear();
+  cache.chips.clear();
 }
 
 /* ------------------------------------------------------ citation click */
 /* a chip is a link: clicking jumps straight to the trace with the quote
    highlighted; the citation's note surfaces on hover over the mark */
+
+let reportOrigin = null;
 
 async function openCitation(id) {
   const c = state.report.citations[id];
@@ -6310,7 +9326,16 @@ async function openCitation(id) {
   let res = rep.verify.get(id);
   if (!res) {
     try {
-      res = await resolveCitation(c, cache);
+      // A chip may be clicked while its verification request is in flight.
+      // Reuse a returned verdict. A short batch still needs a direct lookup.
+      const current = cache.verifying;
+      const i = current?.batch.findIndex(job => job.ids.includes(id));
+      if (i >= 0) {
+        const batch = await current.pending.catch(() => null);
+        if (state.report !== rep || rep.lookup !== cache || cache.controller.signal.aborted) return;
+        res = batch?.[i];
+      }
+      res ??= await resolveCitation(c, cache);
     } catch (err) {
       res = { matched: false, reason: String(err) };
     }
@@ -6319,8 +9344,10 @@ async function openCitation(id) {
     paintCitation(id, res);
   }
   if (!res.matched) return toastMsg(`[^${esc(id)}] is broken: ${esc(res.reason || "quote not found")}`);
+  const origin = { run: state.run, report: rep.file, top: $("#report-wrap").scrollTop };
+  const targetRun = c.run || state.run;
   await applyViewCommand({
-    run: c.run || state.run,
+    run: targetRun,
     tab: "traces",
     step: c.step,
     kind: c.kind,
@@ -6331,7 +9358,10 @@ async function openCitation(id) {
     branch: c.branch ?? -1,
     highlight: [{ node: res.nodeIdx, field: res.field, quote: c.quote, prefix: c.prefix, suffix: c.suffix, reason: c.note }],
   });
-  $("#tm-back").hidden = $("#trace-modal").hidden; // way back to the report
+  if (state.run === targetRun && currentLine === res.line && !$("#trace-modal").hidden) {
+    reportOrigin = origin;
+    $("#tm-back").hidden = false;
+  }
 }
 
 /* ----------------------------------------------------------- view command */
@@ -6362,10 +9392,11 @@ function primeTraceCommand(cmd) {
 
 async function applyOneViewCommand(cmd) {
   let runChanged = false;
-  if (cmd.run && cmd.run !== state.run) {
+  if (cmd.run && (cmd.run !== state.run || state.meta?.unavailable)) {
     if (!state.runs.some((r) => r.name === cmd.run)) await loadRuns();
     if (!state.runs.some((r) => r.name === cmd.run)) return toastMsg(`unknown run ${esc(cmd.run)}`);
     await selectRun(cmd.run, true);
+    if (state.run !== cmd.run) return;
     runChanged = true;
   }
   if (cmd.report) {
@@ -6376,10 +9407,10 @@ async function applyOneViewCommand(cmd) {
     (key) => cmd[key] != null
   );
   if (traceCommand) primeTraceCommand(cmd); // target the requested file before the traces tab initializes
-  if (cmd.tab && (cmd.tab !== state.tab || cmd.report || runChanged)) await activateTab(cmd.tab, true);
+  if (cmd.tab && (cmd.tab !== state.tab || cmd.report || runChanged)) await activateTab(cmd.tab, true, traceCommand);
   else if (cmd.report && state.tab === "report") await initReport();
-  else if (runChanged) await activateTab(state.tab, true);
-  if (traceCommand) await applyTraceCommand(cmd);
+  else if (runChanged) await activateTab(state.tab, true, traceCommand);
+  if (traceCommand && (!cmd.run || cmd.run === state.run)) await applyTraceCommand(cmd);
 }
 
 async function drainViewCommands() {
@@ -6406,14 +9437,15 @@ function applyViewCommand(cmd) {
 
 async function applyTraceCommand(cmd) {
   const traces = state.traces;
-  if (!traces.loaded) await initTraces();
-  clampStep();
-  renderStepControl();
-  await loadEpisodes();
-  if (cmd.line == null && cmd.episode == null) return;
-  const episodes = traces.episodes || [];
-  const target = cmd.episode != null ? episodes.find((e) => e.id === cmd.episode) : episodes.find((e) => e.line === cmd.line);
-  const line = target?.line ?? cmd.line;
+  // Both the view endpoint and verified report links already have a
+  // concrete line. A slow table, histogram, or rollouts poll must not
+  // delay the addressed episode, or trigger a second table request.
+  const changed = traces.key !== traceKey();
+  const loading = !traces.loaded ? initTraces()
+    : changed || traces.fetching ? refreshTraces(true) : loadEpisodes();
+  if (cmd.line == null) await loading;
+  if (state.traces !== traces || (cmd.line == null && cmd.episode == null)) return;
+  const line = cmd.line ?? traces.episodes.find(e => e.id === cmd.episode)?.line;
   if (line == null) return toastMsg(`episode ${esc(cmd.episode ?? "?")} not found at this address`);
   pendingHighlight = {
     run: state.run,
@@ -6425,7 +9457,17 @@ async function applyTraceCommand(cmd) {
     highlights: (cmd.highlight || []).filter((h) => h && h.node != null),
     scrolled: false,
   };
-  await openEpisode(line, { trace: cmd.trace, branch: cmd.branch });
+  const highlight = !!cmd.highlight?.length;
+  const opening = openEpisode(line, {
+    trace: cmd.trace ?? (highlight ? 0 : undefined),
+    branch: cmd.branch ?? (highlight ? -1 : undefined),
+    highlight,
+  });
+  await Promise.all([loading, opening]);
+  if (state.traces === traces && currentLine === line) {
+    renderModalStep();
+    renderRolloutList();
+  }
 }
 
 let toastEl = null;
@@ -6465,7 +9507,12 @@ function showViewToast(cmd) {
 
 function connectViewEvents() {
   const source = new EventSource("api/view/events");
+  let session;
   source.onmessage = (e) => {
+    if (session !== e.lastEventId) {
+      session = e.lastEventId;
+      lastViewSeq = 0;
+    }
     let cmd;
     try {
       cmd = JSON.parse(e.data);
@@ -6487,6 +9534,7 @@ $("#follow-toggle").addEventListener("change", (e) => {
   savePrefs();
 });
 $("#report-select").addEventListener("change", async (e) => {
+  state.report.wanted = null;
   state.report.file = e.target.value;
   await loadReport();
 });
@@ -6497,10 +9545,17 @@ $("#report-body").addEventListener("click", (e) => {
 
 /* ---------------------------------------------------------------- wiring */
 
-$("#run-select").addEventListener("change", (e) => selectRun(e.target.value));
+$("#run-select").addEventListener("change", (e) => {
+  selectRun(e.target.value).catch(err => toastMsg(esc(err.message)));
+});
 $("#live-toggle").addEventListener("change", async (e) => {
   state.live = e.target.checked;
-  if (state.live) await pollDashboard();
+  if (state.live) {
+    if (state.tab === "traces" && state.traces.reads?.size) {
+      cancelTraceReads();
+      await refreshTraces();
+    } else await pollDashboard();
+  }
 });
 $("#compare-menu").addEventListener("change", (e) => {
   const box = e.target.closest("[data-compare]");
@@ -6524,13 +9579,15 @@ document.addEventListener(
 document.addEventListener("click", () => {
   const wrap = clickedWrap;
   document.querySelectorAll(".dd-menu").forEach((menu) => {
-    if (!wrap || !(wrap.contains(menu) || menu.contains(wrap))) menu.hidden = true;
+    if (!wrap || !(wrap.contains(menu) || menu.contains(wrap))) closeDropdown(menu);
   });
   const btn = clickedBtn;
   if (btn && wrap) {
     const menu = wrap.querySelector(".dd-menu");
+    if (!menu.hidden) return closeDropdown(menu);
+    menu.hidden = false;
     if (wrap.classList.contains("dd-select")) rebuildSelectMenu(wrap);
-    menu.hidden = !menu.hidden;
+    if (!menu.hidden && wrap.querySelector("#token-signal")) prepareSignalMenu(wrap);
     if (!menu.hidden && menu.id === "compare-menu") renderCompareMenu();
   }
 });
@@ -6542,6 +9599,23 @@ const dressedSelects = new Set();
 
 function rebuildSelectMenu(wrap) {
   const select = wrap.querySelector("select");
+  if (select.attempts || select.classList.contains("flt-env")) {
+    const active = select.selectedIndex;
+    const names = select.attempts ? select.attempts.map(a => "attempt " + a) : state.filter.envs;
+    const labels = [select.options[0].textContent, ...names];
+    fillRunMenu(wrap.querySelector(".dd-menu"), labels.map((label, i) =>
+      `<div class="dd-opt${i === active ? " active" : ""}" data-i="${i}"><span>${esc(label)}</span></div>`
+    ));
+    return;
+  }
+  if (select.id === "run-select" || select.id === "report-select") {
+    const active = select.selectedIndex;
+    const options = select.id === "run-select" ? state.runs : state.report.files;
+    fillRunMenu(wrap.querySelector(".dd-menu"), options.map((o, i) =>
+      `<div class="dd-opt${i === active ? " active" : ""}" data-i="${i}">${esc(o.name ?? (o.title || o.file))}</div>`
+    ));
+    return;
+  }
   // an option can carry the reason it has nothing to offer: it greys, keeps its
   // place, and says why beside its name
   const note = select.dataset.note ? `<div class="dd-note">${esc(select.dataset.note)}</div>` : "";
@@ -6565,21 +9639,24 @@ function syncDressedSelects() {
   for (const select of dressedSelects) {
     const wrap = select.closest(".dd-wrap");
     if (!wrap) continue;
-    const chosen = select.selectedOptions[0]?.textContent ?? "";
+    const chosen = select.id === "run-select" && state.meta?.unavailable && select.selectedIndex === -1
+      ? state.run + " (unavailable)" : select.selectedOptions[0]?.textContent ?? "";
     // a labelled select reads like the filter button: an icon, its name, its value
     const label = select.dataset.label;
     const span = wrap.querySelector(".dd-btn span");
     // a labelled select names itself and leaves its value to the menu, where the
     // active option is already marked - the same as the filter button
-    if (label) span.innerHTML = `<b class="dd-label">${esc(label)}</b>`;
-    else span.textContent = chosen;
+    if (label) {
+      if (span.firstElementChild?.textContent !== label) span.innerHTML = `<b class="dd-label">${esc(label)}</b>`;
+    } else if (span.firstElementChild || span.textContent !== chosen) span.textContent = chosen;
     const btn = wrap.querySelector(".dd-btn");
-    btn.disabled = select.disabled;
+    if (btn.disabled !== select.disabled) btn.disabled = select.disabled;
     // a chosen option with nothing to offer greys the trigger too, and hovering it
     // gives the reason without opening the menu
     const chosenOption = select.selectedOptions[0];
     btn.classList.toggle("unavailable", !!chosenOption?.dataset.reason);
-    btn.title = chosenOption?.dataset.reason ? chosenOption.title : "";
+    const title = chosenOption?.dataset.reason ? chosenOption.title : "";
+    if (btn.title !== title) btn.title = title;
   }
 }
 
@@ -6602,7 +9679,7 @@ function dressSelect(select) {
     if (!opt || opt.classList.contains("disabled")) return;
     select.selectedIndex = +opt.dataset.i;
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    menu.hidden = true;
+    closeDropdown(menu);
     syncDressedSelects();
   });
   wrap.append(btn, menu, select);
@@ -6613,19 +9690,38 @@ function dressSelect(select) {
 /* every env the run knows: configured, planned, streamed, or in the traces index */
 function runEnvs() {
   const meta = state.meta || {};
-  const streamed = (state.metrics.evalSeries?.env || []).filter(Boolean);
-  return [...new Set([...(meta.train_envs || []), ...(meta.eval_envs || []), ...Object.keys(meta.eval_plan || {}), ...streamed, ...(state.traces.envs || [])])];
+  const streamed = state.metrics.evalByEnv?.keys() || [];
+  return [...new Set([...(meta.train_envs || []), ...(meta.eval_envs || []), ...Object.keys(meta.eval_expected || meta.eval_plan || {}), ...streamed, ...(state.traces.envs || [])])];
+}
+
+function syncRunEnvs() {
+  const names = runEnvs();
+  if (sameNames(state.filter.envs, names)) return;
+  const env = state.filter.env;
+  syncFilterControls(names);
+  if (env !== state.filter.env && state.tab === "traces" && state.traces.loaded) refreshTraces(true);
 }
 
 /* the overview, the traces table and the trace viewer each carry a copy of the
    filter menu over one shared state: a change in any of them shows up in all */
-function syncFilterControls() {
+function syncFilterControls(names = runEnvs()) {
   const f = state.filter;
   const t = state.traces;
-  f.envs = runEnvs();
+  const prior = f.envs;
+  f.envs = names;
   if (f.env && !f.envs.includes(f.env)) f.env = "";
-  for (const sel of document.querySelectorAll(".flt-env"))
-    sel.innerHTML = `<option value="">all envs</option>` + f.envs.map((e) => `<option value="${esc(e)}" ${e === f.env ? "selected" : ""}>${esc(e)}</option>`).join("");
+  const same = sameNames(prior, names);
+  let options;
+  const index = f.envs.indexOf(f.env) + 1;
+  for (const sel of document.querySelectorAll(".flt-env")) {
+    if (!same || sel.length !== f.envs.length + 1) {
+      options ??= `<option value="">all envs</option>` + f.envs.map((e) => `<option value="${esc(e)}">${esc(e)}</option>`).join("");
+      replaceOptions(sel, options);
+    } else if (sel.selectedIndex === index) continue;
+    sel.selectedIndex = index;
+    const wrap = sel.closest(".dd-wrap");
+    if (wrap && !wrap.querySelector(".dd-menu").hidden) rebuildSelectMenu(wrap);
+  }
   for (const button of document.querySelectorAll(".flt-kinds button")) {
     button.classList.toggle("on", !!f.kinds[button.dataset.kind]);
     // note a kind this run never produced, but leave it toggleable: disabling it
@@ -6708,6 +9804,25 @@ $("#config-format").addEventListener("click", (e) => {
   renderConfigFormat();
   loadConfig();
 });
+let configPress;
+$("#config-view").addEventListener("pointerdown", (e) => { configPress = [e.clientX, e.clientY]; });
+$("#config-view").addEventListener("click", (e) => {
+  const summary = e.target.closest("summary.j-line");
+  const selection = window.getSelection();
+  if (summary && e.detail && configPress && selection && !selection.isCollapsed &&
+      summary.contains(selection.anchorNode) && Math.hypot(e.clientX - configPress[0], e.clientY - configPress[1]) > 2) {
+    e.preventDefault();
+    return;
+  }
+  if (summary && state.config.pages) {
+    e.preventDefault();
+    state.config.pages.fold(+summary.parentElement.dataset.configRow, document.activeElement === summary);
+    return;
+  }
+  const retry = e.target.closest("[data-retry-config]")?.dataset.retryConfig;
+  if (retry === "attempt") loadConfigAttempt();
+  if (retry === "document") loadConfig();
+});
 $("#config-command-copy").addEventListener("click", (e) => {
   const command = state.config.commandText.trimEnd();
   if (command) copyText(command, e.currentTarget);
@@ -6727,48 +9842,89 @@ document.querySelectorAll("#metrics-layout button").forEach((b) =>
     savePrefs();
   })
 );
+// A filter edit or a catalog update can leave all visible keys intact.
+// Keep the canvases only when a fresh render would show the same view.
+// Older blocks of the same catalog can introduce more offscreen keys.
+// Other readers must have settled before we reuse a comparison grid.
+function canKeepMetricGrid(current) {
+  const m = state.metrics, grid = m.grid;
+  if (!grid || grid.collapsed.size || m.pendingCatalog || m.rebuildComparison ||
+      m.waitCharts || m.remounting || dragCard || smoothQueue.size) return false;
+  for (const { store: { reader } } of compareStores())
+    if (!reader || reader.failed || reader.reading ||
+        (reader !== current && (!reader.complete || reader.advancing))) return false;
+  for (const { u } of m.charts) {
+    if (!u) continue;
+    const xs = u.data[0];
+    if (u.cursor.left >= 0 || !xs.length) return false;
+    const x = u.scales.x;
+    if (xs.length === 1) {
+      // A lone step has a padded automatic range, even without a zoom.
+      const [min, max] = uPlot.rangeNum(xs[0], xs[0], 0.1, true);
+      if (min !== x.min || max !== x.max) return false;
+    } else if (xs[0] !== x.min || xs[xs.length - 1] !== x.max) return false;
+  }
+  return true;
+}
+
+function reuseMetricGrid() {
+  if (!canKeepMetricGrid()) return false;
+  const m = state.metrics, grid = m.grid;
+  const filter = makeFilter(m.searches.metrics.trim());
+  if (!filter && m.collapsedSections.size) return false;
+  for (const key of m.byKey.keys())
+    if ((activeFilter?.test(key) ?? true) !== (filter?.test(key) ?? true)) return false;
+  activeFilter = filter;
+  grid.collapsed = filter ? new Set() : m.collapsedSections;
+  $("#metrics-status").textContent = filter ? `${m.matched} / ${m.byKey.size} keys` : "";
+  requestChartData(); // A failed series can still need a retry.
+  return true;
+}
+
 for (const [tab, view] of Object.entries(CHART_VIEWS)) {
   $(view.search).addEventListener(
     "input",
     debounce(() => {
       state.metrics.searches[tab] = $(view.search).value;
-      renderMetricsBody();
+      if (state.tab === tab && (tab !== "metrics" || !reuseMetricGrid())) renderMetricsBody();
       savePrefs();
-    }, 250)
+    }, 70)
   );
-  $(`#${tab}-collapse`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = false))
-  );
-  $(`#${tab}-expand`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = true))
-  );
+  $(`#${tab}-collapse`)?.addEventListener("click", () => state.metrics.grid?.toggle(false));
+  $(`#${tab}-expand`)?.addEventListener("click", () => state.metrics.grid?.toggle(true));
   $(`#${tab}-smooth`).addEventListener("input", (e) => {
     state.metrics.smooth = +e.target.value;
     syncSmoothControls();
-    updateCharts();
+    scheduleSmoothing();
     savePrefs();
   });
 }
 
-// remember collapsed sections across re-renders; charts created while hidden
-// have zero width, so resize on expand ("toggle" doesn't bubble → capture)
-for (const body of chartBodies())
-  body.addEventListener(
-    "toggle",
-    (e) => {
-      const section = e.target;
-      if (!section.matches?.("details.section")) return;
-      if (section.open) resizeCharts();
-      // a search force-opens sections - don't let that overwrite the saved state
-      if (activeFilter) return;
-      if (section.open) state.metrics.collapsedSections.delete(section.dataset.name);
-      else state.metrics.collapsedSections.add(section.dataset.name);
-      savePrefs();
-    },
-    true
-  );
+$("#metrics-body").addEventListener("scroll", () => state.metrics.grid?.paint(), { passive: true });
+$("#metrics-body").addEventListener("toggle", (e) => {
+  const section = e.target;
+  const group = section.__group;
+  if (group && section.isConnected && group.open !== section.open)
+    state.metrics.grid?.toggle(section.open, group);
+}, true);
 
 // drag a pane header to reorder within its section (order persisted by title)
+for (const body of chartBodies()) {
+  body.addEventListener("dragstart", (e) => {
+    const card = e.target.closest(".chart-head")?.closest(".chart-card");
+    if (!card) return;
+    dragCard = card;
+    e.dataTransfer.effectAllowed = "move";
+    card.classList.add("dragging");
+  });
+  body.addEventListener("dragend", () => {
+    if (!dragCard) return;
+    dragCard.classList.remove("dragging");
+    persistPaneOrder(dragCard.parentElement);
+    dragCard = null;
+    state.metrics.grid?.paint();
+  });
+}
 for (const body of chartBodies()) body.addEventListener("dragover", (e) => {
   if (!dragCard) return;
   const grid = e.target.closest(".chart-grid");
@@ -6781,11 +9937,13 @@ for (const body of chartBodies()) body.addEventListener("dragover", (e) => {
   grid.insertBefore(dragCard, cards.indexOf(dragCard) < cards.indexOf(target) ? target.nextSibling : target);
 });
 
+let cancelPaneResize = null, resizeFrame = 0;
 /* wandb-style resize handles: resizing one pane resizes all of them */
 for (const body of chartBodies()) body.addEventListener("pointerdown", (e) => {
   const grip = e.target.closest("[data-rz]");
-  if (!grip) return;
+  if (!grip || cancelPaneResize) return;
   e.preventDefault();
+  const controller = new AbortController();
   const mode = grip.dataset.rz;
   const card = grip.closest(".chart-card");
   const startX = e.clientX;
@@ -6794,34 +9952,43 @@ for (const body of chartBodies()) body.addEventListener("pointerdown", (e) => {
   const startH = state.metrics.paneH;
   document.body.classList.add("resizing");
   document.body.style.cursor = mode === "x" ? "ew-resize" : mode === "y" ? "ns-resize" : "nwse-resize";
-  let raf = 0;
-  const move = (ev) => {
-    if (mode !== "y") state.metrics.paneMin = Math.round(Math.max(220, Math.min(900, startW + ev.clientX - startX)));
-    if (mode !== "x") state.metrics.paneH = Math.round(Math.max(90, Math.min(420, startH + ev.clientY - startY)));
-    if (!raf)
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        applyPaneSize();
-      });
+  const m = state.metrics, pointer = e.pointerId;
+  let paneMin = m.paneMin, paneH = m.paneH, raf = 0;
+  const apply = () => {
+    raf = 0;
+    m.paneMin = paneMin;
+    m.paneH = paneH;
+    applyPaneSize();
   };
-  const up = () => {
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", up);
+  const { signal } = controller;
+  const finish = (ev) => {
+    if (ev?.pointerId != null && ev.pointerId !== pointer) return;
+    controller.abort();
     document.body.classList.remove("resizing");
     document.body.style.cursor = "";
-    applyPaneSize();
-    savePrefs();
+    if (raf) cancelAnimationFrame(raf);
+    if (raf && ev?.type === "pointerup") apply();
+    cancelPaneResize = null;
+    if (ev) resizeCharts();
+    if (m === state.metrics) savePrefs();
   };
-  window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", up);
+  const move = (ev) => {
+    if (ev.pointerId !== pointer) return;
+    if (ev.pointerType === "mouse" && !ev.buttons) return finish(ev);
+    if (mode !== "y") paneMin = Math.round(Math.max(220, Math.min(900, startW + ev.clientX - startX)));
+    if (mode !== "x") paneH = Math.round(Math.max(90, Math.min(420, startH + ev.clientY - startY)));
+    if (!raf) raf = requestAnimationFrame(apply);
+  };
+  cancelPaneResize = finish;
+  window.addEventListener("pointermove", move, { signal });
+  window.addEventListener("pointerup", finish, { signal });
+  window.addEventListener("pointercancel", finish, { signal });
+  window.addEventListener("blur", finish, { signal });
 });
 
 $("#attempt-select").addEventListener("change", async (e) => {
-  state.logs.attempt = e.target.value;
-  state.logs.buffers = new Map();
-  state.logs.paneFile = {};
-  await loadLogfiles();
-  await pollLogs();
+  resetLogs(e.target.value, state.logs.latestAttempt);
+  await initLogs();
 });
 $("#config-attempt-select").addEventListener("change", async (e) => {
   state.config.attempt = e.target.value;
@@ -6833,17 +10000,32 @@ $("#log-panes").addEventListener("change", async (e) => {
   if (!select) return;
   const comp = select.closest(".log-pane").dataset.comp;
   state.logs.paneFile[comp] = select.value;
-  await pollLogs(false);
   renderAllLogPanes();
+  await pollLogs();
 });
 $("#log-panes").addEventListener("click", (e) => {
   const btn = e.target.closest(".lp-max");
   if (!btn) return;
   const comp = btn.closest(".log-pane").dataset.comp;
-  state.logs.maximized = state.logs.maximized === comp ? null : comp;
-  renderLogPanes();
-  dressLogPaneSelects();
+  const max = state.logs.maximized = state.logs.maximized === comp ? null : comp;
+  const panes = document.querySelectorAll("#log-panes .log-pane");
+  for (const pane of panes) {
+    const stream = pane.querySelector(".log-pane-stream");
+    if (stream.clientHeight) stream.wasPinned = logPinned(stream);
+  }
+  $("#log-panes").classList.toggle("maxed", !!max);
+  for (const pane of panes) {
+    const active = pane.dataset.comp === max;
+    pane.classList.toggle("maximized", active);
+    const button = pane.querySelector(".lp-max");
+    button.title = active ? "restore" : "maximize";
+    button.textContent = active ? "\u2921" : "\u2922";
+  }
   renderAllLogPanes();
+  for (const pane of panes) {
+    const stream = pane.querySelector(".log-pane-stream");
+    if (stream.wasPinned && stream.clientHeight) stream.scrollTop = stream.scrollHeight;
+  }
 });
 $("#log-comp-menu").addEventListener("change", async (e) => {
   const box = e.target.closest("[data-comp]");
@@ -6854,8 +10036,8 @@ $("#log-comp-menu").addEventListener("change", async (e) => {
   else logs.components.delete(box.dataset.comp);
   renderLogPanes();
   dressLogPaneSelects();
-  await pollLogs(false);
   renderAllLogPanes();
+  await pollLogs();
   savePrefs();
 });
 document.querySelectorAll("#log-view button").forEach((b) =>
@@ -6863,7 +10045,7 @@ document.querySelectorAll("#log-view button").forEach((b) =>
     state.logs.view = b.dataset.view;
     setActive("#log-view", "view", b.dataset.view);
     renderLogPanes();
-  dressLogPaneSelects();
+    dressLogPaneSelects();
     renderAllLogPanes();
     savePrefs();
   })
@@ -6894,6 +10076,7 @@ function stepLogLevel(delta) {
 
 $("#log-level-down").addEventListener("click", () => stepLogLevel(-1));
 $("#log-level-up").addEventListener("click", () => stepLogLevel(1));
+$("#log-search").addEventListener("input", () => state.logs.render?.abort());
 $("#log-search").addEventListener(
   "input",
   debounce(() => {
@@ -6916,6 +10099,7 @@ $("#step-blocks").addEventListener("pointerover", (e) => {
 $("#step-prev").addEventListener("click", () => shiftStep(-1));
 $("#step-next").addEventListener("click", () => shiftStep(1));
 async function setTraceMode(mode, inModal = false) {
+  const version = episodeEnrichmentVersion;
   const traces = state.traces;
   traces.mode = mode;
   traces.bin = null;
@@ -6923,30 +10107,28 @@ async function setTraceMode(mode, inModal = false) {
   await loadEpisodes();
   if (mode === "stream") await loadHistogram();
   savePrefs();
-  if (inModal) await reopenFirstEpisode();
+  if (inModal && state.traces === traces && mode === traces.mode && version === episodeEnrichmentVersion)
+    await reopenFirstEpisode();
 }
 
 /* filter changes keep the open viewer in sync: hold the current episode when
    it survives the filter, land on the first one otherwise */
 async function refreshModalList() {
   if ($("#trace-modal").hidden) return;
-  if (filteredRollouts().some(rolloutActive)) renderRolloutList();
+  if (filteredRollouts().selected() >= 0) renderRolloutList();
   else await reopenFirstEpisode();
 }
 
 /* after a filter change inside the viewer, land on the first episode of the
    new subset (line numbers don't correspond across files) */
-async function reopenFirstEpisode() {
+async function reopenFirstEpisode(detail = "nothing here for the current filters") {
   renderModalStep();
-  const first = filteredRollouts()[0];
+  const first = filteredRollouts().at(0);
   if (first) return first.live ? openLiveTrace(first.live.trace) : openEpisode(first.line);
-  currentLive = null;
-  currentLine = null;
-  currentEpisode = null;
+  releaseEpisodeView();
   updateHash();
   renderRolloutList();
-  resetTranscript(emptyState("no episodes", "nothing here for the current filters"));
-  $("#tm-meta").innerHTML = "";
+  resetTranscript(emptyState("no episodes", detail));
 }
 
 for (const [sel, inModal] of [["#trace-mode", false], ["#tm-mode", true]])
@@ -7018,7 +10200,7 @@ $("#episode-table-wrap").addEventListener(
   "scroll",
   rafThrottle(() => {
     const wrap = $("#episode-table-wrap");
-    if (state.traces.episodes?.length) renderEpisodeRows();
+    if (state.traces.episodes?.length || state.traces.live?.length || state.traces.landing.size) renderEpisodeRows();
     if (wrap.scrollTop + wrap.clientHeight > wrap.scrollHeight - 400) loadMoreEpisodes();
   })
 );
@@ -7031,9 +10213,12 @@ $("#tm-list").addEventListener(
   })
 );
 $("#drawer-close").addEventListener("click", closeDrawer);
-$("#tm-back").addEventListener("click", () => {
+$("#tm-back").addEventListener("click", async () => {
+  const origin = reportOrigin;
   closeDrawer();
-  activateTab("report");
+  if (!origin || origin.run === state.run) return activateTab("report");
+  await applyViewCommand({ run: origin.run, report: origin.report, tab: "report" });
+  if (state.run === origin.run && state.report.file === origin.report) $("#report-wrap").scrollTop = origin.top;
 });
 $("#drawer-backdrop").addEventListener("click", closeDrawer);
 function shiftStep(delta) {
@@ -7100,7 +10285,7 @@ $("#tm-messages").addEventListener("mouseout", (e) => {
   if (e.target.closest("[data-tip]")) tokTip.hidden = true;
 });
 $("#token-signal").addEventListener("change", async () => {
-  await ensureTokens();
+  if (currentEpisode) delete currentEpisode._tokenError;
   renderEpisode();
   savePrefs();
 });
@@ -7109,7 +10294,7 @@ $("#trace-view-mode").addEventListener("click", async (e) => {
   if (!btn || btn.dataset.mode === state.traces.viewMode) return;
   state.traces.viewMode = btn.dataset.mode;
   setActive("#trace-view-mode", "mode", state.traces.viewMode);
-  await ensureTokens();
+  if (currentEpisode) delete currentEpisode._tokenError;
   renderEpisode();
   savePrefs();
 });
@@ -7125,7 +10310,7 @@ async function openTimelineNodeInTranscript(traceIndex, node, call) {
   if (node != null) {
     const trace = currentEpisode?.traces?.[currentTraceIdx];
     const branches = trace ? traceBranches(trace) : [];
-    const branch = branches.findIndex((path) => path.includes(node));
+    const branch = branches.first?.[node] ?? -1;
     currentBranchIdx = branch >= 0 ? branch : -1;
     currentEvidenceView = null;
     pendingTimelineNode = node;
@@ -7139,29 +10324,16 @@ async function openTimelineNodeInTranscript(traceIndex, node, call) {
     if (call != null) state.traces.viewMode = "messages";
   }
   await setTraceView("transcript", { persist: false });
-  requestAnimationFrame(() => {
-    const entry =
-      pendingTimelineCall == null
-        ? pendingTimelineNode == null
-          ? null
-          : $(`#tm-messages [data-node="${pendingTimelineNode}"]`)
-        : $(`#tm-messages [data-call-index="${pendingTimelineCall}"]`);
-    entry?.scrollIntoView({ block: "center" });
-    const details = entry?.closest("details");
-    if (details) {
-      details.open = true;
-      clearSemanticTranscriptOrigin();
-      details.classList.add("semantic-origin");
-      semanticTranscriptOrigin = details;
-    }
-    pendingTimelineNode = null;
-    pendingTimelineCall = null;
-  });
+  showTranscriptTarget($("#tm-messages"), null);
 }
 
 document.addEventListener("click", () => clearSemanticTranscriptOrigin());
 
 $("#tm-timeline").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-retry-timeline]")) {
+    await showTraceView();
+    return;
+  }
   const runControl = e.target.closest("[data-sg-collapse-run]");
   if (runControl) {
     const key = runControl.dataset.sgCollapseRun;
@@ -7197,7 +10369,7 @@ window.addEventListener("resize", () => {
   if (timelineResizeFrame != null) cancelAnimationFrame(timelineResizeFrame);
   timelineResizeFrame = requestAnimationFrame(() => {
     timelineResizeFrame = null;
-    renderSemanticGraph();
+    if (currentTimeline && traceView === "semantic") renderSemanticGraph();
   });
 });
 $("#tm-episode-prev").addEventListener("click", () => stepRollout(-1));
@@ -7227,9 +10399,8 @@ function moveTimelineTip(e) {
   timelineTip.style.left = `${Math.max(8, left)}px`;
   timelineTip.style.top = `${Math.max(8, top)}px`;
 }
-$("#tm-timeline").addEventListener("mouseover", (e) => {
-  const target = e.target.closest("[data-timeline-tip]");
-  if (!target) return;
+$("#tm-timeline").addEventListener("scroll", () => { timelineTip.hidden = true; }, { passive: true });
+function showTimelineTip(target, e) {
   const payload = JSON.parse(target.dataset.timelineTip);
   timelineTip.innerHTML =
     `<div class="tl-tooltip-kind">${esc(payload.kind)}</div><div class="tl-tooltip-title">${esc(payload.title)}</div>` +
@@ -7238,6 +10409,10 @@ $("#tm-timeline").addEventListener("mouseover", (e) => {
     `<div class="tl-tooltip-hint">${esc(payload.hint)}</div>`;
   timelineTip.hidden = false;
   moveTimelineTip(e);
+}
+$("#tm-timeline").addEventListener("mouseover", (e) => {
+  const target = e.target.closest("[data-timeline-tip]");
+  if (target) showTimelineTip(target, e);
 });
 $("#tm-timeline").addEventListener("mousemove", (e) => {
   if (!timelineTip.hidden) moveTimelineTip(e);
@@ -7249,6 +10424,8 @@ $("#tm-trace-tabs").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-trace]");
   if (btn) { currentTraceIdx = +btn.dataset.trace; currentBranchIdx = 0; currentEvidenceView = null; renderEpisode(); }
 });
+$("#tm-tabs-row").addEventListener("scroll", paintBranchBar, { passive: true });
+window.addEventListener("resize", paintBranchBar);
 $("#tm-branch-tabs").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-branch]");
   if (btn) { currentBranchIdx = +btn.dataset.branch; currentEvidenceView = null; renderEpisode(); }
@@ -7263,13 +10440,18 @@ $("#tm-list").addEventListener("click", (e) => {
   const item = e.target.closest("[data-line]");
   if (item) openEpisode(+item.dataset.line);
 });
-$("#tm-collapse").addEventListener("click", () =>
-  document.querySelectorAll("#tm-messages details").forEach((d) => (d.open = false))
-);
-$("#tm-expand").addEventListener("click", () =>
-  document.querySelectorAll("#tm-messages details").forEach((d) => (d.open = true))
-);
+$("#tm-collapse").addEventListener("click", () => foldTranscript(false));
+$("#tm-expand").addEventListener("click", () => foldTranscript(true));
 $("#tm-messages").addEventListener("click", (e) => {
+  if (e.target.closest("[data-retry-coverage]") && currentEpisode) {
+    delete currentEpisode._tokenError;
+    return renderEpisode();
+  }
+  if (tokenView && e.target.closest("[data-text-retry], [data-token-retry]")) return paintTokens(tokenView);
+  if (messagePages && e.target.closest("[data-retry-live]")) {
+    messagePages.resynced = false;
+    return loadMessageBodies(messagePages);
+  }
   if (e.target.closest("#replay-top")) {
     setReplayFollow(false);
     return;
@@ -7279,8 +10461,10 @@ $("#tm-messages").addEventListener("click", (e) => {
     return;
   }
   if (e.target.closest("#replay-play")) {
-    replay?.playing ? stopReplay() : playReplay();
-    paintReplay(true);
+    if (replay?.playing) {
+      stopReplay();
+      paintReplay(true);
+    } else playReplay();
     return;
   }
   if (e.target.closest("#replay-restart")) {
@@ -7300,8 +10484,18 @@ $("#tm-messages").addEventListener("click", (e) => {
   const trace = currentEpisode?.traces?.[currentTraceIdx];
   if (!trace) return;
   if (btn.dataset.copy != null) {
-    const node = trace.nodes?.[+btn.dataset.copy];
-    if (node) copyText(messageText(node.message), btn);
+    const index = +btn.dataset.copy;
+    const node = trace.nodes?.[index];
+    if (!node) return;
+    const message = node.deferred ? messagePages?.bodies.get(index) : node.message;
+    if (!node.deferred || message) return copyText(messageText(message), btn);
+    if (!currentLive && messagePages?.tag && navigator.clipboard) {
+      const body = episodeBodies(currentLine, currentTraceIdx, messagePages.tag, [index]);
+      return copyTextBlob(btn, body.then(data => {
+        if (!data[index]) throw new Error("missing message");
+        return new Blob([messageText(data[index])]);
+      }));
+    }
     return;
   }
   if (btn.dataset.copyTask != null) {
@@ -7311,7 +10505,7 @@ $("#tm-messages").addEventListener("click", (e) => {
   }
   if (btn.dataset.copyJudge != null) {
     const record = trace.info?.judge_calls?.[+btn.dataset.copyJudge];
-    if (record) copyText(JSON.stringify(record, null, 2), btn);
+    if (record !== undefined) copyText(JSON.stringify(record, null, 2), btn);
     return;
   }
   const tools = normalizedTools(trace.tools);
@@ -7322,15 +10516,9 @@ $("#tm-messages").addEventListener("click", (e) => {
     return copyText(typeof schema === "string" ? schema : JSON.stringify(schema, null, 2), btn);
   }
   if (btn.dataset.copyRendered) {
-    const rendered = trace.rendered_tokens;
-    const selected = currentBranchIdx === -1 ? rendered?.all_nodes : rendered?.paths?.[currentBranchIdx];
-    if (btn.dataset.copyRendered === "text") {
-      if (selected?.text != null) copyText(selected.text, btn);
-      return;
-    }
-    const path = currentPath(trace, traceBranches(trace));
-    const ids = path.flatMap((index) => trace.nodes?.[index]?.token_ids || []);
-    return copyText(JSON.stringify(ids), btn);
+    const rendered = renderedSelection(currentEpisode);
+    if (btn.dataset.copyRendered === "ids" || rendered?.pages) return copyTokenPath(btn, trace);
+    if (rendered?.text != null) copyText(rendered.text, btn);
   }
 });
 $("#tm-messages").addEventListener(
@@ -7352,8 +10540,8 @@ $("#tm-messages").addEventListener("input", (e) => {
   stopReplay();
   replay.elapsed = replay.duration * (+e.target.value / 1000);
   replay.lastFrame = -1;
-  paintReplay(true);
   if (wasPlaying) playReplay();
+  else paintReplay(true);
 });
 $("#tm-messages").addEventListener("change", (e) => {
   if (!replay) return;
@@ -7373,8 +10561,8 @@ $("#tm-messages").addEventListener("change", (e) => {
       badge.textContent = replay.skipInference
         ? "tool timing · inference skipped"
         : replay.hasTiming ? "recorded timing · inferred token cadence" : "untimed trace";
-    paintReplay(true);
     if (wasPlaying) playReplay();
+    else paintReplay(true);
     return;
   }
   if (!e.target.matches("#replay-speed")) return;
@@ -7384,20 +10572,56 @@ $("#tm-messages").addEventListener("change", (e) => {
   if (wasPlaying) playReplay();
 });
 $("#tm-meta").addEventListener("click", (e) => {
+  if (e.target.closest("[data-retry-info]") && currentEpisode?._infoError && episodeController) {
+    finishEpisodeInfo(currentEpisode, currentLine, episodeController.signal);
+    e.target.disabled = true;
+    return;
+  }
   const btn = e.target.closest("[data-copytext]");
   if (btn) copyText(btn.dataset.copytext, btn);
 });
 
 function resizeCharts() {
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = 0;
   for (const body of chartBodies()) body.style.setProperty("--pane-h", `${chartHeight()}px`);
-  drawSwarms();
-  drawTiming();
-  for (const entry of state.metrics.charts) {
-    if (entry.u) entry.u.setSize({ width: chartWidth(entry.card), height: chartHeight() });
-    // unmounted (lazy) and no-data cards track the pane height too
-    if (entry.card.style.minHeight) entry.card.style.minHeight = `${chartHeight() + 40}px`;
-    const empty = entry.card.querySelector(".chart-empty");
-    if (empty) empty.style.height = `${chartHeight()}px`;
+  state.metrics.grid?.layout();
+  if (state.tab === "overview" && state.meta?.type === "eval") {
+    drawSwarms();
+    drawTiming();
+  }
+  // Read widths together before changing any canvases. uPlot redraws
+  // even when setSize receives its existing dimensions.
+  const height = chartHeight();
+  const plots = state.metrics.charts.filter(e => e.u);
+  if (!cancelPaneResize && plots.some(e => e.u.root.style.transform)) prioritizeVisibleCharts(plots);
+  const widths = plots.map(e => chartWidth(e.card));
+  let redrawn = 0;
+  for (let i = 0; i < plots.length; i++) {
+    const { u } = plots[i], width = widths[i];
+    const style = u.root.style, host = u.root.parentElement.style;
+    const changed = width > 0 && (width !== u.width || height !== u.height);
+    // While dragging, scale the last dense frame along with its axes.
+    // Redraw visible plots first on release, two canvases per frame.
+    if (changed && u.width > 0 && (cancelPaneResize
+        ? u.data[0].length >= 1024 : style.transform && redrawn++ >= 2)) {
+      if (!cancelPaneResize && !resizeFrame) resizeFrame = requestAnimationFrame(resizeCharts);
+      host.height = `${height}px`;
+      host.overflow = "clip";
+      style.transformOrigin = "top left";
+      style.transform = `scale(${width / u.width}, ${height / u.height})`;
+      continue;
+    }
+    if (style.transform) {
+      host.height = host.overflow = "";
+      style.transform = style.transformOrigin = "";
+    }
+    if (changed) u.setSize({ width, height });
+  }
+  for (const { card, series } of state.metrics.charts) {
+    if (series.length) continue;
+    const empty = card.querySelector(".chart-empty");
+    if (empty) empty.style.height = `${height}px`;
   }
 }
 window.addEventListener("resize", resizeCharts);
@@ -7409,9 +10633,8 @@ new ResizeObserver(() => {
 }).observe($("#trace-hist"));
 
 function savePrefs() {
-  localStorage.setItem(
-    "prl-dash",
-    JSON.stringify({
+  try {
+    localStorage.setItem("prl-dash", JSON.stringify({
       smooth: state.metrics.smooth,
       allLayout: state.metrics.allLayout,
       paneMin: state.metrics.paneMin,
@@ -7434,8 +10657,10 @@ function savePrefs() {
       configSearch: $("#config-search").value,
       tokenSignal: $("#token-signal").value,
       follow: state.follow,
-    })
-  );
+    }));
+  } catch {
+    // Storage can be blocked or full. Keep the active settings in memory.
+  }
 }
 
 function applyPaneSize() {
@@ -7451,51 +10676,136 @@ function syncSmoothControls() {
   }
 }
 
-let ticking = false;
+let pickerPoll;
+const polling = new WeakSet();
 async function pollDashboard() {
-  if (!state.live || ticking) return;
-  ticking = true;
+  if (!state.live || (initializing && !state.run)) return;
+  // A slow directory scan must not gate the next charts or trace poll.
+  // Only one scan runs, even if multiple intervals or a tab change pass.
+  const runsRefresh = state.run && (pickerPoll ??= loadRuns()
+    .catch(err => console.warn("run list refresh failed", err))
+    .finally(() => { pickerPoll = null; }));
+  if (state.meta?.unavailable) return runsRefresh;
+  const view = !state.run ? state : isChartTab() ? state.metrics : state[state.tab];
+  if (polling.has(view)) return;
+  polling.add(view);
   try {
-    // keep the run list fresh so new runs register without a page refresh;
-    // it runs concurrently with the tab poll (they're independent requests)
-    const runsRefresh = loadRuns();
-    if (!state.run) {
-      await runsRefresh;
-      const first = state.runs[0]?.name;
-      if (first) await selectRun(first);
-      return;
-    }
+    if (!state.run) return await loadFirstRun();
     renderOverview(); // keeps the duration field ticking
     syncDressedSelects();
-    if (isChartTab() && state.metrics.loaded) await fetchMetrics();
-    else if (state.tab === "logs" && state.logs.loaded) await pollLogs();
+    if (isChartTab() && state.metrics.loaded) {
+      // Each metrics reader guards its own request. Keep polling healthy
+      // runs even when a different catalog is stalled.
+      if (rowsChartHere()) fetchMetrics();
+      else await fetchMetrics();
+    } else if (state.tab === "logs" && state.logs.loaded) await pollLogs();
     else if (state.tab === "traces" && state.traces.loaded) await refreshTraces();
     else if (state.tab === "report" && state.report.loaded) await refreshReport();
-    await runsRefresh;
   } catch (err) {
     console.warn("poll failed", err);
   } finally {
-    ticking = false;
+    polling.delete(view);
   }
+  await runsRefresh;
 }
 
-setInterval(pollDashboard, POLL_MS);
+// Leave initial reads, explicit navigation and external view commands
+// alone. Only recurring refreshes pause in a background document.
+function pollVisible(fn) {
+  return () => { if (!document.hidden) return fn(); };
+}
+setInterval(pollVisible(pollDashboard), POLL_MS);
 
 /* live rollouts change turn by turn; while the traces tab is open their rows
    (and an open live trace) refresh once a second, the rest of the tab at POLL_MS */
 const LIVE_POLL_MS = 1000;
 async function pollLive() {
-  if (!state.live || !state.run || state.tab !== "traces" || !state.traces.loaded) return;
+  if (!state.live || !state.run || state.meta?.unavailable) return;
+  const m = state.metrics;
+  // A slow episode index must not freeze the independent live rows.
+  if (state.tab === "overview" && m.evalPending && performance.now() - m.evalLiveAt >= POLL_MS) {
+    m.evalLiveAt = performance.now();
+    return refreshEvalLive();
+  }
+  if (state.tab !== "traces" || !state.traces.loaded) return;
   if (state.traces.mode !== "stream" || !state.filter.status.live) return;
   await loadLive();
 }
-setInterval(pollLive, LIVE_POLL_MS);
+setInterval(pollVisible(pollLive), LIVE_POLL_MS);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && !document.hidden) pollDashboard();
+});
 document.addEventListener("visibilitychange", () => {
+  if (currentEpisode?._annotationsPending) retrySignalCoverage();
   if (!document.hidden) pollDashboard();
 });
 window.addEventListener("hashchange", () => {
   if (location.hash !== renderedHash) location.reload();
 });
+
+// Open a linked trace as soon as it appears in a preview, live batch or
+// full page. Do not wait for a separate tab (e.g. metrics) to finish loading.
+async function restoreLinkedTrace(run, trace) {
+  const traces = state.traces;
+  if (run === state.run) run = activeRun();
+  const tab = state.tab;
+  const version = episodeOpenVersion;
+  const probe = new AbortController();
+  traces.linkProbe = { trace, abort: () => probe.abort() };
+  let opening, probing = false;
+  const wanted = () => !probe.signal.aborted && state.traces === traces && state.tab === tab && episodeOpenVersion === version;
+  const failed = err => toastMsg(`could not open trace ${esc(trace)}: ${esc(err.message)}`);
+  traces.followLink = linked => {
+    if (!wanted()) return;
+    const row = traces.episodes.find(ep => ep.trace_ids?.includes(trace));
+    if (row) opening = openEpisode(row.line, { traceId: trace }).catch(failed);
+    else if (traces.live.some(r => r.trace === trace)) opening = openLiveTrace(trace).catch(failed);
+    else if (linked?.trace === trace && Number.isSafeInteger(linked.line) && linked.line > 0)
+      opening = openEpisode(linked.line, { traceId: trace }).catch(failed);
+    else if (traces.preview && !probing) {
+      // Only a cold first-page miss needs the extra lookup. The regular
+      // table and live batches can still win, canceling this request.
+      probing = true;
+      const path = "/api/runs/" + encodeURIComponent(run) + "/trace-preview?" + new URLSearchParams({ trace, framed: true });
+      readViewBody(path, probe.signal, "json").catch(() => null).then(data => {
+        if (!wanted()) return;
+        if (data?.episode) opening = openEpisode(data.line, { traceId: trace, record: data.episode }).catch(failed);
+        else if (data?.live) opening = openLiveTrace(trace).catch(failed);
+      });
+    }
+  };
+  try {
+    const active = activateTab(tab, true);
+    const table = traces.loaded ? active : initTraces();
+    await Promise.all([active, table]);
+    if (opening) await opening;
+    if (!wanted()) return;
+    const data = await findCompletedTrace(run, trace, probe.signal).catch(() => null);
+    if (!wanted()) return;
+    if (data?.episodes.length) await openEpisode(data.episodes[0].line, { traceId: trace });
+    else await openLiveTrace(trace);
+  } catch (err) {
+    if (wanted()) failed(err);
+  } finally {
+    probe.abort();
+    traces.linkProbe = null;
+    traces.followLink = null;
+  }
+}
+
+async function loadFirstRun() {
+  const selection = runSelection, tab = state.tab;
+  await loadRuns();
+  if (selection !== runSelection || state.run) return;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const wanted = params.get("run");
+  const run = state.runs.find((r) => r.name === wanted)?.name ?? state.runs[0]?.name;
+  const trace = run && run === wanted && tab === state.tab && params.get("trace");
+  if (run) {
+    await selectRun(run, !!trace);
+    if (trace && state.run === run) await restoreLinkedTrace(run, trace);
+  } else $("#overview-body").innerHTML = emptyState("no runs found", `nothing to show in ${state.outputDir ?? "the output directory"}`);
+}
 
 (async function init() {
   syncSmoothControls();
@@ -7517,31 +10827,23 @@ window.addEventListener("hashchange", () => {
   setActive("#log-view", "view", state.logs.view);
   applyPaneSize();
   const params = new URLSearchParams(location.hash.slice(1));
-  state.tab = params.get("tab") || "overview";
+  const tab = params.get("tab");
+  state.tab = [...document.querySelectorAll("#tabs [data-tab]")].some(b => b.dataset.tab === tab) ? tab : "overview";
   state.report.wanted = params.get("report");
   hadHashRun = !!params.get("run");
   setActive("#tabs", "tab", state.tab);
   document.querySelectorAll("main > section").forEach((s) => (s.hidden = s.id !== `tab-${state.tab}`));
-  await loadRuns();
-  const wanted = params.get("run");
-  const run = state.runs.find((r) => r.name === wanted)?.name ?? state.runs[0]?.name;
-  if (run) await selectRun(run);
-  else $("#overview-body").innerHTML = emptyState("no runs found", `nothing to show in ${state.outputDir ?? "the output directory"}`);
-  const trace = params.get("trace");
-  if (run === wanted && trace) {
-    try {
-      if (!state.traces.loaded) await initTraces();
-      if (state.traces.live.some((row) => row.trace === trace)) await openLiveTrace(trace);
-      else {
-        const data = await api(`/api/runs/${encodeURIComponent(run)}/episodes?trace=${encodeURIComponent(trace)}&limit=1`);
-        const episode = data.episodes[0];
-        if (episode) await openEpisode(episode.line, { traceId: trace });
-        else toastMsg(`trace ${esc(trace)} not found in this run`);
-      }
-    } catch (err) {
-      toastMsg(`could not open trace ${esc(trace)}: ${esc(err.message)}`);
-    }
+  try {
+    await loadFirstRun();
+  } catch (err) {
+    console.warn("dashboard startup failed", err);
+    if (!state.run && state.live) {
+      toastMsg("Could not load the run list. Retrying…", 1500);
+      setTimeout(() => { if (!state.run) pollDashboard(); }, 400);
+    } else toastMsg("Could not open this view. Reload to retry.");
   }
+  window.earlyPage?.controller.abort();
+  delete window.earlyPage;
   initializing = false;
   connectViewEvents();
 })();

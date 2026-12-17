@@ -5,9 +5,79 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>prime-rl dashboard</title>
+<script>
+  // Overlap discovery with the application download. loadRuns also
+  // works if a reverse proxy's CSP blocks inline scripts.
+  {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const config = params.get("tab") === "config" ? "&config=true" : "";
+    const url = "api/picker?selected=" + encodeURIComponent(params.get("run") || "") + "&version=" + config;
+    const picker = new AbortController();
+    const data = fetch(url, {signal: picker.signal}).then(r => r.ok ? r.json() : null).catch(() => null);
+    window.earlyPicker = { url, data, controller: picker };
+    // Direct links can fetch a first page in parallel with discovery.
+    const run = params.get("run");
+    // A newly discovered namesake can acquire the same public label.
+    // Ignore an early page unless the picker found the same directory.
+    function prefetch(path, raw = false, pinned = null) {
+      const controller = new AbortController();
+      const response = fetch(path, {signal: controller.signal, headers: {"X-Prime-Prefetch": "1"}}).then(async r => {
+        if (!r.ok) return null;
+        const ref = pinned ?? r.headers.get("X-Prime-Run");
+        // A proxy may have stripped the response header. Retry a public
+        // request against the selection if its origin is uncertain.
+        if (ref !== ((await data)?.current?.run_ref ?? null)) {
+          controller.abort();
+          return null;
+        }
+        return raw ? r : r.json();
+      }).catch(() => null);
+      return {path, controller, data: response};
+    }
+    const tab = params.get("tab") || "overview";
+    const base = "api/runs/" + encodeURIComponent(run) + "/";
+    let prefs;
+    if (run && (tab === "traces" || tab === "logs")) {
+      try { prefs = JSON.parse(localStorage.getItem("prl-dash")); } catch {}
+    }
+    if (run && tab === "traces") {
+      // Step mode must resolve its latest cohort before asking for a page.
+      const step = prefs?.traceMode === "step";
+      const defaultStream = (!prefs?.traceSortStream || prefs.traceSortStream === "arrival:desc") &&
+        prefs?.filterOutcome?.error !== false && prefs?.filterOutcome?.ok !== false;
+      if (step || defaultStream) {
+        let endpoint = step ? "rollouts?compact=true" : "episodes?sort=arrival&order=desc&offset=0&limit=128&preview=true";
+        const linked = params.get("trace");
+        if (!step && linked && linked.length <= 1024) {
+          const hint = new URLSearchParams({preview_trace: linked}).toString();
+          if (hint.length <= 1024) endpoint += "&" + hint;
+        }
+        window.earlyPage = prefetch(base + endpoint, step);
+      }
+    } else if (run && tab === "logs" && !params.has("trace") && !prefs?.logComponents) {
+      const pack = typeof DecompressionStream === "function";
+      window.earlyPage = prefetch(base + "logfiles?attempt=latest&initial=true&pack=" + pack, true);
+    } else if (run && tab === "report" && !params.has("trace")) {
+      const query = new URLSearchParams({ version: "", selected: params.get("report") || "" });
+      window.earlyPage = prefetch(base + "reports?" + query);
+    } else if (!params.has("trace") && (tab === "metrics" || tab === "overview")) {
+      const early = window.earlyPicker;
+      const begin = (name, source) => {
+        const path = "api/runs/" + encodeURIComponent(source ?? name) + "/metrics/catalog?after=0&ahead=true&compact=true&prefixes=true" +
+          (tab === "overview" ? "&overview=true" : "");
+        const { data: catalog, controller } = prefetch(path, false, source);
+        early.metrics = { run: name, tab, catalog, controller };
+      };
+      if (run) begin(run);
+      // Without a run in the link, overlap the default catalog with the rest of the script download.
+      else data.then(result => {
+        if (result?.current?.name && !picker.signal.aborted) begin(result.current.name, result.current.run_ref);
+      });
+    }
+  }
+</script>
 <link rel="icon" href="static/butterfly-white.svg">
-<link rel="stylesheet" href="static/vendor/uPlot.min.css">
-<link rel="stylesheet" href="static/style.css">
+<link rel="stylesheet" href="static/dashboard.css">
 </head>
 <body>
 <header id="topbar">
@@ -87,7 +157,7 @@
         <code id="config-command-text"></code>
       </div>
     </div>
-    <pre id="config-view"></pre>
+    <pre id="config-view" data-worker="static/config.js"></pre>
   </section>
 
   <section id="tab-traces" hidden>
@@ -168,7 +238,7 @@
       <input id="log-search" class="search" type="search" placeholder="regex filter, e.g. ERROR|WARN">
       <button id="log-older" class="btn">load older</button>
     </div>
-    <div id="log-panes"></div>
+    <div id="log-panes" data-worker="static/log-search.js"></div>
   </section>
 </main>
 
@@ -295,7 +365,6 @@
   </div>
 </template>
 
-<script src="static/vendor/uPlot.iife.min.js"></script>
-<script src="static/app.js"></script>
+<script src="static/dashboard.js"></script>
 </body>
 </html>

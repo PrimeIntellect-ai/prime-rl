@@ -141,6 +141,11 @@ select:focus, .search:focus { border-color: var(--grey-6); }
 .dd-select .dd-btn { text-transform: none; letter-spacing: var(--track-mono); font-size: 12px; max-width: 340px; }
 .dd-select .dd-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dd-optlist { min-width: 100%; max-height: 320px; overflow-y: auto; padding: 4px 0; white-space: nowrap; }
+.run-group {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--rows) * var(--run-row, 28px));
+}
+.run-group:first-child { content-visibility: visible; }
 .dd-opt { padding: 5px 12px; font-size: 12px; cursor: pointer; color: var(--grey-5); }
 .dd-opt:hover { background: var(--grey-2); color: var(--grey-6); }
 .dd-opt.active { color: var(--accent); }
@@ -311,10 +316,9 @@ main > section { flex: 1; min-height: 0; display: flex; flex-direction: column; 
 .chart-card.dragging { opacity: 0.45; }
 /* one 12px rhythm everywhere: section-to-section, header-to-panes, pane-to-pane */
 details.section { margin-bottom: 12px; }
-/* nested sections (all-mode key tree) indent one step */
-details.section details.section { margin-left: 14px; }
-/* a section's own panes keep the rhythm before the sections nested under them */
-details.section > .chart-grid:not(:last-child) { margin-bottom: 12px; }
+.metric-grid { position: relative; overflow-anchor: none; }
+.metric-grid > details { position: absolute; right: 0; }
+.metric-grid > details > summary { height: 30px; white-space: nowrap; overflow: hidden; }
 details.section:not([open]) > summary { margin-bottom: 0; }
 /* section headers are full-width bars so the clickable region is obvious */
 details.section > summary {
@@ -369,6 +373,12 @@ details.section[open] .sec-chev { transform: rotate(90deg); }
 
 /* distributions: a beeswarm per metric, a faint boxplot behind it, stats on hover */
 #tab-overview { position: relative; }
+/* Only unmounted plots skip layout. The 15px header at 1.5 line height
+   and the 6px gap keep the scroll range exact while resizing. */
+.swarm-card:has(> .swarm-host:empty) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: calc(var(--pane-h, 170px) + 28.5px);
+}
 .swarm-card .chart-head { cursor: default; }
 .swarm-host { height: var(--pane-h, 170px); margin-top: 6px; }
 .swarm { display: block; }
@@ -391,7 +401,8 @@ details.section[open] .sec-chev { transform: rotate(90deg); }
 .tm-crumbs { font-size: 12px; color: var(--grey-5); }
 .tm-crumb.current { color: var(--grey-6); }
 .tm-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 14px; font-size: 11px; color: var(--grey-5); }
-.tm-icicle svg { display: block; margin-bottom: 14px; }
+.tm-icicle { height: 50px; }
+.tm-icicle svg { display: block; }
 .tm-seg text { fill: #111; font-size: 10px; pointer-events: none; }
 .tm-strip-seg { cursor: pointer; }
 .tm-row-hit { fill: transparent; cursor: pointer; }
@@ -436,7 +447,13 @@ details.section[open] .sec-chev { transform: rotate(90deg); }
 #swarm-tip .tip-key { color: var(--grey-4); font-size: 10px; margin-top: 4px; }
 /* several eval envs follow one another, a rule between them */
 .eval-env + .eval-env { border-top: 2px solid var(--grey-3); padding-top: 22px; margin-top: 10px; }
-.tm-note { font-size: 10px; margin-top: 4px; }
+/* Preserve the flex row's minimum width while skipping offscreen cells.
+   Each span has two 1px borders, and each gap takes another 2px. */
+.eval-env .ep-blocks:not(.open) {
+  content-visibility: auto;
+  min-width: calc(4px * var(--ep-cells) - 2px);
+}
+.tm-note { font-size: 10px; margin-top: 4px; line-height: 16px; }
 .tm-more { color: var(--grey-5); cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 .tm-more:hover { color: var(--grey-6); }
 .tm-strips.scroll { max-height: 560px; overflow-y: auto; }
@@ -475,6 +492,12 @@ details.section[open] .sec-chev { transform: rotate(90deg); }
   padding: 8px 10px 8px;
   min-width: 0;
 }
+#metrics-body .chart-card, #overview-body .chart-card:not(.swarm-card, .comp-pane) { min-height: calc(var(--pane-h, 170px) + 40px); }
+/* Empty Overview panels already reserve their full height above.
+   Keep their titles and controls in the document for search and drag. */
+#overview-body .chart-card:has(> .chart-empty) { content-visibility: auto; }
+#metrics-body .chart-card { height: calc(var(--pane-h, 170px) + 40px); overflow: hidden; font-size: 10px; color: var(--grey-4); }
+#metrics-body .chart-head { height: 20px; line-height: 20px; }
 .chart-card:hover { border-color: var(--grey-3); }
 .chart-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; cursor: grab; }
 .chart-title {
@@ -626,8 +649,38 @@ body.resizing { user-select: none; }
   line-height: 1.55;
   white-space: normal;
 }
+/* Inactive blocks keep the same search text and line heights. */
+.cfg-block {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--cfg-rows) * 1lh);
+}
+/* Allow horizontal scrolling for unbreakable TOML values. The browser
+   clips overflow painted outside the contained block. */
+.cfg-block:not(.cfg-json, .cfg-compact) { min-width: min-content; }
+.cfg-block.cfg-json { min-width: 100%; width: max-content; }
+.cfg-plain { padding: 0 6px; white-space: pre-wrap; }
+.cfg-compact:not(.cfg-plain) { content-visibility: visible; }
+.cfg-compact.cfg-plain {
+  width: auto;
+  line-height: var(--cfg-step);
+  height: calc(var(--cfg-step) * var(--cfg-rows));
+  overflow: clip;
+  white-space: nowrap;
+}
+/* Compact JSON stores one line. Preserve spaces within string values for browser Find. */
+.cfg-plain.cfg-json { white-space: pre; }
+/* Preserve trailing blank lines without making an entire ASCII block
+   use slower non-ASCII shaping during layout or browser Find. */
+.cfg-plain::after {
+  content: " ";
+  font-size: 0;
+  letter-spacing: 0;
+  visibility: hidden;
+}
 /* collapsible JSON tree */
 #config-view .j-line { white-space: pre; padding: 0 6px; }
+#config-view .cfg-run { vertical-align: top; }
+#config-view summary.j-line { user-select: text; }
 /* TOML (launch config) lines: whitespace preserved, minimal highlighting */
 #config-view .t-line { white-space: pre-wrap; padding: 0 6px; min-height: 1.55em; }
 #config-view .t-line:hover { background: rgba(255, 255, 255, 0.05); }
@@ -644,6 +697,10 @@ mark.hit {
 .j-str { color: var(--chart-1); }
 .j-num { color: var(--chart-2); }
 .j-lit { color: var(--chart-3); }
+::highlight(config-j-str) { color: var(--chart-1); }
+::highlight(config-j-num) { color: var(--chart-2); }
+::highlight(config-j-lit) { color: var(--chart-3); }
+::highlight(config-hit) { color: var(--grey-6); background-color: rgba(182, 255, 60, 0.22); }
 .j-punc { color: var(--grey-4); }
 
 /* ------------------------------------------------------------------ logs */
@@ -694,17 +751,24 @@ mark.hit {
   word-break: break-word;
   font-family: var(--font-mono);
 }
-.ll { display: flex; gap: 8px; }
+.log-block {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--rows) * 1lh);
+}
+.log-block:nth-last-child(-n+3) { content-visibility: visible; }
 .ll:hover { background: var(--grey-2); }
-.ll .ltext { flex: 1; min-width: 0; }
-/* merge view: right-aligned component badge column */
+.ll .ltext { display: block; min-width: 0; }
+.log-text-section { display: inline-block; width: 100%; vertical-align: top; content-visibility: auto; }
+/* Measure the tail before pinning, even if the last fragment is short. */
+.log-text-tail .log-text-section:nth-last-child(-n+2) { content-visibility: visible; }
+/* Reserve a fixed badge gutter for wrapped lines without laying out
+   a separate flex container and wrapper for each merged row. */
+.merged .ll { position: relative; }
+.merged .ll .ltext { margin-left: 120px; min-height: 17px; }
 .ll .lgb {
-  flex-shrink: 0;
-  width: 112px;
-  display: flex;
-  justify-content: flex-end;
-  align-items: flex-start;
-  padding-top: 1px;
+  position: absolute;
+  top: 1px;
+  right: calc(100% - 112px);
   user-select: none;
 }
 .ll .lgb-badge {
@@ -716,7 +780,7 @@ mark.hit {
   border: 1px solid var(--hairline);
   padding: 0 5px;
   line-height: 14px;
-  max-width: 100%;
+  max-width: 112px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -763,7 +827,7 @@ mark.hit {
 #step-label { display: inline-flex; align-items: center; gap: 7px; color: var(--grey-5); }
 .eval-dot { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--grey-5); }
 
-#episode-table-wrap { flex: 1; overflow: auto; border: 1px solid var(--hairline); background: var(--grey-1); min-height: 0; }
+#episode-table-wrap { flex: 1; overflow: auto; overflow-anchor: none; border: 1px solid var(--hairline); background: var(--grey-1); min-height: 0; }
 #episode-table .vpad td { padding: 0; border: 0; }
 /* fixed columns: a poll that swaps rows in or out never reflows the table. The sized
    columns hold mono text whose width follows the font, not the window, so they are
@@ -842,6 +906,9 @@ mark.hit {
   overflow-y: hidden;
   scrollbar-width: thin;
 }
+#tm-branch-tabs.paged { position: relative; height: 28px; }
+#tm-branch-tabs.paged button { position: absolute; top: 0; }
+#tm-branch-tabs.paged button:not([data-branch="0"]) { border-left: 1px solid var(--grey-3); }
 #tm-evidence-tabs [data-evidence="task"].active { color: var(--chart-3); }
 #tm-evidence-tabs [data-evidence="judge"].active { color: #7adfff; }
 #tm-evidence-tabs { margin-left: auto; }
@@ -900,6 +967,7 @@ mark.hit {
 #tm-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 #tm-messages { display: flex; flex: 1; flex-direction: column; overflow-y: auto; padding: 14px 16px; }
 #tm-messages > * { flex-shrink: 0; }
+#tm-messages .live-page { display: flex; flex-direction: column; }
 #tm-timeline { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px 24px; }
 #tm-timeline.semantic-canvas { padding: 0; background: var(--grey-1); }
 #tm-right { border-left: 1px solid var(--hairline); overflow-y: auto; min-height: 0; }
@@ -956,6 +1024,9 @@ mark.hit {
 .tl-axis span:last-child { transform: translateX(-100%); }
 .tl-lane { min-height: 66px; border-bottom: 1px solid var(--hairline-faint); cursor: pointer; }
 .tl-lane:last-child { border-bottom: 0; }
+.tl-window { position: relative; overflow-anchor: none; }
+.tl-window > div { position: absolute; left: 0; right: 0; }
+.tl-window .tl-lane { height: 66px; border-bottom: 1px solid var(--hairline-faint); }
 .tl-lane:hover { background: rgba(255, 255, 255, 0.025); }
 .tl-label, .tl-time, .tl-outcome { padding: 11px 10px; min-width: 0; }
 .tl-label { display: flex; align-items: flex-start; gap: 8px; }
@@ -972,6 +1043,13 @@ mark.hit {
 .tl-span.activity.shared { opacity: 0.28; }
 .tl-span.untimed { border-left: 3px double var(--grey-6); }
 .tl-span:hover, .tl-span:focus-visible { opacity: 1; outline: 1px solid var(--grey-6); outline-offset: 1px; }
+.tl-calls { position: absolute; left: 0; top: 28px; width: 100%; height: 6px; z-index: 2; }
+.tl-calls + .tl-span.activity { opacity: 0; pointer-events: none; }
+.tl-calls.pointed + .tl-span.activity, .tl-calls + .tl-span.activity:focus-visible {
+  opacity: 1;
+  outline: 1px solid var(--grey-6);
+  outline-offset: 1px;
+}
 .tl-span.boot, .tl-span.setup { background: var(--grey-4); }
 .tl-span.agent { background: var(--chart-2); }
 .tl-span.finalize { background: var(--chart-1); }
@@ -1050,16 +1128,18 @@ mark.hit {
   stroke-linecap: round;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
-  opacity: 0.68;
+  --edge-alpha: 0.68;
+  opacity: var(--edge-alpha);
 }
-.sg-edge.continuation { opacity: 0.34; }
-.sg-edge.subagent-call { stroke: var(--infra); stroke-width: 2.2; opacity: 0.9; }
-.sg-edge.subagent-return { stroke: var(--risk); stroke-width: 2.2; opacity: 0.9; }
-.sg-edge.subagent-cancel { stroke: var(--negative); stroke-width: 2.2; opacity: 0.9; stroke-dasharray: 5 3; }
-.sg-edge.subagent-failed { stroke: var(--negative); stroke-width: 2.2; opacity: 0.9; }
-.sg-edge.compaction-attempt { stroke: var(--chart-2); stroke-dasharray: 2 4; opacity: 0.66; }
-.sg-edge.compaction { stroke: var(--chart-2); stroke-dasharray: 5 4; opacity: 0.9; }
-.sg-edge.custom { stroke: var(--accent); stroke-dasharray: 2 4; opacity: 0.9; }
+.sg-edge.through { opacity: 1; stroke-opacity: var(--edge-alpha); marker-end: none; }
+.sg-edge.continuation { --edge-alpha: 0.34; }
+.sg-edge.subagent-call { stroke: var(--infra); stroke-width: 2.2; --edge-alpha: 0.9; }
+.sg-edge.subagent-return { stroke: var(--risk); stroke-width: 2.2; --edge-alpha: 0.9; }
+.sg-edge.subagent-cancel { stroke: var(--negative); stroke-width: 2.2; --edge-alpha: 0.9; stroke-dasharray: 5 3; }
+.sg-edge.subagent-failed { stroke: var(--negative); stroke-width: 2.2; --edge-alpha: 0.9; }
+.sg-edge.compaction-attempt { stroke: var(--chart-2); stroke-dasharray: 2 4; --edge-alpha: 0.66; }
+.sg-edge.compaction { stroke: var(--chart-2); stroke-dasharray: 5 4; --edge-alpha: 0.9; }
+.sg-edge.custom { stroke: var(--accent); stroke-dasharray: 2 4; --edge-alpha: 0.9; }
 #sg-arrow-continuation path { fill: var(--grey-4); }
 #sg-arrow-subagent-call path { fill: var(--infra); }
 #sg-arrow-subagent-return path { fill: var(--risk); }
@@ -1328,6 +1408,7 @@ details.entry[open] > summary { border-bottom: 1px solid var(--hairline); }
 details.entry[open] > summary > .entry-preview { visibility: hidden; }
 .entry-chev { color: var(--grey-4); font-size: 10px; transition: transform 0.12s; }
 details.entry[open] > summary .entry-chev { transform: rotate(90deg); }
+.entry-text-section { display: inline-block; width: 100%; vertical-align: top; content-visibility: auto; }
 .entry-body { padding: 10px 14px; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--grey-5); }
 .chip {
   font-size: 10px;
@@ -1337,6 +1418,12 @@ details.entry[open] > summary .entry-chev { transform: rotate(90deg); }
   letter-spacing: var(--track-mono);
   white-space: nowrap;
 }
+.model-calls {
+  display: flow-root;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--rows) * 43px);
+}
+.model-calls:has(details[open]) { content-visibility: visible; }
 details.entry.model-call.failed { border-color: var(--negative); }
 details.entry.model-call.failed > summary { background: rgba(255, 69, 57, 0.08); }
 details.entry.model-call.failed .entry-role, .chip.call-failed { color: var(--negative); }
@@ -1444,6 +1531,17 @@ details.tool-definitions, .rendered-transcript {
 }
 .judge-result.parsed > header { color: var(--chart-2); }
 .judge-message { display: grid; grid-template-columns: 72px minmax(0, 1fr); border-bottom: 1px solid var(--hairline-faint); }
+/* Keep the ends and every text node available for fast jumps and
+   native Find. Defer layout only in the middle of long evidence lists. */
+.evidence-field:nth-child(n+17):nth-last-child(n+25),
+.judge-message:nth-child(n+17):nth-last-child(n+25) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 128px;
+}
+.judge-entry[open]:nth-child(n+8):nth-last-child(n+9) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 380px;
+}
 .judge-message:last-child { border-bottom: 0; }
 .judge-message > header { display: flex; gap: 8px; padding: 9px 10px; color: var(--grey-4); font-size: 10px; }
 .judge-message > header strong { color: var(--grey-5); font-weight: 500; text-transform: uppercase; }
@@ -1477,6 +1575,10 @@ details.tool-definition { margin: 8px 12px; border: 1px solid var(--hairline); }
 }
 .tool-schema { max-height: 380px; border-top: 1px solid var(--hairline); white-space: pre; }
 .rendered-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.text-portion { display: block; }
+.text-portion .rendered-page { content-visibility: visible; }
+.text-portion:empty:not([data-ready])::before { content: "loading text…"; color: var(--grey-4); }
+.rendered-page { display: inline-block; width: 100%; vertical-align: top; content-visibility: auto; }
 #trace-view-mode button { white-space: nowrap; }
 
 /* right pane: overview metadata */
@@ -1588,6 +1690,8 @@ details.meta-fold > pre { margin: 0; border: none; border-top: 1px solid var(--h
 .replay-spinner { width: 7px; height: 7px; border: 1px solid #52604e; border-top-color: var(--accent); border-radius: 50%; animation: replay-spin 0.8s linear infinite; }
 @keyframes replay-spin { to { transform: rotate(360deg); } }
 
+.token-host { display: block; }
+.token-host[data-painted] { display: inline; }
 .tok { padding: 0 1px; }
 .tok:hover { outline: 1px solid var(--grey-6); }
 .tok-tip {
@@ -1622,6 +1726,33 @@ pre.json { background: var(--grey-2); border: 1px solid var(--hairline); padding
   line-height: 1.7;
   color: var(--grey-5);
 }
+/* A contained page does not collapse its child margins. Move just the
+   two outside margins to the page so neighboring blocks still collapse. */
+.report-page {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--report-height);
+  --before: 10px;
+  --after: 10px;
+  margin-block: var(--before) var(--after);
+}
+/* Paint containment clips overlong words before the outer horizontal
+   scrollbar can reach them. Leave tables and fenced code scrollable. */
+.report-page :is(p,h1,h2,h3,h4,h5,h6,li) { overflow-wrap: anywhere; }
+/* Ordered markers sit outside the item's box. Paint containment can cut
+   off the leading digits of even a two-digit number. */
+.report-page:has(ol) { overflow-clip-margin: 12ch; }
+@supports not (overflow-clip-margin: 12ch) {
+  .report-page:has(ol) { content-visibility: visible; display: flow-root; }
+}
+.report-page:has(> :is(h1,h2,h3,h4,h5,h6):first-child) { --before: 28px; }
+.report-page:has(> :is(blockquote,pre,.md-table-wrap):first-child) { --before: 12px; }
+.report-page:has(> :is(blockquote,pre,.md-table-wrap):last-child) { --after: 12px; }
+.report-page:has(> hr:first-child) { --before: 20px; }
+.report-page:has(> hr:last-child) { --after: 20px; }
+/* Cancel the whole collapsed margin, including a nested list's end. */
+.report-page::before { content: ""; display: block; margin-bottom: calc(-1 * var(--before)); }
+.report-page::after { content: ""; display: block; margin-top: calc(-1 * var(--after)); }
+
 #report-body h1, #report-body h2, #report-body h3, #report-body h4, #report-body h5, #report-body h6 {
   color: var(--grey-6);
   font-weight: 400;
@@ -1654,6 +1785,50 @@ pre.json { background: var(--grey-2); border: 1px solid var(--hairline); padding
   margin: 12px 0;
 }
 #report-body .md-code code { background: none; padding: 0; color: var(--grey-5); }
+@media screen {
+  /* Chromium clips horizontal scroll ranges around 33.5M pixels.
+     Soft-wrap only at section boundaries before that limit. */
+  .md-code .md-long-row {
+    display: inline-block;
+    vertical-align: top;
+    white-space: normal;
+    inline-size: max-content;
+    max-inline-size: 32000000px;
+  }
+  .md-code .md-wide {
+    display: inline-block;
+    vertical-align: top;
+    white-space: pre;
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 1lh;
+    /* Include the 0.04em tracking inherited from the 13px body. */
+    contain-intrinsic-inline-size: auto calc(var(--columns) * (1ch + 0.52px));
+  }
+  .md-code .md-wide > span { vertical-align: top; }
+  .md-code:not(:focus-within) .md-page {
+    display: inline-block;
+    vertical-align: top;
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto calc(var(--count) * 1lh);
+  }
+  /* Preserve empty lines at page ends. A non-ASCII spacer forces slower
+     shaping of the entire page in Blink. */
+  .md-code:not(:focus-within) .md-page:not(:last-child)::after {
+    content: " ";
+    font-size: 0;
+    letter-spacing: 0;
+    visibility: hidden;
+  }
+  /* Reserve space when the widest line belongs to a skipped section. */
+  .md-code.md-pages:not(:focus-within)::after {
+    content: attr(data-width);
+    display: block;
+    width: max-content;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+}
 #report-body a { color: var(--infra); text-decoration: none; }
 #report-body a:hover { text-decoration: underline; }
 #report-body strong { color: var(--grey-6); font-weight: 600; }
@@ -1667,6 +1842,82 @@ pre.json { background: var(--grey-2); border: 1px solid var(--hairline); padding
   text-transform: uppercase;
   font-weight: 400;
 }
+
+/* Retain one semantic table and all native text. Only the header needs
+   automatic column sizing. Hidden samples use the normal cell font. */
+.md-table.md-paged { display: block; border-spacing: 0; }
+.md-table.md-paged thead { display: table; width: 100%; }
+.md-table.md-paged th { font-size: inherit; line-height: 0; letter-spacing: inherit; text-transform: none; }
+.md-table.md-paged th > span {
+  display: inline-block;
+  vertical-align: top;
+  width: 100%;
+  font-size: 10px;
+  line-height: 1.7;
+  letter-spacing: var(--track-caps);
+  text-transform: uppercase;
+}
+.md-table.md-paged th::before, .md-table.md-paged th::after {
+  display: block;
+  line-height: 1.7;
+  height: 0;
+  visibility: hidden;
+}
+.md-table.md-paged th::before { content: attr(data-word); }
+.md-table.md-paged th::after { content: attr(data-wide); }
+/* Share one collapsed border between pages. The overlapping row group
+   must leave hit testing on the cells, including the previous row. */
+.md-table.md-paged tbody {
+  display: block;
+  width: var(--total, 100%);
+  margin-top: calc(-1 * var(--edge, 1px));
+  pointer-events: none;
+}
+.md-table.md-paged td { pointer-events: auto; }
+.md-table.md-paged tbody tr:first-child td { border-top-color: transparent; }
+@media screen {
+  .md-table-wrap:not(:focus-within) .md-table.md-paged:not(.md-wrapped) tbody {
+    content-visibility: auto;
+    contain-intrinsic-block-size: calc(var(--rows) * 33.4px + 1px);
+    /* Keep the intrinsic estimate only until we measure a single line. */
+    block-size: calc(var(--rows) * var(--row) + var(--edge, 1px));
+  }
+}
+
+/* Collapsed borders require a full grid even when cells are absent.
+   Draw one line per header and row. The full-width inline span positions
+   its column's vertical rule against the right padding of the header. */
+.md-table.sparse {
+  position: relative;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: solid var(--hairline);
+  border-width: 1px 0 0 1px;
+}
+.md-table.sparse td, .md-table.sparse th { border: 0; padding: 6px 11px 7px 10px; }
+.md-table.sparse th { font-size: 0; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; }
+.md-table.sparse th > span { display: inline-block; width: 100%; font-size: 10px; letter-spacing: var(--track-caps); }
+.md-table.sparse th > span:empty { font-size: 0; line-height: 0; }
+.md-table.sparse th::after, .md-table.sparse tbody tr::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  background: var(--hairline);
+}
+.md-table.sparse th::after { top: 0; bottom: 0; width: 1px; margin-left: 10px; }
+.md-table.sparse tbody tr { position: relative; }
+.md-table.sparse tbody tr::after { bottom: 0; left: 0; right: 0; height: 1px; }
+.md-table.sparse .md-pad {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  overflow: clip;
+  white-space: pre;
+  font-size: 0;
+  line-height: 0;
+  tab-size: 0;
+}
+#report-body.md-plain-copy :is(h1,h2,h3,h4,h5,h6,th) { text-transform: none; }
 
 /* citation chips: numbered, colored by verification against the trace files */
 .cite-chip {
