@@ -297,8 +297,8 @@ class TraceMetrics(StatGroup):
         for record in self.records:
             groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
         num_groups = len(groups)
-        solved_none = sum(sum(trace.reward for trace in group) == 0 for group in groups.values())
-        solved_all = sum(all(trace.reward == 1.0 for trace in group) for group in groups.values())
+        solved_none = sum(not any(trace.passed for trace in group) for group in groups.values())
+        solved_all = sum(all(trace.passed for trace in group) for group in groups.values())
         return {
             "solved_none": solved_none / num_groups,
             "solved_all": solved_all / num_groups,
@@ -452,12 +452,9 @@ class TrainMetrics(EpisodeMetrics):
 
 
 def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
-    rewards = [record.trace.reward for record in records]
-    if not set(rewards).issubset({0.0, 1.0}):
-        return {}
     by_example: dict = {}
     for record in records:
-        by_example.setdefault(episode_group_id(record.episode), []).append(record.trace.reward)
+        by_example.setdefault(episode_group_id(record.episode), []).append(bool(record.trace.passed))
     per_example = [compute_pass_metrics(group) for group in by_example.values()]
     keys = sorted({key for result in per_example for key in result})
     return {
@@ -708,9 +705,8 @@ class EvalAccumulator:
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
         self.missing_policy = False
-        self._all_groups: dict[str, dict[str, list[float]]] = {}
-        self._eff_groups: dict[str, dict[str, list[float]]] = {}
-        self._eff_non_binary: set[str] = set()
+        self._all_groups: dict[str, dict[str, list[bool]]] = {}
+        self._eff_groups: dict[str, dict[str, list[bool]]] = {}
         self._agents_all: set[str] = set()
         self._agents_eff: set[str] = set()
         # Running sums for console log line and prime_runs.metrics.from_episodes.
@@ -747,7 +743,7 @@ class EvalAccumulator:
             self._all_timeout[0] += float(trace.is_timeout)
             self._all_timeout[1] += 1
             if group_id is not None:
-                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(reward)
+                self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(bool(trace.passed))
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
             merged = {k: float(r.score) for k, r in trace.rewards.items() if r is not None} | {
@@ -772,11 +768,8 @@ class EvalAccumulator:
             self._eff_reward[1] += 1
             self._eff_truncated[0] += float(trace.is_truncated)
             self._eff_truncated[1] += 1
-            if reward not in (0.0, 1.0):
-                self._eff_non_binary.add(agent)
-                self._eff_groups.pop(agent, None)
-            elif agent not in self._eff_non_binary and group_id is not None:
-                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append(reward)
+            if group_id is not None:
+                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append(bool(trace.passed))
 
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1
@@ -806,8 +799,8 @@ class EvalAccumulator:
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
             if groups := self._all_groups.get(agent):
                 num_groups = len(groups)
-                solved_none = sum(sum(rs) == 0 for rs in groups.values())
-                solved_all = sum(all(r == 1.0 for r in rs) for rs in groups.values())
+                solved_none = sum(not any(passed) for passed in groups.values())
+                solved_all = sum(all(passed) for passed in groups.values())
                 out[f"{prefix}/solved_none"] = solved_none / num_groups
                 out[f"{prefix}/solved_all"] = solved_all / num_groups
                 out[f"{prefix}/solved_some"] = 1.0 - (solved_none + solved_all) / num_groups
@@ -816,7 +809,7 @@ class EvalAccumulator:
             prefix = f"{self.prefix}/effective/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
             if groups := self._eff_groups.get(agent):
-                per_example = [compute_pass_metrics(rs) for rs in groups.values()]
+                per_example = [compute_pass_metrics(passed) for passed in groups.values()]
                 for key in sorted({k for r in per_example for k in r}):
                     out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
                         key in r for r in per_example

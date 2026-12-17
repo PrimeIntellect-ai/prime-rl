@@ -7,7 +7,7 @@ from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
-from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
@@ -59,6 +59,8 @@ class GRPOAlgorithm(Algorithm):
     policy per example; credit = reward minus the group mean (optionally
     length-shaped); action tokens feed the ``rl`` loss."""
 
+    skip_uniform_reward = True
+
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
@@ -74,8 +76,8 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
-            # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
+        if length_penalty is None or is_solved_none(traces):
+            # Charging length when no rollout passed would teach the policy to give up early.
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
@@ -114,7 +116,8 @@ class GRPOAlgorithm(Algorithm):
                 + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
                 + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
             )
-            penalty = rewards.mean() * penalty_frac
+            pass_rate = sum(bool(trace.passed) for trace in traces) / len(traces)
+            penalty = pass_rate * penalty_frac
             shaped_rewards = rewards - penalty
         baseline = shaped_rewards.mean()
         if self.length_weighted_baseline:

@@ -136,18 +136,18 @@ def trim_process_memory() -> None:
         get_logger().debug(f"malloc_trim(0) failed: {exc!r}")
 
 
-def compute_pass_metrics(rewards: list[float]) -> dict[str, float]:
-    """Unbiased pass@k and pass^k for one example's binary (0/1) rewards.
+def compute_pass_metrics(passed: list[bool]) -> dict[str, float]:
+    """Unbiased pass@k and pass^k for one example's rollouts, from whether each passed.
 
     pass@k = 1 - C(n-c, k) / C(n, k)  (at least one of k samples correct)
     pass^k = C(c, k) / C(n, k)        (all k samples correct)
 
-    ``n`` = number of rewards, ``c`` = number correct, ``k`` = powers of 2 in [1, n].
+    ``n`` = number of rollouts, ``c`` = number passed, ``k`` = powers of 2 in [1, n].
     ``math.comb`` returns 0 when ``k`` exceeds its first argument, so the edge cases
     (``n - c < k`` → pass@k = 1; ``c < k`` → pass^k = 0) fall out without branching.
     """
-    n = len(rewards)
-    c = sum(1 for r in rewards if r == 1.0)
+    n = len(passed)
+    c = sum(passed)
     out: dict[str, float] = {}
     k = 1
     while k <= n:

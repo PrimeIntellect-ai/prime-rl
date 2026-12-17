@@ -44,7 +44,7 @@ setup_logger("warning")
 HOOK = PayloadHook()
 
 
-def trace(*, advantage=1.0, reward=0.5, ok=True, trainable=True, sampled=True):
+def trace(*, advantage=1.0, reward=0.5, passed=None, ok=True, trainable=True, sampled=True):
     tools = [Tool(name="search", description="schema" * 100, parameters={"type": "object"})]
     nodes = [
         MessageNode(message=UserMessage(content="prompt"), tools=tools, token_ids=[1], mask=[False]),
@@ -74,6 +74,7 @@ def trace(*, advantage=1.0, reward=0.5, ok=True, trainable=True, sampled=True):
         ok=ok,
         is_completed=True,
         rewards={"correct": vf.Reward(score=reward)},
+        passed=reward >= 0.5 if passed is None else passed,
         calls=[ModelCall(node=2, usage=Usage(prompt_tokens=2, completion_tokens=2), finish_reason="stop")],
         errors=[] if ok else [vf.Error(type="ProviderError", message="failed")],
         info={"advantage": advantage} if sampled else {},
@@ -414,22 +415,21 @@ def test_unshipped_groups_stay_open_at_shutdown():
 
 
 @pytest.mark.parametrize(
-    ("make_trace", "admitted", "reason"),
+    ("make_trace", "admitted", "algorithm", "reason"),
     [
-        (lambda: trace(advantage=0), True, "zero advantage"),
-        (lambda: trace(reward=1.0), True, "solved all"),
-        (lambda: trace(reward=0.0), True, "solved none"),
-        (lambda: trace(), False, "rejected by curriculum"),
-        (lambda: trace(trainable=False), True, "no trainable survivors"),
+        (lambda: trace(advantage=0), True, None, "zero advantage"),
+        (lambda: trace(reward=1.0), True, GRPOAlgorithm(GRPOAlgoConfig(), None), "uniform reward"),
+        (lambda: trace(), False, None, "rejected by curriculum"),
+        (lambda: trace(trainable=False), True, None, "no trainable survivors"),
     ],
 )
-def test_zero_output_warning_names_the_drop_reason(monkeypatch, make_trace, admitted, reason):
+def test_zero_output_warning_names_the_drop_reason(monkeypatch, make_trace, admitted, algorithm, reason):
     warnings = []
     monkeypatch.setattr(
         "prime_rl.orchestrator.train_sink.get_logger",
         lambda: SimpleNamespace(debug=lambda message: None, warning=warnings.append),
     )
-    s = sink(admitted=admitted, batch_size=4)
+    s = sink(admitted=admitted, batch_size=4, algorithm=algorithm)
 
     async def run():
         for i in range(4):
@@ -499,7 +499,7 @@ def test_truncated_sampling_requires_replayed_support(support):
     [
         (GRPOAlgorithm(GRPOAlgoConfig(), None), False),
         (EchoAlgorithm(EchoAlgoConfig(), None), False),
-        (RAEAlgorithm(RAEAlgoConfig(), None), False),
+        (RAEAlgorithm(RAEAlgoConfig(), None), True),
         (DebugAlgorithm(DebugAlgoConfig(), None), True),
         (
             OPDAlgorithm(OPDAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None),
@@ -513,7 +513,7 @@ def test_truncated_sampling_requires_replayed_support(support):
         ),
     ],
 )
-def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_queued, reward):
+def test_sink_skips_uniform_reward_for_group_relative_algorithms(algorithm, expected_queued, reward):
     observed = []
     closed = []
 
@@ -529,6 +529,29 @@ def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_
             assert len(observed) == 1
             assert bool(s.pending_batch) is expected_queued
             assert ("g1" in closed) is (not expected_queued)
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("rewards", "expected_queued"),
+    [
+        ([-0.2, -0.02], True),  # unequal negative rewards still carry a signal
+        ([1.0, 1.2], True),  # so do unequal rewards above 1
+        ([-0.5, -0.5], False),
+        ([0.5, 0.5], False),
+    ],
+)
+def test_sink_trains_groups_with_unequal_rewards(rewards, expected_queued):
+    async def run():
+        s = sink(algorithm=GRPOAlgorithm(GRPOAlgoConfig(), None))
+        ep = episode([trace(reward=reward) for reward in rewards], group="g1")
+        try:
+            await s.add(ep)
+            assert bool(s.pending_batch) is expected_queued
         finally:
             HOOK.discard(ep)
             wait_for_deletes()
