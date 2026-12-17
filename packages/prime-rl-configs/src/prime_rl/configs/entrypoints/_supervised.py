@@ -18,11 +18,11 @@ from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, Ba
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    engine_weight_broadcast,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -163,11 +163,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
         return inference
 
-    def weight_broadcast_config(self, nccl_host: str = "localhost") -> dict | None:
+    def weight_broadcast_config(self) -> dict | None:
         """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
         if self.weight_broadcast is None:
             return None
-        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size, nccl_host)
+        return weight_broadcast_config(self.weight_broadcast, self.inference_world_size)
 
     def trainer_config(self) -> SupervisedTrainerSection:
         """The trainer process's config: the trainer fields at the top level."""
@@ -207,7 +207,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if inference is None:
             return {}
         # The launcher gives the engine the run's admin token, so it may not serve its admin routes open.
-        return {"engine": inference.engine_config(self.weight_broadcast.type, require_admin_token=True)}
+        weight_broadcast = engine_weight_broadcast(self.weight_broadcast, self.deployment.type == "single_node")
+        return {"engine": inference.engine_config(weight_broadcast, require_admin_token=True)}
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
@@ -298,10 +299,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
+            self.weight_broadcast = FileSystemWeightBroadcastConfig()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
@@ -309,6 +307,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
         if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
+        if self.weight_broadcast.type == "modelexpress" and self.weight_broadcast.pull:
+            # Engines that pull follow every version published under their name: name the versions after the run
+            if self.weight_broadcast.model_name is None:
+                self.weight_broadcast.model_name = f"{self.model.name}@{self.run.name}"
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,

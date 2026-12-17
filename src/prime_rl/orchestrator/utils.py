@@ -52,6 +52,13 @@ def min_fresh_version(step: int, max_staleness: int) -> int:
     return (step - 1) - max_staleness
 
 
+def fresh_versions(step: int, max_staleness: int) -> range:
+    """Policy versions whose tokens may train in batch ``step``: from the oldest within ``max_staleness`` up to
+    v{step-1}, the newest the trainer can have published. A newer label comes from an engine that outlived a
+    trainer restart from an earlier checkpoint and still samples with the old trainer's weights."""
+    return range(min_fresh_version(step, max_staleness), step)
+
+
 class Staleness(NamedTuple):
     """Staleness of one train rollout in batch ``training_step``.
 

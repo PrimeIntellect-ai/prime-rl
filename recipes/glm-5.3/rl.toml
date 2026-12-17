@@ -16,7 +16,9 @@ seq_len = 131072
 name = "zai-org/GLM-5.3-BF16"
 
 [weight_broadcast]
-type = "nccl"
+type = "modelexpress"
+staging_buffer_bytes = 4294967296
+staging_buffers_count = 2
 port = 29502
 timeout = 12000
 

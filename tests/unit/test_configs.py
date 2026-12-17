@@ -1153,6 +1153,7 @@ def test_single_node_auto_inference_ports_follow_server_port():
         {
             "trainer": {},
             "orchestrator": {},
+            "weight_broadcast": {"type": "modelexpress"},
             "inference": {"server": {"port": 8001}, "vllm": {"tensor_parallel_size": 1}},
             "deployment": {
                 "type": "single_node",
@@ -1263,7 +1264,7 @@ def test_sft_online_evals_with_inference_require_inference_gpus():
         SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
+@pytest.mark.parametrize("transport", ["modelexpress"])
 def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     config = SFTConfig.model_validate(
         {
@@ -1296,8 +1297,6 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
 @pytest.mark.parametrize(
     "weight_broadcast",
     [
-        {"type": "nccl", "host": "trainer"},
-        {"type": "nccl", "inference_world_size": 2},
         {"type": "modelexpress", "inference_world_size": 2},
     ],
 )
@@ -1337,12 +1336,52 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, lau
     assert script.count("--weight-broadcast.host $WEIGHT_BROADCAST_HOST") == 2
 
 
-def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
+def test_sft_online_evals_pull_on_one_node_and_through_group_leaders_on_several(tmp_path):
+    from prime_rl.entrypoints.launcher import write_slurm_script
+
+    pull = {"type": "modelexpress", "pull": True}
+    config = SFTConfig.model_validate(
+        {
+            "weight_broadcast": pull,
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+            "run": {"name": "sft-1"},
+        }
+    )
+    engine = config.engine_configs()["engine"].weight_broadcast
+    assert engine.pull and engine.model_name == f"{config.model.name}@sft-1"
+    assert config.trainer_config().weight_broadcast.model_name == engine.model_name
+
+    config = SFTConfig.model_validate(
+        {
+            "weight_broadcast": pull,
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {"vllm": {"enable_expert_parallel": True}},
+            "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1},
+            "max_steps": 10,
+            "slurm": {},
+            "output_dir": tmp_path,
+        }
+    )
+    assert not config.engine_configs()["engine"].weight_broadcast.pull
+    script_path = tmp_path / "sft.sbatch"
+    config_path = tmp_path / "sft.json"
+    write_slurm_script(config, config_path, config_path, tmp_path / "logs", script_path, "run-id", False, "sft")
+    script = script_path.read_text()
+    assert 'WEIGHT_PULL_ARGS="--weight-broadcast.pull --weight-broadcast.host $WEIGHT_BROADCAST_HOST"' in script
+    assert '"$(weight_group_args "$d" "${GROUP_URLS[@]}")"' in script
+    # The first rank of a DP group calls its ranks' admin routes
+    assert 'ADMIN_TOKEN_SEND_ENV="PRIME_RL_ADMIN_TOKEN=$ADMIN_TOKEN"' in script
+
+
+def test_single_node_modelexpress_resolved_json_roundtrips(tmp_path):
     """The resolved rl.json re-parses (as a SLURM launch does) to the same config."""
     import json
 
     config = RLConfig.model_validate(
         {
+            "weight_broadcast": {"type": "modelexpress"},
             "trainer": {},
             "orchestrator": {},
             "inference": {"vllm": {"tensor_parallel_size": 1}},
@@ -1354,18 +1393,6 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     reloaded = cli(RLConfig, args=["@", str(path)])
     assert reloaded.trainer_config().weight_broadcast.inference_world_size == 2
     assert reloaded == config
-
-
-def test_rl_nccl_broadcast_needs_two_gpus():
-    with pytest.raises(ValidationError, match="at least 2 GPUs"):
-        RLConfig.model_validate(
-            {
-                "trainer": {"data": {"fake": {}}},
-                "orchestrator": {},
-                "weight_broadcast": {"type": "nccl"},
-                "deployment": {"type": "single_node", "gpus_per_node": 1, "num_train_gpus": 1, "num_infer_gpus": 0},
-            }
-        )
 
 
 def test_multi_node_auto_inference_parallelism():
@@ -2191,7 +2218,7 @@ def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
         }
     )
 
-    assert config.weight_broadcast.type == ("nccl" if merge else "filesystem")
+    assert config.weight_broadcast.type == "filesystem"
     assert config.resolved_inference().vllm.enable_lora is not merge
 
 
@@ -2280,6 +2307,118 @@ def test_modelexpress_serves_a_draft_and_swaps_it():
         }
     )
     assert config.orchestrator_config().speculative_decoding.draft == Path("drafts/eagle3")
+
+
+def modelexpress_pull_config(**overrides) -> dict:
+    config = {
+        "weight_broadcast": {
+            "type": "modelexpress",
+            "pull": True,
+            "host": "mx-host",
+            "port": 9001,
+            "staging_buffer_bytes": 1024,
+            "staging_buffers_count": 2,
+            "timeout": 77,
+        },
+        "trainer": {},
+        "orchestrator": {
+            "train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]},
+            "renderer": {"name": "qwen3"},
+        },
+        "inference": {"vllm": {"speculative_config": {"method": "eagle3", "model": "drafts/eagle3"}}},
+    }
+    config.update(overrides)
+    return config
+
+
+def test_modelexpress_pull_reaches_the_engines_and_the_receiver():
+    config = RLConfig.model_validate(modelexpress_pull_config())
+    broadcast = config.engine_configs()["engine"].weight_broadcast
+    assert broadcast.pull and broadcast.group is None
+    assert (broadcast.host, broadcast.port, broadcast.timeout) == ("mx-host", 9001, 77)
+    assert (broadcast.staging_buffer_bytes, broadcast.staging_buffers_count) == (1024, 2)
+    assert config.orchestrator_config().weight_broadcast.pull and config.trainer_config().weight_broadcast.pull
+    # Draft swaps: the engines load a requested draft at their own switch
+    assert config.orchestrator_config().speculative_decoding.draft == Path("drafts/eagle3")
+
+
+def test_modelexpress_pull_names_versions_after_the_run():
+    """Engines that pull follow every version published under their name: the trainer and the engines share a name
+    scoped to the run, so runs that share a ModelExpress server stay apart, and a resumed trainer keeps the name."""
+    config = RLConfig.model_validate(modelexpress_pull_config(run={"name": "exp-1"}))
+    name = f"{config.trainer.model.name}@exp-1"
+    assert config.engine_configs()["engine"].weight_broadcast.model_name == name
+    assert config.trainer_config().weight_broadcast.model_name == name
+    assert RLConfig.model_validate(modelexpress_pull_config(run={"name": "exp-2"})).weight_broadcast.model_name != name
+
+
+def test_modelexpress_model_name_requires_pull():
+    config = modelexpress_pull_config()
+    config["weight_broadcast"] = {"type": "modelexpress", "model_name": "custom"}
+    with pytest.raises(ValidationError, match="only with pull"):
+        RLConfig.model_validate(config)
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("orchestrator", "ckpt", {"rollouts": True}),
+        ("weight_broadcast", "staging_mode", "IN_PLACE"),
+    ],
+)
+def test_modelexpress_pull_takes_what_push_takes(section: str, key: str, value):
+    config = modelexpress_pull_config(ckpt={"interval": 5})
+    config[section][key] = value
+    assert RLConfig.model_validate(config).weight_pull
+
+
+def test_a_group_leaders_pull_args_parse():
+    """The arguments the multi-node template gives the first rank of each DP group's engine."""
+    config = cli(
+        EngineConfig,
+        args=[
+            "--weight-broadcast.type",
+            "modelexpress",
+            "--weight-broadcast.pull",
+            "--weight-broadcast.host",
+            "mx-host",
+            "--weight-broadcast.group",
+            "http://a:8100/v1",
+            "http://a:8101/v1",
+        ],
+    )
+    assert config.weight_broadcast.pull and config.weight_broadcast.host == "mx-host"
+    assert config.weight_broadcast.group == ["http://a:8100/v1", "http://a:8101/v1"]
+
+
+def test_engines_pull_only_from_modelexpress():
+    with pytest.raises(ValidationError, match="only from ModelExpress"):
+        InferenceConfig.model_validate({"weight_broadcast": {"type": "filesystem", "pull": True}})
+
+
+@pytest.mark.parametrize(
+    ("deployment", "pull"),
+    [
+        ({"type": "single_node"}, True),
+        ({"type": "multi_node", "num_nodes": 2}, False),
+        ({"type": "disaggregated"}, False),
+    ],
+)
+def test_a_standalone_deployment_pulls_through_its_launcher_on_several_nodes(deployment, pull):
+    """On several nodes the launcher has the first rank of each DP group pull for the group."""
+    config = InferenceConfig.model_validate(
+        {
+            "weight_broadcast": {"type": "modelexpress", "pull": True},
+            "deployment": deployment,
+            "vllm": {"model": "samsja/mini-glm-moe", "enable_expert_parallel": True},
+            **({"slurm": {}} if deployment["type"] != "single_node" else {}),
+        }
+    )
+    assert all(
+        component.weight_broadcast.pull == pull
+        for name, component in config.components().items()
+        if name.startswith("engine")
+    )
 
 
 @pytest.mark.parametrize(
@@ -2760,7 +2899,7 @@ def test_rl_engine_layout(deployment, inference, layout, extra):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
 
 
-@pytest.mark.parametrize("broadcast", ["nccl", "modelexpress"])
+@pytest.mark.parametrize("broadcast", ["modelexpress"])
 def test_in_memory_weight_transfer_needs_an_api_server_per_rank(broadcast):
     deployment = {"num_train_gpus": 1, "num_infer_gpus": 4}
     with pytest.raises(ValidationError, match=r"api_server_count \(2\) is below the engine's 4 local data parallel"):
@@ -2827,14 +2966,14 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
     [
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
         (RLConfig, {**RL_MINIMAL, "trainer": {"output_dir": "x"}}),
-        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "output_dir": "x"}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "weight_broadcast": {}}}),
-        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"deployment": {"type": "single_node"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
@@ -2894,18 +3033,6 @@ def test_entrypoints_nest_no_component_configs(entrypoint):
                 todo.append(nested)
 
 
-def test_rl_trainer_alone_binds_the_nccl_rendezvous_on_multi_node():
-    config = rl_config(
-        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-        inference={},
-        slurm={},
-        weight_broadcast={"type": "nccl"},
-    )
-    assert config.trainer_config().weight_broadcast.host == "0.0.0.0"
-    assert config.orchestrator_config().weight_broadcast.host == "localhost"
-    assert config.trainer_config().weight_broadcast.inference_world_size == 16
-
-
 def test_sft_inference_takes_its_deployment_from_the_run():
     """The sft launcher starts inference on the run's inference nodes, behind either router backend."""
     inference = {"router": {"type": "llm-d"}}
@@ -2925,6 +3052,12 @@ def test_rl_validates_the_component_configs_it_builds():
         rl_config(rollout_transport={"retain": True})
 
 
+@pytest.mark.parametrize("transport", ["filesystem", "modelexpress"])
+def test_retain_takes_a_transport_a_restarted_trainer_can_rejoin(transport):
+    retain = {"rollout_transport": {"retain": True}, "ckpt": {"interval": 1}}
+    rl_config(**retain, weight_broadcast={"type": transport})
+
+
 def test_rl_fills_env_worker_pool_replicas_per_inference_node():
     assert rl_config().orchestrator_config().env_worker_pool_replicas is None
     config = rl_config(
@@ -2941,7 +3074,7 @@ def test_rl_fills_env_worker_pool_replicas_per_inference_node():
     assert components["engine"]["weight_broadcast"]["type"] == config.weight_broadcast.type
 
 
-@pytest.mark.parametrize("transport", ["filesystem", "nccl"])
+@pytest.mark.parametrize("transport", ["filesystem"])
 def test_launchers_give_inference_the_shared_weight_transport(transport):
     rl = rl_config(weight_broadcast={"type": transport}, inference={})
     assert rl.engine_configs()["engine"].weight_broadcast.type == transport
@@ -3075,7 +3208,7 @@ def test_component_dumps_parse_back_into_their_configs(build):
         assert cls.model_validate(json.loads(json.dumps(data))) == components[name], name
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
+@pytest.mark.parametrize("transport", ["modelexpress"])
 def test_sft_in_memory_weight_broadcast_requires_inference(transport):
     with pytest.raises(ValidationError, match="requires launcher-managed inference"):
         SFTConfig.model_validate({"weight_broadcast": {"type": transport}})

@@ -204,7 +204,7 @@ InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discrimina
 FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
     "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
     "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
-    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
+    "the tables included. Use weight_broadcast.type = 'filesystem'."
 )
 
 

@@ -13,7 +13,9 @@ seq_len = 262144
 name = "zai-org/GLM-5.3-Flash-BF16"
 
 [weight_broadcast]
-type = "nccl"
+type = "modelexpress"
+staging_buffer_bytes = 4294967296
+staging_buffers_count = 2
 timeout = 12000
 
 [trainer.optim]

@@ -345,14 +345,25 @@ class ConcurrencyController(Reconfigurable):
         self.target: int | None = None
         self.engine_max_len: int | None = None
         self.capacity_by_engine: dict[str, int] = {}
+        self.pool_members: dict[str, str | None] = {}
+        self.pool_empty = False
 
+        # Engines paused for a weight update, and the polls after resume whose queue is the pause's backlog
+        self.paused = False
+        self.resume_skip = 0
+        self.trainer: TrainerCapacity | None = None
+        self.set_limit: Callable[[int], None] = lambda n_max: None
+        self.get_inflight: Callable[[], int] = lambda: 0
+        self.on_overload: Callable[[int], None] | None = None
+        self.get_train_finished: Callable[[], int] = lambda: 0
+        self.reset_measurements()
+
+    def reset_measurements(self) -> None:
+        """Learn from a fresh window after a change to the serving pool."""
         self.turnover = 0.0
         self.pending_turnover = 0.0
         # Throughput is measured once the pool has turned over since this turnover (the start, or a cancel)
         self.fresh_turnover = 0.0
-        # Engines paused for a weight update, and the polls after resume whose queue is the pause's backlog
-        self.paused = False
-        self.resume_skip = 0
         self.last_poll_time: float | None = None
         self.polls: deque[Poll] = deque(maxlen=LOAD_WINDOW_POLLS)
         self.queued_share = 0.0
@@ -389,16 +400,10 @@ class ConcurrencyController(Reconfigurable):
         self.ceiling: float | None = None
         # The trainer's capacity (None: not RL), the train rollouts finished at the last poll, and whether the kept
         # cap is a cut only the trainer's capacity allowed
-        self.trainer: TrainerCapacity | None = None
         self.finished: int | None = None
         self.fed_cut = False
         # The cap at which a fed cut starved the trainer: later fed cuts stay above it
         self.floor: int | None = None
-
-        self.set_limit: Callable[[int], None] = lambda n_max: None
-        self.get_inflight: Callable[[], int] = lambda: 0
-        self.on_overload: Callable[[int], None] | None = None
-        self.get_train_finished: Callable[[], int] = lambda: 0
 
     def bind(
         self,
@@ -456,6 +461,46 @@ class ConcurrencyController(Reconfigurable):
         self.resume_skip = RESUME_SKIP_POLLS
         self.window = Window(start_turnover=self.turnover)
         self.drops = 0
+
+    def observe_pool(self, samples: list[EngineLoadSample]) -> None:
+        """A complete snapshot of routable workers. A failed scrape is not a resize."""
+        members = {s.engine_id: s.role for s in samples}
+        if not members:
+            if not self.pool_empty:
+                self.pool_empty = True
+                self.set_limit(0)
+                self.capacity_by_engine.clear()
+                get_logger().info("Inference pool empty, holding new admissions")
+            return
+        if self.pool_empty or members != self.pool_members:
+            previous = self.pool_members
+            self.pool_members = members
+            self.capacity_by_engine = {k: v for k, v in self.capacity_by_engine.items() if k in members}
+            self.engine_max_len = None
+            if self.pool_empty:
+                self.pool_empty = False
+                self.set_limit(self.max_inflight)
+            if previous:
+                self.resize(previous, members)
+        self.observe(samples)
+
+    def resize(self, previous: dict[str, str | None], members: dict[str, str | None]) -> None:
+        """Relearn throughput at the new topology. Protect both P/D queues on shrink."""
+
+        def sizes(pool: dict[str, str | None]) -> tuple[int, int]:
+            prefill = sum(role == "prefill" for role in pool.values())
+            return prefill, len(pool) - prefill
+
+        old_prefill, old_decode = sizes(previous)
+        prefill, decode = sizes(members)
+        ratio = decode / old_decode if old_decode else 1.0
+        if prefill < old_prefill:
+            ratio = min(ratio, prefill / old_prefill)
+        if self.target is None and self.bootstrapped and ratio != 1:
+            self.cap = self.clamp(self.cap * min(ratio, STEP_MAX))
+            self.apply_limit(int(self.cap), reason="inference pool resized")
+        self.reset_measurements()
+        self.draining = self.get_inflight() > self.max_inflight
 
     def observe(self, samples: list[EngineLoadSample]) -> None:
         """Per-poll engine load push from the metrics collector: measure, then trim or climb."""
@@ -516,6 +561,8 @@ class ConcurrencyController(Reconfigurable):
             )
             self.apply_limit(int(self.cap), reason=None)
 
+        if self.pool_members and self.draining:
+            return
         if inflight <= 0 or self.throughput_drop(inflight) or self.queue_trim(inflight):
             return
         if self.climbing:
@@ -892,7 +939,7 @@ class ConcurrencyController(Reconfigurable):
         if not gradual:
             self.log_growth()
         self.max_inflight = n_max
-        self.set_limit(n_max)
+        self.set_limit(0 if self.pool_empty else n_max)
         if gradual:
             self.growth_reason = reason
         else:
@@ -928,7 +975,7 @@ class ConcurrencyController(Reconfigurable):
 
     def gauges(self) -> dict[str, float]:
         gauges = {
-            "concurrency/max_inflight": float(self.max_inflight),
+            "concurrency/max_inflight": 0.0 if self.pool_empty else float(self.max_inflight),
             "concurrency/turnover": self.turnover,
             "concurrency/capacity": float(self.capacity or 0),
             "concurrency/climbing": float(self.climbing),

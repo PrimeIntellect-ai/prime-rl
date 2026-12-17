@@ -1,0 +1,63 @@
+# Kubernetes PrimeRun with one four-GPU trainer and a scalable four-GPU inference pool.
+mode = "rl"
+output_dir = "/data/outputs"
+max_steps = 130
+seq_len = 2048
+
+[model]
+name = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"
+
+[orchestrator]
+batch_size = 128
+
+[orchestrator.train]
+group_size = 16
+
+[orchestrator.train.sampling]
+max_completion_tokens = 128
+
+[[orchestrator.train.source]]
+name = "reverse-text"
+env.taskset.id = "reverse-text"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+
+[trainer.optim]
+lr = 3e-6
+
+[ckpt]
+interval = 5
+keep_last = 2
+
+# PrimeIntellect Qwen3 fine-tune - select its renderer explicitly (the -SFT
+# suffix misses the MODEL_RENDERER_MAP exact match).
+[orchestrator.renderer]
+name = "prime-qwen3"
+
+[weight_broadcast]
+type = "modelexpress"
+pull = true
+elastic = true
+# One full version in pinned host RAM and two GPU buffers for the install, per rank.
+staging_host_bytes = 2147483648
+staging_buffer_bytes = 536870912
+staging_buffers_count = 2
+
+[rollout_transport]
+retain = true
+
+[inference.vllm]
+enforce_eager = true
+gpu_memory_utilization = 0.55
+data_parallel_size = 4
+max_model_len = 2048
+
+[trainer.ckpt]
+async_save = true
+
+[trainer.model]
+compile = "None"
+
+[deployment]
+num_train_gpus = 4
+num_infer_gpus = 4

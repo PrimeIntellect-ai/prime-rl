@@ -56,7 +56,10 @@ class ServingSection(EngineSection):
         return self
 
     def engine_config(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, **wired: Any
+        self,
+        weight_broadcast: EngineWeightBroadcastConfig | None = None,
+        require_admin_token: bool = False,
+        **wired: Any,
     ) -> EngineConfig:
         """The engine process's config. The engine listens on ``backend_port``, behind the router. A launcher that
         gives the engine an admin token asks it to ``require_admin_token``."""
@@ -66,7 +69,11 @@ class ServingSection(EngineSection):
             server["require_admin_token"] = True
         server.update(wired.pop("server", {}))
         return build_component_config(
-            EngineConfig, self, weight_broadcast={"type": weight_broadcast}, server=server, **wired
+            EngineConfig,
+            self,
+            weight_broadcast=weight_broadcast or EngineWeightBroadcastConfig(),
+            server=server,
+            **wired,
         )
 
     def router_config(self, local: bool = True, **wired: Any) -> RouterConfig:
@@ -157,7 +164,10 @@ class InferenceSection(ServingSection):
         return drafts
 
     def engine_config(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, role: PDRole | None = None
+        self,
+        weight_broadcast: EngineWeightBroadcastConfig | None = None,
+        require_admin_token: bool = False,
+        role: PDRole | None = None,
     ) -> EngineConfig:
         """The engine process's config. A disaggregated deployment runs one engine config per ``role``."""
         if not isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
@@ -211,7 +221,7 @@ class InferenceSection(ServingSection):
         )
 
     def engine_configs(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False
+        self, weight_broadcast: EngineWeightBroadcastConfig | None = None, require_admin_token: bool = False
     ) -> dict[str, EngineConfig]:
         """The engine component configs: ``engine``, or ``engine-prefill`` and ``engine-decode``."""
         if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
@@ -301,8 +311,12 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     def components(self) -> dict[str, ComponentConfig]:
+        # On several nodes each DP rank is its own server: the launcher has the first rank of each DP group pull for
+        # its group, and every other server serves what that rank installs
+        single_node = self.deployment.type == "single_node"
+        weight_broadcast = self.weight_broadcast.model_copy(update={"pull": self.weight_broadcast.pull and single_node})
         components: dict[str, ComponentConfig] = {
-            **self.engine_configs(self.weight_broadcast.type),
+            **self.engine_configs(weight_broadcast),
             "router": self.router_config(),
         }
         mooncake = self.mooncake_master_config()

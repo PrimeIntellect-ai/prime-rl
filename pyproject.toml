@@ -300,6 +300,8 @@ prime-kernels = false
 deep-select = false
 
 [tool.uv.sources]
+# Whole-version pinned host staging for bounded MX refits (prime-rl #4825).
+modelexpress = { git = "https://github.com/hallerite/modelexpress.git", rev = "f3d966c", subdirectory = "modelexpress_client/python" }
 prime-rl-configs = { path = "packages/prime-rl-configs", editable = true }
 # prime-rl consumes `verifiers.v1` (incl. the built-in harnesses/tasksets); env tasksets
 # live under deps/{verifiers,prime-envs}/environments.

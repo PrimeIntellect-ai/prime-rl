@@ -391,6 +391,19 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     memory spreads over all of them."""
 
     @model_validator(mode="after")
+    def validate_elastic_router(self):
+        if self.weight_broadcast.type != "modelexpress":
+            return self
+        if self.weight_broadcast.staging_host_bytes and self.model.client.dynamo:
+            raise ValueError("Dynamo does not support staging_host_bytes")
+        if self.weight_broadcast.elastic:
+            if self.model.client.admin_base_url or self.inference_metrics_roles or self.model.client.dynamo:
+                raise ValueError("Elastic inference uses only model.client.base_url for routing and policy status")
+            if self.speculative_decoding:
+                raise ValueError("Elastic inference does not support live draft swaps")
+        return self
+
+    @model_validator(mode="after")
     def auto_setup_prime_monitor_name(self):
         """Default ``monitors.prime.name`` to the W&B run name when monitoring
         is enabled and the user hasn't named the platform run explicitly."""

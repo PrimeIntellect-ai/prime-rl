@@ -334,6 +334,11 @@ def main() -> None:
     # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
     _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+    if pools := os.environ.get("PRL_INFERENCE_POOLS"):
+        from prime_rl.components.elastic_router import serve
+
+        serve(config, pools)
+        return
     if isinstance(config.router, LlmdRouterConfig):
         sys.exit(run_llmd(config))
     cmd = router_command(config)

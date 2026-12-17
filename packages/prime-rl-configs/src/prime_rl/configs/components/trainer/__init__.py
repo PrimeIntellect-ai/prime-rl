@@ -88,7 +88,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
         lora, broadcast = self.model.lora, self.weight_broadcast
         if lora is None:
             return self
-        if not lora.merge_for_inference and broadcast.type in ("nccl", "modelexpress"):
+        if not lora.merge_for_inference and broadcast.type == "modelexpress":
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
@@ -113,10 +113,4 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
             return self
         if not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
         return self

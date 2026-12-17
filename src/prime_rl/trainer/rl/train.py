@@ -47,6 +47,7 @@ from prime_rl.utils.cp import (
     shard_for_cp,
     validate_cp_seq_lens,
 )
+from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, setup_logger
 from prime_rl.trainer.rl.loss import (
     compute_entropy,
@@ -345,8 +346,7 @@ def train(config: TrainerConfig):
     else:
         logger.info("Starting from scratch")
 
-    # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
-    # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
+    # Set up weight broadcast after the checkpoint load. Skip with fake data (no inference).
     if config.data.fake:
         weight_sender = None
         logger.info("Skipping weight broadcast setup (fake data mode)")
@@ -403,9 +403,17 @@ def train(config: TrainerConfig):
     # serves the policies they produced: publish only what it has not finished publishing.
     published = -1
     if config.rollout_transport.retain and weight_sender is not None:
-        published = latest_finished_broadcast(config.output_dir)
-        logger.info(f"Policies up to v{published} are published; not broadcasting them again")
+        # Every rank must make the same decision before rank zero resets the markers.
+        latest = str(latest_finished_broadcast(config.output_dir)).encode() if world.is_master else None
+        published = int(broadcast_bytes(latest))
+        if config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.pull:
+            # The prior trainer's memory disappeared. Refresh its latest snapshot
+            # so a cold replica can join even if no new rollouts arrive.
+            published = max(-1, published - 1)
+        logger.info(f"Skipping already published policies through v{published}")
     max_peak_memory = 0.0
+    # The newest step a commit released, with retained rollouts.
+    committed_step = None
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
 
     def forward_backward(
@@ -840,6 +848,9 @@ def train(config: TrainerConfig):
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
+        # So must engines that read the published version from the live weights
+        if weight_sender is not None:
+            weight_sender.before_weights_change()
 
         # Update the model parameters
         optimizer.step()
@@ -860,7 +871,7 @@ def train(config: TrainerConfig):
             # Drain all pending work first (e.g. the optimizer step's tail), so
             # no running kernel holds a block that empty_cache frees under it.
             torch.cuda.synchronize()
-            # The filesystem and NCCL broadcasts gather and convert each layer
+            # The filesystem broadcast gathers and convert each layer
             # (fp8 included), peaking ~50 GiB above the resident weights:
             # release cached blocks (incl. offload-stream pools) to give them
             # the full headroom. ModelExpress publishes rank-local shards with
@@ -891,10 +902,17 @@ def train(config: TrainerConfig):
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
-            elif config.rollout_transport.retain:
-                # Releasing retained rollouts needs the checkpoint on storage.
+            elif config.rollout_transport.retain and not config.ckpt.async_save:
                 ckpt_manager.wait()
-            dataloader.commit(progress.step, release=is_data_master)
+            if config.rollout_transport.retain:
+                # Releasing retained rollouts needs the checkpoint on storage. With async_save the write of this
+                # step may still run: commit the newest written one, and this step once a later save waited for it.
+                written = ckpt_manager.written_step
+                if written is not None and written != committed_step:
+                    dataloader.commit(written, release=is_data_master)
+                    committed_step = written
+            else:
+                dataloader.commit(progress.step, release=is_data_master)
             if step_action == "checkpoint":
                 controller.mark_saved(progress.step)
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
@@ -1032,6 +1050,8 @@ def train(config: TrainerConfig):
     if gradient_manager is not None:
         gradient_manager.close()
     micro_batch_workers.close()
+    if weight_sender is not None:
+        weight_sender.close()
 
     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
     logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {progress.step}")

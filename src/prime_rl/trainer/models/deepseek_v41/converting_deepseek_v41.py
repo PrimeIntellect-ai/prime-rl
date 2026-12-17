@@ -109,7 +109,7 @@ def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:
 
 
 def is_prime_state_dict(state_dict: dict[str, Tensor]) -> bool:
-    # The NCCL weight broadcast converts one layer at a time plus a final group of every non-layer
+    # The filesystem weight broadcast converts one layer at a time plus a final group of every non-layer
     # key, so the latter must be recognizable on its own, hence `lm_head` (published as `head`).
     return any(
         name.endswith("mlp.router.gate.weight") or "mlp.shared_expert." in name or name == "lm_head.weight"

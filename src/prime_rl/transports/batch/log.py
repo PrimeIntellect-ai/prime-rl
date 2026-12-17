@@ -29,6 +29,20 @@ class BatchLog:
         except FileNotFoundError:
             return None
 
+    def recover(self) -> tuple[int, Path] | None:
+        """Finish a durable handoff interrupted before all trainer ranks took the step.
+
+        The sender writes the payload first, then atomically installs progress.pt
+        before offering it. A trainer may already have prepared that exact payload.
+        """
+        for step in sorted(get_all_ckpt_steps(self.dir), reverse=True):
+            path = self.path(step)
+            if (path.parent / "progress.pt").is_file():
+                if not path.is_file():
+                    self.publish(step)
+                return step, path.parent
+        return None
+
     def prune(self, through: int) -> None:
         """Delete the steps up to ``through``."""
         for step in get_all_ckpt_steps(self.dir):

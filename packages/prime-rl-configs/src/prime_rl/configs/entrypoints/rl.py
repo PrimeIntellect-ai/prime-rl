@@ -27,12 +27,13 @@ from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
     WeightBroadcastSection,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    EngineWeightBroadcastConfig,
+    engine_weight_broadcast,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -357,6 +358,12 @@ class RLConfig(EntrypointConfig):
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
+    @property
+    def weight_pull(self) -> bool:
+        """Whether the engines pull their weights from ModelExpress (``weight_broadcast.pull``)."""
+        broadcast = self.weight_broadcast
+        return broadcast is not None and broadcast.type == "modelexpress" and broadcast.pull
+
     def resolved_inference(self) -> InferenceSection | None:
         """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init, LoRA,
         router replay and NVFP4 experts, the orchestrator's sampling, and the engine layout of the deployment."""
@@ -420,14 +427,13 @@ class RLConfig(EntrypointConfig):
     def trainer_config(self) -> TrainerConfig:
         """The trainer process's config: ``[trainer]`` plus the fields the launcher fills."""
         # Inference servers on other nodes connect to the trainer's rendezvous.
-        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
         return build_component_config(
             TrainerConfig,
             self.trainer,
             **self._run_fields(),
             ckpt=self._component_ckpt(TrainerCheckpointConfig, self.trainer.ckpt),
             output_dir=self.run_dir,
-            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size, host),
+            weight_broadcast=weight_broadcast_config(self.weight_broadcast, self.inference_world_size),
         )
 
     def orchestrator_config(self) -> OrchestratorConfig:
@@ -451,11 +457,18 @@ class RLConfig(EntrypointConfig):
                 client.base_url = f"http://{host}:{inference.server.port}/v1"
             # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
             # ADMIN_URLS from the sbatch.
-            if self.deployment.type == "single_node" and client.admin_base_url is None:
+            if self.weight_pull and self.weight_broadcast.elastic:
+                if client.admin_base_url or client.dynamo or orchestrator.speculative_decoding:
+                    raise ValueError("Elastic inference uses only the router and does not support live draft swaps")
+                if inference.router.type != "vllm-router":
+                    raise ValueError("Elastic inference requires vllm-router")
+                orchestrator.inference_metrics_roles = None
+            elif self.deployment.type == "single_node" and client.admin_base_url is None:
                 client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
             pd = inference.deployment
             if (
                 self.deployment.type == "multi_node"
+                and not (self.weight_pull and self.weight_broadcast.elastic)
                 and pd.type == "disaggregated"
                 and orchestrator.inference_metrics_roles is None
             ):
@@ -480,7 +493,11 @@ class RLConfig(EntrypointConfig):
         if inference is None:
             return {}
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open.
-        return inference.engine_configs(self.weight_broadcast.type, require_admin_token=True)
+        return inference.engine_configs(self.engine_weight_broadcast(), require_admin_token=True)
+
+    def engine_weight_broadcast(self) -> EngineWeightBroadcastConfig:
+        """The weight transport every engine receives (``engine_weight_broadcast``)."""
+        return engine_weight_broadcast(self.weight_broadcast, self.deployment.type == "single_node")
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config. A multi-node launcher passes the engine URLs at start."""
@@ -604,8 +621,7 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses NCCL with launcher-managed inference, and the filesystem without it, with LoRA, or with
-    ``rollout_transport.retain``."""
+    uses the filesystem."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -632,6 +648,15 @@ class RLConfig(EntrypointConfig):
                 "orchestrator.speculative_decoding.draft must be the inference draft at launch; "
                 "change it live with update_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def auto_setup_pull_model_name(self):
+        """Engines that pull follow every version published under their name, so name the versions after the run
+        (``weight_broadcast.model_name``)."""
+        if self.weight_pull and self.weight_broadcast.model_name is None:
+            self._resolve_run_name()
+            self.weight_broadcast.model_name = f"{self.trainer.model.name}@{self.run.name}"
         return self
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
@@ -775,21 +800,10 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_weight_broadcast(self):
-        """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
-
-        Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
-        inference server is configured, or with ``rollout_transport.retain`` (a restarted
-        trainer cannot rejoin an in-memory transfer group).
-        """
-        retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
-        if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None or retain:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
+        if self.weight_broadcast is None or not self.launches_orchestrator:
+            self.weight_broadcast = FileSystemWeightBroadcastConfig()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -799,22 +813,6 @@ class RLConfig(EntrypointConfig):
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
-        if self.weight_broadcast.type != "filesystem" and retain:
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_enough_devices_for_nccl(self):
-        if self.deployment.type == "single_node":
-            if self.weight_broadcast.type == "nccl":
-                if self.deployment.num_train_gpus + self.deployment.num_infer_gpus < 2:
-                    raise ValueError(
-                        "NCCL weight broadcast requires at least 2 GPUs to build the broadcast process group."
-                    )
         return self
 
     @model_validator(mode="after")
