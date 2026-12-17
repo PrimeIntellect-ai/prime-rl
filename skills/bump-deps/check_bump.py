@@ -102,6 +102,25 @@ class Package:
             names.update(identifiers(ast.parse(text)))
         return names
 
+    def definitions(self) -> set[str]:
+        """Names the package defines: modules, functions, classes, parameters, and module or class attributes."""
+        names = {part for module in self.sources for part in module.split(".")}
+        for text in self.sources.values():
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, (*FUNCTION, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, ast.arg):
+                    names.add(node.arg)
+                elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                    names.add(node.attr)
+            for stmt in nested_statements(tree.body):
+                names.update(definitions(stmt))
+                if isinstance(stmt, ast.ClassDef):
+                    for member in nested_statements(stmt.body):
+                        names.update(definitions(member))
+        return names
+
     def resolve(self, path: str, depth: int = 0) -> tuple[ast.AST | str | None, str]:
         """The definition at `path` and the module that holds it; a module resolves to its name, a miss to None."""
         if path in self.sources:
@@ -298,6 +317,14 @@ def parameters(function: ast.AST) -> str:
     return f"({ast.unparse(args)})"
 
 
+def code(function: ast.AST) -> str:
+    """The function without its docstring, so that a docstring edit is no change."""
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    return "".join(ast.dump(node) for node in [*body, function.args, function.returns or ast.Pass()])
+
+
 def section(title: str, lines: list[str]) -> None:
     print(f"\n## {title}: {len(lines)}")
     for line in lines:
@@ -326,7 +353,7 @@ def main() -> None:
     trees = {module: tree for module, (_, tree) in files.items()}
     own = {name for tree in trees.values() for name in defined_names(tree)}
 
-    gone = old.identifiers() - new.identifiers()
+    gone = old.definitions() - new.identifiers()
     audit, removed, shadowed, imports, patches = [], [], [], [], []
     for module in users:
         file, tree = files[module]
@@ -360,7 +387,7 @@ def main() -> None:
                     (forwarding if forwards else fixed).append(entry)
                 else:
                     fixed.append(entry)
-            elif ast.dump(before) != ast.dump(after):
+            elif code(before) != code(after):
                 rewritten.append(entry)
 
     section(f"Files that import or patch {args.package}", audit)

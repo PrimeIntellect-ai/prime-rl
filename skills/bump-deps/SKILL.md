@@ -11,7 +11,9 @@ Choose the dependency first, then apply the shared method below.
   - **vLLM**: see `bump-vllm/SKILL.md`. It has the most patches and its own GPU validation.
 - **Compute stack**
   - **torch**: vLLM pins it exactly, so it normally moves with vLLM. The `prime-kernels`, `deep-ep`,
-    `deep-select` and `torchao` wheels must be rebuilt for it first (see the `kernels` skill).
+    `deep-select` and `torchao` wheels must be rebuilt for it first (see the `kernels` skill). Almost
+    every file imports torch, so work from the other sections of `check_bump.py`, not its file list. The
+    check reads Python only: it does not see changes in `torch._C` or in op schemas.
   - **FlashInfer**: vLLM pins `flashinfer-python`. Move `flashinfer-cubin` and `flashinfer-jit-cache` to
     the same version.
   - **nvidia-cudnn-frontend**: `trainer/models/kernels/cudnn_dsa_patch.py` patches its private API. Run
