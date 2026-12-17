@@ -434,3 +434,64 @@ def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
     err = RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
     assert worker._handle_failed_transfer("req-1", 42, worker._recv_failures, error=err) is True
     assert seen == [{"error": err}]
+
+
+def test_kv_spill_turns_an_expired_bidirectional_read_to_the_store(monkeypatch):
+    """Prefill asked to read back a turn whose lease on decode ran out fetches the spilled turn from the store
+    instead; a read inside the lease goes to NIXL. On vLLM 0.35 a missing expiry helper crashed every decode-side
+    bidirectional read here."""
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
+
+    from prime_rl.inference import kv_spill
+
+    nixl_reads: list[str] = []
+    fetches: list[tuple[str, float]] = []
+    monkeypatch.setattr(NixlPullConnectorScheduler, "request_finished", NixlPullConnectorScheduler.request_finished)
+    monkeypatch.setattr(
+        NixlBaseConnectorScheduler, "build_connector_meta", NixlBaseConnectorScheduler.build_connector_meta
+    )
+    monkeypatch.setattr(
+        NixlPullConnectorScheduler, "update_state_after_alloc", NixlPullConnectorScheduler.update_state_after_alloc
+    )
+    monkeypatch.setattr(NixlPullConnectorWorker, "start_load_kv", NixlPullConnectorWorker.start_load_kv)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_reap_expired_send_leases", NixlBaseConnectorWorker._reap_expired_send_leases
+    )
+    monkeypatch.setattr(NixlBaseConnectorWorker, "get_transfer_results", NixlBaseConnectorWorker.get_transfer_results)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "_handle_failed_transfer", NixlBaseConnectorWorker._handle_failed_transfer
+    )
+    monkeypatch.setattr(
+        NixlPullConnectorWorker, "_read_blocks_for_req", lambda self, req_id, meta: nixl_reads.append(req_id)
+    )
+    monkeypatch.delattr(NixlPullConnectorWorker.start_load_kv, "_prime_rl_spills_kv", raising=False)
+    monkeypatch.setattr(
+        kv_spill, "start_fetch", lambda worker, state, req_id, meta, wait_s: fetches.append((req_id, wait_s)) or True
+    )
+    kv_spill.monkey_patch_nixl_spill_expiring_kv_to_store()
+
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker._bidirectional_kv_xfer_enabled = True
+    worker._invalid_remote_engines = set()
+    worker._remote_agents = {"decode-0": {0: "agent"}}
+    worker._engine_clock_offset = {"decode-0": 0.0}
+    worker._remote_leases = {}
+    worker._lease_safety_margin = 1.0
+    worker._prime_rl_spill = SimpleNamespace(wait_s=2.0, fetches={})
+
+    def meta(expires_in: float):
+        remote = SimpleNamespace(
+            engine_id="decode-0", request_id="r", blocks_expiry_time=time.perf_counter() + expires_in
+        )
+        return SimpleNamespace(local_physical_block_ids=[[1, 2]], remote=remote)
+
+    # Past the lease (with its safety margin): a turn back right at its deadline may still find its put in flight.
+    worker._read_blocks_for_req("at-deadline", meta(0.5))
+    worker._read_blocks_for_req("long-expired", meta(-5.0))
+    worker._read_blocks_for_req("live", meta(60.0))
+    assert fetches == [("at-deadline", 2.0), ("long-expired", 0.0)] and nixl_reads == ["live"]

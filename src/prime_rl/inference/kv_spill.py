@@ -453,11 +453,12 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
             # Fails (and then tries the store, see `_handle_failed_transfer`), or comes back here once the
             # handshake is done.
             return original_read(self, req_id, meta)
-        if self._bidirectional_kv_xfer_enabled and self._is_turn2_read_expired(meta):
+        if self._bidirectional_kv_xfer_enabled and self._is_remote_read_expired(meta):
             state = _state(self)
             if state is not None:
                 # Only a turn that returns right at its deadline can find its put still in flight; later the
-                # objects are either there or evicted, and waiting would only delay the recompute.
+                # objects are either there or evicted, and waiting would only delay the recompute. An expired
+                # read has both a deadline and a clock offset.
                 deadline = remote.blocks_expiry_time - self._engine_clock_offset[remote.engine_id]
                 wait_s = state.wait_s if time.perf_counter() < deadline + PUT_GRACE_S else 0.0
                 if start_fetch(self, state, req_id, meta, wait_s):
