@@ -12,12 +12,12 @@ import verifiers.v1 as vf
 from pydantic import ValidationError
 from verifiers.v1.types import WeightVersionSpan
 
-from prime_rl.configs.components.orchestrator import OrchestratorConfig, PrefixReplayConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.configs.components.orchestrator.curriculum import (
     CurriculumConfig,
     DifficultyPoolSamplerConfig,
 )
-from prime_rl.configs.components.orchestrator.sources import TrainConfig
+from prime_rl.configs.components.orchestrator.sources import TrainConfig, prefix_replay_tag_ratios
 from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
@@ -107,35 +107,20 @@ def _make_real_trace(num_nodes: int = 4, tokens_per_node: int = 3) -> vf.Trace:
 
 
 def test_prefix_replay_config_defaults_validation_and_tags():
-    cfg = PrefixReplayConfig()
-    assert cfg.ratio == 0.0
-    assert cfg.tags == {}
-    assert not cfg.enabled
-    assert cfg.tag_ratios() == {}
+    assert prefix_replay_tag_ratios(0.0) == {}
+    assert prefix_replay_tag_ratios({}) == {}
+    assert prefix_replay_tag_ratios(0.25) == {None: 0.25}
+    assert prefix_replay_tag_ratios({"post_compaction": 0.2, "end_of_rollout": 0.1}) == {
+        "post_compaction": 0.2,
+        "end_of_rollout": 0.1,
+    }
 
-    cfg_ratio = PrefixReplayConfig(ratio=0.25)
-    assert cfg_ratio.enabled
-    assert cfg_ratio.tag_ratios() == {None: 0.25}
-
-    cfg_tags = PrefixReplayConfig(tags={"post_compaction": 0.2, "end_of_rollout": 0.1})
-    assert cfg_tags.enabled
-    assert cfg_tags.tag_ratios() == {"post_compaction": 0.2, "end_of_rollout": 0.1}
-
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(ratio=-0.1)
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(ratio=1.1)
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(ratio=0.2, tags={"post_compaction": 0.1})
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(tags={"": 0.2})
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(tags={"a": 0.6, "b": 0.5})
-    with pytest.raises(ValidationError):
-        PrefixReplayConfig(tags={"a": -0.1})
+    for bad in [-0.1, 1.1, True, {"": 0.2}, {"a": 0.6, "b": 0.5}, {"a": -0.1}, {"a": True}]:
+        with pytest.raises(ValidationError):
+            TrainConfig.model_validate({"prefix_replay": bad})
 
     orch = OrchestratorConfig(renderer={"name": "default"})
-    assert orch.train.prefix_replay == PrefixReplayConfig()
+    assert orch.train.prefix_replay == 0.0
 
 
 def test_train_config_inherits_and_overrides_prefix_replay_per_env():
@@ -143,45 +128,45 @@ def test_train_config_inherits_and_overrides_prefix_replay_per_env():
 
     train = TrainConfig.model_validate(
         {
-            "prefix_replay": {"tags": {"post_compaction": 0.2, "end_of_rollout": 0.1}},
+            "prefix_replay": {"post_compaction": 0.2, "end_of_rollout": 0.1},
             "source": [
                 {"name": "swe-env", "env": env},
                 {
                     "name": "terminal-env",
                     "env": env,
-                    "prefix_replay": {"tags": {"post_compaction": 0.15}},
+                    "prefix_replay": {"post_compaction": 0.15},
                 },
                 {
                     "name": "math-env",
                     "env": env,
-                    "prefix_replay": {},
+                    "prefix_replay": 0.0,
                 },
             ],
         }
     )
     by_name = {s.resolved_name: s.prefix_replay for s in train.source}
     # swe-env inherits group defaults.
-    assert by_name["swe-env"].tags == {"post_compaction": 0.2, "end_of_rollout": 0.1}
+    assert by_name["swe-env"] == {"post_compaction": 0.2, "end_of_rollout": 0.1}
     # terminal-env overrides cleanly without leaking end_of_rollout from the group default.
-    assert by_name["terminal-env"].tags == {"post_compaction": 0.15}
+    assert by_name["terminal-env"] == {"post_compaction": 0.15}
     # math-env disables prefix replay cleanly.
-    assert not by_name["math-env"].enabled
+    assert by_name["math-env"] == 0.0
 
-    # Live config diff allows changing per-env prefix_replay ratio and tags.
+    # Live config diff allows changing per-env prefix_replay freely between float and tag dict.
     updated = TrainConfig.model_validate(
         {
-            "prefix_replay": {"tags": {"post_compaction": 0.2, "end_of_rollout": 0.1}},
+            "prefix_replay": {"post_compaction": 0.2, "end_of_rollout": 0.1},
             "source": [
                 {"name": "swe-env", "env": env},
                 {
                     "name": "terminal-env",
                     "env": env,
-                    "prefix_replay": {"tags": {"post_compaction": 0.3}},
+                    "prefix_replay": {"post_compaction": 0.3},
                 },
                 {
                     "name": "math-env",
                     "env": env,
-                    "prefix_replay": {"ratio": 0.1},
+                    "prefix_replay": 0.1,
                 },
             ],
         }
@@ -291,7 +276,7 @@ def test_mask_prefix_nodes_preserves_post_fork_subagent_traces():
 
 def test_pool_disabled_stages_nothing_and_retires_resources():
     seen: list[dict] = []
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=0.0)}, on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"env": 0.0}, on_snapshots_seen=seen.extend)
     fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/r1.restore")
     group = [
         _make_episode("env", "g1", 0.0, [fp], ep_id="e1"),
@@ -307,7 +292,7 @@ def test_pool_disabled_stages_nothing_and_retires_resources():
 
 
 def test_pool_immediately_replays_latest_rollouts_without_waiting_for_next_step():
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
     fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/s1.restore")
     pool.record_group(
         "env",
@@ -324,7 +309,7 @@ def test_pool_immediately_replays_latest_rollouts_without_waiting_for_next_step(
 
 def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
     seen: list[dict] = []
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"env": 1.0}, on_snapshots_seen=seen.extend)
 
     fp_one = ForkPoint(snapshot={"id": "s_all1"}, restore_path="/tmp/all1.restore")
     pool.record_group(
@@ -355,7 +340,7 @@ def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
 
 def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
     """Groups with rewards outside [0, 1] (e.g. [2.0, 8.0]) are staged by variance, not dropped."""
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
     fp_high_scale = ForkPoint(snapshot={"id": "s_big"})
     pool.record_group(
         "env",
@@ -372,7 +357,7 @@ def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
 
 
 def test_pool_prioritizes_mixed_and_backfills_from_all_zero_without_replacement():
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
 
     fp_m = ForkPoint(snapshot={"id": "s_m"}, restore_path="/tmp/s_m.restore")
     fp_z1 = ForkPoint(snapshot={"id": "s_z1"}, restore_path="/tmp/s_z1.restore")
@@ -416,8 +401,8 @@ def test_pool_supports_multiple_fork_tags_with_per_tag_ratios_and_per_env_config
     """One rollout can feed multiple tag buckets; each env & tag uses its own probability."""
     pool = PrefixReplayPool(
         {
-            "env_a": PrefixReplayConfig(tags={"post_compaction": 0.6, "end_of_rollout": 0.4}),
-            "env_b": PrefixReplayConfig(ratio=0.0),
+            "env_a": {"post_compaction": 0.6, "end_of_rollout": 0.4},
+            "env_b": 0.0,
         },
         seed=0,
     )
@@ -474,13 +459,13 @@ def test_pool_supports_multiple_fork_tags_with_per_tag_ratios_and_per_env_config
     assert m["prefix_replay/dispatched/end_of_rollout"] == float(end_count)
 
     # Live reconfigure dropping end_of_rollout retires its remaining candidates immediately.
-    pool.reconfigure({"env_a": PrefixReplayConfig(tags={"post_compaction": 0.25}), "env_b": PrefixReplayConfig()})
+    pool.reconfigure({"env_a": {"post_compaction": 0.25}, "env_b": 0.0})
     retired = pool.drain_restore_paths()
     assert any(p.startswith("/tmp/e-") for p in retired)
 
 
 def test_pool_deduplicates_per_task_and_filters_by_tag():
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(tags={"post_compaction": 1.0})}, seed=0)
+    pool = PrefixReplayPool({"env": {"post_compaction": 1.0}}, seed=0)
 
     fp_low = ForkPoint(tag="post_compaction", snapshot={"id": "s_low"}, restore_path="/tmp/low.restore")
     fp_high = ForkPoint(tag="post_compaction", snapshot={"id": "s_high"}, restore_path="/tmp/high.restore")
@@ -518,7 +503,7 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
     """In mixed groups, both succeeded and failed rollouts with fork points can be selected."""
     picked_tags: set[str] = set()
     for seed in range(20):
-        pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=seed)
+        pool = PrefixReplayPool({"env": 1.0}, seed=seed)
         fp_pass = ForkPoint(metadata={"outcome": "pass"})
         fp_fail = ForkPoint(metadata={"outcome": "fail"})
         pool.record_group(
@@ -537,7 +522,7 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
 
 
 def test_pool_protects_shared_restore_paths_until_release():
-    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
     fp_old = ForkPoint(snapshot={"id": "s_old"}, restore_path="/tmp/shared.restore")
     fp_new = ForkPoint(snapshot={"id": "s_new"}, restore_path="/tmp/shared.restore")
     pool.record_group(
@@ -583,7 +568,7 @@ def test_train_source_dispatches_forked_groups_and_preserves_multi_env_ratios():
     env_a = _make_mock_env("env_a", [_make_task(f"a{i}") for i in range(4)], ratio=1.0)
     env_b = _make_mock_env("env_b", [_make_task(f"b{i}") for i in range(4)], ratio=1.0)
 
-    pool = PrefixReplayPool({"env_a": PrefixReplayConfig(ratio=1.0), "env_b": PrefixReplayConfig()}, seed=0)
+    pool = PrefixReplayPool({"env_a": 1.0, "env_b": 0.0}, seed=0)
     source = TrainSource([env_a, env_b], prefix_replay=pool)
 
     fp = ForkPoint(
@@ -626,7 +611,7 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
         curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig()),
     )
 
-    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    pool = PrefixReplayPool({"test_env": 1.0}, seed=0)
     source = TrainSource([env], prefix_replay=pool)
     sampler = source.curricula["test_env"].sampler
 
@@ -665,7 +650,7 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     )
 
     seen: list[dict] = []
-    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=1.0)}, seed=0, on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"test_env": 1.0}, seed=0, on_snapshots_seen=seen.extend)
     source = TrainSource([env], prefix_replay=pool)
     sampler = source.curricula["test_env"].sampler
     sampler.task_rewards["k0"] = 0.25
@@ -972,7 +957,7 @@ async def test_snapshot_ledger_single_owner_protects_live_and_sweeps_retired_and
     ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
 
     pool = PrefixReplayPool(
-        {"test_env": PrefixReplayConfig(ratio=1.0)},
+        {"test_env": 1.0},
         seed=0,
         on_snapshots_seen=ledger.orphan,
     )
@@ -1075,7 +1060,7 @@ async def test_snapshot_ledger_retains_held_snapshot_from_gone_step_in_orphans(t
 
 
 def test_adopt_in_use_protects_resumed_fork_snapshots_until_group_closes():
-    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=0.5)})
+    pool = PrefixReplayPool({"test_env": 0.5})
     fp = ForkPoint(snapshot={"id": "s-adopted"}, restore_path="/tmp/adopted.restore")
     pool.adopt_in_use("g-adopted", "test_env", _make_task("k0"), 4, fp.model_dump(mode="json"))
 
