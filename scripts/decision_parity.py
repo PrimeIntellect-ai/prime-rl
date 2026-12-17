@@ -168,7 +168,7 @@ def trainer(args: argparse.Namespace) -> None:
     tokenizer = setup_tokenizer(TokenizerConfig(name=args.model), args.model)
     processor = setup_processor(config) if args.vlm else None
     model_files = setup_model_files(config, tokenizer, processor)
-    strategy_cls = get_system_one_strategy_cls(model_files.config, model_files.selection)
+    strategy_cls = get_system_one_strategy_cls(model_files.config)
     if args.vlm and "image" not in strategy_cls.modalities:
         raise ValueError(f"--vlm is set, but {strategy_cls.__name__} reads no images")
     requests = [parse_record(row, SystemOneColumnsConfig())[0] for row in read_jsonl(args.records)]
