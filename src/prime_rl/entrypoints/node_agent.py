@@ -266,11 +266,15 @@ class NodeAgent:
                     elif time.monotonic() - start > self.launch.components[key].stop_grace_s:
                         get_logger().warning(f"Killing {key} (node rank {rank}): it outlived its stop grace")
                         kill_group(process)
+                        process.wait()
                         del left[(key, rank)]
                 time.sleep(0.2)
         finally:
+            # Kill them all before the first wait, which another Ctrl-C may end.
             for process in left.values():
                 kill_group(process)
+            for process in left.values():
+                process.wait()
         self.running.clear()
 
     def __enter__(self) -> "NodeAgent":
@@ -299,10 +303,9 @@ class NodeAgent:
 
 
 def kill_group(process: subprocess.Popen) -> None:
-    """SIGKILL the process group of ``process``, and reap it."""
+    """SIGKILL the process group of ``process``."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
 
 
 @contextmanager

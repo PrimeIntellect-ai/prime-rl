@@ -257,6 +257,29 @@ def test_a_second_signal_during_a_stop_leaves_no_process(tmp_path, second, finis
     assert (tmp_path / "saved").exists() == finishes
 
 
+def test_a_ctrl_c_during_the_forced_kill_still_kills_every_process(tmp_path, monkeypatch):
+    stubborn = (
+        "import signal, sys, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+        " Path(sys.argv[-1]).with_suffix('.ready').touch(); time.sleep(60)"
+    )
+    keys = ["trainer", "orchestrator"]
+    config_dir = launch(tmp_path, {key: python(stubborn) for key in keys})
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        with local_agent(config_dir) as agent:
+            while not all((config_dir / f"{key}.ready").exists() for key in keys):
+                time.sleep(0.05)
+            processes = list(agent.started.values())
+            with monkeypatch.context() as patch:
+                patch.setattr(node_agent_module.time, "sleep", interrupt)
+                patch.setattr(subprocess.Popen, "wait", interrupt)
+                agent.stop()
+    assert [process.wait(timeout=10) for process in processes] == [-signal.SIGKILL] * 2
+
+
 def test_a_stop_reaches_the_children_of_a_process_that_exited(tmp_path):
     orphan = tmp_path / "orphan.pid"
     leave_child = (
