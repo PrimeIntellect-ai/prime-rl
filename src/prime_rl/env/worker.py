@@ -331,12 +331,14 @@ class EnvWorker:
         fork_point = ForkPoint.model_validate(req.fork_point) if req.fork_point is not None else None
         restore_path = req.restore or (fork_point.restore_path if fork_point is not None else None)
         restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
+        if restored is None and fork_point is not None and fork_point.restore is not None:
+            restored = (fork_point.restore.get("episode_id") or uuid.uuid4().hex, fork_point.restore)
         prefix_nodes = 0
         restored_prefix_nodes: dict[str, int] = {}
         if restored is not None:
             episode_id, point = restored
             if fork_point is not None:
-                # Prefix-replay forks share a restore file across a group, so each rollout needs
+                # Prefix-replay forks share a restore point across a group, so each rollout needs
                 # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
                 if isinstance(point, dict) and "episode_point" in point:
                     forked_calls: list[dict] = []
@@ -383,13 +385,17 @@ class EnvWorker:
         self._slots[request_id.decode()] = slot
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
-                fork_acknowledged = restored is not None
                 with fork_point_scope(fork_point):
                     episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
-                    if fork_point is not None and not fork_acknowledged:
-                        fork_acknowledged = is_fork_point_acknowledged() or any(
-                            bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
-                        )
+                    if fork_point is not None:
+                        if restored_prefix_nodes:
+                            # If run_slot retried or diverged and restarted fresh, restored trace IDs
+                            # will no longer appear in episode.traces; do not falsely stamp fork depth.
+                            fork_acknowledged = any(trace.id in restored_prefix_nodes for trace in episode.traces)
+                        else:
+                            fork_acknowledged = is_fork_point_acknowledged() or any(
+                                bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
+                            )
                 if fork_point is not None:
                     if fork_acknowledged:
                         if restored_prefix_nodes:
@@ -400,7 +406,7 @@ class EnvWorker:
                             mask_prefix_nodes(episode, prefix_nodes)
                         for trace in episode.traces:
                             trace.info[FORK_DEPTH_KEY] = 1
-                    else:
+                    elif not restored_prefix_nodes:
                         get_logger().warning(
                             f"Fork point dispatched without restore_path for env={req.env_name!r} was not "
                             "acknowledged via acknowledge_fork_point() or trace.info[FORK_APPLIED_KEY]; "

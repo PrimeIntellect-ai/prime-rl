@@ -77,7 +77,7 @@ from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
-from prime_rl.orchestrator.prefix_replay import CleanupItem, PrefixReplayPool
+from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
@@ -392,6 +392,7 @@ class Orchestrator:
                 self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
             )
             self.progress.step = self.resume_step + 1
+            self.prefix_replay.set_step(self.progress.step)
             if (
                 self._resume_ckpt_path is not None
                 and config.resume is not None
@@ -903,13 +904,9 @@ class Orchestrator:
                 self.apply_config_update()
                 self.shipped_state = (step, build_state(self.progress, self.train_source, self.config_state()))
                 self.apply_control()
-            # Advance the 1-step prefix replay pool for the next step and discard unselected checkpoints.
-            if self.train_envs is not None:
-                min_group_size = min(env.config.group_size for env in self.train_envs)
-                num_groups = max(1, self.config.batch_size // min_group_size)
-                replay_cleanup = self.prefix_replay.advance_step(num_groups)
-                if replay_cleanup:
-                    await self.cleanup_prefix_replay(replay_cleanup)
+            # Advance the prefix replay pool for the next step (pure in-memory; file unlink and
+            # snapshot sweep run after releasing sink_lock so remote discards never block ingestion).
+            retired_restore_paths = self.prefix_replay.advance_step(self.progress.step)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
             save_ckpt_time = await self.maybe_save_ckpt(step)
 
@@ -976,6 +973,11 @@ class Orchestrator:
                 self.gc.run(step)
             payload = (batch.samples, batch.cohort.episodes, effective_episodes)
             self.release_future = asyncio.get_running_loop().run_in_executor(None, release_and_trim, *payload)
+
+        if retired_restore_paths:
+            self.cleanup_prefix_replay_files(retired_restore_paths)
+        if self.train_envs is not None and self.has_unheld_orphan_snapshots():
+            await self.sweep_snapshots()
 
             if not final:
                 await self.take_queued_batch()
@@ -1466,27 +1468,23 @@ class Orchestrator:
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
 
-    async def cleanup_prefix_replay(self, items: list[CleanupItem]) -> None:
-        """Unlink confined restore files and discard sandbox snapshots no longer needed by prefix replay."""
-        ledger = self.ckpt_manager.snapshots if self.ckpt_manager is not None else None
-        for item in items:
-            for path in item.restore_paths:
-                try:
-                    confined(path, root=self.config.output_dir).unlink(missing_ok=True)
-                except ValueError as exc:
-                    get_logger().warning(f"Refusing to remove prefix-replay restore file: {exc}")
-                except OSError as exc:
-                    get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
-            if item.snapshots and self.train_envs is not None:
-                try:
-                    env = self.train_envs.get(item.env_name)
-                    deleted = await env.discard(item.snapshots)
-                    if ledger is not None and deleted:
-                        ledger.mark_deleted(set(deleted))
-                except Exception as exc:  # noqa: BLE001 - best-effort cleanup must not interrupt training
-                    get_logger().warning(
-                        f"Failed to discard {len(item.snapshots)} prefix-replay snapshot(s) for {item.env_name}: {exc!r}"
-                    )
+    def cleanup_prefix_replay_files(self, restore_paths: list[str]) -> None:
+        """Unlink confined local ``.restore`` files no longer needed by prefix replay."""
+        for path in restore_paths:
+            try:
+                confined(path, root=self.config.output_dir).unlink(missing_ok=True)
+            except ValueError as exc:
+                get_logger().warning(f"Refusing to remove prefix-replay restore file: {exc}")
+            except OSError as exc:
+                get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
+
+    def has_unheld_orphan_snapshots(self) -> bool:
+        """Whether ``SnapshotLedger`` holds orphan snapshots not pinned by live prefix-replay forks."""
+        orphans = self.ckpt_manager.snapshots.orphans
+        if not orphans:
+            return False
+        held_ids = self.prefix_replay.live_snapshot_ids()
+        return any(snapshot["id"] not in held_ids for snapshot in orphans)
 
     async def sweep_snapshots(self, final: bool = False) -> None:
         """Delete the snapshots this run owns that nothing restores from anymore
@@ -1708,11 +1706,12 @@ class Orchestrator:
                 await self.watcher.stop()
                 # The stop lets a running pending hook finish, which may start a checkpoint.
                 await finish_ckpt()
-            if self.train_envs is not None:
-                replay_cleanup = self.prefix_replay.drain_all()
-                if replay_cleanup:
-                    await self.cleanup_prefix_replay(replay_cleanup)
-            if clean_exit and self.saves_rollouts:
+            retired_restore_paths = self.prefix_replay.drain_all()
+            if retired_restore_paths:
+                self.cleanup_prefix_replay_files(retired_restore_paths)
+            if self.train_envs is not None and (
+                (clean_exit and self.saves_rollouts) or self.ckpt_manager.snapshots.orphans
+            ):
                 await self.sweep_snapshots(final=True)
             if self.periodic_logger is not None:
                 await self.periodic_logger.stop()

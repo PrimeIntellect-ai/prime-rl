@@ -179,11 +179,14 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     a node without labels has all its sampled tokens ``UNLABELED``."""
     counts: dict[int, int] = {}
     for node in trace.nodes:
+        sampled = int(np.count_nonzero(node.mask))
+        if not sampled:
+            continue
         if node.weight_versions:
             for span in node.weight_versions:
                 version = int(span.version) if span.version.isdigit() else UNLABELED
                 counts[version] = counts.get(version, 0) + span.end - span.start
-        elif sampled := int(np.count_nonzero(node.mask)):
+        else:
             counts[UNLABELED] = counts.get(UNLABELED, 0) + sampled
     return counts
 

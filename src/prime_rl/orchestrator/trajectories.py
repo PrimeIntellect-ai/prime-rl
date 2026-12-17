@@ -119,12 +119,15 @@ def token_versions(branch: vf.Branch) -> np.ndarray:
     for node in branch.nodes:
         versions = np.full(len(node.token_ids), UNVERSIONED, dtype=np.int32)
         sampled = int(np.count_nonzero(node.mask)) if node.sampled else 0
+        if not sampled:
+            parts.append(versions)
+            continue
         offset = len(node.mask) - sampled
         if node.weight_versions:
             for span in node.weight_versions:
                 version = int(span.version) if span.version.isdigit() else UNLABELED
                 versions[offset + span.start : offset + span.end] = version
-        elif sampled:
+        else:
             versions[offset : offset + sampled] = UNLABELED
         parts.append(versions)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int32)

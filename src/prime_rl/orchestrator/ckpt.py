@@ -580,15 +580,6 @@ class SnapshotLedger:
             self.orphans += snapshots
             self.write()
 
-    def mark_deleted(self, deleted_ids: set[str]) -> None:
-        """Remove already-deleted snapshot ids from ``orphans``."""
-        if not deleted_ids or not self.orphans:
-            return
-        remaining = [snapshot for snapshot in self.orphans if snapshot.get("id") not in deleted_ids]
-        if len(remaining) != len(self.orphans):
-            self.orphans = remaining
-            self.write()
-
     async def sweep(
         self,
         ckpt_dir: Path,
@@ -622,7 +613,7 @@ class SnapshotLedger:
         ]
         candidates = list({snapshot["id"]: snapshot for snapshot in unheld}.values())
         deleted = set(await discard(candidates)) if candidates else set()
-        # Re-read self.orphans after the await so concurrent orphan() / mark_deleted()
+        # Re-read self.orphans after the await so concurrent orphan()
         # calls during discard() are neither dropped nor resurrected.
         merged: dict[str, dict] = {}
         for snapshot in [*self.orphans, *gone_unheld]:
