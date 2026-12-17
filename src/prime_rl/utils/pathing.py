@@ -364,6 +364,11 @@ def set_save_root(root: Path | None) -> None:
     _save_root = None if root is None else os.path.realpath(root)
 
 
+def save_root() -> Path | None:
+    """The run directory named by :func:`set_save_root`, or ``None`` if unset."""
+    return None if _save_root is None else Path(_save_root)
+
+
 def confined(path: str | Path, *, root: str | Path | None = None) -> Path:
     """``path`` with its links resolved, when it lies in ``root`` (or the process's
     ``set_save_root`` directory when ``root`` is ``None``); a ``ValueError`` otherwise.

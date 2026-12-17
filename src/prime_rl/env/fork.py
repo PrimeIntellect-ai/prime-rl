@@ -42,10 +42,14 @@ class ForkPoint(BaseModel):
     """Conversation prefix messages (e.g. post-compaction history or end-of-rollout + reflection prompt)."""
     snapshot: dict[str, Any] | None = None
     """Optional verifiers runtime snapshot dict so prime-rl can discard it via ``SnapshotLedger``."""
+    snapshots: list[dict[str, Any]] = Field(default_factory=list)
+    """Optional list of verifiers runtime snapshot dicts (preserved when ``restore`` is spilled to disk)."""
     restore_path: str | None = None
     """Optional path to a ``.restore`` file containing a ``verifiers.v1.restore`` point."""
     restore: dict[str, Any] | None = None
-    """Optional inline ``verifiers.v1.restore`` point (single-trace or ``EpisodeRestorePoint``)."""
+    """Optional inline ``verifiers.v1.restore`` point (single-trace or ``EpisodeRestorePoint``).
+    Automatically spilled to ``<output_dir>/prefix_replay/<id>.restore`` by ``EnvWorker`` before
+    shipping ``EpisodeHead`` over ZMQ."""
     tag: str = ""
     """Optional semantic label (e.g. ``"post_compaction"``, ``"end_of_rollout"``)."""
     prefix_nodes: int | None = None
@@ -62,6 +66,8 @@ class ForkPoint(BaseModel):
                 found.setdefault(snap["id"], snap)
 
         _add(self.snapshot)
+        for snap in self.snapshots:
+            _add(snap)
         if isinstance(self.restore, dict):
             for snap in self.restore.get("snapshots") or ():
                 _add(snap)

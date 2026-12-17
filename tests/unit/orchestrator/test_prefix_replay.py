@@ -1068,3 +1068,73 @@ def test_adopt_in_use_protects_resumed_fork_snapshots_until_group_closes():
     pool.release_groups(["g-adopted"])
     assert pool.live_snapshot_ids() == set()
     assert pool.drain_restore_paths() == ["/tmp/adopted.restore"]
+
+
+@pytest.mark.asyncio
+async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots(tmp_path):
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, read_restore
+    from prime_rl.orchestrator.orchestrator import Orchestrator
+    from prime_rl.utils.pathing import set_save_root
+
+    inline_restore = {
+        "episode_point": 1,
+        "episode_id": "ep-parent",
+        "calls": [{"state": "running", "trace": {"id": "t-parent", "nodes": [{}, {}]}}],
+        "snapshots": [{"id": "s-box"}, {"id": "s-tool"}],
+    }
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        trace = _make_real_trace(num_nodes=3, tokens_per_node=2)
+        emit_fork_point(trace, ForkPoint(tag="post_compaction", restore=inline_restore, prefix_nodes=2))
+        return vf.Episode(
+            id="ep-parent",
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[trace],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+    )
+
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-spill")
+        assert resp.head is not None
+        fps = extract_fork_points(resp.head["traces"][0]["info"])
+        assert len(fps) == 1
+        spilled = fps[0]
+        # Inline payload stripped from EpisodeHead; spilled file + all snapshots preserved.
+        assert spilled.restore is None
+        assert spilled.restore_path is not None
+        assert spilled.restore_path.startswith(str((tmp_path / "prefix_replay").resolve()))
+        assert {s["id"] for s in spilled.all_snapshots()} == {"s-box", "s-tool"}
+
+        loaded = read_restore(spilled.restore_path)
+        assert loaded is not None
+        _, point = loaded
+        assert point == inline_restore
+    finally:
+        set_save_root(None)
+
+    # Orchestrator's confined cleanup unlinks the spilled file cleanly.
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.config = SimpleNamespace(output_dir=tmp_path)
+    orch.cleanup_prefix_replay_files([spilled.restore_path])
+    assert not (tmp_path / "prefix_replay" / f"{spilled.restore_path.rsplit('/', 1)[-1]}").exists()
