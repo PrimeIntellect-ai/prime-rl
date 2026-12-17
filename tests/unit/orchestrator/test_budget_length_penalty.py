@@ -960,3 +960,46 @@ def test_peer_to_peer_multi_agent_message_exchange():
     assert budget.time == pytest.approx(10.5)
     # Total cost sums all 5 calls across both peers: (200+500+100+400+100)=1300 @ $10/M = $0.013
     assert budget.cost == pytest.approx(0.013)
+
+
+def test_trace_level_metered_resource_cost_does_not_perturb_turn_latency():
+    """Harness-metered trace-level resource charges (e.g. sandbox GPU-seconds, including unawaited
+    background jobs) bill cleanly into tool_cost without affecting turn latency or trailing tools."""
+    b = _TraceBuilder(agent_start=0.0, agent_end=25.0)
+    u = b.add_user(None)
+    c0 = b.add_turn(
+        u,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc0", name="web_search", arguments="{}")],
+    )
+    t0 = b.add_tool_result(c0, "tc0", "web_search")
+    # Leaf final answer at t=4.0 (no tools on leaf; agent_end is 25.0).
+    b.add_turn(t0, input_tokens=700, output_tokens=100, start=3.0, end=4.0)
+    trace = b.build()
+    # Harness meters 40.0 GPU-seconds across the rollout (no call target -> trace-level).
+    trace.info[TOOL_EVENTS_INFO_KEY] = [
+        {"kind": "gpu_h100_second", "count": 40.0, "cost": 0.04},
+    ]
+
+    graph = extract_execution_graph(trace)
+    assert len(graph.trace_tools) == 1
+    assert not any(e.dst is None for e in graph.edges)
+
+    # Harness-reported cost is used by default; web_search keeps its modeled 1.5s latency (not actual 2.0s!).
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"web_search": 1.5}),
+    )
+    budget = evaluate_budget(graph, cfg)
+    assert budget.cost == pytest.approx(0.04)
+    assert budget.time == pytest.approx(3.5)  # c0(1.0) + web_search(1.5) + c1(1.0)
+
+    # Live TOML override tools.costs["gpu_h100_second"] overrides harness cost cleanly.
+    cfg_live = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(costs={"gpu_h100_second": 0.002}, latencies={"web_search": 1.5}),
+    )
+    assert evaluate_budget(graph, cfg_live).cost == pytest.approx(0.08)

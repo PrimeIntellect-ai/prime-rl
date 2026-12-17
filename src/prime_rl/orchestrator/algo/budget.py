@@ -69,6 +69,9 @@ class ExecutionGraph(BaseModel):
 
     calls: list[CallNode] = Field(default_factory=list)
     edges: list[Edge] = Field(default_factory=list)
+    trace_tools: list[ToolEvent] = Field(default_factory=list)
+    """Trace-level metered resource charges (e.g. sandbox GPU-seconds) billed in cost without
+    perturbing any turn's causal latency."""
 
 
 @dataclass(frozen=True)
@@ -132,20 +135,22 @@ def _parse_harness_tool_events(
     raw_events: Any,
     node_to_idx: dict[int, int],
     orig_call_idx_to_idx: dict[int, int],
-) -> tuple[dict[str, list[_RawHarnessEvent]], dict[int, list[_RawHarnessEvent]]]:
+) -> tuple[dict[str, list[_RawHarnessEvent]], dict[int, list[_RawHarnessEvent]], list[ToolEvent]]:
     """Parse optional harness-supplied ``trace.info["tool_events"]`` entries.
 
     Entries may target a ``tool_call_id`` (replacing the default ``ToolEvent`` for that native
-    tool call with one or more typed events) or attach directly to a ``call_node`` / ``call_index``.
+    tool call), attach to a ``call_node`` / ``call_index``, or omit all call targets to record a
+    trace-level metered resource charge (e.g. sandbox GPU-seconds) billed purely into cost.
     """
     by_tool_call_id: dict[str, list[_RawHarnessEvent]] = {}
     by_call_idx: dict[int, list[_RawHarnessEvent]] = {}
+    trace_level: list[ToolEvent] = []
     if not isinstance(raw_events, list):
-        return by_tool_call_id, by_call_idx
+        return by_tool_call_id, by_call_idx, trace_level
 
     for item in raw_events:
         if isinstance(item, ToolEvent):
-            by_call_idx.setdefault(0, []).append(_RawHarnessEvent(event=item))
+            trace_level.append(item)
             continue
         if not isinstance(item, dict) or not item.get("kind"):
             continue
@@ -174,7 +179,9 @@ def _parse_harness_tool_events(
             by_call_idx.setdefault(node_to_idx[call_node], []).append(raw)
         elif isinstance(call_index, int) and call_index in orig_call_idx_to_idx:
             by_call_idx.setdefault(orig_call_idx_to_idx[call_index], []).append(raw)
-    return by_tool_call_id, by_call_idx
+        elif tc_id is None and call_node is None and call_index is None:
+            trace_level.append(event)
+    return by_tool_call_id, by_call_idx, trace_level
 
 
 def _nearest_ancestor_call(
@@ -455,7 +462,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     n = len(selected)
     freezes = _checkpoint_freezes(trace)
-    harness_by_tc_id, harness_by_call_idx = _parse_harness_tool_events(
+    harness_by_tc_id, harness_by_call_idx, trace_tools = _parse_harness_tool_events(
         trace.info.get(TOOL_EVENTS_INFO_KEY),
         node_to_idx,
         orig_call_idx_to_idx,
@@ -679,7 +686,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
         )
         for idx, (_, call) in enumerate(selected)
     ]
-    return ExecutionGraph(calls=call_nodes, edges=edges)
+    return ExecutionGraph(calls=call_nodes, edges=edges, trace_tools=trace_tools)
 
 
 def _model_call_cost(call: CallNode, pricing: ModelPricingConfig) -> float:
@@ -755,9 +762,9 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
 
     n = len(calls)
 
-    # 1. Total additive cost across every model call and tool event.
+    # 1. Total additive cost across every model call, turn tool event, and trace-level resource event.
     model_cost = 0.0
-    tool_cost = 0.0
+    tool_cost = sum(_resolve_tool_cost(ev, config) for ev in graph.trace_tools)
     t_models = [0.0] * n
     for idx, call in enumerate(calls):
         pricing = config.model_overrides.get(call.model or "", config.model)
