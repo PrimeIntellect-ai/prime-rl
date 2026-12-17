@@ -14,7 +14,7 @@ from convert_dcp_to_bf16 import (
     write_weights,
 )
 
-from prime_rl.trainer.models.deepseek_v41 import DeepseekV41ForCausalLM
+from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.utils.logger import get_logger, setup_logger
 
 
