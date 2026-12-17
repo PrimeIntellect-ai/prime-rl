@@ -24,7 +24,10 @@ from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.components.orchestrator.sources import PrefixReplayConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayConfig,
+    prefix_replay_tag_ratios,
+)
 from prime_rl.env.fork import FORK_DEPTH_KEY, ForkPoint, extract_fork_points
 
 if TYPE_CHECKING:
@@ -112,11 +115,11 @@ class PrefixReplayPool:
 
     @property
     def enabled(self) -> bool:
-        return any(cfg.enabled for cfg in self._configs.values())
+        return any(bool(prefix_replay_tag_ratios(cfg)) for cfg in self._configs.values())
 
     def _tag_ratios(self, env_name: str) -> dict[str | None, float]:
         cfg = self._configs.get(env_name)
-        return cfg.tag_ratios() if cfg is not None else {}
+        return prefix_replay_tag_ratios(cfg) if cfg is not None else {}
 
     def reconfigure(self, configs: dict[str, PrefixReplayConfig]) -> None:
         self._configs = dict(configs)
