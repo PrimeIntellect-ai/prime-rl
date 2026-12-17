@@ -93,7 +93,7 @@ class Suite:
 
 
 UNIT_MODELS = "tests/unit/train/models"
-RL = dict(gpus=2, timeout=20, vram=14, models=("qwen3",))
+RL = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
 SUITES = {
     "tiny": Suite(
         marker="tiny",
@@ -114,18 +114,9 @@ SUITES = {
             "tests/integration/test_reverse_text_modelexpress.py",
         ),
         groups=(
+            # The longest first: a run takes as long as its last job
             Group("compile", gpus=2, timeout=60, shards=4, paths=("tests/unit/train/test_compile.py",)),
-            Group("invariance", gpus=2, timeout=40, paths=("tests/unit/train/test_distributed_invariance.py",)),
-            Group("offload", gpus=2, paths=("tests/unit/train/test_offload_checkpoint.py",)),
-            Group("vllm-parity", gpus=1, shards=2, timeout=40, paths=(f"{UNIT_MODELS}/test_vllm_parity.py",)),
-            Group(
-                "dsv4",
-                gpus=1,
-                timeout=40,
-                paths=(f"{UNIT_MODELS}/test_deepseek_v4_kernels.py", f"{UNIT_MODELS}/test_deepseek_v4.py"),
-                models=("deepseek_v4",),
-            ),
-            Group("rest", gpus=2, timeout=40, shards=3),
+            Group("invariance", gpus=2, timeout=60, paths=("tests/unit/train/test_distributed_invariance.py",)),
             # Each integration test starts its own RL or SFT runs
             *(
                 Group(test, paths=(f"tests/integration/test_{test}.py",), **RL)
@@ -148,6 +139,16 @@ SUITES = {
                 paths=("tests/integration/test_reverse_text_moe.py",),
                 **{**RL, "models": ("glm4_moe",)},
             ),
+            Group("offload", gpus=2, paths=("tests/unit/train/test_offload_checkpoint.py",)),
+            Group("vllm-parity", gpus=1, shards=2, timeout=40, paths=(f"{UNIT_MODELS}/test_vllm_parity.py",)),
+            Group(
+                "dsv4",
+                gpus=1,
+                timeout=40,
+                paths=(f"{UNIT_MODELS}/test_deepseek_v4_kernels.py", f"{UNIT_MODELS}/test_deepseek_v4.py"),
+                models=("deepseek_v4",),
+            ),
+            Group("rest", gpus=2, timeout=40, shards=3),
             # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups
             # list what they run and have no rest group.
             Group(

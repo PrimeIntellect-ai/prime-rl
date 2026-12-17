@@ -45,7 +45,8 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
         "--vllm.kv-cache-memory-bytes",
         str(4 * 2**30),
     ]
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
+    # The first of the test's GPUs, which the rl entrypoint gives its inference
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]}
     with open(log_path, "w") as log_file:
         proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=log_file)
     try:
@@ -57,10 +58,9 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
                     break
             except (httpx.ConnectError, httpx.ReadTimeout):
                 pass
-            if time.time() >= deadline:
-                raise TimeoutError(
-                    f"Reference inference server at {url} did not become ready within {REF_READY_TIMEOUT_S}s"
-                )
+            if proc.poll() is not None or time.time() >= deadline:
+                print(log_path.read_text()[-5000:])
+                raise TimeoutError(f"Reference inference server at {url} did not become ready ({log_path})")
             time.sleep(1.0)
         yield proc
     finally:

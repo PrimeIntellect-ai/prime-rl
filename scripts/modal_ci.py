@@ -13,6 +13,7 @@ suite, and so does the Hugging Face Hub cache (the models and datasets the tests
 """
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import os
@@ -128,7 +129,11 @@ def save_cache(archive: Path, target: Path, restored: set[Path]) -> None:
         return
     archive.parent.mkdir(parents=True, exist_ok=True)
     partial = archive.with_name(f"{archive.name}.partial")
-    subprocess.run(["tar", "-cf", partial, "-C", target, "."], check=True)
+    # A process a test left behind can still be writing; tar then exits with 1 and archives what it read
+    command = ["tar", "-cf", partial, "--warning=no-file-changed", "-C", target, "."]
+    if subprocess.run(command).returncode not in (0, 1):
+        print(f"Could not save the cache {archive}")
+        return
     partial.replace(archive)
 
 
@@ -147,6 +152,9 @@ class Job:
     timeout: int
     exit_code: int | None = None
     seconds: float = 0.0
+    peak_gib: float = 0.0
+    """The most GPU memory its processes held on one GPU"""
+    session: int | None = None
 
 
 def jobs_of(suite: Suite, group: Group) -> list[Job]:
@@ -178,6 +186,7 @@ def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) ->
             text=True,
             start_new_session=True,
         )
+        job.session = process.pid
         timer = threading.Timer(job.timeout, os.killpg, (process.pid, signal.SIGKILL))
         timer.start()
         for line in process.stdout:
@@ -185,15 +194,48 @@ def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) ->
             log.write(line)
         job.exit_code = process.wait()
         timer.cancel()
+    # Processes the tests left behind would hold GPU memory and write to the caches
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
     job.seconds = time.time() - started
 
 
+def gpu_memory() -> tuple[list[float], dict[int, dict[int, float]]]:
+    """Free GiB per GPU, and the GiB each process holds, by process id and GPU."""
+    gib = lambda mib: int(mib) / 1024  # noqa: E731
+    query = ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"]
+    gpus = [line.split(", ") for line in subprocess.run(query, capture_output=True, text=True).stdout.splitlines()]
+    index = {uuid: int(gpu) for gpu, uuid, _ in gpus}
+    query = ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory", "--format=csv,noheader,nounits"]
+    held = {}
+    for line in subprocess.run(query, capture_output=True, text=True).stdout.splitlines():
+        pid, uuid, mib = line.split(", ")
+        held.setdefault(int(pid), {})[index[uuid]] = gib(mib)
+    return [gib(free) for _, _, free in gpus], held
+
+
+def record_peaks(jobs: list[Job], done: threading.Event) -> None:
+    """Record each running job's peak GPU memory: its processes share its session id."""
+    while not done.wait(2):
+        _, held = gpu_memory()
+        by_session = {}
+        for pid, per_gpu in held.items():
+            with contextlib.suppress(ProcessLookupError):
+                session = by_session.setdefault(os.getsid(pid), {})
+                for gpu, gib in per_gpu.items():
+                    session[gpu] = session.get(gpu, 0.0) + gib
+        for job in jobs:
+            if job.session in by_session:
+                job.peak_gib = max(job.peak_gib, *by_session[job.session].values())
+
+
 def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
-    """Run the jobs side by side, each as soon as its GPU memory is free. The first jobs start first."""
-    query = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
-    memory = subprocess.run(query, capture_output=True, text=True, check=True).stdout.split()
-    free = [int(mib) // 1024 - 4 for mib in memory]
-    waiting, changed = list(jobs), threading.Condition()
+    """Run the jobs side by side, each as soon as its GPU memory is free: the memory the running jobs did not reserve
+    (`Group.vram`), and the memory the GPU reports free. The first jobs start first."""
+    free, _ = gpu_memory()
+    free = [gib - 4 for gib in free]
+    waiting, changed, done = list(jobs), threading.Condition(), threading.Event()
+    threading.Thread(target=record_peaks, args=(jobs, done), daemon=True).start()
 
     def work(job: Job, gpus: list[int], port_offset: int) -> None:
         run_job(job, gpus, port_offset, env)
@@ -205,18 +247,22 @@ def run_jobs(jobs: list[Job], env: dict[str, str]) -> None:
     threads = []
     with changed:
         while waiting:
+            reported, _ = gpu_memory()
             for job in list(waiting):
                 gpus = sorted(sorted(range(len(free)), key=lambda gpu: -free[gpu])[: job.gpus])
-                if all(free[gpu] >= job.vram for gpu in gpus):
+                if all(min(free[gpu], reported[gpu] - 4) >= job.vram for gpu in gpus):
                     waiting.remove(job)
                     for gpu in gpus:
                         free[gpu] -= job.vram
                     threads.append(threading.Thread(target=work, args=(job, gpus, 2 * len(threads))))
                     threads[-1].start()
+                    # Let the job allocate before the reported memory counts it
+                    reported = [gib - job.vram if gpu in gpus else gib for gpu, gib in enumerate(reported)]
             if waiting:
-                changed.wait()
+                changed.wait(10)
     for thread in threads:
         thread.join()
+    done.set()
 
 
 @app.function(
@@ -319,11 +365,13 @@ async def main(suite: str = "tiny", groups: str = ""):
         jobs, startup, duration = result
         failed |= any(job.exit_code != 0 for job in jobs)
         gpus = max(job.gpus for job in jobs)
-        print(f"\n{gpus}x{gpu}: startup {startup:.0f}s, run {duration:.0f}s")
+        print(
+            f"\n{gpus}x{gpu}: startup {startup:.0f}s, run {duration:.0f}s\n  {'job':<24}{'result':<10}{'time':>7}{'peak':>10}"
+        )
         for job in jobs:
             # pytest exits with 5 when a shard holds no test
             status = "passed" if job.exit_code == 0 else f"exit {job.exit_code}"
-            print(f"  {job.name:<24}{status:<10}{job.seconds:>6.0f}s")
+            print(f"  {job.name:<24}{status:<10}{job.seconds:>6.0f}s{job.peak_gib:>6.0f} GiB")
     print(f"Suite {suite}: {'failed' if failed else 'passed'}. Logs: {artifacts_dir}")
     if failed:
         sys.exit(1)
