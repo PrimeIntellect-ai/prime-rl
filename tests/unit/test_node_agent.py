@@ -213,17 +213,20 @@ def test_a_batch_script_makes_a_token_only_when_the_supplied_one_does_not_do(sen
     assert ("new" if len(got_token) > 20 else got_token, got_digest) == (token, digest)
 
 
-def test_an_agent_sees_a_done_marker_that_nfs_still_caches_as_missing(tmp_path, monkeypatch):
+def test_an_agent_sees_the_markers_that_nfs_still_caches_as_missing(tmp_path, monkeypatch):
     components = {"trainer": python("pass"), "engine": python(SLEEP, kind="service")}
     agent = NodeAgent(launch(tmp_path, components) / LAUNCH_FILE, 1, ["n0", "n1"], {})
     agent.done_dir.mkdir()
     (agent.done_dir / "trainer.done").touch()
+    (agent.done_dir / "stop").write_text("3")
     # An NFS client answers "not found" from its cache until the directory is opened again.
     revalidated = []
     exists, open_dir = Path.exists, os.open
     monkeypatch.setattr(Path, "exists", lambda path: path.parent in revalidated and exists(path))
     monkeypatch.setattr(os, "open", lambda path, *args: revalidated.append(path) or open_dir(path, *args))
     assert agent.done()
+    revalidated.clear()
+    assert agent.stopped_elsewhere() == 3
 
 
 def test_a_stop_reaches_the_children_of_a_process_that_exited(tmp_path):

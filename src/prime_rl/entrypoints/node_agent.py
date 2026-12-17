@@ -196,8 +196,9 @@ class NodeAgent:
 
     def stopped_elsewhere(self) -> int | None:
         """The exit code of a run that another node's agent stopped, if one did."""
+        path = self.done_dir / STOP_FILE
         try:
-            return int((self.done_dir / STOP_FILE).read_text())
+            return int(path.read_text()) if marker_exists(path) else None
         except (FileNotFoundError, ValueError):
             return None
 
