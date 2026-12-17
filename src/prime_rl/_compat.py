@@ -1,6 +1,6 @@
 """Compatibility shims for upstream regressions.
 
-Imported early (before any model code) by trainer and orchestrator entrypoints.
+Imported early (before any model code) by the trainer entrypoints.
 Each shim documents the upstream issue and removal condition.
 """
 
