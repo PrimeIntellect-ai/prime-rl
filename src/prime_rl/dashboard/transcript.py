@@ -219,13 +219,17 @@ class Sampling(msgspec.Struct, array_like=True):
 
     @classmethod
     def from_node(
-        cls, node: _LocatedNode, raw: memoryview, offset: int, mask: np.ndarray | None = None
+        cls, node: _LocatedNode, raw: memoryview, offset: int, mask: np.ndarray | None = None, *, short=False
     ) -> Sampling | None:
+        if short and node.logprobs in _ABSENT and node.mask in _ABSENT:
+            return cls(node.parent, 0, 0, None, 0, None)
         n = _number_count(node.logprobs)
         if n is None:
             return None
         position = None
-        if n or bytes(node.logprobs) != b"null":
+        # Short pages always read the original node fields. Only long pages
+        # use this offset to distinguish [] from null without sampling logits.
+        if n or (not short and bytes(node.logprobs) != b"null"):
             position = _array_span(node.logprobs, np.frombuffer(raw, dtype=np.uint8), offset)
             if position is None:
                 return None
@@ -493,7 +497,7 @@ def decode_transcript(raw: bytes, *, timeline: bool = False) -> dict:
     return rec
 
 
-def locate_live_message(part: msgspec.Raw, row: bytes) -> tuple[dict, tuple[int, msgspec.Raw] | None]:
+def locate_live_message(part: msgspec.Raw, row: bytes, *, wire=False) -> tuple[dict, tuple[int, msgspec.Raw] | None]:
     """Capture the same message the full live decoder would use."""
     wide = len(part) > 6 * INLINE_MESSAGE_BYTES
     if not wide:
@@ -502,21 +506,22 @@ def locate_live_message(part: msgspec.Raw, row: bytes) -> tuple[dict, tuple[int,
         # (including escaped spellings) need full typed validation.
         key = b'"message"'
         first = row.find(key, 0, 8192)
-        # Skip the longer prefix search on a plain text body.
-        probe = min(len(row) // 2, 1 << 20)
-        if (
-            first < 0
-            or row.count(b'"nodes"', 0, first) != 1
-            or row.count(b",", probe, probe + 128) < 2
-            or row.find(b"\\u", 0, first) >= 0
-            or row.find(b'"token_ids":[', first, 1 << 20) < 0
-        ):
+        if first < 0 or row.count(b'"nodes"', 0, first) != 1 or row.find(b"\\u", 0, first) >= 0:
             return decode_live_node(part), None
+        if not wire:
+            # Skip the longer prefix search on a plain text body.
+            probe = min(len(row) // 2, 1 << 20)
+            if row.count(b",", probe, probe + 128) < 2 or row.find(b'"token_ids":[', first, 1 << 20) < 0:
+                return decode_live_node(part), None
     item = _decode_live_node(part)
     message = item.message
     start = borrowed_offset(np.frombuffer(row, dtype=np.uint8), np.frombuffer(message, dtype=np.uint8))
-    if start is None or (not wide and (start != first + len(key) + 1 or len(message) >= INLINE_MESSAGE_BYTES)):
+    if start is None or (not wide and start != first + len(key) + 1):
         return decode_live_node(part), None
+    if not wide and len(message) >= INLINE_MESSAGE_BYTES:
+        # Keep a large string in its source buffer while measuring a
+        # paged HTTP response. A regular snapshot needs a decoded value.
+        return (_node(item, False, wire=True) if wire else decode_live_node(part)), None
     # The checksum includes this prefix. Longer padding and escaped
     # field names keep the normal whole-row read.
     prefix = row[max(0, start - 64) : start]
@@ -621,7 +626,9 @@ class _Header:
         header.extend(memoryview(data)[start:])
         # Most headers end in the potentially very long calls array.
         # Skip lexical work until another plausible nodes key appears.
-        check = max(0, offset - _KEY_BYTES)
+        # A previous nodes marker isn't a new key. Only a split key may
+        # require looking back into an already scanned prefix.
+        check = max(self.seen if self.quoted is None else self.quoted, offset - _KEY_BYTES)
         if self.key != "nodes" and (
             header.find(b'"', check) < 0 or (header.find(b'"nodes"', check) < 0 and header.find(b"\\u00", check) < 0)
         ):
@@ -680,8 +687,8 @@ def _locate_node(raw):
     return _locate_small(raw) if len(raw) < INLINE_MESSAGE_BYTES else _locate_wide(raw)
 
 
-class _NonObjectNode(Exception):
-    pass
+_VALUE_MARKS = re.compile(rb'["\[\],]')
+_NODE_END = re.compile(rb"}[ \t\r]*(?:\]|,[ \t\r]*\{)")
 
 
 class _Record:
@@ -775,6 +782,34 @@ class _Record:
             self.advance(0)
             start = pos
 
+    def legacy_value(self, start: int) -> int:
+        """Summaries accept arbitrary node values. Keep only the current
+        value in memory and leave the stream positioned on the same row.
+        """
+        data = self.data
+        depth = 0
+        quoted = False
+        pos = start
+        while True:
+            for match in _VALUE_MARKS.finditer(data, pos):
+                i = match.start()
+                c = data[i]
+                if c == ord('"'):
+                    if not _escaped(data, i):
+                        quoted = not quoted
+                elif not quoted:
+                    if c == ord("["):
+                        depth += 1
+                    elif depth == 0:
+                        self.decode_node(memoryview(data)[start:i])
+                        return i
+                    elif c == ord("]"):
+                        depth -= 1
+            if self.done:
+                raise msgspec.DecodeError("incomplete node")
+            pos = len(data)
+            self.advance(0)
+
     def nodes(self, start: int) -> tuple[list | _NodeBuffer, int]:
         """Validate each node before passing its borrowed slice to the collector."""
         data = self.data
@@ -785,14 +820,20 @@ class _Record:
         if data[start] == ord("]"):
             return nodes, start + 1
         while True:
-            if data[start] != ord("{"):
-                if self.collect is None:
-                    raise _NonObjectNode
-                raise msgspec.DecodeError("expected node object")
             if start >= _BLOCK and not self.done:
                 self.advance(start)
                 siblings.clear()
                 start = 0
+
+            if data[start] != ord("{"):
+                if self.collect is not None:
+                    raise msgspec.DecodeError("expected node object")
+                siblings.clear()
+                pos = self.legacy_value(start)
+                if data[pos] == ord("]"):
+                    return nodes, pos + 1
+                start = self.nonspace(pos + 1)
+                continue
 
             # Guess the end from common JSON separators. Nested objects can
             # use them too, so the whole slice must decode as a single node.
@@ -802,12 +843,16 @@ class _Record:
                 end = data.find(b'}, {"', start)
                 if end >= 0:
                     separator = b'}, {"'
-            if end < 0 and not self.done and len(data) - start < _BLOCK:
-                # The separator may straddle a read. Try one more block.
-                resume = max(0, len(data) - start - len(separator) + 1)
-                self.advance(start)
-                start = 0
-                end = data.find(separator, resume)
+            if end < 0 and not self.done and len(data) - start < 8 * _BLOCK:
+                # Tool results can span several reads. Avoid extra lookahead
+                # on alternate separators or at the end of a short node array.
+                limit = _BLOCK if self.collect is None or _NODE_END.search(data, start) else 8 * _BLOCK
+                while end < 0 and not self.done and len(data) - start < limit:
+                    # Include a separator that straddles the previous edge.
+                    resume = max(0, len(data) - start - len(separator) + 1)
+                    self.advance(start)
+                    start = 0
+                    end = data.find(separator, resume)
             if end >= 0:
                 try:
                     node = self.decode_node(memoryview(data)[start : end + 1])
@@ -840,7 +885,13 @@ class _Record:
                 start = 1
             cut = data.rfind(b"},{", start)
             if cut < start:
-                break
+                # Avoid one decoder call per primitive for legacy arrays.
+                # Require a nonempty value on each side of the cut.
+                cut = data.rfind(b"],", start, len(data) - 1)
+                if cut < start:
+                    cut = data.rfind(b",", start + 1, len(data) - 1) - 1
+                if cut < start or data[cut] in b" \t\r," or data[cut + 2] in b" \t\r,]":
+                    break
             # A delimiter in a nested value or escaped text cannot stand
             # in for a top-level comma in a complete valid array.
             data[cut + 1] = ord("]")
@@ -893,15 +944,10 @@ def summary_header(stream, first: bytes) -> bytes | bytearray | None:
     unfinished row returns empty bytes so the summary reader retries it.
     """
     reader = _Record(stream, first, _validate_node, None)
-    start = reader.base
     try:
         header, _ = reader.header()
         return header
-    except _NonObjectNode:
-        # Summaries ignore the nodes field and accept arbitrary legacy values.
-        stream.seek(start)
-        return stream.readline()
-    except msgspec.DecodeError:
+    except (msgspec.DecodeError, UnicodeDecodeError):
         while not reader.done:
             reader.advance(len(reader.data))
         return None if reader.data.endswith(b"\n") else b""
@@ -929,8 +975,8 @@ def read_transcript(stream, *, timeline: bool = False, projection: Projection | 
         item = _node(node, timeline, mask)
         if projection is not None:
             if (bits := item.pop("_bits", None)) is not None:
-                sample = Sampling.from_node(node, raw, offset, mask) if projection.annotated else None
                 short = item["token_count"] < 4096
+                sample = Sampling.from_node(node, raw, offset, mask, short=short) if projection.annotated else None
                 ranges = _array_spans(node, raw, offset, short=short) if not short or len(raw) > 256 << 10 else None
                 item["_location"] = offset, len(raw), bits, sample, ranges
             projection.collect(item)

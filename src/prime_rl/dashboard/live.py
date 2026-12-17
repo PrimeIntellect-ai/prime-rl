@@ -464,12 +464,16 @@ class _BodyIndex:
         self.inline = sum(sizes)
         self.total = total
 
-    def _unpack(self, parts, offset, raw):
+    def _unpack(self, parts, offset, raw, *, wire=False):
         """Measure each node before decoding the next in one large append."""
         # Leave half the budget for multi-node rows where missing offsets
         # could force an entire burst to be reread for each visible page.
         if len(parts) == 1 and self.batch_budget > _BURST_INDEX_BYTES // 2:
-            node, located = locate_live_message(parts[0], raw)
+            # Escaped Unicode can shrink to an inline value. Direct decoding
+            # is faster there than streaming and then decoding a second time.
+            if wire and b"\\" in raw and b"\\u" in raw:
+                wire = False
+            node, located = locate_live_message(parts[0], raw, wire=wire)
             parts[0] = node
             if located is not None:
                 start, message = located
@@ -519,13 +523,20 @@ class _BodyIndex:
         first = len(self.locations)
         batch = nodes = change.get("nodes", ())
         if nodes and isinstance(nodes[0], msgspec.Raw):
-            nodes = self._unpack(nodes, offset, raw)
+            nodes = self._unpack(nodes, offset, raw, wire=prior is not None)
         for node in nodes:
             self.locations.append(offset)
             message = node.get("message")
             text = message.get("content") if message else None
             if isinstance(message, DeferredMessage):
-                width = _wide_width(message)
+                # Measuring a long raw field can replace its content with a
+                # short prefix. Keep the original until eviction is certain.
+                width = _wide_width(message.copy())
+                if width <= _BODY_THRESHOLD:
+                    node["message"] = {
+                        key: msgspec.json.decode(value) if isinstance(value, msgspec.Raw) else value
+                        for key, value in message.items()
+                    }
             elif isinstance(text, str) and len(text) > _BODY_THRESHOLD:
                 width = len(text)
             else:
@@ -853,7 +864,7 @@ class LiveViewer:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.opens = threading.Lock()
-        self.initial: tuple[str, bytes] | None = None
+        self.initial: tuple[str, bytes, bool] | None = None
         self.cursors: dict[tuple[str, bool], _ViewCursor] = {}
         self.bodies: dict[str, tuple[_Tail, _BodyIndex]] = {}
 
@@ -861,33 +872,43 @@ class LiveViewer:
         # Coalesce full opens only. Pollers and message pages never wait
         # on this lock. Keep at most 256 KiB per viewer (16 viewers).
         with self.opens:
-            packed = None
+            cached = None
             if self.initial and self.initial[0] == version:
                 with self.lock:
                     cursor = self.cursors.get((version, True))
-                    if cursor and cursor.body_tag == version and version in self.bodies:
-                        packed = self.initial[1]
+                    if (
+                        cursor
+                        and cursor.body_tag == version
+                        and cursor.tail.stamp == _stamp(stat)
+                        and version in self.bodies
+                    ):
+                        cached = self.initial
                 # The file may have rotated while waiting for another tab.
                 try:
                     if _stamp(path.stat()) != _stamp(stat):
-                        packed = None
+                        cached = None
                 except FileNotFoundError:
                     return None
-            if packed is None:
+            if cached is None:
                 self.initial = None
                 view = self.read(path, stat, version, None, paged=True, wire=True)
                 if view is None:
                     return None
                 data = msgspec.json.encode(view)
                 del view
-                if not 64 << 10 <= len(data) <= 16 << 20:
+                if len(data) < 64 << 10:
+                    # A tiny manifest can describe many megabytes of deferred messages.
+                    if stat.st_size >= 64 << 10:
+                        self.initial = version, data, False
+                    return data, False
+                if len(data) > 16 << 20:
                     return data, False
                 packed = pyzstd.compress(data, 1)
                 if len(packed) <= 256 << 10:
-                    self.initial = version, packed
-                if not zstd:
-                    return data, False
-        return (packed, True) if zstd else (pyzstd.decompress(packed), False)
+                    self.initial = version, packed, True
+                return (packed, True) if zstd else (data, False)
+        _, body, compressed = cached
+        return (pyzstd.decompress(body), False) if compressed and not zstd else (body, compressed)
 
     def messages(self, path: Path, tag: str, indices: list[int], *, encoded: bool = False) -> dict | None:
         with self.lock:

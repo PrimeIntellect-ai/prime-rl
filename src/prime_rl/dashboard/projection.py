@@ -21,7 +21,7 @@ import pyzstd
 from prime_rl.dashboard.transcript import INLINE_MESSAGE_BYTES, DeferredMessage, Sampling, read_transcript, string_cut
 
 _INLINE = INLINE_MESSAGE_BYTES
-_MESSAGE_FRAME = 8 << 10
+_MESSAGE_FRAME = 16 << 10
 _HEAD_MESSAGES = 48
 RecordView = Literal["full", "encoded", "info", "wire_info", "bounds", "zstd", "stream", "lanes"]
 
@@ -425,6 +425,7 @@ class FramedRecord(dict):
         self.source = source
         self.packed = packed
         self.frames = []
+        self.decoded_size = 0
 
     def chunks(self) -> Iterator[bytes]:
         # Coalesce small fields across traces before crossing the async
@@ -446,6 +447,7 @@ class FramedRecord(dict):
         # An encoded JSON string always escapes NUL. Only our raw field
         # markers can split this wrapper, even with arbitrary user text.
         pieces = msgspec.json.encode(self).split(b"\0")
+        self.decoded_size = self.source.payload_size + sum(map(len, pieces))
         for prefix, (start, size) in zip(pieces[:-1], self.frames, strict=True):
             # A Zstandard stream can concatenate independent frames. The
             # large fields are already compressed, including their headers.

@@ -45,7 +45,7 @@ from prime_rl.dashboard import configs as config_docs
 from prime_rl.dashboard.branches import BranchPaths
 from prime_rl.dashboard.cache import ROW_PROBE, finish_line, index_cache
 from prime_rl.dashboard.discovery import Catalog, Discovery, directory_map, resolved_directory, run_reference
-from prime_rl.dashboard.episodes import Filter, Source, episode_index, recent_page
+from prime_rl.dashboard.episodes import Filter, IndexChanged, Source, episode_index, recent_page
 from prime_rl.dashboard.episodes import etag as episode_etag
 from prime_rl.dashboard.live import LivePageFull, live_table, live_transcript, live_viewer, view_snapshot
 from prime_rl.dashboard.logs import MAX_LOG_CHUNK, PAGE_BYTES, LogCursor, LogFiles, LogPageFull, log_listing
@@ -85,7 +85,7 @@ try:
     import uvicorn
     from anyio import from_thread
     from fastapi import FastAPI, Header, HTTPException, Query, Request
-    from fastapi.responses import Response, StreamingResponse
+    from fastapi.responses import JSONResponse, Response, StreamingResponse
     from starlette.datastructures import Headers, MutableHeaders
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -550,6 +550,11 @@ def run_meta(run_dir: Path, *, progress: bool = True, compact: bool = False) -> 
 
 
 _INSTANCE = os.urandom(16).hex()
+
+
+@app.exception_handler(IndexChanged)
+async def _index_changed(_request: Request, _error: IndexChanged) -> Response:
+    return JSONResponse({"detail": "episode index changed"}, status_code=409)
 
 
 @app.get("/api/health", include_in_schema=False)
@@ -2829,7 +2834,19 @@ def episode_response(
     view = _manifest_view(request, framed) if compact and paged and not (tokens or rendered) else "encoded"
     with _watch_reader(request, run, line):
         record = get_episode(run, line, tokens, rendered, compact, paged, preview, view=view)
-    return _manifest_response(record)
+    response = _manifest_response(record)
+    # Let the tab revalidate one bounded document. A projection can outlive
+    # its annotations, so hash the finished response on every request.
+    if request is not None and framed and view != "encoded" and not isinstance(response, StreamingResponse):
+        body = response.body
+        size = record.decoded_size if isinstance(record, FramedRecord) else len(body)
+        if size <= 5 << 20 and len(body) <= 1 << 20:
+            tag = f'W/"episode-{hashlib.sha256(body).hexdigest()}"'
+            if request.headers.get("if-none-match") == tag:
+                response = Response(status_code=304)
+            response.headers["ETag"] = tag
+            response.headers["Vary"] = "Accept-Encoding"
+    return response
 
 
 def _manifest_view(request: Request | None, framed: bool) -> RecordView:

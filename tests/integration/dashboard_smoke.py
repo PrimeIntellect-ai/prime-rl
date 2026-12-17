@@ -1144,6 +1144,38 @@ def _check_trace_resume(page) -> None:
     }""")
 
 
+def _check_trace_reopen(page) -> None:
+    """Revalidate the pinned URL and decode a fresh copy even after local mutations."""
+    assert page.evaluate("""async () => {
+        const read = window.fetch, traces = state.traces, previous = traces.manifest;
+        const first = 'W/"episode-1"', second = 'W/"episode-2"';
+        const signal = new AbortController().signal, seen = [];
+        let tag = first;
+        try {
+            traces.manifest = null;
+            window.fetch = (path, options) => {
+                const sent = new Headers(options.headers).get("If-None-Match");
+                seen.push(sent);
+                const headers = {etag: tag};
+                return sent === tag ? new Response(null, {status: 304, headers}) :
+                    new Response(JSON.stringify({tag, traces:[{id:"fresh"}]}), {headers});
+            };
+            const a = await fetchEpisode(1, signal);
+            a.traces[0].id = "local";
+            for (let i = 0; i < 100 && !traces.manifest?.buffer; i++) await new Promise(requestAnimationFrame);
+            const b = await fetchEpisode(1, signal);
+            tag = second;
+            const c = await fetchEpisode(1, signal);
+            const d = await fetchEpisode(2, signal);
+            return b.traces[0].id === "fresh" && b.tag === first && c.tag === second && d.tag === second &&
+                JSON.stringify(seen) === JSON.stringify([null, first, first, null]);
+        } finally {
+            window.fetch = read;
+            traces.manifest = previous;
+        }
+    }""")
+
+
 def _check_semantic_links(page) -> None:
     """Infer chronological links only between calls still unrelated in either direction."""
     result = page.evaluate("""() => {
@@ -1745,7 +1777,8 @@ def _check_long_replay(page) -> None:
                 message:{role:i === 3 ? "tool" : "assistant", content:"recorded line " + i},
             }));
             nodes[0].message.reasoning_content = "hidden thought";
-            nodes[2].message.content = [{type:"text", text:"start"}, null, {type:"text", text:"end"}];
+            const answer = "☃".padEnd(9000, "x ") + "<img>".padEnd(9000, " y");
+            nodes[2].message.content = [{type:"text", text:"start"}, null, {type:"text", text:"end" + answer}];
             const trace = {id:"recording", nodes, calls:[{node:2, usage:null, time:{start:102, end:102.5}}]};
             await openEpisode(1, {record:{id:"sample", traces:[trace]}, highlight:true});
             const skipped = replayEvents(trace, traceBranches(trace), true);
@@ -1765,6 +1798,17 @@ def _check_long_replay(page) -> None:
             if (firstPage.textContent.includes("hidden thought")) return false;
             setReplayThinking(true);
             if (!firstPage.textContent.includes("hidden thought")) return false;
+            // Stream across a whitespace boundary while a completed row is selected.
+            replay.elapsed = 2.25;
+            paintReplay(true);
+            const body = $("#replay-output .replay-model-wait + span"), prefix = body.firstChild;
+            getSelection().selectAllChildren(body.closest(".replay-event").previousElementSibling);
+            replay.elapsed = 2.3125;
+            paintReplay();
+            const text = "start[null]end" + answer;
+            if (!prefix.isConnected || !String(getSelection()).includes("recorded line 1") ||
+                body.querySelector("img") || body.textContent !== text.slice(0, text.length * .625)) return false;
+            getSelection().removeAllRanges();
             replay.elapsed = 1;
             paintReplay(true);
             if (firstPage.querySelectorAll(".replay-event").length !== 2) return false;
@@ -2738,6 +2782,7 @@ def check_dashboard_smoke(output_dir: Path, run_name: str) -> None:
                 )
                 _check_link_rotation(page)
                 _check_trace_resume(page)
+                _check_trace_reopen(page)
                 _check_rollout_steps(page)
                 _check_live_rows(page)
                 page.click("#episode-table tbody tr >> nth=0")

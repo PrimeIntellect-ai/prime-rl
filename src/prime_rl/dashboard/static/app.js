@@ -6,6 +6,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const checkedFetch = async (path, options) => {
   const meta = state.meta;
   const res = await fetch(path.replace(/^\//, ""), options);
+  if (res.status === 304 && options?.headers?.["If-None-Match"] === res.headers.get("etag")) return res;
   if (!res.ok) {
     if (meta?.run_ref) path = path.replace("/" + meta.run_ref + "/", "/" + encodeURIComponent(meta.name) + "/");
     throw Object.assign(new Error(`${path}: ${res.status} ${await res.text()}`), {status: res.status});
@@ -261,9 +262,9 @@ async function readView(path, signal, early = null, load = null) {
 
 // Large documents and log pages may take longer than a deadline overall.
 // Only restart a stalled transfer, keeping its original URL and cursor body.
-function readViewBody(path, signal, format, options) {
+function readViewBody(path, signal, format, options, fetchBody = checkedFetch) {
   return readView(path, signal, null, async (request, initial, pinned) => {
-    const res = initial ? await initial.data : await checkedFetch(pinned, {...options, signal: request.controller.signal});
+    const res = initial ? await initial.data : await fetchBody(pinned, {...options, signal: request.controller.signal});
     if (initial && !res?.ok) return null;
     // Older servers return a JSON document even with plain=true.
     const report = format === "report";
@@ -5683,9 +5684,40 @@ async function modalStep(delta) {
     await reopenFirstEpisode("this step has no rollouts for the current filters");
 }
 
+// Each open mutates the decoded episode. Save only compressed bytes in
+// this tab so subsequent opens start from an independent copy.
+async function rememberManifest(source, entry) {
+  try {
+    const body = source.pipeThrough(new CompressionStream("gzip"));
+    const buffer = await new Response(body).arrayBuffer();
+    if (buffer.byteLength <= 1 << 20) entry.buffer = buffer;
+  } catch {
+    // An interrupted copy leaves the next request unconditional.
+  }
+}
+
 function fetchEpisode(line, signal, highlight) {
   const preview = state.traces.preview || highlight ? "&preview=true" : "";
-  return readViewBody(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}?compact=true&paged=true&framed=true${preview}`, signal, "json");
+  const path = `/api/runs/${encodeURIComponent(state.run)}/episodes/${line}?compact=true&paged=true&framed=true${preview}`;
+  const traces = state.traces;
+  return readViewBody(path, signal, "json", null, async (pinned, options) => {
+    const hit = traces.manifest;
+    if (hit?.buffer && hit.path === pinned) options.headers = {"If-None-Match": hit.tag};
+    const res = await checkedFetch(pinned, options);
+    if (res.status === 304) {
+      const body = new Response(hit.buffer).body.pipeThrough(new DecompressionStream("gzip"));
+      return new Response(body);
+    }
+    const tag = res.headers.get("etag");
+    if (!options.signal.aborted && tag?.startsWith('W/"episode-') && res.body?.tee &&
+        window.CompressionStream && window.DecompressionStream) {
+      traces.manifest = {path: pinned, tag};
+      const [primary, copy] = res.body.tee();
+      rememberManifest(copy, traces.manifest);
+      return new Response(primary);
+    }
+    return res;
+  });
 }
 
 async function finishEpisodeInfo(ep, line, signal) {

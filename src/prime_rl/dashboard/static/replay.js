@@ -54,7 +54,26 @@ function replayEvents(trace, branches, skipInference = false) {
   return { events, duration: skipInference ? virtualClock : cursor, hasTiming };
 }
 
-function replayNodeHtml(event, elapsed, pendingTools, blocks) {
+// Keep laid-out text while revealing a response. The HTML renderer
+// separates mixed-script runs with comments. Rebuild at run and section
+// boundaries so Find, selection and the page layout budget stay intact.
+function extendReplayText(slot, text) {
+  const last = slot.lastChild;
+  if (last?.nodeType !== Node.TEXT_NODE || text.length >= ENTRY_TEXT_LIMIT) return false;
+  slot.runCount ??= (slot.childNodes.length + 1) / 2;
+  if (slot.runCount !== (textRuns(text)?.length || 1)) return false;
+  const plain = text.replace(/\r\n?/g, "\n").replaceAll("\0", "");
+  const previous = slot.textContent;
+  if (!plain.startsWith(previous)) return false;
+  if (plain.length === previous.length) return true;
+  const more = plain.slice(previous.length);
+  // Bound repeated shaping of the tail without splitting a word or grapheme.
+  if (last.length >= 512 && /[ \t\n]$/.test(previous) && more.charCodeAt(0) < 128) slot.append(more);
+  else last.appendData(more);
+  return true;
+}
+
+function replayNodeHtml(event, elapsed, pendingTools, blocks, row) {
   const message = event.node.message || {};
   const role = message.role || "unknown";
   const complete = elapsed >= event.end;
@@ -67,24 +86,33 @@ function replayNodeHtml(event, elapsed, pendingTools, blocks) {
   const stamp = event.timed ? `+${replayClock(event.at)}` : "untimed";
   const style = role === "system" ? "system" : role === "user" ? "user" : role === "tool" ? "output" : "assistant";
   const prefix = role === "system" ? "# system\n" : role === "user" ? "❯ " : "";
-  // A growing response is rebuilt on each replay frame. Keep the two
+  // A growing response can require frequent layout. Keep the two
   // measured tail sections small while following mixed scripts. Removing
   // this marker restores the normal sections on pause or completion.
   const revealing = !complete && replay?.playing && replay.followOutput && visible.length >= REPLAY_TEXT_LIMIT &&
     /[^\x00-\xff]/.test(visible);
-  const output = entryText(prefix + visible, blocks, [], revealing ? REPLAY_TEXT_LIMIT : ENTRY_TEXT_LIMIT);
-  let body = `<span class="replay-${style}"${revealing ? " data-revealing" : ""}>${output}</span>`;
+  const text = prefix + visible;
+  let body = "";
   if (event.linked && !complete) {
+    const elapsedLabel = `${fmtDuration(elapsed - event.at)} / ${fmtDuration(duration)}`;
+    const width = `width:${(progress * 100).toFixed(2)}%`;
+    const status = row?.querySelector(".replay-model-wait");
+    if (status && !revealing && extendReplayText(status.nextElementSibling, text)) {
+      status.querySelector("span + span").textContent = elapsedLabel;
+      status.querySelector("b").setAttribute("style", width);
+      return null;
+    }
     const usage = normalizedCallUsage(event.linked.usage);
     const details = [event.linked.model, usage.output == null ? null : `${fmtCompact(usage.output)} output tok`]
       .filter(Boolean)
       .join(" · ");
     body =
       `<div class="replay-model-wait"><span>model responding${details ? ` · ${esc(details)}` : ""}</span>` +
-      `<span>${fmtDuration(elapsed - event.at)} / ${fmtDuration(duration)}</span>` +
-      `<i><b style="width:${(progress * 100).toFixed(2)}%"></b></i></div>` +
-      body;
+      `<span>${elapsedLabel}</span>` +
+      `<i><b style="${width}"></b></i></div>`;
   }
+  const output = entryText(text, blocks, [], revealing ? REPLAY_TEXT_LIMIT : ENTRY_TEXT_LIMIT);
+  body += `<span class="replay-${style}"${revealing ? " data-revealing" : ""}>${output}</span>`;
   if (complete) {
     for (const call of callList(message.tool_calls)) {
       const id = call?.id ?? call?.tool_call_id;
@@ -114,7 +142,7 @@ function settleReplayTools(tools, message) {
 
 // Completed events are monotone in time. Keep tool *locations* across
 // pages, so a seek needs just the visible bodies and any running commands.
-function paintPagedReplay(output) {
+function paintPagedReplay(output, growing) {
   const { events, elapsed } = replay;
   let cursor = replay.pages;
   if (!cursor || cursor.events !== events) {
@@ -153,6 +181,23 @@ function paintPagedReplay(output) {
     const message = messagePages.bodies.get(indices[i]);
     return { ...event, node: { ...event.node, message } };
   };
+  // Only the last response changes while streaming. Preserve earlier
+  // entries and running commands, including any selection in them.
+  if (growing) {
+    const page = messagePages.pages.at(-1);
+    const cached = messagePages.mounted.get(page);
+    const row = cached && page.children[cursor.count - Number(page.dataset.start)];
+    // Segmented text shares the layout budget of the whole page.
+    if (row?.matches(".replay-event") && !cached.blocks.length) {
+      const blocks = [];
+      const html = replayNodeHtml(body(cursor.count), elapsed, null, blocks, row);
+      if (!blocks.length) {
+        if (html !== null) row.outerHTML = html;
+        cached.html = null;
+        return;
+      }
+    }
+  }
   const entry = (i, blocks) => {
     let html = replayNodeHtml(body(i), cursor.elapsed, null, blocks);
     if (i === size - 1 && cursor.tools.size)
@@ -171,21 +216,25 @@ function paintReplay(force = false) {
   const frame = Math.floor(replay.elapsed * 20);
   if (!force && frame === replay.lastFrame) return;
   replay.lastFrame = frame;
-  // Between events the clock keeps ticking. Leave the reader's scroll
-  // alone, but keep retrying any pages that still need message bodies.
   const cursor = replay.pages;
-  if (!force && !replay.followOutput && cursor?.count && replay.events[cursor.count]?.at > replay.elapsed &&
-      messagePages && ![...messagePages.mounted.values()].includes(null)) {
+  const event = cursor && replay.events[cursor.count];
+  // A failed append can leave the previous rows visible while a body
+  // is missing. Keep those pages on the normal loading and retry path.
+  const reuse = !force && event && cursor.elapsed <= replay.elapsed && messagePages &&
+    (!messagePages.tag || !wantedBodies(messagePages).length);
+  if (reuse && !replay.followOutput && event.at > replay.elapsed) {
     cursor.elapsed = replay.elapsed;
     return paintReplayControls();
   }
   const previousScrollTop = replay.followOutput ? 0 : output.scrollTop;
-  if (currentEpisode?.bodyTag || replay.events.length > 256) paintPagedReplay(output);
-  else paintShortReplay(output);
+  if (currentEpisode?.bodyTag || replay.events.length > 256) {
+    const growing = reuse && event.at <= cursor.elapsed && replay.elapsed < event.end;
+    paintPagedReplay(output, growing);
+  } else paintShortReplay(output, force);
   paintReplayControls(output, previousScrollTop);
 }
 
-function paintShortReplay(output) {
+function paintShortReplay(output, force) {
   // Events are sequential. During forward playback only the unfinished
   // response and the pending tool indicators can change.
   let cursor = replay.cursor;
@@ -197,16 +246,21 @@ function paintShortReplay(output) {
   // Waiting for a tool can take many frames. The clock updates outside
   // this function. Keep its command, spinner and user selection in place.
   if (cursor.count && replay.events[cursor.count]?.at > cursor.at) return;
-  while (output.childElementCount > cursor.count) output.lastElementChild.remove();
+  const start = cursor.count;
   let html = "";
   const blocks = [];
-  for (let i = cursor.count; i < replay.events.length; i++) {
+  for (let i = start; i < replay.events.length; i++) {
     const event = replay.events[i];
     if (event.at > replay.elapsed) break;
-    html += replayNodeHtml(event, replay.elapsed, cursor.tools, blocks);
+    const row = i === start && !force && !cursor.segmented ? output.children[i] : null;
+    const body = replayNodeHtml(event, replay.elapsed, cursor.tools, blocks, row);
+    if (body === null) return;
+    html += body;
     if (event.end <= replay.elapsed) cursor.count++;
   }
   if (cursor.tools.size) html += replayIndicators([...cursor.tools.values()], blocks);
+  while (output.childElementCount > start) output.lastElementChild.remove();
+  cursor.segmented = blocks.length > 0;
   if (html) {
     output.insertAdjacentHTML("beforeend", html);
     fillEntryText(output, blocks, replay.followOutput);

@@ -525,6 +525,70 @@ def test_invalid_metric_blob_recovers_on_next_catalog(tmp_path, damage):
     assert index.read(next_catalog["generation"], 0, next_catalog["offset"], [0])[0]
 
 
+def test_indexes_bound_partial_appends_and_resume_large_rows(tmp_path, monkeypatch):
+    path = tmp_path / "stream.index.jsonl"
+    first = b'{"line":1,"id":"one"}\n'
+    second = b'{"line":2,"chunk":1,"id":"two","trace_id":"t","info":"' + b"x" * cache.ROW_PROBE + b'"}\n'
+    (tmp_path / "00000.jsonl").write_bytes(b'{"id":"one"}\n')
+    (tmp_path / "00001.jsonl").write_bytes(b'{"id":"two"}\n')
+    path.write_bytes(first)
+    before = episodes.Source.capture(path, tmp_path)
+    with path.open("ab") as f:
+        f.write(second[:-1])
+    index = episodes.EpisodeIndex(tmp_path / "episodes")
+    summaries = series.SummaryIndex(tmp_path / "summaries")
+
+    def observe(f, position):
+        assert f.tell() <= before.size
+        return cache.prefix_hash(f, position)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(episodes, "prefix_hash", observe)
+        with index.open((before,)), summaries.open(before) as rows:
+            assert index.state.count == rows.state.count == 1
+    partial = episodes.Source.capture(path, tmp_path)
+    with index.open((partial,)), summaries.open(partial) as rows:
+        assert index.state.cursors[0].position == rows.state.cursor.position == len(first)
+    with path.open("ab") as f:
+        f.write(b"\n")
+    complete = episodes.Source.capture(path, tmp_path)
+    with index.open((complete,)), summaries.open(complete) as rows:
+        assert index.state.count == rows.state.count == 2
+        assert index._records([1])[0]["id"] == "two"
+        assert index._annotation_rows("t", (complete,), [0, len(first)])[0][1]["id"] == "two"
+
+
+@pytest.mark.parametrize("route", ["episodes", "episodes/series", "episodes/1?compact=true"])
+def test_replaced_index_never_supplies_rows_at_old_offsets(tmp_path, monkeypatch, route):
+    from fastapi.testclient import TestClient
+
+    from prime_rl.dashboard import server
+
+    monkeypatch.setattr(server, "STATE_DIR", tmp_path / "cache")
+    monkeypatch.setitem(server._run_registry, "changing", tmp_path)
+    stream = server.get_trace_stream(tmp_path)
+    producer = server.get_annotations_dir(tmp_path) / "trainer"
+    stream.mkdir(parents=True)
+    producer.mkdir(parents=True)
+    episode_path = server.get_index_path(stream)
+    update_path = server.get_index_path(producer)
+    episode_path.write_bytes(b'{"line":1,"id":"one","trace_ids":["t"]}\n')
+    (stream / "00000.jsonl").write_bytes(b'{"id":"one","traces":[{"id":"t","nodes":[]}]}\n')
+    update_path.write_bytes(b'{"trace_id":"t","info":{"step":1}}\n')
+    with server.browse_index(tmp_path, stream) as table:
+        sources = table.sources
+    # The producer rotates between snapshot capture and opening a selected row.
+    target = update_path if route.startswith("episodes/1") else episode_path
+    replacement = tmp_path / "next"
+    replacement.write_bytes(target.read_bytes().replace(b"one", b"two").replace(b'"step":1', b'"step":2'))
+    replacement.replace(target)
+    with TestClient(server.app) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "stream_sources", lambda *args: sources)
+            assert client.get(f"/api/runs/changing/{route}").status_code == 409
+        assert client.get(f"/api/runs/changing/{route}").status_code == 200
+
+
 def test_damaged_bare_record_rebuilds_only_the_summary_index(tmp_path):
     path = tmp_path / "traces.jsonl"
     path.write_bytes(b'{"id":"one"}\n')

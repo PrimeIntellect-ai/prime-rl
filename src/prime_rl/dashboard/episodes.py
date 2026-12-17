@@ -20,7 +20,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from itertools import groupby, islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 
 import msgspec
 import numpy as np
@@ -28,10 +28,12 @@ import pyzstd
 
 from prime_rl.dashboard.cache import (
     PREFIX_BYTES,
+    ROW_PROBE,
     InvalidCache,
     cache_path,
     cache_transaction,
     decode_blob,
+    finish_line,
     index_cache,
     prefix_hash,
 )
@@ -41,6 +43,10 @@ if TYPE_CHECKING:
 
 
 SORT_KEYS = {"duration", "reward", "output_tokens", "turns", "group"}
+
+
+class IndexChanged(OSError):
+    """An offset from the captured index cannot be used on this file."""
 
 
 class Source(NamedTuple):
@@ -56,6 +62,15 @@ class Source(NamedTuple):
     def capture(cls, path: Path, stream: Path | None = None) -> Source:
         st = path.stat()
         return cls(path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, stream)
+
+    def verify(self, f: BinaryIO) -> None:
+        st = os.fstat(f.fileno())
+        if (
+            (st.st_dev, st.st_ino) != (self.device, self.inode)
+            or st.st_size < self.size
+            or (st.st_size == self.size and (st.st_mtime_ns, st.st_ctime_ns) != (self.mtime, self.ctime))
+        ):
+            raise IndexChanged("index replaced during read")
 
 
 def etag(sources: tuple[Source, ...]) -> str:
@@ -134,6 +149,14 @@ _decode_row = msgspec.json.Decoder(_Row).decode
 _decode_update = msgspec.json.Decoder(_Update).decode
 
 
+def read_index_line(f: BinaryIO, remaining: int) -> bytes:
+    """Read one complete record within the captured file size."""
+    if remaining <= 0:
+        return b""
+    raw = f.readline(ROW_PROBE if remaining > ROW_PROBE else remaining)
+    return raw if raw and raw[-1] == 10 else finish_line(f, raw, remaining)
+
+
 @dataclass(slots=True)
 class _Cursor:
     source: Source
@@ -166,9 +189,7 @@ class _Cursor:
     @contextmanager
     def reading(self, source: Source):
         with source.path.open("rb", buffering=256 << 10) as f:
-            stat = os.fstat(f.fileno())
-            if (stat.st_dev, stat.st_ino) != (source.device, source.inode) or stat.st_size < source.size:
-                raise OSError("index replaced during read")
+            source.verify(f)
             initial = self.position
             f.seek(initial)
             self.source = source
@@ -179,16 +200,23 @@ class _Cursor:
     def read(self, source: Source, decode) -> Iterator[tuple[int, Any]]:
         with self.reading(source) as f:
             position, last = self.position, None
-            for raw in f:
-                end = position + len(raw)
-                if end > source.size or raw[-1] != 10:
-                    break
+            remaining = source.size - position
+            while remaining > 0:
+                raw = f.readline(ROW_PROBE if remaining > ROW_PROBE else remaining)
+                if not raw or raw[-1] != 10:
+                    raw = finish_line(f, raw, remaining)
+                    if not raw:
+                        break
                 try:
                     item = decode(raw)
                 except (msgspec.DecodeError, UnicodeDecodeError, RecursionError):
                     break
                 yield position, item
-                position, last = end, raw
+                size = len(raw)
+                position += size
+                remaining -= size
+                last = raw if size <= ROW_PROBE else raw[-64:]
+                del raw
             self.position = position
             if last:
                 self.checkpoint = last[-64:]
@@ -967,9 +995,12 @@ class EpisodeIndex:
         result = []
         for source, group in groupby(positions, key=lambda item: item[0]):
             with source.path.open("rb") as f:
+                source.verify(f)
                 for _, pos in group:
                     f.seek(pos)
-                    raw = f.readline()
+                    raw = read_index_line(f, source.size - pos)
+                    if not raw:
+                        continue
                     if not seeks:
                         try:
                             row = msgspec.json.decode(raw)
@@ -994,6 +1025,8 @@ class EpisodeIndex:
         source = self.sources[0] if self.sources else self.state.cursors[0].source
         page = -1
         with source.path.open("rb") if self.bare is None else nullcontext() as f:
+            if f:
+                source.verify(f)
             for dest, ordinal in selected:
                 p, local = divmod(int(ordinal), _BATCH)
                 if page != p:
@@ -1003,8 +1036,9 @@ class EpisodeIndex:
                     if include_steps:
                         steps = self._values("step", p)
                 if f:
-                    f.seek(int(offsets[local]))
-                    record = decode(f.readline())
+                    pos = int(offsets[local])
+                    f.seek(pos)
+                    record = decode(read_index_line(f, source.size - pos))
                 else:
                     record = self.bare.at(int(ordinal))[1]
                 if include_steps:

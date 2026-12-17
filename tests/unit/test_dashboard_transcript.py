@@ -219,13 +219,35 @@ def test_framed_manifests_keep_fresh_annotations_and_external_client_compatibili
         assert check("gzip, zstd;q=0.5", "gzip") == expected
         assert check("identity, zstd;q=0.5", None) == expected
 
+        url = "/api/runs/framed/episodes/1?compact=true&paged=true&framed=true"
+        headers = {"Accept-Encoding": "zstd"}
+        with client.stream("GET", url, headers=headers) as response:
+            tag = response.headers["etag"]
+            assert response.headers["cache-control"] == "no-store"
+        headers["If-None-Match"] = tag
+        same = client.get(url, headers=headers)
+        assert same.status_code == 304 and not same.content
+        assert same.headers["etag"] == tag and same.headers["cache-control"] == "no-store"
+        assert same.headers["vary"] == "Accept-Encoding"
+
         updates = get_annotations_dir(tmp_path) / "orchestrator"
         updates.mkdir(parents=True)
         update = make_update("t", info={"ship": {"step": 6}})
         (updates / "00000.jsonl").write_bytes(msgspec.json.encode(update) + b"\n")
         get_index_path(updates).write_bytes(msgspec.json.encode(update_index_row(update, 0, 0)) + b"\n")
         assert expected != reference() == check("zstd", "zstd")
+        with client.stream("GET", url, headers=headers) as changed:
+            assert changed.status_code == 200 and changed.headers["etag"] != tag
+            assert pyzstd.decompress(b"".join(changed.iter_raw())) == reference()
         assert len(projection._cache) == 1
+
+        # Highly compressible calls can produce a tiny response which
+        # expands beyond the tab's decoded document budget.
+        call["info"] = "t" * (48 << 10)
+        (stream / "00000.jsonl").write_bytes(msgspec.json.encode(ep) + b"\n")
+        with client.stream("GET", url, headers=headers) as oversized:
+            assert oversized.status_code == 200 and "etag" not in oversized.headers
+            assert pyzstd.decompress(b"".join(oversized.iter_raw())) == reference()
 
 
 def test_streamed_manifest_recovers_from_partial_reads_and_releases_on_close(monkeypatch):
@@ -451,6 +473,47 @@ def test_long_sampling_tables_preserve_random_access_and_trainer_pages(monkeypat
     rows[63] = transcript.Sampling(1 << 80, 0, 0, None, 0, None)
     rows[64] = transcript.Sampling(None, 2097153, 1, b"\x80" + b"\0" * (256 << 10), 0, None)
     assert list(_SamplingTable(rows)) == rows
+
+
+def test_empty_logprobs_preserve_sparse_token_pages(monkeypatch):
+    from prime_rl.dashboard.signals import PAGE_TOKENS, LocatedSignals
+
+    # Exercise ordinary short rows, short rows in large messages, and the
+    # independent array reader on both sides of the long-page cutoff.
+    nodes = []
+    for count in (0, 2, 4095, 4096, 4097):
+        for logprobs in (None, []):
+            for wide in (False, True):
+                nodes.append(
+                    {
+                        "message": {"role": "tool", "content": "x" * (260 << 10) if wide else "ok"},
+                        "token_ids": [3] * count,
+                        "mask": [False] * count,
+                        "is_content": [False] * count,
+                        "logprobs": logprobs,
+                    }
+                )
+    raw = msgspec.json.encode({"traces": [{"id": "t", "nodes": nodes}]})
+    projection = Projection(io.BytesIO(raw), ("empty",), annotated=True)
+    loc = projection.locations[0]
+    index = LocatedSignals(projection.locations, lambda: io.BytesIO(raw), None)
+    monkeypatch.setattr(index, "_logits", lambda *_: pytest.fail("empty logits must never be decoded"))
+    index.annotate(0, [], 0.1)
+    reference = SignalIndex(raw, lambda _: [], 0.1)
+    assert index.complete(0) == reference.complete(0)
+    parts = []
+    for i, node in enumerate(nodes):
+        count = len(node["token_ids"])
+        sample = loc.sampling[i]
+        assert sample.probabilities == 0
+        if count < 4096 or node["logprobs"] is None:
+            assert sample.position is None
+        else:
+            offset, length = sample.position
+            assert raw[offset : offset + length] == b"[]"
+        parts.extend((i, start // PAGE_TOKENS) for start in range(0, max(1, count), PAGE_TOKENS))
+    for signal in ("mismatch_kl", "stable_mask"):
+        assert list(index.pages(0, parts, signal)) == list(reference.pages(0, parts, signal))
 
 
 def test_short_coverage_keeps_full_mask_and_token_prefix_distinct():

@@ -1618,6 +1618,9 @@ details.meta-fold > pre { margin: 0; border: none; border-top: 1px solid var(--h
 .tool-result[open] > summary .entry-chev { transform: rotate(90deg); }
 .tool-result > .entry-body { padding: 7px 0 0; }
 
+/* Keep the static sidebars out of animated replay repaints. */
+#trace-modal:has(#replay-output) :is(#tm-list, #tm-right) { isolation: isolate; }
+
 /* terminal replay follows the trace's wall clock; message text is revealed
    across its recorded model-call span because providers do not persist per-token timestamps */
 .replay-shell {

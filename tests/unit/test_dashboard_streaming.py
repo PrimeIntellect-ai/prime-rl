@@ -1237,6 +1237,57 @@ def test_bare_summary_mixes_legacy_blocks_with_short_random_access_groups(tmp_pa
         assert json.loads(table.response(None, 5, "", False, None))["series"]["metrics/μ"] == list(range(5, 13))
 
 
+def test_summary_legacy_nodes_and_torn_rows_do_not_reread(monkeypatch):
+    import io
+
+    from prime_rl.dashboard import series, transcript
+
+    class ForwardOnly(io.BytesIO):
+        def seek(self, *args):
+            raise AssertionError("summary rewound a row")
+
+        def readline(self, size=-1):
+            assert size > 0
+            return super().readline(size)
+
+    monkeypatch.setattr(series, "_SUMMARY_LIMIT", 128)
+    monkeypatch.setattr(transcript, "_BLOCK", 64)
+    prefix = b'{"id":"mixed","traces":[{"nodes":[' + b'{"message":{}},' * 1024
+    tail = b'null,["],",{"value":"\\""}],true,{},-1.5,"' + b"x" * 512 + b'"]}]}\n'
+    row = prefix + tail
+    stream = ForwardOnly(row + b'{"next":true}\n')
+    header, end = series._record(stream, 0)
+    assert end == stream.tell() == len(row)
+    assert len(header) < 128 and series._summary(1, header) == series._summary(1, row)
+    for suffix in (b"]}]}", b",null]}]}", b'"torn'):
+        invalid = prefix + suffix
+        assert series._record(ForwardOnly(invalid), 0) == (b"", len(invalid))
+        assert series._record(ForwardOnly(invalid + b"\n{}\n"), 0) == (None, len(invalid) + 1)
+
+
+def test_summary_retries_torn_utf8_and_skips_damaged_rows(tmp_path, monkeypatch):
+    from prime_rl.dashboard import series, transcript
+    from prime_rl.dashboard.episodes import Source
+
+    monkeypatch.setattr(series, "_SUMMARY_LIMIT", 128)
+    monkeypatch.setattr(transcript, "_BLOCK", 64)
+    prefix = b'{"traces":[{"nodes":[{"s":"' + b"x" * 256 + b'"}],"info":{"judge":"'
+    # A writer can still replace the unfinished row before committing it.
+    path = tmp_path / "episodes.jsonl"
+    index = series.summary_index(path, tmp_path / "summary")
+    path.write_bytes(prefix + b'\xf0\x9f"}')
+    with index.open(Source.capture(path)) as table:
+        assert table.state.count == table.state.cursor.position == 0
+    with path.open("ab") as stream:
+        stream.write(b"}]}\n")
+        stream.write(b'{"id":"\\n\xff","traces":[{"nodes":[{"s":"' + b"x" * 256 + b'"}]}]}\n')
+        stream.write(b'{"id":"next"}\n')
+    with index.open(Source.capture(path)) as table:
+        assert table.state.count == 3
+        assert table.at(0)[1]["error"] == table.at(1)[1]["error"] == "unparseable"
+        assert table.at(2)[1]["id"] == "next"
+
+
 def test_large_summary_rows_keep_offsets_across_partial_writes_and_sealing(tmp_path, monkeypatch):
     import msgspec
 
@@ -2102,6 +2153,23 @@ def test_live_viewer_shares_initial_response_until_append_or_eviction(tmp_path, 
     assert json.loads(fetch())["traces"][0]["nodes"][0]["message"]["content"] == "b" * 320
 
 
+def test_live_viewer_reuses_small_manifest_for_a_wide_message(tmp_path, monkeypatch):
+    import pytest
+
+    from prime_rl.dashboard.live import LiveViewer
+
+    path = tmp_path / "t.jsonl"
+    message = {"role": "assistant", "content": "a" * (3 << 20)}
+    path.write_bytes(_line({"trace": "t", "open": {"id": "t"}, "nodes": [{"message": message}]}))
+    viewer = LiveViewer()
+    first = viewer.open_page(path, path.stat(), "v", zstd=False)
+    assert not first[1] and len(first[0]) < 64 << 10
+    with monkeypatch.context() as patch:
+        patch.setattr(viewer, "read", lambda *args, **kwargs: pytest.fail("read the entire transcript again"))
+        assert viewer.open_page(path, path.stat(), "v", zstd=True) == first
+    assert viewer.messages(path, "v", [0]) == {0: message}
+
+
 def test_live_viewer_does_not_retain_large_unique_payload(tmp_path):
     import random
 
@@ -2317,6 +2385,33 @@ def test_live_single_message_reads_skip_token_vectors_and_validate_the_key(tmp_p
         file.seek(0, 2)
         file.write(b"\n")
     assert viewer.message_page(path, "a", [1]) is None
+
+
+def test_live_wide_content_borrows_text_without_losing_inline_fields(tmp_path, monkeypatch):
+    import msgspec
+    import pytest
+
+    from prime_rl.dashboard import live, transcript
+
+    monkeypatch.setattr(live, "_BODY_THRESHOLD", 4096)
+    monkeypatch.setattr(transcript, "INLINE_MESSAGE_BYTES", 4096)
+    monkeypatch.setattr(transcript, "_WIRE_FIELD", 256)
+    path = tmp_path / "t.jsonl"
+    long = {"role": "assistant", "content": "x" * 7000 + "🎈"}
+    inline = {"role": "assistant", "content": "a" * 800, "note": "b" * 150}
+    media = {"content": [{"type": "image_url", "image_url": "c" * 5000}], "reasoning": "q" * 350}
+    for message in (long, inline, media):
+        raw = msgspec.json.encode({"trace": "t", "open": {"id": "t"}, "nodes": [{"message": message}]})
+        if message is inline:
+            raw = raw.replace(b"a" * 800, b"\\u0061" * 800)
+        path.write_bytes(raw + b"\n")
+        viewer = live.LiveViewer()
+        expected = live.LiveViewer().read(path, path.stat(), "v", None, paged=True)
+        with monkeypatch.context() as patch:
+            if message is long:
+                patch.setattr(transcript, "_decode_node", lambda _: pytest.fail("copied text"))
+            first, packed = viewer.open_page(path, path.stat(), "v", zstd=False)
+        assert not packed and first == msgspec.json.encode(expected)
 
 
 def test_live_wide_message_previews_and_canonical_bytes(tmp_path, monkeypatch):

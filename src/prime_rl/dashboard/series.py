@@ -28,7 +28,7 @@ from prime_rl.dashboard.cache import (
     decode_blob,
     index_cache,
 )
-from prime_rl.dashboard.episodes import Source, _Cursor
+from prime_rl.dashboard.episodes import Source, _Cursor, read_index_line
 from prime_rl.dashboard.transcript import summary_header
 from prime_rl.monitors.file.traces.chunks import open_chunk
 from prime_rl.monitors.file.traces.index import summarize_episode
@@ -290,13 +290,14 @@ class Summaries:
                             continue
                         line = state.count + 1
                     else:
-                        raw = f.readline()
-                        end = cursor.position + len(raw)
-                        if end > source.size or not raw.endswith(b"\n"):
+                        raw = read_index_line(f, source.size - cursor.position)
+                        if not raw:
                             break
+                        end = cursor.position + len(raw)
                         try:
                             loc = _location(raw)
-                        except msgspec.DecodeError:
+                            del raw
+                        except (msgspec.DecodeError, UnicodeDecodeError):
                             break
                         if loc.chunk != chunk:
                             if body is not None:
@@ -311,7 +312,7 @@ class Summaries:
                     if record is not None:
                         try:
                             row = _summary(line, record)
-                        except msgspec.DecodeError:
+                        except (msgspec.DecodeError, UnicodeDecodeError):
                             if not record.endswith(b"\n"):
                                 # The live file may have been read during a write.
                                 if source.stream is not None:
