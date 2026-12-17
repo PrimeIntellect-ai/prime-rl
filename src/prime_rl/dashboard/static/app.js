@@ -485,17 +485,16 @@ async function readColumns({run, store}, active) {
     if (axis & 1) store.timeKeys.add(key);
     if (axis & 2) store.windowKeys.add(key);
   }
-  const touched = [];
   for (const [slot, [cursor, values]] of Object.entries(data.pages)) {
     const p = store.columns[slot];
     for (let i = 0; i < values.length; i += 2) p.set(values[i], values[i+1]);
     p.cursor = cursor;
-    if (values.length) touched.push(p.key);
   }
   const more = data.offset < data.size && data.offset > store.offset || !reset && points.some(p => p.cursor < data.offset);
-  store.offset = data.offset;
-  store.maxStep = data.step;
-  return {reset, changed: data.columns.length, more, touched};
+  const rebuild = reset || store.byKey.size > store.renderedKeys * 1.25;
+  Object.assign(store, {offset: data.offset, maxStep: data.step});
+  const touched = Object.keys(data.pages).filter(id => data.pages[id][1].length).map(id => store.columns[id].key);
+  return {rebuild, changed: data.columns.length, more, touched};
 }
 
 async function fetchMetrics() {
@@ -527,7 +526,7 @@ async function fetchMetricRows(m) {
     renderOverview();
     m.dirty ||= pages.some(p => p.changed);
     m.refresh ||= pages.some(p => p.more);
-    if (pages.some(p => p.reset) || m.renderedKeys < 0 || (m.dirty && !m.refresh)) renderMetricsBody();
+    if (pages.some(p => p.rebuild) || m.renderedKeys < 0 || (m.dirty && !m.refresh)) renderMetricsBody();
     else {
       updateCharts(new Set(pages.flatMap(p => p.touched)));
       updateTrainHead();
@@ -1960,7 +1959,7 @@ function observePanel(card, series, lazy) {
     card.append(empty);
     return;
   }
-  if (lazy || state.metrics.charts.length > 5) {
+  if (lazy || state.metrics.charts.filter(c => c.u).length >= 5) {
     card.style.minHeight = `${chartHeight() + 40}px`;
     card.__entry = entry;
     lazyObserver.observe(card);
@@ -2083,9 +2082,8 @@ function renderMetricsBody() {
         const c = en.target.__entry;
         if (en.isIntersecting) mountChart(c);
         else if (c.u) {
-          const plot = c.u.root.parentElement;
+          c.u.root.parentElement.remove();
           c.u.destroy();
-          plot.remove();
           c.u = null;
         }
       }
@@ -2583,19 +2581,25 @@ function ansiToHtml(raw) {
   return out;
 }
 
+const logDecoder = new TextDecoder("utf-8", {ignoreBOM: true});
+function logText({bytes, start, end}) {
+  return logDecoder.decode(bytes.subarray(start, end)).replace(TEE_RE, "");
+}
+
 function parseLines(text, file) {
+  const bytes = new TextEncoder().encode(text + "\n");
   const entries = [];
-  for (const rawLine of text.split("\n")) {
-    if (rawLine === "") continue;
-    const raw = rawLine.replace(TEE_RE, "");
-    const plain = raw.replace(ANSI_RE, "");
+  for (let start = 0, end; start < bytes.length; start = end + 1) {
+    end = bytes.indexOf(10, start);
+    if (end === start) continue;
+    const plain = logText({bytes, start, end}).replace(ANSI_RE, "");
     const timeMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?(\d\d):(\d\d):(\d\d)\b/);
     const levelMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?\d\d:\d\d:\d\d\s+(DEBUG|INFO|SUCCESS|WARNING|ERROR|CRITICAL)\b/);
     entries.push({
       rawTime: timeMatch ? +timeMatch[1] * 3600 + +timeMatch[2] * 60 + +timeMatch[3] : null,
       ownLevel: levelMatch ? levelMatch[1] : null,
       router: plain.includes("vllm_router_rs"),
-      raw,
+      bytes, start, end,
       component: file.component,
       gseq: state.logs.gseq++,
       t: 0,
@@ -2771,7 +2775,7 @@ function paneLines(pane, minRank, filter) {
       if (engineOnly && line.router) continue;
       if (routerOnly && !line.router) continue;
       if (minRank && (LEVEL_RANK[line.level] ?? minRank) < minRank) continue;
-      if (filter && !filter.test(line.raw.replace(ANSI_RE, ""))) continue;
+      if (filter && !filter.test(logText(line).replace(ANSI_RE, ""))) continue;
       lines.push(line);
     }
   }
@@ -2803,16 +2807,27 @@ function renderLogPane(el) {
   const badge = el.dataset.comp === "__merged__"; // merge view: minimal component prefix
   // always follow: stick to the bottom unless the user scrolled up to read
   const pinned = !stream.childElementCount || stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 40;
-  const rows = shown
+  const old = stream.shown ?? [];
+  stream.shown = shown;
+  const drop = old.indexOf(shown[0]);
+  const overlap = drop < 0 || drop > 512 ? [] : old.slice(drop);
+  const keep = overlap.every((line, i) => shown[i] === line) ? overlap.length : 0;
+  const rows = shown.slice(keep)
     .map(
       (line) =>
         `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
-        `<span class="ltext">${ansiToHtml(line.raw)}</span></div>`
+        `<span class="ltext">${ansiToHtml(logText(line))}</span></div>`
     );
-  const groups = [];
-  for (let i = 0; i < rows.length; i += 48)
-    groups.push(`<div class="log-block">${rows.slice(i, i + 48).join("")}</div>`);
-  stream.innerHTML = groups.join("");
+  const blocks = Object.groupBy(rows, (_, i) => Math.floor(i / 48));
+  if (!keep) stream.replaceChildren();
+  else for (let i = 0; i < drop; i++) {
+    const block = stream.firstElementChild;
+    block.firstElementChild.remove();
+    if (!block.childElementCount) block.remove();
+  }
+  if (keep && stream.lastElementChild.childElementCount + rows.length <= 48)
+    stream.lastElementChild.insertAdjacentHTML("beforeend", rows.join(""));
+  else stream.insertAdjacentHTML("beforeend", Object.values(blocks).map(lines => `<div class="log-block">${lines.join("")}</div>`).join(""));
   el.querySelector(".lp-count").textContent = `${fmtCompact(lines.length)} lines`;
   if (pinned) stream.scrollTop = stream.scrollHeight;
 }
@@ -2941,8 +2956,7 @@ function renderStepControl() {
   }
   if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
   const signature = cells.join("");
-  if (signature === traces.stepControlSignature && traces.displayedStep === traces.step) return;
-  traces.displayedStep = traces.step;
+  if (signature === traces.stepControlSignature && steps.length <= 240) return;
   traces.stepControlSignature = signature;
   $("#step-blocks").innerHTML = signature;
   $("#step-prev").disabled = idx <= 0;
@@ -3089,15 +3103,15 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     $("#trace-status").textContent = traceStatusText(data.total);
     return;
   }
+  const indexChanged = traces.etag !== data.etag;
   traces.etag = data.etag;
   traces.key = key;
   traces.total = data.total;
-  const sameFacets = JSON.stringify([traces.runKinds, traces.envs]) === JSON.stringify([data.kinds, data.envs]);
   traces.runKinds = data.kinds;
   traces.envs = data.envs;
   if (fresh) traces.lines = data.lines;
   traces.episodes = fresh ? data.episodes : traces.episodes.concat(data.episodes);
-  if (!sameFacets) syncFilterControls();
+  if (indexChanged) syncFilterControls();
   if (!data.total) {
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh); // live rollouts, or the empty state
@@ -3338,7 +3352,6 @@ function renderEpisodeRows(reset = false) {
   const rows = traceRows();
   if (reset) {
     wrap.scrollTop = 0;
-    wrap.lastRender = 0;
   }
   if (!rows.length) {
     if (!state.filter.status.done) showTraceEmpty("no live rollouts", "rollouts show here while their env worker pools stream them");
@@ -3359,11 +3372,12 @@ function renderEpisodeRows(reset = false) {
 }
 
 async function initTraces() {
+  state.traces.loaded = true;
   const traces = state.traces;
-  traces.loaded = true;
   const key = traceKey();
   if (traces.mode === "stream" && traceSort() === "arrival:desc" && !traceFiltered()) {
-    const rows = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/preview`).catch(() => []);
+    const tail = `/api/runs/${encodeURIComponent(state.run)}/log?file=monitors/file/traces/stream.index.jsonl&tail=64000`;
+    const rows = await api(tail).then(r => r.text.split("\n").slice(-129, -1).reverse().map(JSON.parse)).catch(() => []);
     if (state.traces !== traces) return;
     if (rows.length && key === traceKey() && !traces.key) {
       traces.episodes = rows;
@@ -3695,18 +3709,18 @@ async function modalStep(delta) {
 }
 
 async function fetchEpisode(line, withTokens, withRendered = false) {
-  const url = `api/runs/${encodeURIComponent(state.run)}/episodes/${line}`;
   if (!withTokens && !withRendered) {
-    const previous = state.traces.lastTranscript;
-    const episode = await api(url + "/transcript?previous=" + (previous?._compact || ""));
-    state.traces.lastTranscript = episode ?? previous;
-    return state.traces.lastTranscript;
+    const traces = state.traces;
+    const previous = traces.lastTranscript;
+    const episode = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/transcript?previous=${previous?._compact || ""}`);
+    if (episode?.traces && state.traces === traces) traces.lastTranscript = episode;
+    return episode ?? previous;
   }
   const params = new URLSearchParams();
   if (withTokens) params.set("tokens", "true");
   if (withRendered) params.set("rendered", "true");
   const qs = params.size ? `?${params}` : "";
-  return api(url + qs);
+  return api(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}${qs}`);
 }
 
 function fetchEpisodeTimeline(line) {
@@ -3726,7 +3740,6 @@ async function ensureTimeline() {
   currentTimeline = timeline;
 }
 
-/* Load the full token streams only when the reader requests the overlay menu or rendered view. */
 async function ensureTokens(menu = false) {
   if (!currentEpisode || currentLive) return; // token enrichments come from the stream
   const wantsPieces = menu || !!$("#token-signal").value;
@@ -4501,8 +4514,10 @@ function renderMessages(ep, trace, branches) {
   const CHUNK = 30;
   const lastMark = Math.max(-1, ...[...hlByNode.keys()].map((n) => entryPath.indexOf(resultOwners.get(n) ?? n)));
   const targetPosition = pendingTimelineNode == null ? -1 : entryPath.indexOf(resultOwners.get(pendingTimelineNode) ?? pendingTimelineNode);
-  // a live trace re-renders as it grows, so it renders whole: chunks loaded by scrolling
-  // would be dropped by the next refresh
+  // A live view follows the newest turns. Keep all entries already read across refreshes.
+  const previous = currentLive && container.querySelector("details.entry[data-node]");
+  const anchor = previous ? entryPath.indexOf(+previous.dataset.node) : entryPath.length;
+  let start = currentLive ? Math.max(0, Math.min(anchor, entryPath.length - 12)) : 0;
   let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(CHUNK, lastMark + 3, targetPosition + 1));
   const unlinkedCallsHtml = indexedCalls
     .filter(({ call }) => !Number.isInteger(call.node) || call.node < 0 || call.node >= (trace.nodes || []).length)
@@ -4522,7 +4537,8 @@ function renderMessages(ep, trace, branches) {
   container.innerHTML =
     errorsHtml +
     (systemPosition === -1 ? toolsHtml : "") +
-    entryPath.slice(0, rendered).map(entryHtml).join("") +
+    (start ? '<div id="tm-earlier" class="chart-empty">scroll for earlier turns</div>' : "") +
+    entryPath.slice(start, rendered).map(entryHtml).join("") +
     (rendered < entryPath.length ? `<div id="tm-more" class="chart-empty">scroll for ${entryPath.length - rendered} more entries</div>` : "") +
     unlinkedCallsHtml;
   if (hl && !hl.scrolled) {
@@ -4536,6 +4552,19 @@ function renderMessages(ep, trace, branches) {
         hl.scrolled = true;
         first.scrollIntoView({ block: "start", behavior: "smooth" });
       });
+  }
+  if (start) {
+    const earlier = container.querySelector("#tm-earlier");
+    entriesObserver = new IntersectionObserver((hits) => {
+      if (!earlier.isConnected || !hits.some(h => h.isIntersecting)) return;
+      const next = Math.max(0, start - CHUNK);
+      const offset = container.scrollHeight - container.scrollTop;
+      earlier.insertAdjacentHTML("afterend", entryPath.slice(next, start).map(entryHtml).join(""));
+      start = next;
+      if (!start) earlier.remove();
+      container.scrollTop = container.scrollHeight - offset;
+    }, {root: container});
+    entriesObserver.observe(earlier);
   }
   if (rendered < entryPath.length) {
     const sentinel = container.querySelector("#tm-more");
@@ -5707,7 +5736,7 @@ function paintReplay(force = false) {
     const event = replay.events[i];
     if (event.at > replay.elapsed) break;
     html += replayNodeHtml(event, replay.elapsed, pendingTools);
-    if (event.end <= replay.elapsed) cursor.count++;
+    if (i === cursor.count && event.end <= replay.elapsed) cursor.count++;
   }
   if (pendingTools.size)
     html += [...pendingTools.values()]

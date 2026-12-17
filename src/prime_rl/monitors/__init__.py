@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +24,6 @@ from prime_rl.utils.logger import format_time, get_logger
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
     from prime_rl.env.types import RecordRequest
-    from prime_rl.monitors.prime import EVAL_ID_VAR as EVAL_ID_VAR
     from prime_rl.monitors.prime import PrimeMonitor
 
 __all__ = [
@@ -40,9 +40,7 @@ __all__ = [
 
 def __getattr__(name: str):
     if name in ("PrimeMonitor", "EVAL_ID_VAR"):
-        from prime_rl.monitors import prime
-
-        return getattr(prime, name)
+        return getattr(import_module("prime_rl.monitors.prime"), name)
     raise AttributeError(name)
 
 
