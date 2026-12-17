@@ -3205,7 +3205,35 @@ def test_num_infer_nodes_total_disaggregated_zero_and_legacy():
     assert not z.launches_orchestrator and list(z.placement()) == ["trainer"]
 
     dep_legacy = {**MULTI_NODE_RL, "num_infer_nodes": 2, "num_infer_replicas": 3}
-    ep2 = {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True}}
+    ep2 = {
+        "deployment": {"type": "multi_node", "num_nodes": 2},
+        "vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True},
+    }
     legacy = rl_config(deployment=dep_legacy, inference=ep2, slurm={})
     assert (legacy.deployment.total_infer_nodes, legacy.infer_nodes_per_replica, legacy.num_infer_replicas) == (6, 2, 3)
     assert legacy.placement()["engine"] == Placement(replicas=3, nodes=2, gpus_per_node=8)
+
+    single_legacy = rl_config(
+        deployment={**MULTI_NODE_RL, "num_infer_nodes": 1, "num_infer_replicas": 4}, inference={}, slurm={}
+    )
+    assert (
+        single_legacy.deployment.total_infer_nodes,
+        single_legacy.infer_nodes_per_replica,
+        single_legacy.num_infer_replicas,
+    ) == (4, 1, 4)
+
+
+def test_legacy_num_infer_replicas_rejects_inflated_num_infer_nodes_override(tmp_path: Path):
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text(
+        "[deployment]\ntype = 'multi_node'\nnum_train_nodes = 2\nnum_infer_nodes = 1\nnum_infer_replicas = 4\n"
+        "[slurm]\n[trainer]\n[orchestrator]\n[inference.vllm]\ntensor_parallel_size = 8\nenable_expert_parallel = true\n"
+    )
+    with pytest.raises(ConfigFileError, match="must equal the inference replica size"):
+        cli(RLConfig, args=["@", legacy.as_posix(), "--deployment.num-infer-nodes", "12"])
+
+    cfg = cli(
+        RLConfig,
+        args=["@", legacy.as_posix(), "--deployment.num-infer-nodes", "12", "--deployment.num-infer-replicas", "None"],
+    )
+    assert (cfg.deployment.total_infer_nodes, cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (12, 1, 12)

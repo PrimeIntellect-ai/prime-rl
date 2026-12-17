@@ -318,16 +318,12 @@ class RLConfig(EntrypointConfig):
             return 0
         if self.inference.deployment.type in ("multi_node", "disaggregated"):
             return self.inference.deployment.num_nodes
-        if self.deployment.num_infer_replicas is not None:
-            return self.deployment.num_infer_nodes or 1
         return 1
 
     @property
     def num_infer_replicas(self) -> int:
         if self.infer_nodes_per_replica == 0:
             return 0
-        if self.deployment.num_infer_replicas is not None:
-            return self.deployment.num_infer_replicas
         return self.deployment.total_infer_nodes // self.infer_nodes_per_replica
 
     @property
@@ -672,12 +668,14 @@ class RLConfig(EntrypointConfig):
         elif (
             self.deployment.num_infer_replicas is not None
             and self.inference is not None
-            and self.inference.deployment.type == "multi_node"
+            and self.deployment.num_infer_nodes > 0
             and self.deployment.num_infer_nodes != inferred_nodes
         ):
             raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal "
-                f"inference.deployment.num_nodes ({inferred_nodes}) for multi-node inference."
+                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the inference replica "
+                f"size ({inferred_nodes}) when deprecated deployment.num_infer_replicas "
+                f"({self.deployment.num_infer_replicas}) is set. Unset deployment.num_infer_replicas "
+                "(e.g. --deployment.num-infer-replicas None) to specify total inference nodes."
             )
         return self
 
@@ -699,11 +697,7 @@ class RLConfig(EntrypointConfig):
                     "Must use fake data (trainer.data.fake) when num_infer_nodes = 0, "
                     "since no orchestrator or inference server will be running."
                 )
-            if (
-                num_infer_nodes > 0
-                and self.deployment.num_infer_replicas is None
-                and num_infer_nodes % self.infer_nodes_per_replica != 0
-            ):
+            if num_infer_nodes > 0 and num_infer_nodes % self.infer_nodes_per_replica != 0:
                 raise ValueError(
                     f"deployment.num_infer_nodes ({num_infer_nodes}) must be divisible by "
                     f"inference nodes per replica ({self.infer_nodes_per_replica})."
@@ -921,20 +915,6 @@ class RLConfig(EntrypointConfig):
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_disaggregated_nodes(self):
-        if self.inference is None or self.inference.deployment.type != "disaggregated":
-            return self
-        if self.deployment.type != "multi_node":
-            return self
-        expected_infer_nodes = self.inference.deployment.num_nodes
-        if self.deployment.num_infer_replicas is not None and self.deployment.num_infer_nodes != expected_infer_nodes:
-            raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the derived "
-                f"disaggregated inference nodes per replica ({expected_infer_nodes})."
             )
         return self
 
