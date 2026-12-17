@@ -4,7 +4,7 @@
 
 ## Setup
 
-The `inference` extra installs the MX client (`modelexpress==0.8.0`) and the `modelexpress-server` package, which puts the matching server and Valkey (the Redis-compatible store it keeps its state in) into the environment's `bin/`. Nothing else needs to be built.
+With the repository lockfile, the `inference` extra installs the [MX client with pinned host staging](https://github.com/hallerite/modelexpress/commit/f3d966cb7c5f2d94f1511ca4e9e8e3e1b17eb069) and `modelexpress-server==0.8.0`. The server package puts the server and Valkey, its Redis-compatible state store, into the environment's `bin/`.
 
 `uv run rl`, and `uv run sft` with online evals, start a run-scoped server and Valkey (logs under `logs/modelexpress/`). Multi-node SLURM jobs start them on the trainer head node. To use an existing server instead, set `slurm.launch_modelexpress = false` and configure `weight_broadcast.host` and `weight_broadcast.port`.
 
@@ -98,9 +98,25 @@ The orchestrator uses only the router URL. The router reads `PRL_INFERENCE_POOLS
 
 `GET /weight_version` on the router reports the lowest admitted policy version and replica counts by role. If a required pool is empty the version is null. Generation waits for capacity up to the router timeout. `GET /pool_metrics` supplies metrics under opaque worker IDs. The operator runs `python -m prime_rl.inference.vllm.switch_gate PORT` before terminating an engine to finish a weight read and prevent another during the drain.
 
-Retaining rollouts lets a replacement trainer replay steps since its latest completed checkpoint while the orchestrator stays up. Retention consumes space until a checkpoint commits. An orchestrator failure still requires coordinated recovery. Use one pod per replica, the vLLM router, and a separate ModelExpress server per run. Elastic routing excludes Dynamo, live draft swaps and multi-pod expert-parallel groups.
+Use the vLLM router and a separate ModelExpress server per run. A pool can span nodes. Each routable replica must fit its full parallel group in one pod so that it can load, switch policy and leave as a unit. Prefill and decode can run on different nodes and scale independently. A single expert-parallel group spanning multiple pods needs a coordinated launch and weight switch across ranks. Elastic routing does not support such groups, Dynamo or live draft swaps.
 
-`staging_host_bytes` requires `staging_buffer_bytes` and a ModelExpress client with pinned host staging support. Leave it unset with version 0.8.0.
+The adaptive concurrency controller uses complete router metrics snapshots. It reduces admissions when decode or prefill capacity shrinks and lets existing requests drain. New decode capacity raises the limit by up to 50% at once. The controller learns throughput again after a membership change. An empty required pool suspends new admissions even with a manual target. A failed scrape leaves the limit alone.
+
+### Independent recovery
+
+With elastic pull, retained rollouts and shared persistent storage, a replacement trainer replays steps since its latest completed checkpoint. Before offering each batch the orchestrator saves the sampler, progress and live config alongside it. A replacement orchestrator finishes any durable handoff, waits for the corresponding policy and continues at the next step. Open groups can run again. The trainer retries outstanding requests. Keep the environment servers and their sample payloads available during recovery. Retention adds a state write per step and uses disk space until a trainer checkpoint covers the batch.
+
+### Pinned host staging
+
+The locked ModelExpress client supports `staging_host_bytes`. Build the inference image from the lockfile. Each GPU needs enough pinned host memory to stage a full version of its weights, plus GPU buffers that each fit the largest individual write. The engine can receive subsequent versions while serving and pause for local installation. For the 0.6B smoke, use these settings under `[weight_broadcast]`.
+
+```toml
+staging_host_bytes = 2147483648
+staging_buffer_bytes = 536870912
+staging_buffers_count = 2
+```
+
+This reserves 8 GiB of pinned host memory per four-GPU replica and 1 GiB of staging buffers on each GPU.
 
 ## Limitations
 

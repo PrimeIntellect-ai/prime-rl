@@ -38,6 +38,10 @@ name = "prime-qwen3"
 type = "modelexpress"
 pull = true
 elastic = true
+# One full version in pinned host RAM and two GPU buffers for the install, per rank.
+staging_host_bytes = 2147483648
+staging_buffer_bytes = 536870912
+staging_buffers_count = 2
 
 [rollout_transport]
 retain = true
