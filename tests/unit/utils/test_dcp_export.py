@@ -34,6 +34,7 @@ from tests.unit.train.models.extra_config_stub import (
     write_config_key,
     write_stub,
 )
+from tests.unit.train.models.nemotron_decision_release import write_release
 
 
 @pytest.fixture
@@ -345,6 +346,16 @@ def test_model_assets_keep_a_config_key_the_config_class_does_not_define(tmp_pat
     model = get_model(model_config, dtype=torch.float32)
     exporter.save_model_assets(model, model_config, TokenizerConfig(), output)
     assert json.loads((output / "config.json").read_text())["modeling_overrides"] == overrides
+
+
+def test_model_assets_copy_the_files_vllm_reads_the_prompt_from(tmp_path, exporter):
+    model_dir, output = tmp_path / "model", tmp_path / "export"
+    write_release(model_dir)
+    model_config = ModelConfig(name=str(model_dir), attn="flash_attention_2")
+    exporter.save_model_assets(get_model(model_config), model_config, TokenizerConfig(), output)
+    for name in ("decision.json", "decision_template.jinja"):
+        assert (output / name).read_text() == (model_dir / name).read_text()
+    assert json.loads((output / "config.json").read_text())["is_causal"] is False
 
 
 def test_a_run_from_a_checkpoint_exports_without_its_source_step_dir(tmp_path, exporter, monkeypatch):

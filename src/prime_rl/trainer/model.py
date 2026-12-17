@@ -371,6 +371,12 @@ def read_extra_config(model_name: str, file: str) -> dict | None:
     return content
 
 
+def read_model_file(model_name: str, file: str) -> str:
+    """The text of ``file`` next to the config.json of ``model_name`` (a directory or a Hub id)."""
+    path = Path(model_name) / file if Path(model_name).is_dir() else Path(hf_hub_download(model_name, file))
+    return path.read_text()
+
+
 class ExtraConfigSelection(NamedTuple):
     """A class an extra config file or a config.json key selects, and the file's content or the key's value."""
 

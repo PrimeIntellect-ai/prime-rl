@@ -4,6 +4,7 @@ import torch
 from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.llama.configuration_llama import LlamaConfig
+from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from prime_rl.trainer.models.afmoe import AfmoeConfig, AfmoeForCausalLM
@@ -19,6 +20,7 @@ from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, cast_float_and
 from prime_rl.trainer.models.llama import LlamaForCausalLM
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config, MiniMaxM2ForCausalLM
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerForCausalLM, MuseGlimmerTextConfig
+from prime_rl.trainer.models.nemotron_decision import NemotronForDecision
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHForCausalLM, NemotronHOmniConfig
 from prime_rl.trainer.models.qwen3 import Qwen3ForCausalLM
 from prime_rl.trainer.models.qwen3_5 import (
@@ -77,6 +79,7 @@ _CUSTOM_CAUSAL_LM_MODELS: tuple[
     (GlmMoeDsaConfig, GlmMoeDsaForCausalLM),
     (LagunaConfig, LagunaForCausalLM),
     (MiniMaxM2Config, MiniMaxM2ForCausalLM),
+    (Ministral3Config, NemotronForDecision),
     (MuseGlimmerTextConfig, MuseGlimmerForCausalLM),
     (MuseGlimmerConfig, MuseGlimmerForCausalLM),
     (NemotronHConfig, NemotronHForCausalLM),

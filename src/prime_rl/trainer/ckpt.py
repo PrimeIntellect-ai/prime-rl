@@ -8,7 +8,7 @@ import shutil
 import time
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,14 @@ from prime_rl.configs.shared import ResumeConfig
 from prime_rl.configs.trainer import CheckpointConfig, ModelConfig
 from prime_rl.trainer.data import with_workers
 from prime_rl.trainer.lora import has_lora_layers
-from prime_rl.trainer.model import ExtraConfigSelection, apply_extra_config, select_by_extra_config, stock_config
+from prime_rl.trainer.model import (
+    ExtraConfigSelection,
+    apply_extra_config,
+    read_model_file,
+    select_by_extra_config,
+    stock_config,
+)
+from prime_rl.trainer.models import get_custom_causal_lm_cls, supports_custom_impl
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -64,8 +71,8 @@ class Progress:
 @dataclass
 class ModelFiles:
     """What a checkpoint step directory holds besides the weights, so that it loads as a model name: the model's
-    config.json, the tokenizer, a VLM's processor, the generation config and an extra config file that selects its
-    class. A key that selects its class is part of config.json."""
+    config.json, the tokenizer, a VLM's processor, the generation config, an extra config file that selects its
+    class and the files its class copies. A key that selects its class is part of config.json."""
 
     config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
@@ -74,6 +81,8 @@ class ModelFiles:
     selection: ExtraConfigSelection | None = None
     """The class an extra config file next to config.json or one of its keys selects, with the file's content or the
     key's value, if any. ``config`` is then rewritten for it (``apply_extra_config``)."""
+    copied_files: dict[str, str] = field(default_factory=dict)
+    """The text of each of the model class's ``copied_files``, by file name."""
 
     @property
     def saved_config(self) -> PretrainedConfig:
@@ -92,6 +101,8 @@ class ModelFiles:
         if self.selection is not None and self.selection.cls.extra_config_file is not None:
             path = directory / self.selection.cls.extra_config_file
             path.write_text(json.dumps(self.selection.content, indent=2) + "\n")
+        for file, text in self.copied_files.items():
+            (directory / file).write_text(text)
 
 
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
@@ -149,7 +160,11 @@ def setup_model_files(
     selection = select_by_extra_config(model_config.to_dict(), config.name)
     if selection is not None:
         apply_extra_config(model_config, selection)
-    return ModelFiles(model_config, tokenizer, processor, generation_config, selection)
+    model_cls = selection.cls if selection is not None else None
+    if model_cls is None and supports_custom_impl(model_config):
+        model_cls = get_custom_causal_lm_cls(model_config)
+    copied_files = {file: read_model_file(config.name, file) for file in getattr(model_cls, "copied_files", ())}
+    return ModelFiles(model_config, tokenizer, processor, generation_config, selection, copied_files)
 
 
 # Fields of a saved config.json that are metadata, not architecture.

@@ -25,7 +25,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
 from prime_rl.trainer.ckpt import load_generation_config
-from prime_rl.trainer.model import get_model, setup_tokenizer, stock_config
+from prime_rl.trainer.model import get_model, read_model_file, setup_tokenizer, stock_config
 from prime_rl.trainer.models import get_selected_by_extra_config
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
@@ -294,7 +294,8 @@ def _export_config(config: PretrainedConfig) -> None:
 def save_model_assets(
     model: nn.Module, model_config: ModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path
 ) -> None:
-    """Save model config, generation config, processor, tokenizer and an extra config file next to the weights."""
+    """Save model config, generation config, processor, tokenizer, an extra config file and the model class's copied
+    files next to the weights."""
     config = deepcopy(model.config)
     extra_config_file = getattr(model, "extra_config_file", None)
     if extra_config_file is not None:
@@ -320,6 +321,8 @@ def save_model_assets(
             shutil.copyfile(path, output_dir / path.name)
     if extra_config_file is not None:
         (output_dir / extra_config_file).write_text(json.dumps(extra_config, indent=2) + "\n")
+    for file in getattr(model, "copied_files", ()):
+        (output_dir / file).write_text(read_model_file(model_config.name, file))
 
 
 def publish_export(staging_dir: Path, output_dir: Path) -> None:
