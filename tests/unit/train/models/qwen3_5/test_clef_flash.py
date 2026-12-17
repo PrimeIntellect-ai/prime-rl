@@ -23,6 +23,7 @@ from torch.distributed.tensor import DTensor
 import prime_rl.trainer.parallel_dims as parallel_dims_module
 from prime_rl.configs.sft import SystemOneColumnsConfig
 from prime_rl.configs.trainer import ModelConfig
+from prime_rl.trainer.ckpt import setup_model_files
 from prime_rl.trainer.model import forward, get_model, load_dcp_from_hf, setup_fsdp
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.qwen3_5 import clef_joint_schema as batched
@@ -33,6 +34,7 @@ from prime_rl.trainer.sft.system_one.clef_flash import ClefFlashStrategy
 from prime_rl.trainer.sft.system_one.data import render_sample
 from prime_rl.trainer.sft.system_one.loss import build_decision_loss_inputs
 from prime_rl.trainer.sft.system_one.record import SystemOneRequest, parse_record
+from prime_rl.trainer.sft.system_one.strategies import get_system_one_strategy_cls
 from tests.unit.train.models.qwen3_5.clef_flash_release import (
     JOINT_HEAD_CONFIG,
     clef_config,
@@ -381,8 +383,12 @@ def test_a_release_loads_as_clef_flash_with_its_lm_head_frozen(tmp_path, monkeyp
     model = load_release(tmp_path / "release", monkeypatch)
 
     assert type(model) is ClefFlashForJointSchema
-    assert model.config.architectures == ["Qwen3_5ForConditionalGeneration"]
+    # Rewritten in memory as vLLM does, so the strategy table finds the class, here and on the trainer's ModelFiles
+    assert model.config.architectures == ["ClefFlashForJointSchema"]
     assert model.config.joint_head_config == JOINT_HEAD_CONFIG
+    assert get_system_one_strategy_cls(model.config) is ClefFlashStrategy
+    files = setup_model_files(ModelConfig(name=str(tmp_path / "release"), attn="flash_attention_2"), tokenizer(), None)
+    assert get_system_one_strategy_cls(files.config) is ClefFlashStrategy
     state = model.state_dict()
     assert set(state) == {class_name(name) for name in weights}
     for name, tensor in weights.items():

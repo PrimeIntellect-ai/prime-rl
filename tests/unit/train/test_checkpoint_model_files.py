@@ -111,11 +111,14 @@ def test_a_step_dir_holds_the_extra_config_file(tmp_path, monkeypatch):
     release, step_dir = tmp_path / "release", tmp_path / "run" / "checkpoints" / "step_5"
     write_stub(release)
     model_config = ModelConfig(name=str(release), attn="flash_attention_2")
-    setup_model_files(model_config, AutoTokenizer.from_pretrained(release), None).save(step_dir)
+    files = setup_model_files(model_config, AutoTokenizer.from_pretrained(release), None)
+    files.save(step_dir)
 
     assert json.loads((step_dir / EXTRA_CONFIG_FILE).read_text()) == EXTRA_CONFIG
     saved = json.loads((step_dir / "config.json").read_text())
     assert EXTRA_CONFIG_ATTR not in saved and saved["architectures"] == ["Qwen3ForCausalLM"]
+    # A resume compares the stock config.json with the rewritten config as it is stored
+    check_model_config(files.saved_config, step_dir)
     model = get_model(ModelConfig(name=str(step_dir), attn="flash_attention_2"))
     assert type(model) is HeadStub and getattr(model.config, EXTRA_CONFIG_ATTR) == EXTRA_CONFIG
 
