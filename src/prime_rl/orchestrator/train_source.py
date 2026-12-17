@@ -79,7 +79,9 @@ class TrainSource(Reconfigurable):
         ratios = {source.resolved_name: source.ratio for source in update.config.train.source}
         self.weights = [float(ratios[name]) for name in self.env_names]
         if self.prefix_replay is not None:
-            self.prefix_replay.reconfigure(update.config.prefix_replay)
+            self.prefix_replay.reconfigure(
+                {source.resolved_name: source.prefix_replay for source in update.config.train.source}
+            )
 
     def next_task(self, *, step: int) -> TaskRequest:
         group_id = str(uuid.uuid4())
@@ -92,7 +94,7 @@ class TrainSource(Reconfigurable):
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             if (
                 self.prefix_replay is not None
-                and (selected_fork := self.prefix_replay.sample_for_env(env_name, group_id, step=step)) is not None
+                and (selected_fork := self.prefix_replay.sample_for_env(env_name, group_id)) is not None
             ):
                 task = selected_fork.task
                 group_size = selected_fork.group_size

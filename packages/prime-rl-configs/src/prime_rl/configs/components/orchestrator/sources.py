@@ -13,6 +13,46 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.utils.diff import Frozen, Live
 
 
+class PrefixReplayConfig(BaseConfig):
+    """Rollout prefix replay configuration, configurable as a train-group default
+    (``[orchestrator.train.prefix_replay]``) or per env (``[[orchestrator.train.source]]``)."""
+
+    ratio: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
+    """Per-draw probability of forking from any emitted fork point (``0.0`` disables prefix
+    replay unless ``tags`` is set). Mutually exclusive with ``tags``."""
+
+    tags: Annotated[dict[str, float], Live()] = Field(default_factory=dict)
+    """Per-tag fork probabilities, e.g. ``{ post_compaction = 0.2, end_of_rollout = 0.1 }``.
+    Each tag ratio must lie in ``[0.0, 1.0]`` and their sum must be ``<= 1.0``. The remaining
+    probability ``1 - sum(tags.values())`` draws fresh tasks."""
+
+    @model_validator(mode="after")
+    def validate_ratios(self):
+        if self.ratio > 0.0 and self.tags:
+            raise ValueError("Set either `ratio` (any tag) or `tags` (per-tag ratios), not both.")
+        for tag, r in self.tags.items():
+            if not tag:
+                raise ValueError("Fork tag names in `tags` must be non-empty strings.")
+            if not (0.0 <= r <= 1.0):
+                raise ValueError(f"Fork tag {tag!r} ratio must be in [0.0, 1.0], got {r}.")
+        total = sum(self.tags.values())
+        if total > 1.0 + 1e-9:
+            raise ValueError(f"Sum of `tags` ratios must be <= 1.0, got {total:.4f}.")
+        return self
+
+    @property
+    def enabled(self) -> bool:
+        return self.ratio > 0.0 or any(r > 0.0 for r in self.tags.values())
+
+    def tag_ratios(self) -> dict[str | None, float]:
+        """Active ``tag -> probability`` table (``None`` matches any emitted fork point)."""
+        if self.tags:
+            return {tag: r for tag, r in self.tags.items() if r > 0.0}
+        if self.ratio > 0.0:
+            return {None: self.ratio}
+        return {}
+
+
 class EnvConfig(BaseConfig):
     """One environment a run pulls from: the verifiers blocks it composes (``env`` — what
     runs, ``serve`` — how it's hosted) plus this orchestrator's own per-env knobs."""
@@ -66,7 +106,10 @@ def inherit_defaults(defaults: dict[str, Any], source: dict) -> dict:
     merged = dict(source)
     for name, value in defaults.items():
         own = source.get(name)
-        if isinstance(value, BaseModel):
+        if isinstance(value, PrefixReplayConfig):
+            if name not in source or own is None:
+                merged[name] = value.model_dump(mode="python")
+        elif isinstance(value, BaseModel):
             if own is None or isinstance(own, dict):
                 merged[name] = vf.merge_defaults(value, own)
         elif name not in source:
@@ -109,6 +152,10 @@ class TrainSourceConfig(EnvConfig):
     """User-authored task sampler and admission gates. None uses the default difficulty-pool
     sampler on finite RL sources (excluding ``debug``), and the standard sampler on streaming
     tasksets, ``debug``, and distillation algorithms (``opd``, ``opsd``, ``sft``)."""
+
+    prefix_replay: PrefixReplayConfig = PrefixReplayConfig()
+    """Per-env rollout prefix replay config. Inherits ``[orchestrator.train.prefix_replay]``
+    when omitted; setting it on a source replaces the group default for that env."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -220,6 +267,10 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    prefix_replay: PrefixReplayConfig = PrefixReplayConfig()
+    """Default rollout prefix replay config inherited by every training source unless
+    overridden on that source."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
