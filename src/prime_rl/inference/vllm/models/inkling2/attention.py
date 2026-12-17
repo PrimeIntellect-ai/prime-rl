@@ -30,11 +30,8 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
     FlashAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .configs import Inkling2ModelConfig
 from .ops.attention import (
@@ -60,20 +57,18 @@ class Inkling2AttentionBackend(FlashAttentionBackend):
         return Inkling2AttentionMetadataBuilder
 
 
-def _kv_cache_spec(
+def _kv_cache_config(
     vllm_config: VllmConfig, num_kv_heads: int, head_dim: int, sliding_window: int | None
-) -> KVCacheSpec:
-    block_size = vllm_config.cache_config.block_size
-    dtype = vllm_config.model_config.dtype
-    if sliding_window is None:
-        return FullAttentionSpec(block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_dim, dtype=dtype)
-    return SlidingWindowSpec(
-        block_size=block_size,
+) -> KVCacheLayerConfig:
+    spec = AttentionSpec(
+        block_size=vllm_config.cache_config.block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_dim,
-        dtype=dtype,
-        sliding_window=sliding_window,
+        dtype=vllm_config.model_config.dtype,
     )
+    if sliding_window is None:
+        return FullAttentionManager.layer_config(spec)
+    return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
 
 
 class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
@@ -99,8 +94,8 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return _kv_cache_spec(vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return _kv_cache_config(vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window)
 
 
 class Inkling2Attention(nn.Module, AttentionLayerBase):
@@ -232,8 +227,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return _kv_cache_spec(
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return _kv_cache_config(
             vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window if self.is_local else None
         )
 

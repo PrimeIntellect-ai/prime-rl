@@ -11,7 +11,8 @@ from typing import NamedTuple
 # Import environment before any other imports
 # ruff: noqa: I001
 
-from prime_rl.transports.weights import latest_finished_broadcast, prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.transports.weights.base import latest_finished_broadcast, prune_broadcasts_beyond
+from prime_rl.transports.weights.sender import setup_weight_sender
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch

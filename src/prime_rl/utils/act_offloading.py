@@ -158,7 +158,7 @@ class OffloadActivations(saved_tensors_hooks):
                 and (
                     not isinstance(activation, torch.nn.Parameter)
                     and not isinstance(activation, QuantizedWeight)
-                    and not (hasattr(torch.nn, "Buffer") and isinstance(activation, torch.nn.Buffer))
+                    and not isinstance(activation, torch.nn.Buffer)
                 )
                 and activation.untyped_storage()._cdata not in get_param_storages()
             ):

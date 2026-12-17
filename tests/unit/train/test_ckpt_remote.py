@@ -20,8 +20,8 @@ from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.entrypoints.rl import resolve_remote_rl_resume
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress, prepare_init_checkpoint
 from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
-from prime_rl.trainer.ckpt_sync import get_remote_steps
 from prime_rl.trainer.utils import get_dcp_group
+from prime_rl.utils.ckpt_store import get_remote_steps
 
 
 @pytest.fixture(autouse=True)
