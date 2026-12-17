@@ -427,7 +427,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
         if state:
             hold_back_while_spilling(state, done_sending)
 
-    def _handle_failed_transfer(self, req_id, handle, failed_req_ids=None, record_failed_transfer=True):
+    def _handle_failed_transfer(self, req_id, handle, failed_req_ids=None, record_failed_transfer=True, **kwargs):
         if handle is None and failed_req_ids is self._recv_failures:
             state = _state(self)
             if state is not None and req_id in state.fetches:
@@ -442,7 +442,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
                 # turn was spilled: try the store once before the request is recomputed.
                 if start_fetch(self, state, req_id, meta, 0.0):
                     return True
-        return original_failed(self, req_id, handle, failed_req_ids, record_failed_transfer)
+        return original_failed(self, req_id, handle, failed_req_ids, record_failed_transfer, **kwargs)
 
     def _read_blocks_for_req(self, req_id, meta):
         if fetch_in_flight(self, req_id):

@@ -7,6 +7,7 @@
 [deployment]
 type = "multi_node"
 num_train_nodes = 16
+num_infer_nodes = 16  # prefill + decode nodes of [inference.deployment]
 num_infer_replicas = 1
 
 [trainer]

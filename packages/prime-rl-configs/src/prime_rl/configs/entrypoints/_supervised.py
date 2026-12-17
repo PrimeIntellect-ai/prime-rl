@@ -40,6 +40,10 @@ from prime_rl.utils.config import find_package_resource
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
     """Run the trainer, and the inference server of online evals, on one node."""
 
+    num_infer_gpus: int = Field(0, ge=0)
+    """GPUs of the inference server of online evals. Without online evals nothing uses them, so the
+    default is none; a run with an [inference] block for its evals sets it."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         if self.num_train_gpus > self.gpus_per_node:
@@ -341,6 +345,10 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
             return self
 
+        if self.deployment.num_infer_gpus < 1:
+            raise ValueError(
+                "Online evals with an [inference] block need GPUs for it: set deployment.num_infer_gpus (for example 1)."
+            )
         total_gpus = self.deployment.num_train_gpus + self.deployment.num_infer_gpus
         if total_gpus > self.deployment.gpus_per_node:
             raise ValueError(
