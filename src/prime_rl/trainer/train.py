@@ -27,7 +27,8 @@ from prime_rl.utils.pathing import (
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.transports.weights.base import prune_broadcasts_beyond
+from prime_rl.transports.weights.sender import setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX

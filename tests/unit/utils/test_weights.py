@@ -1,14 +1,14 @@
 import pytest
 import torch
 
-from prime_rl.trainer.models.afmoe import AfmoeForCausalLM
-from prime_rl.trainer.models.deepseek_v4 import DeepseekV4ForCausalLM
-from prime_rl.trainer.models.glm4_moe import Glm4MoeForCausalLM
-from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaForCausalLM
-from prime_rl.trainer.models.laguna import LagunaForCausalLM
-from prime_rl.trainer.models.minimax_m2 import MiniMaxM2ForCausalLM
-from prime_rl.trainer.models.nemotron_h import NemotronHForCausalLM
-from prime_rl.trainer.models.qwen3_5 import Qwen3_5ForCausalLM
+from prime_rl.trainer.models.afmoe.modeling_afmoe import AfmoeForCausalLM
+from prime_rl.trainer.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
+from prime_rl.trainer.models.glm4_moe.modeling_glm4_moe import Glm4MoeForCausalLM
+from prime_rl.trainer.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM
+from prime_rl.trainer.models.laguna.modeling_laguna import LagunaForCausalLM
+from prime_rl.trainer.models.minimax_m2.modeling_minimax_m2 import MiniMaxM2ForCausalLM
+from prime_rl.trainer.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+from prime_rl.trainer.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from prime_rl.utils.weights import resolve_wire_dtype
 
 
