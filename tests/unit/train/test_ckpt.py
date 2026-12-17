@@ -14,9 +14,10 @@ from safetensors.torch import load_file
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
-from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress
+from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress, _frozen_state_dict_keys
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader
 from prime_rl.trainer.lora import apply_lora_to_model, base_model_identity, get_lora_state, setup_checkpoint_adapter
+from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.utils.logger import get_logger
@@ -242,9 +243,23 @@ def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, b
     manager.load(3, resumed, [trainable_optimizer(resumed)], progress)
     manager.close()
 
-    assert ("app.model.q_proj.base_layer.weight" in metadata.state_dict_metadata) is not adapter_only
+    assert ("app.model.q_proj.weight" in metadata.state_dict_metadata) is not adapter_only
     assert progress.step == 3
     assert all(torch.equal(a, b) for a, b in zip(saved.state_dict().values(), resumed.state_dict().values()))
+
+
+def test_frozen_param_keys_name_lora_base_weights_as_saved():
+    """A LoRA module saves its base weights without ``base_layer.``, linear and expert ones alike, and the frozen keys
+    name them so: an adapter-only save drops exactly those."""
+    model = torch.nn.Module()
+    model.q_proj = torch.nn.Linear(16, 16)
+    model.experts = GroupedExperts(16, 16, 4, expert_type="non_gated", activation="relu2")
+    apply_lora_to_model(model, LoRAConfig(rank=8, alpha=4.0, target_modules=["q_proj", "experts"]))
+
+    frozen = _frozen_state_dict_keys(model)
+
+    assert frozen == {"q_proj.weight", "q_proj.bias", "experts.up_proj", "experts.down_proj"}
+    assert frozen < model.state_dict().keys()
 
 
 def test_adapter_only_resume_refuses_another_base(tmp_path, process_group, base):

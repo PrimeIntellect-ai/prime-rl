@@ -29,6 +29,7 @@ from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    _get_fqns,
     get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
@@ -553,6 +554,9 @@ class AppState(Stateful):
         model_state_dict, optimizer_state_dict = get_state_dict(
             self.model, checkpoint_optimizers, options=self._state_dict_options()
         )
+        if not self.frozen_params:
+            for key in _frozen_state_dict_keys(self.model):
+                del model_state_dict[key]
         if cpu_optimizer_state:
             optimizer_state_dict = _copy_cpu_state_split_on_sharded_dim_to_gpu(self.model, optimizer_state_dict)
         # Runtime fusions own one physical state tensor per fused parameter; the checkpoint
@@ -575,8 +579,9 @@ class AppState(Stateful):
         return state_dict
 
     def _state_dict_options(self) -> StateDictOptions:
-        # Without the frozen parameters, a load must not expect them in the model's state dict
-        return StateDictOptions(ignore_frozen_params=not self.frozen_params, strict=self.frozen_params)
+        # Without the frozen parameters, a load must not expect them in the model's state dict. They are dropped by
+        # _frozen_state_dict_keys, not torch's ignore_frozen_params, which misses LoRA's renamed base weights.
+        return StateDictOptions(strict=self.frozen_params)
 
     def async_state_dict(self) -> dict[str, Any]:
         """The state dict for an async save. It reads CPU-offloaded optimizer state where it lives, without the GPU
@@ -1695,11 +1700,21 @@ def _saved_masters_in_optimizer_state(saved_keys: set[str], optimizers: list[Opt
     return any(name.rsplit(".", 1)[-1] in keys for name in saved_keys)
 
 
+def _frozen_state_dict_keys(model: nn.Module) -> set[str]:
+    """The model state dict keys of the frozen parameters. A LoRA module's state dict hook drops the ``base_layer.``
+    of its base weights' names, which torch's ``ignore_frozen_params`` does not know: it looks the names up unchanged
+    and fails with a KeyError."""
+    return {
+        re.sub(r"(^|\.)base_layer\.", r"\1", fqn)
+        for name, param in model.named_parameters()
+        if not param.requires_grad
+        for fqn in _get_fqns(model, name)
+    }
+
+
 def _frozen_param_keys(model: nn.Module) -> set[str]:
     """The checkpoint keys of the model's frozen parameters."""
-    every = get_model_state_dict(model).keys()
-    trainable = get_model_state_dict(model, options=StateDictOptions(ignore_frozen_params=True)).keys()
-    return {f"{MODEL_STATE_PREFIX}{key}" for key in every - trainable}
+    return {f"{MODEL_STATE_PREFIX}{key}" for key in _frozen_state_dict_keys(model)}
 
 
 def _load_app_state(
