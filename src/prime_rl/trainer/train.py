@@ -29,7 +29,7 @@ from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
-from prime_rl.trainer.lora import get_lora_state
+from prime_rl.trainer.lora import CheckpointAdapter, get_lora_state
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.utils.logger import format_time, setup_logger
 from prime_rl.trainer.optim import setup_optimizer
@@ -167,8 +167,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # Set up checkpoint manager
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    adapter = CheckpointAdapter(config.model.lora, source_model_name) if config.model.lora is not None else None
     ckpt_manager = setup_ckpt_manager(
-        config.run_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+        config.run_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
     )
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.

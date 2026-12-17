@@ -14,6 +14,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import pull_model_files
 from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner, load_dcp_metadata
+from prime_rl.trainer.lora import CheckpointAdapter, gather_adapter_state_dict, write_checkpoint_adapter
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -65,9 +67,7 @@ from prime_rl.trainer.sync_replies import SyncReplies
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
-    TRAINER_METADATA_FILE as METADATA_FILE,
-)
-from prime_rl.utils.ckpt_store import (
+    ADAPTER_DIR,
     RemoteSteps,
     fetch_remote_model_files,
     list_remote_steps,
@@ -78,6 +78,9 @@ from prime_rl.utils.ckpt_store import (
     remove_stale_remote_orchestrator_step,
     resolve_latest_step,
     trainer_metadata_key,
+)
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
 )
 from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
@@ -708,9 +711,11 @@ class CheckpointManager:
         resume: ResumeConfig | None = None,
         *,
         remote_steps: RemoteSteps | None = None,
+        adapter: CheckpointAdapter | None = None,
     ):
         self.config = config
         self.model_files = model_files
+        self.adapter = adapter
         self.skip_optimizer = config.skip_optimizer
         self.ckpt_dir = get_ckpt_dir(output_dir)
         self.logger = get_logger()
@@ -943,13 +948,32 @@ class CheckpointManager:
         # A copy, so a background write holds this step's position of the local dataloader
         dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
         self._build_mapping(model)
+        write_adapter = self._adapter_writer(path, model, progress.step)
 
         if not self.config.async_save:
-            self._write_files(path, dataloader_state, get_dcp_group(), stale_remote)
+            self._write_files(path, dataloader_state, get_dcp_group(), stale_remote, write_adapter)
             dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
-        return self._async_save(app_state, path, dataloader_state, stale_remote, start_time)
+        return self._async_save(app_state, path, dataloader_state, stale_remote, start_time, write_adapter)
+
+    def _adapter_writer(self, path: Path, model: nn.Module, step: int) -> Callable[[], None] | None:
+        """Gather a LoRA run's adapter now, on every rank, and return the master's write of the step's ``adapter/``.
+        The gather is a collective on the training process group, so it cannot run in the background write."""
+        if self.adapter is None:
+            return None
+        state_dict = gather_adapter_state_dict()
+        if state_dict is None:
+            return None
+        return partial(
+            write_checkpoint_adapter,
+            path.parent / ADAPTER_DIR,
+            model,
+            state_dict,
+            self.adapter,
+            step,
+            adapter_only=False,
+        )
 
     def _write_files(
         self,
@@ -957,10 +981,12 @@ class CheckpointManager:
         dataloader_state: dict[str, Any] | None,
         group: torch.distributed.ProcessGroup,
         stale_remote: tuple[int, str | None] | None,
+        write_adapter: Callable[[], None] | None,
     ) -> None:
-        """Create the checkpoint directory and write the files next to the sharded state: the ``ModelFiles`` in the
-        step directory, ``mapping.json`` and this rank's dataloader state. They come before the sharded state, so they
-        are in place once ``.metadata`` appears. First the master removes ``stale_remote``'s step from the remote."""
+        """Create the checkpoint directory and write the files next to the sharded state: the ``ModelFiles`` and a
+        LoRA run's ``adapter/`` in the step directory, ``mapping.json`` and this rank's dataloader state. They come
+        before the sharded state, so they are in place once ``.metadata`` appears. First the master removes
+        ``stale_remote``'s step from the remote."""
         # Only the master works here; the rest wait at the barrier below, on `group`, so a slow remote delete holds
         # them there and not in a training collective. On a parallel FS (beegfs), concurrent mkdir from every rank
         # can re-raise FileExistsError (EEXIST + stale is_dir() metadata). DCP's own mkdir of `path` on every rank
@@ -977,6 +1003,8 @@ class CheckpointManager:
             # `trainer/` first: a step directory without it counts as complete (`is_ckpt_step_complete`)
             (path / "dataloader" if dataloader_state is not None else path).mkdir(parents=True, exist_ok=True)
             self.model_files.save(path.parent)
+            if write_adapter is not None:
+                write_adapter()
             if self.mapping is not None:
                 (path / "mapping.json").write_text(json.dumps(self.mapping))
         torch.distributed.barrier(group=group)
@@ -990,6 +1018,7 @@ class CheckpointManager:
         dataloader_state: dict[str, Any] | None,
         stale_remote: tuple[int, str | None] | None,
         start_time: float,
+        write_adapter: Callable[[], None] | None,
     ) -> tuple[Staging | None, Future]:
         """Copy the state into pinned host buffers and write them from a background thread. Returns the copy (None
         once it is done) and the write future.
@@ -1008,7 +1037,7 @@ class CheckpointManager:
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
             register_exit_callback(self.wait_before_exit)
         staging = self.stager.stage({"app": app_state.async_state_dict()})
-        write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote)
+        write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote, write_adapter)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
             staging.wait()
             staging = None
@@ -1024,8 +1053,9 @@ class CheckpointManager:
         path: Path,
         dataloader_state: dict[str, Any] | None,
         stale_remote: tuple[int, str | None] | None,
+        write_adapter: Callable[[], None] | None,
     ) -> None:
-        self._write_files(path, dataloader_state, self.write_group, stale_remote)
+        self._write_files(path, dataloader_state, self.write_group, stale_remote, write_adapter)
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
@@ -1559,6 +1589,7 @@ def setup_ckpt_manager(
     resume: ResumeConfig | None = None,
     *,
     remote_steps: RemoteSteps | None = None,
+    adapter: CheckpointAdapter | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
@@ -1568,6 +1599,7 @@ def setup_ckpt_manager(
         model_files,
         resume,
         remote_steps=remote_steps,
+        adapter=adapter,
     )
 
 

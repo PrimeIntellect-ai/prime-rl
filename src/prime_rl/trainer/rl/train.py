@@ -95,7 +95,7 @@ from prime_rl.trainer.utils import (
     setup_torch_distributed,
 )
 from prime_rl.trainer.world import get_world
-from prime_rl.trainer.lora import get_lora_state
+from prime_rl.trainer.lora import CheckpointAdapter, get_lora_state
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl import monitors
 from prime_rl.utils.config import cli
@@ -230,8 +230,9 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    adapter = CheckpointAdapter(config.model.lora, source_model_name) if config.model.lora is not None else None
     ckpt_manager = setup_ckpt_manager(
-        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
     )
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.

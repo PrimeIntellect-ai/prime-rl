@@ -1,8 +1,17 @@
+import hashlib
+import importlib.metadata
+import json
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, List
 
 import torch
 import torch.nn as nn
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+from torch.distributed.tensor import DTensor
+from transformers.utils import ADAPTER_SAFE_WEIGHTS_NAME
 
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.models.layers.lora import (
@@ -12,8 +21,9 @@ from prime_rl.trainer.models.layers.lora import (
     LoRAModule,
 )
 from prime_rl.trainer.models.layers.moe import GroupedExperts
+from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.weights import resolve_fqn
+from prime_rl.utils.weights import resolve_fqn, save_state_dict
 
 
 class LoRAState:
@@ -215,24 +225,13 @@ def policy_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return state_dict
 
 
+def lora_target_modules(model: nn.Module) -> list[str]:
+    """The names of the adapted modules' own attributes, e.g. ``q_proj``, as PEFT's ``target_modules`` lists them."""
+    return sorted({name.split(".")[-1] for name, module in model.named_modules() if isinstance(module, LoRAModule)})
+
+
 def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropout: float) -> None:
-    """
-    Save LoRA configuration as JSON for adapter portability.
-
-    Args:
-        model: Model with LoRA layers to introspect
-        save_path: Path object or string pointing to directory where adapter_config.json will be saved
-        rank: LoRA rank
-        alpha: LoRA alpha scaling parameter
-        dropout: LoRA dropout rate
-    """
-    import json
-    from pathlib import Path
-
-    save_path = Path(save_path)
-
-    target_modules = {name.split(".")[-1] for name, module in model.named_modules() if isinstance(module, LoRAModule)}
-
+    """Save the PEFT ``adapter_config.json`` of the model's adapters to ``save_path``."""
     adapter_config = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
@@ -241,9 +240,92 @@ def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropo
         "lora_alpha": alpha,
         "lora_dropout": dropout,
         "bias": "none",
-        "target_modules": sorted(target_modules),
+        "target_modules": lora_target_modules(model),
     }
+    (Path(save_path) / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
 
-    config_path = save_path / "adapter_config.json"
-    with open(config_path, "w") as f:
-        json.dump(adapter_config, f, indent=2)
+
+ADAPTER_MANIFEST = "manifest.json"
+ADAPTER_FORMAT_VERSION = 1
+
+
+def gather_adapter_state_dict() -> dict[str, torch.Tensor] | None:
+    """The PEFT adapter, whole and on the CPU, on the master; None on the other ranks. Every rank must call it, since
+    it gathers sharded adapter tensors."""
+    is_master = get_world().is_master
+    state_dict = {}
+    for key, value in get_lora_state().adapter_state_dict().items():
+        if isinstance(value, DTensor):
+            value = value.full_tensor()
+        if is_master:
+            state_dict[key] = value.to("cpu")
+    return state_dict if is_master else None
+
+
+def write_peft_adapter(
+    model: nn.Module, state_dict: dict[str, torch.Tensor], directory: Path, config: LoRAConfig
+) -> None:
+    """Write a PEFT adapter directory: ``adapter_model.safetensors`` and ``adapter_config.json``. Empties
+    ``state_dict``."""
+    save_state_dict(state_dict, directory, save_sharded=False, adapter=True)
+    save_lora_config(model, directory, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
+
+
+@dataclass
+class CheckpointAdapter:
+    """What a LoRA run's checkpoint steps record in ``adapter/``: the LoRA settings and the base model's name."""
+
+    lora: LoRAConfig
+    base_model: str
+
+
+def base_model_revision(name: str) -> str | None:
+    """The Hub commit of the cached snapshot ``name`` loads from, or None for a local path or a model the cache does
+    not hold (a resume does not download the base)."""
+    if Path(name).exists():
+        return None
+    try:
+        return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True)).name
+    except LocalEntryNotFoundError:
+        return None
+
+
+def adapter_layout(model: nn.Module) -> str:
+    """``peft`` when PEFT and vLLM load the adapter as is, ``prime-moe-experts`` when it holds grouped expert
+    adapters that only prime-rl's vLLM patch reads."""
+    experts = (LoRAGroupedExperts, LoRAGptOssGroupedExperts)
+    return "prime-moe-experts" if any(isinstance(module, experts) for module in model.modules()) else "peft"
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def write_checkpoint_adapter(
+    directory: Path,
+    model: nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    adapter: CheckpointAdapter,
+    step: int,
+    *,
+    adapter_only: bool,
+) -> None:
+    """Write a checkpoint step's ``adapter/``: the PEFT adapter, then ``manifest.json``, which describes it and the
+    base model it applies to."""
+    dtypes = sorted({str(tensor.dtype).removeprefix("torch.") for tensor in state_dict.values()})
+    write_peft_adapter(model, state_dict, directory, adapter.lora)
+    manifest = {
+        "format_version": ADAPTER_FORMAT_VERSION,
+        "adapter_only": adapter_only,
+        "base_model": {"name": adapter.base_model, "revision": base_model_revision(adapter.base_model)},
+        "rank": adapter.lora.rank,
+        "alpha": adapter.lora.alpha,
+        "target_modules": lora_target_modules(model),
+        "dtype": dtypes[0] if len(dtypes) == 1 else dtypes,
+        "adapter_sha256": _sha256(directory / ADAPTER_SAFE_WEIGHTS_NAME),
+        "layout": adapter_layout(model),
+        "prime_rl_version": importlib.metadata.version("prime-rl"),
+        "step": step,
+    }
+    (directory / ADAPTER_MANIFEST).write_text(json.dumps(manifest, indent=2))
