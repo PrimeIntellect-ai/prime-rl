@@ -21,12 +21,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
-from verifiers.v1.delta import EpisodeAssembly
 
 from prime_rl.monitors.file.traces import get_trace_dir
+
+if TYPE_CHECKING:
+    from verifiers.v1.delta import EpisodeAssembly
 
 STAGES = ("pending", "boot", "setup", "running", "finalize", "scoring", "done", "error")
 
@@ -78,6 +80,8 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
 def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """``(dispatch, trace)`` folded from one live file, None when the file vanished
     (its episode finished), nothing has landed in it yet, or it does not fold."""
+    from verifiers.v1.delta import EpisodeAssembly
+
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -105,6 +109,8 @@ class LiveFolds:
         self._lock = threading.Lock()
 
     def read(self, path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        from verifiers.v1.delta import EpisodeAssembly
+
         with self._lock:
             try:
                 size = path.stat().st_size
