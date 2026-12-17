@@ -5,6 +5,13 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      suite:
+        type: string
+        default: full
+      groups:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -43,7 +50,8 @@ jobs:
           if [ -n "$BASE" ]; then
             git fetch --depth=1 origin "$BASE"
           fi
-          groups=$(python3 scripts/gpu_ci.py --suite tiny ${BASE:+--base "$BASE"} | jq -r '[.[].groups] | join(",")')
+          groups=$(python3 scripts/gpu_ci.py --suite "${{ inputs.suite || 'tiny' }}" ${BASE:+--base "$BASE"} | jq -r '[.[].groups] | join(",")')
+          groups="${{ inputs.groups }}${groups:+${{ inputs.groups && '' || '' }}}"; [ -z "${{ inputs.groups }}" ] && groups=$(python3 scripts/gpu_ci.py --suite "${{ inputs.suite || 'tiny' }}" | jq -r '[.[].groups] | join(",")')
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
           echo "Base: ${BASE:-none, every group}. Selected: ${groups:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -52,7 +60,7 @@ jobs:
     needs: select
     if: needs.select.outputs.groups != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       MODAL_APP_NAME: prime-rl-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -78,7 +86,7 @@ jobs:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           GROUPS: ${{ needs.select.outputs.groups }}
-        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite tiny --groups "$GROUPS"
+        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite "${{ inputs.suite || 'tiny' }}" --groups "$GROUPS"
       # A cancelled job kills the Modal client before it stops the app, whose containers would keep running.
       - name: Stop the Modal app
         if: cancelled()
@@ -90,7 +98,7 @@ jobs:
             | jq -r --arg name "$MODAL_APP_NAME" '.[] | select(.description == $name and .state != "stopped") | .app_id' \
             | xargs -r -n1 uvx --from modal==1.6.4 modal app stop -y
       - name: Upload run logs on failure
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: tiny-logs
