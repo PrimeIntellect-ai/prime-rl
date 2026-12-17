@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from prime_rl.inference.patches import monkey_patch_aux_output_deferred_head_rows
+from prime_rl.inference.vllm.patches import monkey_patch_aux_output_deferred_head_rows
 
 _SHAPE = (3, 2)
 _DTYPE = np.dtype("uint8")

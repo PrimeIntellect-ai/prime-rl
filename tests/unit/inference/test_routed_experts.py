@@ -5,7 +5,7 @@ from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import AuxRequestOutput
 from vllm.distributed.aux_output_connector.store import BlockObjectStore
 
-from prime_rl.inference.patches import AUX_OUTPUT_STORE_HEADROOM, monkey_patch_aux_output_store
+from prime_rl.inference.vllm.patches import AUX_OUTPUT_STORE_HEADROOM, monkey_patch_aux_output_store
 from prime_rl.inference.vllm.routed_experts import PackedAuxOutputs
 
 

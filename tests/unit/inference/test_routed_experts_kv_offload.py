@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.inference.patches import _routed_experts_load_limit
+from prime_rl.inference.vllm.patches import _routed_experts_load_limit
 
 
 def _request(prompt_start, kv_transfer_params=None, num_output_tokens=0):
@@ -37,7 +37,7 @@ def test_offload_loads_below_prompt_start_need_no_retained_rows():
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-    from prime_rl.inference.patches import monkey_patch_clamp_kv_offload_loads_for_routed_experts
+    from prime_rl.inference.vllm.patches import monkey_patch_clamp_kv_offload_loads_for_routed_experts
 
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)

@@ -4,7 +4,7 @@ import pytest
 from vllm.config import ParallelConfig
 from vllm.v1.worker.gpu.spec_decode.dspark import utils
 
-from prime_rl.inference.patches import monkey_patch_dspark_dp_compile_cache
+from prime_rl.inference.vllm.patches import monkey_patch_dspark_dp_compile_cache
 
 
 @pytest.mark.parametrize("replica", [0, 1])
@@ -49,7 +49,7 @@ def test_packed_block_stride_fits_deepseek_v4_mla_alignment(monkeypatch):
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from prime_rl.inference.patches import monkey_patch_block_outermost_mla_stride
+    from prime_rl.inference.vllm.patches import monkey_patch_block_outermost_mla_stride
 
     target = MLAAttentionSpec(
         block_size=256,
@@ -95,7 +95,7 @@ def test_sliding_window_draft_group_fits_under_the_widest_target_group(monkeypat
     from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from prime_rl.inference.patches import monkey_patch_fit_sliding_window_pages
+    from prime_rl.inference.vllm.patches import monkey_patch_fit_sliding_window_pages
 
     target = MLAAttentionSpec(
         block_size=256,
@@ -132,7 +132,7 @@ def test_flashinfer_reads_deepseek_v4_cache_format_as_fp8_draft_rows(monkeypatch
     import torch
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
-    from prime_rl.inference.patches import monkey_patch_flashinfer_fp8_ds_mla_draft
+    from prime_rl.inference.vllm.patches import monkey_patch_flashinfer_fp8_ds_mla_draft
 
     monkeypatch.setattr(FlashInferBackend, "get_dtype_for_flashinfer", FlashInferBackend.get_dtype_for_flashinfer)
     monkey_patch_flashinfer_fp8_ds_mla_draft()

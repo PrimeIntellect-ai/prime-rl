@@ -4,8 +4,8 @@ import numpy as np
 import pybase64
 import pytest
 
-from prime_rl.inference import patches
-from prime_rl.inference.patches import (
+from prime_rl.inference.vllm import patches
+from prime_rl.inference.vllm.patches import (
     monkey_patch_nixl_sliding_window_backoff,
     monkey_patch_warn_pd_decode_load_refused,
 )

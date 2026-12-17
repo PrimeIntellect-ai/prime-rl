@@ -1,7 +1,7 @@
 from concurrent.futures import Future
 from types import SimpleNamespace
 
-from prime_rl.inference import kv_spill
+from prime_rl.inference.vllm import kv_spill
 
 
 def _worker(ratio=1):

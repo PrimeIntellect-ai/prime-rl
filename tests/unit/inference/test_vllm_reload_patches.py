@@ -7,7 +7,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.minimax_rms_norm import rms_norm_tp
 from vllm.model_executor.model_loader.reload.layerwise import _get_original_loader
 
-from prime_rl.inference.patches import (
+from prime_rl.inference.vllm.patches import (
     monkey_patch_minimax_m2_named_norm_loaders,
     monkey_patch_moe_runner_loads_score_correction_bias,
 )

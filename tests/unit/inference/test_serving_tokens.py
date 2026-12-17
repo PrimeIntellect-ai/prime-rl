@@ -43,8 +43,8 @@ from vllm.entrypoints.serve.engine.protocol import UsageInfo
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 
-from prime_rl.inference.patches import PackedSamplingMask
 from prime_rl.inference.vllm.paired_capture import NEG_INF_BITS, pack_sampler_rows
+from prime_rl.inference.vllm.patches import PackedSamplingMask
 from prime_rl.inference.vllm.serving_tokens import (
     PrimeRlServingTokens,
     _PackedOutputs,

@@ -110,7 +110,7 @@ class HiSparseConfig(BaseConfig):
 
 class SpillToStoreConfig(BaseConfig):
     """Write a finished turn's KV from decode to the Mooncake store shortly before its lease ends unread, and let a
-    turn that returns later fetch it from there (``prime_rl.inference.kv_spill``).
+    turn that returns later fetch it from there (``prime_rl.inference.vllm.kv_spill``).
 
     Without it, decode pins every idle session's KV for the whole ``decode_blocks_ttl_s``, and a turn that returns
     after the lease is recomputed in full. With it the lease can be a few tens of seconds: decode's KV cache then

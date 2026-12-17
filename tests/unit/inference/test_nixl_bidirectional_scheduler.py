@@ -24,7 +24,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.inference.patches import monkey_patch_nixl_bidirectional_single_pull
+from prime_rl.inference.vllm.patches import monkey_patch_nixl_bidirectional_single_pull
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 50256
@@ -202,7 +202,7 @@ def test_keep_pause_does_not_wait_for_held_kv():
     with ``keep`` (PAUSED_ALL), that hold no longer counts as work, so the pause completes; it counts again on resume."""
     from vllm.v1.core.sched.interface import PauseState
 
-    from prime_rl.inference.patches import monkey_patch_keep_pause_ignores_held_kv
+    from prime_rl.inference.vllm.patches import monkey_patch_keep_pause_ignores_held_kv
 
     monkey_patch_keep_pause_ignores_held_kv()
     scheduler = _scheduler(_prefill_kv_transfer_config())

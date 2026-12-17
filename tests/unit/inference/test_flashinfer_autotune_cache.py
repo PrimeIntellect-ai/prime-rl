@@ -6,7 +6,7 @@ from vllm.model_executor.warmup import flashinfer_autotune_cache
 
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
-from prime_rl.inference.patches import monkey_patch_flashinfer_autotune_cache_per_environment
+from prime_rl.inference.vllm.patches import monkey_patch_flashinfer_autotune_cache_per_environment
 
 ENV_A = {"flashinfer_version": "0.7.3", "cublas_version": "13.1.1", "gpu": "NVIDIA B200"}
 ENV_B = {**ENV_A, "cublas_version": "12.9.2"}

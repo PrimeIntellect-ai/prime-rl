@@ -5,7 +5,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import Nix
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 
-from prime_rl.inference.patches import (
+from prime_rl.inference.vllm.patches import (
     monkey_patch_nixl_bidirectional_single_pull,
     monkey_patch_nixl_sliding_window_backoff,
 )
@@ -72,7 +72,7 @@ def _group(manager_cls, block_size):
 
 
 def test_trim_block_ids_to_tokens():
-    from prime_rl.inference.patches import trim_block_ids_to_tokens
+    from prime_rl.inference.vllm.patches import trim_block_ids_to_tokens
 
     groups = [_group(FullAttentionManager, 256), _group(SlidingWindowManager, 256), _group(MambaManager, 256)]
     # 513 positions span 3 blocks; the drafted positions past them added a 4th.
@@ -93,7 +93,7 @@ class _FakeFinish:
 def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monkeypatch):
     from vllm.v1.request import RequestStatus
 
-    from prime_rl.inference.patches import monkey_patch_nixl_bidirectional_spec_decode_coverage
+    from prime_rl.inference.vllm.patches import monkey_patch_nixl_bidirectional_spec_decode_coverage
 
     seen = []
 
@@ -159,7 +159,7 @@ def _lease_worker(monkeypatch, leases: dict[str, float]):
 
 def test_send_lease_expires_during_slow_steps(monkeypatch):
     """Without a pause, a 30 s lease runs down on wall-clock time however long the steps are."""
-    from prime_rl.inference.patches import monkey_patch_freeze_nixl_leases_during_keep_pause
+    from prime_rl.inference.vllm.patches import monkey_patch_freeze_nixl_leases_during_keep_pause
 
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     worker, _, reap = _lease_worker(monkeypatch, {"held": 1030.0})
@@ -171,7 +171,7 @@ def test_send_lease_expires_during_slow_steps(monkeypatch):
 def test_send_lease_keeps_its_remaining_time_across_a_keep_pause(monkeypatch):
     """A lease with 4 s left still has 4 s left after a two-minute pause, then expires. A heartbeat's later deadline
     is kept, an already expired lease is not revived, and a lease granted during the pause is left alone."""
-    from prime_rl.inference.patches import freeze_send_leases, thaw_send_leases
+    from prime_rl.inference.vllm.patches import freeze_send_leases, thaw_send_leases
 
     worker, clock, reap = _lease_worker(monkeypatch, {"held": 1004.0, "renewed": 1002.0, "expired": 999.0})
     freeze_send_leases(worker)
@@ -200,7 +200,7 @@ def test_keep_pause_freezes_the_nixl_leases_of_the_engines_workers(monkeypatch, 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
     from vllm.v1.engine import core
 
-    from prime_rl.inference.patches import monkey_patch_freeze_nixl_leases_during_keep_pause
+    from prime_rl.inference.vllm.patches import monkey_patch_freeze_nixl_leases_during_keep_pause
 
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     clock = [1000.0]
@@ -239,7 +239,7 @@ def test_request_whose_kv_load_failed_keeps_no_reservation():
     enough such requests, exceed the pool and stop every later load from being admitted."""
     from vllm.v1.core.sched.scheduler import Scheduler
 
-    from prime_rl.inference.patches import monkey_patch_drop_reservation_of_failed_kv_load
+    from prime_rl.inference.vllm.patches import monkey_patch_drop_reservation_of_failed_kv_load
 
     monkey_patch_drop_reservation_of_failed_kv_load()
     scheduler = object.__new__(Scheduler)
@@ -265,7 +265,7 @@ def test_store_lookup_is_skipped_once_another_connector_matched():
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
-    from prime_rl.inference.patches import monkey_patch_skip_store_lookup_after_match
+    from prime_rl.inference.vllm.patches import monkey_patch_skip_store_lookup_after_match
 
     monkey_patch_skip_store_lookup_after_match()
     asked: list[str] = []
@@ -302,7 +302,7 @@ def test_store_lookup_is_skipped_once_another_connector_matched():
 def test_store_lookup_prefetch_is_skipped_for_requests_with_a_decode_handle():
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
 
-    from prime_rl.inference.patches import monkey_patch_skip_store_lookup_after_match
+    from prime_rl.inference.vllm.patches import monkey_patch_skip_store_lookup_after_match
 
     monkey_patch_skip_store_lookup_after_match()
     prefetched: list[str] = []
@@ -337,7 +337,7 @@ def test_failed_kv_load_gives_its_blocks_back_before_the_scheduler_reaches_it(mo
     from vllm.v1.metrics.stats import KV_FETCH_COMPLETED_WAITING
     from vllm.v1.request import RequestStatus
 
-    from prime_rl.inference.patches import (
+    from prime_rl.inference.vllm.patches import (
         monkey_patch_drop_reservation_of_failed_kv_load,
         monkey_patch_release_failed_kv_loads,
     )
@@ -404,7 +404,7 @@ def test_kv_spill_handle_failed_transfer_forwards_error_kwarg(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
 
-    from prime_rl.inference.kv_spill import monkey_patch_nixl_spill_expiring_kv_to_store
+    from prime_rl.inference.vllm.kv_spill import monkey_patch_nixl_spill_expiring_kv_to_store
 
     seen: list[dict] = []
 
@@ -447,7 +447,7 @@ def test_kv_spill_turns_an_expired_bidirectional_read_to_the_store(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
 
-    from prime_rl.inference import kv_spill
+    from prime_rl.inference.vllm import kv_spill
 
     nixl_reads: list[str] = []
     fetches: list[tuple[str, float]] = []
