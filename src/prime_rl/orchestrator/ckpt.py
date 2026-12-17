@@ -605,20 +605,22 @@ class SnapshotLedger:
             for step in self.steps
             if step not in keeps or (step not in remote_steps and not get_step_path(ckpt_dir, step).exists())
         ]
-        held = {snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots}
-        if held_ids:
-            held |= held_ids
-        gone_unheld = [snapshot for step in gone for snapshot in self.steps[step] if snapshot["id"] not in held]
+        step_held = {
+            snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots
+        }
+        held = step_held | (held_ids or set())
+        gone_dropped = [snapshot for step in gone for snapshot in self.steps[step] if snapshot["id"] not in step_held]
         unheld = [
             *(snapshot for snapshot in self.orphans if snapshot["id"] not in held),
-            *gone_unheld,
+            *(snapshot for snapshot in gone_dropped if snapshot["id"] not in held),
         ]
         candidates = list({snapshot["id"]: snapshot for snapshot in unheld}.values())
         deleted = set(await discard(candidates)) if candidates else set()
         # Re-read self.orphans after the await so concurrent orphan()
         # calls during discard() are neither dropped nor resurrected.
+        # Keep any snapshot from a gone step that was protected only by held_ids in orphans.
         merged: dict[str, dict] = {}
-        for snapshot in [*self.orphans, *gone_unheld]:
+        for snapshot in [*self.orphans, *gone_dropped]:
             sid = snapshot["id"]
             if sid not in deleted:
                 merged.setdefault(sid, snapshot)

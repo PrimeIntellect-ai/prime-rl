@@ -369,6 +369,29 @@ class Orchestrator:
 
         if self.ckpt_manager.remote is not None:
             await asyncio.to_thread(remove_uncommitted_orchestrator_steps, self.ckpt_manager.remote)
+        self.train_source = TrainSource(self.train_envs, prefix_replay=self.prefix_replay)
+        open_work = None
+        if self.resume_step is not None:
+            open_work = self.ckpt_manager.load(
+                self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
+            )
+            self.progress.step = self.resume_step + 1
+            self.prefix_replay.set_step(self.progress.step)
+            if open_work is not None:
+                names = set(self.train_envs.names)
+                for group in open_work["groups"]:
+                    if group.env_name in names and group.fork_point is not None:
+                        self.prefix_replay.adopt_in_use(
+                            str(group.id), group.env_name, group.task, group.rollouts, group.fork_point
+                        )
+            if (
+                self._resume_ckpt_path is not None
+                and config.resume is not None
+                and config.resume.remote_url is not None
+            ):
+                # Rollouts were already hard-linked into resumed/; drop the temporary fork cache immediately.
+                shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
+                prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
         if config.resume is not None and config.resume.dir is None:
             ledger = self.ckpt_manager.snapshots
             remote_orch_steps = set(self._startup_remote_steps.orchestrator_committed)
@@ -379,22 +402,6 @@ class Orchestrator:
                 ):
                     ledger.record(step, [])
             await self.sweep_snapshots()
-        self.train_source = TrainSource(self.train_envs, prefix_replay=self.prefix_replay)
-        open_work = None
-        if self.resume_step is not None:
-            open_work = self.ckpt_manager.load(
-                self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
-            )
-            self.progress.step = self.resume_step + 1
-            self.prefix_replay.set_step(self.progress.step)
-            if (
-                self._resume_ckpt_path is not None
-                and config.resume is not None
-                and config.resume.remote_url is not None
-            ):
-                # Rollouts were already hard-linked into resumed/; drop the temporary fork cache immediately.
-                shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
-                prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
 
         get_logger().info("Waiting for policy inference pool to be ready")
         t0 = time.perf_counter()

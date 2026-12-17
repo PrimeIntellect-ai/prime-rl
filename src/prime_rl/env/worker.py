@@ -332,15 +332,18 @@ class EnvWorker:
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
         task = self._build_task(req.task_data)
         fork_point = ForkPoint.model_validate(req.fork_point) if req.fork_point is not None else None
-        restore_path = req.restore or (fork_point.restore_path if fork_point is not None else None)
+        is_checkpoint_resume = req.restore is not None
+        restore_path = (
+            req.restore if is_checkpoint_resume else (fork_point.restore_path if fork_point is not None else None)
+        )
         restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
-        if restored is None and fork_point is not None and fork_point.restore is not None:
+        if not is_checkpoint_resume and restored is None and fork_point is not None and fork_point.restore is not None:
             restored = (fork_point.restore.get("episode_id") or uuid.uuid4().hex, fork_point.restore)
         prefix_nodes = 0
         restored_prefix_nodes: dict[str, int] = {}
         if restored is not None:
             episode_id, point = restored
-            if fork_point is not None:
+            if fork_point is not None and not is_checkpoint_resume:
                 # Prefix-replay forks share a restore point across a group, so each rollout needs
                 # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
                 if isinstance(point, dict) and "episode_point" in point:
@@ -388,9 +391,9 @@ class EnvWorker:
         self._slots[request_id.decode()] = slot
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
-                with fork_point_scope(fork_point):
+                with fork_point_scope(None if is_checkpoint_resume else fork_point):
                     episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
-                    if fork_point is not None:
+                    if fork_point is not None and not is_checkpoint_resume:
                         if restored_prefix_nodes:
                             # If run_slot retried or diverged and restarted fresh, restored trace IDs
                             # will no longer appear in episode.traces; do not falsely stamp fork depth.
@@ -400,7 +403,12 @@ class EnvWorker:
                                 bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
                             )
                 if fork_point is not None:
-                    if fork_acknowledged:
+                    if is_checkpoint_resume:
+                        # Checkpoint continuation of an already-forked episode: preserve identity
+                        # and post-fork pre-checkpoint tokens, just keep the fork-depth stamp.
+                        for trace in episode.traces:
+                            trace.info[FORK_DEPTH_KEY] = 1
+                    elif fork_acknowledged:
                         if restored_prefix_nodes:
                             for trace_id, count in restored_prefix_nodes.items():
                                 if count > 0:

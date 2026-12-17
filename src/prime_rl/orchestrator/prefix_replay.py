@@ -286,6 +286,23 @@ class PrefixReplayPool:
             self._register_emitted_snapshots(fps)
             self._retire_restore_paths(fps)
 
+    def adopt_in_use(
+        self,
+        group_id: str,
+        env_name: str,
+        task: vf.Task,
+        group_size: int,
+        fork_point: dict[str, Any],
+    ) -> None:
+        """Re-register an adopted resumed forked group so its snapshots stay protected until close."""
+        fp = ForkPoint.model_validate(fork_point)
+        self._in_use[group_id] = SelectedFork(
+            env_name=env_name,
+            task=task,
+            group_size=group_size,
+            fork_point=fp,
+        )
+
     def release_groups(self, group_ids: Iterable[str]) -> None:
         """Release closed groups' fork checkpoints so they can be swept/unlinked."""
         for gid in group_ids:
