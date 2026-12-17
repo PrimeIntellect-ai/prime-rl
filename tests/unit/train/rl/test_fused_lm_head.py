@@ -13,7 +13,7 @@ from prime_rl.trainer.models.layers.lm_head import (
     VanillaOutputLinear,
     inject_prime_lm_head,
 )
-from prime_rl.trainer.models.qwen3 import Qwen3ForCausalLM
+from prime_rl.trainer.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 from prime_rl.trainer.rl.loss import (
     IcePopLoss,
     LossInputs,

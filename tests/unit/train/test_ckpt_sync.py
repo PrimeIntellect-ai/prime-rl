@@ -20,9 +20,9 @@ from prime_rl.trainer.ckpt_sync import (
     CheckpointSync,
     _checkpoint_store,
     _run_commands,
-    get_remote_steps,
 )
 from prime_rl.trainer.sync_replies import SyncReplies
+from prime_rl.utils.ckpt_store import get_remote_steps
 from prime_rl.utils.pathing import get_step_path
 
 # Two ranks' DCP shards and dataloader states, and the mapping. DCP writes .metadata last
