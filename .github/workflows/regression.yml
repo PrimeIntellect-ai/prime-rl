@@ -26,9 +26,9 @@ on:
                 required: false
                 default: "1"
             eval_max_parallel:
-                description: "eval: most eval jobs to run at once (empty: no limit). Use it to spread a baseline's runs over time."
+                description: "eval: most eval jobs to run at once"
                 required: false
-                default: ""
+                default: "1"
             eval_model:
                 description: "eval: model id on Prime Inference (empty: the config's model)"
                 required: false
@@ -154,7 +154,9 @@ jobs:
         timeout-minutes: 360
         strategy:
             fail-fast: false
-            max-parallel: ${{ fromJSON(inputs.eval_max_parallel || '256') }}
+            # One eval at a time: the evals share one model endpoint and the team's
+            # sandboxes, and the load of one would slow or fail the others.
+            max-parallel: ${{ fromJSON(inputs.eval_max_parallel || '1') }}
             matrix:
                 include: ${{ fromJSON(needs.eval-plan.outputs.matrix) }}
         steps:
