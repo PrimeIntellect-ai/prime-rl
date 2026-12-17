@@ -27,7 +27,14 @@ from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
-from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    EnvConfig,
+    RLOnlineEvalConfig,
+    TrainConfig,
+)
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayConfig as PrefixReplayConfig,
+)
 from prime_rl.utils.diff import Live
 
 
@@ -83,23 +90,6 @@ class SpeculativeDecodingConfig(BaseConfig):
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
 
-class PrefixReplayConfig(BaseConfig):
-    ratio: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
-    """Per-draw probability of forking a task group from a previous-step rollout that emitted a
-    fork point, applied per environment after env-ratio selection (``0.0`` disables prefix
-    replay)."""
-
-    fork_tag: str | None = None
-    """Optional fork-point tag filter (e.g. ``"post_compaction"`` or ``"end_of_rollout"``).
-    When ``None``, any emitted fork point is eligible. Environments should take sandbox snapshots
-    only at tagged fork points to keep snapshot overhead proportional to
-    ``prefix_replay/snapshots_emitted``."""
-
-    max_age_steps: Annotated[int, Live()] = Field(1, ge=1)
-    """Maximum step age of a staged fork-point candidate before it expires (``1`` keeps a strict
-    ``t -> t + 1`` window; increase when running with higher ``max_async_level``)."""
-
-
 class OrchestratorMonitorsSection(BaseConfig):
     """The monitor settings that only the orchestrator reads. The ``rl`` run's ``[monitors]`` turns the monitors
     on and sets what the trainer and the orchestrator share."""
@@ -152,9 +142,6 @@ class OrchestratorSection(BaseConfig):
 
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
-
-    prefix_replay: PrefixReplayConfig = PrefixReplayConfig()
-    """Rollout prefix replay from previous-step fork points (``[orchestrator.prefix_replay]``)."""
 
     gc: GCConfig | None = GCConfig()
     """Garbage collection config. Freezes the startup heap, turns off automatic full collections (each one holds the GIL and stalls the event loop for as long as it takes to walk every held episode) and runs one every N steps instead. Young collections still run. Set to null to use Python's default GC behavior."""

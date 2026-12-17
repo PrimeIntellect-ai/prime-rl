@@ -1,10 +1,13 @@
-"""Step-aged rollout prefix replay pool for the orchestrator.
+"""Per-env, multi-tag rollout prefix replay pool for the orchestrator.
 
-Stages finalized groups that emitted :class:`ForkPoint` entries, samples forks on
-demand per environment inside ``TrainSource.next_task`` with probability
-``config.ratio`` (weighted without replacement by empirical within-group reward
-variance, falling back to uniform non-positive zero-variance groups), and evicts
-candidates older than ``config.max_age_steps``.
+Stages finalized groups that emitted :class:`ForkPoint` entries per ``(env_name, tag)``,
+and immediately samples forks on demand inside ``TrainSource.next_task`` using each env's
+configured per-tag probabilities (weighted without replacement by empirical within-group
+reward variance, falling back to uniform non-positive zero-variance groups).
+
+Candidates are available as soon as a group finishes (no artificial wait for the next
+step), and unused leftovers older than one completed step are evicted on
+:meth:`advance_step` so sandbox snapshots stay bounded.
 
 Sandbox snapshots are registered immediately in ``SnapshotLedger`` via
 ``on_snapshots_seen`` and kept alive via :meth:`live_snapshot_ids`;
@@ -14,24 +17,28 @@ Sandbox snapshots are registered immediately in ``SnapshotLedger`` via
 from __future__ import annotations
 
 import random
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.components.orchestrator import PrefixReplayConfig
+from prime_rl.configs.components.orchestrator.sources import PrefixReplayConfig
 from prime_rl.env.fork import FORK_DEPTH_KEY, ForkPoint, extract_fork_points
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
 
 MAX_FORK_DEPTH = 1
+_MAX_IDLE_STEPS = 1
+_NO_TAG = object()
 
 
 @dataclass
 class _Candidate:
     env_name: str
+    tag_key: str | None
     task: vf.Task
     group_size: int
     step: int
@@ -39,7 +46,6 @@ class _Candidate:
     reward_variance: float
     # One emitted ForkPoint per rollout that emitted at least one matching fork point.
     fork_points: list[ForkPoint]
-    all_fork_points: list[ForkPoint]
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,7 @@ class SelectedFork:
     task: vf.Task
     group_size: int
     fork_point: ForkPoint
+    tag_key: str | None = None
 
 
 def _episode_reward(episode: EpisodeHead) -> float:
@@ -75,27 +82,29 @@ def _group_reward_stats(group: list[EpisodeHead]) -> tuple[float, float]:
 
 
 class PrefixReplayPool:
-    """Manages per-env step-aged prefix replay candidates and restore-file cleanup."""
+    """Manages per-env, per-tag latest prefix replay candidates and restore-file cleanup."""
 
     def __init__(
         self,
-        config: PrefixReplayConfig,
+        configs: dict[str, PrefixReplayConfig],
         seed: int = 42,
         *,
         on_snapshots_seen: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> None:
-        self.config = config
+        self._configs: dict[str, PrefixReplayConfig] = dict(configs)
         self._rng = random.Random(seed)
         self._on_snapshots_seen = on_snapshots_seen
         self._current_step = 0
-        # env_name -> {(step, task_key): _Candidate}
-        self._candidates: dict[str, dict[tuple[int, str], _Candidate]] = {}
+        # (env_name, tag_key) -> {task_key: _Candidate}, where tag_key=None matches any tag.
+        self._candidates: dict[tuple[str, str | None], dict[str, _Candidate]] = {}
         self._in_use: dict[str, SelectedFork] = {}
         self._retired_restore_paths: list[str] = []
 
         self._last_candidates = 0
         self._dispatched_this_step = 0
         self._last_dispatched = 0
+        self._dispatched_by_tag_this_step: Counter[str] = Counter()
+        self._last_dispatched_by_tag: Counter[str] = Counter()
         self._backfilled_this_step = 0
         self._last_backfilled = 0
         self._snapshots_emitted_this_step = 0
@@ -103,10 +112,21 @@ class PrefixReplayPool:
 
     @property
     def enabled(self) -> bool:
-        return self.config.ratio > 0.0
+        return any(cfg.enabled for cfg in self._configs.values())
 
-    def reconfigure(self, config: PrefixReplayConfig) -> None:
-        self.config = config
+    def _tag_ratios(self, env_name: str) -> dict[str | None, float]:
+        cfg = self._configs.get(env_name)
+        return cfg.tag_ratios() if cfg is not None else {}
+
+    def reconfigure(self, configs: dict[str, PrefixReplayConfig]) -> None:
+        self._configs = dict(configs)
+        # Drop any candidate buckets whose env/tag is no longer active.
+        for bucket_key in list(self._candidates):
+            env_name, tag_key = bucket_key
+            if tag_key not in self._tag_ratios(env_name):
+                dropped = self._candidates.pop(bucket_key)
+                for candidate in dropped.values():
+                    self._retire_restore_paths(candidate.fork_points)
 
     def set_step(self, step: int) -> None:
         """Align the pool's current step (e.g. after orchestrator resume)."""
@@ -122,76 +142,85 @@ class PrefixReplayPool:
         step: int | None = None,
         is_fork: bool = False,
     ) -> None:
-        """Inspect a finalized group and stage it for later steps if eligible."""
+        """Inspect a finalized group and immediately stage eligible fork points per active tag."""
         if not group:
             return
 
-        all_fps: list[ForkPoint] = []
-        matching_per_rollout: list[ForkPoint] = []
-        tag = self.config.fork_tag
-
-        for ep in group:
-            ep_fps = [fp for t in ep.traces for fp in extract_fork_points(t.info)]
-            all_fps.extend(ep_fps)
-            matched = [fp for fp in ep_fps if tag is None or fp.tag == tag]
-            if matched:
-                matching_per_rollout.append(matched[-1])
-
+        ep_fps_list: list[list[ForkPoint]] = [
+            [fp for t in ep.traces for fp in extract_fork_points(t.info)] for ep in group
+        ]
+        all_fps = [fp for ep_fps in ep_fps_list for fp in ep_fps]
         if not all_fps:
             return
 
         self._register_emitted_snapshots(all_fps)
 
+        tag_ratios = self._tag_ratios(env_name)
         depth = max((_episode_fork_depth(ep) for ep in group), default=0)
         mean_reward, reward_variance = _group_reward_stats(group)
 
-        # Disabled, already forked, no tag match, or uniform positive (solved) group -> retire immediately.
+        # Disabled for this env, already forked, or uniform positive (solved) -> retire immediately.
         uniform_solved = reward_variance == 0.0 and mean_reward > 0.0
-        if not self.enabled or is_fork or depth >= MAX_FORK_DEPTH or not matching_per_rollout or uniform_solved:
+        if not tag_ratios or is_fork or depth >= MAX_FORK_DEPTH or uniform_solved:
             self._retire_restore_paths(all_fps)
             return
 
         recorded_step = self._current_step if step is None else step
-        candidate = _Candidate(
-            env_name=env_name,
-            task=task,
-            group_size=group_size,
-            step=recorded_step,
-            mean_reward=mean_reward,
-            reward_variance=reward_variance,
-            fork_points=matching_per_rollout,
-            all_fork_points=all_fps,
-        )
-        env_pool = self._candidates.setdefault(env_name, {})
-        dedup_key = (recorded_step, str(task.key))
-        prev = env_pool.get(dedup_key)
-        if prev is None:
-            env_pool[dedup_key] = candidate
-        elif candidate.reward_variance >= prev.reward_variance:
-            self._retire_restore_paths(prev.all_fork_points)
-            env_pool[dedup_key] = candidate
-        else:
-            self._retire_restore_paths(all_fps)
+        task_key = str(task.key)
+        kept_ids: set[int] = set()
 
-    def sample_for_env(self, env_name: str, group_id: str, *, step: int) -> SelectedFork | None:
-        """Probabilistically pop one eligible fork for ``env_name`` and mark it in use."""
-        if step > self._current_step:
-            self._current_step = step
-        if not self.enabled:
-            return None
-        env_pool = self._candidates.get(env_name)
-        if not env_pool:
+        for tag_key in tag_ratios:
+            matching_per_rollout: list[ForkPoint] = []
+            for ep_fps in ep_fps_list:
+                matched = [fp for fp in ep_fps if tag_key is None or fp.tag == tag_key]
+                if matched:
+                    matching_per_rollout.append(matched[-1])
+            if not matching_per_rollout:
+                continue
+
+            candidate = _Candidate(
+                env_name=env_name,
+                tag_key=tag_key,
+                task=task,
+                group_size=group_size,
+                step=recorded_step,
+                mean_reward=mean_reward,
+                reward_variance=reward_variance,
+                fork_points=matching_per_rollout,
+            )
+            bucket = self._candidates.setdefault((env_name, tag_key), {})
+            prev = bucket.get(task_key)
+            if prev is None or (candidate.step, candidate.reward_variance) >= (prev.step, prev.reward_variance):
+                if prev is not None:
+                    self._retire_restore_paths(prev.fork_points)
+                bucket[task_key] = candidate
+                kept_ids.update(id(fp) for fp in matching_per_rollout)
+
+        self._retire_restore_paths(fp for fp in all_fps if id(fp) not in kept_ids)
+
+    def sample_for_env(self, env_name: str, group_id: str) -> SelectedFork | None:
+        """Probabilistically pop one latest fork for ``env_name`` according to its tag ratios."""
+        tag_ratios = self._tag_ratios(env_name)
+        if not tag_ratios:
             return None
 
-        max_age = self.config.max_age_steps
-        eligible = [(key, candidate) for key, candidate in env_pool.items() if 0 < (step - candidate.step) <= max_age]
-        if not eligible:
+        u = self._rng.random()
+        chosen_tag: Any = _NO_TAG
+        cumulative = 0.0
+        for tag_key, ratio in tag_ratios.items():
+            cumulative += ratio
+            if u < cumulative:
+                chosen_tag = tag_key
+                break
+        if chosen_tag is _NO_TAG:
             return None
 
-        if self._rng.random() >= self.config.ratio:
+        bucket = self._candidates.get((env_name, chosen_tag))
+        if not bucket:
             return None
 
-        mixed = [(key, c) for key, c in eligible if c.reward_variance > 0.0]
+        items = list(bucket.items())
+        mixed = [(key, c) for key, c in items if c.reward_variance > 0.0]
         if mixed:
             chosen_key, chosen = self._rng.choices(
                 mixed,
@@ -199,51 +228,56 @@ class PrefixReplayPool:
                 k=1,
             )[0]
         else:
-            zeros = [(key, c) for key, c in eligible if c.reward_variance == 0.0 and c.mean_reward <= 0.0]
+            zeros = [(key, c) for key, c in items if c.reward_variance == 0.0 and c.mean_reward <= 0.0]
             if not zeros:
                 return None
             chosen_key, chosen = self._rng.choice(zeros)
             self._backfilled_this_step += 1
 
-        env_pool.pop(chosen_key)
-        if not env_pool:
-            self._candidates.pop(env_name, None)
+        bucket.pop(chosen_key)
+        if not bucket:
+            self._candidates.pop((env_name, chosen_tag), None)
 
         picked = self._rng.choice(chosen.fork_points)
-        self._retire_restore_paths(fp for fp in chosen.all_fork_points if fp is not picked)
+        self._retire_restore_paths(fp for fp in chosen.fork_points if fp is not picked)
 
         fork = SelectedFork(
             env_name=chosen.env_name,
             task=chosen.task,
             group_size=chosen.group_size,
             fork_point=picked,
+            tag_key=chosen_tag,
         )
         self._in_use[group_id] = fork
         self._dispatched_this_step += 1
+        if chosen_tag is not None:
+            self._dispatched_by_tag_this_step[chosen_tag] += 1
         return fork
 
     def advance_step(self, next_step: int) -> list[str]:
-        """Advance to ``next_step``, evict aged candidates, and return retired local ``.restore`` paths."""
+        """Advance to ``next_step``, evict idle candidates older than one step, and return retired restore paths."""
         self._current_step = next_step
-        max_age = self.config.max_age_steps
-        eligible_next = 0
+        remaining_candidates = 0
 
-        for env_name in list(self._candidates):
-            env_pool = self._candidates[env_name]
-            for key in list(env_pool):
-                candidate = env_pool[key]
-                age = next_step - candidate.step
-                if not self.enabled or age > max_age:
-                    env_pool.pop(key)
-                    self._retire_restore_paths(candidate.all_fork_points)
-                elif age > 0:
-                    eligible_next += 1
-            if not env_pool:
-                self._candidates.pop(env_name, None)
+        for bucket_key in list(self._candidates):
+            env_name, tag_key = bucket_key
+            active = tag_key in self._tag_ratios(env_name)
+            bucket = self._candidates[bucket_key]
+            for task_key in list(bucket):
+                candidate = bucket[task_key]
+                if not active or (next_step - candidate.step) > _MAX_IDLE_STEPS:
+                    bucket.pop(task_key)
+                    self._retire_restore_paths(candidate.fork_points)
+                else:
+                    remaining_candidates += 1
+            if not bucket:
+                self._candidates.pop(bucket_key, None)
 
-        self._last_candidates = eligible_next
+        self._last_candidates = remaining_candidates
         self._last_dispatched = self._dispatched_this_step
         self._dispatched_this_step = 0
+        self._last_dispatched_by_tag = self._dispatched_by_tag_this_step
+        self._dispatched_by_tag_this_step = Counter()
         self._last_backfilled = self._backfilled_this_step
         self._backfilled_this_step = 0
         self._last_snapshots_emitted = self._snapshots_emitted_this_step
@@ -268,9 +302,9 @@ class PrefixReplayPool:
                 self._retired_restore_paths.append(fp.restore_path)
 
     def _iter_live_fork_points(self) -> Iterator[ForkPoint]:
-        for env_pool in self._candidates.values():
-            for c in env_pool.values():
-                yield from c.all_fork_points
+        for bucket in self._candidates.values():
+            for c in bucket.values():
+                yield from c.fork_points
         for fork in self._in_use.values():
             yield fork.fork_point
 
@@ -329,10 +363,13 @@ class PrefixReplayPool:
     def metrics(self) -> dict[str, float]:
         if not self.enabled:
             return {}
-        return {
+        out: dict[str, float] = {
             "prefix_replay/candidates": float(self._last_candidates),
             "prefix_replay/dispatched": float(self._last_dispatched),
             "prefix_replay/backfilled": float(self._last_backfilled),
             "prefix_replay/snapshots_emitted": float(self._last_snapshots_emitted),
             "prefix_replay/in_use": float(len(self._in_use)),
         }
+        for tag, count in self._last_dispatched_by_tag.items():
+            out[f"prefix_replay/dispatched/{tag}"] = float(count)
+        return out

@@ -232,7 +232,10 @@ class Orchestrator:
         self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
         on_snapshots_seen = self.ckpt_manager.snapshots.orphan if self.ckpt_manager is not None else None
-        self.prefix_replay = PrefixReplayPool(self.config.prefix_replay, on_snapshots_seen=on_snapshots_seen)
+        self.prefix_replay = PrefixReplayPool(
+            {source.resolved_name: source.prefix_replay for source in self.config.train.source},
+            on_snapshots_seen=on_snapshots_seen,
+        )
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time

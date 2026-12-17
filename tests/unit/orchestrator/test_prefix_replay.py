@@ -17,6 +17,7 @@ from prime_rl.configs.components.orchestrator.curriculum import (
     CurriculumConfig,
     DifficultyPoolSamplerConfig,
 )
+from prime_rl.configs.components.orchestrator.sources import TrainConfig
 from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
@@ -34,6 +35,7 @@ from prime_rl.env.heads import EpisodeHead, TaskHead, TraceHead, _versions, trac
 from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.trajectories import UNVERSIONED, token_versions, trainable_token_layout
+from prime_rl.utils.diff import diff_config
 
 
 def _make_task(key: str) -> vf.Task:
@@ -101,31 +103,92 @@ def _make_real_trace(num_nodes: int = 4, tokens_per_node: int = 3) -> vf.Trace:
     )
 
 
-# ── Config tests ──────────────────────────────────────────────────────────────
+# ── Config & inheritance tests ────────────────────────────────────────────────
 
 
-def test_prefix_replay_config_defaults_and_bounds():
+def test_prefix_replay_config_defaults_validation_and_tags():
     cfg = PrefixReplayConfig()
     assert cfg.ratio == 0.0
-    assert cfg.fork_tag is None
-    assert cfg.max_age_steps == 1
+    assert cfg.tags == {}
+    assert not cfg.enabled
+    assert cfg.tag_ratios() == {}
 
-    cfg2 = PrefixReplayConfig(ratio=0.25, fork_tag="post_compaction", max_age_steps=2)
-    assert cfg2.ratio == 0.25
-    assert cfg2.fork_tag == "post_compaction"
-    assert cfg2.max_age_steps == 2
+    cfg_ratio = PrefixReplayConfig(ratio=0.25)
+    assert cfg_ratio.enabled
+    assert cfg_ratio.tag_ratios() == {None: 0.25}
+
+    cfg_tags = PrefixReplayConfig(tags={"post_compaction": 0.2, "end_of_rollout": 0.1})
+    assert cfg_tags.enabled
+    assert cfg_tags.tag_ratios() == {"post_compaction": 0.2, "end_of_rollout": 0.1}
 
     with pytest.raises(ValidationError):
         PrefixReplayConfig(ratio=-0.1)
     with pytest.raises(ValidationError):
         PrefixReplayConfig(ratio=1.1)
     with pytest.raises(ValidationError):
-        PrefixReplayConfig(max_age_steps=0)
+        PrefixReplayConfig(ratio=0.2, tags={"post_compaction": 0.1})
+    with pytest.raises(ValidationError):
+        PrefixReplayConfig(tags={"": 0.2})
+    with pytest.raises(ValidationError):
+        PrefixReplayConfig(tags={"a": 0.6, "b": 0.5})
+    with pytest.raises(ValidationError):
+        PrefixReplayConfig(tags={"a": -0.1})
 
     orch = OrchestratorConfig(renderer={"name": "default"})
-    assert orch.prefix_replay.ratio == 0.0
-    assert orch.prefix_replay.fork_tag is None
-    assert orch.prefix_replay.max_age_steps == 1
+    assert orch.train.prefix_replay == PrefixReplayConfig()
+
+
+def test_train_config_inherits_and_overrides_prefix_replay_per_env():
+    env = {"taskset": {"id": "harbor"}}
+
+    train = TrainConfig.model_validate(
+        {
+            "prefix_replay": {"tags": {"post_compaction": 0.2, "end_of_rollout": 0.1}},
+            "source": [
+                {"name": "swe-env", "env": env},
+                {
+                    "name": "terminal-env",
+                    "env": env,
+                    "prefix_replay": {"tags": {"post_compaction": 0.15}},
+                },
+                {
+                    "name": "math-env",
+                    "env": env,
+                    "prefix_replay": {},
+                },
+            ],
+        }
+    )
+    by_name = {s.resolved_name: s.prefix_replay for s in train.source}
+    # swe-env inherits group defaults.
+    assert by_name["swe-env"].tags == {"post_compaction": 0.2, "end_of_rollout": 0.1}
+    # terminal-env overrides cleanly without leaking end_of_rollout from the group default.
+    assert by_name["terminal-env"].tags == {"post_compaction": 0.15}
+    # math-env disables prefix replay cleanly.
+    assert not by_name["math-env"].enabled
+
+    # Live config diff allows changing per-env prefix_replay ratio and tags.
+    updated = TrainConfig.model_validate(
+        {
+            "prefix_replay": {"tags": {"post_compaction": 0.2, "end_of_rollout": 0.1}},
+            "source": [
+                {"name": "swe-env", "env": env},
+                {
+                    "name": "terminal-env",
+                    "env": env,
+                    "prefix_replay": {"tags": {"post_compaction": 0.3}},
+                },
+                {
+                    "name": "math-env",
+                    "env": env,
+                    "prefix_replay": {"ratio": 0.1},
+                },
+            ],
+        }
+    )
+    diff = diff_config(train, updated)
+    assert diff.frozen == []
+    assert len(diff.changes) == 2
 
 
 # ── ForkPoint & loss masking tests ────────────────────────────────────────────
@@ -180,11 +243,9 @@ def test_mask_prefix_nodes_zeros_only_prefix_tokens_and_clears_weight_versions()
     trace.nodes[3].weight_versions = [WeightVersionSpan(version="6", start=0, end=3)]
     ep = vf.Episode(id="ep-1", task=vf.TraceTask(type="test", key="k1", data={}), traces=[trace], ok=True)
 
-    # Before masking: all 4 nodes (12 tokens) are trainable and carry versions 5 & 6.
     assert trainable_token_layout(trace) == {0: [3, 3, 3, 3]}
     assert _versions(trace) == {5: 6, 6: 6}
 
-    # Mask the first 2 nodes (prefix).
     mask_prefix_nodes(ep, prefix_nodes=2)
 
     assert not np.any(trace.nodes[0].mask)
@@ -199,7 +260,6 @@ def test_mask_prefix_nodes_zeros_only_prefix_tokens_and_clears_weight_versions()
     assert trace.nodes[2].sampled is True
     assert trace.nodes[3].sampled is True
 
-    # Only the 2 post-fork nodes contribute trainable tokens and policy versions.
     assert trainable_token_layout(trace) == {0: [3, 3]}
     assert _versions(trace) == {6: 6}
     assert list(token_versions(trace.branches[0])) == [UNVERSIONED] * 6 + [6] * 6
@@ -222,7 +282,6 @@ def test_mask_prefix_nodes_preserves_post_fork_subagent_traces():
     assert root_trace.nodes[0].sampled is False
     assert np.all(root_trace.nodes[1].mask)
     assert root_trace.nodes[1].sampled is True
-    # Post-fork subagent trace is untouched.
     assert np.all(sub_trace.nodes[0].mask)
     assert sub_trace.nodes[0].sampled is True
 
@@ -232,7 +291,7 @@ def test_mask_prefix_nodes_preserves_post_fork_subagent_traces():
 
 def test_pool_disabled_stages_nothing_and_retires_resources():
     seen: list[dict] = []
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.0), on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=0.0)}, on_snapshots_seen=seen.extend)
     fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/r1.restore")
     group = [
         _make_episode("env", "g1", 0.0, [fp], ep_id="e1"),
@@ -240,30 +299,41 @@ def test_pool_disabled_stages_nothing_and_retires_resources():
     ]
     pool.record_group("env", _make_task("t1"), 2, group)
     retired = pool.advance_step(next_step=1)
-    assert pool.sample_for_env("env", "g", step=1) is None
+    assert pool.sample_for_env("env", "g") is None
     assert pool.metrics() == {}
     assert [s["id"] for s in seen] == ["s1"]
     assert pool.live_snapshot_ids() == set()
     assert retired == ["/tmp/r1.restore"]
 
 
+def test_pool_immediately_replays_latest_rollouts_without_waiting_for_next_step():
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
+    fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/s1.restore")
+    pool.record_group(
+        "env",
+        _make_task("t1"),
+        2,
+        [_make_episode("env", "g1", 1.0, [fp], ep_id="e1"), _make_episode("env", "g1", 0.0, [], ep_id="e2")],
+    )
+    # Immediately forkable in the same step (no advance_step required).
+    picked = pool.sample_for_env("env", "g-fork")
+    assert picked is not None
+    assert picked.task.key == "t1"
+    assert picked.fork_point.snapshot == {"id": "s1"}
+
+
 def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
     seen: list[dict] = []
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, on_snapshots_seen=seen.extend)
 
-    # All-1 (uniform positive) group -> skipped, snapshot not held live.
     fp_one = ForkPoint(snapshot={"id": "s_all1"}, restore_path="/tmp/all1.restore")
     pool.record_group(
         "env",
         _make_task("t_all1"),
         2,
-        [
-            _make_episode("env", "g1", 1.0, [fp_one], ep_id="e1"),
-            _make_episode("env", "g1", 1.0, [], ep_id="e2"),
-        ],
+        [_make_episode("env", "g1", 1.0, [fp_one], ep_id="e1"), _make_episode("env", "g1", 1.0, [], ep_id="e2")],
     )
 
-    # Forked group -> skipped (no recursive forking).
     fp_d1 = ForkPoint(snapshot={"id": "s_d1"}, restore_path="/tmp/d1.restore")
     pool.record_group(
         "env",
@@ -277,7 +347,7 @@ def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
     )
 
     retired = pool.advance_step(next_step=1)
-    assert pool.sample_for_env("env", "g", step=1) is None
+    assert pool.sample_for_env("env", "g") is None
     assert {s["id"] for s in seen} == {"s_all1", "s_d1"}
     assert pool.live_snapshot_ids() == set()
     assert retired == ["/tmp/all1.restore", "/tmp/d1.restore"]
@@ -285,7 +355,7 @@ def test_pool_skips_uniform_positive_and_enforces_max_fork_depth():
 
 def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
     """Groups with rewards outside [0, 1] (e.g. [2.0, 8.0]) are staged by variance, not dropped."""
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
     fp_high_scale = ForkPoint(snapshot={"id": "s_big"})
     pool.record_group(
         "env",
@@ -296,14 +366,13 @@ def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
             _make_episode("env", "g1", 8.0, [], ep_id="e2"),
         ],
     )
-    pool.advance_step(next_step=1)
-    picked = pool.sample_for_env("env", "g-out", step=1)
+    picked = pool.sample_for_env("env", "g-out")
     assert picked is not None
     assert picked.task.key == "big_scale"
 
 
 def test_pool_prioritizes_mixed_and_backfills_from_all_zero_without_replacement():
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
 
     fp_m = ForkPoint(snapshot={"id": "s_m"}, restore_path="/tmp/s_m.restore")
     fp_z1 = ForkPoint(snapshot={"id": "s_z1"}, restore_path="/tmp/s_z1.restore")
@@ -328,31 +397,91 @@ def test_pool_prioritizes_mixed_and_backfills_from_all_zero_without_replacement(
         [_make_episode("env", "gz2", 0.0, [fp_z2], ep_id="e5"), _make_episode("env", "gz2", 0.0, [], ep_id="e6")],
     )
 
-    # Not eligible within the same step (step 0).
-    assert pool.sample_for_env("env", "same-step", step=0) is None
-
-    # Step 0 -> 1: all 3 staged candidates become eligible.
-    assert pool.advance_step(next_step=1) == []
-    assert pool.metrics()["prefix_replay/candidates"] == 3.0
-
-    # First draw always picks the mixed group; second draw backfills from all-0.
-    first = pool.sample_for_env("env", "g-0", step=1)
-    second = pool.sample_for_env("env", "g-1", step=1)
+    first = pool.sample_for_env("env", "g-0")
+    second = pool.sample_for_env("env", "g-1")
     assert first is not None and first.task.key == "mixed"
     assert second is not None and second.task.key in {"z1", "z2"}
 
-    # Advancing to step 2 expires the unpicked all-0 group and reports metrics from step 1.
-    retired = pool.advance_step(next_step=2)
-    kept_zero = second.fork_point.restore_path
-    assert retired == sorted({"/tmp/s_z1.restore", "/tmp/s_z2.restore"} - {kept_zero})
+    # Step 0 -> 1 keeps remaining step-0 candidate as latest; step 1 -> 2 evicts idle step-0 leftover.
+    assert pool.advance_step(next_step=1) == []
     assert pool.metrics()["prefix_replay/dispatched"] == 2.0
     assert pool.metrics()["prefix_replay/backfilled"] == 1.0
 
+    retired = pool.advance_step(next_step=2)
+    kept_zero = second.fork_point.restore_path
+    assert retired == sorted({"/tmp/s_z1.restore", "/tmp/s_z2.restore"} - {kept_zero})
 
-def test_pool_deduplicates_per_step_and_filters_by_tag():
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0, fork_tag="post_compaction"), seed=0)
 
-    # Same example key twice in step 0: r=0.25 (var=0.1875) vs r=0.5 (var=0.25).
+def test_pool_supports_multiple_fork_tags_with_per_tag_ratios_and_per_env_configs():
+    """One rollout can feed multiple tag buckets; each env & tag uses its own probability."""
+    pool = PrefixReplayPool(
+        {
+            "env_a": PrefixReplayConfig(tags={"post_compaction": 0.6, "end_of_rollout": 0.4}),
+            "env_b": PrefixReplayConfig(ratio=0.0),
+        },
+        seed=0,
+    )
+
+    # Record 50 tasks on env_a emitting BOTH tags + an unconfigured tag, and 5 tasks on env_b.
+    for i in range(50):
+        fp_c = ForkPoint(tag="post_compaction", snapshot={"id": f"c-{i}"}, restore_path=f"/tmp/c-{i}.restore")
+        fp_e = ForkPoint(tag="end_of_rollout", snapshot={"id": f"e-{i}"}, restore_path=f"/tmp/e-{i}.restore")
+        fp_x = ForkPoint(tag="ignored", snapshot={"id": f"x-{i}"}, restore_path=f"/tmp/x-{i}.restore")
+        pool.record_group(
+            "env_a",
+            _make_task(f"a-{i}"),
+            2,
+            [
+                _make_episode("env_a", f"ga-{i}", 1.0, [fp_c, fp_e, fp_x], ep_id=f"ea1-{i}"),
+                _make_episode("env_a", f"ga-{i}", 0.0, [], ep_id=f"ea2-{i}"),
+            ],
+        )
+
+    fp_b = ForkPoint(tag="post_compaction", snapshot={"id": "b-0"}, restore_path="/tmp/b-0.restore")
+    pool.record_group(
+        "env_b",
+        _make_task("b-0"),
+        2,
+        [
+            _make_episode("env_b", "gb-0", 1.0, [fp_b], ep_id="eb1"),
+            _make_episode("env_b", "gb-0", 0.0, [], ep_id="eb2"),
+        ],
+    )
+
+    # Unconfigured tag and disabled env_b are immediately retired (not held live).
+    live = pool.live_snapshot_ids()
+    assert "b-0" not in live
+    assert "x-0" not in live
+    assert "c-0" in live and "e-0" in live
+    assert pool.sample_for_env("env_b", "g-b") is None
+
+    # Sample 40 forks from env_a: both tags are drawn roughly 60/40.
+    picked_tags = []
+    for i in range(40):
+        fork = pool.sample_for_env("env_a", f"g-{i}")
+        assert fork is not None
+        picked_tags.append(fork.fork_point.tag)
+
+    compaction_count = picked_tags.count("post_compaction")
+    end_count = picked_tags.count("end_of_rollout")
+    assert compaction_count > 0 and end_count > 0
+    assert compaction_count > end_count  # 0.6 vs 0.4
+
+    pool.advance_step(next_step=1)
+    m = pool.metrics()
+    assert m["prefix_replay/dispatched"] == 40.0
+    assert m["prefix_replay/dispatched/post_compaction"] == float(compaction_count)
+    assert m["prefix_replay/dispatched/end_of_rollout"] == float(end_count)
+
+    # Live reconfigure dropping end_of_rollout retires its remaining candidates immediately.
+    pool.reconfigure({"env_a": PrefixReplayConfig(tags={"post_compaction": 0.25}), "env_b": PrefixReplayConfig()})
+    retired = pool.drain_restore_paths()
+    assert any(p.startswith("/tmp/e-") for p in retired)
+
+
+def test_pool_deduplicates_per_task_and_filters_by_tag():
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(tags={"post_compaction": 1.0})}, seed=0)
+
     fp_low = ForkPoint(tag="post_compaction", snapshot={"id": "s_low"}, restore_path="/tmp/low.restore")
     fp_high = ForkPoint(tag="post_compaction", snapshot={"id": "s_high"}, restore_path="/tmp/high.restore")
     fp_wrong_tag = ForkPoint(tag="end_of_rollout", snapshot={"id": "s_wrong"}, restore_path="/tmp/wrong.restore")
@@ -372,27 +501,24 @@ def test_pool_deduplicates_per_step_and_filters_by_tag():
         "env",
         _make_task("dup"),
         2,
-        [
-            _make_episode("env", "g2", 1.0, [fp_high], ep_id="e5"),
-            _make_episode("env", "g2", 0.0, [], ep_id="e6"),
-        ],
+        [_make_episode("env", "g2", 1.0, [fp_high], ep_id="e5"), _make_episode("env", "g2", 0.0, [], ep_id="e6")],
     )
 
-    retired = pool.advance_step(next_step=1)
+    retired = pool.drain_restore_paths()
     assert retired == ["/tmp/low.restore", "/tmp/wrong.restore"]
     assert pool.live_snapshot_ids() == {"s_high"}
 
-    chosen = pool.sample_for_env("env", "g-tag", step=1)
+    chosen = pool.sample_for_env("env", "g-tag")
     assert chosen is not None
     assert chosen.fork_point.snapshot == {"id": "s_high"}
-    assert pool.sample_for_env("env", "g-none", step=1) is None
+    assert pool.sample_for_env("env", "g-none") is None
 
 
 def test_pool_samples_uniformly_including_succeeded_rollouts():
     """In mixed groups, both succeeded and failed rollouts with fork points can be selected."""
     picked_tags: set[str] = set()
     for seed in range(20):
-        pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=seed)
+        pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=seed)
         fp_pass = ForkPoint(metadata={"outcome": "pass"})
         fp_fail = ForkPoint(metadata={"outcome": "fail"})
         pool.record_group(
@@ -404,40 +530,14 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
                 _make_episode("env", "g1", 0.0, [fp_fail], ep_id="e2"),
             ],
         )
-        pool.advance_step(next_step=1)
-        chosen = pool.sample_for_env("env", "g-pick", step=1)
+        chosen = pool.sample_for_env("env", "g-pick")
         assert chosen is not None
         picked_tags.add(chosen.fork_point.metadata["outcome"])
     assert picked_tags == {"pass", "fail"}
 
 
-def test_pool_step_aging_and_max_age_steps():
-    """Candidates stay live up to max_age_steps and expire once older."""
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0, max_age_steps=2), seed=0)
-    fp = ForkPoint(snapshot={"id": "s1"}, restore_path="/tmp/s1.restore")
-    pool.record_group(
-        "env",
-        _make_task("t1"),
-        2,
-        [_make_episode("env", "g1", 1.0, [fp], ep_id="e1"), _make_episode("env", "g1", 0.0, [], ep_id="e2")],
-    )
-
-    # Step 1 (age 1) and step 2 (age 2): still live.
-    assert pool.advance_step(next_step=1) == []
-    assert pool.live_snapshot_ids() == {"s1"}
-    assert pool.advance_step(next_step=2) == []
-    assert pool.live_snapshot_ids() == {"s1"}
-
-    # Step 3 (age 3 > 2): evicted!
-    assert pool.advance_step(next_step=3) == ["/tmp/s1.restore"]
-    assert pool.live_snapshot_ids() == set()
-    assert pool.sample_for_env("env", "g-late", step=3) is None
-
-
 def test_pool_protects_shared_restore_paths_until_release():
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
-    # Two fork points in the same rollout share restore_path="/tmp/shared.restore"
-    # but have distinct snapshots ("s_old" vs "s_new").
+    pool = PrefixReplayPool({"env": PrefixReplayConfig(ratio=1.0)}, seed=0)
     fp_old = ForkPoint(snapshot={"id": "s_old"}, restore_path="/tmp/shared.restore")
     fp_new = ForkPoint(snapshot={"id": "s_new"}, restore_path="/tmp/shared.restore")
     pool.record_group(
@@ -449,17 +549,15 @@ def test_pool_protects_shared_restore_paths_until_release():
             _make_episode("env", "g1", 0.0, [], ep_id="e2"),
         ],
     )
-    assert pool.advance_step(next_step=1) == []
-
-    # Picking the candidate selects fp_new (last matching) and stops holding s_old,
-    # while shared restore_path stays live until g-fork closes.
-    picked = pool.sample_for_env("env", "g-fork", step=1)
-    assert picked is not None
-    assert picked.fork_point.snapshot == {"id": "s_new"}
+    # Only fp_new (last matching per rollout) is kept live; shared restore_path stays protected.
     assert pool.live_snapshot_ids() == {"s_new"}
     assert pool.drain_restore_paths() == []
 
-    # Once the forked group finishes, the shared restore_path and picked snapshot are released.
+    picked = pool.sample_for_env("env", "g-fork")
+    assert picked is not None
+    assert picked.fork_point.snapshot == {"id": "s_new"}
+    assert pool.drain_restore_paths() == []
+
     pool.release_groups(["g-fork"])
     assert pool.live_snapshot_ids() == set()
     assert pool.drain_restore_paths() == ["/tmp/shared.restore"]
@@ -485,10 +583,9 @@ def test_train_source_dispatches_forked_groups_and_preserves_multi_env_ratios():
     env_a = _make_mock_env("env_a", [_make_task(f"a{i}") for i in range(4)], ratio=1.0)
     env_b = _make_mock_env("env_b", [_make_task(f"b{i}") for i in range(4)], ratio=1.0)
 
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    pool = PrefixReplayPool({"env_a": PrefixReplayConfig(ratio=1.0), "env_b": PrefixReplayConfig()}, seed=0)
     source = TrainSource([env_a, env_b], prefix_replay=pool)
 
-    # Step 0: only env_a emits a fork point.
     fp = ForkPoint(
         messages=[{"role": "user", "content": "Are you sure?"}],
         snapshot={"id": "snap-a"},
@@ -500,11 +597,8 @@ def test_train_source_dispatches_forked_groups_and_preserves_multi_env_ratios():
         2,
         [_make_episode("env_a", "g0", 1.0, [fp], ep_id="e1"), _make_episode("env_a", "g0", 0.0, [], ep_id="e2")],
     )
-    pool.advance_step(next_step=1)
 
-    # Draw 10 tasks in step 1: env_b MUST still be drawn with ~50% weight (never starved by env_a's fork),
-    # and exactly 1 draw from env_a consumes the fork point!
-    draws = [source.next_task(step=1) for _ in range(10)]
+    draws = [source.next_task(step=0) for _ in range(10)]
     env_names = [req.env_name for req in draws]
     assert "env_b" in env_names
     forked = [req for req in draws if req.fork_point is not None]
@@ -513,17 +607,15 @@ def test_train_source_dispatches_forked_groups_and_preserves_multi_env_ratios():
     assert forked[0].task.key == "a0"
     assert forked[0].fork_point["restore_path"] == "/tmp/snap-a.restore"
 
-    # Standard checkpoint state_dict excludes forked open groups (they didn't consume a sampler draw).
+    # Standard checkpoint state_dict excludes forked open groups.
     saved_open = source.state_dict()["open_groups"]
     assert len(saved_open) == 9
 
-    # Closing the forked group releases its snapshot & restore path.
     source.close_groups([forked[0].group_id])
     assert pool.live_snapshot_ids() == set()
     assert pool.drain_restore_paths() == ["/tmp/snap-a.restore"]
 
-    # Advancing to step 2 snapshots dispatched metrics.
-    pool.advance_step(next_step=2)
+    pool.advance_step(next_step=1)
     assert source.metrics()["prefix_replay/dispatched"] == 1.0
 
 
@@ -534,11 +626,10 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
         curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig()),
     )
 
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0)
+    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=1.0)}, seed=0)
     source = TrainSource([env], prefix_replay=pool)
     sampler = source.curricula["test_env"].sampler
 
-    # Step 0: fresh group scores 0.5 -> recorded in sampler rewards.
     req0 = source.next_task(step=0)
     fp = ForkPoint(messages=[{"role": "user", "content": "Check your work."}])
     fresh_group = [
@@ -551,9 +642,8 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
     source.close_groups([req0.group_id])
     assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
 
-    # Step 1: forked group of the same task scores 1.0 -> must NOT overwrite sampler difficulty.
-    pool.advance_step(next_step=1)
-    fork_req = source.next_task(step=1)
+    # Immediately forked group scores 1.0 -> must NOT overwrite sampler difficulty.
+    fork_req = source.next_task(step=0)
     assert fork_req.fork_point is not None
     assert fork_req.task.key == req0.task.key
 
@@ -575,16 +665,13 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     )
 
     seen: list[dict] = []
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=1.0), seed=0, on_snapshots_seen=seen.extend)
+    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=1.0)}, seed=0, on_snapshots_seen=seen.extend)
     source = TrainSource([env], prefix_replay=pool)
     sampler = source.curricula["test_env"].sampler
     sampler.task_rewards["k0"] = 0.25
 
-    # Simulate rollout-checkpoint resume: open_groups adopted without _group_meta.
     source.adopt_open_groups({"g-resumed-fork": ("test_env", "k0", 2), "g-resumed-fresh": ("test_env", "k1", 2)}, [])
 
-    # 1. Adopted forked group finishes with reward 1.0 -> must NOT overwrite k0's sampler reward,
-    #    and must register its emitted snapshot without holding it live.
     fp_fork = ForkPoint(snapshot={"id": "s-resumed-fork"})
     resumed_fork = [
         _make_episode("test_env", "g-resumed-fork", 1.0, [fp_fork], fork_depth=1, ep_id="rf1"),
@@ -595,7 +682,6 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     source.on_result(resumed_fork)
     assert sampler.task_rewards["k0"] == pytest.approx(0.25)
 
-    # 2. Adopted fresh group finishes with mixed rewards -> stages fork point for next step.
     fp_fresh = ForkPoint(snapshot={"id": "s-resumed-fresh"})
     resumed_fresh = [
         _make_episode("test_env", "g-resumed-fresh", 1.0, [fp_fresh], ep_id="rf3"),
@@ -605,11 +691,10 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
         ep.task = TaskHead(type="test", key="k1")
     source.on_result(resumed_fresh)
 
-    pool.advance_step(next_step=1)
     assert {s["id"] for s in seen} == {"s-resumed-fork", "s-resumed-fresh"}
     assert pool.live_snapshot_ids() == {"s-resumed-fresh"}
 
-    picked = pool.sample_for_env("test_env", "g-picked", step=1)
+    picked = pool.sample_for_env("test_env", "g-picked")
     assert picked is not None
     assert picked.task.key == "k1"
     assert picked.fork_point.snapshot == {"id": "s-resumed-fresh"}
@@ -769,13 +854,11 @@ async def test_worker_inline_episode_restore_point_mints_fresh_ids_and_masks_pre
     assert slot.restore["episode_id"] == slot.id
     assert slot.restore["calls"][0]["trace"]["id"] != "parent-t1"
     assert slot.restore["calls"][1]["trace"]["id"] != "parent-t2"
-    # Running trace had 2 prefix nodes + 1 new node -> 2 trainable tokens left; finished trace fully masked.
     assert resp.head is not None
     assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 1
     assert resp.head["traces"][0]["trainable_tokens"] == 2
     assert resp.head["traces"][1]["trainable_tokens"] == 0
 
-    # If run_slot restarted fresh on retry/divergence (restored trace IDs absent), do not stamp fork depth.
     async def _run_slot_diverged(slot, ctx, gate, on_trace=None):
         fresh = _make_real_trace(num_nodes=2, tokens_per_node=2)
         fresh.id = "brand-new-trace"
@@ -793,151 +876,6 @@ async def test_worker_inline_episode_restore_point_mints_fresh_ids_and_masks_pre
     assert resp_diverged.head["traces"][0]["trainable_tokens"] == 4
 
 
-# ── File confinement & SnapshotLedger single-owner tests ──────────────────────
-
-
-def test_cleanup_prefix_replay_files_confines_restore_paths(tmp_path):
-    from prime_rl.orchestrator.orchestrator import Orchestrator
-
-    out_dir = tmp_path / "run_out"
-    out_dir.mkdir()
-    inside = out_dir / "ep.restore"
-    inside.write_text("ok")
-
-    outside = tmp_path / "outside.restore"
-    outside.write_text("do-not-delete")
-
-    escape_link = out_dir / "escape.restore"
-    escape_link.symlink_to(outside)
-
-    orch = Orchestrator.__new__(Orchestrator)
-    orch.config = SimpleNamespace(output_dir=out_dir)
-
-    orch.cleanup_prefix_replay_files([str(inside), str(outside), str(escape_link)])
-
-    assert not inside.exists()
-    assert outside.exists()
-    assert escape_link.exists()
-
-
-@pytest.mark.asyncio
-async def test_snapshot_ledger_single_owner_protects_live_and_sweeps_retired_and_crashed(tmp_path):
-    from prime_rl.orchestrator.ckpt import SnapshotLedger
-
-    ckpt_dir = tmp_path / "ckpt"
-    ckpt_dir.mkdir()
-    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
-
-    pool = PrefixReplayPool(
-        PrefixReplayConfig(ratio=1.0),
-        seed=0,
-        on_snapshots_seen=ledger.orphan,
-    )
-    fp_live = ForkPoint(snapshot={"id": "s-live"})
-    fp_discarded = ForkPoint(snapshot={"id": "s-discarded"})
-
-    # Mixed group -> staged; all-1 group -> immediately retired.
-    pool.record_group(
-        "test_env",
-        _make_task("k0"),
-        2,
-        [
-            _make_episode("test_env", "g0", 1.0, [fp_live], ep_id="e0"),
-            _make_episode("test_env", "g0", 0.0, [], ep_id="e1"),
-        ],
-    )
-    pool.record_group(
-        "test_env",
-        _make_task("k1"),
-        2,
-        [
-            _make_episode("test_env", "g1", 1.0, [fp_discarded], ep_id="e2"),
-            _make_episode("test_env", "g1", 1.0, [], ep_id="e3"),
-        ],
-    )
-
-    assert pool.live_snapshot_ids() == {"s-live"}
-    assert {s["id"] for s in ledger.orphans} == {"s-live", "s-discarded"}
-
-    # Sweep with live held_ids deletes s-discarded while preserving s-live in orphans.
-    deleted_ids: list[str] = []
-
-    async def _discard(snaps: list[dict]) -> list[str]:
-        ids = [s["id"] for s in snaps]
-        deleted_ids.extend(ids)
-        return ids
-
-    n = await ledger.sweep(ckpt_dir, _discard, held_ids=pool.live_snapshot_ids())
-    assert n == 1
-    assert deleted_ids == ["s-discarded"]
-    assert [s["id"] for s in ledger.orphans] == ["s-live"]
-
-    # Advance step snapshots the emitted count metric and keeps s-live alive for step 1.
-    pool.advance_step(next_step=1)
-    assert pool.metrics()["prefix_replay/snapshots_emitted"] == 2.0
-    assert pool.live_snapshot_ids() == {"s-live"}
-
-    # Simulate crash + resume: reloaded ledger with empty held_ids sweeps s-live.
-    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
-    deleted_ids.clear()
-    n2 = await reloaded.sweep(ckpt_dir, _discard, held_ids=set())
-    assert n2 == 1
-    assert deleted_ids == ["s-live"]
-    assert reloaded.orphans == []
-
-
-@pytest.mark.asyncio
-async def test_snapshot_ledger_sweep_preserves_concurrent_orphan(tmp_path):
-    from prime_rl.orchestrator.ckpt import SnapshotLedger
-
-    ckpt_dir = tmp_path / "ckpt"
-    ckpt_dir.mkdir()
-    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
-    ledger.orphan([{"id": "s-held"}, {"id": "s-sweep-ok"}])
-
-    async def _discard(snaps: list[dict]) -> list[str]:
-        # Simulate a new prefix-replay snapshot arriving while discard() is awaiting.
-        ledger.orphan([{"id": "s-new-during-await"}])
-        return ["s-sweep-ok"]
-
-    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held"})
-    assert n == 1
-    assert {s["id"] for s in ledger.orphans} == {"s-held", "s-new-during-await"}
-    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
-    assert {s["id"] for s in reloaded.orphans} == {"s-held", "s-new-during-await"}
-
-
-@pytest.mark.asyncio
-async def test_snapshot_ledger_retains_held_snapshot_from_gone_step_in_orphans(tmp_path):
-    from prime_rl.orchestrator.ckpt import SnapshotLedger
-
-    ckpt_dir = tmp_path / "ckpt"
-    ckpt_dir.mkdir()
-    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
-    ledger.record(1, [{"id": "s-held-from-gone"}, {"id": "s-gone"}])
-
-    deleted: list[str] = []
-
-    async def _discard(snaps: list[dict]) -> list[str]:
-        ids = [s["id"] for s in snaps]
-        deleted.extend(ids)
-        return ids
-
-    # Step 1 directory does not exist -> gone, but s-held-from-gone is pinned via held_ids.
-    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held-from-gone"})
-    assert n == 1
-    assert deleted == ["s-gone"]
-    assert 1 not in ledger.steps
-    assert [s["id"] for s in ledger.orphans] == ["s-held-from-gone"]
-
-    # Once held_ids releases it, the next sweep deletes it cleanly.
-    deleted.clear()
-    n2 = await ledger.sweep(ckpt_dir, _discard, held_ids=set())
-    assert n2 == 1
-    assert deleted == ["s-held-from-gone"]
-    assert ledger.orphans == []
-
-
 @pytest.mark.asyncio
 async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and_post_fork_tokens(tmp_path):
     from verifiers.v1.configs.client import EvalClientConfig
@@ -945,6 +883,7 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
 
     from prime_rl.env.types import RunRequest
     from prime_rl.env.worker import EnvWorker, write_restores
+    from prime_rl.utils.pathing import set_save_root
 
     restore_dir = tmp_path / "restores"
     (ckpt_path,) = write_restores(
@@ -984,8 +923,6 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
         restore=str(ckpt_path),
         fork_point=fp.model_dump(mode="json"),
     )
-    from prime_rl.utils.pathing import set_save_root
-
     set_save_root(tmp_path)
     try:
         resp = await worker._run(req, b"client-1", b"req-resume")
@@ -995,13 +932,150 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
     assert captured_slots[0].id == "resumed-ep-id"
     assert captured_slots[0].restore["id"] == "resumed-trace-id"
     assert resp.head is not None
-    # Post-fork pre-checkpoint tokens were NOT re-masked, while fork depth stays stamped.
     assert resp.head["traces"][0]["trainable_tokens"] == 6
     assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 1
 
 
+# ── File confinement & SnapshotLedger single-owner tests ──────────────────────
+
+
+def test_cleanup_prefix_replay_files_confines_restore_paths(tmp_path):
+    from prime_rl.orchestrator.orchestrator import Orchestrator
+
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+    inside = out_dir / "ep.restore"
+    inside.write_text("ok")
+
+    outside = tmp_path / "outside.restore"
+    outside.write_text("do-not-delete")
+
+    escape_link = out_dir / "escape.restore"
+    escape_link.symlink_to(outside)
+
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.config = SimpleNamespace(output_dir=out_dir)
+
+    orch.cleanup_prefix_replay_files([str(inside), str(outside), str(escape_link)])
+
+    assert not inside.exists()
+    assert outside.exists()
+    assert escape_link.exists()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_single_owner_protects_live_and_sweeps_retired_and_crashed(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+
+    pool = PrefixReplayPool(
+        {"test_env": PrefixReplayConfig(ratio=1.0)},
+        seed=0,
+        on_snapshots_seen=ledger.orphan,
+    )
+    fp_live = ForkPoint(snapshot={"id": "s-live"})
+    fp_discarded = ForkPoint(snapshot={"id": "s-discarded"})
+
+    pool.record_group(
+        "test_env",
+        _make_task("k0"),
+        2,
+        [
+            _make_episode("test_env", "g0", 1.0, [fp_live], ep_id="e0"),
+            _make_episode("test_env", "g0", 0.0, [], ep_id="e1"),
+        ],
+    )
+    pool.record_group(
+        "test_env",
+        _make_task("k1"),
+        2,
+        [
+            _make_episode("test_env", "g1", 1.0, [fp_discarded], ep_id="e2"),
+            _make_episode("test_env", "g1", 1.0, [], ep_id="e3"),
+        ],
+    )
+
+    assert pool.live_snapshot_ids() == {"s-live"}
+    assert {s["id"] for s in ledger.orphans} == {"s-live", "s-discarded"}
+
+    deleted_ids: list[str] = []
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        ids = [s["id"] for s in snaps]
+        deleted_ids.extend(ids)
+        return ids
+
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids=pool.live_snapshot_ids())
+    assert n == 1
+    assert deleted_ids == ["s-discarded"]
+    assert [s["id"] for s in ledger.orphans] == ["s-live"]
+
+    pool.advance_step(next_step=1)
+    assert pool.metrics()["prefix_replay/snapshots_emitted"] == 2.0
+    assert pool.live_snapshot_ids() == {"s-live"}
+
+    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
+    deleted_ids.clear()
+    n2 = await reloaded.sweep(ckpt_dir, _discard, held_ids=set())
+    assert n2 == 1
+    assert deleted_ids == ["s-live"]
+    assert reloaded.orphans == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_sweep_preserves_concurrent_orphan(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+    ledger.orphan([{"id": "s-held"}, {"id": "s-sweep-ok"}])
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        ledger.orphan([{"id": "s-new-during-await"}])
+        return ["s-sweep-ok"]
+
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held"})
+    assert n == 1
+    assert {s["id"] for s in ledger.orphans} == {"s-held", "s-new-during-await"}
+    reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
+    assert {s["id"] for s in reloaded.orphans} == {"s-held", "s-new-during-await"}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_retains_held_snapshot_from_gone_step_in_orphans(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+    ledger.record(1, [{"id": "s-held-from-gone"}, {"id": "s-gone"}])
+
+    deleted: list[str] = []
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        ids = [s["id"] for s in snaps]
+        deleted.extend(ids)
+        return ids
+
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held-from-gone"})
+    assert n == 1
+    assert deleted == ["s-gone"]
+    assert 1 not in ledger.steps
+    assert [s["id"] for s in ledger.orphans] == ["s-held-from-gone"]
+
+    deleted.clear()
+    n2 = await ledger.sweep(ckpt_dir, _discard, held_ids=set())
+    assert n2 == 1
+    assert deleted == ["s-held-from-gone"]
+    assert ledger.orphans == []
+
+
 def test_adopt_in_use_protects_resumed_fork_snapshots_until_group_closes():
-    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5))
+    pool = PrefixReplayPool({"test_env": PrefixReplayConfig(ratio=0.5)})
     fp = ForkPoint(snapshot={"id": "s-adopted"}, restore_path="/tmp/adopted.restore")
     pool.adopt_in_use("g-adopted", "test_env", _make_task("k0"), 4, fp.model_dump(mode="json"))
 
