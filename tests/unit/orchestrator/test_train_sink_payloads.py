@@ -15,7 +15,8 @@ from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.types import Progress
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
-from prime_rl.transports.payload import PayloadHook, sample_payload_urls, wait_for_deletes
+from prime_rl.transports.payload import sample_payload_urls, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
 
 
