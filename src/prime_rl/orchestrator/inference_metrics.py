@@ -380,6 +380,8 @@ class InferenceMetricsCollector:
                 (MetricsEndpoint(router.client, item["role"], item["id"], item["id"]), item["metrics"])
                 for item in response.json()
             ]
+            if not readings and self.on_load is not None:
+                self.on_load([])
             self.has_pd_roles = any(endpoint.role for endpoint, _ in readings)
         else:
             results = await asyncio.gather(*(fetch(endpoint) for endpoint in self.endpoints))
@@ -391,6 +393,9 @@ class InferenceMetricsCollector:
             for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
         ]
         if self.elastic:
+            # A partial exposition must not look like a worker or an entire P/D role disappeared.
+            if len({sample.endpoint.key for sample in samples}) != len(readings):
+                return
             self.previous = {sample.key: self.previous[sample.key] for sample in samples if sample.key in self.previous}
         if not samples:
             return

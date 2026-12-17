@@ -65,6 +65,7 @@ from prime_rl.orchestrator.ckpt import (
     result_env_name,
     setup_ckpt_manager,
     wait_for_writer,
+    write_state,
 )
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane
@@ -102,6 +103,7 @@ from prime_rl.orchestrator.utils import (
 )
 from prime_rl.orchestrator.watcher import WeightWatcher
 from prime_rl.transports.batch import BatchSender, StepBatch
+from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, safe_cancel
 from prime_rl.utils.ckpt_store import (
@@ -203,7 +205,19 @@ class Orchestrator:
             self.ckpt_manager.stale_remote_steps = {
                 s for s in self._startup_remote_steps.orchestrator_committed if s > config.resume.step
             }
-        self._resume_ckpt_path = prepare_resume_path(config, self.ckpt_manager, self.resume_step)
+        self.recover_handoffs = (
+            config.rollout_transport.retain
+            and config.weight_broadcast.type == "modelexpress"
+            and config.weight_broadcast.elastic
+        )
+        handoff = BatchLog(config.output_dir).recover() if self.recover_handoffs else None
+        self.from_handoff = False
+        if handoff is not None and handoff[0] > (self.resume_step or 0):
+            self.from_handoff = True
+            self.resume_step, self._resume_ckpt_path = handoff
+            get_logger().info(f"Recovering retained handoff at step {self.resume_step}")
+        else:
+            self._resume_ckpt_path = prepare_resume_path(config, self.ckpt_manager, self.resume_step)
         self._flush_tasks: set[asyncio.Task[None]] = set()
         # Components read the config when built, so a resumed run restores live updates first.
         self.config = self.restore_live_config(config) if self.resume_step is not None else config
@@ -395,6 +409,7 @@ class Orchestrator:
             self.progress.step = self.resume_step + 1
             if (
                 self._resume_ckpt_path is not None
+                and not self.from_handoff
                 and config.resume is not None
                 and config.resume.remote_url is not None
             ):
@@ -490,11 +505,12 @@ class Orchestrator:
         )
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor when collection is on.
+        elastic = config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.elastic
         self.inference_metrics = InferenceMetricsCollector(
             self.admin_plane.clients,
             roles=config.inference_metrics_roles,
-            on_load=self.concurrency.observe,
-            elastic=config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.elastic,
+            on_load=self.concurrency.observe_pool if elastic else self.concurrency.observe,
+            elastic=elastic,
             log_metrics=config.collect_inference_metrics,
         )
         await self.inference_metrics.start()
@@ -891,7 +907,13 @@ class Orchestrator:
             pull_ckpt, self.pull_ckpt = self.pull_ckpt, None
             await pull_ckpt
         send_start_time = time.perf_counter()
-        send_batch_time = await self.sender.send(step_batch)
+        if self.recover_handoffs:
+            self.train_sink.shipped(batch)
+            state = build_state(self.progress, self.train_source, self.config_state())
+            state["progress"].step = step + 1
+            send_batch_time = await self.sender.send(step_batch, before_offer=lambda path: write_state(state, path))
+        else:
+            send_batch_time = await self.sender.send(step_batch)
         shipped_at = time.perf_counter()
         # The trainer's first step in a process includes its warmup, so its pace counts from the second one
         self.ships += 1
@@ -903,7 +925,8 @@ class Orchestrator:
         wait_for_policy_time = shipped_at - send_start_time - send_batch_time
         # No await since the trainer took the batch: a rollout checkpoint finds the
         # batch either unshipped or shipped.
-        self.train_sink.shipped(batch)
+        if not self.recover_handoffs:
+            self.train_sink.shipped(batch)
         self.progress.step += 1
         final = config.max_steps is not None and step >= config.max_steps
         self.step_loop.move(Phase.FINISHING if final else Phase.COLLECTING)

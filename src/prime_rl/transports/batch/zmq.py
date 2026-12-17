@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import msgspec
@@ -84,7 +84,7 @@ class BatchSender:
         self.socket.bind(f"tcp://{host}:{transport.port}")
         self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{host}:{transport.port})")
 
-    async def send(self, batch: StepBatch) -> float:
+    async def send(self, batch: StepBatch, *, before_offer: Callable[[Path], None] | None = None) -> float:
         """Offer a step's samples to the trainer, and hand them over once every trainer rank
         requested the step. Returns the seconds spent handing the step over, excluding the wait.
         Encoding happens before the wait, so only the hand-off sits between the last request and
@@ -92,6 +92,8 @@ class BatchSender:
         payload = await asyncio.to_thread(self.encoder.encode, batch)
         if self.retain:
             await asyncio.to_thread(self.log.write, self.current_step, payload)
+            if before_offer is not None:
+                await asyncio.to_thread(before_offer, self.log.path(self.current_step).parent)
         step = self.current_step.to_bytes(8, "big")
         # A rank that asked already waits for the step itself: an offer would send it twice.
         rank_to_request = await self._queued_requests()
@@ -257,29 +259,34 @@ class BatchReceiver:
         """Request the current step and block until the sender handed it over."""
         if self.published:
             return
+        request = self.request_encoder.encode(self.request())
         requested = False
         while True:
-            if self.retain and self.payload is None:
-                self.payload = self.log.read(self.current_step)
-                if self.payload is not None:
+            if self.retain and (self.payload is None or not requested):
+                published = self.log.read(self.current_step)
+                if published is not None:
+                    self.payload = published
                     self.published = True
                     return
             if not requested:
-                self.socket.send(self.request_encoder.encode(self.request()))
+                self.socket.send(request)
                 requested = True
-            if self.socket.poll(timeout=LOG_POLL_INTERVAL_MS if self.retain else None):
-                kind, step, payload = self.socket.recv_multipart(copy=False)
-                if int.from_bytes(step.bytes, "big") != self.current_step:
-                    continue  # a late reply to a request for a step that was then read from the log
-                if kind.bytes == OFFER:
-                    # Offered after this rank asked without it: the step itself follows.
-                    if self.payload is None:
-                        self.payload = payload
-                    continue
-                if len(payload):
+            if not self.socket.poll(timeout=LOG_POLL_INTERVAL_MS if self.retain else None):
+                # A replacement orchestrator has no record of our earlier request.
+                requested = False
+                continue
+            kind, step, payload = self.socket.recv_multipart(copy=False)
+            if int.from_bytes(step.bytes, "big") != self.current_step:
+                continue  # a late reply to a request for a step that was then read from the log
+            if kind.bytes == OFFER:
+                # Offered after this rank asked without it: the step itself follows.
+                if self.payload is None:
                     self.payload = payload
-                if self.payload is not None:
-                    return
+                continue
+            if len(payload):
+                self.payload = payload
+            if self.payload is not None:
+                return
 
     def batch(self) -> StepBatch:
         """The current step, once ``poll`` or ``wait`` has it."""

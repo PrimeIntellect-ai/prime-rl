@@ -194,16 +194,20 @@ class ElasticRouter:
         workers = self.live.workers if self.live else ()
         ids = self.ids
         results = await asyncio.gather(*(self.fetch(w, "/metrics") for w in workers))
+        if any(not result for result in results) or any(w not in ids for w in workers):
+            raise web.HTTPServiceUnavailable(text="Incomplete pool scrape")
         return web.json_response(
             [
                 {"id": ids[w], "role": None if w.role == "inference" else w.role, "metrics": text}
                 for w, text in zip(workers, results, strict=True)
-                if text and w in ids
             ]
         )
 
     async def forward(self, request):
-        if self.live is None and request.method == "POST" and request.path != "/finish_session":
+        if self.live is None and request.method == "POST":
+            if request.path == "/finish_session":
+                # The retired router owns this affinity and drops it on exit.
+                return web.Response(status=204)
             # Preserve in-flight rollouts across a scale-to-zero interval.
             try:
                 await asyncio.wait_for(self.ready.wait(), timeout=self.config.router.request_timeout_secs)

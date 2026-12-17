@@ -531,3 +531,31 @@ def test_trainer_no_longer_fed_after_a_fed_hold_steps_up_not_below_the_starving_
 
     run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=unfed_after_the_hold)
     assert surplus[0] == 0.9 and min(pool.limits) >= 95 and ctl.max_inflight > 100
+
+
+def test_elastic_pool_relearns_capacity_without_cancelling():
+    ctl, pool = controller()
+    ctl.observe_pool([engine(), engine("e1")])
+    ctl.observe_pool([engine()])
+    assert pool.limits[-1] == 50
+    assert ctl.capacity == 1_000_000
+    assert ctl.draining and not pool.cancelled
+    ctl.observe_pool([])
+    assert pool.limits[-1] == 0
+    assert ctl.gauges()["concurrency/max_inflight"] == 0
+    ctl.observe_pool([engine("e2"), engine("e3")])
+    assert pool.limits[-1] == 75
+    assert ctl.capacity == 2_000_000
+    assert set(ctl.capacity_by_engine) == {"e2", "e3"}
+    ctl.set_target(40)
+    ctl.observe_pool([engine("e2")])
+    assert pool.limits[-1] == 40
+
+
+def test_elastic_prefill_shrink_protects_decode():
+    ctl, pool = controller()
+    workers = [engine("p1", "prefill"), engine("d", "decode")]
+    ctl.observe_pool([*workers, engine("p2", "prefill")])
+    ctl.observe_pool(workers)
+    assert pool.limits[-1] == 50
+    assert ctl.capacity == 1_000_000
