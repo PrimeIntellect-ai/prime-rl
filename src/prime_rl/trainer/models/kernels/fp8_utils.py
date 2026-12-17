@@ -116,6 +116,14 @@ def _build_grouped_layout_kernel(
         block_idx += 1
 
 
+def e4m3_round_trip(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """`x` cast to unscaled e4m3 (saturating) and back, as `dtype`, with a straight-through gradient."""
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    x = x.float().clamp(-fp8_max, fp8_max)
+    rounded = x.detach().to(torch.float8_e4m3fn).float()
+    return (x + (rounded - x).detach()).to(dtype)
+
+
 @triton.jit
 def _nan_max(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)

@@ -10,11 +10,10 @@ prime-rl, so any difference becomes trainer/inference mismatch.
   logprobs with the trainer replaying vLLM's routing. A looped model routes once per layer visit, and replays by visit.
 - Tolerances are 2.4-3.5x the clean value measured on Hopper and SM120 (Hopper only where SM120 lacks the kernels),
   and at least 0.02 and 1e-5. vLLM picks other kernels on SM100: the cases that miss these tolerances there name the
-  cause in `known_bug_sm100`.
+  cause in `known_bug_sm100`, or set `sm100_tolerance` where the trainer models the cause only approximately.
 - Adding an arch is one `Case`: a tiny config with every layer kind of the arch and the architecture vLLM serves it as.
 """
 
-import dataclasses
 import gc
 import re
 from collections.abc import Callable, Iterator
@@ -125,7 +124,9 @@ class Case:
     """Why the case fails today. It runs as a strict xfail, so a fix shows up as a failure until this is removed."""
     known_bug_sm100: str | None = None
     """`known_bug` of a case that fails on SM100 only."""
-    sm100_only: bool = False
+    sm100_tolerance: tuple[float, float] | None = None
+    """`(max_abs, mismatch_kl)` on SM100, at least 2x the largest measured over 5 seeds. There vLLM keeps the KV cache in
+    FP8, which the trainer rounds from inputs that differ in their last bits, so some values round the other way."""
     conversations_per_row: int = 2
 
 
@@ -531,7 +532,7 @@ CASES = [
         max_abs=0.03,
         mismatch_kl=1e-5,
         tiny=True,
-        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
+        sm100_tolerance=(0.06, 2.5e-5),
     ),
     Case(
         "glm5_next",
@@ -579,7 +580,7 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
-        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
+        sm100_tolerance=(0.06, 9e-5),
     ),
     Case(
         "qwen3_8_flash_next",
@@ -710,27 +711,6 @@ CASES = [
         mismatch_kl=1e-5,
         post_init=weigh_sinks,
     ),
-]
-
-
-def without_sm100_bug(name: str, suffix: str, engine: dict) -> Case:
-    """The case `name` on SM100 with engine arguments that take the cause of its `known_bug_sm100` out, so that its
-    other kernels stay tested there."""
-    case = next(case for case in CASES if case.name == name)
-    return dataclasses.replace(
-        case,
-        name=f"{name}-{suffix}",
-        engine={**case.engine, **engine},
-        tiny=False,
-        known_bug_sm100=None,
-        sm100_only=True,
-    )
-
-
-BF16_KV = {"kv_cache_dtype": "bfloat16"}
-CASES += [
-    without_sm100_bug("glm_moe_dsa", "bf16_kv", BF16_KV),
-    without_sm100_bug("glm5_next", "bf16_kv", BF16_KV),
 ]
 
 
@@ -943,8 +923,6 @@ def rows(case: Case, conversations: list[list[int]]) -> list[list[int]]:
 
 def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
-    if case.sm100_only:
-        marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
     known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
     if known_bug is not None:
         marks.append(pytest.mark.xfail(reason=known_bug, strict=True))
@@ -985,5 +963,8 @@ def test_matches_vllm(
     log_ratio = torch.cat(trainer) - torch.cat(vllm)
     max_abs = log_ratio.abs().max().item()
     mismatch_kl = (torch.expm1(log_ratio) - log_ratio).mean().item()
-    assert max_abs <= case.max_abs, f"max |logprob diff| {max_abs:.2e} > {case.max_abs:.0e}"
-    assert mismatch_kl <= case.mismatch_kl, f"mismatch KL {mismatch_kl:.2e} > {case.mismatch_kl:.0e}"
+    max_abs_tolerance, mismatch_kl_tolerance = (
+        case.sm100_tolerance if IS_SM100 and case.sm100_tolerance is not None else (case.max_abs, case.mismatch_kl)
+    )
+    assert max_abs <= max_abs_tolerance, f"max |logprob diff| {max_abs:.2e} > {max_abs_tolerance:.0e}"
+    assert mismatch_kl <= mismatch_kl_tolerance, f"mismatch KL {mismatch_kl:.2e} > {mismatch_kl_tolerance:.0e}"

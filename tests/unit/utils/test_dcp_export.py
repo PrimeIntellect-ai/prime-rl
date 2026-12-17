@@ -469,7 +469,13 @@ def test_a_run_config_saved_by_an_older_version_resolves(tmp_path, exporter, mon
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
     config_dir = tmp_path / "run" / "configs" / "latest" / "resolved"
     config_dir.mkdir(parents=True)
-    model = {"name": "Qwen/Qwen3-0.6B", "init_from": None, "conversion_dir": None, "debug": {"random_init": False}}
+    model = {
+        "name": "Qwen/Qwen3-0.6B",
+        "init_from": None,
+        "conversion_dir": None,
+        "dsv4_kv_precision": "fp8",
+        "debug": {"random_init": False},
+    }
     (config_dir / "trainer.json").write_text(json.dumps({"model": model, "tokenizer": {"name": "Qwen/Qwen3-0.6B"}}))
 
     model_config, _ = exporter.resolve_run_configs(tmp_path / "run" / "checkpoints" / "step_1")
