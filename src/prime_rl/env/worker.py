@@ -29,6 +29,7 @@ from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
+    FORK_POINTS_KEY,
     ForkPoint,
     fork_point_scope,
     is_fork_point_acknowledged,
@@ -55,7 +56,7 @@ from prime_rl.monitors.file.traces.index import index_record
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import confined, is_file_name
+from prime_rl.utils.pathing import confined, is_file_name, save_root
 
 if TYPE_CHECKING:
     from prime_rl.configs.blocks.algorithm import ActionLossType
@@ -235,6 +236,36 @@ def read_restore(path: str) -> tuple[str, dict] | None:
     except Exception as e:  # noqa: BLE001 - the episode starts over instead
         get_logger().warning(f"Could not read restore file {path}, so its episode starts over - {e!r}")
         return None
+
+
+def spill_fork_restores(episode: Episode) -> None:
+    """Spill any inline ``ForkPoint.restore`` payloads on ``episode`` to ``<run_dir>/prefix_replay/``
+    so ``EpisodeHead`` stays small over ZMQ while preserving all snapshot refs for GC."""
+    root = save_root()
+    if root is None:
+        return
+    to_spill: list[tuple[dict, ForkPoint, str]] = []
+    for trace in episode.traces:
+        raw = trace.info.get(FORK_POINTS_KEY)
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            if isinstance(entry, dict) and isinstance(entry.get("restore"), dict) and not entry.get("restore_path"):
+                fp = ForkPoint.model_validate(entry)
+                to_spill.append((entry, fp, uuid.uuid4().hex))
+    if not to_spill:
+        return
+    spill_dir = root / "prefix_replay"
+    paths = write_restores(spill_dir, [(file_id, entry["restore"]) for entry, _, file_id in to_spill])
+    for (entry, fp, _), path in zip(to_spill, paths, strict=True):
+        if path is None:
+            continue
+        entry.pop("restore", None)
+        entry["restore_path"] = str(path)
+        all_snaps = fp.all_snapshots()
+        if all_snaps:
+            entry["snapshots"] = all_snaps
+            entry.pop("snapshot", None)
 
 
 class EnvWorker:
@@ -445,6 +476,7 @@ class EnvWorker:
         stamp_dispatch(episode, req.run, req.env_name, req.group_id)
 
         def reply() -> RunResponse:
+            spill_fork_restores(episode)
             response = RunResponse(head=episode_head(episode).model_dump(mode="json"))
             if req.record is not None:
                 response.record = episode.to_json(float_decimals=req.record.float_decimals)
