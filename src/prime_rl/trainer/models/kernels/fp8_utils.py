@@ -258,7 +258,9 @@ def _grouped_per_token_fp8_kernel(
         y.to(tl.float8e4nv),
         mask=valid_rows[:, None] & valid_cols[None, :],
     )
-    tl.store(sf_ptr + dst_rows_i64 * stride_sm + pid_k * stride_sk, scale, mask=valid_rows)
+    # Rows outside every group get the floor's scale: DeepGEMM packs the scales of all rows into UE8M0 on SM100, and
+    # traps (CUDA_ERROR_LAUNCH_FAILED) on one that is not a power of two.
+    tl.store(sf_ptr + dst_rows_i64 * stride_sm + pid_k * stride_sk, scale)
 
 
 @triton.jit
