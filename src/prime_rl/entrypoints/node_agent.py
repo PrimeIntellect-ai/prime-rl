@@ -13,7 +13,8 @@ and watches them:
   exit code to ``done_dir/stop``, which stops the agents of the other nodes too, then stops its processes and exits
   with that code.
 - To stop a process, the agent sends SIGTERM to its process group, and SIGKILL once its ``stop_grace_s`` passes. A
-  trainer finishes its checkpoint in flight in that time.
+  trainer finishes its checkpoint in flight in that time. A SIGTERM during the stop changes nothing; a Ctrl-C kills
+  the rest at once.
 
 Each process does its own startup (``prime_rl.utils.startup``), so the agent sets no other env.
 """
@@ -250,23 +251,26 @@ class NodeAgent:
         return code
 
     def stop(self) -> None:
-        """SIGTERM every process of this node, and SIGKILL each one that outlives its ``stop_grace_s``."""
+        """SIGTERM every process of this node, and SIGKILL each one that outlives its ``stop_grace_s``. A Ctrl-C
+        during the wait kills the rest at once."""
         for process in self.started.values():
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
         start = time.monotonic()
         left = dict(self.started)
-        while left:
-            for (key, rank), process in list(left.items()):
-                if process.poll() is not None and not group_alive(process.pid):
-                    del left[(key, rank)]
-                elif time.monotonic() - start > self.launch.components[key].stop_grace_s:
-                    get_logger().warning(f"Killing {key} (node rank {rank}): it outlived its stop grace")
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    del left[(key, rank)]
-            time.sleep(0.2)
+        try:
+            while left:
+                for (key, rank), process in list(left.items()):
+                    if process.poll() is not None and not group_alive(process.pid):
+                        del left[(key, rank)]
+                    elif time.monotonic() - start > self.launch.components[key].stop_grace_s:
+                        get_logger().warning(f"Killing {key} (node rank {rank}): it outlived its stop grace")
+                        kill_group(process)
+                        del left[(key, rank)]
+                time.sleep(0.2)
+        finally:
+            for process in left.values():
+                kill_group(process)
         self.running.clear()
 
     def __enter__(self) -> "NodeAgent":
@@ -277,6 +281,8 @@ class NodeAgent:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        # The stop has begun: another SIGTERM must not end it before every process is gone.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if exc_type is not None and self.exit_code is None:
             self.exit_code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
             get_logger().warning(f"Stopping every process ({exc_type.__name__})")
@@ -290,6 +296,13 @@ class NodeAgent:
                 self.stop()
             finally:
                 signal.signal(signal.SIGTERM, self.previous_handler)
+
+
+def kill_group(process: subprocess.Popen) -> None:
+    """SIGKILL the process group of ``process``, and reap it."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
 
 
 @contextmanager

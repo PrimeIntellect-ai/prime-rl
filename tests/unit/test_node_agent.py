@@ -229,6 +229,34 @@ def test_an_agent_sees_the_markers_that_nfs_still_caches_as_missing(tmp_path, mo
     assert agent.stopped_elsewhere() == 3
 
 
+@pytest.mark.parametrize(("second", "finishes"), [(signal.SIGTERM, True), (signal.SIGINT, False)])
+def test_a_second_signal_during_a_stop_leaves_no_process(tmp_path, second, finishes):
+    """A second SIGTERM lets a slow process use its grace; a second Ctrl-C kills it at once."""
+    slow = (
+        "import os, signal, sys, time; from pathlib import Path; out = Path(sys.argv[-1]).parents[3];"
+        " signal.signal(signal.SIGTERM, lambda *_: ((out / 'stopping').touch(), time.sleep(3), (out / 'saved').touch(), sys.exit(143)));"
+        " (out / 'pid').write_text(str(os.getpid())); time.sleep(60)"
+    )
+    config_dir = launch(tmp_path, {"trainer": python(slow, stop_grace_s=30)})
+    command = [sys.executable, "-m", "prime_rl.entrypoints.node_agent", str(config_dir / LAUNCH_FILE)]
+    agent = subprocess.Popen([*command, "--node", "0", "--hosts", "localhost"], start_new_session=True)
+
+    def wait_for(name: str) -> None:
+        deadline = time.monotonic() + 60
+        while not (tmp_path / name).exists():
+            assert time.monotonic() < deadline, f"{name} never appeared"
+            time.sleep(0.05)
+
+    wait_for("pid")
+    agent.send_signal(signal.SIGTERM)
+    wait_for("stopping")
+    agent.send_signal(second)
+    agent.wait(timeout=30)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+    assert (tmp_path / "saved").exists() == finishes
+
+
 def test_a_stop_reaches_the_children_of_a_process_that_exited(tmp_path):
     orphan = tmp_path / "orphan.pid"
     leave_child = (
