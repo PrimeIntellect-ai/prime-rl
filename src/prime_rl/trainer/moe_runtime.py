@@ -5,24 +5,32 @@ from torch import nn
 from torch.distributed import ProcessGroup
 from torch.distributed.tensor.parallel import parallelize_module
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.moe import (
     BF16MoEComputeConfig,
     DeepEPMoEDispatchConfig,
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
-    ModelConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     NVFP4MoEComputeConfig,
     TorchMoEDispatchConfig,
 )
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
+from prime_rl.trainer.distributed.per_rank.compute import GatheredCompute
+from prime_rl.trainer.distributed.per_rank.copy_engine_transport import copy_engine_transport
+from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDispatcher, FusedPerRankTokenDispatcher
+from prime_rl.trainer.distributed.per_rank.gathered import GatheredBf16Compute
+from prime_rl.trainer.distributed.per_rank.gathered_dispatcher import GatheredTokenDispatcher
+from prime_rl.trainer.distributed.per_rank.gathered_fp8 import GatheredFp8Compute
+from prime_rl.trainer.distributed.per_rank.transport import local_transport, nccl_transport
 from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
     LocalTokenDispatcher,
     MXFP8TorchTokenDispatcher,
     TorchTokenDispatcher,
 )
+from prime_rl.trainer.models.kernels.fp8_utils import ue8m0_for_device
 from prime_rl.trainer.models.layers.expert_compute import (
     BF16ExpertCompute,
     DeepGemmFP8ExpertCompute,
@@ -42,20 +50,28 @@ from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
 
 
-def setup_moe_comm_env(config: ModelConfig) -> None:
+def setup_moe_comm_env(config: TrainerModelConfig) -> None:
     """Environment the MoE dispatch needs before torch distributed creates NCCL communicators."""
     dispatch = config.moe.dispatch
     if isinstance(dispatch, MegaMoeMoEDispatchConfig):
         default_nccl_max_ctas(dispatch.num_reserved_sms, num_concurrent_nccl_kernels(config.dp_replicate))
 
 
-def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
+def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
     compute = config.moe.compute
     if isinstance(compute, BF16MoEComputeConfig):
         if compute.backend == "sonicmoe":
             from prime_rl.trainer.models.layers.sonic_moe import SonicMoEExpertCompute
 
             return SonicMoEExpertCompute()
+        if compute.backend == "gathered":
+            capability = torch.cuda.get_device_capability()
+            if capability[0] != 9:
+                raise RuntimeError(
+                    f'model.moe.compute.backend = "gathered" runs SM90 GEMM configs, but this device is '
+                    f"SM{capability[0]}{capability[1]}."
+                )
+            return GatheredBf16Compute()
         return BF16ExpertCompute()
     if isinstance(compute, DeepGemmFP8MoEComputeConfig):
         if importlib.util.find_spec("vllm.third_party.deep_gemm") is None:
@@ -65,6 +81,14 @@ def _resolve_expert_compute(config: ModelConfig) -> ExpertCompute:
             raise RuntimeError(
                 f"DeepGEMM FP8 expert compute requires SM90 or SM100, but this device is SM{capability[0]}{capability[1]}."
             )
+        if compute.backend == "gathered":
+            if ue8m0_for_device():
+                raise ValueError(
+                    'model.moe.compute.backend = "gathered" with deepgemm_fp8 interleaves the gate_up rows of its FP8 '
+                    "all-gather, which needs fp32 block scales (SM90), but this device is "
+                    f'SM{capability[0]}{capability[1]}; set backend = "grouped" for the grouped FP8 experts.'
+                )
+            return GatheredFp8Compute(fp8_dispatch=compute.fp8_dispatch)
         return DeepGemmFP8ExpertCompute()
     if isinstance(compute, MXFP8MoEComputeConfig):
         import prime_kernels
@@ -111,7 +135,7 @@ def _resolve_mega_moe_compute(
     return MegaMoEExpertCompute(**kwargs, precision=dispatch.precision, four_over_six=dispatch.four_over_six)
 
 
-def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> None:
+def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     moe_layers = [module for module in model.modules() if isinstance(module, MoE)]
     if not moe_layers:
         if config.moe != MoERuntimeConfig():
@@ -159,8 +183,37 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
             selected_compute.validate_top_k(moe.router.top_k)
         compute = selected_compute if moe in selected_moes else bf16_compute
         moe.experts.set_compute(compute)
-        if ep_mesh is None:
-            token_dispatcher = LocalTokenDispatcher(
+        if isinstance(compute, GatheredCompute):
+            if moe.score_before_experts:
+                raise ValueError(
+                    "The gathered expert compute applies the routing weights after the experts: it needs "
+                    "score_before_experts=False."
+                )
+            group = None if ep_mesh is None else ep_mesh.get_group()
+            if group is None:
+                transport = local_transport()
+            elif isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.copy_engine:
+                if parallel_dims.ep > torch.cuda.device_count():
+                    raise ValueError(
+                        f"model.moe.dispatch.copy_engine needs the expert-parallel group inside one node (model.ep = "
+                        f"{parallel_dims.ep}, {torch.cuda.device_count()} GPUs per node)."
+                    )
+                # Inductor's peak-memory reordering moves the shared expert's backward ahead of the start of the
+                # combine gradient's transfer, which then runs beside nothing.
+                torch._inductor.config.reorder_for_peak_memory = False
+                transport = copy_engine_transport(group)
+            else:
+                transport = nccl_transport(group)
+            token_dispatcher = GatheredTokenDispatcher(
+                num_experts=moe.experts.num_experts,
+                top_k=moe.router.top_k,
+                group=group,
+                transport=transport,
+                compute=compute,
+            )
+        elif ep_mesh is None:
+            per_rank = isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.token_copies == "per_rank"
+            token_dispatcher = (FusedLocalTokenDispatcher if per_rank else LocalTokenDispatcher)(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 token_group_alignment=compute.token_group_alignment,
@@ -174,7 +227,8 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
                     group=ep_mesh.get_group(),
                 )
             else:
-                token_dispatcher = TorchTokenDispatcher(
+                per_rank = dispatch.token_copies == "per_rank"
+                token_dispatcher = (FusedPerRankTokenDispatcher if per_rank else TorchTokenDispatcher)(
                     num_experts=moe.experts.num_experts,
                     top_k=moe.router.top_k,
                     token_group_alignment=compute.token_group_alignment,
@@ -198,6 +252,16 @@ def configure_moe_runtime(model: nn.Module, config: ModelConfig, parallel_dims: 
 
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
+        fp8_compute = (DeepGemmFP8ExpertCompute, GatheredFp8Compute)
+        if isinstance(compute, fp8_compute) and config.moe.compute.fp8_all_gather:
+            from prime_rl.trainer.models.layers.fp8_expert_weights import all_gather_expert_weights_in_fp8
+
+            shard_mesh = "dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp"
+            all_gather_expert_weights_in_fp8(
+                moe.experts,
+                parallel_dims.get_mesh(shard_mesh).size(),
+                interleave_gate_up=isinstance(compute, GatheredFp8Compute),
+            )
 
     get_logger().info(
         f"Configured {len(selected_moes)}/{len(moe_layers)} MoE layers with compute={type(selected_compute).__name__}, "

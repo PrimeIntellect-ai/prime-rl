@@ -10,8 +10,8 @@ prime-rl uses [`pydantic-config`](https://github.com/PrimeIntellect-ai/pydantic-
 ## Loading and composition
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml                                  # single TOML
-uv run rl @ examples/basic/reverse-text/rl.toml --max-steps 50                   # CLI override
+uv run rl @ dev/examples/reverse-text/rl.toml                                  # single TOML
+uv run rl @ dev/examples/reverse-text/rl.toml --max-steps 50                   # CLI override
 uv run rl @ base.toml @ overlay.toml                                       # left-to-right merge
 uv run rl --model @ model.toml --orchestrator @ orch.toml                  # nested section files
 uv run rl @ base.toml --trainer @ trainer.toml --trainer.optim.lr 1e-3     # mixed
@@ -92,7 +92,6 @@ In TOML, an empty section header (`[ckpt]`) does the same.
 
 ## Key files
 
-- `packages/prime-rl-configs/src/prime_rl/` — config classes under `configs/`; `utils/config.py` re-exports `BaseConfig` and `cli`
-- `dev/` — minimal debug configs
+- `packages/prime-rl-configs/src/prime_rl/configs/` — `entrypoints/` holds the public configs users write (`RLConfig`, `SFTConfig`, ...); `components/` holds the configs each process reads (`TrainerConfig`, `OrchestratorConfig`, `RouterConfig`, ...); `blocks/` holds the blocks that several modules use; `base.py` holds `BaseConfig` and the entrypoint/component contract. Find a field by its TOML path (`[trainer.optim]` → `components/trainer/optim.py`); the layout rules are in the package README. `utils/config.py` re-exports `cli`
+- `dev/` — debug configs and small environment runs (e.g. `examples/reverse-text/`)
 - `recipes/` — frontier-model configs, one folder per model
-- `examples/` — full example configs

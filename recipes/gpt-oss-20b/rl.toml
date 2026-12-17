@@ -1,0 +1,31 @@
+# GPT-OSS 20B (MoE, LoRA) RL at 64k context.
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
+#
+#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
+#   uv run rl @ recipes/gpt-oss-20b/rl.toml @ recipes/gpt-oss-20b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+
+seq_len = 65536
+
+[slurm]
+
+[model]
+name = "unsloth/gpt-oss-20b-BF16"
+
+[trainer.model.lora]
+
+[trainer.optim]
+type = "adamw"
+lr = 3e-5
+
+[orchestrator.renderer]
+name = "gpt-oss"
+
+[inference.vllm]
+max_model_len = 65536
+enable_prefix_caching = true
+tool_call_parser = "openai"
+
+[ckpt]
+interval = 10
+keep_last = 3

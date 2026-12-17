@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.monitors.prime import launch_run
 
 
@@ -18,7 +18,7 @@ def main() -> None:
     kind, path, *command = sys.argv[1:]
     config_cls = {"rl": RLConfig, "sft": SFTConfig, "pretrain": PretrainConfig}[kind]
     config = config_cls.model_validate_json(Path(path).read_text())
-    prime = config.orchestrator.monitors.prime if isinstance(config, RLConfig) else config.monitors.prime
+    prime = config.monitors.prime
     step: subprocess.Popen | None = None
 
     def forward(signum: int, frame: Any) -> None:

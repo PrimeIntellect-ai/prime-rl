@@ -10,11 +10,10 @@ import pytest
 import verifiers.v1 as vf
 from pydantic import ValidationError
 
-from prime_rl.configs.orchestrator import (
+from prime_rl.configs.components.orchestrator import OrchestratorConfig, PrefixReplayConfig
+from prime_rl.configs.components.orchestrator.curriculum import (
     CurriculumConfig,
     DifficultyPoolSamplerConfig,
-    OrchestratorConfig,
-    PrefixReplayConfig,
 )
 from prime_rl.env.fork import (
     FORK_DEPTH_KEY,

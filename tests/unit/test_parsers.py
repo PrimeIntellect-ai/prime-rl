@@ -1,6 +1,7 @@
 import pytest
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_parser
 
 # (model_name, expected_tool_call_parser, expected_reasoning_parser)
@@ -96,6 +97,9 @@ EXPECTED_PARSERS: list[tuple[str, str | None, str | None]] = [
     ("Qwen/Qwen3.5-397B-A17B", "qwen3_coder", "qwen3"),
     # Qwen3.6
     ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", "qwen3"),
+    # Qwen4
+    ("Qwen/Qwen4-35B-A3B", "qwen4", "qwen4"),
+    ("Qwen/Qwen4-35B-A3B-FP8", "qwen4", "qwen4"),
     # Qwen3.8
     ("Qwen/Qwen3.8-27B", "qwen3_coder", "qwen3"),
     ("Qwen/Qwen3.8-27B-FP8", "qwen3_coder", "qwen3"),
@@ -137,7 +141,7 @@ def test_inference_config_none_disables_parser():
 
 
 def test_to_namespace_resolves_parsers():
-    config = InferenceConfig(vllm={"model": "deepseek-ai/DeepSeek-V3.2"})
+    config = EngineConfig(vllm={"model": "deepseek-ai/DeepSeek-V3.2"})
     ns = config.to_namespace()
     assert ns.tool_call_parser == "deepseek_v32"
     assert ns.reasoning_parser == "deepseek_r1"
@@ -147,7 +151,7 @@ def test_to_namespace_resolves_parsers():
 
 def test_to_namespace_none_strips_parser_attrs_from_namespace():
     """vLLM doesn't accept None for these — they must be removed, not passed through."""
-    config = InferenceConfig(
+    config = EngineConfig(
         vllm={"model": "Qwen/Qwen3-4B", "tool_call_parser": None, "reasoning_parser": None},
     )
     ns = config.to_namespace()
@@ -157,7 +161,7 @@ def test_to_namespace_none_strips_parser_attrs_from_namespace():
 
 
 def test_to_namespace_unknown_model_disables_auto_tool_choice():
-    config = InferenceConfig(vllm={"model": "some/unknown-model"})
+    config = EngineConfig(vllm={"model": "some/unknown-model"})
     ns = config.to_namespace()
     assert not hasattr(ns, "tool_call_parser")
     assert ns.enable_auto_tool_choice is False
@@ -166,7 +170,7 @@ def test_to_namespace_unknown_model_disables_auto_tool_choice():
 def test_to_namespace_passes_through_unknown_args():
     """Untyped [inference.vllm] keys land on the namespace verbatim, with CLI-style
     string values JSON-coerced."""
-    config = InferenceConfig(
+    config = EngineConfig(
         vllm={"model": "Qwen/Qwen3-4B", "max_num_seqs": "256", "kv-cache-dtype": "fp8"},
     )
     ns = config.to_namespace()

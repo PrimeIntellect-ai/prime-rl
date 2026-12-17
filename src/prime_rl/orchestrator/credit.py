@@ -21,6 +21,11 @@ ADVANTAGE_KEY = "advantage"
 RL_WEIGHT_KEY = "rl_weight"
 """``trace.info`` key of the trace's rl loss weight; unset means 1.0."""
 
+SHAPED_REWARD_KEY = "shaped_reward"
+"""``trace.info`` key of the reward the trace's advantage derives from, after all of the algorithm's
+shaping: ``advantage = shaped_reward - baseline``. Unset where the advantage is not a reward minus a
+baseline."""
+
 
 def branch_token_advantages(trace: TraceHead) -> dict[int, np.ndarray] | None:
     """The advantages of a trace credited per token, by branch index: one per trainable token
@@ -63,3 +68,8 @@ def advantage_values(trace: TraceHead) -> np.ndarray | None:
 def trace_rl_weight(trace: TraceHead) -> float | None:
     """The trace's rl loss weight, or None if it was assigned none."""
     return trace.info.get(RL_WEIGHT_KEY)
+
+
+def trace_shaped_reward(trace: TraceHead) -> float | None:
+    """The reward the trace's advantage derives from, or None if it was assigned none."""
+    return trace.info.get(SHAPED_REWARD_KEY)

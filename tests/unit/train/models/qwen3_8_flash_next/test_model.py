@@ -7,11 +7,11 @@ from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, apply_prim
 from prime_rl.trainer.models.kernels.qwen3_8_hyper_connection import launch
 from prime_rl.trainer.models.qwen3_8_flash_next import (
     Qwen3_8FlashNextConfig,
-    Qwen3_8FlashNextForCausalLM,
     Qwen3_8FlashNextTextConfig,
     Qwen3_8FlashNextVisionConfig,
 )
 from prime_rl.trainer.models.qwen3_8_flash_next.hyper_connection import HyperConnection
+from prime_rl.trainer.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import Qwen3_8FlashNextForCausalLM
 from prime_rl.trainer.perf import FlopCounter
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
 

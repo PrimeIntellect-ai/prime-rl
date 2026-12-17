@@ -140,7 +140,9 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
-        return name.endswith(("mamba.A_log", "mamba.D", "mlp.router.selection_bias"))
+        # FSDP casts mamba.A_log and mamba.D to bf16 in the trainer forward pass, so transfer them in bf16
+        # to match trainer numerics (and vLLM's bf16 D) instead of sending unrounded fp32 masters.
+        return name.endswith("mlp.router.selection_bias")
 
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:

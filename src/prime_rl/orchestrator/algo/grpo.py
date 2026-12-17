@@ -5,13 +5,10 @@ from typing import TYPE_CHECKING
 import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
-from prime_rl.configs.algorithm import (
-    CostLengthPenaltyConfig,
-    GRPOAlgoConfig,
-    LinearSubagentLengthPenaltyConfig,
-)
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
-from prime_rl.orchestrator.algo.routing import assign_advantage, assign_rl_weight
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
+from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -77,8 +74,8 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or not (rewards > 0).any():
-            # A group where every rollout failed has no success to keep, so it is not charged for length.
+        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
+            # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
@@ -123,9 +120,8 @@ class GRPOAlgorithm(Algorithm):
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        advantages = shaped_rewards - baseline
-        for trace, advantage in zip(traces, advantages.tolist(), strict=True):
-            assign_advantage(trace, advantage)
+        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
+            assign_reward_advantage(trace, shaped_reward, baseline.item())
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the

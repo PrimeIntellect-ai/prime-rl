@@ -154,6 +154,7 @@ from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
@@ -774,7 +775,7 @@ class DeepseekV4Compressor(nn.Module):
         nn.init.zeros_(self.position_bias)
 
 
-class DeepseekV4Indexer(nn.Module):
+class DeepseekV4Indexer(SparseIndexer):
     """Lightning Indexer: picks the `index_topk` compressed entries each query may read.
 
     Every query gets `index_topk` picks, the width the kernel pads to. An early query has fewer

@@ -13,8 +13,10 @@ import numpy as np
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import GRPOAlgoConfig
-from prime_rl.configs.orchestrator import CheckpointConfig, CurriculumConfig, OrchestratorConfig
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
+from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import orchestrator as orchestrator_module
@@ -34,7 +36,7 @@ from prime_rl.orchestrator.ckpt import (
     write_open_work,
     write_state,
 )
-from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -50,7 +52,8 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.transports import payload
-from prime_rl.transports.payload import PayloadHook, delete_payloads, wait_for_deletes
+from prime_rl.transports.payload import delete_payloads, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils import pathing
 from prime_rl.utils.pathing import kept_ckpt_steps
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
@@ -77,7 +80,6 @@ def sink(*, batch_size=100, names=("test",), group_size=None) -> TrainSink:
     )
     return TrainSink(
         config,
-        tokenizer=None,
         train_envs=SimpleNamespace(get=lambda name: env, names=list(names)),
         progress=Progress(),
         batch_size=batch_size,
@@ -110,8 +112,10 @@ def kept(hook: PayloadHook) -> vf.Trace:
     return t
 
 
-def restore_ref(trace_id: str, directory="/ckpt") -> RestoreRef:
-    return RestoreRef(trace_id=trace_id, path=f"{directory}/{trace_id}.restore", snapshot={"id": f"s-{trace_id}"})
+def restore_ref(episode_id: str, directory="/ckpt") -> RestoreRef:
+    return RestoreRef(
+        episode_id=episode_id, path=f"{directory}/{episode_id}.restore", snapshots=[{"id": f"s-{episode_id}"}]
+    )
 
 
 def test_the_sink_state_round_trips_through_the_checkpoint_file(tmp_path):
@@ -322,6 +326,7 @@ class FakeEnv:
 
 def dispatcher(env: FakeEnv) -> Dispatcher:
     d = Dispatcher.__new__(Dispatcher)
+    d.foreign = set()
     d.train_envs = SimpleNamespace(get=lambda name: env)
     d.eval_envs = None
     d.train_scheduling_disabled = False
@@ -333,12 +338,68 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.current_inflight = 0
     d.admissions_in_window = 0
     d.inflight = {}
+    d._completed = deque()
+    d._wakeup = asyncio.Event()
     d.groups = {}
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
+    d._live_write = None
     d.out_q = asyncio.Queue()
     return d
+
+
+def test_live_overflow_preserves_discards_and_order(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.dispatcher.LIVE_EVENT_CAP", 4)
+    d = dispatcher(FakeEnv())
+    d.live_dropped = False
+    d._live_deltas = 0
+    for i in range(3):
+        d.queue_live({"delta": {"trace": str(i)}})
+    discard = {"delta": {"trace": "2", "discard": True}}
+    d.queue_live(discard)
+    d.queue_live({"delta": {"trace": "3"}})
+    d.live_events.append({"done": "3"})
+    assert not d.live_dropped
+    d.queue_live({"delta": {"trace": "4"}})
+    assert d.live_events == [discard, {"delta": {"trace": "3"}}, {"done": "3"}, {"delta": {"trace": "4"}}]
+
+
+def test_shutdown_waits_for_the_active_live_write_without_replaying_it(monkeypatch):
+    async def run():
+        d = dispatcher(FakeEnv())
+        d._live_deltas = 0
+        d.live_events = [{"done": "first"}]
+        started, release = asyncio.Event(), asyncio.Event()
+        writes = []
+
+        async def write(events):
+            started.set()
+            await release.wait()
+            writes.append(events)
+
+        monkeypatch.setattr("prime_rl.monitors.log_live", write)
+        flush = asyncio.create_task(d.flush_live())
+        await started.wait()
+        d.live_events.append({"done": "last"})
+        # Cancel twice so the first flush abandons its join; the follow-up flush
+        # must still wait for the shielded write before writing cleanup events.
+        flush.cancel()
+        await asyncio.sleep(0)
+        assert not flush.done()
+        flush.cancel()
+        await asyncio.gather(flush, return_exceptions=True)
+        assert flush.cancelled()
+
+        final = asyncio.create_task(d.flush_live())
+        await asyncio.sleep(0)
+        assert writes == []
+        assert not final.done()
+        release.set()
+        await final
+        assert writes == [[{"done": "first"}], [{"done": "last"}]]
+
+    asyncio.run(run())
 
 
 def group(*, to_schedule: int, emitted: int = 0, kind="train") -> GroupState:
@@ -390,6 +451,25 @@ def test_a_resumed_dispatcher_continues_the_inflight_episodes_first():
     asyncio.run(run())
 
 
+def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
+    async def run():
+        d = dispatcher(FakeEnv())
+        d.metrics = DispatcherMetrics()
+        resumed = group(to_schedule=2, emitted=2)
+        d.resume_open_work([resumed], [])
+        assert await d.try_schedule("train")
+        await asyncio.sleep(0)
+        assert not d._wakeup.is_set()
+
+        assert await d.drop_group(resumed.group_id, reason="stale") == 2
+        assert d._wakeup.is_set() and not d._completed
+        assert d.current_inflight == 0
+        (result,) = d.queued_results()
+        assert isinstance(result, GroupCancellation) and result.count == 2
+
+    asyncio.run(run())
+
+
 def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
     env = FakeEnv()
     d = dispatcher(env)
@@ -417,14 +497,14 @@ def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
     by_id = {g.group_id: g for g in groups}
     assert set(by_id) == {a_id, b.group_id}
     assert by_id[a_id].episodes_to_schedule == 1 and by_id[b.group_id].episodes_to_schedule == 0
-    assert [(e.group_id, e.restore and e.restore.trace_id) for e in episodes] == [
+    assert [(e.group_id, e.restore and e.restore.episode_id) for e in episodes] == [
         (a_id, "t0"),
         (a_id, "t1"),
         (a_id, None),
         (b.group_id, "t3"),
     ]
     # What continues no train episode in flight is left for the caller to delete.
-    assert {ref.trace_id for ref in restores.values()} == {"t4", "t5"}
+    assert {ref.episode_id for ref in restores.values()} == {"t4", "t5"}
     # Writing the checkpoint moves or drops a restore point: the waiting episode keeps its own.
     episodes[0].restore.path = "/elsewhere"
     episodes[0].restore = None
@@ -437,6 +517,33 @@ def test_open_work_holds_the_open_groups_and_the_inflight_episodes():
     resumed.resume_open_work(groups, episodes)
     for g in resumed.groups.values():
         assert g.emitted + g.episodes_to_schedule == g.target_episodes
+
+
+def test_a_forked_run_never_owns_the_snapshots_a_restore_point_carries_over():
+    """An episode continued from another run's checkpoint is saved again before it
+    reaches a call: its new restore point still holds the other run's snapshot, which
+    this run neither records nor deletes."""
+
+    async def run():
+        env = FakeEnv()
+        d = dispatcher(env)
+        resumed = group(to_schedule=0, emitted=1)
+        d.resume_open_work([resumed], [OpenEpisode(resumed.group_id, restore_ref("parent"), owned=False)])
+        assert await d.try_schedule("train")
+        (meta,) = d.inflight.values()
+        carried = restore_ref("e1")
+        carried.snapshots = [{"id": "s-parent"}, {"id": "s-e1"}]
+
+        _, (episode,) = d.open_work({meta.dispatch_id: carried})
+        assert episode.foreign == {"s-parent"}
+        assert owned_snapshots({"episodes": [episode]}) == [{"id": "s-e1"}]
+        assert Orchestrator.own_snapshots(SimpleNamespace(dispatcher=d), [carried]) == [{"id": "s-e1"}]
+
+        for task in list(d.inflight):
+            task.cancel()
+        await asyncio.gather(*d.inflight, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_results_on_their_way_into_a_full_queue_are_queued_results():
@@ -457,6 +564,8 @@ def test_results_on_their_way_into_a_full_queue_are_queued_results():
 def orchestrator() -> Orchestrator:
     o = Orchestrator.__new__(Orchestrator)
     o.step_loop = StepLoop()
+    o.controller = None
+    o._last_report = 0.0
     o.component_tasks = []
     o.sink_lock = asyncio.Lock()
     o.staged = deque()
@@ -469,13 +578,12 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     nothing: ``persist_open_work`` and ``finish_rollout_ckpt`` are the test's."""
     o = orchestrator()
     o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=1, rollouts_save_timeout=5), max_steps=None)
-    o.controller = None
     o.ckpt_task = None
     o.gc = object()
     o.control_steps = set()
     o.progress = o.train_source = None
     o.config_state = lambda: {}
-    restore = RestoreRef(trace_id="t1", path=str(tmp_path / "t1.restore"), snapshot={"id": "s1"})
+    restore = RestoreRef(episode_id="e1", path=str(tmp_path / "e1.restore"), snapshots=[{"id": "s1"}])
 
     class Env:
         orphan_snapshots: list = []
@@ -488,7 +596,7 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
             events.append("release")
 
     o.train_envs = [Env()]
-    o.dispatcher = SimpleNamespace(inflight_train_count=1)
+    o.dispatcher = SimpleNamespace(inflight_train_count=1, foreign=set())
     ledger = SimpleNamespace(record=lambda step, snapshots: events.append(("record", step)), orphan=lambda _: None)
     o.ckpt_manager = SimpleNamespace(
         get_ckpt_path=lambda step: tmp_path / f"step_{step}",
@@ -560,6 +668,30 @@ def test_a_barrier_that_cannot_record_the_pipeline_fails_and_lets_the_rollouts_g
             await o.ckpt_task
 
     asyncio.run(run())
+
+
+def test_progress_throttles_counters_but_reports_phase_changes_immediately(monkeypatch):
+    from unittest.mock import Mock
+
+    o = orchestrator()
+    o.controller = Mock()
+    o.progress = SimpleNamespace(step=4)
+    o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
+    o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
+    o.eval_sink = None
+    o.step_loop.since = 1.0
+    clock = Mock(return_value=1.0)
+    monkeypatch.setattr(orchestrator_module, "time", SimpleNamespace(perf_counter=clock))
+
+    o._report_progress()
+    o._report_progress()
+    o.controller.progress.report.assert_called_once()
+
+    clock.return_value = 1.01
+    o.step_loop = StepLoop(phase=Phase.SHIPPING, since=clock.return_value, batch="batch")
+    o._report_progress()
+    assert o.controller.progress.report.call_count == 2
+    assert o.controller.progress.report.call_args.args == (Phase.SHIPPING,)
 
 
 def test_a_resumed_step_loop_ships_the_batch_then_the_saved_results_then_new_ones():
@@ -652,7 +784,7 @@ def test_a_checkpoint_with_rollouts_continues_its_open_groups_instead_of_rerunni
     work = open_work(episodes=episodes, open_groups=dict(source.open_groups))
 
     def checkpoint(output_dir, rollouts: bool) -> CheckpointManager:
-        manager = CheckpointManager(output_dir, CheckpointConfig(rollouts=rollouts))
+        manager = CheckpointManager(output_dir, OrchestratorCheckpointConfig(rollouts=rollouts))
         ckpt_path = manager.get_ckpt_path(6)
         (ckpt_path / "rollouts" / ARRAYS_DIR).mkdir(parents=True)
         (ckpt_path / "rollouts" / ARRAYS_DIR / "blob").write_bytes(b"arrays")
@@ -678,7 +810,7 @@ def test_a_checkpoint_with_rollouts_continues_its_open_groups_instead_of_rerunni
     assert (manager.ckpt_dir / RESUMED_DIR / "t1.restore").read_bytes() == b"point"
 
     # A fork of the checkpoint leaves the snapshots to the run that took them.
-    fork = CheckpointManager(tmp_path / "fork", CheckpointConfig(rollouts=True))
+    fork = CheckpointManager(tmp_path / "fork", OrchestratorCheckpointConfig(rollouts=True))
     source_path = checkpoint(tmp_path / "other", rollouts=True).get_ckpt_path(6)
     forked = fork.load(Progress(), TrainSource([train_env("a")]), step=6, path=source_path)
     assert owned_snapshots(forked) == []
@@ -696,7 +828,7 @@ def test_a_forked_writer_completes_the_checkpoint(tmp_path):
         s = sink(group_size={"open": 2}.get)
         await s.add(episode([trace()], group="open"))
         source = TrainSource([train_env("a")])
-        manager = CheckpointManager(tmp_path, CheckpointConfig(rollouts=True))
+        manager = CheckpointManager(tmp_path, OrchestratorCheckpointConfig(rollouts=True))
         work = open_work(sink=s.state_dict())
         state = build_state(Progress(step=7), source, {})
         pid = manager.fork_writer(state, work, step=6, freeze=False)

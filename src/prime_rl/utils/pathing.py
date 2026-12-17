@@ -7,13 +7,14 @@ import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.shared import BaseCheckpointConfig, LogConfig
-from prime_rl.utils.config import BaseConfig, dump_resolved_config
+from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.blocks.ckpt import is_remote_url
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.utils.logger import get_logger
 
 
@@ -239,30 +240,54 @@ def env_address_file(config_dir: Path, split: str, name: str, replica: int | Non
     return config_dir / "envs" / split / f"{stem}.address"
 
 
-def write_env_worker_pool_config(
-    config_dir: Path, split: str, source: EnvConfig, log: LogConfig, output_dir: Path, store_dir: Path | None = None
-) -> Path:
-    """Write the ``EnvWorkerPoolConfig`` of a launcher-managed source
-    (``envs/<split>/<name>.json``) and return its path. The source's env and serve
-    blocks carry over; its other knobs (sampling, algo, name, ...) stay client-side. The
-    broker publishes the OS-assigned port it binds to the address file next to it.
-    ``output_dir`` is the run directory: the pool keeps checkpoint files only there. With
-    ``store_dir``, the pool keeps its training arrays in a rollout store under it."""
-    env_dir = config_dir / "envs" / split
-    env_dir.mkdir(parents=True, exist_ok=True)
-    source_dict = dump_resolved_config(source)
-    pool_config = {
-        "env": source_dict["env"],
-        "serve": source_dict.get("serve") or {},
-        "address_file": env_address_file(config_dir, split, source.resolved_name).as_posix(),
-        "log": {"level": log.level, "json_logging": log.json_logging},
-        "output_dir": output_dir.absolute().as_posix(),
-    }
-    if store_dir is not None:
-        pool_config["store_dir"] = store_dir.as_posix()
-    path = env_dir / f"{source.resolved_name}.json"
-    path.write_text(json.dumps(pool_config, indent=2))
+def write_config(path: Path, config: BaseModel) -> Path:
+    """Write a resolved config as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dump_resolved_config(config), indent=2))
     return path
+
+
+def component_config_path(config_dir: Path, key: str) -> Path:
+    """Where ``write_component_configs`` writes the config of the component ``key``."""
+    return config_dir / f"{key}.json"
+
+
+def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
+    """Write each component config to ``<key>.json``."""
+    for key, component in components.items():
+        write_config(component_config_path(config_dir, key), component)
+
+
+def env_worker_pool_names(keys: Iterable[str], split: str) -> list[str]:
+    """The env worker pools of ``split`` among the ``components()`` keys, which name them ``envs/<split>/<name>``."""
+    prefix = f"envs/{split}/"
+    return [key.removeprefix(prefix) for key in keys if key.startswith(prefix)]
+
+
+def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tuple[str, Path | str]]:
+    """The ``format_config_message`` entries for the configs of the ``components()`` keys. The env worker pools
+    are sub-entries under one ``envs`` entry."""
+    keys = list(keys)
+    entries: list[tuple[str, Path | str]] = [
+        (key, component_config_path(config_dir, key)) for key in keys if not key.startswith("envs/")
+    ]
+    env_keys = [key for key in keys if key.startswith("envs/")]
+    if env_keys:
+        entries.append(("envs", f"{config_dir}/envs/*/*.json"))
+        entries += [(f" {key.rsplit('/', 1)[-1]}", component_config_path(config_dir, key)) for key in env_keys]
+    return entries
+
+
+def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
+    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``. The pool
+    publishes the OS-assigned port it binds to the address file next to its config."""
+    return [
+        "env-worker-pool",
+        "@",
+        component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix(),
+        "--address-file",
+        env_address_file(config_dir, split, name).as_posix(),
+    ]
 
 
 def get_launcher_dir(output_dir: Path) -> Path:
@@ -353,8 +378,19 @@ def confined(path: str | Path, *, root: str | Path | None = None) -> Path:
 
 
 def is_checkpoint_step_dir(path: str | Path) -> bool:
-    """Whether ``path`` is a local trainer checkpoint step directory, whose ``trainer/`` holds the weights."""
+    """Whether ``path`` is a trainer checkpoint step directory, whose ``trainer/`` holds the weights: a local one, or
+    an object store URL named like one (``s3://bucket/.../step_<N>``), which is not listed to check."""
+    if is_remote_url(path):
+        return re.fullmatch(r"step_\d+", str(path).rstrip("/").rpartition("/")[2]) is not None
     return (Path(path) / "trainer").is_dir()
+
+
+def get_step_trainer_dir(step_dir: str | Path) -> str | Path:
+    """The ``trainer/`` checkpoint of a step directory. An object store URL stays a string, since ``Path`` would
+    collapse its ``://``."""
+    if is_remote_url(step_dir):
+        return f"{str(step_dir).rstrip('/')}/trainer"
+    return Path(step_dir) / "trainer"
 
 
 def has_step_dir_name(path: str | Path) -> bool:
@@ -375,11 +411,6 @@ def is_complete_rl_ckpt(ckpt_dir: Path, orchestrator_ckpt_dir: Path, step: int) 
     trainer = get_step_path(ckpt_dir, step) / "trainer" / ".metadata"
     orchestrator = get_step_path(orchestrator_ckpt_dir, step) / "orchestrator" / "progress.pt"
     return trainer.exists() and orchestrator.exists()
-
-
-def ckpt_output_dir(output_dir: Path, ckpt_config: BaseCheckpointConfig | None) -> Path:
-    """Where a run's checkpoints live: ``ckpt.output_dir`` when set, else the run's ``output_dir``."""
-    return (ckpt_config.output_dir if ckpt_config else None) or output_dir
 
 
 def resolve_latest_ckpt_step(ckpt_dir: Path, orchestrator_ckpt_dir: Path | None = None) -> int | None:
@@ -528,6 +559,20 @@ def try_rmtree(path: Path) -> None:
         shutil.rmtree(path)
     except OSError as error:
         get_logger().warning(f"Failed to remove {path}: {error}, skipping cleanup")
+
+
+def marker_exists(marker: Path) -> bool:
+    """``marker.exists()`` that sees a marker the other host just created on a
+    shared NFS mount. NFS clients cache "not found" answers for the attribute
+    timeout (30 s by default); opening a directory forces the client to
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
+    for directory in (marker.parent.parent, marker.parent):
+        try:
+            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            pass
+    return marker.exists()
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

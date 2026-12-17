@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.orchestrator import PrefixReplayConfig
+from prime_rl.configs.components.orchestrator import PrefixReplayConfig
 from prime_rl.env.fork import FORK_DEPTH_KEY, ForkPoint, extract_fork_points
 
 if TYPE_CHECKING:
