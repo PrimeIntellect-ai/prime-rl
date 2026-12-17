@@ -905,3 +905,107 @@ async def test_snapshot_ledger_sweep_preserves_concurrent_orphan(tmp_path):
     assert {s["id"] for s in ledger.orphans} == {"s-held", "s-new-during-await"}
     reloaded = SnapshotLedger(ckpt_dir / "snapshots.json")
     assert {s["id"] for s in reloaded.orphans} == {"s-held", "s-new-during-await"}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledger_retains_held_snapshot_from_gone_step_in_orphans(tmp_path):
+    from prime_rl.orchestrator.ckpt import SnapshotLedger
+
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    ledger = SnapshotLedger(ckpt_dir / "snapshots.json")
+    ledger.record(1, [{"id": "s-held-from-gone"}, {"id": "s-gone"}])
+
+    deleted: list[str] = []
+
+    async def _discard(snaps: list[dict]) -> list[str]:
+        ids = [s["id"] for s in snaps]
+        deleted.extend(ids)
+        return ids
+
+    # Step 1 directory does not exist -> gone, but s-held-from-gone is pinned via held_ids.
+    n = await ledger.sweep(ckpt_dir, _discard, held_ids={"s-held-from-gone"})
+    assert n == 1
+    assert deleted == ["s-gone"]
+    assert 1 not in ledger.steps
+    assert [s["id"] for s in ledger.orphans] == ["s-held-from-gone"]
+
+    # Once held_ids releases it, the next sweep deletes it cleanly.
+    deleted.clear()
+    n2 = await ledger.sweep(ckpt_dir, _discard, held_ids=set())
+    assert n2 == 1
+    assert deleted == ["s-held-from-gone"]
+    assert ledger.orphans == []
+
+
+@pytest.mark.asyncio
+async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and_post_fork_tokens(tmp_path):
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, write_restores
+
+    restore_dir = tmp_path / "restores"
+    (ckpt_path,) = write_restores(
+        restore_dir,
+        [("resumed-ep-id", {"id": "resumed-trace-id", "nodes": [{}, {}]})],
+    )
+    assert ckpt_path is not None
+
+    captured_slots = []
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        captured_slots.append(slot)
+        t = _make_real_trace(num_nodes=3, tokens_per_node=2)
+        t.id = "resumed-trace-id"
+        return vf.Episode(
+            id=slot.id,
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[t],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    fp = ForkPoint(restore_path="/unused/parent.restore")
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+        restore=str(ckpt_path),
+        fork_point=fp.model_dump(mode="json"),
+    )
+    from prime_rl.utils.pathing import set_save_root
+
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-resume")
+    finally:
+        set_save_root(None)
+
+    assert captured_slots[0].id == "resumed-ep-id"
+    assert captured_slots[0].restore["id"] == "resumed-trace-id"
+    assert resp.head is not None
+    # Post-fork pre-checkpoint tokens were NOT re-masked, while fork depth stays stamped.
+    assert resp.head["traces"][0]["trainable_tokens"] == 6
+    assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 1
+
+
+def test_adopt_in_use_protects_resumed_fork_snapshots_until_group_closes():
+    pool = PrefixReplayPool(PrefixReplayConfig(ratio=0.5))
+    fp = ForkPoint(snapshot={"id": "s-adopted"}, restore_path="/tmp/adopted.restore")
+    pool.adopt_in_use("g-adopted", "test_env", _make_task("k0"), 4, fp.model_dump(mode="json"))
+
+    assert pool.live_snapshot_ids() == {"s-adopted"}
+    pool.release_groups(["g-adopted"])
+    assert pool.live_snapshot_ids() == set()
+    assert pool.drain_restore_paths() == ["/tmp/adopted.restore"]
