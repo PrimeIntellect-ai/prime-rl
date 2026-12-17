@@ -26,7 +26,7 @@ FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def read_sources(path: Path, package: str) -> dict[str, str]:
-    """Module name -> source of each module of `package`."""
+    """File path -> source of each Python file of `package`."""
     if path.is_dir():
         files = {p.relative_to(path).as_posix(): p.read_text() for p in (path / package).rglob("*.py")}
     else:
@@ -35,7 +35,7 @@ def read_sources(path: Path, package: str) -> dict[str, str]:
             files = {name: wheel.read(name).decode() for name in names}
     if not files:
         raise SystemExit(f"{path} holds no Python sources of {package}")
-    return {name.removesuffix(".py").removesuffix("/__init__").replace("/", "."): text for name, text in files.items()}
+    return files
 
 
 def nested_statements(body: list[ast.stmt]):
@@ -64,6 +64,9 @@ def import_bindings(stmt: ast.stmt, module: str, is_package: bool) -> dict[str, 
 
 
 def dotted(node: ast.AST) -> str | None:
+    """`a.b.c` as a string, also for a subscripted `a.b.c[T]`."""
+    if isinstance(node, ast.Subscript):
+        return dotted(node.value)
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute) and (base := dotted(node.value)):
@@ -74,9 +77,14 @@ def dotted(node: ast.AST) -> str | None:
 class Package:
     """Resolves dotted paths in a package's sources, through re-exports and base classes."""
 
-    def __init__(self, sources: dict[str, str]):
-        self.sources = sources
-        self.packages = {name.rpartition(".")[0] for name in sources}
+    def __init__(self, files: dict[str, str]):
+        self.sources: dict[str, str] = {}
+        self.packages: set[str] = set()
+        for file, text in files.items():
+            module = file.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+            self.sources[module] = text
+            if file.endswith("/__init__.py"):
+                self.packages.add(module)
         self.scopes: dict[str, dict[str, ast.AST | str]] = {}
 
     def scope(self, module: str) -> dict[str, ast.AST | str]:
@@ -104,19 +112,30 @@ class Package:
         owner, module = self.resolve(base, depth + 1)
         if isinstance(owner, str):
             found = self.scope(module).get(name)
-            return self.resolve(found, depth + 1) if isinstance(found, str) else (found, module)
+            return self.resolve(found, depth + 1) if isinstance(found, str) else self.follow(found, module, depth)
         if isinstance(owner, ast.ClassDef):
             for stmt in nested_statements(owner.body):
                 if name in (members := definitions(stmt)):
                     return members[name], module
             for parent in owner.bases:
-                head, _, rest = (dotted(parent) or "").partition(".")
-                target = self.scope(module).get(head)
-                parent_path = target if isinstance(target, str) else f"{module}.{head}"
-                found = self.resolve(".".join(filter(None, [parent_path, rest, name])), depth + 1)
+                found = self.resolve(f"{self.absolute(dotted(parent) or '', module)}.{name}", depth + 1)
                 if found[0] is not None:
                     return found
         return None, ""
+
+    def absolute(self, path: str, module: str) -> str:
+        """The full path of an expression `a.b` in `module`."""
+        head, _, rest = path.partition(".")
+        target = self.scope(module).get(head)
+        return ".".join(filter(None, [target if isinstance(target, str) else f"{module}.{head}", rest]))
+
+    def follow(self, found: ast.AST | None, module: str, depth: int) -> tuple[ast.AST | str | None, str]:
+        """The target of an alias `Name = other.Name`; any other definition as it is."""
+        if isinstance(found, ast.Assign) and (path := dotted(found.value)):
+            target = self.resolve(self.absolute(path, module), depth + 1)
+            if target[0] is not None:
+                return target
+        return found, module
 
 
 def definitions(stmt: ast.stmt) -> dict[str, ast.AST]:
@@ -124,7 +143,12 @@ def definitions(stmt: ast.stmt) -> dict[str, ast.AST]:
     if isinstance(stmt, (*FUNCTION, ast.ClassDef)):
         return {stmt.name: stmt}
     targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
-    return {node.id: stmt for target in targets for node in ast.walk(target) if isinstance(node, ast.Name)}
+    return {
+        node.id: stmt
+        for target in targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
 
 
 def identifiers(tree: ast.AST) -> dict[str, int]:
@@ -184,6 +208,8 @@ class PatchFinder:
             return next((scope[node.id] for scope in reversed(self.scopes) if node.id in scope), [])
         if isinstance(node, ast.Attribute):
             return [f"{base}.{node.attr}" for base in self.values(node.value) if isinstance(base, str)]
+        if isinstance(node, ast.Subscript):
+            return self.values(node.value)
         if isinstance(node, (ast.Tuple, ast.List)):
             return [value for item in node.elts for value in self.values(item)]
         if isinstance(node, ast.Call) and node.args:
@@ -210,8 +236,18 @@ class PatchFinder:
             )
         self.patches.append(Patch(f"{self.file}:{node.lineno}", target, replacement))
 
+    def package_bases(self, cls: ast.ClassDef) -> list[str]:
+        """The imported bases of a class, also through base classes in the same file."""
+        bases = []
+        for value in [value for node in cls.bases for value in self.values(node)]:
+            if isinstance(value, ast.ClassDef) and value is not cls:
+                bases += self.package_bases(value)
+            elif isinstance(value, str):
+                bases.append(value)
+        return bases
+
     def record_overrides(self, cls: ast.ClassDef) -> None:
-        for base in [value for node in cls.bases for value in self.values(node) if isinstance(value, str)]:
+        for base in self.package_bases(cls):
             if base.startswith(f"{self.package}."):
                 for method in cls.body:
                     if isinstance(method, FUNCTION):
@@ -222,8 +258,9 @@ class PatchFinder:
         scope: dict[str, list] = {}
         self.scopes.append(scope)
         for stmt in nested_statements(node.body):
-            for name, path in import_bindings(stmt, self.module, False).items():
-                scope[name] = [path]
+            bindings = import_bindings(stmt, self.module, False)
+            scope.update({name: [path] for name, path in bindings.items()})
+            for path in [a.name for a in stmt.names] if isinstance(stmt, ast.Import) else bindings.values():
                 if path.split(".")[0] == self.package:
                     self.imports.setdefault(path, stmt.lineno)
             if isinstance(stmt, (*FUNCTION, ast.ClassDef)):
