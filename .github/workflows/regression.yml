@@ -26,9 +26,9 @@ on:
                 required: false
                 default: "1"
             eval_max_parallel:
-                description: "eval: most eval jobs to run at once (empty: no limit). Use it to spread a baseline's runs over time."
+                description: "eval: most eval jobs to run at once"
                 required: false
-                default: ""
+                default: "1"
             eval_model:
                 description: "eval: model id on Prime Inference (empty: the config's model)"
                 required: false
@@ -123,7 +123,7 @@ jobs:
               env:
                   CONFIG: ${{ inputs.eval_config }}
                   # Display name of each config in job names and the summary. A config not listed shows its file name.
-                  NAMES: '{"gsm8k": "GSM8K", "pi-terminalbench2-1": "Terminal-Bench-2.1"}'
+                  NAMES: '{"gsm8k": "GSM8K", "pi-terminalbench2-1": "Terminal-Bench-2.1", "pi-automationbench": "AutomationBench"}'
               run: |
                   configs=$(ls tests/regression/configs/eval/*.toml | xargs -n1 basename | sed 's/\.toml$//')
                   if [ -n "$CONFIG" ]; then
@@ -154,7 +154,9 @@ jobs:
         timeout-minutes: 360
         strategy:
             fail-fast: false
-            max-parallel: ${{ fromJSON(inputs.eval_max_parallel || '256') }}
+            # One eval at a time: the evals share one model endpoint and the team's
+            # sandboxes, and the load of one would slow or fail the others.
+            max-parallel: ${{ fromJSON(inputs.eval_max_parallel || '1') }}
             matrix:
                 include: ${{ fromJSON(needs.eval-plan.outputs.matrix) }}
         steps:

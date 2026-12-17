@@ -372,13 +372,6 @@ class CheckpointSync:
             time.sleep(UPLOADS_POLL_SECONDS)
 
 
-def get_remote_steps(remote: ObjectStore) -> tuple[set[int], set[int]]:
-    """Every trainer step in the remote, and the committed ones: those whose ``trainer/.metadata`` was uploaded.
-    Keys outside ``step_<N>/trainer/`` (including orchestrator-only keys) are ignored."""
-    rs = list_remote_steps(remote)
-    return set(rs.trainer_all), set(rs.trainer_committed)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("remote_dir")

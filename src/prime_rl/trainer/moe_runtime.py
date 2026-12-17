@@ -66,9 +66,9 @@ def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
             return SonicMoEExpertCompute()
         if compute.backend == "gathered":
             capability = torch.cuda.get_device_capability()
-            if capability[0] != 9:
+            if capability[0] not in (9, 10):
                 raise RuntimeError(
-                    f'model.moe.compute.backend = "gathered" runs SM90 GEMM configs, but this device is '
+                    f'model.moe.compute.backend = "gathered" runs SM90 and SM100 GEMM configs, but this device is '
                     f"SM{capability[0]}{capability[1]}."
                 )
             return GatheredBf16Compute()
