@@ -1,6 +1,7 @@
 """Mirrors trainer checkpoints to an object store from a process of its own, one per node, so no trainer rank uploads,
 downloads or coordinates transfers. The trainer's local rank 0 drives it over stdin, one command per line, and reads
-its answers from stdout. It runs the commands in order:
+its answers from stdout. With --report-progress the same pipe carries transfer snapshots and terminal upload
+acknowledgements. Commands run in order:
 
 ``upload <step>`` uploads the files this node's ranks wrote for a step on disk. Node 0 also uploads the step's model
 files (config.json, tokenizer) and, once every node's files are in the remote, ``.metadata`` last.
@@ -14,24 +15,25 @@ disk before it is in the remote.
 
 The trainer decides what to delete (``CheckpointManager.maybe_clean``); this process only executes it. A step is in
 the remote exactly when its ``.metadata`` is. EOF before ``exit`` means the trainer died: the process exits at once,
-mid-transfer, so it never commits a step while a restarted trainer's sync removes uncommitted ones. A failed transfer
-exits it non-zero, which the trainer raises on its next command."""
+mid-transfer, so it never commits a step while a restarted trainer's sync removes uncommitted ones. Failed uploads
+defer retention until the next successful upload. Flush and exit require the latest upload to have succeeded."""
 
 import argparse
 import asyncio
-import contextlib
-import json
 import os
 import queue
 import re
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
+from typing import TextIO
 
+import msgspec
 import obstore
-from obstore.exceptions import BaseError
+from obstore.exceptions import BaseError, GenericError
 from obstore.store import ObjectStore, from_url
 
 from prime_rl.utils.ckpt_store import (
@@ -39,6 +41,7 @@ from prime_rl.utils.ckpt_store import (
 )
 from prime_rl.utils.ckpt_store import (
     atomic_partial_path,
+    download_model_files,
     list_remote_steps,
     remove_remote_step,
     remove_remote_trainer_step,
@@ -48,12 +51,11 @@ from prime_rl.utils.ckpt_store import (
     write_bytes_atomic,
 )
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_step_path, try_rmtree
+from prime_rl.utils.pathing import get_step_path, marker_exists, try_rmtree
+
+TransferCallback = Callable[[dict | None], None]
 
 MODEL_FQN_PREFIX = "app.model."
-PROGRESS_FILE = ".sync_progress.json"
-PROGRESS_WRITE_INTERVAL_SECONDS = 2.0
-PROGRESS_MAX_AGE_SECONDS = 60.0
 # R2 needs equal-size multipart parts. 64 MB parts with this many in flight reach the link rate
 TRANSFER_PART_BYTES = 64 << 20
 UPLOAD_PARTS_PER_FILE = 32
@@ -62,121 +64,51 @@ DOWNLOAD_PARTS_IN_FLIGHT = 256
 # Other nodes' uploads are only visible in the remote, so node 0 lists the step until they are in
 UPLOADS_POLL_SECONDS = 1
 UPLOADS_LOG_SECONDS = 60
+UPLOAD_STALL_SECONDS = 15 * 60
 SHARD_RANK = re.compile(r"__(\d+)_(\d+)\.distcp")
 
 
-def fetch_remote_model_files(remote: ObjectStore, step: int, dest_step_dir: Path) -> bool:
-    """Download only the top-level model/tokenizer files under ``step_<step>/`` (no ``trainer/`` or ``orchestrator/``).
-
-    Returns True if ``config.json`` was downloaded (or already exists), atomically writing ``config.json`` last.
-    """
-    if (dest_step_dir / "config.json").exists():
+def pull_model_files(remote_url: str, step: int, dest_step_dir: Path) -> bool:
+    """Download the ``ModelFiles`` of ``step_<step>/`` under ``remote_url`` (no ``trainer/`` or ``orchestrator/``)
+    unless already on disk. Returns whether ``config.json`` is on disk."""
+    if marker_exists(dest_step_dir / "config.json"):
         return True
-    prefix = f"step_{step}/"
-    objects = [
-        meta for meta in obstore.list(remote, prefix=prefix).collect() if "/" not in meta["path"].removeprefix(prefix)
-    ]
-    if not objects:
-        return False
-    dest_step_dir.mkdir(parents=True, exist_ok=True)
-    dest_root = dest_step_dir.resolve()
-    config_key = f"{prefix}config.json"
-    for meta in sorted(objects, key=lambda item: item["path"]):
-        if meta["path"] == config_key:
-            continue
-        name = meta["path"].removeprefix(prefix)
-        if not name or name in (".", "..") or name.startswith("/"):
-            continue
-        target = (dest_step_dir / name).resolve()
-        if target.parent != dest_root:
-            continue
-        write_bytes_atomic(target, bytes(obstore.get(remote, meta["path"]).bytes()))
-    if any(meta["path"] == config_key for meta in objects):
-        write_bytes_atomic(dest_step_dir / "config.json", bytes(obstore.get(remote, config_key).bytes()))
-        return True
-    return False
+    return download_model_files(from_url(remote_url), f"step_{step}", dest_step_dir)
 
 
 class SyncProgressReporter:
-    """Atomically writes active transfer progress for node 0 so the control API can report live speed and ETA."""
-
-    def __init__(self, ckpt_dir: Path, step: int, direction: str, bytes_total: int, *, enabled: bool) -> None:
-        self.path = ckpt_dir / PROGRESS_FILE
+    def __init__(self, report: TransferCallback | None, step: int, direction: str, bytes_total: int) -> None:
+        self.report = report
         self.step = step
         self.direction = direction
         self.bytes_total = max(0, bytes_total)
-        self.enabled = enabled
         self.started_at = time.monotonic()
-        self.last_written = 0.0
         self.bytes_transferred = 0
 
-    def update(self, bytes_transferred: int, *, force: bool = False) -> None:
-        if not self.enabled:
-            return
+    def clear(self) -> None:
+        if self.report is not None:
+            self.report(None)
+
+    def update(self, bytes_transferred: int) -> None:
         self.bytes_transferred = max(
             self.bytes_transferred, min(bytes_transferred, self.bytes_total or bytes_transferred)
         )
-        now = time.monotonic()
-        if not force and now - self.last_written < PROGRESS_WRITE_INTERVAL_SECONDS:
+        if self.report is None:
             return
-        self.last_written = now
-        elapsed = now - self.started_at
-        rate = int(self.bytes_transferred / elapsed) if elapsed > 0 and self.bytes_transferred > 0 else 0
-        remaining = max(0, self.bytes_total - self.bytes_transferred)
-        eta = int(remaining / rate) if rate > 0 and self.bytes_total > 0 else None
-        payload = {
-            "step": self.step,
-            "direction": self.direction,
-            "bytes_transferred": self.bytes_transferred,
-            "bytes_total": self.bytes_total,
-            "rate_bytes_per_sec": rate,
-            "eta_seconds": eta,
-            "updated_at": time.time(),
-        }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.path.with_suffix(".json.tmp")
-        partial.write_text(json.dumps(payload))
-        partial.replace(self.path)
-
-    @contextlib.asynccontextmanager
-    async def heartbeat(self) -> AsyncIterator[None]:
-        """Refresh ``.sync_progress.json`` while a long transfer runs so large shards never expire it."""
-        if not self.enabled:
-            yield
-            return
-
-        async def beat() -> None:
-            while True:
-                await asyncio.sleep(PROGRESS_WRITE_INTERVAL_SECONDS)
-                self.update(self.bytes_transferred, force=True)
-
-        task = asyncio.create_task(beat())
-        try:
-            yield
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-
-    def clear(self) -> None:
-        if self.enabled:
-            self.path.unlink(missing_ok=True)
-
-
-_ProgressReporter = SyncProgressReporter
-
-
-def read_sync_progress(ckpt_dir: Path, *, max_age_seconds: float = PROGRESS_MAX_AGE_SECONDS) -> dict | None:
-    """Read live transfer progress written by node 0's sync process, or None when idle or stale."""
-    path = ckpt_dir / PROGRESS_FILE
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    updated_at = data.get("updated_at")
-    if not isinstance(updated_at, (int, float)) or time.time() - updated_at > max_age_seconds:
-        return None
-    return data
+        elapsed = time.monotonic() - self.started_at
+        rate = int(self.bytes_transferred / elapsed) if elapsed > 0 else 0
+        self.report(
+            {
+                "step": self.step,
+                "direction": self.direction,
+                "bytes_transferred": self.bytes_transferred,
+                "bytes_total": self.bytes_total,
+                "rate_bytes_per_sec": rate,
+                "eta_seconds": (self.bytes_total - self.bytes_transferred) // rate
+                if rate and self.bytes_total
+                else None,
+            }
+        )
 
 
 class CheckpointSync:
@@ -188,11 +120,11 @@ class CheckpointSync:
         num_nodes: int,
         ranks_per_node: int,
         *,
-        progress_dir: Path | None = None,
+        on_progress: TransferCallback | None = None,
     ):
         self.remote = remote
         self.ckpt_dir = ckpt_dir
-        self.progress_dir = progress_dir or ckpt_dir
+        self.on_progress = on_progress
         self.node_rank = node_rank
         self.num_nodes = num_nodes
         self.ranks = range(node_rank * ranks_per_node, (node_rank + 1) * ranks_per_node)
@@ -232,8 +164,10 @@ class CheckpointSync:
         )
         start_time = time.perf_counter()
         total_bytes = sum(meta["size"] for meta in objects)
-        reporter = _ProgressReporter(self.progress_dir, step, "download", total_bytes, enabled=self.node_rank == 0)
-        reporter.update(0, force=True)
+        reporter = SyncProgressReporter(
+            self.on_progress if self.node_rank == 0 else None, step, "download", total_bytes
+        )
+        reporter.update(0)
         try:
             asyncio.run(self._get(objects[self.node_rank :: self.num_nodes], reporter=reporter))
         finally:
@@ -267,8 +201,8 @@ class CheckpointSync:
         rank_files = [*weight_files, *other_files]
         world_files = [*world_weight_files, *world_other_files]
         total_bytes = _upload_total_bytes(rank_files, world_files, extra_files, metadata_file, self.num_nodes)
-        reporter = _ProgressReporter(self.progress_dir, step, "upload", total_bytes, enabled=True)
-        reporter.update(0, force=True)
+        reporter = SyncProgressReporter(self.on_progress, step, "upload", total_bytes)
+        reporter.update(0)
         uploading_key = uploading_metadata_key(step)
         weights_key = weights_metadata_key(step)
         wrote_uploading = False
@@ -318,7 +252,7 @@ class CheckpointSync:
             reporter.clear()
         self.logger.info(f"Uploaded step {step} to the remote in {time.perf_counter() - start_time:.1f}s")
 
-    async def _get(self, objects: list[dict], *, reporter: _ProgressReporter | None = None) -> None:
+    async def _get(self, objects: list[dict], *, reporter: SyncProgressReporter | None = None) -> None:
         in_flight = asyncio.Semaphore(DOWNLOAD_PARTS_IN_FLIGHT)
         local_bytes = 0
 
@@ -352,8 +286,7 @@ class CheckpointSync:
                 os.close(fd)
                 partial.replace(file)
 
-        async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
-            await asyncio.gather(*[get_object(meta) for meta in objects])
+        await asyncio.gather(*[get_object(meta) for meta in objects])
 
     def _get_path(self, step: int) -> Path:
         return get_step_path(self.ckpt_dir, step) / "trainer"
@@ -365,7 +298,7 @@ class CheckpointSync:
         self,
         files: list[Path],
         *,
-        reporter: _ProgressReporter | None = None,
+        reporter: SyncProgressReporter | None = None,
         scale: int = 1,
         base: int | None = None,
     ) -> None:
@@ -377,31 +310,43 @@ class CheckpointSync:
         async def put_one(file: Path) -> None:
             nonlocal done
             async with in_flight:
-                await obstore.put_async(
-                    self.remote,
-                    self._get_key(file),
-                    file,
-                    chunk_size=TRANSFER_PART_BYTES,
-                    max_concurrency=UPLOAD_PARTS_PER_FILE,
-                )
+                await self._put_file(file)
             if reporter is not None:
                 done += file.stat().st_size
                 reporter.update(start_bytes + done * scale)
 
-        async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
-            await asyncio.gather(*[put_one(file) for file in files])
+        # A failed file cannot release the step while sibling uploads are still writing.
+        results = await asyncio.gather(*(put_one(file) for file in files), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _put_file(self, file: Path) -> None:
+        key = self._get_key(file)
+        for attempt in range(2):
+            try:
+                await obstore.put_async(
+                    self.remote, key, file, chunk_size=TRANSFER_PART_BYTES, max_concurrency=UPLOAD_PARTS_PER_FILE
+                )
+            except (GenericError, TimeoutError) as error:
+                if attempt:
+                    raise
+                self.logger.warning(f"Retrying checkpoint file {key} after {type(error).__name__}")
+            else:
+                return
 
     def _wait_for_uploads(
         self,
         step: int,
         files: list[Path],
         *,
-        reporter: _ProgressReporter | None = None,
+        reporter: SyncProgressReporter | None = None,
         prior_bytes: int = 0,
     ) -> None:
         """Wait until every rank's files are in the remote: the other nodes upload theirs."""
         expected = {self._get_key(file) for file in files}
-        start_time = last_log_time = time.perf_counter()
+        start_time = last_log_time = last_progress = time.perf_counter()
+        remaining = expected
         while True:
             listed = obstore.list(self.remote, prefix=f"step_{step}/").collect()
             if reporter is not None:
@@ -411,6 +356,11 @@ class CheckpointSync:
             missing = expected - {meta["path"] for meta in listed}
             if not missing:
                 return
+            if missing < remaining:
+                last_progress = time.perf_counter()
+                remaining = missing
+            if time.perf_counter() - last_progress >= UPLOAD_STALL_SECONDS:
+                raise TimeoutError(f"Step {step} stalled waiting for {len(missing)} peer files, e.g. {min(missing)}")
             if time.perf_counter() - last_log_time >= UPLOADS_LOG_SECONDS:
                 last_log_time = time.perf_counter()
                 self.logger.warning(
@@ -420,13 +370,6 @@ class CheckpointSync:
             time.sleep(UPLOADS_POLL_SECONDS)
 
 
-def get_remote_steps(remote: ObjectStore) -> tuple[set[int], set[int]]:
-    """Every trainer step in the remote, and the committed ones: those whose ``trainer/.metadata`` was uploaded.
-    Keys outside ``step_<N>/trainer/`` (including orchestrator-only keys) are ignored."""
-    rs = list_remote_steps(remote)
-    return set(rs.trainer_all), set(rs.trainer_committed)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("remote_dir")
@@ -434,39 +377,87 @@ def main() -> None:
     parser.add_argument("--node-rank", type=int, required=True)
     parser.add_argument("--num-nodes", type=int, required=True)
     parser.add_argument("--ranks-per-node", type=int, required=True)
+    parser.add_argument("--report-progress", action="store_true")
     args = parser.parse_args()
-    # Answers keep stdout to themselves: anything else written to it, logs included, goes to stderr
+    # Reserve stdout for the trainer protocol. Logs go to stderr.
     answers = os.fdopen(os.dup(sys.stdout.fileno()), "w")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     setup_logger(tag="ckpt-sync")
+
+    def report(transfer: dict | None) -> None:
+        print("transfer", msgspec.json.encode(transfer).decode(), file=answers, flush=True)
+
     sync = CheckpointSync(
-        remote=from_url(args.remote_dir),
+        on_progress=report if args.report_progress else None,
+        remote=_checkpoint_store(args.remote_dir),
         ckpt_dir=args.ckpt_dir,
         node_rank=args.node_rank,
         num_nodes=args.num_nodes,
         ranks_per_node=args.ranks_per_node,
     )
-    command_to_handler = {
-        "commit": sync.commit,
-        "delete-local": sync.delete_local,
-        "delete-remote": sync.delete_remote,
-        "pull": sync.pull,
-        "upload": sync.upload,
-    }
-
     commands: queue.Queue[str] = queue.Queue()
     threading.Thread(target=_read_commands, args=(commands, sync), daemon=True).start()
 
     if args.node_rank == 0:
         sync.remove_uncommitted()
+    _run_commands(sync, commands, answers)
+
+
+def _run_commands(sync: CheckpointSync, commands: queue.Queue[str], answers: TextIO) -> None:
+    handlers = {
+        "commit": sync.commit,
+        "delete-local": sync.delete_local,
+        "delete-remote": sync.delete_remote,
+        "pull": sync.pull,
+    }
+    failed_step = None
+    released: set[int] = set()
+    deferred: list[tuple[str, int]] = []
     while (line := commands.get()) != "exit":
         if line == "flush":
-            print("flushed", file=answers, flush=True)
+            print("flushed" if failed_step is None else f"upload failed {failed_step}", file=answers, flush=True)
             continue
         command, payload = line.split(" ", 1)
-        answer = command_to_handler[command](int(payload))
+        step = int(payload)
+        if command == "upload":
+            if step in released:
+                raise RuntimeError(f"Checkpoint {step} already handed off")
+            try:
+                sync.upload(step)
+            except (BaseError, OSError) as error:
+                failed_step = step
+                released.add(step)
+                if sync.on_progress is not None:
+                    print(f"failed {step}", file=answers, flush=True)
+                sync.logger.error(f"Checkpoint {step} upload failed: {error}")
+                continue
+            if sync.on_progress is not None and sync.node_rank != 0:
+                released.add(step)
+                print(f"finished {step}", file=answers, flush=True)
+            failed_step = None
+            for operation, old_step in deferred:
+                handlers[operation](old_step)
+            deferred.clear()
+            continue
+        if command in ("delete-local", "delete-remote") and step in released:
+            continue
+        if failed_step is not None and command in ("delete-local", "delete-remote"):
+            deferred.append((command, step))
+            continue
+        answer = handlers[command](step)
         if answer is not None:
             print(answer, file=answers, flush=True)
+    if failed_step is not None:
+        raise RuntimeError(f"Final checkpoint {failed_step} upload failed")
+
+
+def _checkpoint_store(url: str) -> ObjectStore:
+    # Allow slow multipart requests to finish while keeping retries within the signed request lifetime.
+    return from_url(
+        url,
+        client_options={"timeout": "60s"},
+        retry_config={"retry_timeout": timedelta(minutes=4)},
+    )
 
 
 def _world_files_bytes(rank_files: list[Path], world_files: list[Path], num_nodes: int) -> int:
@@ -507,9 +498,9 @@ def _shard_sort_key(relative_path: str) -> tuple[int, int, str]:
 def _split_rank_files(path: Path, ranks: range) -> tuple[list[Path], list[Path]]:
     """Split ``ranks``'s files into (model_weight_shards, optimizer_and_dataloader_files), ordered by shard index
     so early decoder layers upload first."""
-    from torch.distributed.checkpoint import FileSystemReader
+    from prime_rl.trainer.dcp_safety import SafeFileSystemReader
 
-    storage = FileSystemReader(path).read_metadata().storage_data
+    storage = SafeFileSystemReader(path).read_metadata().storage_data
     model_shards: set[str] = set()
     all_shards: set[str] = set()
     for index, info in storage.items():

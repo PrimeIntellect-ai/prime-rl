@@ -45,3 +45,7 @@ block_size = 64
 # Auto-detection only matches the `deepseek-ai` repo ids, not the bf16 re-export.
 tool_call_parser = "deepseek_v41"
 reasoning_parser = "deepseek_v41"
+
+[ckpt]
+interval = 10
+keep_last = 3

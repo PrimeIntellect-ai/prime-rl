@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.mark.parametrize(
     "relative_path",
     [
-        "src/prime_rl/transports/weights/modelexpress.py",
+        "src/prime_rl/transports/weights/sender/modelexpress.py",
+        "src/prime_rl/transports/weights/receiver/modelexpress.py",
         "src/prime_rl/inference/vllm/worker/modelexpress.py",
     ],
 )
@@ -49,7 +50,7 @@ def test_modelexpress_adapter_uses_only_public_clients(relative_path):
                     continue
                 assert (owner.attr, node.attr) == ("_trainer", "worker_id")
 
-    if relative_path == "src/prime_rl/transports/weights/modelexpress.py":
+    if relative_path == "src/prime_rl/transports/weights/sender/modelexpress.py":
         mesh = next(
             node
             for node in ast.walk(source)
@@ -107,7 +108,6 @@ def test_modelexpress_worker_initializes_once_per_worker_id(monkeypatch):
     import torch
 
     import prime_rl.inference.vllm.worker.modelexpress as worker_module
-    import prime_rl.trainer.models  # noqa: F401  (its import reads GPU properties, which the stub below lacks)
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(uuid="gpu-a"))
     monkeypatch.setattr(worker_module, "os", SimpleNamespace(getpid=lambda: 100))
@@ -157,16 +157,23 @@ def test_modelexpress_worker_ids_are_unique_without_layout_knowledge(monkeypatch
     import prime_rl.trainer.models as models
 
     registered = []
+    registered_models = []
+    config_paths = []
 
     class FakeGeneratorClient:
         @staticmethod
         def initialize(config):
             registered.append(config.worker_id)
+            registered_models.append(config.model_name)
             return SimpleNamespace(close=lambda: None)
+
+    def fake_from_pretrained(path, **kwargs):
+        config_paths.append(path)
+        return None
 
     monkeypatch.setattr(worker_module, "ModelExpressGeneratorClient", FakeGeneratorClient)
     monkeypatch.setattr(worker_module, "VllmGeneratorContext", lambda **kwargs: kwargs)
-    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", fake_from_pretrained)
     monkeypatch.setattr(
         models, "get_custom_causal_lm_cls", lambda config: SimpleNamespace(conversion_chain=lambda config: None)
     )
@@ -182,7 +189,10 @@ def test_modelexpress_worker_ids_are_unique_without_layout_knowledge(monkeypatch
         worker.device = torch.device("cuda", device_index)
         worker.vllm_config = None
         worker.model_runner = SimpleNamespace(
-            model_config=SimpleNamespace(model="model-a", trust_remote_code=False), get_model=nn.Module
+            model_config=SimpleNamespace(
+                model="model-a", served_model_name="s3://bucket/step_10", trust_remote_code=False
+            ),
+            get_model=nn.Module,
         )
         worker.init_broadcaster("host", 8001, 60, "session")
 
@@ -190,6 +200,8 @@ def test_modelexpress_worker_ids_are_unique_without_layout_knowledge(monkeypatch
         f"session:{gpu_uuid}:{pid}" for gpu_uuid, pid, _, _ in workers
     ]
     assert len(set(registered)) == len(workers)
+    assert config_paths == ["model-a"] * len(workers)
+    assert registered_models == ["s3://bucket/step_10"] * len(workers)
 
 
 def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_path, monkeypatch):
@@ -202,7 +214,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     import torch
     from torch import nn
 
-    import prime_rl.transports.weights.modelexpress as sender_module
+    import prime_rl.transports.weights.sender.modelexpress as sender_module
     from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 
     class PackedModel(nn.Module):
@@ -293,9 +305,9 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
 def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
-    from prime_rl.transports.weights.base import marker_exists
+    from prime_rl.utils.pathing import marker_exists
 
-    source = ast.parse((ROOT / "src/prime_rl/transports/weights/modelexpress.py").read_text())
+    source = ast.parse((ROOT / "src/prime_rl/transports/weights/sender/modelexpress.py").read_text())
     sender = next(
         node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ModelExpressWeightSender"
     )

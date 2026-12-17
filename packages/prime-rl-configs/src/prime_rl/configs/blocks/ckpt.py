@@ -15,21 +15,21 @@ def is_remote_url(value: str | Path | None) -> bool:
     return isinstance(value, str) and "://" in value
 
 
-def split_remote_step_url(url: str) -> tuple[str, int]:
+def split_remote_step_url(url: str, *, field: str = "resume.dir") -> tuple[str, int]:
     """Split a remote checkpoint step URL (``s3://bucket/.../step_<N>``) into ``(parent_url, step)``."""
     parsed = urlsplit(url)
     if parsed.scheme.lower() not in REMOTE_URL_SCHEMES:
-        raise ValueError(f"resume.dir remote URL scheme must be one of {sorted(REMOTE_URL_SCHEMES)}, got '{url}'")
+        raise ValueError(f"{field} remote URL scheme must be one of {sorted(REMOTE_URL_SCHEMES)}, got '{url}'")
     if parsed.query or parsed.fragment:
-        raise ValueError(f"resume.dir remote URL must not contain query or fragment parameters, got '{url}'")
+        raise ValueError(f"{field} remote URL must not contain query or fragment parameters, got '{url}'")
     if parsed.scheme.lower() != "file" and not parsed.netloc:
-        raise ValueError(f"resume.dir remote URL must include a bucket/host, got '{url}'")
+        raise ValueError(f"{field} remote URL must include a bucket/host, got '{url}'")
     clean_path = parsed.path.rstrip("/")
     if any(seg == ".." for seg in clean_path.split("/")):
-        raise ValueError(f"resume.dir remote URL must not contain '..' segments, got '{url}'")
+        raise ValueError(f"{field} remote URL must not contain '..' segments, got '{url}'")
     parent_path, _, name = clean_path.rpartition("/")
     if not re.fullmatch(r"step_\d+", name):
-        raise ValueError(f"resume.dir must point at a checkpoint step directory (`.../step_<N>`), got '{url}'")
+        raise ValueError(f"{field} must point at a checkpoint step directory (`.../step_<N>`), got '{url}'")
     if parsed.scheme.lower() == "file" and not parent_path:
         parent_path = "/"
     parent_url = urlunsplit((parsed.scheme, parsed.netloc, parent_path, "", ""))

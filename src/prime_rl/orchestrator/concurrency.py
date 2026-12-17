@@ -249,13 +249,14 @@ class Window:
 @dataclass
 class Level:
     """A cap being measured. A step up first admits its units gradually from ``origin``, a lowered cap first
-    drains; then ``window`` measures it."""
+    drains; then ``window`` measures it. A ``hold`` re-measures the reference level's cap where no step is allowed."""
 
     cap: int
     origin: int | None = None
     origin_turnover: float = 0.0
     settle: float | None = None
     window: Window | None = None
+    hold: bool = False
 
 
 @dataclass
@@ -707,6 +708,10 @@ class ConcurrencyController(Reconfigurable):
 
     def judge(self, level: Level, base: Level) -> bool:
         """Keep the measured level when it is worth its units, else return to the reference level."""
+        if level.hold:
+            # Not a step: nothing to keep or reject, only a fresh reference level
+            self.base = level
+            return True
         units = math.log(level.window.inflight / base.window.inflight)
         up = level.cap > base.cap
         # A step that did not move the pool (the cap does not bind) says nothing: treat it as not worth it
@@ -745,38 +750,49 @@ class ConcurrencyController(Reconfigurable):
         return False
 
     def next_step(self) -> None:
-        """Step the cap from the reference level in the current direction. No step up while the cap does not bind,
-        or while the queue is at the target and growth did not pay last."""
+        """Step the cap from the reference level in the current direction, or the other way where the band or the
+        trainer blocks it. No step up while the cap does not bind, while the queue is at the target and growth did
+        not pay last, or while the trainer is fed. At the ceiling, step down only while growth there does not pay.
+        Hold where no step is allowed."""
         base = self.base
         surplus = self.surplus(base.window)
         fed = surplus is not None and surplus >= 1
-        if self.direction > 0 and (base.window.inflight < BINDING_FRACTION * base.cap or self.headroom == 0.0 or fed):
+        grows = base.window.inflight >= BINDING_FRACTION * base.cap and self.headroom > 0.0 and not fed
+        if self.direction > 0 and not grows:
             self.direction = -1
-        step = self.step if self.direction > 0 else min(self.step, STEP_MAX**0.7)
+        up = self.step
+        if self.ceiling is not None and base.cap * up > self.ceiling:
+            up = STEP_MIN
+        down = min(self.step, STEP_MAX**0.7)
         if fed:
-            # Size the cut by the surplus over the trainer, above a cap that starved it; hold where even the
-            # smallest step would starve it
-            step = min(surplus, STEP_MAX**0.7)
+            # Size the cut by the surplus over the trainer, above a cap that starved it; none where even the smallest
+            # step would starve it
+            down = min(surplus, STEP_MAX**0.7)
             if self.floor is not None:
-                step = min(step, base.cap / (self.floor * STEP_MIN))
-            if step < STEP_MIN:
-                self.level = Level(cap=base.cap)
+                down = min(down, base.cap / (self.floor * STEP_MIN))
+        caps = {
+            # Up by at least one unit: a small cap times the step can truncate back to itself
+            1: int(self.clamp(max(base.cap * up, base.cap + 1))) if grows else base.cap,
+            -1: int(self.clamp(base.cap / down)) if down >= STEP_MIN else base.cap,
+        }
+        for direction in (self.direction, -self.direction):
+            cap = caps[direction]
+            # Turned down from a step up that growth allows: only the ceiling blocked it, and a ceiling that pays stays
+            if cap == base.cap or (direction < self.direction and self.paying):
+                continue
+            self.direction = direction
+            if cap > base.cap:
+                get_logger().info(f"Stepping concurrency {base.cap} -> {cap}")
+                self.level = Level(cap=cap, origin=base.cap, origin_turnover=self.turnover)
                 return
-        if self.direction > 0 and self.ceiling is not None and base.cap * step > self.ceiling:
-            step = STEP_MIN
-        cap = int(self.clamp(base.cap * step**self.direction))
-        if cap == base.cap:
-            # At a bound of the band: hold there and step the other way next
-            self.direction = -self.direction
-            self.level = Level(cap=base.cap)
+            self.cap = float(cap)
+            self.apply_limit(cap, reason="step down")
+            self.level = Level(cap=cap)
             return
-        if cap > base.cap:
-            get_logger().info(f"Stepping concurrency {base.cap} -> {cap}")
-            self.level = Level(cap=cap, origin=base.cap, origin_turnover=self.turnover)
-            return
-        self.cap = float(cap)
-        self.apply_limit(cap, reason="step down")
-        self.level = Level(cap=cap)
+        # Up next, if growth is allowed by then: the up gate turns a blocked step back down
+        get_logger().info(f"Holding concurrency at {base.cap}: no step allowed")
+        self.direction = 1
+        self.level = Level(cap=base.cap, hold=True)
 
     # ── trims ────────────────────────────────────────────────────────────────
 

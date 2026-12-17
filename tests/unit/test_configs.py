@@ -12,7 +12,7 @@ from typing import Annotated, Literal, get_args
 import pytest
 import tomli_w
 import verifiers.v1 as vf
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_config import ConfigFileError
 from renderers import custom_renderer_config
 
@@ -25,6 +25,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorModelConfig, OrchestratorSection
 from prime_rl.configs.components.orchestrator.sources import (
@@ -40,10 +41,11 @@ from prime_rl.configs.components.trainer.data import PretrainDataConfig, SFTData
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig, PretrainTrainerSection
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig, SFTTrainerSection
+from prime_rl.configs.entrypoints._supervised import SupervisedDeploymentConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig, InferenceSection, ServingSection
 from prime_rl.configs.entrypoints.pretrain import PretrainConfig
-from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.rl import RLConfig, RLDeploymentConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.utils.config import MODES, check_mode, cli
 
@@ -83,6 +85,7 @@ SCRIPT_CONFIGS = {
     "eval": EvalConfig,
     "router": RouterConfig,
     "engine": EngineConfig,
+    "mooncake": MooncakeMasterConfig,
 }
 
 # A launch command in a config's comments, e.g. `#   uv run rl @ base.toml @ overlay.toml --max-steps 5`.
@@ -141,6 +144,42 @@ def test_launch_commands(entrypoint: str, stack: list[Path]):
     assert not missing, f"Launch command references missing files: {missing}"
     args = [arg for path in stack for arg in ("@", path.as_posix())]
     cli(SCRIPT_CONFIGS[entrypoint], args=args)
+
+
+def stated_gpus(deployment: dict, entrypoint: str) -> int:
+    """The GPUs a `[deployment]` table states on its own, with every field it leaves out at its default."""
+    adapter = TypeAdapter(RLDeploymentConfig if entrypoint == "rl" else SupervisedDeploymentConfig)
+    stated = adapter.validate_python({"type": "single_node", **deployment})
+    if stated.type == "single_node":
+        return stated.num_train_gpus + stated.num_infer_gpus
+    infer_nodes = (stated.num_infer_nodes or 0) * getattr(stated, "num_infer_replicas", 1)
+    return (stated.num_train_nodes + infer_nodes) * stated.gpus_per_node
+
+
+RECIPE_LAUNCHES = [
+    (location, entrypoint, stack)
+    for location, entrypoint, stack in LAUNCH_COMMANDS
+    if entrypoint in ("rl", "sft", "pretrain") and stack[0].parts[0] == "recipes"
+]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "stack"),
+    [(entrypoint, stack) for _, entrypoint, stack in RECIPE_LAUNCHES],
+    ids=[location for location, _, _ in RECIPE_LAUNCHES],
+)
+def test_recipe_deployment_states_the_gpus_it_places(entrypoint: str, stack: list[Path]):
+    """Tests that a recipe's `[deployment]` alone gives the GPUs the run takes, so a scheduler can read them there."""
+    deployment: dict = {}
+    for path in stack:
+        deployment.update(tomllib.loads(path.read_text()).get("deployment", {}))
+    args = [arg for path in stack for arg in ("@", path.as_posix())]
+    config = cli(SCRIPT_CONFIGS[entrypoint], args=args)
+    placed = sum(p.replicas * p.nodes * p.gpus_per_node for p in config.placement().values())
+    assert stated_gpus(deployment, entrypoint) == placed, (
+        f"[deployment] {deployment} states {stated_gpus(deployment, entrypoint)} GPUs but the run places {placed}: "
+        "set its fields to what the run starts, e.g. num_infer_nodes for disaggregated inference."
+    )
 
 
 CONFIGS_DIR = Path("packages/prime-rl-configs/src/prime_rl/configs")
@@ -598,6 +637,27 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        # The FP8 gathered experts run on every transport of the per-rank dispatch.
+        {
+            "ep": 8,
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank"},
+            },
+        },
+        {
+            "ep": 8,
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+            },
+        },
+        {
+            "moe": {
+                "compute": {"type": "deepgemm_fp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+            }
+        },
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -659,6 +719,36 @@ def test_moe_compute_apply_to_cli(selection, selected):
         (
             {"ep": 8, "moe": {"dispatch": {"type": "mega_moe", "precision": "fp8", "llep": {}}}},
             "llep requires",
+        ),
+        (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "transport": "mxfp8", "token_copies": "per_rank"}}},
+            'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
+        ),
+        (
+            {"moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "fp8_all_gather": True}}, "lora": {}},
+            "fp8_all_gather does not support LoRA",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "fp8_all_gather": False},
+                    "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+                },
+            },
+            "requires model.moe.compute.fp8_all_gather",
+        ),
+        (
+            {"ep": 8, "moe": {"compute": {"type": "deepgemm_fp8", "fp8_dispatch": True}}},
+            'fp8_dispatch requires backend = "gathered"',
+        ),
+        (
+            {"ep": 2, "moe": {"dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True}}},
+            'copy_engine requires model.moe.compute.backend = "gathered" on every layer',
+        ),
+        (
+            {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
+            'requires model.moe.dispatch.token_copies = "per_rank"',
         ),
     ],
 )
@@ -768,14 +858,14 @@ def test_full_optimizer_offload_disables_gradient_clipping(config_cls):
 
 
 @pytest.mark.parametrize("config_cls", [TrainerConfig, SFTConfig])
-def test_full_optimizer_offload_requires_supported_optimizer(config_cls):
-    with pytest.raises(ValidationError, match="Full optimizer offload only supports AdamW and SignSGD"):
-        config_cls.model_validate(
-            {
-                "model": {"offload": "full"},
-                "optim": {"type": "muon", "max_norm": None},
-            }
-        )
+def test_full_optimizer_offload_keeps_muon_gradient_clipping(config_cls):
+    config = config_cls.model_validate(
+        {
+            "model": {"offload": "full"},
+            "optim": {"type": "muon", "max_norm": 1.0},
+        }
+    )
+    assert config.optim.max_norm == 1.0
 
 
 @pytest.mark.parametrize("config_cls", [TrainerConfig, SFTConfig])
@@ -1159,6 +1249,18 @@ def test_sft_launcher_gives_the_admin_token_to_online_evals_and_its_digest_to_ch
 
 
 SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
+
+
+def test_sft_single_node_takes_no_inference_gpus_by_default():
+    config = SFTConfig.model_validate({})
+
+    assert config.deployment.num_infer_gpus == 0
+    assert {name: p.gpus_per_node for name, p in config.placement().items()} == {"trainer": 1}
+
+
+def test_sft_online_evals_with_inference_require_inference_gpus():
+    with pytest.raises(ValidationError, match="set deployment.num_infer_gpus"):
+        SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
 @pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
@@ -2078,6 +2180,31 @@ def test_model_init_scratch_rejects_lora():
         SFTConfig.model_validate({"model": {"init": {"type": "scratch"}, "lora": {}}})
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
+    config = RLConfig.model_validate(
+        {
+            "trainer": {"model": {"lora": {"merge_for_inference": merge}}},
+            "orchestrator": {},
+            "inference": {"vllm": {"tensor_parallel_size": 1}},
+            "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
+        }
+    )
+
+    assert config.weight_broadcast.type == ("nccl" if merge else "filesystem")
+    assert config.resolved_inference().vllm.enable_lora is not merge
+
+
+def test_merged_lora_rejects_modelexpress_in_place_staging():
+    with pytest.raises(ValidationError, match="IN_PLACE"):
+        TrainerConfig.model_validate(
+            {
+                "model": {"lora": {"merge_for_inference": True}},
+                "weight_broadcast": {"type": "modelexpress", "staging_mode": "IN_PLACE"},
+            }
+        )
+
+
 @pytest.mark.parametrize("tokenizer", [None, "Qwen/Qwen3-0.6B"])
 def test_inference_parsers_resolve_from_the_tokenizer_name(tokenizer: str | None):
     data = {
@@ -2342,6 +2469,30 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
     )
 
 
+@pytest.mark.parametrize(
+    "limit,group_size,control,cap,expected",
+    [
+        (57, 2, {}, 128, 1),
+        (58, 2, {}, 128, 1),  # would grow only after forwarding the last rollout
+        (117, 1, {}, 128, None),
+        (117, 1, None, 116, None),  # a cap permits refill after the threshold is reached
+        (None, 1, None, 64, 1),
+        (None, 1, {}, 64, None),
+    ],
+)
+def test_eval_pool_skips_the_broker_only_if_growth_cannot_serve_work(limit, group_size, control, cap, expected):
+    config = EvalConfig(
+        source=[{"env": {"id": "single_agent"}}],
+        select={"limit": limit},
+        group_size=group_size,
+        concurrency={"min_inflight": cap, "max_inflight": cap},
+        control=control,
+    )
+    (component,) = config.components().values()
+    assert component.eval_only and component.serve.pool.max_workers == expected
+    assert config.source[0].serve.pool.max_workers is None
+
+
 def test_rl_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.configs.base import dump_components
     from prime_rl.entrypoints.rl import write_configs
@@ -2355,6 +2506,8 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
     assert keys == list(components)
     # The externally served source gets no pool.
     assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
+    assert components["envs/eval/harbor"]["eval_only"]
+    assert not components["envs/train/harbor"]["eval_only"]
     assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
@@ -2375,7 +2528,13 @@ def test_sft_launcher_writes_exactly_the_components(tmp_path):
     from prime_rl.entrypoints.launcher import write_configs
 
     config = SFTConfig.model_validate(
-        {"eval": SFT_ONLINE_EVAL, "inference": {}, "resume": {"step": 5}, "output_dir": tmp_path}
+        {
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+            "resume": {"step": 5},
+            "output_dir": tmp_path,
+        }
     )
     write_configs(config, tmp_path / "configs", "sft")
 
@@ -2488,7 +2647,12 @@ def test_sft_sections_keep_the_values_the_user_wrote():
     assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
 
     scratch = SFTConfig.model_validate(
-        {"model": {"init": {"type": "scratch"}}, "eval": SFT_ONLINE_EVAL, "inference": {}}
+        {
+            "model": {"init": {"type": "scratch"}},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+        }
     )
     assert scratch.inference.vllm.load_format is None
     assert scratch.engine_configs()["engine"].vllm.load_format == "dummy"

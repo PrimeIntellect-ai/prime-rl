@@ -48,13 +48,14 @@ checkpointing and activation offloading.
 | [Muse Glimmer 30B](muse-glimmer-30b/rl.toml) | 1 | 12.5k tok/s | 1,569 tok/s | 52.2 GiB (reserved) | lots of headroom |
 | [Qwen3.8 27B](qwen3.8-27b/rl.toml) | 1 | 8.7k tok/s | 1,084 tok/s | 73.2 GiB (reserved) | |
 | [Qwen3.8 Flash Next](qwen3.8-flash-next/rl.toml) | 3 | 39.1k tok/s | 1,629 tok/s | 109.3 GiB allocated | 2 nodes ran out of memory |
+| [Qwen4-35B-A3B](qwen4-35b-a3b/rl.toml) | 1 | 18.1k tok/s | 2,262 tok/s | 93.4 GiB allocated | |
 | [GLM-5.3 Flash](glm-5.3-flash/rl.toml) | 6 | 61.0k tok/s | 1,270 tok/s | 94.6 GiB allocated | 4 and 5 nodes ran out of memory |
 | [GLM-5.3](glm-5.3/rl.toml) | 6 | 29.0k tok/s | 604 tok/s | 83.0 GiB allocated | `gpu/rl/h200_10nodes.toml`: fake 128k samples, FP8 dense layers and experts, full offload, no activation offloading, Sign-SGD; with real weights and 4 micro batches per rank 38.0k tok/s, 83.8 GiB |
 | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b/rl.toml) | 1 | 25.9k tok/s | 3,240 tok/s | 65.4 GiB allocated | cp 4, as set in this model's overlay |
 | [DeepSeek-V4-Flash](deepseek-v4-flash-0731/rl.toml) | 4 | 56.7k tok/s | 1,772 tok/s | 109.1 GiB allocated | FP8 trainer and inference, also on B300 (MXFP8); `gpu/rl/b200.toml` is 8 + 8 nodes, scaled down from a long B200 run |
 | [DeepSeek-V4.1-Flash](deepseek-v4.1-flash/rl.toml) | 7 | 59.8k tok/s | 1,068 tok/s | 130.8 GiB allocated | FP8 routed experts, bf16 dense layers, Sign-SGD, cp 8, frozen Engram tables; 139.9 GiB reserved, so little headroom |
-| [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | not tested in this layout |
-| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; RL not tested in this layout |
+| [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | verified on Model Factory H100 (`general-agent` RL + `math` SFT) and dedicated clusters |
+| [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; verified on `i3_math` and `prebuilt-harbor` RL |
 | [Inkling 2 Mini](inkling-2-mini/rl.toml) | 1 | 7.0k tok/s | 873 tok/s | 59.8 GiB allocated | real weights, AdamW, no activation offloading |
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
@@ -63,6 +64,11 @@ context). The inference configs are not fitted yet. [ScaleSWE RL](#scaleswe-rl) 
 ran on real weights and data.
 The models not tested in this layout take their settings from the configs named in their overlay
 headers.
+
+GLM-5.3 Flash also has H100 overlays, on 4 trainer nodes with full CPU offload and Muon (~1.2 TiB of
+host RAM per trainer node). Its trainer fit ran on H200 with PyTorch capped at 72 GiB: 39.9k tok/s
+(1,247 per GPU), 78.9 GiB peak reserved. Its inference serves online FP8, since the bf16 checkpoint
+does not fit on one H100 node, and is not fitted yet.
 
 H100 80GB RL and SFT overlays exist for Qwen3.6-35B-A3B, Muse Glimmer 30B, Qwen3.8 27B and Inkling 2
 Mini; the SFT overlays reuse the RL trainer layout and are not tested as SFT.
@@ -74,6 +80,35 @@ allocated, 2.0-2.3k tok/s per GPU; Inkling 2 Mini (math, H200 SM90 with inferenc
 17.1k tok/s (2.1k per GPU), mismatch KL 0.0012 without router replay, ~5.1-5.5k decode tok/s per
 inference node.
 
+## Verified Platform Runs
+
+Representative completed or long-running production runs on Model Factory / Prime Research clusters:
+
+| Recipe | Workload | Hardware | Steps | Run |
+|---|---|---|---|---|
+| `qwen3.6-35b-a3b` | `scaleswe` RL | H100 (On-Demand) | 12/12 | [sfcfywchzd82nf04i099h11w](https://app.primeintellect.ai/dashboard/training/sfcfywchzd82nf04i099h11w/overview) |
+| `qwen3.6-35b-a3b` | `scaleswe` RL | Dedicated | 2000/2000 | [tcp4o22q6ufrpfqkeb0cjp6c](https://app.primeintellect.ai/dashboard/training/tcp4o22q6ufrpfqkeb0cjp6c/overview) |
+| `qwen3.6-35b-a3b` | `general-agent` RL | Dedicated | 500/500 | [qzseid0jrc72j1pk5qgcxqmq](https://app.primeintellect.ai/dashboard/training/qzseid0jrc72j1pk5qgcxqmq/overview) |
+| `inkling-2-mini` | `scaleswe` RL | H100 (On-Demand) | 5/5 | [llbf88rk4b6xvof3nrn5vwu0](https://app.primeintellect.ai/dashboard/training/llbf88rk4b6xvof3nrn5vwu0/overview) |
+| `qwen3.8-27b` | `general-agent` RL | Dedicated | 260/500 | [hvadghmjnsyaae6w26n3km6l](https://app.primeintellect.ai/dashboard/training/hvadghmjnsyaae6w26n3km6l/overview) |
+| `qwen3.8-27b` | `math` RL | Dedicated | 5/5 | [x5unx9xl7ke7o8gt33ap4mv7](https://app.primeintellect.ai/dashboard/training/x5unx9xl7ke7o8gt33ap4mv7/overview) |
+| `qwen3.8-flash-next` | `scaleswe` RL | H200 | 899/1000 | [wipi6lp4s3bb5ozdkr9ejw17](https://app.primeintellect.ai/dashboard/training/wipi6lp4s3bb5ozdkr9ejw17/overview) |
+| `muse-glimmer-30b` | `math` RL | Dedicated | 5/5 | [wwbbyzndpywiic45l14wuvxc](https://app.primeintellect.ai/dashboard/training/wwbbyzndpywiic45l14wuvxc/overview) |
+| `nemotron-3.5-super` | `math` SFT | H100 (On-Demand) | 5/5 | [zedgkux052taojjt52f7mf3r](https://app.primeintellect.ai/dashboard/training/zedgkux052taojjt52f7mf3r/overview) |
+| `nemotron-3.5-super` | `general-agent` RL | H100 (On-Demand) | 5/5 | [nlhst8lb1svujiapngq1jd2t](https://app.primeintellect.ai/dashboard/training/nlhst8lb1svujiapngq1jd2t/overview) |
+| `nemotron-3.5-super` | Dedicated SFT/RL | Dedicated | 2768/2768 | [wq2yb00um9j5s6u5k211hbnq](https://app.primeintellect.ai/dashboard/training/wq2yb00um9j5s6u5k211hbnq/overview) |
+| `glm-5.3-flash` | `prebuilt-harbor` RL | H200 | 196/300 | [b4dze1p706plgf3wrq9hqtrp](https://app.primeintellect.ai/dashboard/training/b4dze1p706plgf3wrq9hqtrp/overview) |
+| `glm-4.5-air` | `scaleswe` RL | H200 | 40/40 | [ltn1722o0kl2kki0yig9fp4h](https://app.primeintellect.ai/dashboard/training/ltn1722o0kl2kki0yig9fp4h/overview) |
+| `inkling-2-small` | `i3_math` RL | H200 | 20/20 | [p8vn4zz36rj7rvtzibeaark4](https://app.primeintellect.ai/dashboard/training/p8vn4zz36rj7rvtzibeaark4/overview) |
+| `deepseek-v4-flash-0731` | `terminal-lego` / `swelego` | H200 | 5/5 | [eahecw26wsk088d6oahw7fv0](https://app.primeintellect.ai/dashboard/training/eahecw26wsk088d6oahw7fv0/overview) |
+| `minimax-m2.5` | `math` SFT | H100 (On-Demand) | 5/5 | [hvrwo3yn9d93l5pm7i4xzbv1](https://app.primeintellect.ai/dashboard/training/hvrwo3yn9d93l5pm7i4xzbv1/overview) |
+| `nemotron-3.5-lightning` | `koa-lightning` / `tmax` RL | Dedicated (16–64 GPUs) | 200/200 | [l6ncanfox32yv2eqwiz2zjvn](https://app.primeintellect.ai/dashboard/training/l6ncanfox32yv2eqwiz2zjvn/overview) |
+| `qwen3.5-9b` | Robotics RL & SFT | H100 (On-Demand) | 100/100 | [eovefpbh6f1wuqz6j9bxpi1i](https://app.primeintellect.ai/dashboard/training/eovefpbh6f1wuqz6j9bxpi1i/overview) |
+| `qwen3.5-4b` | `swesmith-py-train` RL | Dedicated (2 GPUs) | 60/60 | [d6lk1rr84hw76a74tg0u78bz](https://app.primeintellect.ai/dashboard/training/d6lk1rr84hw76a74tg0u78bz/overview) |
+| `qwen3.5-2b` | `procworld-train` RL | Dedicated (2 GPUs) | 40/40 | [bpo416cfsurx79owok91nxhi](https://app.primeintellect.ai/dashboard/training/bpo416cfsurx79owok91nxhi/overview) |
+| `qwen3.5-0.8b` | `gsm8k` RL | H100 (On-Demand, 2 GPUs) | 10/10 | [pz0fw691nk0ykhojnybpqh25](https://app.primeintellect.ai/dashboard/training/pz0fw691nk0ykhojnybpqh25/overview) |
+| `gpt-oss-20b` | `point` RL (LoRA) | Dedicated (2 GPUs) | 100/100 | [yflzxj2r1ktskka5cfxbfvt4](https://app.primeintellect.ai/dashboard/training/yflzxj2r1ktskka5cfxbfvt4/overview) |
+
 ## Coverage
 
 Each mark links the compute overlay for that model, entrypoint and GPU:
@@ -84,21 +119,30 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
-| `glm-5.3-flash` |  | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `glm-5.3-flash` | [✓](glm-5.3-flash/gpu/sft/h100.toml) | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  | [✓](glm-5.3-flash/gpu/rl/h100.toml) | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `nemotron-3.5-lightning` |  |  |  |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-super` |  | [✓](nemotron-3.5-super/gpu/sft/h200.toml) |  |  |  | [✓](nemotron-3.5-super/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3-235b-a22b` |  |  |  | [✓](qwen3-235b-a22b/gpu/sft/b300.toml) |  |  |  |  |  |  |  |  |
+| `qwen3.5-0.8b` |  |  |  |  | [✓](qwen3.5-0.8b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-2b` |  |  |  |  | [✓](qwen3.5-2b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-4b` |  |  |  |  | [✓](qwen3.5-4b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
+| `qwen3.5-9b` | [✓](qwen3.5-9b/gpu/sft/h100.toml) |  |  |  | [✓](qwen3.5-9b/gpu/rl/h100.toml) |  |  |  |  |  |  |  |
 | `qwen3.6-35b-a3b` | [✓](qwen3.6-35b-a3b/gpu/sft/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen3.6-35b-a3b/gpu/rl/h100.toml) | [✓](qwen3.6-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `qwen4-35b-a3b` | [✓](qwen4-35b-a3b/gpu/sft/h100.toml) | [✓](qwen4-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen4-35b-a3b/gpu/rl/h100.toml), [2 nodes](qwen4-35b-a3b/gpu/rl/h100_2nodes.toml) | [✓](qwen4-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 
-GLM-5.3 has two H200 RL overlays, an exception to rule 5: `gpu/rl/h200.toml` needs 32 nodes (16
-trainer, 16 inference), and `gpu/rl/h200_10nodes.toml` is the measured 10-node layout (6 trainer, 4
-inference). Until full offload runs Muon (#4834), the 10-node overlay trains with Sign-SGD.
+GLM-5.3 and Qwen4-35B-A3B each have a second RL overlay as an exception to rule 5 until full offload
+runs Muon (#4834): GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and
+`gpu/rl/h200_10nodes.toml` (6 trainer, 4 inference, Sign-SGD); Qwen4-35B-A3B has `gpu/rl/h100.toml`
+(2 trainer, 2 inference, Muon) and `gpu/rl/h100_2nodes.toml` (1 trainer, 1 inference, full offload +
+AdamW).
 
 ## Design rules
 
@@ -115,7 +159,7 @@ Every recipe follows these rules:
 3. **Tested optimizers, Muon where pretrained.** Model layers keep the optimizer settings they were
    tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
    known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
-   base), GLM-5.3, GLM-5.3 Flash and Qwen3.8 Flash Next. Muon also keeps less optimizer state than
+   base), GLM-5.3, GLM-5.3 Flash, Qwen3.8 Flash Next and Qwen4-35B-A3B. Muon also keeps less optimizer state than
    AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT and the GLM-5.3 10-node RL overlay) only saves
    memory; replace it when an overlay fits without it.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
@@ -150,6 +194,7 @@ Real weights, `data/rl/swe.toml` (batch 128, group 8), steady steps after warm-u
 | Muse Glimmer 30B | 1 (cp 4) + 2 (TP2 × DP4) | ~7 min (3-16) | 0-60% | 14k tok/s | 60 GiB | 0.0003 |
 | GLM-5.3 Flash (previous overlay, before P/D) | 6 (cp 8) + 6 (DEP8), 600 episodes in flight | 12.5-17 min | ~80% | 1.2-1.5k tok/s | 91 GiB | 0.006 (run without router replay; ~0.0004 with it, offline on the same rollouts) |
 | Qwen3.8 Flash Next | 3 (cp 8) + 3 (DEP8), 768 episodes in flight | 15-35 min (median ~21) | ~85% | 1.5-4k tok/s | 98 GiB | 0.0035 |
+| Qwen4-35B-A3B | 1 (cp 8) + 1 (DEP8) | 4-7.5 min | 73-87% | 5.5-10k tok/s | 93.5 GiB | 0.0055-0.0063 |
 | GLM-5.3 | 6 (cp 8) + 4 (P/D: 2 prefill + 2 decode nodes), 64 episodes in flight | 1-1.6 h | 91-95% | 0.8-1k tok/s per decode node | 85 GiB | 0.0032-0.0035 (run with router replay) |
 | Qwen3.8 27B | 1 (cp 8, no AC offload) + 1 (TP2 × DP4) | 1-2.5 h | 85-90% | 3k tok/s | 52 GiB | 0.0001 |
 | Inkling 2 Mini | 1 (cp 8, no AC offload) + 1 (DP8) | 4.5-6 min | 64-80% | 3.5k tok/s | 67 GiB | 0.0005 (run with router replay) |

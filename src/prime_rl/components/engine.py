@@ -2,6 +2,7 @@ import os
 import resource
 import subprocess
 
+from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
@@ -68,18 +69,19 @@ def pd_sidecar_command(config: EngineConfig) -> list[str]:
 
 def engine(config: EngineConfig) -> None:
     logger = setup_logger(config.log.level, json_logging=config.log.json_logging)
-    setup_engine_process(config)
-    logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
+    with mooncake_client_context(config.kv_cache_offload):
+        setup_engine_process(config)
+        logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
-    from prime_rl.inference.vllm.server import server  # pyright: ignore
+        from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    if config.pd_sidecar is None:
-        server(config)
-        return
-    cmd = pd_sidecar_command(config)
-    logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
-    with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
-        server(config)
+        if config.pd_sidecar is None:
+            server(config)
+            return
+        cmd = pd_sidecar_command(config)
+        logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
+        with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
+            server(config)
 
 
 def main():
