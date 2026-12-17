@@ -15,7 +15,6 @@ import torch.nn as nn
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 from torch.distributed.tensor import DTensor
-from transformers.utils import ADAPTER_SAFE_WEIGHTS_NAME
 
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointSection
 from prime_rl.configs.components.trainer.model import LoRAConfig
@@ -355,15 +354,17 @@ def adapter_layout(model: nn.Module) -> str:
     return "prime-moe-experts" if any(isinstance(module, experts) for module in model.modules()) else "peft"
 
 
-def write_checkpoint_adapter(
-    directory: Path, model: nn.Module, state_dict: dict[str, torch.Tensor], adapter: CheckpointAdapter, step: int
-) -> None:
-    """Write a checkpoint step's ``adapter/``: the PEFT adapter, then ``manifest.json``, which describes it and the
-    base model it applies to."""
-    dtypes = {tensor.dtype for tensor in state_dict.values()}
+def adapter_dtype(model: nn.Module) -> torch.dtype:
+    """The dtype of the model's adapter parameters, which a checkpoint stores them in."""
+    dtypes = {param.dtype for name, param in model.named_parameters() if "lora_A" in name or "lora_B" in name}
     if len(dtypes) != 1:
-        raise ValueError(f"Adapter tensors have mixed dtypes {sorted(map(str, dtypes))}")
-    write_peft_adapter(model, state_dict, directory, adapter.lora)
+        raise ValueError(f"Adapter parameters have mixed dtypes {sorted(map(str, dtypes))}")
+    return dtypes.pop()
+
+
+def write_adapter_manifest(directory: Path, model: nn.Module, adapter: CheckpointAdapter, step: int) -> None:
+    """Write a checkpoint step's ``adapter/manifest.json``: the adapter's LoRA settings and the base model it applies
+    to. The adapter weights stay in the trainer checkpoint; ``tools/convert_dcp_to_bf16.py`` exports them."""
     manifest = {
         "format_version": ADAPTER_FORMAT_VERSION,
         "adapter_only": adapter.adapter_only,
@@ -371,14 +372,14 @@ def write_checkpoint_adapter(
         "rank": adapter.lora.rank,
         "alpha": adapter.lora.alpha,
         "target_modules": lora_target_modules(model),
-        "dtype": str(dtypes.pop()).removeprefix("torch."),
-        "adapter_sha256": _sha256(directory / ADAPTER_SAFE_WEIGHTS_NAME),
+        "dtype": str(adapter_dtype(model)).removeprefix("torch."),
         "layout": adapter_layout(model),
         "prime_rl_version": importlib.metadata.version("prime-rl"),
         "prime_rl_commit": prime_rl_commit(),
         "run_id": os.environ.get("PRL_RUN_ID"),
         "step": step,
     }
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / ADAPTER_MANIFEST).write_text(json.dumps(manifest, indent=2))
 
 

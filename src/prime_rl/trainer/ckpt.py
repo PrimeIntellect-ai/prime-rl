@@ -58,9 +58,8 @@ from prime_rl.trainer.lora import (
     CheckpointAdapter,
     check_adapter_base,
     check_adapter_init,
-    gather_adapter_state_dict,
     has_lora_layers,
-    write_checkpoint_adapter,
+    write_adapter_manifest,
 )
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
@@ -1023,14 +1022,10 @@ class CheckpointManager:
         return self._async_save(app_state, path, dataloader_state, stale_remote, start_time, write_adapter)
 
     def _adapter_writer(self, path: Path, model: nn.Module, step: int) -> Callable[[], None] | None:
-        """Gather a LoRA run's adapter now, on every rank, and return the master's write of the step's ``adapter/``.
-        The gather is a collective on the training process group, so it cannot run in the background write."""
-        if self.adapter is None:
+        """The master's write of a LoRA run's ``adapter/manifest.json`` into the step directory."""
+        if self.adapter is None or not self.world.is_master:
             return None
-        state_dict = gather_adapter_state_dict()
-        if state_dict is None:
-            return None
-        return partial(write_checkpoint_adapter, path.parent / ADAPTER_DIR, model, state_dict, self.adapter, step)
+        return partial(write_adapter_manifest, path.parent / ADAPTER_DIR, model, self.adapter, step)
 
     @property
     def _adapter_only(self) -> bool:

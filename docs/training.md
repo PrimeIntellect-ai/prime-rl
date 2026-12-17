@@ -513,10 +513,10 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
 
-A LoRA run's checkpoint step also holds the adapter in `step_<N>/adapter/`: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as in a filesystem weight broadcast, and `manifest.json`. The adapter is written before `trainer/.metadata`, so every complete step has it. The manifest records:
+A LoRA run's checkpoint step also holds `step_<N>/adapter/manifest.json`, which describes the adapter in the trainer checkpoint. The trainer writes it before `trainer/.metadata`, so every complete step has it. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)). The manifest records:
 
 - the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
-- the adapter's rank, alpha, target modules, dtype and SHA-256;
+- the adapter's rank, alpha, target modules and dtype;
 - its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
 - whether the trainer checkpoint holds the base (`adapter_only`);
 - the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
@@ -767,7 +767,7 @@ Frozen fields include the model, tokenizer, renderer, transports, monitors, logg
 
 ### Exporting Checkpoints
 
-Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). It exports full fine-tunes only — LoRA checkpoints are rejected.
+Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). For a LoRA run, it exports the adapter instead: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as a filesystem weight broadcast writes them. This works for steps saved with or without `ckpt.adapter_only`.
 
 ```bash
 # stream one decoder layer at a time on CPU

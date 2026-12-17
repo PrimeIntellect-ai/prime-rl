@@ -9,14 +9,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.distributed as dist
-from safetensors.torch import load_file
 
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress, _frozen_state_dict_keys
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader
-from prime_rl.trainer.lora import apply_lora_to_model, base_model_identity, get_lora_state, setup_checkpoint_adapter
+from prime_rl.trainer.lora import apply_lora_to_model, base_model_identity, setup_checkpoint_adapter
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
@@ -188,8 +187,9 @@ def base(tmp_path):
     return base
 
 
-def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group, base, monkeypatch):
-    """A LoRA run's checkpoint step holds its PEFT adapter and a manifest of it and its base; other runs' do not."""
+def test_lora_checkpoint_writes_the_adapter_manifest(tmp_path, process_group, base, monkeypatch):
+    """A LoRA run's checkpoint step holds a manifest of its adapter and base, and no adapter weights outside the
+    trainer checkpoint; other runs' steps hold no manifest."""
     monkeypatch.setenv("PRL_RUN_ID", "run-1")
     model = lora_model()
     save_lora(tmp_path / "lora", model, str(base), adapter_only=False)
@@ -198,13 +198,7 @@ def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group, base, monke
     manager.close()
 
     adapter_dir = get_step_path(get_ckpt_dir(tmp_path / "lora"), 3) / "adapter"
-    weights = adapter_dir / "adapter_model.safetensors"
-    saved = load_file(weights)
-    expected = get_lora_state().adapter_state_dict()
-    assert saved.keys() == expected.keys()
-    assert all(torch.equal(saved[key], expected[key]) for key in expected)
-    peft_config = json.loads((adapter_dir / "adapter_config.json").read_text())
-    assert (peft_config["r"], peft_config["lora_alpha"], peft_config["target_modules"]) == (2, 4.0, ["q_proj"])
+    assert [path.name for path in adapter_dir.iterdir()] == ["manifest.json"]
     manifest = json.loads((adapter_dir / "manifest.json").read_text())
     del manifest["prime_rl_version"], manifest["prime_rl_commit"]
     assert manifest == {
@@ -219,7 +213,6 @@ def test_lora_checkpoint_writes_the_adapter(tmp_path, process_group, base, monke
         "alpha": 4.0,
         "target_modules": ["q_proj"],
         "dtype": "float32",
-        "adapter_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
         "layout": "peft",
         "run_id": "run-1",
         "step": 3,
