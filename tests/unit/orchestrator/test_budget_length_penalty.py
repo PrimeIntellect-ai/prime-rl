@@ -1003,3 +1003,91 @@ def test_trace_level_metered_resource_cost_does_not_perturb_turn_latency():
         tools=ToolPricingConfig(costs={"gpu_h100_second": 0.002}, latencies={"web_search": 1.5}),
     )
     assert evaluate_budget(graph, cfg_live).cost == pytest.approx(0.08)
+
+    # Even with zero selected model calls, trace-level metered resource cost is preserved.
+    empty_trace = _TraceBuilder().build()
+    empty_trace.info[TOOL_EVENTS_INFO_KEY] = [{"kind": "gpu_h100_second", "count": 40.0}]
+    empty_graph = extract_execution_graph(empty_trace)
+    assert evaluate_budget(empty_graph, cfg_live).cost == pytest.approx(0.08)
+
+
+def test_expanded_async_tool_and_terminal_background_await_and_fork_across_compaction():
+    """Regression tests for expanded async tool calls, terminal background-job awaits, and
+    unlinked forks joining after an unlinked compaction boundary."""
+    # 1. Expanded async tool_call_id (two ToolEvents for one async tool_call_id).
+    b = _TraceBuilder()
+    u = b.add_user(None)
+    c0 = b.add_turn(
+        u,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="async_exp", name="ipython", arguments="{}")],
+    )
+    c1 = b.add_turn(c0, input_tokens=150, output_tokens=100, start=1.2, end=2.2)
+    t_async = b.add_tool_result(c1, "async_exp", "ipython")
+    b.add_turn(t_async, input_tokens=200, output_tokens=100, start=10.0, end=11.0)
+    trace = b.build()
+    trace.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "async_exp", "kind": "step_a", "latency_s": 2.0},
+        {"tool_call_id": "async_exp", "kind": "step_b", "latency_s": 9.0},
+    ]
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=0.0),
+    )
+    # Neither step_a nor step_b blocks c0 -> c1; async edge c0 -> c2 uses max(2.0, 9.0) = 9.0s!
+    # Critical path: c0(1.0) + max(9.0, c1(1.0)) + c2(1.0) = 11.0s (not 1.0+9.0+1.0+1.0=12.0s and not 4.0s!)
+    assert evaluate_budget(extract_execution_graph(trace), cfg).time == pytest.approx(11.0)
+
+    # 2. Terminal leaf call awaiting a background job launched on an earlier turn.
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=25.0)
+    u2 = b2.add_user(None)
+    l0 = b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_start", name="start_bg", arguments="{}")],
+    )
+    tl0 = b2.add_tool_result(l0, "tc_start", "start_bg")
+    b2.add_turn(
+        tl0,
+        input_tokens=150,
+        output_tokens=100,
+        start=1.2,
+        end=2.2,
+        tool_calls=[ToolCall(id="tc_wait", name="wait_bg", arguments="{}")],
+    )
+    trace2 = b2.build()
+    trace2.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_start", "kind": "start_bg", "latency_s": 0.2, "job_id": "bg1"},
+        {"tool_call_id": "tc_wait", "kind": "wait_bg", "awaits_job_id": "bg1", "job_duration_s": 18.0},
+    ]
+    # Launcher l0(1.0) + job_duration_s(18.0) = 19.0s (beats l0(1.0)+0.2+l1(1.0)=2.2s)
+    assert evaluate_budget(extract_execution_graph(trace2), cfg).time == pytest.approx(19.0)
+
+    # 3. Unlinked async fork spanning across an unlinked compaction boundary.
+    b3 = _TraceBuilder()
+    u3 = b3.add_user(None)
+    p0 = b3.add_turn(
+        u3,
+        input_tokens=500,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_f", name="spawn_fork", arguments="{}")],
+    )
+    # Fork F1 branches off p0 and runs long (modeled 8.0s, ends at t=12.0).
+    f_u = b3.add_user(p0, "fork task")
+    b3.add_turn(f_u, input_tokens=600, output_tokens=800, start=1.2, end=12.0)
+    # Parent continues via ToolMessage to p1 (ends at t=3.0), then compacts to fresh root p2 (starts at t=12.5).
+    tf = b3.add_tool_result(p0, "tc_f", "spawn_fork")
+    b3.add_turn(tf, input_tokens=600, output_tokens=100, start=1.5, end=3.0)
+    p2_root = b3.add_user(None, "compacted summary with fork result")
+    b3.add_turn(p2_root, input_tokens=300, output_tokens=100, start=12.5, end=13.5)
+    # Because compaction p1 -> p2 merges before fork-join resolution, F1 attaches its return edge to p2!
+    # Critical path: p0(1.0) + F1(8.0) + p2(1.0) = 10.0s (NOT max(p0+F1=9.0, p0+p1+p2=3.0) = 9.0s!)
+    assert evaluate_budget(extract_execution_graph(b3.build()), cfg).time == pytest.approx(10.0)
