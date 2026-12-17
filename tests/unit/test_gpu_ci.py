@@ -32,8 +32,9 @@ def selected(*changed: str) -> set[str]:
         pytest.param("src/prime_rl/trainer/sft/data.py", {"reverse_text_sft", "pretrain"}, {"vllm-parity"}, id="sft"),
         pytest.param(
             "src/prime_rl/trainer/models/kernels/deepseek_v4/dsv4_sparse_attn.py",
-            {"dsv4", "b200-kernels", "vllm-parity"},
-            E2E,
+            # The FP8 converter imports the V4.1 model
+            {"dsv4", "b200-kernels", "vllm-parity", "reverse_text", "reverse_text_sft"},
+            E2E - {"reverse_text", "reverse_text_sft"},
             id="dsv4-kernel",
         ),
         pytest.param(
@@ -43,12 +44,26 @@ def selected(*changed: str) -> set[str]:
         # The configs import verifiers' config classes
         pytest.param("deps/verifiers", E2E | H100_UNIT, {"b200-kernels"}, id="verifiers"),
         pytest.param("tests/integration/configs/reverse-text/start.toml", {"reverse_text"}, {"pretrain"}, id="config"),
+        pytest.param(
+            "tools/convert_dcp_to_fp8.py", {"reverse_text", "reverse_text_sft"}, {"alphabet_sort"}, id="converter"
+        ),
     ],
 )
 def test_a_change_selects_the_groups_that_use_it(changed: str, runs: set[str], skips: set[str]):
     groups = selected(changed)
     assert runs <= groups
     assert not skips & groups
+
+
+def test_deleting_a_module_selects_the_groups_that_still_name_it(monkeypatch: pytest.MonkeyPatch):
+    deleted = "src/prime_rl/inference/vllm/worker/filesystem.py"
+    present = {name: file for name, file in gpu_ci.modules().items() if file != deleted}
+    monkeypatch.setattr(gpu_ci, "modules", lambda: present)
+    gpu_ci.uses.cache_clear()
+    try:
+        assert "reverse_text" in selected(deleted)
+    finally:
+        gpu_ci.uses.cache_clear()
 
 
 @pytest.mark.parametrize("changed", ["uv.lock", "scripts/modal_ci.py", ".github/workflows/gpu.yml"])

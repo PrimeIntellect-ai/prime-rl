@@ -166,6 +166,14 @@ def jobs_of(suite: Suite, group: Group) -> list[Job]:
     return jobs
 
 
+def container_timeout(jobs: list[Job]) -> int:
+    """Seconds that cover a cold run of the jobs and its setup. A cold run starts at most `COLD_MAX_RUNNING` jobs at
+    once, and a greedy schedule on that many slots ends within sum / slots + max of the job timeouts."""
+    slots = min(len(jobs), COLD_MAX_RUNNING)
+    timeouts = [job.timeout for job in jobs]
+    return int(sum(timeouts) / slots + max(timeouts)) + 15 * 60
+
+
 def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) -> None:
     outputs = Path(OUTPUTS, job.name)
     outputs.mkdir(parents=True)
@@ -332,7 +340,7 @@ async def main(suite: str = "tiny", groups: str = ""):
             # Billed by use above the request
             cpu=(16.0, 64.0),
             memory=65536,
-            timeout=2 * max(job.timeout for job in jobs),
+            timeout=container_timeout(jobs),
         )
         spawned = time.time()
         jobs, peaks, artifacts, started, duration = await fn.remote.aio(jobs, gpu, suite, stack_hash, ref_name)

@@ -236,11 +236,11 @@ def check_avg_mismatch_kl_in_range(
         )
 
 
-def convert_checkpoint(converter: str, *args: Path) -> None:
-    """Run ``tools/convert_<converter>.py`` on a checkpoint."""
+def convert_checkpoint(script: str, *args: Path) -> None:
+    """Run a checkpoint converter of `tools/` on a checkpoint."""
     import subprocess
 
-    cmd = ["uv", "run", "python", f"tools/convert_{converter}.py", *[str(arg) for arg in args]]
+    cmd = ["uv", "run", "python", script, *[str(arg) for arg in args]]
     subprocess.run(cmd, check=True, timeout=600)
 
 
