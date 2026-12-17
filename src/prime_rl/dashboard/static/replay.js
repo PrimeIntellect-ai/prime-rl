@@ -57,9 +57,26 @@ function replayEvents(trace, branches, skipInference = false) {
 // Keep laid-out text while revealing a response. The HTML renderer
 // separates mixed-script runs with comments. Rebuild at run and section
 // boundaries so Find, selection and the page layout budget stay intact.
-function extendReplayText(slot, text) {
+function extendReplayText(slot, text, blocks, limit) {
+  if (text.length >= limit) {
+    // Only the pinned tail has a measured height guaranteed to survive a
+    // rebuild. Offscreen sections must drop remembered intrinsic sizes.
+    if (!replay.followOutput || !slot.firstElementChild ||
+        slot.hasAttribute("data-revealing") !== (limit === REPLAY_TEXT_LIMIT)) return false;
+    const next = slot.cloneNode(false);
+    const marker = document.createElement("span");
+    marker.dataset.entryText = blocks.push({ text, ranges: [] }) - 1;
+    next.append(marker);
+    fillEntryText(next, blocks, true);
+    for (const [i, section] of [...next.children].entries()) {
+      const old = slot.children[i];
+      if (!old) slot.append(section);
+      else if (old.style.contentVisibility !== "visible" || !old.isEqualNode(section)) old.replaceWith(section);
+    }
+    return true;
+  }
   const last = slot.lastChild;
-  if (last?.nodeType !== Node.TEXT_NODE || text.length >= ENTRY_TEXT_LIMIT) return false;
+  if (last?.nodeType !== Node.TEXT_NODE) return false;
   slot.runCount ??= (slot.childNodes.length + 1) / 2;
   if (slot.runCount !== (textRuns(text)?.length || 1)) return false;
   const plain = text.replace(/\r\n?/g, "\n").replaceAll("\0", "");
@@ -92,12 +109,13 @@ function replayNodeHtml(event, elapsed, pendingTools, blocks, row) {
   const revealing = !complete && replay?.playing && replay.followOutput && visible.length >= REPLAY_TEXT_LIMIT &&
     /[^\x00-\xff]/.test(visible);
   const text = prefix + visible;
+  const limit = revealing ? REPLAY_TEXT_LIMIT : ENTRY_TEXT_LIMIT;
   let body = "";
   if (event.linked && !complete) {
     const elapsedLabel = `${fmtDuration(elapsed - event.at)} / ${fmtDuration(duration)}`;
     const width = `width:${(progress * 100).toFixed(2)}%`;
     const status = row?.querySelector(".replay-model-wait");
-    if (status && !revealing && extendReplayText(status.nextElementSibling, text)) {
+    if (status && extendReplayText(status.nextElementSibling, text, blocks, limit)) {
       status.querySelector("span + span").textContent = elapsedLabel;
       status.querySelector("b").setAttribute("style", width);
       return null;
@@ -111,7 +129,7 @@ function replayNodeHtml(event, elapsed, pendingTools, blocks, row) {
       `<span>${elapsedLabel}</span>` +
       `<i><b style="${width}"></b></i></div>`;
   }
-  const output = entryText(text, blocks, [], revealing ? REPLAY_TEXT_LIMIT : ENTRY_TEXT_LIMIT);
+  const output = entryText(text, blocks, [], limit);
   body += `<span class="replay-${style}"${revealing ? " data-revealing" : ""}>${output}</span>`;
   if (complete) {
     for (const call of callList(message.tool_calls)) {
@@ -138,6 +156,39 @@ function settleReplayTools(tools, message) {
   const resultId = message.tool_call_id;
   if (resultId) tools.delete(resultId);
   else if (message.role === "tool" && tools.size) tools.delete(tools.keys().next().value);
+}
+
+// During playback, a new row can appear faster than one round trip.
+// Fetch through the next page separately. A failure or slow read must
+// never delay the request for the visible rows.
+async function preloadReplayPage(cursor, size) {
+  const view = messagePages;
+  const end = Math.ceil(size / view.size) * view.size;
+  if (view.ahead?.end === end) return;
+  view.ahead?.controller.abort();
+  const ahead = view.ahead = { end, ids: new Set(), controller: new AbortController() };
+  let budget = MESSAGE_PAGE_BYTES;
+  const limit = Math.min(cursor.events.length, end + view.size);
+  for (let i = size; i < limit; i++) {
+    const { deferred, messageBytes } = cursor.events[i].node;
+    if (!deferred) continue;
+    if (!(messageBytes <= budget)) break;
+    ahead.ids.add(cursor.indices[i]);
+    budget -= messageBytes;
+  }
+  const ids = [...ahead.ids].filter(i => !view.bodies.has(i));
+  if (!ids.length) return;
+  const { signal } = ahead.controller;
+  // Let the coalesced foreground request start first.
+  await Promise.resolve();
+  if (signal.aborted) return;
+  try {
+    const bodies = await episodeBodies(view.line, view.trace, view.tag, ids, signal);
+    if (signal.aborted) return;
+    for (const i of ids) if (bodies[i] && !view.bodies.has(i)) view.bodies.set(i, bodies[i]);
+  } catch {
+    // Uncached rows still use the normal loading and retry path.
+  }
 }
 
 // Completed events are monotone in time. Keep tool *locations* across
@@ -187,12 +238,20 @@ function paintPagedReplay(output, growing) {
     const page = messagePages.pages.at(-1);
     const cached = messagePages.mounted.get(page);
     const row = cached && page.children[cursor.count - Number(page.dataset.start)];
-    // Segmented text shares the layout budget of the whole page.
-    if (row?.matches(".replay-event") && !cached.blocks.length) {
+    // If other rows own every section, their shared budget stays fixed.
+    // A change of follow mode can pin different sections, so rebuild then.
+    const fixed = replay.followOutput && cached?.blocks.length && !row?.querySelector(".entry-text-section")
+      ? [...page.querySelectorAll(".entry-text-section")] : null;
+    const stable = replay.followOutput && (fixed ? fixed.at(-1)?.style.contentVisibility : cached?.blocks.length === 1);
+    if (row?.matches(".replay-event") && (!cached.blocks.length || stable)) {
       const blocks = [];
       const html = replayNodeHtml(body(cursor.count), elapsed, null, blocks, row);
-      if (!blocks.length) {
+      if (!blocks.length || html === null) {
         if (html !== null) row.outerHTML = html;
+        if (!fixed) cached.blocks = blocks;
+        else for (const section of fixed) {
+          if (!section.style.contentVisibility) section.replaceWith(section.cloneNode(true));
+        }
         cached.html = null;
         return;
       }
@@ -207,6 +266,7 @@ function paintPagedReplay(output, growing) {
   };
   const empty = size ? "" : '<div class="replay-wait">waiting for the first recorded event…</div>';
   renderMessagePages(output, indices, entry, required, "", empty, { replaying: true, visible: size, ...cursor.layout });
+  if (messagePages.tag && replay.playing && replay.followOutput) preloadReplayPage(cursor, size);
 }
 
 function paintReplay(force = false) {

@@ -586,12 +586,15 @@ def _array_blocks(read, size: int):
         carry = b"[" + block[cut + 1 :]
 
 
-def _array_cuts(read, at: int, size: int, first: int | None = None):
+def _array_cuts(read, at: int, size: int, first: int | None = None, through: int | None = None, previous=None):
     """Locate complete pages of a validated, flat JSON array in bounded reads."""
-    cuts = array("Q", [at + 1])
+    # Resume at a whole page. Never modify a published index while a
+    # concurrent request is using it or a short read could abort this scan.
+    cuts = array("Q", previous) if previous is not None else array("Q", [at + 1])
+    begin = cuts[-1] if previous is not None else at
     skip = PAGE_TOKENS - 1
     raw, window, commas = None, at, 0
-    for pos in range(at, at + size, 128 << 10):
+    for pos in range(begin, at + size, 128 << 10):
         block = read(pos, min(128 << 10, at + size - pos))
         if b'"' in block or b"{" in block or block.find(b"[", 1 if pos == at else 0) >= 0:
             return None, block if len(block) == size else None, at, 0
@@ -602,6 +605,8 @@ def _array_cuts(read, at: int, size: int, first: int | None = None):
         # Retain the requested window to avoid a second seek on most pages.
         if raw is None and first is not None and first < len(cuts):
             raw, window = block, pos
+        if through is not None and through < len(cuts) and pos + len(block) < at + size:
+            return cuts, raw, window, commas
     cuts.append(at + size)
     return cuts, raw, window, commas
 
@@ -908,20 +913,24 @@ class LocatedSignals(_Archive):
             raise EOFError("incomplete token array")
         return data
 
+    def _remember(self, at, data):
+        with self.lock:
+            if len(self._windows) >= 6:
+                self._windows.pop(next(iter(self._windows)))
+            self._windows[at, len(data)] = data
+
     def _window(self, stream, lo, length):
         # Only immutable sealed chunks, after source validation, can share
         # raw pages between requests. Keep at most six 256 KiB windows.
         if length > 256 << 10 or not isinstance(stream, pyzstd.SeekableZstdFile):
             return self._fetch(stream, lo, length)
-        key = lo, length
         with _TOKEN_READ_LOCKS[hash((id(self), lo)) % len(_TOKEN_READ_LOCKS)]:
-            data = self._windows.get(key)
-            if data is None:
-                data = self._fetch(stream, lo, length)
-                with self.lock:
-                    if len(self._windows) >= 6:
-                        self._windows.pop(next(iter(self._windows)))
-                    self._windows[key] = data
+            with self.lock:
+                for (start, size), data in self._windows.items():
+                    if start <= lo and lo + length <= start + size:
+                        return data[lo - start : lo - start + length]
+            data = self._fetch(stream, lo, length)
+            self._remember(lo, data)
             return data
 
     def _logits(self, stream, position):
@@ -1014,22 +1023,32 @@ class LocatedSignals(_Archive):
             return None
         at, size = position
         first = start // PAGE_TOKENS
+        required = (stop + PAGE_TOKENS - 1) // PAGE_TOKENS
         cuts = self.boundaries.get(at)
         raw = None
         window = at
-        if cuts is None:
+        if cuts is None or (required >= len(cuts) and cuts[-1] < at + size):
             # Annotation snapshots of the same immutable episode share source
             # offsets. Only one reader should scan a large array on a miss.
             with _TOKEN_READ_LOCKS[hash((id(self.boundaries), at)) % len(_TOKEN_READ_LOCKS)]:
                 cuts = self.boundaries.get(at)
-                if cuts is None:
-                    cuts, raw, window, _ = _array_cuts(lambda pos, n: self._fetch(stream, pos, n), at, size, first)
+                if cuts is None or (required >= len(cuts) and cuts[-1] < at + size):
+                    # A huge generation can be opened before scanning all
+                    # of its token IDs, masks and inference probabilities.
+                    through = required + ahead if size > 1 << 20 else None
+                    cuts, raw, window, _ = _array_cuts(
+                        lambda pos, n: self._fetch(stream, pos, n), at, size, first, through, cuts
+                    )
                     if cuts is not None:
                         self.boundaries[at] = cuts
+                        if through is not None and raw is not None and isinstance(stream, pyzstd.SeekableZstdFile):
+                            self._remember(window, raw)
+                    else:
+                        self.boundaries.pop(at, None)
             if cuts is None:
                 return msgspec.json.decode(raw if raw is not None else self._fetch(stream, at, size))[start:stop]
         # A sampled page can straddle two 2048-value blocks.
-        end = min((stop + PAGE_TOKENS - 1) // PAGE_TOKENS, len(cuts) - 1)
+        end = min(required, len(cuts) - 1)
         if first >= end or start >= stop:
             return []
         lo, hi = cuts[first], cuts[end] - 1

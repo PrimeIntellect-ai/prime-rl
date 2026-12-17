@@ -258,7 +258,7 @@ function tokenPages(container, episode, options) {
       host.replaceChildren();
     }
     paintTokens(view);
-  }, {root: container, rootMargin: text ? "900px 0px" : "400px 0px"});
+  }, {root: container, rootMargin: "900px 0px"});
   return view;
 }
 

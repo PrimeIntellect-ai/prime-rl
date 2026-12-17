@@ -352,6 +352,38 @@ def test_located_ranges_reject_incomplete_reads_and_bad_seals(tmp_path, monkeypa
     assert error.value.status_code == 409
 
 
+def test_giant_token_scan_resumes_only_at_complete_pages_and_recovers_after_short_read():
+    from io import BytesIO
+
+    from prime_rl.dashboard.signals import PAGE_TOKENS, LocatedSignals
+
+    values = list(range(262145))
+    raw = b"prefix" + msgspec.json.encode(values)
+    index = LocatedSignals([], None, None)
+    position = (6, len(raw) - 6)
+    stream = BytesIO(raw)
+    assert index._range(stream, position, 0, PAGE_TOKENS) == values[:PAGE_TOKENS]
+    assert stream.tell() < len(raw) // 4
+    first = index.boundaries[6]
+    assert first[-1] < len(raw)
+    with pytest.raises(EOFError):
+        index._range(BytesIO(raw[:-1]), position, len(values) - 3, len(values))
+    assert index.boundaries[6] is first
+    for start in (PAGE_TOKENS - 1, 131071, len(values) - 3, 0):
+        stop = start + PAGE_TOKENS
+        assert index._range(stream, position, start, stop) == values[start:stop]
+    assert index.boundaries[6][-1] == len(raw)
+
+    # A nested value in a later block requires normal JSON decoding.
+    nested = raw[:-1] + b',[1,2],"a,b"]'
+    index = LocatedSignals([], None, None)
+    position = (6, len(nested) - 6)
+    stream = BytesIO(nested)
+    assert index._range(stream, position, 0, 1) == [0]
+    assert index._range(stream, position, len(values), len(values) + 2) == [[1, 2], "a,b"]
+    assert not index.boundaries
+
+
 def test_token_separators_after_the_first_window_still_detect_nested_values():
     from io import BytesIO
 

@@ -933,6 +933,7 @@ def _check_rollout_steps(page) -> None:
     """A backfilled eval can change the selected step inside an existing eval bucket."""
     assert page.evaluate("""async () => {
         const previous = state.traces, read = window.readTracePage, header = window.setHeaderStep;
+        const open = window.openEpisode, opened = [], pending = [];
         const poll = async (data, etag) => {
             window.readTracePage = async (_, path) => {
                 if (!path.includes("compact=true") || (etag && !path.includes("etag=" + etag))) throw Error("stale step");
@@ -942,23 +943,52 @@ def _check_rollout_steps(page) -> None:
         };
         try {
             window.setHeaderStep = () => {};
-            state.traces = {mode:"step", step:0, steps:[]};
+            state.traces = {mode:"step", step:0, steps:rolloutSteps()};
             const train = ["train"], both = ["eval","train"];
             await poll({ranges:[[0,1,train],[1,1,both],[2,479,train]], etag:"first"});
             const steps = state.traces.steps;
-            if (steps.length !== 481 || steps.at(-1).step !== 480 || $("#step-label .eval-dot")) return false;
+            if (steps.length !== 481 || steps.last.step !== 480 || $("#step-label .eval-dot")) return false;
             await poll({unchanged:true}, "first");
             if (state.traces.steps !== steps) return false;
             await poll({ranges:[[0,2,both],[2,479,train]], etag:"second"}, "first");
             if (!$("#step-label .eval-dot") || state.traces.step !== 0) return false;
+            const ranges = rolloutSteps({ranges:[[-5,3,train], [20,10000000,both], [1e9,-1,train]]});
+            if (ranges.length !== 10000003 || ranges.get(2).step !== -3 || ranges.index(0) !== -1 ||
+                ranges.get(3).step !== 20 || ranges.index(20) !== 3 || ranges.index(10000019) !== 10000002 ||
+                ranges.get(NaN) !== undefined || ranges.get(ranges.length) !== undefined) return false;
+            const malformed = rolloutSteps({steps:[null, {step:"<unsafe>", kinds:train}]});
+            if (malformed.length || malformed.blocks.includes("unsafe")) return false;
             await poll({steps:[{step:5, kinds:train}]}, "second");
-            return state.traces.step === 5 && !state.traces.stepEtag;
+            if (state.traces.step !== 5 || state.traces.stepEtag) return false;
+
+            // Left, Left, Right revisits a target before its first request completes.
+            state.traces = {...previous, mode:"step", steps, step:2};
+            setTracePage(state.traces, [{line:3, ok:true}]);
+            window.openEpisode = line => opened.push(line);
+            window.readTracePage = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+            const moves = [modalStep(-1), modalStep(-1), modalStep(1)];
+            for (const [i, line] of [[1, 1], [0, 2], [2, 2]]) {
+                pending[i].resolve({episodes:[{line, ok:true}], total:1, envs:previous.envs});
+                await moves[i];
+            }
+            if (opened.length !== 1 || opened[0] !== 2) return false;
+            const failed = modalStep(-1), polling = loadEpisodes({poll:true});
+            if (pending.length !== 4) return false;
+            pending[3].reject(Object.assign(new Error("failed step"), {status:500}));
+            await Promise.all([failed, polling]);
+            return state.traces.step === 1 && opened.length === 1;
         } finally {
+            window.openEpisode = open;
+            if (toastEl) toastEl.hidden = true;
             window.readTracePage = read;
             window.setHeaderStep = header;
             state.traces = previous;
             previous.stepControlSignature = null;
+            previous.stepBlocks = null;
             renderStepControl();
+            syncFilterControls();
+            renderEpisodeRows(true);
+            $("#trace-status").textContent = traceStatusText();
         }
     }""")
 
@@ -1729,6 +1759,15 @@ def _check_rendered_token_hosts(page) -> None:
                             token_strs:Array(n).fill("part"), mask:Array(n).fill(1)};
                 });
             };
+            // Painting a sole host must not move it across its observer's edge.
+            state.traces.viewMode = "messages";
+            await openEpisode(1, {record, highlight:true});
+            await settle();
+            const one = $("#tm-messages .token-host[data-painted]:only-child");
+            const y = one.getBoundingClientRect().top;
+            delete one.dataset.painted;
+            if (one.getBoundingClientRect().top !== y) return false;
+            state.traces.viewMode = "rendered";
             await openEpisode(1, {record, highlight:true});
             await settle();
             const panel = $("#tm-messages"), tokens = panel.querySelectorAll(".tok");
@@ -1831,6 +1870,34 @@ def _check_long_replay(page) -> None:
                 if (tail.pageCount || view.pages.length > 128 || view.length !== i+1 ||
                     !tail.querySelector(".replay-event:last-child")?.textContent.endsWith("recorded line " + i))
                     return false;
+            }
+            // A slow lookahead must neither hide a required row nor fetch an oversized body.
+            const read = episodeBodies;
+            let ahead, release;
+            try {
+                episodeBodies = async (line, trace, version, ids, signal) => {
+                    if (ids.includes(26)) {
+                        ahead = {ids, signal};
+                        await new Promise(done => { release = done; });
+                    }
+                    return Object.fromEntries(ids.map(i => [i, nodes[i].message]));
+                };
+                const paged = nodes.slice(0, 96).map((node, i) => i < 24 ? node :
+                    {...node, deferred:true, message:{role:"assistant"}, messageBytes:i === 29 ? 120000 : 1024});
+                await openEpisode(1, {record:{bodyTag:"test", traces:[{nodes:paged}]}, highlight:true});
+                await setTraceView("replay", {persist:false});
+                cancelAnimationFrame(replay.raf);
+                for (const i of [24, 25]) {
+                    replay.elapsed = i;
+                    paintReplay(true);
+                    await new Promise(requestAnimationFrame);
+                    if (!messagePages.pages.at(-1).textContent.endsWith("recorded line " + i)) return false;
+                }
+                closeDrawer();
+                if (!ahead?.signal.aborted || !ahead.ids.includes(25) || ahead.ids.includes(29)) return false;
+            } finally {
+                release?.();
+                episodeBodies = read;
             }
             // Waiting for a result changes only the clock. Keep the pending command selected.
             const command = {id:"a", function:{name:"test", arguments:"{}"}};
@@ -2114,14 +2181,18 @@ def _check_transcript_pages(page) -> None:
             const event = {node, at: 0, end: 1, linked: {}};
             const trace = {nodes: [node]};
             for (const paint of [paintShortReplay, paintPagedReplay]) {
+                let pinned;
                 view.replaceChildren();
                 replay = {events: [event], trace, branches: traceBranches(trace), showThinking: true, followOutput: true};
                 // Pausing at the same frame should restore the full-size sections.
                 for (const [elapsed, playing] of [[0.3,true], [0.8,true], [0.80001,true], [0.80001,false], [1,false]]) {
                     replay.elapsed = elapsed;
                     replay.playing = playing;
-                    paint(view);
+                    const growing = paint === paintPagedReplay && elapsed === 0.80001 && playing;
+                    paint(view, growing);
                     const body = view.querySelector(".replay-assistant");
+                    if (growing && !pinned?.isConnected) return false;
+                    pinned = body?.lastElementChild?.previousElementSibling;
                     if (!body?.querySelector(".entry-text-section") || (body.childElementCount > 5) !== playing ||
                         body.textContent !== content.slice(0, Math.floor(elapsed * content.length))) return false;
                 }
@@ -2242,7 +2313,7 @@ def _check_report_pages(page) -> None:
                 if (path.endsWith("/citations")) return Response.json([null, null, null]);
                 if (path.includes("/episodes?episode=")) return Response.json({total: 1, episodes: [{line: 5}]});
                 if (path.includes("/episodes/5?")) return Response.json({bodyTag: "v1", traces: [{nodes}]});
-                if (!path.endsWith("/5/messages?trace=0&version=v1")) throw Error("unexpected citation URL");
+                if (!path.endsWith("/5/messages?trace=0&version=v1&framed=true")) throw Error("unexpected citation URL");
                 const indices = JSON.parse(options.body);
                 pages.push(indices);
                 return Response.json(Object.fromEntries(indices.map(i =>

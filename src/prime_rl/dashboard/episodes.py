@@ -277,6 +277,7 @@ class Filter(NamedTuple):
 # that make up a row's id or group. Offsets point back at the original JSON.
 _BATCH = 8192
 _ORDINAL_BATCH = 64 << 10
+_PREFIX_ROWS = 512
 _QUERY_BYTES = 16 << 20
 _ORDER_BYTES = 64 << 20
 _SHARDS = 256
@@ -406,6 +407,13 @@ class _Changes:
             self.db.execute(_INSERT_LINK + ",(?,?,?)" * (len(batch) // 3 - 1), batch)
 
 
+class _Prefix(NamedTuple):
+    count: int
+    total: int
+    ids: np.ndarray
+    values: np.ndarray
+
+
 class _PageOrder:
     """One oversized sort. Read only the page in view and close on eviction."""
 
@@ -444,6 +452,9 @@ class EpisodeIndex:
         self.queries: OrderedDict[tuple, np.ndarray] = OrderedDict()
         self.page_order: _PageOrder | None = None
         self.histograms: OrderedDict[tuple, dict] = OrderedDict()
+        self.last_histogram: tuple[tuple, int, float, float, dict] | None = None
+        self._ranges: list = []
+        self._prefixes: OrderedDict[tuple, _Prefix] = OrderedDict()
         self.db: sqlite3.Connection
         self._queue = threading.Lock()
         self._reader = threading.Lock()
@@ -674,6 +685,9 @@ class EpisodeIndex:
                             del self.histograms[key]
                 else:
                     self.queries.clear()
+                    self._ranges.clear()
+                    self._prefixes.clear()
+                    self.last_histogram = None
                     self.histograms.clear()
                 self.sources = ()
                 row = db.execute("SELECT state FROM meta").fetchone()
@@ -704,6 +718,9 @@ class EpisodeIndex:
             for table in ("columns", "links", "cohorts"):
                 self.db.execute(f"DELETE FROM {table}")
             self.queries.clear()
+            self._ranges.clear()
+            self._prefixes.clear()
+            self.last_histogram = None
             self.page_order = None
             self.histograms.clear()
             self.state = state = _State()
@@ -777,6 +794,15 @@ class EpisodeIndex:
                     if len(dirty) > 64:
                         del edits[page]
                 values[i] = step
+                # A late ship can move an owner only to an earlier step.
+                # Preserve the unchanged prefix of the compact step list.
+                if self._ranges:
+                    while self._ranges and self._ranges[-1][0] >= step:
+                        self._ranges.pop()
+                    if self._ranges:
+                        start, count, kinds = self._ranges[-1]
+                        if start + count > step:
+                            self._ranges[-1] = [start, step - start, kinds]
         for page, values in pages.items():
             changed = edits.get(page)
             if changed is not None and not changed:
@@ -822,16 +848,22 @@ class EpisodeIndex:
     def step_ranges(self) -> list:
         """Adjacent steps with the same kinds, in the covering index's order."""
         names = {code: name for name, code in self.state.kinds.items()}
-        if len(names) == 1:
+        if not self._ranges and len(names) == 1:
             # A dense single-kind run often needs only one row. Avoid creating
             # a Python tuple for every step while still checking for holes.
             low, high, n = self.db.execute(
                 "SELECT MIN(step), MAX(step), COUNT(*) FROM (SELECT DISTINCT step FROM cohorts WHERE kind<>0)"
             ).fetchone()
             if n and -(1 << 53) < low <= high < 1 << 53 and high - low + 1 == n:
-                return [[low, n, list(self.state.kinds)]]
-        rows = self.db.execute("SELECT step, kind FROM cohorts WHERE kind<>0 ORDER BY step")
-        ranges = []
+                self._ranges = [[low, n, list(self.state.kinds)]]
+                return self._ranges.copy()
+        ranges = self._ranges.copy()
+        last = _NO_STEP
+        if ranges:
+            # A previous request may still be encoding the final range.
+            ranges[-1] = ranges[-1].copy()
+            last = ranges[-1][0] + ranges[-1][1] - 1
+        rows = self.db.execute("SELECT step, kind FROM cohorts WHERE step>? AND kind<>0 ORDER BY step", (last,))
         for step, group in groupby(rows, key=lambda row: row[0]):
             kinds = sorted({names[kind] for _, kind in group})
             # Keep integers outside the browser's exact range as individual JSON numbers.
@@ -839,6 +871,8 @@ class EpisodeIndex:
                 ranges[-1][1] += 1
             else:
                 ranges.append([step, 1, kinds])
+        if len(ranges) <= 8192:
+            self._ranges = ranges.copy()
         return ranges
 
     def _append(self, rows, changes: _Changes) -> None:
@@ -926,15 +960,16 @@ class EpisodeIndex:
         if expected != pages:
             raise InvalidCache(self.db)
 
-    def _column(self, name: str, n: int, ids: np.ndarray | None = None) -> np.ndarray:
+    def _dtype(self, name: str):
         # Fixed-width keys compare eight bytes at a time. Variable-length
         # storage avoids padding every group for a single long outlier.
         if name == "group":
             width = (self.state.group_width + 7) // 8 * 8
-            dtype = f"S{width}" if width <= 64 else object
-        else:
-            dtype = _FIELDS[name]
-        values = np.empty(n if ids is None else len(ids), dtype=dtype)
+            return f"S{width}" if width <= 64 else object
+        return _FIELDS[name]
+
+    def _column(self, name: str, n: int, ids: np.ndarray | None = None) -> np.ndarray:
+        values = np.empty(n if ids is None else len(ids), dtype=self._dtype(name))
         for dest, chunk in self._segments(name, n, ids):
             values[dest] = chunk
         return values
@@ -1100,7 +1135,8 @@ class EpisodeIndex:
             if matches is not None and len(matches) < 2:
                 matches.append((ordinal + 1, at))
 
-    def _matching(self, query: Filter, n: int) -> np.ndarray:
+    def _matching(self, query: Filter, n: int, first: int = 0) -> np.ndarray:
+        """Match through n, optionally starting at a page boundary for appended rows."""
         if query.step is not None and _cohort_step(query.step) is None:
             return np.empty(0, dtype=np.intp)
         filters = []
@@ -1118,7 +1154,6 @@ class EpisodeIndex:
                 return ids
         # Bound the mask and subsequent column reads to the step's page
         # range. Sparse matches can skip the gaps between pages as well.
-        first = 0
         compact = n < (1 << 32)
         if query.step is not None and ids is None:
             rows = self.db.execute(
@@ -1141,7 +1176,7 @@ class EpisodeIndex:
                 ids += first
                 mask = np.ones(len(ids), dtype=bool)
         else:
-            mask = np.ones(n if ids is None else len(ids), dtype=bool)
+            mask = np.ones(n - first if ids is None else len(ids), dtype=bool)
             if query.step is not None:
                 filters.append(("step", query.step))
         if query.ok is not None:
@@ -1188,6 +1223,87 @@ class EpisodeIndex:
                 size += 1
         return selected[:size]
 
+    @staticmethod
+    def _order(values: np.ndarray, desc: bool) -> np.ndarray:
+        if values.dtype.kind == "S":
+            words = values.view(">u8").reshape(len(values), values.dtype.itemsize // 8)
+            order = np.lexsort((words[::-1] if desc else words).T[::-1])
+            del words
+        else:
+            # Release the original column before the stable sort allocates
+            # scratch space. A negative stride forces an internal copy.
+            if desc:
+                values = values[::-1].copy()
+            order = np.argsort(values, stable=True)
+        del values
+        if desc:
+            # Reverse both input and output to keep ties in file order.
+            np.subtract(len(order) - 1, order, out=order)
+            order = order[::-1]
+        return order
+
+    def _new_matches(self, query: Filter, n: int, start: int) -> np.ndarray | None:
+        if query == Filter():
+            return np.arange(start, n) if start else None
+        ids = self._matching(query, n, start // _BATCH * _BATCH)
+        return ids[ids >= start] if start else ids
+
+    def _prefix(self, query: Filter, n: int, sort: str, desc: bool) -> _Prefix | None:
+        """Old matches cannot move forward on append. Merge the old first
+        page with matching new arrivals, keeping only the first K at each step.
+        """
+        key = query, sort, desc
+        if prior := self._prefixes.get(key):
+            self._prefixes.move_to_end(key)
+            if prior.count == n:
+                return prior
+        # Reuse a pinned page after append, without evicting a newer prefix.
+        if n != self.state.count:
+            return None
+        if prior and 0 < n - prior.count <= _BATCH:
+            start, total, prefix, values = prior
+        else:
+            start = total = 0
+            prefix = np.empty(0, dtype=np.intp)
+            values = np.empty(0, dtype=self._dtype(sort) if sort in SORT_KEYS else float)
+
+        ids = self._new_matches(query, n, start)
+        total += n if ids is None else len(ids)
+        if sort not in SORT_KEYS and ids is not None:
+            # Unfiltered arrival already uses a range. Only filtered pages reach here.
+            if sort == "arrival" and desc:
+                prefix = np.concatenate((ids[::-1][:_PREFIX_ROWS], prefix))
+            else:
+                prefix = np.concatenate((prefix, ids[:_PREFIX_ROWS]))
+            prefix = prefix[:_PREFIX_ROWS].copy()
+        else:
+            for dest, chunk in self._segments(sort, n, ids):
+                if sort == "group":
+                    chunk = np.asarray(chunk, dtype=self._dtype(sort))
+                new = np.arange(dest.start, dest.start + len(chunk)) if ids is None else ids[dest]
+                if len(prefix) == _PREFIX_ROWS:
+                    # Ties lose to earlier arrivals. Missing numbers sort last
+                    # ascending, first descending, as in a full stable sort.
+                    worst = values[-1]
+                    if sort == "group":
+                        mask = chunk > worst if desc else chunk < worst
+                    elif desc:
+                        if np.isnan(worst):
+                            continue
+                        mask = (chunk > worst) | np.isnan(chunk)
+                    else:
+                        mask = ~np.isnan(chunk) if np.isnan(worst) else chunk < worst
+                    if not mask.any():
+                        continue
+                    chunk, new = chunk[mask], new[mask]
+                keys = np.concatenate((values, chunk))
+                order = self._order(keys, desc)[:_PREFIX_ROWS]
+                values, prefix = keys[order], np.concatenate((prefix, new))[order]
+        result = self._prefixes[key] = _Prefix(n, total, prefix, values)
+        if len(self._prefixes) > 8:
+            self._prefixes.popitem(last=False)
+        return result
+
     def select(self, query: Filter, n: int, sort: str = "arrival", desc: bool = False) -> range | np.ndarray:
         if query == Filter() and sort not in SORT_KEYS:
             return range(n - 1, -1, -1) if sort == "arrival" and desc else range(n)
@@ -1198,22 +1314,7 @@ class EpisodeIndex:
 
         ids = self._matching(query, n) if query != Filter() else None
         if sort in SORT_KEYS and (ids is None or len(ids) > 1):
-            values = self._column(sort, n, ids)
-            if values.dtype.kind == "S":
-                words = values.view(">u8").reshape(len(values), values.dtype.itemsize // 8)
-                order = np.lexsort((words[::-1] if desc else words).T[::-1])
-                del words
-            else:
-                # Release the original column before the stable sort allocates
-                # scratch space. A negative stride forces an internal copy.
-                if desc:
-                    values = values[::-1].copy()
-                order = np.argsort(values, stable=True)
-            del values
-            if desc:
-                # Reverse both input and output to keep ties in file order.
-                np.subtract(len(order) - 1, order, out=order)
-                order = order[::-1]
+            order = self._order(self._column(sort, n, ids), desc)
             ids = order if ids is None else ids[order]
         elif sort == "arrival" and desc:
             ids = ids[::-1]
@@ -1226,8 +1327,11 @@ class EpisodeIndex:
             self.queries.popitem(last=False)
         return ids
 
-    def arrivals(self, query: Filter) -> np.ndarray:
-        ids = self.select(query, self.state.count) if query != Filter() else None
+    def arrivals(self, query: Filter, start: int = 0) -> np.ndarray:
+        if start:
+            ids = self._new_matches(query, self.state.count, start)
+        else:
+            ids = self.select(query, self.state.count) if query != Filter() else None
         values = self._column("arrival", self.state.count, ids)
         finite = np.isfinite(values)
         return values if finite.all() else values[finite]
@@ -1244,6 +1348,20 @@ class EpisodeIndex:
                 self.page_order = None
             else:
                 return self._records(selected, include_steps=True), self.page_order.count
+        # Step membership can change on a late ship. Limit the prefix cache
+        # to append-stable filters and fixed-width keys, even on very wide groups.
+        if (
+            n >= 4 * _BATCH
+            and offset + limit <= _PREFIX_ROWS
+            and key not in self.queries
+            and (sort in SORT_KEYS or query != Filter())
+            and (sort != "group" or self.state.group_width <= 64)
+            and query.step is None
+            and query.trace is None
+            and query.episode is None
+            and (prefix := self._prefix(query, n, sort, desc)) is not None
+        ):
+            return self._records(prefix.ids[offset : offset + limit], include_steps=True), prefix.total
         matching = self.select(query, n, sort, desc)
         if isinstance(matching, np.ndarray) and _QUERY_BYTES < matching.nbytes <= _ORDER_BYTES:
             # Keep one large order per run. If the temp directory is full,

@@ -250,6 +250,60 @@ def test_framed_manifests_keep_fresh_annotations_and_external_client_compatibili
             assert pyzstd.decompress(b"".join(oversized.iter_raw())) == reference()
 
 
+def test_message_frames_opt_in_and_exclude_unrequested_siblings(tmp_path, monkeypatch):
+    import base64
+    import gzip
+    import random
+
+    import pyzstd
+    from fastapi.testclient import TestClient
+
+    from prime_rl.dashboard import projection, server
+    from prime_rl.monitors.file.traces import get_index_path, get_trace_stream
+    from prime_rl.monitors.file.traces.index import index_row
+
+    monkeypatch.setitem(server._run_registry, "body-frames", tmp_path)
+    monkeypatch.setattr(server, "STATE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(projection, "_cache", {})
+    monkeypatch.setattr(projection, "_INLINE", 0)
+    compressed = base64.b64encode(random.Random(77).randbytes(1280 << 10)).decode()
+    texts = ["first\0", "omitted sibling", "hello 💬" * 32768, compressed, "last"]
+    messages = [{"role": "tool", "content": text} for text in texts]
+    episode = {"id": "e", "traces": [{"id": "t", "nodes": [{"message": m} for m in messages]}]}
+    stream = get_trace_stream(tmp_path)
+    stream.mkdir(parents=True)
+    (stream / "00000.jsonl").write_bytes(msgspec.json.encode(episode) + b"\n")
+    get_index_path(stream).write_bytes(msgspec.json.encode(index_row(1, episode, 0, 0)) + b"\n")
+    tag = server.get_episode("body-frames", 1, compact=True, paged=True)["bodyTag"]
+    owner = projection.snapshot(stream, 1, tag)
+    assert owner.body_frames[0] == owner.body_frames[1]
+    uri = f"/api/runs/body-frames/episodes/1/messages?trace=0&version={tag}"
+
+    with TestClient(server.app) as client:
+
+        def check(order, encoding, framed):
+            path = uri + ("&framed=true" if framed else "")
+            with client.stream("POST", path, json=order, headers={"Accept-Encoding": encoding}) as response:
+                assert response.status_code == 200
+                assert response.headers.get("content-encoding", "identity") == encoding
+                assert "accept-encoding" in response.headers["vary"].lower()
+                raw = b"".join(response.iter_raw())
+            if encoding == "zstd":
+                decoder = pyzstd.ZstdDecompressor()
+                decoder.decompress(raw)
+                assert decoder.eof and bool(decoder.unused_data) == framed
+                raw = pyzstd.decompress(raw)
+            elif encoding == "gzip":
+                raw = gzip.decompress(raw)
+            assert raw == msgspec.json.encode({i: messages[i] for i in order})
+
+        for encoding in ("identity", "gzip", "zstd"):
+            check([4, 2, 0, 2], encoding, True)
+        check([2], "zstd", False)
+        check([3, 2, 0, 4], "zstd", True)
+        assert client.post(uri + "&framed=true", json=[2, 5]).status_code == 400
+
+
 def test_streamed_manifest_bounds_large_metadata_and_preserves_nul():
     import pyzstd
 
@@ -582,6 +636,38 @@ def test_compact_masks_fall_back_for_non_boolean_values(value):
     assert transcript._timeline_mask(msgspec.Raw(raw)) == [any(msgspec.json.decode(raw))]
 
 
+def test_medium_strings_stream_without_changing_escaped_or_inline_bodies(monkeypatch):
+    from prime_rl.dashboard import projection
+
+    monkeypatch.setattr(transcript, "_BLOCK", 64)
+    monkeypatch.setattr(transcript, "INLINE_MESSAGE_BYTES", 512)
+    monkeypatch.setattr(projection, "_INLINE", 512)
+    text = 'escaped "line"\n\t\\ 💬' * 90
+    messages = [
+        {"role": "assistant", "content": text},
+        {"role": "assistant", "reasoning_content": text},
+        {"content": [{"type": "text", "text": text}, " tail"]},
+        {"tool_calls": [{"function": {"arguments": text}}]},
+    ]
+    for message in messages:
+        raw = msgspec.json.encode(message)
+        assert 512 < len(raw) < 6 * 512
+        row = b'{"traces":[{"nodes":[{"message":' + raw + b"}]}]}"
+        view = Projection(_ForwardOnly(row), ("direct",))
+        assert bytes(view.messages(0, [0])[0]) == raw
+        stub = view.record(timeline=True)["traces"][0]["nodes"][0]["message"]
+        assert stub["content"] == projection.snippet(message, 241)
+    for escaped in (b"\\u0041", b"\\/"):
+        for first in range(61, 68):
+            raw = b'{"content":"' + b"a" * first + escaped * 350 + b'"}'
+            row = b'{"traces":[{"nodes":[{"message":' + raw + b"}]}]}"
+            view = Projection(_ForwardOnly(row), ("escaped",))
+            assert view.record()["traces"][0]["nodes"][0]["message"] == msgspec.json.decode(raw)
+    damaged = msgspec.json.encode(messages[-1]).replace(b'"arguments":', b'"arguments":1e999,"arguments":')
+    with pytest.raises(msgspec.ValidationError):
+        Projection(_ForwardOnly(b'{"traces":[{"nodes":[{"message":' + damaged + b"}]}]}"), ("bad",))
+
+
 def test_large_message_frame_and_preview_match_whole_decode(monkeypatch):
     from prime_rl.dashboard import projection
 
@@ -777,3 +863,20 @@ def test_torn_nested_record_releases_encoder_and_preserves_random_message_reads(
     for i, node in enumerate(nodes):
         offset, width, count = positions[3 * i : 3 * i + 3]
         assert count == 1 and msgspec.json.decode(row[offset : offset + width]) == node
+
+
+def test_link_counts_do_not_reload_inline_messages_or_judge_data(monkeypatch):
+    traces = [
+        {"nodes": [{"parent": 1}, {"parent": 1}, {"parent": -1}], "info": {"judge": "x" * (256 << 10)}},
+        {"nodes": [{"parent": i - 1} for i in range(130)]},
+        {"nodes": []},
+    ]
+    view = Projection(_ForwardOnly(msgspec.json.encode({"traces": traces})), ("link-counts",))
+    original = view._load
+
+    def load(frame):
+        assert frame != view.manifest
+        return original(frame)
+
+    monkeypatch.setattr(view, "_load", load)
+    assert view.record(view="bounds")["bounds"] == ((3, 2), (130, 1), (0, 0))

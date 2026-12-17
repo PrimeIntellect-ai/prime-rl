@@ -18,6 +18,7 @@ from typing import Literal, NamedTuple, TypedDict
 import msgspec
 import pyzstd
 
+from prime_rl.dashboard.cache import check_utf8
 from prime_rl.dashboard.transcript import INLINE_MESSAGE_BYTES, DeferredMessage, Sampling, read_transcript, string_cut
 
 _INLINE = INLINE_MESSAGE_BYTES
@@ -337,6 +338,7 @@ def _write_field(body, value, message, *, part=False):
         content = value is message.get("content")
         prefix = leading = ""
         body.write(b'"')
+        direct = getattr(message, "canonical", False)
         for _, text, literal in _string_parts(value):
             # Keep one character of lookahead for the normalized stub.
             if (content or part) and len(prefix) < 242:
@@ -345,7 +347,18 @@ def _write_field(body, value, message, *, part=False):
                     leading = " "
                 trailing = " " if text[-1:].isspace() else ""
                 prefix = (" ".join((prefix + text).split()) + trailing)[:242]
-            body.write(literal if literal is not None else msgspec.json.encode(text)[1:-1])
+            if direct:
+                if len(prefix) >= 242 or not (content or part):
+                    break
+            else:
+                body.write(literal if literal is not None else msgspec.json.encode(text)[1:-1])
+        if direct:
+            # A validated string with only canonical escapes already has
+            # its final wire representation. Keep the output chunks bounded.
+            view = memoryview(value)[1:-1]
+            check_utf8(view)
+            for i in range(0, len(view), 128 << 10):
+                body.write(view[i : i + (128 << 10)])
         body.write(b'"')
         if content:
             message["content"] = prefix
@@ -425,6 +438,7 @@ class FramedRecord(dict):
         self.source = source
         self.packed = packed
         self.frames = []
+        self.payload_size = source.payload_size
         self.decoded_size = 0
 
     def chunks(self) -> Iterator[bytes]:
@@ -447,7 +461,7 @@ class FramedRecord(dict):
         # An encoded JSON string always escapes NUL. Only our raw field
         # markers can split this wrapper, even with arbitrary user text.
         data = msgspec.json.encode(self)
-        self.decoded_size = self.source.payload_size + len(data) - len(self.frames)
+        self.decoded_size = self.payload_size + len(data) - len(self.frames)
         if len(data) < 128 << 10:
             yield from data.split(b"\0")
             return
@@ -577,6 +591,7 @@ class Projection:
         from annotation metadata and timeline-only masks and snippets.
         """
         locations = []
+        self._inline_bounds = [None] * len(record["traces"])
         paged = len(self.offsets) > 1
         if paged:
             record["bodyTag"] = self.tag
@@ -602,6 +617,9 @@ class Projection:
                 extras = [self._store(_timeline_parts(nodes))]
                 fields = {"nodes": self._store(nodes, payload=True)}
             else:
+                # Inline nodes share the manifest with potentially large judge
+                # and task data. Keep two counts so links don't inflate it again.
+                self._inline_bounds[i] = _trace_bounds(len(nodes), (node["parent"] for node in nodes))
                 continue
             if "calls" in trace:
                 fields["calls"] = self._store(trace["calls"], payload=True)
@@ -713,17 +731,10 @@ class Projection:
         # sampling already records every parent when available.
         if self.locations and all(t.sampling is not None for t in self.locations):
             return tuple(_trace_bounds(len(t.flags), (s.parent for s in t.sampling)) for t in self.locations)
-        record = msgspec.json.decode(self._load(self.manifest))
-        bounds = []
-        for i, trace in enumerate(record["traces"]):
-            if i in self.frames:
-                fields, _ = self.frames[i]
-                nodes = msgspec.json.decode(self._load(fields["nodes"]), type=list[_Parent])
-                parents = (node.parent for node in nodes)
-            else:
-                nodes = trace["nodes"]
-                parents = (node.get("parent") for node in nodes)
-            bounds.append(_trace_bounds(len(nodes), parents))
+        bounds = self._inline_bounds.copy()
+        for i, (fields, _) in self.frames.items():
+            nodes = msgspec.json.decode(self._load(fields["nodes"]), type=list[_Parent])
+            bounds[i] = _trace_bounds(len(nodes), (node.parent for node in nodes))
         return tuple(bounds)
 
     def record(self, timeline: bool = False, *, view: RecordView = "full") -> dict:
@@ -846,8 +857,25 @@ class Projection:
     def messages(self, trace: int, indices: list[int]) -> dict:
         return self._messages(self._selection(trace, indices))
 
-    def message_page(self, trace: int, indices: list[int]) -> bytes | Iterator[bytes]:
+    def message_page(self, trace: int, indices: list[int], *, packed=False) -> bytes | Iterator[bytes] | FramedRecord:
         refs = self._selection(trace, indices)
+        if packed and any(self.sizes[ref] >= 128 << 10 for ref in refs.values()):
+            # Reuse independent body frames without decompressing and then
+            # recompressing them. A short frame can also contain unrequested
+            # siblings, so copy only the selected small messages into JSON.
+            page = FramedRecord(dict.fromkeys(refs, msgspec.Raw(b"\0")), self, True)
+            page.payload_size = 0
+            small = {}
+            for i, ref in refs.items():
+                if self.sizes[ref] <= _MESSAGE_FRAME:
+                    small[i] = ref
+                else:
+                    frame = self.body_frames[ref]
+                    start = self.offsets[frame]
+                    page.frames.append((start, self.offsets[frame + 1] - start))
+                    page.payload_size += self.sizes[ref]
+            page.update(self._messages(small))
+            return page
         if sum(self.sizes[ref] for ref in refs.values()) > 4 << 20:
             return self._message_chunks(refs)
         return msgspec.json.encode(self._messages(refs))

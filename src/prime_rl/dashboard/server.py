@@ -2336,17 +2336,48 @@ def episode_histogram(
         query = Filter(step, kind, env, ok)
         key = (query, bars)
         if key not in table.histograms:
-            table.histograms[key] = _histogram(table.arrivals(query), bars)
+            table.histograms[key] = _stream_histogram(table, query, bars)
             if len(table.histograms) > 8:
                 table.histograms.popitem(last=False)
         table.histograms.move_to_end(key)
         return table.histograms[key]
 
 
-def _histogram(arrivals: np.ndarray, bars: int) -> dict:
+def _stream_histogram(table, query: Filter, bars: int) -> dict:
+    key = query, bars
+    n = table.state.count
+    prior = table.last_histogram
+    result = None
+    if prior and prior[0] == key and 0 < n - prior[1] <= 4096:
+        _, start, low, high, old = prior
+        tail = table.arrivals(query, start)
+        if not tail.size:
+            result = old
+        else:
+            low, high = min(low, float(tail.min())), max(high, float(tail.max()))
+            # With the same width, ordinary timestamps still use the same
+            # whole-second boundaries. A new earlier minimum can shift the origin.
+            if 0 <= low and high < 2**53:
+                added = _histogram(tail, bars, (low, high))
+                if added["bin"] == old["bin"]:
+                    for stamp, count in old["bins"]:
+                        added["bins"][(stamp - added["start"]) // added["bin"]][1] += count
+                    added["total"] += old["total"]
+                    result = added
+    if result is None:
+        arrivals = table.arrivals(query)
+        if not arrivals.size or query.step is not None:
+            return _histogram(arrivals, bars)
+        low, high = float(arrivals.min()), float(arrivals.max())
+        result = _histogram(arrivals, bars, (low, high))
+    table.last_histogram = key, n, low, high, result
+    return result
+
+
+def _histogram(arrivals: np.ndarray, bars: int, bounds: tuple[float, float] | None = None) -> dict:
     if not arrivals.size:
         return {"bins": [], "bin": 60, "start": None, "end": None, "total": 0}
-    low, high = float(arrivals.min()), float(arrivals.max())
+    low, high = bounds or (float(arrivals.min()), float(arrivals.max()))
     width = nice_bin(max(high - low, 1e-9) / bars)
     # A bin boundary must remain distinguishable in the browser's floats.
     unit = max(1, int(math.ulp(max(abs(low), abs(high)))))
@@ -2947,7 +2978,9 @@ def get_episode(
 
 
 @app.post("/api/runs/{run}/episodes/{line}/messages")
-def episode_messages(run: str, line: int, trace: int, version: str, indices: list[int]) -> Response:
+def episode_messages(
+    run: str, line: int, trace: int, version: str, indices: list[int], request: Request = None, framed: bool = False
+) -> Response:
     """The message bodies for visible entries of a finished transcript."""
     if len(indices) > 128:
         raise HTTPException(400, "too many messages")
@@ -2963,9 +2996,11 @@ def episode_messages(run: str, line: int, trace: int, version: str, indices: lis
         if item.tag != version:
             raise HTTPException(409, "episode changed")
     try:
-        data = item.message_page(trace, indices)
+        data = item.message_page(trace, indices, packed=_manifest_view(request, framed) == "zstd")
     except IndexError:
         raise HTTPException(400, "invalid message indices") from None
+    if isinstance(data, FramedRecord):
+        return _manifest_response(data)
     if isinstance(data, bytes):
         return Response(data, media_type="application/json")
     return _DocumentStream(data, "application/json")

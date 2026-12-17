@@ -1023,6 +1023,24 @@ def test_metric_index_waits_for_newlines_and_invalidates_stale_cursors(tmp_path)
     assert empty["series"] == [] and empty["offset"] == 0 and empty["max_step"] is None
 
 
+def test_histogram_append_preserves_snapshot_and_rebins_after_backfill(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "STATE_DIR", tmp_path / "cache")
+    monkeypatch.setitem(server._run_registry, "hist", tmp_path)
+    stream = get_trace_stream(tmp_path)
+    stream.mkdir(parents=True)
+    arrivals = []
+    snapshots = []
+    for batch in ([121.0, 124.25, 128.75], [120.5, 130.0], [None], [1.7e11], [-53.25]):
+        with get_index_path(stream).open("ab") as f:
+            for t in batch:
+                f.write(_line({"arrival": t}))
+        arrivals.extend(t for t in batch if t is not None)
+        actual = server.episode_histogram("hist", bars=80)
+        snapshots.append((actual, server._histogram(np.array(arrivals), 80)))
+    for actual, expected in snapshots:
+        assert actual == expected
+
+
 def test_histogram_bounds_mixed_units_and_preserves_click_ranges():
     ordinary = np.array([120.2, 120.9, 121.0, 123.0])
     assert server._histogram(ordinary, 80) == {
@@ -1591,6 +1609,30 @@ def test_compact_rollouts_keep_kinds_and_invalidate_on_backfills(tmp_path, monke
     assert all(count == 1 for _, count, _ in rows)
 
 
+def test_step_ranges_keep_previous_snapshots_across_appends_and_backfills(tmp_path):
+    from prime_rl.dashboard.episodes import EpisodeIndex, Source
+
+    episodes = tmp_path / "episodes"
+    updates = tmp_path / "updates"
+    episodes.write_bytes(b"".join(_line({"kind": "train", "trace_ids": [str(i)]}) for i in range(5)))
+    index = EpisodeIndex(tmp_path / "db")
+
+    def ship(*entries):
+        with updates.open("ab") as f:
+            for i, step in entries:
+                f.write(_line({"trace_id": str(i), "info": {"effective": True, "ship": {"step": step}}}))
+        with index.open((Source.capture(episodes), Source.capture(updates))):
+            return index.step_ranges()
+
+    original = ship((0, 0), (1, 1))
+    extended = ship((2, 2), (3, 3))
+    split = ship((1, 0))
+    assert ship((4, 1)) == [[0, 4, ["train"]]]
+    assert split == [[0, 1, ["train"]], [2, 2, ["train"]]]
+    assert extended == [[0, 4, ["train"]]]
+    assert original == [[0, 2, ["train"]]]
+
+
 def test_sparse_step_changes_preserve_shared_cohorts_and_empty_tail(tmp_path, monkeypatch):
     from prime_rl.dashboard import episodes
 
@@ -1796,6 +1838,41 @@ def test_sparse_episode_filters_keep_pinned_sorts_across_late_annotations_and_ap
     replacement.replace(path)
     with index.open(sources()) as table:
         assert not len(table.select(query, 160, "reward"))
+
+
+def test_sorted_prefix_stays_stable_after_appends(tmp_path, monkeypatch):
+    from prime_rl.dashboard import episodes
+
+    monkeypatch.setattr(episodes, "_BATCH", 8)
+    monkeypatch.setattr(episodes, "_PREFIX_ROWS", 7)
+    path = tmp_path / "index"
+    index = episodes.EpisodeIndex(tmp_path / "cache")
+    rows = []
+    pages = {}
+    for stop in (34, 38, 43):
+        before = len(rows)
+        with path.open("ab") as f:
+            for i in range(len(rows), stop):
+                group = ["a", "a\0", None, "😇"][i % 4] if i < 37 else "new-long-group"
+                row = {"line": i + 1, "reward": None if i % 9 == 0 else i % 3, "ok": i % 5 != 0, "group": group}
+                rows.append(row)
+                f.write(_line(row))
+        with index.open((episodes.Source.capture(path),)):
+            for sort in ("reward", "group", "arrival"):
+                for desc in (False, True):
+                    if before:
+                        assert index.page(Filter(ok=True), before, sort, desc, 1, 6) == pages[sort, desc]
+                        assert not index.queries
+                    expected = [r for r in rows if r["ok"]]
+                    if sort == "arrival":
+                        if desc:
+                            expected.reverse()
+                    else:
+                        expected.sort(key=lambda r: (r[sort] is None, r[sort]), reverse=desc)
+                    page, count = index.page(Filter(ok=True), None, sort, desc, 1, 6)
+                    assert count == len(expected)
+                    assert page == [dict(row, step=None) for row in expected[1:7]]
+                    pages[sort, desc] = page, count
 
 
 def test_descending_episode_sort_keeps_nan_and_signed_zero_ties_in_arrival_order(tmp_path, monkeypatch):

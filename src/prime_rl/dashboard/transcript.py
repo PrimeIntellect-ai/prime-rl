@@ -367,6 +367,8 @@ def _part(raw: msgspec.Raw, borrow=False):
 class DeferredMessage(dict):
     """Large string values borrow the source buffer until Projection.collect."""
 
+    canonical = False
+
 
 def _compact(fields, size):
     # A missing entry (duplicate key), escaped key or extra whitespace
@@ -375,7 +377,18 @@ def _compact(fields, size):
     return size == 1 + sum(4 + len(k.encode()) + len(v) for k, v in fields.items())
 
 
-def _wide_message(raw: msgspec.Raw, *, wire=False) -> dict | None:
+def _canonical_strings(raw: msgspec.Raw) -> bool:
+    # Only Unicode and slash escapes can shrink a re-encoded string.
+    # Include the preceding byte to catch split escapes.
+    view = memoryview(raw)
+    for start in range(0, len(view), _BLOCK):
+        part = bytes(view[max(0, start - 1) : start + _BLOCK])
+        if b"\\" in part and ((b"u" in part and b"\\u" in part) or (b"/" in part and b"\\/" in part)):
+            return False
+    return True
+
+
+def _wide_message(raw: msgspec.Raw, *, wire=False, paged=False) -> dict | None:
     """Discard media before decoding, and defer oversized text to the spool."""
     if len(raw) < (_WIRE_FIELD if wire else INLINE_MESSAGE_BYTES):
         return msgspec.json.decode(raw, type=dict | None)
@@ -383,6 +396,10 @@ def _wide_message(raw: msgspec.Raw, *, wire=False) -> dict | None:
     # Large live pages already have a spool. Their text never needs to
     # fit an inline preview, even when every character is an escape.
     limit = _WIRE_FIELD if wire else 6 * INLINE_MESSAGE_BYTES + 2
+    # A very large unescaped body already streams as literal spans.
+    canonical = paged and (len(raw) <= limit or b"\\" in bytes(memoryview(raw)[:_BLOCK])) and _canonical_strings(raw)
+    if canonical:
+        limit = INLINE_MESSAGE_BYTES + 2
     deferred = False
 
     def field(key, value):
@@ -399,9 +416,10 @@ def _wide_message(raw: msgspec.Raw, *, wire=False) -> dict | None:
     def call(value, nested=False):
         if len(value) <= limit or memoryview(value)[0] != ord("{"):
             return msgspec.json.decode(value)
-        return {
-            k: call(v, True) if k == "function" and not nested else field(k, v) for k, v in _read_fields(value).items()
-        }
+        fields = _read_fields(value)
+        if canonical and not _compact(fields, len(value)):
+            return msgspec.json.decode(value)
+        return {k: call(v, True) if k == "function" and not nested else field(k, v) for k, v in fields.items()}
 
     fields = _read_fields(raw)
     if wire:
@@ -435,7 +453,10 @@ def _wide_message(raw: msgspec.Raw, *, wire=False) -> dict | None:
             result[key] = [call(part) for part in _read_parts(value)]
         else:
             result[key] = field(key, value)
-    return DeferredMessage(result) if deferred else result
+    if deferred:
+        result = DeferredMessage(result)
+        result.canonical = canonical
+    return result
 
 
 _ABSENT = (msgspec.Raw(b"null"), msgspec.Raw(b"[]"))
@@ -446,8 +467,11 @@ def _unannotated(node) -> bool:
 
 
 def _node(node: _Node, timeline: bool, mask: np.ndarray | None = None, *, wire=False) -> dict:
+    message = node.message
+    if isinstance(message, msgspec.Raw):
+        message = _wide_message(message, wire=wire, paged=isinstance(node, _WideNode))
     item = {
-        "message": _wide_message(node.message, wire=wire) if isinstance(node.message, msgspec.Raw) else node.message,
+        "message": message,
         "timestamp": node.timestamp,
         "parent": node.parent,
         "sampled": node.sampled,

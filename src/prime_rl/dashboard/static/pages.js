@@ -98,7 +98,7 @@ async function liveMessageBatch(path, indices, signal) {
 
 function episodeBodies(line, trace, version, indices, signal) {
   const url = `/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/messages`;
-  return messageBatch(`${url}?${new URLSearchParams({ version, trace })}`, indices, signal);
+  return messageBatch(`${url}?${new URLSearchParams({ version, trace, framed: true })}`, indices, signal);
 }
 
 function detachMessagePage(view, page) {
@@ -271,11 +271,13 @@ function fillEntryText(root, blocks, follow = currentLive) {
 // messages around the reader mounted. A page we have visited keeps its
 // measured height, so removing it doesn't shift the current turn.
 const MESSAGE_PAGE = 12;
+const MESSAGE_PAGE_BYTES = 96 * 1024;
 let messagePages = null;
 
 function releaseMessagePages() {
   if (messagePages) {
     messagePages.controller.abort();
+    messagePages.ahead?.controller.abort();
     messagePages.observer.disconnect();
     messagePages.held.clear();
   }
@@ -288,7 +290,7 @@ function releaseMessagePages() {
 function wantedBodies(view) {
   const wanted = new Set();
   for (const ids of view.needs.values()) for (const i of ids) wanted.add(i);
-  for (const i of view.bodies.keys()) if (!wanted.has(i)) view.bodies.delete(i);
+  for (const i of view.bodies.keys()) if (!wanted.has(i) && !view.ahead?.ids.has(i)) view.bodies.delete(i);
   return [...wanted].filter((i) => !view.bodies.has(i));
 }
 
@@ -559,7 +561,7 @@ function transcriptPageSize(nodes, path, width, live = false) {
     if (live && i >= path.length - MESSAGE_PAGE) recent += n;
   }
   const average = Math.max(bytes / Math.max(1, path.length), recent / MESSAGE_PAGE);
-  const size = Math.max(1, Math.min(MESSAGE_PAGE, Math.floor(98304 / Math.max(1, average))));
+  const size = Math.max(1, Math.min(MESSAGE_PAGE, Math.floor(MESSAGE_PAGE_BYTES / Math.max(1, average))));
   const chars = Math.max(20, (width - 120) / 7.2);
   const height = size * Math.max(108, 54 + Math.round(average / chars) * 18);
   return { size, height };

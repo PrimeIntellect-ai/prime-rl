@@ -84,7 +84,7 @@ const state = {
     outcome: { ok: prefs.filterOutcome?.ok ?? true, error: prefs.filterOutcome?.error ?? true },
   },
   traces: {
-    loaded: false, steps: [], step: null,
+    loaded: false, steps: rolloutSteps(), step: null,
     mode: prefs.traceMode ?? "stream",
     bin: null,
     episodes: [],
@@ -637,7 +637,7 @@ async function selectRun(name, deferTab = false) {
   state.traces = {
     mode, sorts, viewMode,
     loaded: false, fetching: false, paging: false, liveInflight: false, livePartial: false,
-    steps: [], step: null, stepEtag: null, episodes: [], envs: [], etag: null,
+    steps: rolloutSteps(), step: null, stepEtag: null, episodes: [], envs: [], etag: null,
     key: null, total: 0, bin: null, hist: null,
     live: [], liveEtag: null, liveAt: 0, liveCursor: "", liveSlots: new Map(), landing: new Map(),
   };
@@ -4431,31 +4431,89 @@ function cancelTraceReads() {
   traces.reads.clear();
   traces.fetching = traces.liveInflight = traces.paging = false;
   traces.histRequest = traces.preview = null;
-  traces.episodeRequest = (traces.episodeRequest ?? 0) + 1;
+  traces.episodeRequest = null;
   traces.retryReads = true;
+}
+
+// Keep the server's step ranges compact. Arrow keys search their numeric
+// bounds, while the bar and its click targets use positions across gaps.
+function rolloutSteps(data = {}) {
+  const rows = Array.isArray(data?.ranges) ? data.ranges : Array.isArray(data?.steps) ? data.steps : [];
+  // Even a fully fragmented run only needs two bounds and the eval marker per range.
+  const starts = new Float64Array(rows.length);
+  const ends = new Float64Array(rows.length);
+  const evals = new Uint8Array(rows.length);
+  let length = 0, size = 0, previous = -Infinity;
+  for (const row of rows) {
+    const [start, count, kinds] = Array.isArray(row) ? row : [row?.step, 1, row?.kinds];
+    if (!Number.isInteger(start) || !Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(length + count))
+      continue;
+    const last = start + (count - 1);
+    // Only singletons can fall outside the browser's exact integer range.
+    if (count > 1 && (start < -(2 ** 53) || last >= 2 ** 53)) continue;
+    if (start < previous) continue;
+    previous = last;
+    length += count;
+    starts[size] = start;
+    ends[size] = length;
+    evals[size] = Array.isArray(kinds) && kinds.includes("eval");
+    size++;
+  }
+  const offset = r => r ? ends[r - 1] : 0;
+  function locate(value, byStep) {
+    let lo = 0, hi = size;
+    while (lo < hi) {
+      const mid = lo + ((hi - lo) >>> 1);
+      const end = byStep ? starts[mid] + (ends[mid] - offset(mid) - 1) : ends[mid] - 1;
+      if (value > end) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function get(i) {
+    if (!Number.isInteger(i) || i < 0 || i >= length) return;
+    const r = locate(i, false);
+    return {step: starts[r] + (i - offset(r)), hasEval: !!evals[r]};
+  }
+  function index(step) {
+    if (!Number.isInteger(step)) return -1;
+    const r = locate(step, true);
+    return r < size && step >= starts[r] ? offset(r) + (step - starts[r]) : -1;
+  }
+
+  // Build up to 240 targets once. A click selects the last step in its cell.
+  const perCell = Math.max(1, Math.ceil(length / 240));
+  const cells = [];
+  for (let first = 0; first < length; first += perCell) {
+    const last = Math.min(first + perCell, length) - 1;
+    let r = locate(first, false);
+    while (ends[r] <= last && !evals[r]) r++;
+    const hasEval = !!evals[r];
+    const title = first === last ? `step ${get(first).step}` : `steps ${get(first).step}–${get(last).step}`;
+    cells.push(
+      `<span class="sb-cell${hasEval ? " eval" : ""}" data-i="${last}"` +
+        ` title="${title}${hasEval ? " · eval" : ""}"></span>`
+    );
+  }
+  if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
+  return {length, get, index, last: get(length - 1), perCell, blocks: cells.join("")};
 }
 
 async function loadRollouts() {
   const traces = state.traces;
   const request = traces.fetching;
   const previousStep = traces.step;
-  const previousTarget = traces.steps.at(-1);
+  const previousTarget = traces.steps.last;
   const wasFollowing = traces.step == null || traces.step === previousTarget?.step;
   const version = traces.stepEtag ? "&etag=" + encodeURIComponent(traces.stepEtag) : "";
   const path = `/api/runs/${encodeURIComponent(state.run)}/rollouts?compact=true${version}`;
   const data = await readTracePage(traces, path, true);
   if (traces !== state.traces || traces.fetching !== request) return;
-  if (!data.unchanged) {
-    let steps = data.steps; // Older servers return the ordinary list.
-    if (data.ranges) {
-      steps = [];
-      for (const [start, count, kinds] of data.ranges)
-        for (let i = 0; i < count; i++) steps.push({step: start + i, kinds});
-    }
-    traces.steps = steps;
-    traces.stepEtag = data.etag;
+  if (!data?.unchanged) {
+    traces.steps = rolloutSteps(data);
+    traces.stepEtag = data?.etag;
   }
-  const target = traces.steps.at(-1);
+  const target = traces.steps.last;
   setHeaderStep(target?.step ?? null);
   // Follow new work while the user is on the latest preferred step. Keep a
   // manually selected historical step stable, especially while its modal is open.
@@ -4464,7 +4522,7 @@ async function loadRollouts() {
   if (pendingHighlight && pendingHighlight.line === currentLine && pendingHighlight.step === previousStep)
     pendingHighlight.step = traces.step;
   renderStepControl();
-  if (!$("#trace-modal").hidden) renderModalStep();
+  if (!$("#trace-modal").hidden && traces.pageStep === traces.step) renderModalStep();
 }
 
 /* a step is only meaningful once a cohort shipped at it; the latest stands in for
@@ -4472,45 +4530,39 @@ async function loadRollouts() {
 function clampStep() {
   const traces = state.traces;
   const steps = traces.steps;
-  if (traces.mode === "step" && !steps.some(s => s.step === traces.step)) traces.step = steps.at(-1)?.step ?? null;
+  if (traces.mode === "step" && steps.index(traces.step) < 0) traces.step = steps.last?.step ?? null;
 }
 
 function renderStepControl() {
   const traces = state.traces;
   const steps = traces.steps;
-  const idx = steps.findIndex((s) => s.step === traces.step);
-  // over thousands of steps one block per step floods the DOM — cap the bar and
-  // let each block stand for a bucket of steps (click selects the bucket's last)
-  const perCell = Math.max(1, Math.ceil(steps.length / 240));
-  const cells = [];
-  for (let b = 0; b * perCell < steps.length; b++) {
-    const slice = steps.slice(b * perCell, (b + 1) * perCell);
-    const hasEval = slice.some((s) => s.kinds.includes("eval"));
-    const last = b * perCell + slice.length - 1;
-    const title = slice.length === 1 ? `step ${slice[0].step}` : `steps ${slice[0].step}–${slice[slice.length - 1].step}`;
-    cells.push(
-      `<span class="sb-cell${idx >= 0 && b * perCell <= idx ? " on" : ""}${hasEval ? " eval" : ""}" data-i="${last}"` +
-        ` title="${title}${hasEval ? " · eval" : ""}"></span>`
-    );
+  const step = Number.isInteger(traces.step) ? traces.step : null;
+  const idx = steps.index(step);
+  const hasEval = steps.get(idx)?.hasEval;
+  const bar = $("#step-blocks");
+  if (traces.stepBlocks !== steps.blocks) {
+    traces.stepBlocks = bar.innerHTML = steps.blocks;
+    traces.activeCell = -1;
   }
-  if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
-  const blocks = cells.join("");
-  const hasEval = steps[idx]?.kinds.includes("eval");
-  const signature = `${idx}|${traces.step}|${steps.length}|${steps.at(-1)?.step}|${hasEval}|${blocks}`;
+  const selected = Math.floor(idx / steps.perCell);
+  const previous = traces.activeCell;
+  for (let i = Math.min(previous, selected) + 1; i <= Math.max(previous, selected); i++)
+    bar.children[i].classList.toggle("on", i <= selected);
+  traces.activeCell = selected;
+  const signature = `${idx}|${step}|${steps.length}|${steps.last?.step}|${hasEval}`;
   if (signature === traces.stepControlSignature) return;
   traces.stepControlSignature = signature;
-  $("#step-blocks").innerHTML = blocks;
   $("#step-prev").disabled = idx <= 0;
   $("#step-next").disabled = idx < 0 || idx >= steps.length - 1;
   $("#step-label").innerHTML =
-    traces.step == null
+    step == null
       ? `<span class="muted">no steps yet</span>`
-      : `step ${traces.step}${steps.length > 1 ? `<span class="muted">/${steps[steps.length - 1].step}</span>` : ""}` +
+      : `step ${step}${steps.length > 1 ? `<span class="muted">/${steps.last.step}</span>` : ""}` +
         (hasEval ? ' <span class="eval-dot" title="eval rollouts"></span>' : "");
 }
 
 function selectStepByIndex(index) {
-  const step = state.traces.steps[index];
+  const step = state.traces.steps.get(index);
   if (!step || step.step === state.traces.step) return;
   state.traces.step = step.step;
   clampStep();
@@ -4649,6 +4701,7 @@ function setTracePage(t, episodes, append = false) {
       cache.length += episodes.length;
     else t.tableRows = null;
   } else {
+    t.pageStep = t.step;
     t.episodes = episodes;
     t.loadedTraces = t.tableRows = null;
   }
@@ -4669,14 +4722,14 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     return;
   }
   const key = traceKey();
-  // A background first-page poll must not supersede a requested next page.
-  if (poll && traces.paging?.key === key) return;
-  const request = traces.episodeRequest = (traces.episodeRequest ?? 0) + 1;
-  const obsolete = () => state.traces !== traces || traceKey() !== key || request !== traces.episodeRequest;
+  // A background poll must not supersede navigation or a requested next page.
+  if (poll && traces.episodeRequest?.key === key) return;
   const fresh = !append || traces.key !== key;
   if (fresh) traces.paging = false;
   const offset = fresh ? 0 : traces.episodes.length;
   if (!fresh && offset >= traces.total) return;
+  const request = traces.episodeRequest = { key };
+  const obsolete = () => state.traces !== traces || traceKey() !== key || request !== traces.episodeRequest;
   // a later page is pinned to the stream length the first page saw, so a live run
   // growing at the head cannot shift what the offset addresses
   const qs = traceQuery(fresh ? { offset, limit: PAGE } : { offset, limit: PAGE, upto: traces.lines });
@@ -4716,7 +4769,7 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     if (err.status !== 404) {
       console.warn("could not load episodes", err);
       $("#trace-status").textContent = "could not load episodes";
-      return;
+      return false;
     }
     // no finished stream yet: the live rollouts (if any) are the whole table
     setTracePage(traces, []);
@@ -4725,9 +4778,12 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh);
     syncTraceChart();
-    return;
+    return true;
+  } finally {
+    request.key = null;
   }
-  if (obsolete() || data.unchanged) return;
+  if (obsolete()) return;
+  if (data.unchanged) return true;
   // A live run answers every poll with a new first page. Rebuilding from it would
   // drop the pages a reader has scrolled through and send them back to the top, so
   // while they are scrolled only the count moves. The etag is deliberately left
@@ -4755,12 +4811,13 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
   if (!data.total) {
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh); // live rollouts, or the empty state
-    return;
+    return true;
   }
   renderEpisodeRows(fresh && !previewed);
   if (!$("#trace-modal").hidden) renderRolloutWindow();
   // the count is the run's, not the page's: a later page reports the pinned snapshot
   if (fresh) $("#trace-status").textContent = traceStatusText(data.total);
+  return true;
 }
 
 function episodeCount(n) {
@@ -5662,8 +5719,8 @@ function renderModalStep() {
     $("#tm-step-label").innerHTML = "";
     return;
   }
-  const idx = traces.steps.findIndex((s) => s.step === traces.step);
-  const last = traces.steps[traces.steps.length - 1]?.step;
+  const idx = traces.steps.index(traces.step);
+  const last = traces.steps.last?.step;
   $("#tm-step-label").textContent = `step ${traces.step}${traces.steps.length > 1 ? `/${last}` : ""}`;
   $("#tm-step-prev").disabled = idx <= 0;
   $("#tm-step-next").disabled = idx < 0 || idx >= traces.steps.length - 1;
@@ -5672,16 +5729,22 @@ function renderModalStep() {
 async function modalStep(delta) {
   const traces = state.traces;
   if (traces.mode !== "step") return; // the stream has no step to move to
-  const idx = traces.steps.findIndex((s) => s.step === traces.step);
-  const target = traces.steps[idx + delta];
+  const idx = traces.steps.index(traces.step);
+  const target = traces.steps.get(idx + delta);
   if (!target) return;
   const version = episodeEnrichmentVersion;
   traces.step = target.step;
   clampStep();
   renderStepControl();
-  await loadEpisodes();
-  if (state.traces === traces && traces.step === target.step && version === episodeEnrichmentVersion)
-    await reopenFirstEpisode("this step has no rollouts for the current filters");
+  const loaded = await loadEpisodes();
+  if (state.traces !== traces || traces.step !== target.step || version !== episodeEnrichmentVersion) return;
+  if (loaded === false) {
+    traces.step = traces.pageStep;
+    renderStepControl();
+    renderModalStep();
+    $("#trace-status").textContent = traceStatusText();
+    toastMsg("could not load episodes");
+  } else if (loaded) await reopenFirstEpisode("this step has no rollouts for the current filters");
 }
 
 // Each open mutates the decoded episode. Save only compressed bytes in
@@ -9147,7 +9210,7 @@ async function resolveFormattedCitations(c, searches, cache, run = activeRun(c.r
   }
   const nodes = trace.nodes || [];
   const count = c.node == null ? nodes.length : 1;
-  const path = `${base}/${line}/messages?trace=${c.trace ?? 0}&version=${ep.bodyTag}`;
+  const path = `${base}/${line}/messages?trace=${c.trace ?? 0}&version=${ep.bodyTag}&framed=true`;
   let active = searches.length, checks = 0, until = performance.now() + 8;
   const fields = ["content", "reasoning"].filter(field => !c.field || field === c.field);
   let seen = false, after = 0, bodies;
@@ -10254,7 +10317,7 @@ $("#tm-back").addEventListener("click", async () => {
 });
 $("#drawer-backdrop").addEventListener("click", closeDrawer);
 function shiftStep(delta) {
-  const idx = state.traces.steps.findIndex((s) => s.step === state.traces.step);
+  const idx = state.traces.steps.index(state.traces.step);
   selectStepByIndex(idx < 0 ? 0 : idx + delta);
 }
 

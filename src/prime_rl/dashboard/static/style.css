@@ -1694,7 +1694,9 @@ details.meta-fold > pre { margin: 0; border: none; border-top: 1px solid var(--h
 @keyframes replay-spin { to { transform: rotate(360deg); } }
 
 .token-host { display: block; }
-.token-host[data-painted] { display: inline; }
+/* Keep a sole host's top edge fixed as it paints. A two-pixel
+   baseline shift can repeatedly cross the token observer boundary. */
+.token-host[data-painted]:not(:only-child) { display: inline; }
 .tok { padding: 0 1px; }
 .tok:hover { outline: 1px solid var(--grey-6); }
 .tok-tip {
