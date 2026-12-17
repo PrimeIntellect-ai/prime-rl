@@ -31,7 +31,7 @@ from pathlib import Path
 from prime_rl.configs.base import LAUNCH_FILE, Launch, LaunchComponent
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import component_log_path, config_attempt
+from prime_rl.utils.pathing import component_log_path, config_attempt, marker_exists
 from prime_rl.utils.process import get_physical_gpu_ids, set_proc_title, stop_process_groups
 from prime_rl.utils.startup import ADMIN_TOKEN_DIGEST_VAR, ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
@@ -82,8 +82,7 @@ def admin_token(launch: Launch, environ: Mapping[str, str]) -> tuple[str | None,
     for name in (ADMIN_TOKEN_VAR, *names):
         if environ.get(name):
             return environ[name], admin_token_digest(environ[name])
-    senders = any(component.admin_token.sends is not None for component in launch.components.values())
-    if not senders:
+    if not launch.sends_admin_token:
         for name in (ADMIN_TOKEN_DIGEST_VAR, *map(digest_var, names)):
             if environ.get(name):
                 return None, environ[name]
@@ -193,7 +192,7 @@ class NodeAgent:
 
     def done(self) -> bool:
         tasks = [key for key, component in self.launch.components.items() if component.kind == "task"]
-        return bool(tasks) and all((self.done_dir / f"{key}.done").exists() for key in tasks)
+        return bool(tasks) and all(marker_exists(self.done_dir / f"{key}.done") for key in tasks)
 
     def poll(self) -> int | None:
         """Check every process once. Return the run's exit code once it is decided on this node."""

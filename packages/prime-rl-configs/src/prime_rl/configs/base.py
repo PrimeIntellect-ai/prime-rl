@@ -206,6 +206,11 @@ class Launch(BaseModel):
         return list(dict.fromkeys(names))
 
     @property
+    def sends_admin_token(self) -> bool:
+        """Whether a component sends the token, so a launcher must hold the token itself, not only its digest."""
+        return any(component.admin_token.sends is not None for component in self.components.values())
+
+    @property
     def makes_admin_token(self) -> bool:
         """Whether a launcher makes a token when its environment supplies none: a component sends it, or checks it
         without ``optional``."""

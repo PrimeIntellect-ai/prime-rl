@@ -3232,3 +3232,9 @@ def test_a_run_on_an_external_mooncake_store_starts_no_master(monkeypatch, var):
     monkeypatch.setenv(var, "store")
     assert "mooncake" not in InferenceConfig(slurm={}, kv_cache_offload=mooncake).components()
     assert "mooncake" not in rl_config(inference={"kv_cache_offload": mooncake}).components()
+
+
+@pytest.mark.parametrize("name", ["PRL_HOSTS", "PRL_NODE_RANK", "PRL_ADMIN_TOKEN", "PRL_ATTEMPT_CONFIG_DIR"])
+def test_env_vars_cannot_replace_what_the_launcher_gives_a_process(name):
+    with pytest.raises(ValidationError, match="cannot set launcher-managed vars"):
+        SFTConfig.model_validate({"env_vars": {name: "x"}})
