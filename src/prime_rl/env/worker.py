@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -25,6 +26,14 @@ from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.env.encoding import pack, unpack
+from prime_rl.env.fork import (
+    FORK_APPLIED_KEY,
+    FORK_DEPTH_KEY,
+    ForkPoint,
+    fork_point_scope,
+    is_fork_point_acknowledged,
+    mask_prefix_nodes,
+)
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -322,12 +331,49 @@ class EnvWorker:
         # `req.client` and closes it, so a training run's changing model leaves nothing behind.
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
         task = self._build_task(req.task_data)
-        restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
+        fork_point = ForkPoint.model_validate(req.fork_point) if req.fork_point is not None else None
+        restore_path = req.restore or (fork_point.restore_path if fork_point is not None else None)
+        restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
+        prefix_nodes = 0
+        restored_prefix_nodes: dict[str, int] = {}
         if restored is not None:
             episode_id, point = restored
-            slot = RunSlot(task, id=episode_id, restore=point)
+            if fork_point is not None:
+                # Prefix-replay forks share a restore file across a group, so each rollout needs
+                # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
+                if isinstance(point, dict) and "episode_point" in point:
+                    forked_calls: list[dict] = []
+                    for entry in point.get("calls") or ():
+                        entry = dict(entry)
+                        if "trace" in entry and isinstance(entry["trace"], dict):
+                            trace = dict(entry["trace"])
+                            new_trace_id = uuid.uuid4().hex
+                            trace["id"] = new_trace_id
+                            entry["trace"] = trace
+                            restored_prefix_nodes[new_trace_id] = len(trace.get("nodes") or [])
+                        forked_calls.append(entry)
+                    forked_point = {**point, "calls": forked_calls}
+                    slot = RunSlot(task, restore=forked_point)
+                    forked_point["episode_id"] = slot.id
+                    if fork_point.prefix_nodes is not None and len(restored_prefix_nodes) == 1:
+                        only_id = next(iter(restored_prefix_nodes))
+                        restored_prefix_nodes[only_id] = fork_point.prefix_nodes
+                else:
+                    trace = dict(point)
+                    restored_trace_id = uuid.uuid4().hex
+                    trace["id"] = restored_trace_id
+                    slot = RunSlot(task, restore=trace)
+                    restored_prefix_nodes[restored_trace_id] = (
+                        fork_point.prefix_nodes
+                        if fork_point.prefix_nodes is not None
+                        else len(trace.get("nodes") or [])
+                    )
+            else:
+                slot = RunSlot(task, id=episode_id, restore=point)
         else:
             (slot,) = self.env.slots(task)
+            if fork_point is not None and fork_point.prefix_nodes is not None:
+                prefix_nodes = fork_point.prefix_nodes
 
         async def send_delta(delta: dict) -> None:
             if not req.live and (delta := progress_delta(delta)) is None:
@@ -340,7 +386,29 @@ class EnvWorker:
         self._slots[request_id.decode()] = slot
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
-                episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
+                fork_acknowledged = restored is not None
+                with fork_point_scope(fork_point):
+                    episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
+                    if fork_point is not None and not fork_acknowledged:
+                        fork_acknowledged = is_fork_point_acknowledged() or any(
+                            bool(trace.info.get(FORK_APPLIED_KEY)) for trace in episode.traces
+                        )
+                if fork_point is not None:
+                    if fork_acknowledged:
+                        if restored_prefix_nodes:
+                            for trace_id, count in restored_prefix_nodes.items():
+                                if count > 0:
+                                    mask_prefix_nodes(episode, count, trace_id=trace_id)
+                        elif prefix_nodes > 0:
+                            mask_prefix_nodes(episode, prefix_nodes)
+                        for trace in episode.traces:
+                            trace.info[FORK_DEPTH_KEY] = 1
+                    else:
+                        get_logger().warning(
+                            f"Fork point dispatched without restore_path for env={req.env_name!r} was not "
+                            "acknowledged via acknowledge_fork_point() or trace.info[FORK_APPLIED_KEY]; "
+                            "skipping prefix masking and fork-depth stamp."
+                        )
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the
