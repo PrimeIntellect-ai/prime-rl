@@ -6,8 +6,8 @@ import torch.distributed as dist
 
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
-from prime_rl.trainer.models.gpt_oss import GptOssForCausalLM as PrimeRLGptOssForCausalLM
 from prime_rl.trainer.models.gpt_oss.attention import GptOssAttention, substitute_gpt_oss_ulysses_attention
+from prime_rl.trainer.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM as PrimeRLGptOssForCausalLM
 
 
 def _config() -> GptOssConfig:

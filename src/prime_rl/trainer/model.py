@@ -13,7 +13,6 @@ from typing import cast
 # modules with implementations that have incompatible CUDA requirements.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
-import fla.utils
 import torch
 import torch._dynamo
 import torch.distributed as dist
@@ -54,15 +53,12 @@ from prime_rl.trainer.models import (
     get_custom_vlm_cls,
     supports_custom_impl,
 )
-from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Indexer
-from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
     get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
-from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
 from prime_rl.trainer.models.layers.fp8_linear import (
     Float8BlockwiseLinear,
     all_gather_linear_weight_in_fp8,
@@ -73,7 +69,7 @@ from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
-from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
@@ -157,7 +153,7 @@ def freeze_sparse_indexer(model: nn.Module) -> None:
     num_frozen = 0
 
     for module in model.modules():
-        if isinstance(module, (Indexer, DeepseekV4Indexer, DeepseekV41Indexer, SparseAttentionIndexer)):
+        if isinstance(module, SparseIndexer):
             for param in module.parameters():
                 param.requires_grad = False
                 num_frozen += 1
@@ -854,8 +850,9 @@ def reshard_module(model: nn.Module):
 
 
 def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
-    # FLA's metadata cache must not skip operations during checkpoint replay.
-    fla.utils.FLA_DISABLE_TENSOR_CACHE = True
+    # FLA's metadata cache must not skip operations during checkpoint replay. A model that uses FLA has imported it.
+    if (fla_utils := sys.modules.get("fla.utils")) is not None:
+        fla_utils.FLA_DISABLE_TENSOR_CACHE = True
     language_model = get_language_model(model)
     matched_module_targets: set[str] = set()
     wrap_block = get_activation_checkpoint_wrapper(ac_config, matched_module_targets)
