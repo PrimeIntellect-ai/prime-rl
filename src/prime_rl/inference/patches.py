@@ -72,6 +72,7 @@ def apply_shared_vllm_patches():
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
+    monkey_patch_glm_dsa_bf16_kv_cache()
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_trtllm_bf16_swiglu_clamp()
@@ -591,6 +592,35 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
 
     get_dtype_for_flashinfer._prime_rl_maps_fp8_ds_mla = True
     FlashInferBackend.get_dtype_for_flashinfer = staticmethod(get_dtype_for_flashinfer)
+
+
+def monkey_patch_glm_dsa_bf16_kv_cache():
+    """Keep the GLM DSA models' KV cache in bf16 on SM10x unless ``kv_cache_dtype`` asks for FP8.
+
+    vLLM defaults GLM-5 (``GlmMoeDsaForCausalLM``) and GLM-5.3 Flash (``Glm5NextForCausalLM``) to an FP8 KV cache on
+    SM10x. Its FP8 sparse MLA then rounds the cached latents and the queries to e4m3, which the trainer cannot
+    reproduce: the trainer/vLLM mismatch KL rises about tenfold, and rounding the same tensors in the trainer only
+    removes a third of it. An explicit ``kv_cache_dtype = "fp8"`` still selects the FP8 cache, at twice the capacity.
+    """
+    from vllm.model_executor.models import config as model_configs
+    from vllm.platforms import current_platform
+
+    for config_cls in (model_configs.GlmMoeDsaForCausalLM, model_configs.Glm5NextModelConfig):
+        original = config_cls.verify_and_update_config
+        if getattr(original, "_prime_rl_bf16_kv_cache", False):
+            continue
+
+        def verify_and_update_config(vllm_config, original=original) -> None:
+            if (
+                vllm_config.cache_config.cache_dtype == "auto"
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(100)
+            ):
+                vllm_config.cache_config.cache_dtype = "bfloat16"
+            original(vllm_config)
+
+        verify_and_update_config._prime_rl_bf16_kv_cache = True
+        config_cls.verify_and_update_config = staticmethod(verify_and_update_config)
 
 
 def monkey_patch_flashinfer_autotune_cache_per_environment():
