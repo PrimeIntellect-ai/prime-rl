@@ -188,15 +188,25 @@ SUITES = {
 }
 
 
+def module_name(file: str) -> str | None:
+    """The module a file of the repo is, whether or not it exists."""
+    for root in SOURCE_ROOTS:
+        if not file.endswith(".py") or not (root == "" or file.startswith(f"{root}/")):
+            continue
+        parts = Path(file).relative_to(root).with_suffix("").parts
+        return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+    return None
+
+
 @cache
 def modules() -> dict[str, str]:
     """The repo's modules and their files."""
     files = {}
     for root in SOURCE_ROOTS:
-        for path in (REPO / root).glob("tests/**/*.py" if not root else "**/*.py"):
-            parts = path.relative_to(REPO / root).with_suffix("").parts
-            name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-            files.setdefault(name, path.relative_to(REPO).as_posix())
+        for pattern in ("tests/**/*.py", "tools/**/*.py") if not root else ("**/*.py",):
+            for path in (REPO / root).glob(pattern):
+                file = path.relative_to(REPO).as_posix()
+                files.setdefault(module_name(file), file)
     return files
 
 
@@ -229,8 +239,8 @@ def imports(tree: ast.AST, lazy: bool) -> Iterator[ast.Import | ast.ImportFrom]:
 
 @cache
 def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
-    """The repo's modules that `module` imports or launches, and the other things it names: files and third-party
-    packages."""
+    """The repo's modules that `module` imports or launches, and the other things it names: files, third-party
+    packages, and modules that do not exist, such as one a change deletes."""
     path = REPO / modules()[module]
     tree = ast.parse(path.read_text())
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
@@ -255,12 +265,12 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
             if script is not None:
                 found |= {script, *plugins, *(name for name in scripts.values() if is_under(name, (COMPONENTS,)))}
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            # A module or a class by its path, or a file of the repo
-            found |= {node.value, node.value.rpartition(".")[0]}
+            # A module or a class by its path, or a file of the repo, such as a script a test runs
+            found |= {node.value, node.value.rpartition(".")[0], module_name(node.value)} - {None}
             if "/" in node.value and len(node.value) < 200 and "\n" not in node.value:
                 other.add(node.value)
         elif isinstance(node, ast.JoinedStr):
-            # A module named at run time: f"prime_rl.trainer.{entrypoint}.train"
+            # A module or a file named at run time: f"prime_rl.trainer.{entrypoint}.train", f"configs/{name}.toml"
             parts = [
                 re.escape(part.value)
                 if isinstance(part, ast.Constant)
@@ -269,10 +279,14 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
                 else r"\w+"
                 for part in node.values
             ]
-            if "".join(parts).startswith(r"prime_rl\."):
-                found |= {name for name in modules() if re.fullmatch("".join(parts), name)}
+            pattern = "".join(parts)
+            if pattern.startswith(r"prime_rl\."):
+                found |= {name for name in modules() if re.fullmatch(pattern, name)}
+            elif isinstance(node.values[0], ast.Constant) and "/" in node.values[0].value:
+                other |= {file for file in modules().values() if re.fullmatch(pattern, file)}
     # pytest puts a test's folder on the path, for imports such as `from tiny_models import ...`
     found |= {f"{package}.{name}" for name in other}
+    other |= {name for name in found - modules().keys() if re.fullmatch(r"[\w.]+", name)}
     return frozenset(found & modules().keys()), frozenset(other)
 
 
@@ -303,7 +317,7 @@ def affects(changed: str, files: set[str], other: set[str]) -> bool:
         return True
     if any(fnmatch(changed, pattern) for pattern in IGNORED_FILES):
         return False
-    if changed in files or changed in other:
+    if changed in files or changed in other or (module_name(changed) or "") in other.difference(modules()):
         return True
     for submodule, package in SUBMODULES.items():
         if changed == submodule or changed.startswith(f"{submodule}/"):

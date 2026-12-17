@@ -84,7 +84,8 @@ jobs:
     needs: select
     if: needs.select.outputs.matrix != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Covers a cold run, which runs the jobs in waves (`container_timeout` in scripts/modal_ci.py)
+    timeout-minutes: 180
     # One full run at a time across PRs and main, so that Tiny runs keep their GPUs: a run waits for the one in
     # progress. GitHub keeps one waiting run per group, and a newer one replaces it.
     concurrency:

@@ -235,10 +235,10 @@ def test_convert_final_checkpoint(sft_resume_process: ProcessResult, run_dir: Pa
     """The final DCP checkpoint converts to bf16 and fp8, and the exports reload in HF."""
     assert sft_resume_process.returncode == 0
     step_dir = run_dir / "checkpoints" / "step_10"
-    convert_checkpoint("dcp_to_bf16", step_dir)
-    convert_checkpoint("dcp_to_fp8", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_bf16.py", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_fp8.py", step_dir)
     check_hf_load(step_dir / "weights")
-    convert_checkpoint("fp8_to_bf16", step_dir / "weights-FP8", tmp_path / "dequant")
+    convert_checkpoint("tools/convert_fp8_to_bf16.py", step_dir / "weights-FP8", tmp_path / "dequant")
     check_hf_load(tmp_path / "dequant")
 
 
