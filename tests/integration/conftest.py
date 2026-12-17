@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from prime_rl.utils.process import cleanup_process
+from tests.utils import REF_PORT
 
-REF_PORT = 8001
 REF_READY_TIMEOUT_S = 300
 
 
@@ -23,7 +23,7 @@ def wandb_project(get_wandb_project: Callable[[str], str]) -> str:
 @pytest.fixture(scope="module")
 def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
     """Spawn a `uv run inference` frozen reference server on GPU 0 (shared with the rl-launched
-    policy) at 40% gpu_memory_utilization. Tears down at module scope.
+    policy). Tears down at module scope.
     """
     # The rl entrypoint's --clean wipes the rl output_dir on start,
     # so park the reference-server log next to it instead of inside it.
@@ -38,10 +38,15 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
         "PrimeIntellect/Qwen3-0.6B-Reverse-Text-RL",
         "--server.port",
         str(REF_PORT),
+        "--vllm.max-model-len",
+        "2048",
         "--vllm.gpu-memory-utilization",
-        "0.4",
+        "0.1",
+        "--vllm.kv-cache-memory-bytes",
+        str(4 * 2**30),
     ]
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
+    # The first of the test's GPUs, which the rl entrypoint gives its inference
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]}
     with open(log_path, "w") as log_file:
         proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=log_file)
     try:
@@ -53,10 +58,9 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
                     break
             except (httpx.ConnectError, httpx.ReadTimeout):
                 pass
-            if time.time() >= deadline:
-                raise TimeoutError(
-                    f"Reference inference server at {url} did not become ready within {REF_READY_TIMEOUT_S}s"
-                )
+            if proc.poll() is not None or time.time() >= deadline:
+                print(log_path.read_text()[-5000:])
+                raise TimeoutError(f"Reference inference server at {url} did not become ready ({log_path})")
             time.sleep(1.0)
         yield proc
     finally:
