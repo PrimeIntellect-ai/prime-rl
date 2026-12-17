@@ -14,7 +14,6 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 - Adding an arch is one `Case`: a tiny config with every layer kind of the arch and the architecture vLLM serves it as.
 """
 
-import dataclasses
 import gc
 import re
 from collections.abc import Callable, Iterator
@@ -125,7 +124,6 @@ class Case:
     """Why the case fails today. It runs as a strict xfail, so a fix shows up as a failure until this is removed."""
     known_bug_sm100: str | None = None
     """`known_bug` of a case that fails on SM100 only."""
-    sm100_only: bool = False
     conversations_per_row: int = 2
 
 
@@ -531,7 +529,6 @@ CASES = [
         max_abs=0.03,
         mismatch_kl=1e-5,
         tiny=True,
-        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
     ),
     Case(
         "glm5_next",
@@ -579,7 +576,6 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
-        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
     ),
     Case(
         "qwen3_8_flash_next",
@@ -710,27 +706,6 @@ CASES = [
         mismatch_kl=1e-5,
         post_init=weigh_sinks,
     ),
-]
-
-
-def without_sm100_bug(name: str, suffix: str, engine: dict) -> Case:
-    """The case `name` on SM100 with engine arguments that take the cause of its `known_bug_sm100` out, so that its
-    other kernels stay tested there."""
-    case = next(case for case in CASES if case.name == name)
-    return dataclasses.replace(
-        case,
-        name=f"{name}-{suffix}",
-        engine={**case.engine, **engine},
-        tiny=False,
-        known_bug_sm100=None,
-        sm100_only=True,
-    )
-
-
-BF16_KV = {"kv_cache_dtype": "bfloat16"}
-CASES += [
-    without_sm100_bug("glm_moe_dsa", "bf16_kv", BF16_KV),
-    without_sm100_bug("glm5_next", "bf16_kv", BF16_KV),
 ]
 
 
@@ -943,8 +918,6 @@ def rows(case: Case, conversations: list[list[int]]) -> list[list[int]]:
 
 def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
-    if case.sm100_only:
-        marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
     known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
     if known_bug is not None:
         marks.append(pytest.mark.xfail(reason=known_bug, strict=True))
