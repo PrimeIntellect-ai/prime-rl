@@ -8,8 +8,6 @@ description: Bump vLLM in prime-rl - compare the wheels, check each backport aga
 prime-rl patches vLLM's private code in many places, and most of it fails only at runtime, on one
 deployment shape. A green CI does not prove a bump.
 
-This skill adds the vLLM steps to the shared method in [bump-deps](../SKILL.md). Read that first.
-
 ## 1. Compare the wheels
 
 ```bash
@@ -55,24 +53,15 @@ See their entries in [bump-deps](../SKILL.md).
 
 ## 4. Validate on GPUs
 
-1. **Full suite**: apply the `gpu-ci` label to the PR. It runs every GPU test on Modal H100s, including
-   `tests/unit/train/models/test_vllm_parity.py`. Compare the logprob differences with `main`, not only
-   with the tolerances.
-2. **Parity on B200**: run the same test on a B200 node. Kernels differ per architecture, so a Hopper
-   pass says nothing about Blackwell.
-3. **P/D probe on B200**: CI has no disaggregated deployment, so run the probe below.
+1. **GPU CI**: apply the `gpu-ci` label to the PR. It runs every GPU test on Modal, including
+   `tests/unit/train/models/test_vllm_parity.py` on H100 and on B200. Kernels differ per architecture,
+   so check both. Compare the logprob differences with `main`, not only with the tolerances.
+2. **P/D probe**: CI has no disaggregated deployment. Serve a small MoE with `uv run inference` on two
+   nodes, one prefill and one decode. Copy the `[deployment]`, `[vllm]` and KV settings from the
+   production RL config. The probe covers only the paths its config turns on, so enable every option
+   production uses (bidirectional KV transfer and its spill, sampling masks, speculative decoding).
 
-The B200 cluster has a two-node dev reservation: set `partition = "dev"` and `account = "dev"` under
-`[slurm]`, and export `SBATCH_RESERVATION=dev` before you submit.
-
-### P/D probe
-
-Serve a small MoE with `uv run inference`: one prefill and one decode node. Copy the `[deployment]`,
-`[vllm]` and KV settings from the production RL config. The probe covers only the paths its config
-turns on, so enable every option production uses (bidirectional KV transfer and its spill, sampling
-masks, speculative decoding).
-
-Send requests as the orchestrator does:
+Send the probe requests as the orchestrator does:
 
 - Call `renderers.client.generate` with the production sampling. Pass the session in the
   `x-session-id` header: the router pins the session by it.
@@ -83,9 +72,8 @@ Send requests as the orchestrator does:
 - Between two turns, run the weight update from `src/prime_rl/orchestrator/clients.py`: `/pause` prefill,
   then decode (`mode=keep`, `clear_cache=false`), `/update_weights` on all engines, `/resume`. Send
   `weight_version` next to `weight_dir`: the endpoint requires it.
+- Find the roles by probing: prefill runs on the node that serves the router port. The order of
+  `scontrol show hostnames` does not tell you.
 
-Find the roles by probing: prefill runs on the node that serves the router port. The order of
-`scontrol show hostnames` does not tell you.
-
-Pass means: every request succeeds in every turn, each completion token has a logprob and a support
-row, and no engine log holds a `Traceback`.
+The probe passes when every request succeeds in every turn, each completion token has a logprob and a
+support row, and no engine log holds a `Traceback`.
