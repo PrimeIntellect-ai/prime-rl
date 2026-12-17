@@ -15,7 +15,6 @@
 type = "multi_node"
 num_train_nodes = 8
 num_infer_nodes = 8  # prefill + decode nodes of [inference.deployment]
-num_infer_replicas = 1
 
 [weight_broadcast]
 type = "nccl"

@@ -152,7 +152,7 @@ def stated_gpus(deployment: dict, entrypoint: str) -> int:
     stated = adapter.validate_python({"type": "single_node", **deployment})
     if stated.type == "single_node":
         return stated.num_train_gpus + stated.num_infer_gpus
-    infer_nodes = (stated.num_infer_nodes or 0) * getattr(stated, "num_infer_replicas", 1)
+    infer_nodes = getattr(stated, "total_infer_nodes", stated.num_infer_nodes or 0)
     return (stated.num_train_nodes + infer_nodes) * stated.gpus_per_node
 
 
