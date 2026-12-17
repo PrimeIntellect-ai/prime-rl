@@ -62,7 +62,7 @@ class ToolPricingConfig(BaseConfig):
     unoverridden tools; setting a float switches all unoverridden tools to modeled timing."""
 
     max_actual_gap_seconds: float | None = Field(None, ge=0, allow_inf_nan=False)
-    """Optional upper bound on actual wall-clock tool gaps (seconds) to cap infra/sandbox spikes."""
+    """Optional upper bound on actual wall-clock inter-call gaps (seconds) to cap infra/sandbox spikes."""
 
     costs: dict[str, float] = Field(default_factory=dict)
     """Per-tool-kind cost overrides (multiplied by ``ToolEvent.count``). Overrides harness costs."""
