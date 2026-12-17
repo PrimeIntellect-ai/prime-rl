@@ -79,6 +79,7 @@ def apply_shared_vllm_patches():
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
+    monkey_patch_trtllm_bf16_swiglu_clamp()
     monkey_patch_dspark_dp_compile_cache()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
@@ -1326,3 +1327,31 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
 
         all_reduce._prime_rl_trtllm_guard = True
         cls.all_reduce = all_reduce
+
+
+def monkey_patch_trtllm_bf16_swiglu_clamp():
+    """INTERIM workaround for a vLLM bug; remove once vLLM's BF16 TRTLLM experts forward ``swiglu_limit`` for SiLU.
+
+    ``TrtLlmBf16ExpertsBase`` passes the SwiGLU clamp to FlashInfer only for ``SWIGLUSTEP``. The unquantized experts of
+    GLM-5.3 and DeepSeek-V4 are ``SILU`` with a ``swiglu_limit``, so on SM100, where vLLM picks this backend by
+    default, they silently run without the clamp. vLLM's other backends apply it.
+    """
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import TrtLlmBf16ExpertsBase
+
+    original_init = TrtLlmBf16ExpertsBase.__init__
+    if getattr(original_init, "_prime_rl_swiglu_clamp", False):
+        return
+
+    def __init__(self, moe_config, quant_config):
+        original_init(self, moe_config, quant_config)
+        if moe_config.activation == MoEActivation.SILU and moe_config.swiglu_limit is not None:
+            self.gemm1_activation_params["gemm1_clamp_limit"] = torch.full(
+                (self.local_num_experts,),
+                float(moe_config.swiglu_limit),
+                dtype=torch.float32,
+                device=moe_config.device,
+            )
+
+    __init__._prime_rl_swiglu_clamp = True
+    TrtLlmBf16ExpertsBase.__init__ = __init__
