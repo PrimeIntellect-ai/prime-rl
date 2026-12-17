@@ -43,11 +43,11 @@ struct Counts {
     not_kept: AtomicU64,
 }
 
-fn fingerprint(tokens: impl Iterator<Item = i64>, len: usize) -> u64 {
+fn fingerprint(tokens: impl Iterator<Item = u32>, len: usize) -> u64 {
     let mut h = FxHasher::default();
     h.write_usize(len);
     for token in tokens {
-        h.write_i64(token);
+        h.write_u32(token);
     }
     h.finish()
 }
@@ -124,7 +124,7 @@ impl Handles {
 
     /// Remove the session's handle and return its prefill `kv_transfer_params` if it is
     /// live, was captured under `request_key`, and `prompt` extends exactly the tokens it covers.
-    pub fn take(&self, session: &str, request_key: u64, prompt: &[i64]) -> Option<Value> {
+    pub fn take(&self, session: &str, request_key: u64, prompt: &[u32]) -> Option<Value> {
         self.take_at(session, request_key, prompt, Instant::now())
     }
 
@@ -132,7 +132,7 @@ impl Handles {
         &self,
         session: &str,
         request_key: u64,
-        prompt: &[i64],
+        prompt: &[u32],
         now: Instant,
     ) -> Option<Value> {
         let Some(handle) = self.entries.lock().remove(session) else {
@@ -191,8 +191,8 @@ impl Handles {
         request_key: u64,
         params: &Value,
         decode_url: &str,
-        prompt: &[i64],
-        completion: &[i64],
+        prompt: &[u32],
+        completion: &[u32],
     ) -> bool {
         let kept = self.put_at(
             session,
@@ -219,8 +219,8 @@ impl Handles {
         request_key: u64,
         params: &Value,
         decode_url: &str,
-        prompt: &[i64],
-        completion: &[i64],
+        prompt: &[u32],
+        completion: &[u32],
         now: Instant,
     ) -> bool {
         let Some(obj) = params.as_object() else {

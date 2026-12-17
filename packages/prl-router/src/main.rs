@@ -106,7 +106,7 @@ struct Engine {
 struct BidirectionalTurn {
     session: String,
     request_key: u64,
-    prompt: Vec<i64>,
+    prompt: Vec<u32>,
 }
 
 struct Router {
@@ -425,15 +425,11 @@ impl Router {
                     )
                 }
             };
-            let routed_experts_start = match pd::routed_experts_end(&prefill) {
-                Ok(start) => start,
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_GATEWAY,
-                        format!("prefill routed_experts: {e}"),
-                    )
-                }
+            let prefill_rows = match prefill.routed_experts() {
+                Ok(rows) => rows,
+                Err(e) => return text(StatusCode::BAD_GATEWAY, e),
             };
+            let routed_experts_start = prefill_rows.as_ref().map(|rows| rows.end());
             if routed_experts_start.is_some() && streaming {
                 return text(
                     StatusCode::BAD_REQUEST,
@@ -471,7 +467,7 @@ impl Router {
             let capture = turn.as_ref().filter(|_| !streaming);
             if streaming
                 || !response_parts.status.is_success()
-                || !(prefill.routed_experts().is_some() || capture.is_some())
+                || !(prefill_rows.is_some() || capture.is_some())
             {
                 return Response::from_parts(
                     response_parts,
@@ -488,7 +484,7 @@ impl Router {
                     None => continue,
                 },
             };
-            let mut decoded: serde_json::Value = match serde_json::from_slice(&body) {
+            let decoded: pd::DecodeResponse = match serde_json::from_slice(&body) {
                 Ok(value) => value,
                 Err(e) => {
                     return text(
@@ -497,12 +493,18 @@ impl Router {
                     )
                 }
             };
-            if let Err(e) = pd::merge_response(&prefill, &mut decoded) {
-                return text(
-                    StatusCode::BAD_GATEWAY,
-                    format!("merging prefill into decode: {e}"),
-                );
-            }
+            let merged = match &prefill_rows {
+                Some(rows) => match pd::merge_response(rows, &body, &decoded) {
+                    Ok(merged) => merged.into(),
+                    Err(e) => {
+                        return text(
+                            StatusCode::BAD_GATEWAY,
+                            format!("merging prefill into decode: {e}"),
+                        )
+                    }
+                },
+                None => body.clone(),
+            };
             if let (Some(turn), Some(handles)) = (capture, self.handles.as_ref()) {
                 self.keep_decode_handle(handles, turn, &decoded, &decode_lease.worker().base);
             }
@@ -511,10 +513,7 @@ impl Router {
             response_parts
                 .headers
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            return Response::from_parts(
-                response_parts,
-                RespBody::full(serde_json::to_vec(&decoded).unwrap()),
-            );
+            return Response::from_parts(response_parts, RespBody::full(merged));
         }
     }
 
@@ -558,7 +557,7 @@ impl Router {
                 .get(*key)
                 .is_some_and(|v| !matches!(v.get(), "null" | "[]" | "{}" | "\"\""))
         });
-        let prompt: Option<Vec<i64>> = fields
+        let prompt: Option<Vec<u32>> = fields
             .get("token_ids")
             .and_then(|v| serde_json::from_str(v.get()).ok());
         let (false, Some(prompt)) = (multimodal, prompt) else {
@@ -579,23 +578,26 @@ impl Router {
         &self,
         handles: &Handles,
         turn: &BidirectionalTurn,
-        decoded: &serde_json::Value,
+        decoded: &pd::DecodeResponse,
         decode_url: &str,
     ) {
-        let Some(params) = decoded.get("kv_transfer_params") else {
+        let Some(params) = decoded
+            .kv_transfer_params
+            .and_then(|v| serde_json::from_str(v.get()).ok())
+        else {
             return;
         };
-        let completion: Option<Vec<i64>> = match decoded.get("choices").and_then(|c| c.as_array()) {
-            Some(choices) if choices.len() == 1 => choices[0]
-                .get("token_ids")
-                .and_then(|ids| serde_json::from_value(ids.clone()).ok()),
+        let completion: Option<Vec<u32>> = match &decoded.choices[..] {
+            [only] => only
+                .token_ids
+                .and_then(|ids| serde_json::from_str(ids.get()).ok()),
             _ => None,
         };
         let Some(completion) = completion else { return };
         if !handles.put(
             &turn.session,
             turn.request_key,
-            params,
+            &params,
             decode_url,
             &turn.prompt,
             &completion,

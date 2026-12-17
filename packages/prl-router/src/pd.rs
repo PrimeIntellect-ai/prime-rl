@@ -4,6 +4,7 @@
 //! JSON. Prefill also returns the prompt's routed experts, which decode does not
 //! compute, and [`merge_response`] adds them to decode's response.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD;
@@ -69,6 +70,17 @@ fn raw(value: &Value) -> Box<RawValue> {
     RawValue::from_string(value.to_string()).unwrap()
 }
 
+/// The JSON object of `fields`, in a buffer of its size: a growing one would end up twice as large as a long prompt.
+fn to_json(fields: &BTreeMap<&str, &RawValue>) -> serde_json::Result<Vec<u8>> {
+    let size: usize = fields
+        .iter()
+        .map(|(key, value)| key.len() + value.get().len() + 8)
+        .sum();
+    let mut out = Vec::with_capacity(size + 2);
+    serde_json::to_writer(&mut out, fields)?;
+    Ok(out)
+}
+
 /// Cap `max_tokens` at 1 and `min_tokens` with it.
 fn cap_tokens(params: &mut Map<String, Value>, keys: &[&str]) {
     for key in keys {
@@ -128,7 +140,7 @@ pub fn prefill_body(
     for (key, value) in &owned {
         out.insert(key, value);
     }
-    serde_json::to_vec(&out)
+    to_json(&out)
 }
 
 /// The decode request: the client's request plus the `kv_transfer_params` that
@@ -154,7 +166,7 @@ pub fn decode_body(
         sampling_params = raw(&Value::Object(params));
         out.insert("sampling_params", &sampling_params);
     }
-    serde_json::to_vec(&out)
+    to_json(&out)
 }
 
 #[derive(serde::Deserialize)]
@@ -172,69 +184,86 @@ struct PrefillChoice<'a> {
 }
 
 impl PrefillResponse<'_> {
-    pub fn routed_experts(&self) -> Option<&RawValue> {
-        self.choices
-            .first()?
-            .routed_experts
-            .filter(|v| v.get() != "null")
+    pub fn routed_experts(&self) -> Result<Option<RoutedExperts<'_>>, String> {
+        let raw = self.choices.first().and_then(|c| c.routed_experts);
+        raw.filter(|v| v.get() != "null")
+            .map(|raw| RoutedExperts::parse(raw, "prefill"))
+            .transpose()
     }
+}
+
+/// What the router reads of decode's response. The rest reaches the client as decode wrote it.
+#[derive(serde::Deserialize)]
+pub struct DecodeResponse<'a> {
+    #[serde(borrow, default)]
+    pub kv_transfer_params: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    pub choices: Vec<DecodeChoice<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct DecodeChoice<'a> {
+    #[serde(borrow, default)]
+    pub token_ids: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    routed_experts: Option<&'a RawValue>,
 }
 
 /// Routed experts of a span of positions: `shape` is `[rows, layers, topk]`,
-/// `data` the rows as base64 bytes, `start` the position of the first row.
-struct RoutedExperts {
+/// `data` the rows in base64, `start` the position of the first row.
+#[derive(serde::Deserialize)]
+pub struct RoutedExperts<'a> {
+    #[serde(borrow)]
+    data: Cow<'a, str>,
+    shape: [usize; 3],
+    #[serde(borrow)]
+    dtype: Cow<'a, str>,
     start: usize,
-    rows: usize,
-    layers: usize,
-    topk: usize,
-    dtype: String,
-    data: Vec<u8>,
 }
 
-impl RoutedExperts {
-    fn parse(value: &Value, name: &str) -> Result<Self, String> {
-        let field = |key: &str| value.get(key).ok_or_else(|| format!("{name} has no {key}"));
-        let dims: Vec<usize> = serde_json::from_value(field("shape")?.clone())
-            .map_err(|e| format!("{name} shape: {e}"))?;
-        let [rows, layers, topk] = dims[..] else {
-            return Err(format!("{name} shape must have 3 dims, not {dims:?}"));
-        };
-        let dtype = field("dtype")?.as_str().unwrap_or_default().to_owned();
-        let itemsize = match dtype.as_str() {
+impl<'a> RoutedExperts<'a> {
+    fn parse(raw: &'a RawValue, role: &str) -> Result<Self, String> {
+        let rows: Self =
+            serde_json::from_str(raw.get()).map_err(|e| format!("{role} routed_experts: {e}"))?;
+        let itemsize = match &*rows.dtype {
             "uint8" => 1,
             "uint16" => 2,
-            _ => return Err(format!("{name} has unsupported dtype {dtype:?}")),
+            dtype => {
+                return Err(format!(
+                    "{role} routed_experts has unsupported dtype {dtype:?}"
+                ))
+            }
         };
-        let data = STANDARD
-            .decode(field("data")?.as_str().unwrap_or_default())
-            .map_err(|e| format!("{name} data: {e}"))?;
-        if data.len() != rows * layers * topk * itemsize {
+        let expected = rows
+            .shape
+            .iter()
+            .try_fold(itemsize, |bytes: usize, dim| bytes.checked_mul(*dim));
+        if !rows.data.len().is_multiple_of(4) || expected != Some(rows.bytes()) {
             return Err(format!(
-                "{name} has {} bytes for shape {dims:?}",
-                data.len()
+                "{role} routed_experts has {} bytes for shape {:?}",
+                rows.bytes(),
+                rows.shape
             ));
         }
-        let start = field("start")?
-            .as_u64()
-            .ok_or_else(|| format!("{name} start"))? as usize;
-        Ok(Self {
-            start,
-            rows,
-            layers,
-            topk,
-            dtype,
-            data,
-        })
+        Ok(rows)
     }
 
-    fn end(&self) -> usize {
-        self.start + self.rows
+    /// Length of the rows once decoded.
+    fn bytes(&self) -> usize {
+        let padding = self.data.bytes().rev().take_while(|b| *b == b'=').count();
+        (self.data.len() / 4 * 3).saturating_sub(padding)
     }
 
-    /// Prefill's rows followed by decode's rows from where prefill's end. Rows of a
-    /// decode engine that starts earlier overlap prefill's rows and are dropped.
-    fn join(self, decode: Self) -> Result<Value, String> {
-        if (self.layers, self.topk, &self.dtype) != (decode.layers, decode.topk, &decode.dtype) {
+    /// The position after the last row: where decode's routed experts should start.
+    pub fn end(&self) -> usize {
+        self.start + self.shape[0]
+    }
+
+    /// Write these rows followed by decode's rows from where these end. Rows of a decode engine
+    /// that starts earlier overlap these and are dropped.
+    fn write_joined(&self, decode: &Self, out: &mut Vec<u8>) -> Result<(), String> {
+        let [rows, layers, topk] = self.shape;
+        if (&self.shape[1..], &self.dtype) != (&decode.shape[1..], &decode.dtype) {
             return Err("prefill and decode routed_experts differ in layers, topk or dtype".into());
         }
         if decode.start > self.end() {
@@ -244,59 +273,60 @@ impl RoutedExperts {
                 self.end()
             ));
         }
-        let skip = (self.end() - decode.start).min(decode.rows);
-        let mut data = self.data;
-        data.extend_from_slice(&decode.data[skip * decode.data.len() / decode.rows.max(1)..]);
-        Ok(json!({
-            "data": STANDARD.encode(&data),
-            "shape": [self.rows + decode.rows - skip, self.layers, self.topk],
-            "dtype": self.dtype,
-            "start": self.start,
-        }))
+        let decode_rows = decode.shape[0];
+        let skip = (self.end() - decode.start).min(decode_rows);
+        // The client looks for `data` as the first key.
+        out.extend_from_slice(b"{\"data\":\"");
+        if skip == 0 && self.bytes().is_multiple_of(3) {
+            // Base64 encodes three bytes at a time, so the two strings join without decoding megabytes.
+            out.extend_from_slice(self.data.as_bytes());
+            out.extend_from_slice(decode.data.as_bytes());
+        } else {
+            let decoded = |rows: &Self| {
+                STANDARD
+                    .decode(rows.data.as_bytes())
+                    .map_err(|e| format!("routed_experts data: {e}"))
+            };
+            let (mut data, tail) = (decoded(self)?, decoded(decode)?);
+            data.extend_from_slice(&tail[skip * tail.len() / decode_rows.max(1)..]);
+            out.extend_from_slice(STANDARD.encode(&data).as_bytes());
+        }
+        let rest = format!(
+            "\",\"shape\":[{},{layers},{topk}],\"dtype\":\"{}\",\"start\":{}}}",
+            rows + decode_rows - skip,
+            self.dtype,
+            self.start
+        );
+        out.extend_from_slice(rest.as_bytes());
+        Ok(())
     }
 }
 
-/// Where decode's routed experts should start: the end of prefill's rows. Reads only their start and shape.
-pub fn routed_experts_end(prefill: &PrefillResponse) -> Result<Option<usize>, String> {
-    #[derive(serde::Deserialize)]
-    struct Span {
-        start: usize,
-        shape: Vec<usize>,
+/// Decode's response `body` with prefill's routed-experts rows put before each choice's own. `decode` is
+/// `body`, parsed.
+pub fn merge_response(
+    prefill: &RoutedExperts,
+    body: &[u8],
+    decode: &DecodeResponse,
+) -> Result<Vec<u8>, String> {
+    if decode.choices.is_empty() {
+        return Err("decode response has no choices".into());
     }
-    let Some(raw) = prefill.routed_experts() else {
-        return Ok(None);
-    };
-    let span: Span =
-        serde_json::from_str(raw.get()).map_err(|e| format!("prefill routed_experts: {e}"))?;
-    match span.shape.first() {
-        Some(rows) if span.shape.len() == 3 => Ok(Some(span.start + rows)),
-        _ => Err(format!(
-            "prefill routed_experts shape must have 3 dims, not {:?}",
-            span.shape
-        )),
-    }
-}
-
-/// Put prefill's routed-experts rows before each decode choice's own.
-pub fn merge_response(prefill: &PrefillResponse, decode: &mut Value) -> Result<(), String> {
-    let Some(raw) = prefill.routed_experts() else {
-        return Ok(());
-    };
-    let prefill_rows: Value = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
-    let choices = decode
-        .get_mut("choices")
-        .and_then(Value::as_array_mut)
-        .ok_or("decode response has no choices")?;
-    for choice in choices {
-        let rows = choice
-            .get("routed_experts")
-            .filter(|v| !v.is_null())
+    let mut out = Vec::with_capacity(body.len() + prefill.data.len() * decode.choices.len() + 256);
+    let mut copied = 0;
+    for choice in &decode.choices {
+        let raw = choice
+            .routed_experts
+            .filter(|v| v.get() != "null")
             .ok_or("decode choice has no routed_experts")?;
-        let rows = RoutedExperts::parse(rows, "decode routed_experts")?;
-        choice["routed_experts"] =
-            RoutedExperts::parse(&prefill_rows, "prefill routed_experts")?.join(rows)?;
+        // `raw` borrows from `body`, so its address gives its position.
+        let at = raw.get().as_ptr() as usize - body.as_ptr() as usize;
+        out.extend_from_slice(&body[copied..at]);
+        prefill.write_joined(&RoutedExperts::parse(raw, "decode")?, &mut out)?;
+        copied = at + raw.get().len();
     }
-    Ok(())
+    out.extend_from_slice(&body[copied..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -364,7 +394,7 @@ mod tests {
         let prefill_json =
             json!({"choices": [{"routed_experts": experts(0, &[[1, 2], [3, 4]])}]}).to_string();
         let prefill: PrefillResponse = serde_json::from_str(&prefill_json).unwrap();
-        let end = routed_experts_end(&prefill).unwrap();
+        let end = prefill.routed_experts().unwrap().map(|rows| rows.end());
         assert_eq!(end, Some(2));
         let decode = json(&decode_body(&fields, None, end).unwrap());
         assert_eq!(decode["sampling_params"]["routed_experts_prompt_start"], 2);
@@ -397,18 +427,45 @@ mod tests {
         })
         .to_string();
         let prefill: PrefillResponse = serde_json::from_str(&prefill_json).unwrap();
+        let rows = prefill.routed_experts().unwrap().unwrap();
+        let merge = |decode: Value| {
+            let body = decode.to_string();
+            let parsed: DecodeResponse = serde_json::from_str(&body).unwrap();
+            merge_response(&rows, body.as_bytes(), &parsed).map(|merged| json(&merged))
+        };
         // An older decode engine returns rows from 1 on: the overlapping row is dropped.
-        let mut decode =
-            json!({"choices": [{"routed_experts": experts(1, &[[9, 9], [5, 6], [7, 8]])}]});
-        merge_response(&prefill, &mut decode).unwrap();
+        let overlap = json!({"id": "r", "choices": [{"index": 0, "routed_experts": experts(1, &[[9, 9], [5, 6], [7, 8]]), "token_ids": [7]}]});
+        let joined = experts(0, &[[1, 2], [3, 4], [5, 6], [7, 8]]);
         assert_eq!(
-            decode["choices"][0]["routed_experts"],
-            experts(0, &[[1, 2], [3, 4], [5, 6], [7, 8]])
+            merge(overlap).unwrap(),
+            json!({"id": "r", "choices": [{"index": 0, "routed_experts": joined, "token_ids": [7]}]})
         );
         // A gap between prefill's and decode's rows cannot be filled.
-        let mut gap = json!({"choices": [{"routed_experts": experts(3, &[[7, 8]])}]});
-        assert!(merge_response(&prefill, &mut gap).is_err());
-        let mut missing = json!({"choices": [{}]});
-        assert!(merge_response(&prefill, &mut missing).is_err());
+        assert!(merge(json!({"choices": [{"routed_experts": experts(3, &[[7, 8]])}]})).is_err());
+        assert!(merge(json!({"choices": [{}]})).is_err());
+        let mut short = experts(2, &[[5, 6]]);
+        short["shape"] = json!([2, 1, 2]);
+        assert!(merge(json!({"choices": [{"routed_experts": short}]})).is_err());
+    }
+
+    #[test]
+    fn rows_join_for_every_base64_alignment() {
+        let row = |i: usize| [i as u8, 255 - i as u8];
+        for split in 0..7 {
+            let (head, tail): (Vec<_>, Vec<_>) =
+                ((0..split).map(row).collect(), (split..7).map(row).collect());
+            let prefill_json =
+                json!({"choices": [{"routed_experts": experts(0, &head)}]}).to_string();
+            let prefill: PrefillResponse = serde_json::from_str(&prefill_json).unwrap();
+            let body = json!({"choices": [{"routed_experts": experts(split, &tail)}]}).to_string();
+            let parsed: DecodeResponse = serde_json::from_str(&body).unwrap();
+            let rows = prefill.routed_experts().unwrap().unwrap();
+            let merged = merge_response(&rows, body.as_bytes(), &parsed).unwrap();
+            let all: Vec<_> = (0..7).map(row).collect();
+            assert_eq!(
+                json(&merged)["choices"][0]["routed_experts"],
+                experts(0, &all)
+            );
+        }
     }
 }
