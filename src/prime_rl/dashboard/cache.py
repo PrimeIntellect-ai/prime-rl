@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import closing, contextmanager
@@ -178,14 +179,26 @@ def decode_blob(db, data, decode=msgspec.msgpack.decode, **options):
         raise InvalidCache(db) from error
 
 
+def check_cache_path(path: Path) -> None:
+    """Cache files and SQLite journals may contain private run data."""
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
+        raise PermissionError("dashboard cache directory is not private")
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_nlink != 1:
+        raise PermissionError("expected an owned cache file without links")
+
+
 def _connect(path: Path, schema: str, timeout: float) -> sqlite3.Connection:
     try:
-        db = sqlite3.connect(path, timeout=timeout)
-    except sqlite3.OperationalError as error:
-        if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_CANTOPEN:
-            raise
+        check_cache_path(path)
+    except FileNotFoundError:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=timeout)
+        check_cache_path(path)
+    db = sqlite3.connect(path, timeout=timeout)
     try:
         db.execute("BEGIN")
         layout = frozenset(db.execute(_LAYOUT))

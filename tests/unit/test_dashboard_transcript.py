@@ -250,6 +250,22 @@ def test_framed_manifests_keep_fresh_annotations_and_external_client_compatibili
             assert pyzstd.decompress(b"".join(oversized.iter_raw())) == reference()
 
 
+def test_streamed_manifest_bounds_large_metadata_and_preserves_nul():
+    import pyzstd
+
+    body = "a" * (1 << 20) + "\0💬"
+    trace = {"nodes": [{}] * 128, "calls": [{"body": body}] * 4, "info": {"judge": body}}
+    raw = msgspec.json.encode({"task": body, "traces": [trace]})
+    owner = Projection(_ForwardOnly(raw), ("large-wrapper",))
+    expected = msgspec.json.encode(owner.record(view="encoded"))
+    parts = list(owner.record(view="stream").parts())
+    assert max(map(len, parts)) <= 512 << 10
+    assert b"".join(parts) == expected
+    packed = owner.record(view="zstd")
+    assert pyzstd.decompress(b"".join(packed.parts())) == expected
+    assert packed.decoded_size == len(expected)
+
+
 def test_streamed_manifest_recovers_from_partial_reads_and_releases_on_close(monkeypatch):
     import weakref
 

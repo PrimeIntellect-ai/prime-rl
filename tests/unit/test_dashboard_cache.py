@@ -436,6 +436,44 @@ def test_open_failure_does_not_poison_index():
     assert open_index() is open_index()
 
 
+@pytest.mark.parametrize("unsafe", ["public", "file_link", "directory_link", "hard_link"])
+def test_private_indexes_leave_shared_caches_and_links_alone(tmp_path, unsafe):
+    from prime_rl.dashboard import live
+
+    run = tmp_path / "metrics.jsonl"
+    run.write_bytes(b'{"step":1,"loss":0.5}\n')
+    parent = tmp_path / "cache"
+    original = tmp_path / "original"
+    original.touch()
+    if unsafe == "directory_link":
+        directory = tmp_path / "other"
+        directory.mkdir(mode=0o700)
+        parent.symlink_to(directory)
+    else:
+        parent.mkdir(mode=0o700)
+    path = cache.cache_path(run, parent)
+    checkpoint = path.with_suffix(".msgpack")
+    if unsafe == "public":
+        parent.chmod(0o755)
+    elif unsafe in {"file_link", "hard_link"}:
+        for name in (path, checkpoint):
+            if unsafe == "file_link":
+                name.symlink_to(original)
+            else:
+                name.hardlink_to(original)
+
+    index = metrics.MetricIndex(run, parent)
+    assert index.catalog("rl", None, None, 0)["complete"]
+    assert index.database != path and not index.database.parent.stat().st_mode & 0o077
+    live._write_positions(checkpoint, {"t": live._Position(live._stamp(run.stat()), 0, [], 0, 0, b"")})
+    live._write_positions(checkpoint, {})
+    assert original.read_bytes() == b""
+    if unsafe in {"file_link", "hard_link"}:
+        assert path.samefile(original) and checkpoint.samefile(original)
+    else:
+        assert not list(parent.iterdir())
+
+
 @pytest.mark.parametrize("damage", ["missing", "empty", "corrupt", "partial"])
 def test_concurrent_metric_readers_recover_cache_and_resume_appends(tmp_path, damage):
     path = tmp_path / "metrics.jsonl"

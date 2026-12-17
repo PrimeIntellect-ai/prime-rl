@@ -33,6 +33,7 @@ from prime_rl.dashboard.cache import (
     ROW_PROBE,
     borrowed_offset,
     cache_path,
+    check_cache_path,
     check_utf8,
     finish_line,
     prefix_hash,
@@ -123,6 +124,7 @@ _READ_ERRORS = (FileNotFoundError, KeyError, IndexError, TypeError, ValueError, 
 
 def _positions(path: Path) -> dict[str, _Position]:
     try:
+        check_cache_path(path)
         with path.open("rb") as f:
             expected = f.read(32)
             raw = f.read(_MAX_CHECKPOINT + 1)
@@ -136,12 +138,14 @@ def _positions(path: Path) -> dict[str, _Position]:
 def _write_positions(path: Path, positions: dict[str, _Position]) -> None:
     try:
         if not positions:
+            check_cache_path(path)
             path.unlink(missing_ok=True)
             return
         data = msgspec.msgpack.encode(positions)
         if len(data) > _MAX_CHECKPOINT:
             return
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        check_cache_path(path)
         with tempfile.TemporaryDirectory(dir=path.parent) as td:
             tmp = Path(td) / "index"
             tmp.write_bytes(hashlib.sha256(data).digest() + data)

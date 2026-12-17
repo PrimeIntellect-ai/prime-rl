@@ -443,17 +443,35 @@ class FramedRecord(dict):
         if pending:
             yield b"".join(pending)
 
-    def parts(self) -> Iterator[bytes]:
+    def _wrapper(self) -> Iterator[bytes | memoryview]:
         # An encoded JSON string always escapes NUL. Only our raw field
         # markers can split this wrapper, even with arbitrary user text.
-        pieces = msgspec.json.encode(self).split(b"\0")
-        self.decoded_size = self.source.payload_size + sum(map(len, pieces))
-        for prefix, (start, size) in zip(pieces[:-1], self.frames, strict=True):
-            # A Zstandard stream can concatenate independent frames. The
-            # large fields are already compressed, including their headers.
-            yield pyzstd.compress(prefix, 1) if self.packed else prefix
-            yield from self.source._frame_chunks(start, start + size, self.packed)
-        yield pyzstd.compress(pieces[-1], 1) if self.packed else pieces[-1]
+        data = msgspec.json.encode(self)
+        self.decoded_size = self.source.payload_size + len(data) - len(self.frames)
+        if len(data) < 128 << 10:
+            yield from data.split(b"\0")
+            return
+        # Large tasks and judge requests may dwarf the framed fields.
+        view = memoryview(data)
+        pos = 0
+        while (end := data.find(0, pos)) >= 0:
+            yield view[pos:end]
+            pos = end + 1
+        yield view[pos:]
+
+    def parts(self) -> Iterator[bytes]:
+        for prefix, frame in zip(self._wrapper(), (*self.frames, None), strict=True):
+            if self.packed:
+                yield pyzstd.compress(prefix, 1)
+            elif isinstance(prefix, bytes):
+                yield prefix
+            else:
+                for i in range(0, len(prefix), 128 << 10):
+                    yield bytes(prefix[i : i + (128 << 10)])
+            if frame:
+                # A Zstandard stream can concatenate independent frames.
+                start, size = frame
+                yield from self.source._frame_chunks(start, start + size, self.packed)
 
 
 def record_tag(key) -> str:
