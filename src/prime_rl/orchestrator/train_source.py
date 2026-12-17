@@ -75,15 +75,18 @@ class TrainSource(Reconfigurable):
         # A reopened group was already counted by its sampler, and its env is fixed.
         if self.reopened:
             env_name, task, group_size = self.reopened.popleft()
-        elif self.prefix_replay is not None and (selected_fork := self.prefix_replay.pop_next(group_id)) is not None:
-            env_name = selected_fork.env_name
-            task = selected_fork.task
-            group_size = selected_fork.group_size
-            fork_point = selected_fork.fork_point.model_dump(mode="json", exclude_none=True)
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
-            task = next(self.curricula[env_name].sampler)
-            group_size = self.envs_by_name[env_name].config.group_size
+            if (
+                self.prefix_replay is not None
+                and (selected_fork := self.prefix_replay.sample_for_env(env_name, group_id, step=step)) is not None
+            ):
+                task = selected_fork.task
+                group_size = selected_fork.group_size
+                fork_point = selected_fork.fork_point.model_dump(mode="json", exclude_none=True)
+            else:
+                task = next(self.curricula[env_name].sampler)
+                group_size = self.envs_by_name[env_name].config.group_size
         self.open_groups[group_id] = (env_name, task.key, group_size)
         self._group_meta[group_id] = (env_name, task, group_size, selected_fork is not None)
         return TaskRequest(
@@ -161,8 +164,13 @@ class TrainSource(Reconfigurable):
             "rng": self.rng.getstate(),
             "envs": {name: curriculum.state_dict() for name, curriculum in self.curricula.items()},
             # Groups still waiting to re-run come last: no new task is drawn before they all re-run.
+            # Forked open groups did not consume a sampler draw and are not reopened as fresh tasks.
             "open_groups": [
-                *self.open_groups.values(),
+                *(
+                    entry
+                    for gid, entry in self.open_groups.items()
+                    if not (gid in self._group_meta and self._group_meta[gid][3])
+                ),
                 *((env_name, task.key, group_size) for env_name, task, group_size in self.reopened),
             ],
         }

@@ -85,16 +85,19 @@ class SpeculativeDecodingConfig(BaseConfig):
 
 class PrefixReplayConfig(BaseConfig):
     ratio: Annotated[float, Live()] = Field(0.0, ge=0.0, le=1.0)
-    """Target fraction of each step's task groups to fork from previous-step rollouts that emitted
-    a fork point (``0.0`` disables prefix replay). Under async pipelining (``max_async_level > 0``),
-    tasks drawn ahead before step ``t`` ships cannot use step-``t`` forks, so effective
-    ``prefix_replay/dispatched`` can be lower than ``prefix_replay/selected``."""
+    """Per-draw probability of forking a task group from a previous-step rollout that emitted a
+    fork point, applied per environment after env-ratio selection (``0.0`` disables prefix
+    replay)."""
 
     fork_tag: str | None = None
     """Optional fork-point tag filter (e.g. ``"post_compaction"`` or ``"end_of_rollout"``).
     When ``None``, any emitted fork point is eligible. Environments should take sandbox snapshots
     only at tagged fork points to keep snapshot overhead proportional to
     ``prefix_replay/snapshots_emitted``."""
+
+    max_age_steps: Annotated[int, Live()] = Field(1, ge=1)
+    """Maximum step age of a staged fork-point candidate before it expires (``1`` keeps a strict
+    ``t -> t + 1`` window; increase when running with higher ``max_async_level``)."""
 
 
 class OrchestratorMonitorsSection(BaseConfig):

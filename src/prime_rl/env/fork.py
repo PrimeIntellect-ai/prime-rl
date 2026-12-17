@@ -36,20 +36,46 @@ _fork_point_acknowledged: ContextVar[list[bool] | None] = ContextVar("prime_rl_f
 
 
 class ForkPoint(BaseModel):
-    """A point in a rollout from which the next RL step may fork a group of rollouts."""
+    """A point in a rollout from which a later RL step may fork a group of rollouts."""
 
     messages: list[dict[str, Any]] | None = None
     """Conversation prefix messages (e.g. post-compaction history or end-of-rollout + reflection prompt)."""
     snapshot: dict[str, Any] | None = None
-    """Optional verifiers runtime snapshot dict so prime-rl can discard it via ``Env.discard``."""
+    """Optional verifiers runtime snapshot dict so prime-rl can discard it via ``SnapshotLedger``."""
     restore_path: str | None = None
-    """Optional path to a ``.restore`` file containing a ``verifiers.v1.restore`` trace + snapshot."""
+    """Optional path to a ``.restore`` file containing a ``verifiers.v1.restore`` point."""
+    restore: dict[str, Any] | None = None
+    """Optional inline ``verifiers.v1.restore`` point (single-trace or ``EpisodeRestorePoint``)."""
     tag: str = ""
     """Optional semantic label (e.g. ``"post_compaction"``, ``"end_of_rollout"``)."""
     prefix_nodes: int | None = None
     """Optional number of leading trace nodes belonging to the prefix (masked out of loss)."""
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Optional env-specific payload forwarded to the forked rollout."""
+
+    def all_snapshots(self) -> list[dict[str, Any]]:
+        """Every verifiers runtime snapshot dict referenced by this fork point (deduplicated by id)."""
+        found: dict[str, dict[str, Any]] = {}
+
+        def _add(snap: Any) -> None:
+            if isinstance(snap, dict) and isinstance(snap.get("id"), str):
+                found.setdefault(snap["id"], snap)
+
+        _add(self.snapshot)
+        if isinstance(self.restore, dict):
+            for snap in self.restore.get("snapshots") or ():
+                _add(snap)
+            for ckpt in self.restore.get("checkpoints") or ():
+                if isinstance(ckpt, dict):
+                    _add(ckpt.get("snapshot"))
+                    snaps = ckpt.get("snapshots")
+                    if isinstance(snaps, dict):
+                        for snap in snaps.values():
+                            _add(snap)
+                    elif isinstance(snaps, list):
+                        for snap in snaps:
+                            _add(snap)
+        return list(found.values())
 
 
 def emit_fork_point(target: vf.Trace | dict[str, Any], fork_point: ForkPoint | dict[str, Any]) -> ForkPoint:
@@ -111,7 +137,8 @@ def mask_prefix_nodes(episode: vf.Episode, prefix_nodes: int, *, trace_id: str |
     """Zero out the loss mask on the first ``prefix_nodes`` nodes of the forked root trace.
 
     Pre-fork tokens are conditioned on, never trained on (``loss_mask = 0``), while
-    any post-fork subagent traces remain untouched.
+    any post-fork subagent traces remain untouched. Clears ``weight_versions`` on masked
+    prefix nodes so pre-fork tokens do not count toward policy staleness.
     """
     if prefix_nodes <= 0 or not episode.traces:
         return
@@ -123,3 +150,5 @@ def mask_prefix_nodes(episode: vf.Episode, prefix_nodes: int, *, trace_id: str |
             if len(node.mask):
                 node.mask = np.zeros(len(node.mask), dtype=bool)
             node.sampled = False
+            if getattr(node, "weight_versions", None):
+                node.weight_versions = []
