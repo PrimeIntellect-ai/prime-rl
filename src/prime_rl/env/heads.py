@@ -66,7 +66,7 @@ class TraceHead(BaseModel):
     usage: Usage | None = None
     reward: float = 0.0
     passed: bool | None = None
-    """Whether the trace solved its task (`vf.Task.passes`); `None` when the episode failed before
+    """Whether the trace solved its task (`vf.Task.passed`); `None` when the episode failed before
     the env judged it."""
     num_turns: int = 0
     num_branches: int = 0
