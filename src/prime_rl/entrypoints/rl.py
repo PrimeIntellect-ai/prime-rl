@@ -133,7 +133,7 @@ def rl_slurm(config: RLConfig):
             log_dir=log_dir, trainer=True, orchestrator=True, inference=True, env_names=env_names
         )
     else:
-        has_infer = config.deployment.infer_nodes_per_replica > 0
+        has_infer = config.deployment.total_infer_nodes > 0
         log_message = format_log_message(
             log_dir=log_dir,
             trainer=True,
