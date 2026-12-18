@@ -61,7 +61,6 @@ def register() -> None:
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from .configs import Inkling2LoopMMConfig, Inkling2MMConfig, Inkling2ModelConfig
-    from .model import Inkling2ForCausalLM
 
     for model_type, config_cls in (
         ("inkling2", Inkling2MMConfig),
@@ -73,5 +72,6 @@ def register() -> None:
         # differently (no expert softcaps, no local layers), so point vLLM at the ones this model reads.
         _CONFIG_REGISTRY[model_type] = config_cls
     # One class serves both: it builds the looped model from the config's loop_config.
-    ModelRegistry.register_model(ARCHITECTURE, Inkling2ForCausalLM)
-    ModelRegistry.register_model(LOOP_ARCHITECTURE, Inkling2ForCausalLM)
+    model_cls_path = "prime_rl.inference.vllm.models.inkling2.model:Inkling2ForCausalLM"
+    ModelRegistry.register_model(ARCHITECTURE, model_cls_path)
+    ModelRegistry.register_model(LOOP_ARCHITECTURE, model_cls_path)
