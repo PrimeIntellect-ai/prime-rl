@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -640,6 +640,16 @@ class TrainEpisodes(EpisodeCollection):
             for env_name, episodes in grouped.items()
         }
 
+    def by_regime(self, group_regimes: Mapping[str, str]) -> dict[str, TrainEpisodes]:
+        grouped: dict[str, list[EpisodeHead]] = {}
+        for episode in self.selected_episodes:
+            if (regime := group_regimes.get(episode_group_id(episode))) is not None:
+                grouped.setdefault(regime, []).append(episode)
+        return {
+            regime: TrainEpisodes(episodes, self.sampled_trace_ids, self.admitted, self.cancelled, self._predicate)
+            for regime, episodes in grouped.items()
+        }
+
     @property
     def metrics(self) -> TrainMetrics:
         return TrainMetrics(self.selected_episodes, self.records, self.cancelled)
@@ -666,6 +676,7 @@ class RolloutWindow:
         cancellation: GroupCancellation | None,
         *,
         env_name: str,
+        regime: str | None = None,
         queued_trace_ids: set[str],
     ) -> None:
         cancelled = cancellation.count if cancellation is not None else 0
@@ -685,7 +696,10 @@ class RolloutWindow:
             and (not episode.ok or any(trace.has_error for trace in episode.traces))
             for episode in discarded
         )
-        for prefix in ("train/agg", f"train/{env_name}"):
+        prefixes = ["train/agg", f"train/{env_name}"]
+        if regime is not None:
+            prefixes.append(f"train/regime/{regime}")
+        for prefix in prefixes:
             self.metrics.extend(episodes.metrics.snapshot(prefix=prefix, subset="all"))
             self.metrics.rate(
                 f"{prefix}/all/dispatch_failure", {"mean": float(len(failures))}, len(episodes) + len(failures)
@@ -693,6 +707,8 @@ class RolloutWindow:
             for failure in failures:
                 self.metrics.count(f"{prefix}/all/dispatch_failure/{failure.error.type}", 1.0)
         self.metrics.rate("rollout/env_share", {env_name: float(episodes.num_traces)}, episodes.num_traces)
+        if regime is not None:
+            self.metrics.rate("rollout/regime_share", {regime: float(episodes.num_traces)}, episodes.num_traces)
         self.metrics.count("rollout/traces/queued", float(len(queued_trace_ids)))
         self.metrics.count("rollout/traces/discarded", float(episodes.num_traces - len(queued_trace_ids)))
 
