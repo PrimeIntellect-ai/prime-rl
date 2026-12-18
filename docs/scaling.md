@@ -157,7 +157,7 @@ cp = 2                       # CP degree
 
 AC and AC offloading are enabled by default (full mode). All AC modes retain stateful MoE routing updates that cannot safely replay; full AC recomputes MoE dispatch communication and attention forward passes.
 
-At long context (128k–256k tokens), full AC runs the quadratic attention forward pass twice while default selective AC retains Q/K/V and MLP GEMMs and can OOM. `mode = "attn"` retains only attention kernel outputs (such as `(out, lse)` from FlashAttention or sparse MLA) while recomputing Q/K/V projections, MLP/MoE GEMMs, and collectives:
+At long context (128k–256k tokens), full AC runs the quadratic attention forward pass twice while default selective AC retains Q/K/V and MLP GEMMs and can OOM. With `trainer.model.compile` enabled (the default), `mode = "attn"` retains only attention kernel outputs (such as `(out, lse)` from FlashAttention or sparse MLA) while rematerializing Q/K/V projections, MLP/MoE GEMMs, and collectives. When `trainer.model.compile` is disabled (eager mode), `mode = "attn"` still skips the second attention forward pass and recomputes MLP/MoE GEMMs and collectives, but the attention op's autograd context retains its saved Q/K/V inputs:
 
 ```toml
 [trainer.model.ac]

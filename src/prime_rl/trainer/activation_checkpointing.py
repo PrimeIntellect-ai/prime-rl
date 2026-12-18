@@ -262,6 +262,8 @@ def get_activation_checkpoint_wrapper(
         policy = _mandatory_checkpoint_policy
     else:
         if config.mode == "attn":
+            # Under torch.compile, AOTAutograd rematerializes Q/K/V and keeps only attention outputs (e.g. (out, lse));
+            # in eager mode, skipping recompute of the attention op still retains its save_for_backward inputs (Q/K/V).
             targets, module_targets = ATTENTION_SELECTIVE_TARGETS, ()
         else:
             targets, module_targets = _split_targets(

@@ -23,7 +23,7 @@ class ActivationCheckpointConfig(BaseConfig):
     """Activation checkpointing: recompute activations in the backward pass instead of keeping them in memory."""
 
     mode: Literal["full", "selective", "attn"] = "full"
-    """All modes checkpoint whole transformer blocks. ``full`` recomputes the entire block (retaining only correctness-required ops). ``attn`` retains only attention kernel outputs (e.g. ``(out, lse)`` from FlashAttention / sparse MLA) while recomputing Q/K/V projections, MLP/MoE GEMMs, and collectives — skipping the second quadratic attention forward pass at a fraction of ``selective``'s memory. ``selective`` retains ``DEFAULT_SELECTIVE_TARGETS`` (attention, GEMMs, grouped GEMMs, and collectives) or custom ``targets``."""
+    """All modes checkpoint whole transformer blocks. ``full`` recomputes the entire block (retaining only correctness-required ops). ``attn`` retains only attention kernel outputs (e.g. ``(out, lse)`` from FlashAttention / sparse MLA) while recomputing Q/K/V projections, MLP/MoE GEMMs, and collectives under ``model.compile`` — skipping the second quadratic attention forward pass at a fraction of ``selective``'s memory. In eager mode (``model.compile = None``), ``attn`` still skips the second attention forward pass and recomputes MLP/MoE GEMMs and collectives, but the attention op's autograd context still retains its saved Q/K/V inputs. ``selective`` retains ``DEFAULT_SELECTIVE_TARGETS`` (attention, GEMMs, grouped GEMMs, and collectives) or custom ``targets``."""
 
     freq: int = Field(1, ge=1)
     """Apply activation checkpointing to every N layers."""
