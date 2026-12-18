@@ -63,8 +63,9 @@ class TrainSource(Reconfigurable):
         self.env_names = [env.name for env in self.envs]
         self.envs_by_name = {env.name: env for env in self.envs}
         self.weights = [float(env.config.ratio) for env in self.envs]
-        self.regime_weights: dict[str, list[float]] = {
-            env.name: [float(r.weight) for r in getattr(env.config, "regime", ())] for env in self.envs
+        self.regime_weights: dict[str, dict[str, float]] = {
+            env.name: {name: float(r.weight) for name, r in getattr(env.config, "regimes", {}).items()}
+            for env in self.envs
         }
         self._admitted: dict[str, int] = defaultdict(int)
         self._rejected: dict[str, int] = defaultdict(int)
@@ -78,7 +79,8 @@ class TrainSource(Reconfigurable):
         sources = {source.resolved_name: source for source in update.config.train.source}
         self.weights = [float(sources[name].ratio) for name in self.env_names]
         self.regime_weights = {
-            name: [float(r.weight) for r in getattr(sources[name], "regime", ())] for name in self.env_names
+            name: {r_name: float(r.weight) for r_name, r in getattr(sources[name], "regimes", {}).items()}
+            for name in self.env_names
         }
 
     def next_task(self, *, step: int) -> TaskRequest:
@@ -91,10 +93,12 @@ class TrainSource(Reconfigurable):
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
             env_config = self.envs_by_name[env_name].config
-            regimes = getattr(env_config, "regime", ())
+            regimes = getattr(env_config, "regimes", {})
             if regimes:
-                chosen = self.rng.choices(regimes, weights=self.regime_weights[env_name], k=1)[0]
-                regime = chosen.name
+                names = list(regimes)
+                weights = [self.regime_weights[env_name][name] for name in names]
+                regime = self.rng.choices(names, weights=weights, k=1)[0]
+                chosen = regimes[regime]
                 group_size = chosen.group_size if chosen.group_size is not None else env_config.group_size
             else:
                 regime = None
@@ -220,7 +224,7 @@ class TrainSource(Reconfigurable):
                 env_config = self.envs_by_name[env_name].config
                 group_size = group[2] if len(group) >= 3 else env_config.group_size
                 regime = group[3] if len(group) >= 4 else None
-                if regime is not None and not any(r.name == regime for r in getattr(env_config, "regime", ())):
+                if regime is not None and regime not in getattr(env_config, "regimes", {}):
                     regime = None
                 self.reopened.append(
                     (env_name, task, group_size, regime) if regime is not None else (env_name, task, group_size)

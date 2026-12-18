@@ -30,12 +30,7 @@ from renderers import RendererConfig
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
 from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
-from prime_rl.configs.components.orchestrator.sources import (
-    EnvConfig,
-    EvalSourceConfig,
-    TrainRegimeConfig,
-    TrainSourceConfig,
-)
+from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
@@ -279,7 +274,6 @@ class TrainEnv(Env):
         self.regime_sampling_by_step: dict[int, dict[str, vf.SamplingConfig]] = {
             0: self.build_regime_sampling(config, self.sampling)
         }
-        self._regimes_by_name: dict[str, TrainRegimeConfig] = {r.name: r for r in config.regime}
         # Truncated policy sampling must ship the sampling masks the trainer replays.
         self.requires_sampling_masks = config.sampling.truncates_distribution() and self.uses_live_policy
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
@@ -297,12 +291,13 @@ class TrainEnv(Env):
     @staticmethod
     def build_regime_sampling(config: TrainSourceConfig, base: vf.SamplingConfig) -> dict[str, vf.SamplingConfig]:
         resolved: dict[str, vf.SamplingConfig] = {}
-        for regime in config.regime:
-            if regime.sampling is None:
-                resolved[regime.name] = base
+        for name, regime in config.regimes.items():
+            overrides = regime.sampling_overrides()
+            if not overrides:
+                resolved[name] = base
             else:
-                merged = vf.merge_defaults(base, regime.sampling.model_dump(exclude_unset=True))
-                resolved[regime.name] = vf.SamplingConfig.model_validate(merged)
+                merged = vf.merge_defaults(base, overrides)
+                resolved[name] = vf.SamplingConfig.model_validate(merged)
         return resolved
 
     def sampling_at(self, step: int, regime: str | None = None) -> vf.SamplingConfig:
@@ -317,7 +312,7 @@ class TrainEnv(Env):
         When ``has_override`` is False, the env's default algorithm length penalty applies."""
         if regime is None:
             return False, None
-        cfg = self._regimes_by_name.get(regime)
+        cfg = self.config.regimes.get(regime)
         if cfg is None:
             return False, None
         if cfg.disable_length_penalty:
@@ -331,16 +326,15 @@ class TrainEnv(Env):
         ``step`` on; earlier groups keep sampling, and train, with the old settings. Its
         algorithm's length penalty applies to every group scored from now on, including
         groups that started before the update."""
-        regime_sampling_changed = [(r.name, r.sampling) for r in config.regime] != [
-            (r.name, r.sampling) for r in self.config.regime
-        ]
+        regime_sampling_changed = {name: r.sampling_overrides() for name, r in config.regimes.items()} != {
+            name: r.sampling_overrides() for name, r in self.config.regimes.items()
+        }
         if config.sampling != self.config.sampling or regime_sampling_changed:
             self.sampling = self.build_sampling(config)
             self.sampling_by_step[step] = self.sampling
             self.regime_sampling_by_step[step] = self.build_regime_sampling(config, self.sampling)
         if config.algo != self.config.algo:
             self.algorithm.reconfigure(config.algo)
-        self._regimes_by_name = {r.name: r for r in config.regime}
         self.config = config
 
     async def setup(self) -> None:

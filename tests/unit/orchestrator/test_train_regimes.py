@@ -10,7 +10,8 @@ from verifiers.v1.types import Usage
 
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
-from prime_rl.control.types import ConfigUpdate
+from prime_rl.control.controller import validate_update
+from prime_rl.control.types import ConfigUpdate, InvalidConfigError
 from prime_rl.orchestrator.credit import trace_advantage
 from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.envs import TrainEnv, TrainEnvs
@@ -18,7 +19,6 @@ from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import Policy, Progress
-from prime_rl.utils.diff import diff_config
 from tests.unit.orchestrator.test_train_sink import received, trace
 
 
@@ -28,7 +28,7 @@ def _orch_config(sources, *, regimes=None, algo=None, batch_size=8, group_size=2
         "source": sources,
     }
     if regimes is not None:
-        train["regime"] = regimes
+        train["regimes"] = regimes
     if algo is not None:
         train["algo"] = algo
     if sampling is not None:
@@ -60,21 +60,16 @@ def _make_train_envs(config: OrchestratorConfig, tasks_by_env: dict[str, list[vf
     return envs
 
 
-# ── Config inheritance & validation ─────────────────────────────────────────
+# ── Config inheritance, per-source overrides & validation ───────────────────
 
 
-def test_regimes_inherit_from_train_group_and_filter_per_source():
+def test_regimes_inherit_key_by_key_with_per_source_overrides_and_opt_out():
     cfg = _orch_config(
-        regimes=[
-            {"name": "low", "weight": 0.3, "sampling": {"reasoning_effort": "low"}, "length_penalty": {"weight": 8e-6}},
-            {
-                "name": "med",
-                "weight": 0.4,
-                "sampling": {"reasoning_effort": "medium"},
-                "length_penalty": {"weight": 3e-6},
-            },
-            {"name": "high", "weight": 0.3, "sampling": {"reasoning_effort": "high"}, "disable_length_penalty": True},
-        ],
+        regimes={
+            "low": {"weight": 0.3, "reasoning_effort": "low", "length_penalty": {"weight": 8e-6}},
+            "med": {"weight": 0.4, "reasoning_effort": "medium", "length_penalty": {"weight": 3e-6}},
+            "high": {"weight": 0.3, "reasoning_effort": "high", "disable_length_penalty": True},
+        },
         algo={
             "type": "grpo",
             "length_penalty": {
@@ -85,61 +80,92 @@ def test_regimes_inherit_from_train_group_and_filter_per_source():
             },
         },
         sources=[
-            {"name": "swe", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}},
-            {"name": "math", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}, "regimes": ["low", "high"]},
-            {"name": "anchor", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}, "regimes": []},
+            {
+                "name": "swe",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                # Surgical override of one field on one regime + flipping high back to penalized.
+                "regimes": {
+                    "low": {"length_penalty": {"weight": 2e-6}},
+                    "high": {"length_penalty": {"weight": 1e-6}},
+                },
+            },
+            {
+                "name": "math",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "regimes": {"med": {"weight": 0.0}},
+            },
+            {
+                "name": "anchor",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "regimes": {},
+            },
         ],
     )
     swe, math, anchor = cfg.train.source
-    assert [r.name for r in swe.regime] == ["low", "med", "high"]
-    assert [r.name for r in math.regime] == ["low", "high"]
-    assert anchor.regime == []
+    assert list(swe.regimes) == ["low", "med", "high"]
+    assert list(math.regimes) == ["low", "med", "high"]
+    assert anchor.regimes == {}
 
-    # Partial length_penalty dicts inherited type and input-token weight from group algo.length_penalty.
-    assert isinstance(swe.regime[0].length_penalty, CostLengthPenaltyConfig)
-    assert swe.regime[0].length_penalty.weight == pytest.approx(8e-6)
-    assert swe.regime[0].length_penalty.num_input_tokens_weight == pytest.approx(0.25)
-    assert swe.regime[2].disable_length_penalty is True
-    assert swe.regime[2].length_penalty is None
+    # SWE inherited low's weight & reasoning_effort + group input-token weight, overriding only weight=2e-6.
+    assert swe.regimes["low"].weight == pytest.approx(0.3)
+    assert swe.regimes["low"].reasoning_effort == "low"
+    assert isinstance(swe.regimes["low"].length_penalty, CostLengthPenaltyConfig)
+    assert swe.regimes["low"].length_penalty.weight == pytest.approx(2e-6)
+    assert swe.regimes["low"].length_penalty.num_input_tokens_weight == pytest.approx(0.25)
+    # SWE flipped high from disable_length_penalty to penalized cleanly.
+    assert swe.regimes["high"].disable_length_penalty is False
+    assert swe.regimes["high"].length_penalty.weight == pytest.approx(1e-6)
+    assert swe.regimes["high"].length_penalty.num_input_tokens_weight == pytest.approx(0.25)
 
-    # Full JSON round-trip stays idempotent and keeps sampling overrides sparse.
+    # Math disabled med via weight=0 while keeping group defaults for low and high.
+    assert math.regimes["med"].weight == 0.0
+    assert math.regimes["low"].length_penalty.weight == pytest.approx(8e-6)
+    assert math.regimes["high"].disable_length_penalty is True
+    assert math.regimes["high"].length_penalty is None
+
+    # Full JSON round-trip is idempotent.
     reloaded = OrchestratorConfig.model_validate(cfg.model_dump(mode="json"))
     assert reloaded.model_dump(mode="json") == cfg.model_dump(mode="json")
-    assert reloaded.train.source[0].regime[0].sampling.model_dump(exclude_unset=True) == {"reasoning_effort": "low"}
 
 
 def test_regime_validation_errors():
-    # Duplicate regime names.
-    with pytest.raises(ValueError, match="(?i)duplicate.*regime names"):
+    # Empty regime name.
+    with pytest.raises(ValueError, match="empty"):
         _orch_config(
-            regimes=[{"name": "low"}, {"name": "low"}],
+            regimes={"": {"weight": 1.0}},
             sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
         )
 
-    # Unknown regime name in source filter.
-    with pytest.raises(ValueError, match="unknown regimes"):
+    # All regime weights set to zero.
+    with pytest.raises(ValueError, match="weight > 0"):
         _orch_config(
-            regimes=[{"name": "low"}],
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}, "regimes": ["low", "typo"]}],
+            regimes={"low": {"weight": 0.0}, "high": {"weight": 0.0}},
+            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        )
+
+    # Conflicting reasoning_effort shorthand vs sampling.reasoning_effort.
+    with pytest.raises(ValueError, match="Conflicting reasoning_effort"):
+        _orch_config(
+            regimes={"bad": {"reasoning_effort": "low", "sampling": {"reasoning_effort": "high"}}},
+            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
         )
 
     # Conflicting length_penalty + disable_length_penalty.
     with pytest.raises(ValueError, match="cannot set both"):
         _orch_config(
-            regimes=[
-                {
-                    "name": "bad",
+            regimes={
+                "bad": {
                     "length_penalty": {"type": "cost", "weight": 1e-6},
                     "disable_length_penalty": True,
                 }
-            ],
+            },
             sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
         )
 
     # Policy sources reject distribution-altering sampling params on regimes.
     with pytest.raises(ValueError, match="regime sampling only supports"):
         _orch_config(
-            regimes=[{"name": "hot", "sampling": {"temperature": 1.5}}],
+            regimes={"hot": {"sampling": {"temperature": 1.5}}},
             sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
         )
 
@@ -150,7 +176,7 @@ def test_regime_validation_errors():
                 {
                     "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
                     "algo": {"type": "max_rl"},
-                    "regime": [{"name": "low", "length_penalty": {"type": "cost", "weight": 1e-6}}],
+                    "regimes": {"low": {"length_penalty": {"type": "cost", "weight": 1e-6}}},
                 }
             ],
         )
@@ -160,7 +186,7 @@ def test_regime_validation_errors():
         _orch_config(
             batch_size=8,
             group_size=2,
-            regimes=[{"name": "wide", "group_size": 3}],
+            regimes={"wide": {"group_size": 3}},
             sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
         )
 
@@ -171,40 +197,44 @@ def test_regime_validation_errors():
 
 def test_regime_live_config_diff():
     old = _orch_config(
-        regimes=[
-            {
-                "name": "low",
-                "weight": 0.3,
-                "sampling": {"reasoning_effort": "low"},
-                "length_penalty": {"type": "cost", "weight": 8e-6},
-            },
-            {"name": "high", "weight": 0.7, "sampling": {"reasoning_effort": "high"}},
-        ],
+        regimes={
+            "low": {"weight": 0.3, "reasoning_effort": "low", "length_penalty": {"type": "cost", "weight": 8e-6}},
+            "high": {"weight": 0.7, "reasoning_effort": "high"},
+        },
         sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
     )
     dumped = old.model_dump(mode="json")
-    dumped["train"]["source"][0]["regime"][0]["weight"] = 0.6
-    dumped["train"]["source"][0]["regime"][0]["length_penalty"]["weight"] = 5e-6
-    dumped["train"]["source"][0]["regime"][0]["sampling"] = {"reasoning_effort": "medium", "max_tokens": 4096}
-    dumped["train"]["source"][0]["regime"][1]["disable_length_penalty"] = True
-    dumped["train"]["source"][0]["regime"][1]["group_size"] = 4
-    updated = OrchestratorConfig.model_validate(dumped)
+    dumped["train"]["source"][0]["regimes"]["low"]["weight"] = 0.0  # live pause
+    dumped["train"]["source"][0]["regimes"]["low"]["length_penalty"]["weight"] = 5e-6
+    dumped["train"]["source"][0]["regimes"]["low"]["reasoning_effort"] = "medium"
+    dumped["train"]["source"][0]["regimes"]["low"]["sampling"] = {"max_tokens": 4096}
+    dumped["train"]["source"][0]["regimes"]["high"]["disable_length_penalty"] = True
+    dumped["train"]["source"][0]["regimes"]["high"]["group_size"] = 4
 
-    diff = diff_config(old, updated)
-    assert diff.frozen == []
-    changed_paths = {c.path for c in diff.changes}
-    assert "train.source[0].regime[0].weight" in changed_paths
-    assert "train.source[0].regime[0].length_penalty.weight" in changed_paths
-    assert "train.source[0].regime[0].sampling.reasoning_effort" in changed_paths
-    assert "train.source[0].regime[0].sampling.max_tokens" in changed_paths
-    assert "train.source[0].regime[1].disable_length_penalty" in changed_paths
-    assert "train.source[0].regime[1].group_size" in changed_paths
+    # validate_update checks frozen_raw_changes on the raw dict before model_validate mutates it.
+    updated, changes = validate_update(old, dumped)
+    changed_paths = {c.path for c in changes}
+    assert "train.source[0].regimes.low.weight" in changed_paths
+    assert "train.source[0].regimes.low.length_penalty.weight" in changed_paths
+    assert "train.source[0].regimes.low.reasoning_effort" in changed_paths
+    assert "train.source[0].regimes.low.sampling" in changed_paths
+    assert "train.source[0].regimes.high.disable_length_penalty" in changed_paths
+    assert "train.source[0].regimes.high.group_size" in changed_paths
+    assert updated.train.source[0].regimes["low"].weight == 0.0
 
-    # Renaming a regime is frozen.
-    renamed = old.model_dump(mode="json")
-    renamed["train"]["source"][0]["regime"][0]["name"] = "renamed"
-    diff_renamed = diff_config(old, OrchestratorConfig.model_validate(renamed))
-    assert "train.source[0].regime[0].name" in diff_renamed.frozen
+    # Adding or removing a regime key is frozen.
+    added = old.model_dump(mode="json")
+    added["train"]["source"][0]["regimes"]["extra"] = {"weight": 0.1, "reasoning_effort": "xhigh"}
+    with pytest.raises(InvalidConfigError) as err:
+        validate_update(old, added)
+    assert "train.source[0].regimes" in err.value.detail["frozen"]
+
+    # Group-level train.regimes defaults are Frozen().
+    group_edited = old.model_dump(mode="json")
+    group_edited["train"]["regimes"]["low"]["weight"] = 0.5
+    with pytest.raises(InvalidConfigError) as err:
+        validate_update(old, group_edited)
+    assert "train.regimes.low.weight" in err.value.detail["frozen"]
 
 
 # ── TrainSource regime sampling & checkpoints ───────────────────────────────
@@ -214,10 +244,11 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
     cfg = _orch_config(
         batch_size=8,
         group_size=2,
-        regimes=[
-            {"name": "low", "weight": 0.25, "group_size": 4},
-            {"name": "high", "weight": 0.75},
-        ],
+        regimes={
+            "low": {"weight": 0.25, "group_size": 4},
+            "high": {"weight": 0.75},
+            "paused": {"weight": 0.0},
+        },
         sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
     )
     envs = _make_train_envs(cfg)
@@ -228,7 +259,7 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
     drawn = []
     for _ in range(200):
         req = source.next_task(step=1)
-        assert req.regime in {"low", "high"}
+        assert req.regime in {"low", "high"}  # paused (weight=0) is never drawn
         assert source.group_regime(req.group_id) == req.regime
         assert source.group_size(req.group_id) == req.rollouts
         counts[req.regime] += 1
@@ -237,7 +268,6 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
 
     assert seen_sizes["low"] == {4}
     assert seen_sizes["high"] == {2}
-    # 0.75 vs 0.25 over 200 draws should strongly favor "high".
     assert counts["high"] > counts["low"]
 
     # Closing groups clears group_regime and group_size.
@@ -271,16 +301,16 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
     assert legacy_req.rollouts == 2
     assert legacy_req.regime is None
 
-    # Live reconfigure updates regime weights for subsequent draws.
+    # Live reconfigure can pause high (weight=0) and unpause paused (weight=1).
     new_dump = cfg.model_dump(mode="json")
-    new_dump["train"]["source"][0]["regime"][0]["weight"] = 1000.0
-    new_dump["train"]["source"][0]["regime"][1]["weight"] = 1e-6
+    new_dump["train"]["source"][0]["regimes"]["low"]["weight"] = 0.0
+    new_dump["train"]["source"][0]["regimes"]["high"]["weight"] = 0.0
+    new_dump["train"]["source"][0]["regimes"]["paused"]["weight"] = 1.0
     new_cfg = OrchestratorConfig.model_validate(new_dump)
     update = ConfigUpdate(revision=1, step=5, config=new_cfg, changes=())
     envs.reconfigure(update)
     source.reconfigure(update)
-    new_draws = [source.next_task(step=5).regime for _ in range(30)]
-    assert all(r == "low" for r in new_draws)
+    assert all(source.next_task(step=5).regime == "paused" for _ in range(20))
 
 
 # ── TrainEnv per-regime sampling merge & live updates ───────────────────────
@@ -289,11 +319,11 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
 def test_train_env_merges_regime_sampling_and_preserves_replay():
     cfg = _orch_config(
         sampling={"temperature": 0.8, "top_p": 0.9, "max_completion_tokens": 1024},
-        regimes=[
-            {"name": "low", "sampling": {"reasoning_effort": "low", "max_tokens": 512}},
-            {"name": "chat", "sampling": {"chat_template_kwargs": {"enable_thinking": False}}},
-            {"name": "default"},
-        ],
+        regimes={
+            "low": {"reasoning_effort": "low", "sampling": {"max_tokens": 512}},
+            "chat": {"sampling": {"chat_template_kwargs": {"enable_thinking": False}}},
+            "default": {},
+        },
         sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
     )
     env: TrainEnv = _make_train_envs(cfg).get("env_a")
@@ -315,9 +345,9 @@ def test_train_env_merges_regime_sampling_and_preserves_replay():
     assert default_s.reasoning_effort is None
     assert default_s.max_tokens == 1024
 
-    # Live sampling update applies from step 10 onward without altering step 1 groups.
+    # Live reasoning_effort update applies from step 10 onward without altering step 1 groups.
     updated_dump = cfg.model_dump(mode="json")
-    updated_dump["train"]["source"][0]["regime"][0]["sampling"] = {"reasoning_effort": "medium"}
+    updated_dump["train"]["source"][0]["regimes"]["low"]["reasoning_effort"] = "medium"
     updated_cfg = OrchestratorConfig.model_validate(updated_dump)
     env.reconfigure(updated_cfg.train.source[0], step=10)
     assert env.sampling_at(1, regime="low").reasoning_effort == "low"
@@ -362,11 +392,11 @@ def test_train_sink_applies_per_regime_length_penalty_and_emits_regime_metrics()
                 "num_input_tokens_weight": 0.0,
             },
         },
-        regimes=[
-            {"name": "low", "length_penalty": {"weight": 1e-3}},
-            {"name": "inherit"},
-            {"name": "unpenalized", "disable_length_penalty": True},
-        ],
+        regimes={
+            "low": {"length_penalty": {"weight": 1e-3}},
+            "inherit": {},
+            "unpenalized": {"disable_length_penalty": True},
+        },
         sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
     )
     envs = _make_train_envs(cfg)
@@ -381,13 +411,6 @@ def test_train_sink_applies_per_regime_length_penalty_and_emits_regime_metrics()
     )
 
     async def run():
-        # Identical (reward, tokens) across all 3 groups:
-        # Rollout 0: reward=1.0, output_tokens=500
-        # Rollout 1: reward=0.0, output_tokens=100
-        #
-        # - "low" (weight=1e-3): shaped = [1.0 - 0.5, 0.0 - 0.1] = [0.5, -0.1], baseline = 0.2 -> adv = [+0.3, -0.3]
-        # - "inherit" (weight=1e-4): shaped = [0.95, -0.01], baseline = 0.47 -> adv = [+0.48, -0.48]
-        # - "unpenalized" (disabled): shaped = [1.0, 0.0], baseline = 0.5 -> adv = [+0.5, -0.5]
         eps = {}
         for gid in ("g_low", "g_inherit", "g_none"):
             e0 = _episode_with_tokens(env_name="env_a", group_id=gid, reward=1.0, completion_tokens=500)
@@ -429,10 +452,10 @@ def test_dispatcher_sends_same_regime_sampling_to_every_rollout_in_group():
     cfg = _orch_config(
         batch_size=8,
         group_size=4,
-        regimes=[
-            {"name": "low", "weight": 0.5, "sampling": {"reasoning_effort": "low", "max_tokens": 256}},
-            {"name": "high", "weight": 0.5, "sampling": {"reasoning_effort": "high", "max_tokens": 2048}},
-        ],
+        regimes={
+            "low": {"weight": 0.5, "reasoning_effort": "low", "sampling": {"max_tokens": 256}},
+            "high": {"weight": 0.5, "reasoning_effort": "high", "sampling": {"max_tokens": 2048}},
+        },
         sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
     )
     envs = _make_train_envs(cfg)
@@ -492,7 +515,6 @@ def test_dispatcher_sends_same_regime_sampling_to_every_rollout_in_group():
         assert len(samplings) == 4
         efforts = {s.reasoning_effort for s in samplings}
         max_tokens = {s.max_tokens for s in samplings}
-        # Every rollout in the same group shares the exact same regime sampling.
         assert len(efforts) == 1
         assert len(max_tokens) == 1
         expected_regime = source.group_regime(gid)

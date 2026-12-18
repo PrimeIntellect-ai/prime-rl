@@ -305,8 +305,8 @@ class OrchestratorSection(BaseConfig):
             size
             for source in self.train.source
             for size in (
-                [source.group_size, *(r.group_size for r in source.regime if r.group_size is not None)]
-                if source.regime
+                [source.group_size, *(r.group_size for r in source.regimes.values() if r.group_size is not None)]
+                if source.regimes
                 else [source.group_size]
             )
         ] or [self.train.group_size]
