@@ -29,6 +29,13 @@ class TrainerSection(BaseTrainerConfig):
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
 
+    @model_validator(mode="after")
+    def refuse_balanced_cp(self):
+        # The RL step shards label supports and routed-expert replays as contiguous CP slices.
+        if self.model.cp_balanced:
+            raise ValueError("model.cp_balanced is supported by SFT and pretraining, not RL")
+        return self
+
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,
     so a trace can show trainer against sampler token by token. Needs ``monitors.file``.

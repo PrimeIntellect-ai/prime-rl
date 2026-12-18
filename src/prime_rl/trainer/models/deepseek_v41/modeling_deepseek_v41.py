@@ -96,6 +96,9 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
     # Its conversion renames the engram tables without a chunked op, so a trainable table could not be broadcast,
     # and vLLM serves them in fp8, which a trained bf16 table would not match.
     requires_frozen_engram_tables = True
+    # Queries are sharded per token and every key, entry and index value is gathered into row order,
+    # so a rank may hold any chunks of the row.
+    supports_balanced_cp = True
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
@@ -196,6 +199,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             device=inputs_embeds.device,
             cp_rank=cp_rank,
             cp_world_size=cp_world_size,
+            cp_balanced=self.cp_context.balanced,
         )
         assert packed.position_ids.shape[1] == inputs_embeds.shape[1], (
             f"seq_lens covers {packed.position_ids.shape[1]} tokens per CP rank, but this rank holds "

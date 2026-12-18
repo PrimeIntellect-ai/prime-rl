@@ -146,6 +146,14 @@ attn = "auto"                # auto = FA3 on Hopper, FA4 on datacenter Blackwell
 cp = 2                       # CP degree
 ```
 
+A contiguous split gives rank `r` the `r`-th of `cp` chunks of a row, so under causal attention the last rank reads the most keys and the others wait for it at the next collective. With `cp_balanced = true` a row is cut into `2 * cp` chunks and rank `r` holds chunks `r` and `2 * cp - 1 - r`, which costs every rank the same; the sparse-attention model puts what it all-gathers back in row order. Rows are then padded to a multiple of `2 * cp`. It is supported by DeepSeek-V4.1, in SFT and pretraining (not RL). On DeepSeek-V4.1-Flash at 256k tokens and `cp = 8` it evens the ranks' forward compute (from a 1.27x spread to 1.02x) and takes the step from 4.9 s to 4.8 s.
+
+```toml
+[trainer.model]
+cp = 8
+cp_balanced = true
+```
+
 ### Activation Checkpointing and Offloading
 
 | Knob | Memory ↓ | Throughput ↓ |

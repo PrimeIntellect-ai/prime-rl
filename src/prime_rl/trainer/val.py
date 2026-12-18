@@ -24,6 +24,7 @@ from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.pretrain.data import TokenShards, special_token_ids
 from prime_rl.trainer.world import get_world
+from prime_rl.utils.cp import cp_chunk_spans
 from prime_rl.utils.logger import get_logger
 
 Request = tuple[np.ndarray, np.ndarray]
@@ -180,13 +181,19 @@ def pack_rows(lengths: list[int], micro_batch_tokens: int) -> list[list[int]]:
 
 
 def rank_rows(
-    requests: list[Request], micro_batch_tokens: int, data_rank: int, data_world_size: int, cp_rank: int, cp_size: int
+    requests: list[Request],
+    micro_batch_tokens: int,
+    data_rank: int,
+    data_world_size: int,
+    cp_rank: int,
+    cp_size: int,
+    cp_balanced: bool = False,
 ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, list[int], np.ndarray | None]]:
     """The rows one rank runs. The requests are packed into document-masked rows of ``micro_batch_tokens`` tokens
     (positions restart per request, the segment lengths mark them), padded with unscored tokens, so every forward has
     the same shape. The rows are dealt round-robin over the data ranks, which all run the same number of rows (each
-    forward is an FSDP collective): a rank short of a row runs the first one again, unscored. With CP, a rank holds a
-    contiguous shard of the row, as in training.
+    forward is an FSDP collective): a rank short of a row runs the first one again, unscored. With CP, a rank holds the
+    shard of the row it holds in training (`cp_chunk_spans`).
 
     Yields the shard's input ids, position ids and labels, the whole row's segment lengths, and the request of every
     scored label in the shard (None for a row that is not scored)."""
@@ -206,19 +213,28 @@ def rank_rows(
             owners = np.concatenate([owners, np.full(padding, -1)])
             lengths.append(padding)
         positions = np.concatenate([np.arange(length) for length in lengths])
-        inputs, positions, labels, owners = (np.split(x, cp_size)[cp_rank] for x in (inputs, positions, labels, owners))
+        spans = cp_chunk_spans(micro_batch_tokens, cp_rank, cp_size, cp_balanced)
+        inputs, positions, labels, owners = (
+            np.concatenate([x[a:b] for a, b in spans]) for x in (inputs, positions, labels, owners)
+        )
         yield inputs, positions, labels, lengths, owners[owners >= 0] if i < len(mine) else None
 
 
 def score(
-    model: nn.Module, requests: list[Request], micro_batch_tokens: int, parallel_dims: ParallelDims
+    model: nn.Module,
+    requests: list[Request],
+    micro_batch_tokens: int,
+    parallel_dims: ParallelDims,
+    cp_balanced: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Summed log-prob and greedy hits of every request's scored tokens, on rank 0 (None on the others). Every rank
     scores its rows (`rank_rows`), and the sums are reduced onto rank 0."""
     world = get_world()
     dp = parallel_dims.get_mesh("dp")
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
-    rows = rank_rows(requests, micro_batch_tokens, dp.get_local_rank(), dp.size(), cp_rank, parallel_dims.cp)
+    rows = rank_rows(
+        requests, micro_batch_tokens, dp.get_local_rank(), dp.size(), cp_rank, parallel_dims.cp, cp_balanced
+    )
     # Every request's summed log-prob and greedy hits on this rank (hits are counts, exact in float64).
     sums = np.zeros((2, len(requests)))
     for inputs, positions, labels, lengths, owners in rows:
@@ -253,10 +269,18 @@ def length_label(seq_len: int) -> str:
 class Validation:
     """The ``[[val.set]]``, read once at startup and scored on the training model at every validation."""
 
-    def __init__(self, config: ValConfig, tokenizer: PreTrainedTokenizer, parallel_dims: ParallelDims, run_dir: Path):
+    def __init__(
+        self,
+        config: ValConfig,
+        tokenizer: PreTrainedTokenizer,
+        parallel_dims: ParallelDims,
+        run_dir: Path,
+        cp_balanced: bool = False,
+    ):
         start_time = time.perf_counter()
         self.config = config
         self.parallel_dims = parallel_dims
+        self.cp_balanced = cp_balanced
         self.run_dir = run_dir
         self.sets = [documents_set(val_set, config.num_samples) for val_set in config.set]
         for val_set in self.sets:
@@ -283,7 +307,7 @@ class Validation:
     def run(self, model: nn.Module, step: int) -> dict[str, float]:
         """Score every set at step ``step``. The metrics are on rank 0 only."""
         with scoring_head_active(model):
-            scored = score(model, self.requests, self.config.micro_batch_tokens, self.parallel_dims)
+            scored = score(model, self.requests, self.config.micro_batch_tokens, self.parallel_dims, self.cp_balanced)
         if scored is None:
             return {}
         logprobs, hits = scored

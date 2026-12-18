@@ -10,7 +10,7 @@ from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41T
 from prime_rl.trainer.models.deepseek_v41 import attention as dsv41_attention
 from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
-from prime_rl.utils.cp import CPContext
+from prime_rl.utils.cp import CPContext, shard_for_cp
 from prime_rl.utils.utils import default_dtype
 from tests.unit.train.models.test_deepseek_v41_cpu import PUBLISHED_CONFIG, _published_keys
 
@@ -207,11 +207,13 @@ def cp_process_group():
     dist.destroy_process_group()
 
 
-def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group):
-    """Every CP rank holding a contiguous shard of the queries reproduces the unsharded loss and
-    gradients, on a packed row whose documents cross the shard boundaries: the window, the shared
-    entries and index keys, the picks, the candidate blocks and the engram look-back all reach
-    back into the previous rank's tokens and stop at document boundaries."""
+@pytest.mark.parametrize("balanced", [False, True], ids=["contiguous", "balanced"])
+def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group, balanced):
+    """Every CP rank holding its shard of the queries (one contiguous chunk, or an early and a late
+    one under balanced CP) reproduces the unsharded loss and gradients, on a packed row whose
+    documents cross the shard boundaries: the window, the shared entries and index keys, the picks,
+    the candidate blocks and the engram look-back all reach back into other ranks' tokens and stop
+    at document boundaries."""
     cp_rank, cp_world_size = dist.get_rank(), dist.get_world_size()
     model = get_model()
     with torch.no_grad():
@@ -235,23 +237,26 @@ def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group):
     reference_grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
     model.zero_grad(set_to_none=True)
 
-    cp_context = CPContext(cp_process_group, cp_rank, cp_world_size)
+    cp_context = CPContext(cp_process_group, cp_rank, cp_world_size, balanced=balanced)
     for module in model.modules():
         if hasattr(module, "cp_context"):
             module.cp_context = cp_context
-    shard = slice(cp_rank * seq_len // cp_world_size, (cp_rank + 1) * seq_len // cp_world_size)
+
+    def shard(t: torch.Tensor) -> torch.Tensor:
+        return shard_for_cp(t, cp_rank, cp_world_size, balanced=balanced)
+
     kwargs = dict(
-        input_ids=input_ids[:, shard],
-        position_ids=position_ids[:, shard],
+        input_ids=shard(input_ids),
+        position_ids=shard(position_ids),
         seq_lens=seq_lens,
         seq_lens_are_pre_shard=True,
     )
 
     with torch.no_grad():
         logits = model(**kwargs)["logits"]
-    torch.testing.assert_close(logits, reference_logits[:, shard], rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(logits, shard(reference_logits), rtol=1e-3, atol=1e-3)
 
-    loss = model(**kwargs, labels=labels[:, shard])["loss"]
+    loss = model(**kwargs, labels=shard(labels))["loss"]
     loss.backward()
     total_loss = loss.detach().clone()
     dist.all_reduce(total_loss)

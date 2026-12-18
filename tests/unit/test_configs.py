@@ -783,6 +783,21 @@ def test_mega_moe_buffer_defaults_to_a_cp_shard(cp, expected):
     assert sft.model.moe.dispatch.max_tokens_per_rank == expected
 
 
+def test_balanced_cp_rows_split_into_twice_the_ranks():
+    config = SFTConfig.model_validate({"model": {"cp": 8, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4096}})
+    assert config.model.cp_chunks == 16
+    # Without CP nothing is balanced, so rows are not padded to a multiple of 2.
+    config = SFTConfig.model_validate({"model": {"cp": 1, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4095}})
+    assert config.model.cp_chunks == 1
+    with pytest.raises(ValidationError, match="2 \\* CP degree"):
+        SFTConfig.model_validate({"model": {"cp": 8, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4104}})
+
+
+def test_rl_refuses_balanced_cp():
+    with pytest.raises(ValidationError, match="not RL"):
+        TrainerConfig.model_validate({"model": {"seq_len": 4096, "cp": 8, "cp_balanced": True}})
+
+
 def test_mega_moe_buffer_covers_mxfp8_padding():
     # A 10000-token pack pads to 10240 (a multiple of cp * 32), 1280 tokens per rank
     config = TrainerConfig.model_validate(

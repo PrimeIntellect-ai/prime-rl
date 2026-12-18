@@ -209,7 +209,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
         longest = max(val_set.seq_len for val_set in self.val.set)
         if self.val.micro_batch_tokens is None:
             row_len = max(self.data.seq_len * self.data.micro_batch_size, longest)
-            self.val.micro_batch_tokens = -(-row_len // self.model.cp) * self.model.cp
+            self.val.micro_batch_tokens = -(-row_len // self.model.cp_chunks) * self.model.cp_chunks
         elif self.val.micro_batch_tokens < longest:
             raise ValueError(f"val.micro_batch_tokens must be at least the longest set seq_len ({longest})")
         return self
@@ -217,12 +217,14 @@ class SupervisedTrainerSection(TrainerRunConfig):
     @model_validator(mode="after")
     def validate_cp_seq_len(self):
         if self.model.cp > 1:
-            if self.data.seq_len % self.model.cp != 0:
-                raise ValueError("Sequence length must be divisible by CP degree")
-            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % self.model.cp != 0:
-                raise ValueError("val.micro_batch_tokens must be divisible by CP degree")
-            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % self.model.cp != 0:
-                raise ValueError("Validation sequence length must be divisible by CP degree")
+            chunks = self.model.cp_chunks
+            what = "CP degree" if chunks == self.model.cp else "2 * CP degree (model.cp_balanced)"
+            if self.data.seq_len % chunks != 0:
+                raise ValueError(f"Sequence length must be divisible by {what}")
+            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % chunks != 0:
+                raise ValueError(f"val.micro_batch_tokens must be divisible by {what}")
+            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % chunks != 0:
+                raise ValueError(f"Validation sequence length must be divisible by {what}")
         return self
 
     @model_validator(mode="after")
