@@ -14,7 +14,6 @@ from pydantic import BaseModel
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.utils.logger import get_logger
 
 
@@ -291,6 +290,8 @@ def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tupl
 
 def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
     """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``."""
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+
     return ["env-worker-pool", "@", component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix()]
 
 
