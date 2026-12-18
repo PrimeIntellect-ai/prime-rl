@@ -1,4 +1,6 @@
 import asyncio
+import pickle
+import uuid
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +10,7 @@ import verifiers.v1 as vf
 from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import Usage
 
-from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearLengthPenaltyConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import validate_update
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError
@@ -18,7 +20,7 @@ from prime_rl.orchestrator.envs import TrainEnv, TrainEnvs
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
-from prime_rl.orchestrator.types import Policy, Progress
+from prime_rl.orchestrator.types import GroupState, Policy, Progress
 from tests.unit.orchestrator.test_train_sink import received, trace
 
 
@@ -126,6 +128,92 @@ def test_regimes_inherit_key_by_key_with_per_source_overrides_and_opt_out():
     # Full JSON round-trip is idempotent.
     reloaded = OrchestratorConfig.model_validate(cfg.model_dump(mode="json"))
     assert reloaded.model_dump(mode="json") == cfg.model_dump(mode="json")
+
+
+def test_regime_length_penalty_default_type_and_source_algo_inheritance():
+    # 1) When algo.length_penalty omits `type` (GRPO defaults it to "linear"), both
+    #    omitted-type and explicit type="linear" regime penalties inherit unset fields.
+    cfg = _orch_config(
+        algo={"type": "grpo", "length_penalty": {"num_output_tokens_weight": 0.4, "num_turns_weight": 0.05}},
+        regimes={
+            "implicit": {"weight": 0.5, "length_penalty": {"num_input_tokens_weight": 0.2}},
+            "explicit": {"weight": 0.5, "length_penalty": {"type": "linear", "num_input_tokens_weight": 0.01}},
+        },
+        sources=[
+            {"name": "default_env", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}},
+            # 2) A source overriding algo.length_penalty propagates its overrides into
+            #    inherited group regimes' partial length_penalty dicts.
+            {
+                "name": "custom_env",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "algo": {"length_penalty": {"num_output_tokens_weight": 0.8}},
+            },
+        ],
+    )
+    default_env, custom_env = cfg.train.source
+    for r_name, expected_in in [("implicit", 0.2), ("explicit", 0.01)]:
+        lp = default_env.regimes[r_name].length_penalty
+        assert isinstance(lp, LinearLengthPenaltyConfig)
+        assert lp.num_output_tokens_weight == pytest.approx(0.4)
+        assert lp.num_input_tokens_weight == pytest.approx(expected_in)
+        assert lp.num_turns_weight == pytest.approx(0.05)
+
+        clp = custom_env.regimes[r_name].length_penalty
+        assert isinstance(clp, LinearLengthPenaltyConfig)
+        assert clp.num_output_tokens_weight == pytest.approx(0.8)
+        assert clp.num_input_tokens_weight == pytest.approx(expected_in)
+        assert clp.num_turns_weight == pytest.approx(0.05)
+
+    # 3) Standalone regime length_penalty without `type` also defaults to "linear"
+    #    when algo.length_penalty is unset, and source overrides can switch type or
+    #    flip between reasoning_effort shorthand and sampling.reasoning_effort cleanly.
+    cfg2 = _orch_config(
+        algo={"type": "grpo", "length_penalty": {"type": "cost", "weight": 4e-6, "num_input_tokens_weight": 0.25}},
+        regimes={
+            "low": {
+                "weight": 0.5,
+                "sampling": {"reasoning_effort": "low", "max_tokens": 1024},
+                "length_penalty": {"weight": 8e-6},
+            },
+            "high": {"weight": 0.5, "reasoning_effort": "high"},
+        },
+        sources=[
+            {
+                "name": "flipped",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "regimes": {
+                    "low": {
+                        "reasoning_effort": "medium",
+                        "length_penalty": {"type": "linear", "num_output_tokens_weight": 0.3},
+                    },
+                    "high": {"sampling": {"reasoning_effort": "xhigh"}},
+                },
+            },
+            {
+                "name": "standalone_linear",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "algo": {"type": "grpo", "length_penalty": None},
+                "regimes": {"only": {"length_penalty": {"num_output_tokens_weight": 0.15}}},
+            },
+        ],
+    )
+    flipped, standalone = cfg2.train.source
+    assert flipped.regimes["low"].sampling_overrides() == {"reasoning_effort": "medium", "max_tokens": 1024}
+    assert isinstance(flipped.regimes["low"].length_penalty, LinearLengthPenaltyConfig)
+    assert flipped.regimes["low"].length_penalty.num_output_tokens_weight == pytest.approx(0.3)
+    assert flipped.regimes["high"].sampling_overrides() == {"reasoning_effort": "xhigh"}
+    assert isinstance(standalone.regimes["only"].length_penalty, LinearLengthPenaltyConfig)
+    assert standalone.regimes["only"].length_penalty.num_output_tokens_weight == pytest.approx(0.15)
+
+    # 4) When every regime overrides group_size, resolve_batching checks the reachable
+    #    regime group sizes rather than an unused source.group_size.
+    cfg3 = _orch_config(
+        batch_size=12,
+        group_size=8,
+        regimes={"low": {"group_size": 4}, "high": {"group_size": 6}},
+        sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+    )
+    assert cfg3.batch_size == 12
 
 
 def test_regime_validation_errors():
@@ -521,3 +609,20 @@ def test_dispatcher_sends_same_regime_sampling_to_every_rollout_in_group():
         assert expected_regime in {"low", "high"}
         assert efforts == {expected_regime}
         assert max_tokens == ({256} if expected_regime == "low" else {2048})
+
+
+def test_legacy_pickled_group_state_without_regime_resumes_cleanly():
+    # Simulate a rollout checkpoint pickled before GroupState.regime existed.
+    legacy = GroupState(
+        kind="train",
+        env_name="env_a",
+        task=vf.Task(data=vf.TaskData(idx=0, prompt="p0")),
+        step=3,
+        episodes_to_schedule=1,
+        target_episodes=2,
+        group_id=uuid.uuid4(),
+    )
+    del legacy.__dict__["regime"]
+    restored = pickle.loads(pickle.dumps(legacy))
+    assert "regime" in restored.__dict__
+    assert restored.regime is None

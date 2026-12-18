@@ -409,14 +409,9 @@ class Dispatcher:
         min_burst = max(
             (
                 max(
-                    [
-                        env.config.group_size,
-                        *(
-                            r.group_size
-                            for r in getattr(env.config, "regimes", {}).values()
-                            if r.group_size is not None
-                        ),
-                    ]
+                    [r.group_size or env.config.group_size for r in regimes.values()]
+                    if (regimes := getattr(env.config, "regimes", None))
+                    else [env.config.group_size]
                 )
                 for env in self.train_envs or ()
             ),
@@ -768,11 +763,8 @@ class Dispatcher:
             cache_salt = None
 
         # A group samples with the settings of the step and regime it was opened with, also across a live update.
-        sampling = (
-            env.sampling_at(group.step, regime=group.regime)
-            if group.regime is not None
-            else env.sampling_at(group.step)
-        )
+        regime = getattr(group, "regime", None)
+        sampling = env.sampling_at(group.step, regime=regime) if regime is not None else env.sampling_at(group.step)
         run = self._run_info(group)
         record = monitors.record_request(group.kind, str(group_id))
         live_traces = monitors.wants_live(group.kind, str(group_id))
