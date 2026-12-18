@@ -1,6 +1,6 @@
 {# Shared launch helper for the single global router, included once per template
-   and called by inference node 0. router.json picks the backend (vllm-router or
-   llm-d EPP + Envoy); worker_args passes the engine URLs that only the job knows. #}
+   and called by inference node 0. router.json holds the router settings; worker_args
+   passes the engine URLs that only the job knows. #}
 # launch_router <worker_args> <log>
 launch_router() {
     local worker_args="$1" log="$2"

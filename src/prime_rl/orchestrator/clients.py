@@ -17,7 +17,6 @@ from openai import AsyncOpenAI
 from renderers import RendererConfig
 from tenacity import (
     AsyncRetrying,
-    retry,
     retry_if_exception,
     retry_never,
     stop_after_attempt,
@@ -34,8 +33,7 @@ from verifiers.v1.configs.client import (
 )
 
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
-from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig
-from prime_rl.orchestrator.inference_metrics import resolve_client_roles
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig
 from prime_rl.utils.logger import get_logger
 
 
@@ -90,8 +88,10 @@ class InferenceClient:
         eval_client_type: str = "openai_chat_completions",
         renderer_config: RendererConfig | None = None,
         renderer_model_name: str | None = None,
+        release_sessions: bool = False,
     ):
-        """``renderer_model_name`` is where the renderer loads the tokenizer from, by default ``model_name``."""
+        """``renderer_model_name`` is where the renderer loads the tokenizer from, by default ``model_name``.
+        ``release_sessions`` unpins each finished session from its engine (a prl-router's ``/finish_session``)."""
         renderer_model_name = (renderer_model_name or model_name) if train_client_type == "renderer" else None
         self.train_client = setup_client(
             client_config,
@@ -101,16 +101,8 @@ class InferenceClient:
         )
         self.eval_client = setup_client(client_config, client_type=eval_client_type)
         self._scorer = PrefillScorer()
-        # Managed routed deployments set admin_base_url so engine admin traffic
-        # bypasses the client-facing router. External and frozen clients do not.
-        self._session_client_config = (
-            client_config.model_copy(update={"admin_base_url": None})
-            if client_config.admin_base_url is not None
-            else None
-        )
-        self._session_client = (
-            _setup_session_client(self._session_client_config) if self._session_client_config is not None else None
-        )
+        self._session_client_config = client_config if release_sessions else None
+        self._session_client = _setup_session_client(client_config) if release_sessions else None
         self._session_release_slots = asyncio.Semaphore(SESSION_RELEASE_CONCURRENCY)
         self.sessions_released = 0
         self.session_releases_failed = 0
@@ -138,8 +130,9 @@ class InferenceClient:
                 return error
             client = self._session_client
             try:
-                await _admin_post(
+                await _admin_request(
                     client,
+                    "POST",
                     "/finish_session",
                     timeout_s=5.0,
                     params={"session_id": session_id},
@@ -176,22 +169,65 @@ class InferenceClient:
         }
 
 
+# Per-attempt read timeout for admin ops, overridable per call. The admin
+# AsyncClient uses `timeout=None`, so without this a stuck server would hang the
+# weight update forever: the read timeout converts a hang into a TimeoutException
+# that tenacity retries. Sized for `/pause`, which drains in-flight requests
+# (mode="keep") and so can legitimately take a while.
+ADMIN_TIMEOUT_S = 300.0
+# `/update_weights` runs a collective NCCL receive across all DP workers, which
+# can take longer than the other admin ops.
+UPDATE_WEIGHTS_TIMEOUT_S = 720.0
+
+
+# Per-attempt and total bounds for `/load_lora_adapter`. A LoRA load is fast
+# (small adapter file + KV cache reset, single-digit seconds in practice).
+# `LORA_LOAD_READ_TIMEOUT_S` converts a hang into a TimeoutException so tenacity
+# retries; `LORA_LOAD_TOTAL_TIMEOUT_S` is the wall-clock budget across all retries — pick whichever
+# stop condition fires first.
+LORA_LOAD_READ_TIMEOUT_S = 30.0
+LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
+
+
 # An engine-wide update must not stall on a stale connection from an earlier request.
-ENGINE_ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
+ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
+FANOUT_HEADER = "X-Prl-Fanout"
+ENGINES_HEADER = "X-Prl-Engines"
+TIMEOUT_HEADER = "X-Prl-Timeout-S"
+
+
+def _is_retryable_admin_error(exception: BaseException) -> bool:
+    """Check if an exception should trigger a retry for an admin op (pause/resume/update_weights)."""
+    if isinstance(exception, httpx.HTTPStatusError):
+        # Retry on transient server errors (5xx, e.g. engine briefly unresponsive);
+        # client errors (4xx) won't fix themselves on retry.
+        return exception.response.status_code >= 500
+    # Retry on transport-level failures (timeouts, connection resets, etc.) so the
+    # per-attempt read timeout below turns a stuck server into a bounded retry loop
+    # instead of hanging forever on the global timeout=None admin client.
+    if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    return False
+
+
+def _is_retryable_lora_error(exception: BaseException) -> bool:
+    """Check if an exception should trigger a retry for LoRA loading."""
+    if isinstance(exception, httpx.HTTPStatusError):
+        # 404: the adapter files have not propagated yet. 500: the engine failed while loading. 502, 503 and 504:
+        # the router did not reach the engine, reached it before an earlier phase failed, or timed out.
+        return exception.response.status_code in (404, 500, 502, 503, 504)
+    # Retry on transport-level failures (timeouts, connection resets, etc.) so
+    # the per-call read timeout below turns a stuck server into a bounded retry
+    # loop instead of propagating as a hard failure on the first hiccup.
+    if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    return False
 
 
 class AdminPlane:
-    """Admin plane of the policy inference deployment: one httpx client per
-    engine process. The router serves no admin routes (pause/resume,
-    update_weights, init_broadcaster, load_lora_adapter live on the engines),
-    so these clients bypass it via ``admin_base_url``.
-
-    The client order is load-bearing: ``admin_base_url`` order must match the
-    GPU rank order used by NCCL/NIXL initialization and the metrics collector's
-    role list index."""
-
-    roles: list[str | None] | None = None
-    """P/D role of each client, in client order. Prefill engines pause before decode engines."""
+    """Admin plane of the policy inference deployment, through its prl-router. The router sends every
+    ``/admin/<path>`` request to each engine at ``<path>`` and answers with one result per engine, in the order of
+    its ``/engines``; it pauses prefill engines before decode engines."""
 
     # Per-engine times of the last update_weights phases (pause, transfer, resume).
     # Replaced, never mutated.
@@ -200,30 +236,107 @@ class AdminPlane:
     after_transfer: Callable[[], Awaitable[None]] | None = None
     """Runs after each policy transfer while the engines are still paused (a draft swap)."""
 
-    def __init__(self, client_config: ClientConfig, roles: list[str | None] | None = None):
-        self.clients = setup_admin_clients(client_config, limits=ENGINE_ADMIN_LIMITS, send_admin_token=True)
-        self.roles = roles
-        # When admin URLs bypass a router, also health-check the client-facing
-        # (router) endpoint - it only starts serving once its workers are healthy.
-        self._router_clients = (
-            setup_admin_clients(client_config.model_copy(update={"admin_base_url": None}))
-            if client_config.admin_base_url
-            else []
-        )
+    def __init__(self, client_config: ClientConfig):
+        self.client = setup_admin_client(client_config, limits=ADMIN_LIMITS, send_admin_token=True)
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._modelexpress_lock = asyncio.Lock()
+        self._engines: list[dict] | None = None
 
     async def wait_for_ready(self, model_name: str) -> None:
-        # The engines are waited on even when a router fronts them: the llm-d
-        # router (Envoy) 404s /health, which check_health treats as "no health
-        # route", so the router alone is not a readiness signal. The router
-        # owns the info-level waiting log; the per-engine waits log at debug.
-        await asyncio.gather(
-            check_health(self.clients, timeout=self._wait_for_ready_timeout, quiet=bool(self._router_clients)),
-            check_health(self._router_clients, timeout=self._wait_for_ready_timeout),
-        )
-        await maybe_check_has_model(self.clients, model_name, skip_model_check=self._skip_model_check)
+        """Wait until the router reports every engine healthy, then check that every engine serves the model."""
+        await check_health(self.client, timeout=self._wait_for_ready_timeout)
+        if self._skip_model_check:
+            return
+        for result in await self.fanout("GET", "/v1/models", retry=None, allow_failures=True):
+            check_has_model(result, model_name)
+
+    async def engines(self) -> list[dict]:
+        """The engines behind the router: ``{"url", "role"}`` each, in fan-out order. An endpoint without
+        ``/engines`` (a standalone vLLM server or an external API) is one engine of role ``server``."""
+        if self._engines is None:
+            response = await self.client.get("/engines", timeout=ADMIN_TIMEOUT_S)
+            body = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+            if response.status_code == 200 and "engines" in body:
+                self._engines = body["engines"]
+            elif 400 <= response.status_code < 500:
+                self._engines = [{"url": str(self.client.base_url), "role": "server", "direct": True}]
+            else:
+                response.raise_for_status()
+                raise RuntimeError(f"{self.client.base_url}/engines answered without an engine list")
+        return self._engines
+
+    async def fanout(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout_s: float = ADMIN_TIMEOUT_S,
+        retry: Callable[[BaseException], bool] | None = _is_retryable_admin_error,
+        retry_for_s: float | None = None,
+        allow_failures: bool = False,
+        headers: dict[str, str] | None = None,
+        **kwargs,
+    ) -> list[dict]:
+        """Run ``method path`` on every engine through the router. Returns the per-engine results in ``/engines``
+        order. Each engine gets ``timeout_s``. A failure that ``retry`` accepts reruns the request, for up to
+        ``retry_for_s`` (default ``2 * timeout_s``), on the engines that failed or were not reached only: an engine
+        that succeeded must not, for example, load the weights twice. Raises ``httpx.HTTPStatusError`` when an engine still failed, unless ``allow_failures``, which
+        returns the failed engines' results too and never retries."""
+        headers = {**(headers or {}), TIMEOUT_HEADER: str(timeout_s)}
+        # The router pauses prefill engines before decode engines, and each group gets the full timeout.
+        phases = 2 if path == "/pause" else 1
+        engines = await self.engines()
+        direct = engines[0].get("direct", False)
+        if direct and headers.pop(FANOUT_HEADER, None) == "per-engine":
+            kwargs["json"] = kwargs["json"][0]
+        results: dict[int, dict] = {}
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception(retry) if retry is not None else retry_never,
+            stop=stop_after_delay(retry_for_s or 2 * timeout_s) | stop_after_attempt(10),
+            wait=wait_exponential(multiplier=1, min=1, max=10),
+            reraise=True,
+        ):
+            with attempt:
+                failed = [index for index, result in results.items() if not 200 <= result["status"] < 300]
+                if failed:
+                    headers[ENGINES_HEADER] = ",".join(map(str, failed))
+                if direct:
+                    results[0] = await self._direct_request(method, path, engines[0], timeout_s, kwargs)
+                    if not allow_failures and not 200 <= results[0]["status"] < 300:
+                        raise _status_error(results[0], method, path)
+                else:
+                    response = await self.client.request(
+                        method,
+                        f"/admin{path}",
+                        headers=headers,
+                        # Longer than the router's per-engine timeout, so the router reports which engine timed out.
+                        timeout=httpx.Timeout(connect=10.0, read=phases * timeout_s + 30.0, write=60.0, pool=10.0),
+                        **kwargs,
+                    )
+                    try:
+                        attempt_results = response.json()["results"]
+                    except (ValueError, KeyError, TypeError):
+                        response.raise_for_status()
+                        raise
+                    results.update((result["index"], result) for result in attempt_results)
+                    if not allow_failures:
+                        response.raise_for_status()
+        return [results[index] for index in sorted(results)]
+
+    async def _direct_request(self, method: str, path: str, engine: dict, timeout_s: float, kwargs: dict) -> dict:
+        """Run ``method path`` on an endpoint that is not a router, as the router reports an engine's result."""
+        start = time.perf_counter()
+        response = await self.client.request(method, path, timeout=timeout_s, **kwargs)
+        is_json = response.headers.get("content-type", "").startswith("application/json")
+        return {
+            "index": 0,
+            "url": engine["url"],
+            "role": engine["role"],
+            "status": response.status_code,
+            "elapsed_s": time.perf_counter() - start,
+            "body": response.json() if is_json else response.text,
+        }
 
     async def initialize_nccl(
         self,
@@ -233,37 +346,29 @@ class AdminPlane:
         timeout: int,
         inference_world_size: int,
     ) -> None:
-        gpus_per_server = inference_world_size // len(self.clients)
+        engines = await self.engines()
+        gpus_per_server = inference_world_size // len(engines)
         get_logger().info(
-            f"Initializing NCCL broadcast: {len(self.clients)} servers, "
+            f"Initializing NCCL broadcast: {len(engines)} servers, "
             f"inference_world_size={inference_world_size}, gpus_per_server={gpus_per_server}"
         )
-
-        async def initialize_client(admin_client: AsyncClient, rank_offset: int) -> None:
-            try:
-                response = await admin_client.post(
-                    "/init_broadcaster",
-                    json={
-                        "host": host,
-                        "port": port,
-                        "rank_offset": rank_offset,
-                        "inference_world_size": inference_world_size,
-                        "timeout": timeout,
-                    },
-                )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as error:
-                if error.response.status_code != 404:
-                    raise
-                get_logger().warning(
-                    "The route /init_broadcaster does not exist. Skipping NCCL broadcast initialization."
-                )
-
-        await asyncio.gather(
-            *(
-                initialize_client(admin_client, client_num * gpus_per_server)
-                for client_num, admin_client in enumerate(self.clients)
-            )
+        bodies = [
+            {
+                "host": host,
+                "port": port,
+                "rank_offset": index * gpus_per_server,
+                "inference_world_size": inference_world_size,
+                "timeout": timeout,
+            }
+            for index in range(len(engines))
+        ]
+        await self.fanout(
+            "POST",
+            "/init_broadcaster",
+            json=bodies,
+            headers={FANOUT_HEADER: "per-engine"},
+            timeout_s=max(ADMIN_TIMEOUT_S, timeout),
+            retry=None,
         )
 
     async def update_weights(
@@ -277,46 +382,45 @@ class AdminPlane:
         """Update every inference engine through its configured weight transport."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
-        pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
+        pause_times = await self._pause(step)
         try:
             if on_paused is not None:
                 on_paused()
-            transfer_times = await _post_all(
-                self.clients,
-                "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step},
-                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+            transfer_times = _elapsed(
+                await self.fanout(
+                    "POST",
+                    "/update_weights",
+                    json={"weight_dir": weight_dir_posix, "weight_version": step},
+                    timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+                    # An NCCL transfer is one collective with the trainer, which broadcasts once: a replay
+                    # would wait for a broadcast that never comes, or take the next step's.
+                    retry=_is_retryable_admin_error if transport == "filesystem" else None,
+                )
             )
             if self.after_transfer is not None:
                 await self.after_transfer()
         finally:
-            resume_times = await _resume_engines(self.clients)
+            resume_times = await self._resume()
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def update_draft_weights(self, weight_dir: Path) -> None:
         """Load a draft checkpoint from disk on every engine. Call while the engines are paused."""
-        await _post_all(
-            self.clients,
+        await self.fanout(
+            "POST",
             "/update_draft_weights",
             json={"weight_dir": weight_dir.as_posix()},
             timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-            retry_errors=False,
+            retry=None,
         )
 
     async def draft_digests(self) -> list[str]:
         """One digest of the draft-owned tensors per inference worker."""
-
-        async def fetch(client: AsyncClient) -> list[str]:
-            response = await client.get("/weight_fingerprint/draft", timeout=ADMIN_TIMEOUT_S)
-            response.raise_for_status()
-            return [
-                hashlib.sha256(
-                    json.dumps(sorted((name, t["sha256"]) for name, t in worker.items())).encode()
-                ).hexdigest()
-                for worker in response.json()["results"]
-            ]
-
-        return [digest for digests in await asyncio.gather(*map(fetch, self.clients)) for digest in digests]
+        results = await self.fanout("GET", "/weight_fingerprint/draft")
+        return [
+            hashlib.sha256(json.dumps(sorted((name, t["sha256"]) for name, t in worker.items())).encode()).hexdigest()
+            for result in results
+            for worker in result["body"]["results"]
+        ]
 
     async def update_modelexpress_weights(
         self,
@@ -329,28 +433,22 @@ class AdminPlane:
         async with self._modelexpress_lock:
             if not version_uid:
                 raise ValueError("modelexpress requires version_uid")
-            pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
+            pause_times = await self._pause(step)
             if on_paused is not None:
                 on_paused()
-
-            async def install(client) -> float:
-                start = time.perf_counter()
-                response = await client.post(
+            transfer_times = _elapsed(
+                await self.fanout(
+                    "POST",
                     "/update_weights_from_modelexpress",
                     json={"version_uid": version_uid, "weight_version": step},
-                    timeout=httpx.Timeout(connect=10.0, read=UPDATE_WEIGHTS_TIMEOUT_S, write=60.0, pool=10.0),
+                    timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+                    retry=None,
                 )
-                response.raise_for_status()
-                return time.perf_counter() - start
-
-            results = await asyncio.gather(*(install(client) for client in self.clients), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            )
             if self.after_transfer is not None:
                 await self.after_transfer()
-            resume_times = await _resume_engines(self.clients)
-            self.update_times = {"pause": pause_times, "transfer": results, "resume": resume_times}
+            resume_times = await self._resume()
+            self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def initialize_modelexpress(
         self,
@@ -369,27 +467,47 @@ class AdminPlane:
             "staging_buffer_bytes": staging_buffer_bytes,
             "staging_buffers_count": staging_buffers_count,
         }
+        await self.fanout(
+            "POST", "/init_broadcaster", json=payload, timeout_s=max(ADMIN_TIMEOUT_S, timeout), retry=None
+        )
 
-        async def initialize(client):
-            response = await client.post("/init_broadcaster", json=payload, timeout=max(ADMIN_TIMEOUT_S, timeout))
-            response.raise_for_status()
+    async def load_lora_adapter(self, lora_name: str, lora_path: Path, step: int) -> None:
+        """Load a LoRA adapter on every engine through our wrapper around vLLM's /v1/load_lora_adapter.
 
-        await asyncio.gather(*(initialize(client) for client in self.clients))
+        The prefix cache is not reset here; the orchestrator salts it per weight version (see
+        ``orchestrator/envs.py``) so KV computed under old weights is never reused. Retries while the adapter
+        files are missing, which can happen due to NFS propagation delays."""
+        get_logger().debug(f"Loading LoRA adapter {lora_name} from {lora_path}")
+        await self.fanout(
+            "POST",
+            "/load_lora_adapter",
+            json={"lora_name": lora_name, "lora_path": lora_path.as_posix()},
+            params={"weight_version": step},
+            timeout_s=LORA_LOAD_READ_TIMEOUT_S,
+            retry=_is_retryable_lora_error,
+            retry_for_s=LORA_LOAD_TOTAL_TIMEOUT_S,
+        )
+
+    async def _pause(self, step: int) -> list[float]:
+        """Pause every engine, waiting for in-flight requests to drain. Returns each engine's pause time."""
+        get_logger().debug(f"Pausing inference engines to update weights to policy v{step}")
+        pause_times = _elapsed(await self.fanout("POST", "/pause", params={"mode": "keep", "clear_cache": "false"}))
+        get_logger().debug(f"All inference engines paused in {min(pause_times):.2f}-{max(pause_times):.2f}s")
+        return pause_times
+
+    async def _resume(self) -> list[float]:
+        """Resume every engine. Resuming is idempotent, so retrying transient failures is safe; a dropped /resume
+        would leave engines paused indefinitely."""
+        resume_times = _elapsed(await self.fanout("POST", "/resume"))
+        get_logger().debug("All inference engines resumed")
+        return resume_times
 
     async def aclose(self) -> None:
-        for client in self.clients + self._router_clients:
-            await client.aclose()
+        await self.client.aclose()
 
 
-def setup_admin_plane(
-    client_config: PolicyClientConfig, model_name: str, roles: list[str | None] | None = None
-) -> AdminPlane:
-    dynamo = client_config.dynamo
-    if dynamo is not None and dynamo.enabled:
-        from prime_rl.inference.dynamo import DynamoAdminPlane
-
-        return DynamoAdminPlane(client_config, model_name)
-    return AdminPlane(client_config, roles)
+def _elapsed(results: list[dict]) -> list[float]:
+    return [result["elapsed_s"] for result in results]
 
 
 async def check_inference_ready(client_config: ClientConfig, model_name: str) -> None:
@@ -446,143 +564,94 @@ def _setup_session_client(client_config: ClientConfig) -> AsyncClient:
     limits = httpx.Limits(
         max_connections=SESSION_RELEASE_CONCURRENCY, max_keepalive_connections=SESSION_RELEASE_CONCURRENCY
     )
-    return setup_admin_clients(client_config, limits=limits)[0]
+    return setup_admin_client(client_config, limits=limits)
 
 
-def setup_admin_clients(
+def setup_admin_client(
     client_config: ClientConfig,
     limits: httpx.Limits = httpx.Limits(max_connections=4, max_keepalive_connections=1),
     *,
     send_admin_token: bool = False,
-) -> list[AsyncClient]:
-    """Create dedicated admin clients for weight update operations.
+) -> AsyncClient:
+    """Create a client for the root routes of ``base_url`` (the router), on its own connection pool so admin
+    requests never queue behind streaming requests.
 
-    Uses a separate connection pool to avoid queueing behind streaming requests.
-    When admin_base_url is set, uses those URLs instead of base_url, allowing
-    weight updates to bypass routers in disaggregated P/D deployments.
+    ``send_admin_token`` attaches the admin token to every request; the router forwards it to the engines."""
+    headers = resolve_headers(client_config)
+    api_key = resolve_api_key(client_config)
+    if api_key != "EMPTY":
+        headers["Authorization"] = f"Bearer {api_key}"
+    if send_admin_token and client_config.admin_token_var is not None:
+        admin_token = os.environ.get(client_config.admin_token_var)
+        if admin_token:
+            headers[ADMIN_TOKEN_HEADER] = admin_token
+    return AsyncClient(
+        base_url=client_config.base_url.rstrip("/").removesuffix("/v1"),
+        headers=headers,
+        limits=limits,
+        timeout=httpx.Timeout(None),
+    )
 
-    ``send_admin_token`` attaches the admin token to every request. Only the clients
-    that call the engines' admin routes set it, so routers never see the token.
-    """
-    urls = client_config.admin_base_url if client_config.admin_base_url else [client_config.base_url]
 
-    def _setup_admin_client(base_url: str) -> httpx.AsyncClient:
-        config = client_config.model_copy(update={"base_url": base_url})
-        headers = resolve_headers(config)
-        api_key = resolve_api_key(config)
-        if api_key != "EMPTY":
-            headers["Authorization"] = f"Bearer {api_key}"
-        if send_admin_token and client_config.admin_token_var is not None:
-            admin_token = os.environ.get(client_config.admin_token_var)
-            if admin_token:
-                headers[ADMIN_TOKEN_HEADER] = admin_token
-
-        # Strip /v1 suffix since admin endpoints are at root level
-        base_url = base_url.rstrip("/").removesuffix("/v1")
-
-        return AsyncClient(
-            base_url=base_url,
-            headers=headers,
-            limits=limits,
-            timeout=httpx.Timeout(None),
+def check_has_model(result: dict, model_name: str) -> None:
+    """Raise unless an engine's ``/v1/models`` result lists ``model_name``."""
+    body = result["body"]
+    if result["status"] != 200 or not isinstance(body, dict) or "data" not in body:
+        raise RuntimeError(
+            f"Listing the models of {result['url']} failed with status {result['status']}: {str(body)[:300]}"
         )
+    # A LoRA server lists the model name only once the adapter is loaded; until then
+    # the base model (served as ``<model>-base``) carries it as its ``root``.
+    if not any(model_name in (model["id"], model.get("root")) for model in body["data"]):
+        raise ValueError(f"Model {model_name} was not found in the inference pool on {result['url']}")
 
-    return [_setup_admin_client(base_url) for base_url in urls]
 
-
-async def maybe_check_has_model(
-    admin_clients: list[AsyncClient], model_name: str, skip_model_check: bool = False
-) -> None:
-    if skip_model_check:
-        return
-    logger = get_logger()
-    logger.debug(f"Checking if model {model_name} is in the inference pool")
-    results = await asyncio.gather(*[admin_client.get("/v1/models") for admin_client in admin_clients])
-    for admin_client, result in zip(admin_clients, results):
-        body = result.json() if result.headers.get("content-type", "").startswith("application/json") else {}
-        if result.status_code != 200 or "data" not in body:
-            raise RuntimeError(
-                f"Listing the models of {admin_client.base_url} failed with status {result.status_code}: "
-                f"{result.text[:300]}"
-            )
-        models = body["data"]
-        # A LoRA server lists the model name only once the adapter is loaded; until then
-        # the base model (served as ``<model>-base``) carries it as its ``root``.
-        if not any(model_name in (model["id"], model.get("root")) for model in models):
-            raise ValueError(f"Model {model_name} was not found in the inference pool on {admin_client.base_url}")
-    logger.debug(f"Model {model_name} was found in the inference pool")
+def _status_error(result: dict, method: str, path: str) -> httpx.HTTPStatusError:
+    request = httpx.Request(method, f"{result['url']}{path}")
+    response = httpx.Response(result["status"], request=request, text=str(result["body"]))
+    return httpx.HTTPStatusError(
+        f"{method} {path} on {result['url']}: {result['status']}", request=request, response=response
+    )
 
 
 async def check_health(
-    admin_clients: list[AsyncClient],
-    interval: int = 1,
-    log_interval: int = 30,
-    timeout: int = 3600,
-    quiet: bool = False,
+    admin_client: AsyncClient, interval: int = 1, log_interval: int = 30, timeout: int = 3600
 ) -> None:
-    """Wait until every client's /health responds. With ``quiet``, the periodic
-    waiting lines log at debug instead of info - used for engines fronted by a
-    router, so startup logs one waiting line instead of one per engine."""
+    """Wait until ``/health`` responds. The router answers it once every engine is healthy."""
     logger = get_logger()
-
-    async def _check_health(admin_client: AsyncClient) -> None:
-        wait_time = 0
-        logger.debug("Pinging /health until the inference server is ready")
-        while wait_time < timeout:
-            try:
-                response = await admin_client.get("/health")
-                if response.status_code == 404:
-                    logger.warning("The route /health does not exist. Skipping health check.")
-                    return
-                response.raise_for_status()
-                logger.debug(f"Inference pool is ready after {wait_time} seconds")
+    wait_time = 0
+    logger.debug("Pinging /health until the inference pool is ready")
+    while wait_time < timeout:
+        try:
+            response = await admin_client.get("/health")
+            if response.status_code == 404:
+                logger.warning("The route /health does not exist. Skipping health check.")
                 return
-            except Exception as e:
-                if wait_time % log_interval == 0 and wait_time > 0:
-                    log = logger.debug if quiet else logger.info
-                    log(f"Waiting for inference server at {admin_client.base_url} to start up ({wait_time}s elapsed)")
-                    logger.debug(f"Inference server at {admin_client.base_url} not reachable: {e!r}")
-                await asyncio.sleep(interval)
-                wait_time += interval
-        msg = f"Inference server is not ready after {wait_time} (>{timeout}) seconds. Aborting..."
-        logger.error(msg)
-        raise TimeoutError(msg)
-
-    await asyncio.gather(*[_check_health(admin_client) for admin_client in admin_clients])
-
-
-def _is_retryable_admin_error(exception: BaseException) -> bool:
-    """Check if an exception should trigger a retry for an admin op (pause/resume/update_weights)."""
-    if isinstance(exception, httpx.HTTPStatusError):
-        # Retry on transient server errors (5xx, e.g. engine briefly unresponsive);
-        # client errors (4xx) won't fix themselves on retry.
-        return exception.response.status_code >= 500
-    # Retry on transport-level failures (timeouts, connection resets, etc.) so the
-    # per-attempt read timeout below turns a stuck server into a bounded retry loop
-    # instead of hanging forever on the global timeout=None admin client.
-    if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
-        return True
-    return False
+            response.raise_for_status()
+            logger.debug(f"Inference pool is ready after {wait_time} seconds")
+            return
+        except Exception as e:
+            if wait_time % log_interval == 0 and wait_time > 0:
+                logger.info(f"Waiting for inference pool at {admin_client.base_url} to start up ({wait_time}s elapsed)")
+                logger.debug(f"Inference pool at {admin_client.base_url} not ready: {e!r}")
+            await asyncio.sleep(interval)
+            wait_time += interval
+    msg = f"Inference pool is not ready after {wait_time} (>{timeout}) seconds. Aborting..."
+    logger.error(msg)
+    raise TimeoutError(msg)
 
 
-# Per-attempt read timeout for admin ops, overridable per call. The admin
-# AsyncClient uses `timeout=None`, so without this a stuck server would hang the
-# weight update forever: the read timeout converts a hang into a TimeoutException
-# that tenacity retries. Sized for `/pause`, which drains in-flight requests
-# (mode="keep") and so can legitimately take a while.
-ADMIN_TIMEOUT_S = 300.0
-# `/update_weights` runs a collective NCCL receive across all DP workers, which
-# can take longer than the other admin ops.
-UPDATE_WEIGHTS_TIMEOUT_S = 720.0
-
-
-async def _admin_post(
-    client: AsyncClient, path: str, *, timeout_s: float = ADMIN_TIMEOUT_S, retry_errors: bool = True, **kwargs
-) -> None:
-    """POST an admin op with a bounded per-attempt timeout, retrying transient errors unless ``retry_errors`` is off.
-
-    The total wall-clock budget across all retries is twice the per-attempt timeout.
-    """
+async def _admin_request(
+    client: AsyncClient,
+    method: str,
+    path: str,
+    *,
+    timeout_s: float = ADMIN_TIMEOUT_S,
+    retry_errors: bool = True,
+    **kwargs,
+) -> httpx.Response:
+    """Send an admin request with a bounded per-attempt timeout, retrying transient errors unless ``retry_errors``
+    is off. The total wall-clock budget across all retries is twice the per-attempt timeout."""
     async for attempt in AsyncRetrying(
         retry=retry_if_exception(_is_retryable_admin_error) if retry_errors else retry_never,
         stop=stop_after_delay(2 * timeout_s) | stop_after_attempt(10),
@@ -590,112 +659,14 @@ async def _admin_post(
         reraise=True,
     ):
         with attempt:
-            response = await client.post(
+            response = await client.request(
+                method,
                 path,
                 timeout=httpx.Timeout(connect=10.0, read=timeout_s, write=60.0, pool=10.0),
                 **kwargs,
             )
             response.raise_for_status()
-
-
-async def _post_all(admin_clients: list[AsyncClient], path: str, **kwargs) -> list[float]:
-    """POST ``path`` to every engine concurrently; returns each engine's request time."""
-
-    async def post(client: AsyncClient) -> float:
-        start = time.perf_counter()
-        await _admin_post(client, path, **kwargs)
-        return time.perf_counter() - start
-
-    return await asyncio.gather(*[post(client) for client in admin_clients])
-
-
-async def _pause_engines(
-    admin_clients: list[AsyncClient], *, step: int, roles: list[str | None] | None = None
-) -> list[float]:
-    """Pause all inference engines, waiting for in-flight requests to drain.
-    Returns each engine's pause time.
-
-    Prefill engines pause first. A prefill engine's pause waits until decode has pulled the KV
-    blocks it still holds, and a paused decode engine never pulls them: the prefill would wait
-    for vLLM's NIXL KV lease to expire (30 s by default) and decode would later read the
-    released blocks."""
-    logger = get_logger()
-    logger.debug(f"Pausing inference engines to update weights to policy v{step}")
-    resolved_roles = resolve_client_roles(len(admin_clients), roles)
-    prefill = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role == "prefill"]
-    rest = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role != "prefill"]
-    pause_times: list[float] = []
-    for clients in (prefill, rest):
-        pause_times += await _post_all(clients, "/pause", params={"mode": "keep", "clear_cache": "false"})
-    logger.debug(f"All inference engines paused in {min(pause_times):.2f}-{max(pause_times):.2f}s")
-    return pause_times
-
-
-async def _resume_engines(admin_clients: list[AsyncClient]) -> list[float]:
-    """Resume all inference engines after weight update. Returns each engine's resume time.
-
-    Resuming is idempotent (it just clears the paused flag), so retrying transient
-    failures is safe; a dropped /resume would leave engines paused indefinitely.
-    """
-    resume_times = await _post_all(admin_clients, "/resume")
-    get_logger().debug("All inference engines resumed")
-    return resume_times
-
-
-def _is_retryable_lora_error(exception: BaseException) -> bool:
-    """Check if an exception should trigger a retry for LoRA loading."""
-    if isinstance(exception, httpx.HTTPStatusError):
-        # Retry on 404 (adapter not found) or 500 (server error during loading)
-        return exception.response.status_code in (404, 500)
-    # Retry on transport-level failures (timeouts, connection resets, etc.) so
-    # the per-call read timeout below turns a stuck server into a bounded retry
-    # loop instead of propagating as a hard failure on the first hiccup.
-    if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
-        return True
-    return False
-
-
-# Per-attempt and total bounds for `/load_lora_adapter`. A LoRA load is fast
-# (small adapter file + KV cache reset, single-digit seconds in practice) but
-# the global admin AsyncClient uses `timeout=None`, so a stuck server would
-# hang the orchestrator forever.
-# `LORA_LOAD_READ_TIMEOUT_S` converts a hang into a TimeoutException so tenacity
-# retries; `LORA_LOAD_TOTAL_TIMEOUT_S` is the wall-clock budget across all retries — pick whichever
-# stop condition fires first.
-LORA_LOAD_READ_TIMEOUT_S = 30.0
-LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
-
-
-async def load_lora_adapter(admin_plane: AdminPlane, lora_name: str, lora_path: Path, step: int) -> None:
-    """Make a HTTP post request to the vLLM server to load a LoRA adapter.
-
-    Uses our wrapper around vLLM's /v1/load_lora_adapter. The prefix cache is not reset
-    here; the orchestrator salts it per weight version (see ``orchestrator/envs.py``) so
-    KV computed under old weights is never reused.
-
-    Retries with exponential backoff if the adapter files are not found,
-    which can happen due to NFS propagation delays.
-    """
-    logger = get_logger()
-    lora_path_posix = lora_path.as_posix()
-
-    @retry(
-        retry=retry_if_exception(_is_retryable_lora_error),
-        stop=stop_after_delay(LORA_LOAD_TOTAL_TIMEOUT_S) | stop_after_attempt(10),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        reraise=True,
-    )
-    async def _load_lora_adapter(admin_client: AsyncClient) -> None:
-        logger.debug(f"Sending request to load LoRA adapter {lora_name} from {lora_path}")
-        response = await admin_client.post(
-            "/load_lora_adapter",
-            json={"lora_name": lora_name, "lora_path": lora_path_posix},
-            params={"weight_version": step},
-            timeout=httpx.Timeout(connect=10.0, read=LORA_LOAD_READ_TIMEOUT_S, write=60.0, pool=10.0),
-        )
-        response.raise_for_status()
-
-    await asyncio.gather(*[_load_lora_adapter(client) for client in admin_plane.clients])
+    return response
 
 
 async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]) -> list[float]:

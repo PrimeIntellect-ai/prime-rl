@@ -365,8 +365,7 @@ class RLConfig(EntrypointConfig):
     @property
     def launch_draft(self) -> str | None:
         """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
+        if self.inference is None:
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
@@ -462,21 +461,6 @@ class RLConfig(EntrypointConfig):
             # Policy-sourced algorithms keep the client default, which is the router at inference.server.port = 8000.
             if not orchestrator.any_policy_sourced and has_default_base_url(client):
                 client.base_url = f"http://{host}:{inference.server.port}/v1"
-            # Admin ops (pause/update_weights/resume) bypass the router and hit the engine. Multi-node runs get
-            # ADMIN_URLS from the sbatch.
-            if self.deployment.type == "single_node" and client.admin_base_url is None:
-                client.admin_base_url = [f"http://{host}:{inference.backend_port}/v1"]
-            pd = inference.deployment
-            if (
-                self.deployment.type == "multi_node"
-                and pd.type == "disaggregated"
-                and orchestrator.inference_metrics_roles is None
-            ):
-                # External-LB: one admin client per DP rank, so roles expand per rank (stride = dp_local =
-                # gpus_per_node / tp). ADMIN_URLS lists all prefill ranks, then all decode ranks, per replica.
-                stride = self.deployment.gpus_per_node // inference.vllm.tensor_parallel_size
-                roles = ["prefill"] * (pd.num_prefill_nodes * stride) + ["decode"] * (pd.num_decode_nodes * stride)
-                orchestrator.inference_metrics_roles = roles * self.num_infer_replicas
         return build_component_config(
             OrchestratorConfig,
             orchestrator,

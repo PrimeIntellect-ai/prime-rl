@@ -1,5 +1,5 @@
 # B200 overlay for infer.toml: P/D-disaggregated inference for multi-turn agentic traffic on 4 nodes
-# (1 prefill, 3 decode, one DP8 + EP instance per node) behind vllm-router, online MXFP8. The
+# (1 prefill, 3 decode, one DP8 + EP instance per node) behind prl-router, online MXFP8. The
 # settings are the inference side of gpu/rl/b200.toml, which ran 13 prefill and 20 decode nodes.
 #
 #   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b200.toml
