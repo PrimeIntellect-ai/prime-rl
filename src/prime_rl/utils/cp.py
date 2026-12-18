@@ -22,6 +22,9 @@ class CPContext:
     cp_group: dist.ProcessGroup | None = None
     cp_rank: int = 0
     cp_world_size: int = 1
+    # Each rank holds two of the row's `2 * cp_world_size` chunks rather than one of `cp_world_size`
+    # (`cp_chunk_spans`), so causal attention costs every rank the same.
+    balanced: bool = False
 
     @property
     def cp_enabled(self) -> bool:
@@ -41,7 +44,9 @@ def setup_context_parallel(model: nn.Module, config: TrainerModelConfig, paralle
 
     substitute_ulysses_attn(cp_group, attn_impl=config.attn)
 
-    cp_context = CPContext(cp_group, cp_rank, parallel_dims.cp)
+    if config.cp_balanced and not getattr(model, "supports_balanced_cp", False):
+        raise ValueError(f"{type(model).__name__} does not support model.cp_balanced; set it to false")
+    cp_context = CPContext(cp_group, cp_rank, parallel_dims.cp, balanced=config.cp_balanced)
     for module in model.modules():
         if not hasattr(module, "cp_context"):
             continue
@@ -55,13 +60,51 @@ def setup_context_parallel(model: nn.Module, config: TrainerModelConfig, paralle
     get_logger().info(f"Configured context parallelism (cp={parallel_dims.cp})")
 
 
-def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1) -> torch.Tensor:
+def cp_chunk_spans(total: int, cp_rank: int, cp_world_size: int, balanced: bool = False) -> list[tuple[int, int]]:
+    """The `[start, end)` token ranges of a `total`-token row that `cp_rank` holds, in the order it holds them.
+
+    Contiguous: the rank's one chunk of `cp_world_size`. Balanced: the row is cut into `2 * cp_world_size`
+    chunks and rank `r` holds chunks `r` and `2 * cp_world_size - 1 - r`, an early one and a late one, so
+    under causal attention every rank's queries read the same number of keys in total.
+    """
+    if not balanced or cp_world_size == 1:
+        size = total // cp_world_size
+        return [(cp_rank * size, (cp_rank + 1) * size)]
+    size = total // (2 * cp_world_size)
+    late = 2 * cp_world_size - 1 - cp_rank
+    return [(cp_rank * size, (cp_rank + 1) * size), (late * size, (late + 1) * size)]
+
+
+def cp_token_positions(
+    total: int, cp_rank: int, cp_world_size: int, balanced: bool, device: torch.device
+) -> torch.Tensor:
+    """`(total // cp_world_size,)` int64: the row position of each token this rank holds, in its local order."""
+    return torch.cat(
+        [torch.arange(a, b, device=device) for a, b in cp_chunk_spans(total, cp_rank, cp_world_size, balanced)]
+    )
+
+
+def cp_sequence_order(total: int, cp_world_size: int, balanced: bool, device: torch.device) -> torch.Tensor | None:
+    """Index that puts a tensor all-gathered over CP (rank-major, each rank in its local order) back in row order.
+
+    `gathered[order]` is in row order. None for the contiguous layout, where the gather already is.
+    """
+    if not balanced or cp_world_size == 1:
+        return None
+    gathered = torch.cat([cp_token_positions(total, r, cp_world_size, True, device) for r in range(cp_world_size)])
+    return torch.argsort(gathered)
+
+
+def shard_for_cp(
+    t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1, balanced: bool = False
+) -> torch.Tensor:
     """
     Shard a tensor for context parallelism.
     Args:
         t: The tensor to shard.
         cp_rank: The rank of the current process.
         cp_world_size: The number of processes in the context parallel group.
+        balanced: Take the rank's two chunks of the balanced layout (`cp_chunk_spans`).
     Returns:
         The shard of the tensor for the current rank.
     """
@@ -75,6 +118,15 @@ def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int
             "uneven shards deadlock CP collectives (e.g. ulysses all-to-all)"
         )
 
+    if balanced and cp_world_size > 1:
+        if t.shape[seq_dim] % (2 * cp_world_size) != 0:
+            raise ValueError(
+                f"Balanced CP requires sequence dimension {seq_dim} to be divisible by 2 * cp size: "
+                f"shape={tuple(t.shape)}, cp_size={cp_world_size}"
+            )
+        chunks = torch.chunk(t, 2 * cp_world_size, dim=seq_dim)
+        return torch.cat([chunks[cp_rank], chunks[2 * cp_world_size - 1 - cp_rank]], dim=seq_dim)
+
     chunked_t = torch.chunk(t, cp_world_size, dim=seq_dim)
 
     # Clone: a slice is a view, and torch.compile compiles a layer that receives a view separately from one
@@ -83,10 +135,11 @@ def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int
     return chunked_t[cp_rank].clone()
 
 
-def shard_position_ids_for_cp(position_ids: torch.Tensor, cp_rank: int, cp_world_size: int) -> torch.Tensor:
-    if position_ids.ndim == 3:
-        return shard_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, seq_dim=2)
-    return shard_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size)
+def shard_position_ids_for_cp(
+    position_ids: torch.Tensor, cp_rank: int, cp_world_size: int, balanced: bool = False
+) -> torch.Tensor:
+    seq_dim = 2 if position_ids.ndim == 3 else 1
+    return shard_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, seq_dim=seq_dim, balanced=balanced)
 
 
 def gather_for_cp(t: torch.Tensor, cp_group: dist.ProcessGroup) -> torch.Tensor:
@@ -117,8 +170,9 @@ def setup_cp_params(
     position_ids: torch.Tensor,
     cp_rank: int,
     cp_world_size: int,
+    balanced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shard input_ids and position_ids along the sequence."""
-    input_ids = shard_for_cp(input_ids, cp_rank=cp_rank, cp_world_size=cp_world_size)
-    position_ids = shard_position_ids_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size)
+    input_ids = shard_for_cp(input_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, balanced=balanced)
+    position_ids = shard_position_ids_for_cp(position_ids, cp_rank, cp_world_size, balanced=balanced)
     return input_ids, position_ids

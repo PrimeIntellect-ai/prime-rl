@@ -10,7 +10,7 @@ from jaxtyping import Int
 from torch import Tensor, nn
 
 from prime_rl.trainer.distributed.ngram_lookup import LocalLookup, NGramLookup
-from prime_rl.utils.cp import CPContext, gather_for_cp_wo_grad
+from prime_rl.utils.cp import CPContext, cp_sequence_order, cp_token_positions, gather_for_cp_wo_grad
 
 LAYOUT_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 
@@ -121,12 +121,16 @@ class NGramHasher(nn.Module, ABC):
     def gather_sequence(
         self, input_ids: Int[Tensor, "batch seq"]
     ) -> tuple[Int[Tensor, "sequence"], Int[Tensor, "tokens"]]:
-        local_token_count = input_ids.numel()
-        if self.cp_context.cp_enabled:
-            input_ids = gather_for_cp_wo_grad(input_ids, self.cp_context.cp_world_size, self.cp_context.cp_group)
-        local_start = self.cp_context.cp_rank * local_token_count
-        local_positions = torch.arange(local_start, local_start + local_token_count, device=input_ids.device)
-        return input_ids.reshape(-1).long(), local_positions
+        cp = self.cp_context
+        total = input_ids.numel() * cp.cp_world_size
+        if cp.cp_enabled:
+            input_ids = gather_for_cp_wo_grad(input_ids, cp.cp_world_size, cp.cp_group)
+        sequence = input_ids.reshape(-1).long()
+        order = cp_sequence_order(total, cp.cp_world_size, cp.balanced, sequence.device)
+        if order is not None:
+            sequence = sequence[order]
+        local_positions = cp_token_positions(total, cp.cp_rank, cp.cp_world_size, cp.balanced, sequence.device)
+        return sequence, local_positions
 
     def ngram_tokens(
         self, sequence_tokens: Int[Tensor, "sequence"], local_positions: Int[Tensor, "tokens"], cu_seqlens: torch.Tensor
