@@ -100,25 +100,68 @@ flowchart LR
   end
 ```
 
-The component scripts (`trainer`, `orchestrator`, `engine`, `router`, `env-worker-pool`) and modules (`prime_rl.trainer.sft.train`, `prime_rl.trainer.pretrain.train`, `prime_rl.eval.online`, `prime_rl.entrypoints.modelexpress_server`) each run one process from its component config. The local, SLURM and external launchers start the same processes.
+Each component config names the command that runs one process from it (`ComponentConfig.command`): a script such as `orchestrator`, `engine`, `router` or `env-worker-pool`, or a module such as `prime_rl.components.torchrun` (the trainers), `prime_rl.components.online_eval` or `prime_rl.entrypoints.modelexpress_server`. The local, SLURM and external launchers start the same processes.
 
 An entrypoint gives every component config through one API:
 
 ```python
-from prime_rl.configs.base import dump_components
+from prime_rl.configs.base import dump_launch
 
 config.components()  # {"trainer": TrainerConfig, "orchestrator": ..., "engine": EngineConfig, "router": RouterConfig, "envs/train/<source>": EnvWorkerPoolConfig, ...}
-config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node)
-dump_components(config)  # the same keys -> the JSON each process reads
+config.placement()  # the same keys -> Placement(replicas, nodes, gpus_per_node, colocate, colocate_node)
+dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.json": ...}: every file a launcher needs
 ```
 
-Besides its JSON, a launcher gives each process three environment variables, and nothing else:
+`launch.json` tells a launcher how to start the run:
+
+```json
+{
+  "version": 1,
+  "init": {"command": ["prepare-attempt", "rl"], "config": "rl.json"},
+  "components": {
+    "trainer": {"role": "trainer", "command": ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"],
+                "kind": "task", "admin_token": {"sends": null, "checks": null, "optional": false},
+                "ports": [{"name": "rendezvous", "port": 29500, "count": 1, "nodes": "first", "metrics": false}],
+                "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": [], "colocate_node": 0},
+    "orchestrator": {"role": "orchestrator", "command": ["orchestrator"], "kind": "task",
+                     "admin_token": {"sends": "PRIME_RL_ADMIN_TOKEN", "checks": null, "optional": false}, ...},
+    "engine": {"role": "engine", "command": ["engine"], "kind": "service",
+               "admin_token": {"sends": null, "checks": "PRIME_RL_ADMIN_TOKEN", "optional": true},
+               "ports": [{"name": "http", "port": 8100, "count": 8, "nodes": "all", "metrics": true}], "gpus_per_node": 8, ...},
+    "router": {"role": "router", "command": ["router"], "kind": "service", "colocate": ["engine"], ...}
+  }
+}
+```
+
+A launcher runs a run in two steps, and adds no flag of its own:
+
+1. Once per start or restart of the run, before any component: `<init.command> @ <dir of the files>/<init.config>`. It allocates the run's next attempt, copies the files to `<run_dir>/configs/attempt_<n>/resolved` (and points `configs/latest` at it), and prepares the run dir for the attempt (drops state past the resume step, downloads the model).
+2. On each node of each component: `<command> @ <run_dir>/configs/latest/resolved/<key>.json`. A component with `colocate` runs on the nodes of those components instead of nodes of its own.
+
+**Core assumption: one shared file system.** Every step shares one run dir, `<run_dir>` of the entrypoint config, on a file system that every node mounts. prime-rl keeps the run's state only there (configs, checkpoints, logs, markers), so every launcher must mount it on every node:
+
+- Mount it read-write at the same path in the init step and in every process. A process finds its attempt from the path of its config: `configs/latest/resolved` resolves to `configs/attempt_<n>/resolved` and `logs/attempt_<n>` (`prime_rl.utils.pathing.config_attempt`).
+- Components write their state there: checkpoints, rollouts, weight broadcasts, logs. Each process copies its stdout and stderr to `logs/attempt_<n>/<key>.log`, or to `<key>/node_<rank>.log` for a component on several nodes (node 0 links `<key>.log` to its file), and still writes them to its stdout. A launcher does not need to capture output. An engine keeps its FlashInfer autotune results there and finds DeepEP's NVSHMEM libraries there.
+- The node agent writes a task's done marker to `configs/attempt_<n>/done/<key>.done`. A launcher that tracks exits itself does not need them.
+
+`role` says what a component is, whatever its key: `trainer`, `orchestrator`, `engine` (also `engine-prefill` and `engine-decode`), `router`, `env_worker_pool`, `online_eval`, `modelexpress` or `mooncake`. A launcher picks networking, metrics and sandboxing by it, never by the key.
+
+`ports` lists what each component listens on, so a launcher can open services, network policies and metrics scrapers without reading the component configs. Each entry is `count` consecutive ports from `port` (one per API server of an engine that runs a server per rank) on every node of the component, or with `nodes = "first"` only on the first node of each replica (e.g. the trainer's rendezvous). `metrics` marks a port that serves Prometheus metrics at `/metrics`. Components that share a node never list the same port. An env worker pool's sample server takes a port from the OS and is not listed: the pool tells its peers the address.
+
+`replicas`, `nodes` and `gpus_per_node` size each component. `colocate` is a hint, never a requirement: it packs a component onto the nodes of other ones, to save nodes. A launcher may give any component nodes of its own instead, e.g. untrusted ones such as the orchestrator and `envs/*` in sandboxed CPU pods: processes find each other through `PRL_HOSTS` either way.
+
+A `task` ends the run when it exits 0 on its first node; a `service` that exits first fails the run. Each process does its own startup (`prime_rl.utils.startup.start_component`): its env defaults and `env_vars`, its share of the admin token, its file limits. `prime_rl.entrypoints.node_agent` runs the steps for the local and SLURM launchers. `prime_rl.configs.base.Launch` reads and validates `launch.json` without GPU dependencies. A reader ignores fields it does not know, so `version` changes only with a change that breaks a reader.
+
+A launcher gives each process only these environment variables:
 
 | Variable | Value |
 | --- | --- |
-| `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. |
+| `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. It can also name a component that the run talks to but does not start, such as the orchestrator of a trainer-only run. |
 | `PRL_COMPONENT` | The process's own key. |
 | `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
+| `PRL_RUN_ID` | The run's ID, the same for every process and every attempt of the run. |
+| `PRL_ADMIN_TOKEN` | The run's raw admin token, only to a component whose `admin_token.sends` is set. The process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. |
+| `PRL_ADMIN_TOKEN_SHA256` | The SHA-256 hex digest of the run's admin token, to a component that only checks it (`admin_token.checks` set, `sends` not). A component that does neither gets no token. With `admin_token.optional`, a launcher makes no token just for this check: the component gets a digest only if the launcher's environment supplies a token or another component needs one. |
 
 A launcher may also set `PRL_OWN_IP`: the address that the other nodes reach the process at (on Kubernetes, the pod's `status.podIP`). Without it, the process finds the address itself.
 

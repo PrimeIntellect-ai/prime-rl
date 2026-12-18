@@ -14,6 +14,7 @@ from prime_rl.configs.base import (
     copy_validated,
     default_output_dir,
     dump_resolved_config,
+    with_run_env,
 )
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
@@ -284,6 +285,8 @@ class RLConfig(EntrypointConfig):
     """Reinforcement learning: the trainer, the orchestrator, and an optional launcher-managed inference
     server."""
 
+    entrypoint = "rl"
+
     mode: Literal["rl"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run rl`` accepts only
     "rl" (or no mode)."""
@@ -545,21 +548,31 @@ class RLConfig(EntrypointConfig):
         return mooncake_master_config(self.inference.kv_cache_offload_by_role)
 
     def components(self) -> dict[str, ComponentConfig]:
-        components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
+        trainer = self.trainer_config()
+        components: dict[str, ComponentConfig] = {
+            "trainer": trainer.model_copy(update={"monitors": trainer.monitors.share_wandb("trainer", "orchestrator")})
+        }
         modelexpress = self.modelexpress_server_config()
         if modelexpress is not None:
             components["modelexpress-server"] = modelexpress
-        if not self.launches_orchestrator:
-            return components
-        components["orchestrator"] = self.orchestrator_config()
-        components.update(self.engine_configs())
-        mooncake = self.mooncake_master_config()
-        if mooncake is not None:
-            components["mooncake"] = mooncake
-        router = self.router_config()
-        if router is not None:
-            components["router"] = router
-        components.update(self.env_worker_pool_configs())
+        if self.launches_orchestrator:
+            orchestrator = self.orchestrator_config()
+            components["orchestrator"] = orchestrator.model_copy(
+                update={"monitors": orchestrator.monitors.share_wandb("orchestrator", "orchestrator")}
+            )
+            components.update(self.engine_configs())
+            mooncake = self.mooncake_master_config()
+            if mooncake is not None:
+                components["mooncake"] = mooncake
+            router = self.router_config()
+            if router is not None:
+                components["router"] = router
+        components = with_run_env(components, self.env_vars)
+        if self.launches_orchestrator:
+            # The env worker pools run the environments that the orchestrator's env_vars configure.
+            components.update(
+                with_run_env(self.env_worker_pool_configs(), {**self.env_vars, **self.orchestrator.env_vars})
+            )
         return components
 
     def placement(self) -> dict[str, Placement]:
@@ -569,7 +582,7 @@ class RLConfig(EntrypointConfig):
         else:
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
         if self.modelexpress_server_config() is not None:
-            placement["modelexpress-server"] = Placement()
+            placement["modelexpress-server"] = Placement(colocate=["trainer"])
         if deployment.type == "multi_node" and deployment.total_infer_nodes == 0:
             return placement
         if self.inference is None:
@@ -580,14 +593,20 @@ class RLConfig(EntrypointConfig):
             engines = self.inference.engine_placement(
                 self.num_infer_replicas, self.infer_nodes_per_replica, deployment.gpus_per_node
             )
-        placement["orchestrator"] = Placement()
+        first_engine = next(iter(engines), "trainer")
+        if engines and getattr(deployment, "orchestrator_on_inference", False):
+            placement["orchestrator"] = Placement(colocate=[list(engines)[-1]], colocate_node=-1)
+        else:
+            placement["orchestrator"] = Placement(colocate=["trainer"])
         placement.update(engines)
         if self.mooncake_master_config() is not None:
-            placement["mooncake"] = Placement()
+            placement["mooncake"] = Placement(colocate=[first_engine])
         if self.router_config() is not None:
-            placement["router"] = Placement()
+            placement["router"] = Placement(colocate=[first_engine])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(replicas=self.env_worker_pool_replicas)
+            placement[name] = Placement(
+                replicas=self.env_worker_pool_replicas, colocate=list(engines) or [first_engine]
+            )
         return placement
 
     def _resolve_run_name(self) -> None:

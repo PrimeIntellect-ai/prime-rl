@@ -6,7 +6,15 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, default_output_dir
+from prime_rl.configs.base import (
+    AdminTokenUse,
+    BaseConfig,
+    ComponentConfig,
+    LaunchPort,
+    Placement,
+    copy_validated,
+    default_output_dir,
+)
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
@@ -360,6 +368,21 @@ class OrchestratorSection(BaseConfig):
 class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``:
     the run-level settings of ``rl`` and the wiring to the other components."""
+
+    role = "orchestrator"
+    command = ["orchestrator"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(
+            sends=self.model.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
+        )
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        ports = [LaunchPort(name="rollouts", port=self.rollout_transport.port)]
+        if self.control is not None:
+            ports.append(LaunchPort(name="control", port=self.control.port))
+        return ports
 
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""

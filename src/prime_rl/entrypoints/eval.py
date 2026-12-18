@@ -13,14 +13,14 @@ import sys
 import threading
 import tomllib
 from pathlib import Path
-from subprocess import Popen
+from subprocess import DEVNULL, Popen
 from typing import Any
 
 from prime_rl.configs.blocks.run import ControlConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, config_files
-from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, cleanup_processes, set_proc_title
+from prime_rl.utils.process import cleanup_processes, set_proc_title
 
 USAGE = """\
 usage: uv run eval [<taskset-id>] [--env.<field> <value> ...] [-n N] [-s] [-r N] [-c N] [-m MODEL] [options]
@@ -159,7 +159,7 @@ def main():
     # neither the token nor its digest, under any name the eval could read them through.
     control = config.control or ControlConfig()
     token_use = TokenUse(sends=config.client.admin_token_var, checks=control.admin_token_var)
-    pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
+    pool_env = AdminTokenUses({"eval": token_use}).strip(os.environ)
     wiring = Wiring.local(config.placement())
     processes: list[Popen] = []
 
@@ -168,17 +168,14 @@ def main():
             if needed is not None and name not in needed:
                 continue
             logger.info(f"Starting {name} env worker pool")
-            env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
-            env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)
-            with open(env_worker_pool_log, "w") as log_file_handle:
-                processes.append(
-                    Popen(
-                        env_worker_pool_command(config_dir, "eval", name),
-                        env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
-                        stdout=log_file_handle,
-                        stderr=log_file_handle,
-                    )
+            # Each pool writes its own log (``start_component``).
+            processes.append(
+                Popen(
+                    env_worker_pool_command(config_dir, "eval", name),
+                    env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
+                    stdout=DEVNULL,
                 )
+            )
 
     defer = config.resume is not None
     if not defer:

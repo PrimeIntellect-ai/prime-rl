@@ -5,7 +5,14 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import verifiers.v1 as vf
 from pydantic import Field, SerializeAsAny, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, default_output_dir, dump_resolved_config
+from prime_rl.configs.base import (
+    BaseConfig,
+    ComponentConfig,
+    LaunchPort,
+    Placement,
+    default_output_dir,
+    dump_resolved_config,
+)
 from prime_rl.configs.blocks.log import LogConfig
 
 if TYPE_CHECKING:
@@ -70,6 +77,10 @@ class EnvWorkerPoolConfig(ComponentConfig):
     Launchers write one config per managed train/eval source. Each replica's broker binds
     ``port`` on its host; its workers execute episodes."""
 
+    role = "env_worker_pool"
+    command = ["env-worker-pool"]
+    kind = "service"
+
     env: SerializeAsAny[vf.EnvConfig] = vf.SingleAgentEnvConfig()
     """The environment — which env, its seed taskset, each agent, its knobs. Narrowed to the selected env's config class by the env id, else the taskset id."""
 
@@ -116,6 +127,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
         if not self.env_id:
             raise ValueError('no env configured — set env = { taskset = { id = "<id>" } }')
         return self
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return [LaunchPort(name="broker", port=self.port)] if self.port else []
 
 
 ROLLOUT_STORE_DIR = Path(tempfile.gettempdir()) / "prime-rl-rollout-store"

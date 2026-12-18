@@ -15,17 +15,20 @@ from threading import Event, Thread
 from typing import Any
 
 from prime_rl.configs.components.engine import EngineConfig
-from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
-from prime_rl.configs.components.mooncake import MooncakeMasterConfig
+from prime_rl.configs.components.engine.kv_cache import (
+    MOONCAKE_CLIENT_PORT,
+    MOONCAKE_MAX_CLIENTS,
+    KVCacheOffloadConfig,
+    MooncakeKVCacheOffloadConfig,
+)
+from prime_rl.configs.components.mooncake import MOONCAKE_METADATA_PORT, MOONCAKE_RPC_PORT, MooncakeMasterConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import cleanup_processes, wait_for_port
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.wiring import Wiring
 
-MOONCAKE_RPC_PORT = 50051
-MOONCAKE_METADATA_PORT = 8080
-MOONCAKE_CLIENT_PORT = 50052
 MOONCAKE_LOCAL_BUFFER_SIZE = 4294967296
 MOONCAKE_MASTER_WAIT_TIMEOUT_S = 3600.0
 MOONCAKE_CLIENT_WAIT_TIMEOUT_S = 600.0
@@ -309,6 +312,11 @@ def plan_mooncake_clients(
 
     matching_nodes = sorted(device_numa_groups.keys() & gpu_numa_nodes)
     target_nodes = matching_nodes or sorted(device_numa_groups)
+    if len(target_nodes) > MOONCAKE_MAX_CLIENTS:
+        raise ValueError(
+            f"The RDMA NICs span {len(target_nodes)} NUMA nodes, but an engine node runs at most "
+            f"{MOONCAKE_MAX_CLIENTS} Mooncake clients, the ports that launch.json lists"
+        )
     shards = _split_segment_bytes(offload.cpu.num_bytes, len(target_nodes))
     plans = [
         (MOONCAKE_CLIENT_PORT + idx, ",".join(device_numa_groups[node]), shard, node)
@@ -539,7 +547,9 @@ def run_mooncake_client(config: MooncakeClientConfig) -> None:
 
 
 def main() -> None:
-    run_mooncake_master(cli(MooncakeMasterConfig))
+    config = cli(MooncakeMasterConfig)
+    start_component("MooncakeMaster", config)
+    run_mooncake_master(config)
 
 
 def client_main() -> None:

@@ -2,12 +2,12 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
+from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
@@ -64,6 +64,16 @@ class TrainerSection(BaseTrainerConfig):
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
     run-level settings of ``rl`` and the wiring to the other components."""
+
+    role = "trainer"
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return trainer_ports(self.control, self.weight_broadcast, placement)
 
     ckpt: TrainerCheckpointConfig | None = None
     """Checkpointing. If None, the run saves no checkpoints."""

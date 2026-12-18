@@ -22,20 +22,17 @@ from prime_rl.utils.wiring import Wiring
 def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
     deployment = {"type": "disaggregated", "prefill_vllm_overrides": prefill_vllm_overrides}
     config = InferenceConfig(deployment=deployment, slurm={}, output_dir=tmp_path)
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
-    return script_path.read_text()
+    return write_slurm_script(config).read_text()
 
 
 def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Path):
-    """``inference.json`` of a multi-node deployment holds only the engine fields, so every node, also the only one,
-    runs it per rank with ``engine``."""
+    """A multi-node deployment runs ``engine @ engine.json`` on every node, also the only one, which serves it
+    per rank."""
     config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 1}, slurm={}, output_dir=tmp_path)
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "inference.json", tmp_path / "logs", script_path)
-    script = script_path.read_text()
-    assert "uv run engine @ $CONFIG_DIR/$ENGINE.json" in script
+    script = write_slurm_script(config).read_text()
+    assert "python -m prime_rl.entrypoints.node_agent" in script
     assert "uv run inference" not in script
+    assert type(config.components()["engine"]).command == ["engine"]
 
 
 def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput():
@@ -228,11 +225,22 @@ def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path)
     config = InferenceConfig(
         router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
     )
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
-    script = script_path.read_text()
+    script = write_slurm_script(config).read_text()
     assert "DECODE_SIDECAR_PORT" not in script
     assert "pd-sidecar --" not in script
+
+
+def test_slurm_scripts_pin_their_attempt_and_run_in_the_synced_env(tmp_path: Path):
+    script = write_slurm_script(
+        InferenceConfig(deployment={"type": "multi_node", "num_nodes": 2}, slurm={}, output_dir=tmp_path)
+    ).read_text()
+    # Another job of the run may advance configs/latest; this job reads the attempt that its init step allocated.
+    assert "configs/latest" not in script
+    init = script.index("prepare-attempt inference @")
+    assert script.index("export PRL_ATTEMPT_FILE=") < init < script.index("export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)")
+    # A node-local env (UV_PROJECT_ENVIRONMENT) exists only after the sync, and runs every process.
+    assert "source .venv/bin/activate" not in script
+    assert script.index('source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"') > script.index("uv sync")
 
 
 @pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
@@ -321,7 +329,7 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
         slurm={},
     )
     assert pd_inf.components()["mooncake"] == MooncakeMasterConfig(lease_ttl_s=60.0, disk_path=Path("/mnt/kv"))
-    assert pd_inf.placement()["mooncake"] == Placement()
+    assert pd_inf.placement()["mooncake"] == Placement(colocate=["engine-prefill"])
     assert build_mooncake_master_cmd(pd_inf.mooncake_master_config()) == [
         "mooncake_master",
         "-rpc_port=50051",
@@ -348,8 +356,8 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
         orchestrator={},
         inference={"kv_cache_offload": {"type": "mooncake", "cpu": {"num_bytes": 1000}, "lease_ttl_s": 45.0}},
     )
-    assert dump_components(k8s_rl)["mooncake"] == {"lease_ttl_s": 45.0, "disk_path": None}
-    assert k8s_rl.placement()["mooncake"] == Placement()
+    assert dump_components(k8s_rl)["mooncake"] == {"env_vars": {}, "lease_ttl_s": 45.0, "disk_path": None}
+    assert k8s_rl.placement()["mooncake"] == Placement(colocate=["engine"])
 
     # Backwards-compatible entrypoints.mooncake wrapper resolves InferenceSection + --role-configs.
     pd_base = tmp_path / "inference-pd-base.json"
@@ -547,43 +555,56 @@ def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
     ]
     assert store_dev_8gpu == ",".join(all_8)
 
+    # One client per NUMA node beyond the ports that launch.json lists would leave a client unreachable.
+    with pytest.raises(ValueError, match="at most 8 Mooncake clients"):
+        plan_mooncake_clients(
+            offload,
+            device_name="",
+            mbind_ok=False,
+            discovered_devices=[f"mlx5_{i}" for i in range(9)],
+            device_numa_groups={i: [f"mlx5_{i}"] for i in range(9)},
+            gpu_numa_nodes=set(range(9)),
+        )
 
-def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):
-    """SLURM templates launch ``mooncake @ mooncake.json`` and ``mooncake-client @ engine[-role].json``."""
-    from prime_rl.components.mooncake import MooncakeClientConfig
+
+def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path: Path, monkeypatch):
+    """A SLURM job starts the Mooncake master from launch.json on the first engine node; each engine joins the store
+    itself from PRL_HOSTS, so the job script has no Mooncake step."""
+    import json
+
+    from prime_rl.components.mooncake import MooncakeClientConfig, wired_master_host
+    from prime_rl.configs.base import LaunchComponent
+    from prime_rl.entrypoints.node_agent import node_map
 
     offload = {"type": "mooncake", "cpu": {"num_bytes": 2**30}}
-    config = InferenceConfig(
-        deployment={"type": "multi_node", "num_nodes": 2},
-        slurm={},
-        output_dir=tmp_path,
-        kv_cache_offload=offload,
-    )
+    for deployment, engine_key in (
+        ({"type": "multi_node", "num_nodes": 2}, "engine"),
+        ({"type": "disaggregated"}, "engine-prefill"),
+    ):
+        config = InferenceConfig(
+            deployment=deployment, slurm={}, output_dir=tmp_path / deployment["type"], kv_cache_offload=offload
+        )
+        script = write_slurm_script(config).read_text()
+        assert "mooncake_client @" not in script and "mooncake @" not in script
+        launch = json.loads((tmp_path / deployment["type"] / "launcher/bundle/resolved/launch.json").read_text())
+        master = launch["components"]["mooncake"]
+        assert (master["command"], master["kind"], master["colocate"]) == (["mooncake"], "service", [engine_key])
+        nodes = node_map(
+            {key: LaunchComponent.model_validate(component) for key, component in launch["components"].items()}, 2
+        )
+        assert nodes["mooncake"] == nodes[engine_key][:1]
+
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"engine": ["n0", "n1"], "mooncake": ["n0"]}))
+    monkeypatch.setenv("PRL_COMPONENT", "engine")
+    monkeypatch.setenv("PRL_NODE_RANK", "1")
+    assert wired_master_host() == "n0"
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"engine": ["n0", "n1"]}))
+    assert wired_master_host() is None
+
     write_component_configs(tmp_path, config.components())
-    script_path = tmp_path / "inference.sbatch"
-    write_slurm_script(config, tmp_path / "engine.json", tmp_path / "logs", script_path)
-    script = script_path.read_text()
-    assert 'uv run mooncake @ "$CONFIG_DIR/mooncake.json"' in script
-    assert 'uv run python -m prime_rl.components.mooncake_client @ "$MC_ENGINE_CONFIG"' in script
-    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine.json"' in script
-    assert "mooncake_master -rpc_port" not in script
-    assert "MOONCAKE_JSON" not in script
-
-    pd_config = InferenceConfig(
-        deployment={"type": "disaggregated"},
-        slurm={},
-        output_dir=tmp_path / "pd",
-        kv_cache_offload=offload,
-    )
-    pd_script_path = tmp_path / "pd-inference.sbatch"
-    write_slurm_script(pd_config, tmp_path / "pd/engine.json", tmp_path / "pd/logs", pd_script_path)
-    pd_script = pd_script_path.read_text()
-    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-prefill.json"' in pd_script
-    assert 'MC_ENGINE_CONFIG="$CONFIG_DIR/engine-decode.json"' in pd_script
-
     parsed = cli(
         MooncakeClientConfig,
-        args=["@", (tmp_path / "engine.json").as_posix(), "--master-host", "mc-head", "--local-ip", "10.0.0.2"],
+        args=["@", (tmp_path / "engine-prefill.json").as_posix(), "--master-host", "mc-head", "--local-ip", "10.0.0.2"],
     )
     assert parsed.master_host == "mc-head"
     assert parsed.local_ip == "10.0.0.2"

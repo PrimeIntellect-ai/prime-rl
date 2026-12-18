@@ -1,6 +1,5 @@
 import itertools
 import os
-import resource
 import signal
 import socket
 import subprocess
@@ -14,16 +13,16 @@ from urllib.parse import urlsplit
 import yaml
 
 from prime_rl.configs.base import copy_validated
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
+from prime_rl.configs.components.router import EPP_METRICS_PORT, LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.wiring import Wiring
 
 EPP_GRPC_PORT = 9002
 # Not 9003: mooncake_master serves its metrics there and can share the router's node.
 EPP_GRPC_HEALTH_PORT = 9013
-EPP_METRICS_PORT = 9090
 ENVOY_ADMIN_PORT = 9901
 RESOLVE_TIMEOUT_S = 600.0
 """How long the router waits for an engine host's name to resolve: the pods of a run start at once, so a peer's
@@ -360,10 +359,9 @@ def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
 
 
 def main() -> None:
-    config = wire_router(cli(RouterConfig), Wiring.from_env())
-    # The router holds a socket per in-flight request; a 1024 soft limit runs out at ~500.
-    _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard_nofile, hard_nofile))
+    config = cli(RouterConfig)
+    start_component("Router", config)
+    config = wire_router(config, Wiring.from_env())
     if isinstance(config.router, LlmdRouterConfig):
         sys.exit(run_llmd(config))
     cmd = router_command(config)
