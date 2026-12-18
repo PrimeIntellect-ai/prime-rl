@@ -58,6 +58,9 @@ def register() -> None:
     from .ops.attention_sm90_opt import install_hopper_attention_opt
 
     install_hopper_attention_opt()
+    from .ops.moe_opt import patch_prefix_aware_dp_routing
+
+    patch_prefix_aware_dp_routing()
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry
