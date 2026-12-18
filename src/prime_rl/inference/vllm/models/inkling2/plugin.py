@@ -55,6 +55,9 @@ def _register_parsers() -> None:
 
 def register() -> None:
     _patch_deep_gemm_situ()
+    from .ops.dp_router import patch_prefix_aware_dp_routing
+
+    patch_prefix_aware_dp_routing()
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry
