@@ -10,6 +10,8 @@ from prime_rl.trainer.models.layers.attn import (
     flash_attn_2_varlen_op,
     flash_attn_3_varlen_op,
     flash_attn_4_varlen_op,
+    head_partitions,
+    qkv_head_partitions,
     quadratic_attention_flops,
 )
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
@@ -74,6 +76,14 @@ class AfmoeAttentionBase(nn.Module):
             seq_len=seq_len,
             attended_tokens=min(seq_len, self.sliding_window or seq_len),
         )
+
+    def muon_head_partitions(
+        self, heads_per_block: int, split_values: bool
+    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        partitions = qkv_head_partitions(
+            self, self.num_heads, self.num_key_value_heads, self.head_dim, heads_per_block, split_values
+        )
+        return partitions | {self.gate_proj.weight: head_partitions(self.num_heads, (self.head_dim,), heads_per_block)}
 
 
 class AfmoeFlashAttention(AfmoeAttentionBase):

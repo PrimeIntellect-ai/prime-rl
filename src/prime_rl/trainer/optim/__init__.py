@@ -1,14 +1,23 @@
+from collections import defaultdict
+
 import torch
 from torch import nn
 from torch.optim import AdamW, Optimizer
 
 from prime_rl.configs.components.trainer.model import OffloadMode
-from prime_rl.configs.components.trainer.optim import OptimizerConfig
+from prime_rl.configs.components.trainer.optim import (
+    DimuonConfig,
+    MuonConfig,
+    MuonHeadsConfig,
+    OptimizerConfig,
+)
 from prime_rl.trainer.models.fusions import get_model_packed_parameters
+from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.ngram import NGramTable
+from prime_rl.trainer.models.layers.norms import Norm
 from prime_rl.trainer.optim.base import OffloadOptimizer as OffloadOptimizer
 from prime_rl.trainer.optim.base import OptimizerLike
-from prime_rl.trainer.optim.muon import Muon
+from prime_rl.trainer.optim.muon import Muon, build_newton_schulz
 from prime_rl.trainer.optim.offload import (
     FullCPUOffloadOptimizer,
     GradientOffloadManager,
@@ -19,6 +28,13 @@ from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.utils.logger import get_logger
+
+try:
+    from fla.modules import FusedRMSNormGated
+
+    _NORM_MODULES: tuple[type[nn.Module], ...] = (Norm, nn.LayerNorm, nn.RMSNorm, FusedRMSNormGated)
+except ImportError:
+    _NORM_MODULES = (Norm, nn.LayerNorm, nn.RMSNorm)
 
 
 def setup_optimizer(
@@ -65,7 +81,7 @@ def setup_optimizer(
                 if group["algorithm"] == "muon"
                 for param in group["params"]
             }
-            matrix_partitions = _matrix_partitions(model, muon_params)
+            matrix_partitions = muon_matrix_partitions(model, muon_params, config.heads)
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
@@ -108,7 +124,7 @@ def _create_optimizer(
                 eps=config.eps,
                 fused=fused_adamw,
             )
-        case "muon":
+        case "muon" | "dimuon":
             return _create_muon_optimizer(config, named_params, model, lr, cpu_masters)
         case "sign_sgd":
             return SignSGD(
@@ -118,90 +134,171 @@ def _create_optimizer(
             )
 
 
-def _create_muon_optimizer(
-    config: OptimizerConfig,
+def muon_param_groups(
+    config: MuonConfig,
     named_params: list[tuple[str, nn.Parameter]],
-    model: nn.Module | None,
-    lr: float | None = None,
-    cpu_masters: bool = False,
-) -> Optimizer:
-    # By name: under full offload, ``named_params`` holds the CPU masters, which carry the model parameters' names
-    ngram_table_names = set()
+    model: nn.Module | None = None,
+) -> list[dict]:
+    """Partition ``named_params`` into Muon/Dimuon, AdamW (decayed and optional no-decay), and optional Sinkhorn
+    embedding param groups."""
+    # Match by name: under full offload, ``named_params`` holds the CPU masters, which carry the model params' names.
+    ngram_table_names: set[str] = set()
+    norm_param_names: set[str] = set()
     if model is not None:
         ngram_table_params = {
             p for module in model.modules() if isinstance(module, NGramTable) for p in module.parameters()
         }
-        ngram_table_names = {n for n, p in model.named_parameters() if p in ngram_table_params}
+        norm_params = {
+            p for module in model.modules() if isinstance(module, _NORM_MODULES) for p in module.parameters()
+        }
+        for n, p in model.named_parameters():
+            if p in ngram_table_params:
+                ngram_table_names.add(n)
+            if p in norm_params:
+                norm_param_names.add(n)
 
-    def muon_enabled(n, p):
+    def is_embedding(n: str, p: nn.Parameter) -> bool:
+        return p.ndim == 2 and ("lm_head" in n or "embed_tokens" in n or n in ngram_table_names)
+
+    def muon_enabled(n: str, p: nn.Parameter) -> bool:
         if p.ndim < 2:
             return False
-        if "lm_head" in n:
-            return False
-        if "embed_tokens" in n:
-            return False
-        if n in ngram_table_names:
+        if "lm_head" in n or "embed_tokens" in n or n in ngram_table_names:
             return False
         # Expert biases should not go to Muon (and would also raise under EP).
         if "mlp.experts" in n and n.endswith("_bias"):
             return False
         return True
 
-    muon_params = []
-    expert_params = []
-    router_params = []
-    adamw_params = []
-    for n, p in named_params:
-        if p.requires_grad and muon_enabled(n, p):
+    def decayed(n: str, p: nn.Parameter) -> bool:
+        if config.decay_bias_and_scales:
+            return True
+        return not (n.endswith("bias") or (p.ndim < 2 and n not in norm_param_names))
+
+    def route(n: str, p: nn.Parameter) -> str:
+        if config.embeddings is not None and is_embedding(n, p):
+            return "ngram" if n in ngram_table_names else "embeddings"
+        if muon_enabled(n, p):
             if "mlp.experts" in n:
-                expert_params.append(p)
-            elif "mlp.router" in n:
-                router_params.append(p)
-            else:
-                muon_params.append(p)
-        elif p.requires_grad:
-            adamw_params.append(p)
-        else:
-            pass
+                return "experts"
+            if "mlp.router" in n:
+                return "router"
+            return "matrix"
+        return "adamw" if decayed(n, p) else "no_decay"
+
+    routed: dict[str, list[nn.Parameter]] = defaultdict(list)
+    for n, p in named_params:
+        if p.requires_grad:
+            routed[route(n, p)].append(p)
 
     # The groups (and their order) and keys that Muon checkpoints have always had, so checkpoints resume either way.
     # The expert group's mesh name is not read here, and a load keeps the run's own (RUN_PARAM_GROUP_KEYS).
-    param_groups = [dict(params=muon_params, algorithm="muon")]
-    if expert_params:
-        param_groups.append(dict(params=expert_params, algorithm="muon", distributed_mesh_name=None))
-    if router_params:
-        param_groups.append(dict(params=router_params, algorithm="muon"))
-    param_groups.append(dict(params=adamw_params, algorithm="adamw"))
+    matrix_algorithm = "dimuon" if config.type == "dimuon" else "muon"
+    matrix_group: dict = dict(algorithm=matrix_algorithm)
+    groups: dict[str, dict] = {
+        "matrix": matrix_group,
+        "experts": dict(matrix_group, distributed_mesh_name=None),
+        "router": matrix_group,
+        "adamw": dict(algorithm="adamw"),
+        "no_decay": dict(algorithm="adamw", weight_decay=0.0),
+    }
+    if config.embeddings is not None:
+        e = config.embeddings
+        sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=e.tau, iters=e.iters)
+        groups |= {
+            "embeddings": dict(sinkhorn, lr_scale=1.0),
+            "ngram": dict(sinkhorn, lr_scale=e.ngram_lr_scale),
+        }
+    # The main matrix and AdamW groups always exist, even if empty.
+    return [dict(params=routed[k], **g) for k, g in groups.items() if routed[k] or k in ("matrix", "adamw")]
 
-    partitions = {}
+
+def _create_muon_optimizer(
+    config: MuonConfig,
+    named_params: list[tuple[str, nn.Parameter]],
+    model: nn.Module | None,
+    lr: float | None = None,
+    cpu_masters: bool = False,
+) -> Optimizer:
+    param_groups = muon_param_groups(config, named_params, model)
+
+    partitions: dict[nn.Parameter, tuple[int, ...]] = {}
     if model is not None and not cpu_masters:
-        muon_params = {p for group in param_groups if group["algorithm"] == "muon" for p in group["params"]}
-        partitions = _matrix_partitions(model, muon_params)
+        matrix_params = {
+            p for group in param_groups if group["algorithm"] in ("muon", "dimuon") for p in group["params"]
+        }
+        partitions = muon_matrix_partitions(model, matrix_params, config.heads)
+
+    schedule = build_newton_schulz(
+        method=config.newton_schulz.method,
+        steps=config.newton_schulz.steps,
+        refine_steps=config.newton_schulz.refine_steps,
+        dtype=config.newton_schulz.dtype,
+    )
+    damping = config.damping if isinstance(config, DimuonConfig) else 1e-4
+    bf16_momentum = config.bf16_momentum if isinstance(config, DimuonConfig) else False
 
     # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
     return (CPUMasterMuon if cpu_masters else Muon)(
         param_groups,
-        lr=lr,
+        lr=lr if lr is not None else config.lr,
         mu=config.mu,
         betas=(config.betas1, config.betas2),
         weight_decay=config.weight_decay,
         epsilon=config.eps,
         nesterov=config.nesterov,
         update_rms=config.update_rms,
-        newton_schulz=config.newton_schulz_schedule,
+        newton_schulz=schedule,
+        damping=damping,
+        bf16_momentum=bf16_momentum,
         matrix_partitions=partitions,
     )
 
 
-def _matrix_partitions(model: nn.Module, params: set[nn.Parameter]) -> dict[nn.Parameter, tuple[int, ...]]:
+def muon_matrix_partitions(
+    model: nn.Module,
+    params: set[nn.Parameter],
+    heads: MuonHeadsConfig | None = None,
+) -> dict[nn.Parameter, tuple[int, ...]]:
     """The row counts of the matrices packed into each of ``params``, by parameter.
 
-    Runtime fusions pack several logical matrices into one physical parameter. Muon orthogonalizes each of them
-    separately, so a packed parameter trains exactly as the matrices it replaces would. Packed biases and frozen
-    parameters are not Muon's."""
-    partitions = {}
+    Runtime fusions, ``GroupedLinear`` layers, and optional per-head partitions pack several logical matrices into
+    one physical parameter. Muon/Dimuon orthogonalizes each of them separately, so a packed parameter trains as the
+    matrices it replaces would. Packed biases and frozen parameters are not Muon's.
+    """
+    partitions: dict[nn.Parameter, tuple[int, ...]] = {}
     for packed_info in get_model_packed_parameters(model):
         sizes = packed_info.spec.muon_matrix_partitions(packed_info.parameter)
         if sizes is not None and packed_info.parameter in params:
             partitions[packed_info.parameter] = tuple(sizes)
+    for module in model.modules():
+        if isinstance(module, GroupedLinear) and module.weight in params:
+            partitions[module.weight] = (module.out_features // module.n_groups,) * module.n_groups
+    if heads is not None:
+        partitions |= muon_head_partitions(model, params, heads)
+    return partitions
+
+
+def muon_head_partitions(
+    model: nn.Module, muon_params: set[nn.Parameter], heads: MuonHeadsConfig
+) -> dict[nn.Parameter, tuple[int, ...]]:
+    """Per-head Muon: the matrix partitions of every attention module's head projections (``optim.heads``).
+
+    Every attention module implements ``muon_head_partitions(heads_per_block, split_values)`` and accounts for
+    all of its Muon parameters, either partitioning them or mapping them to None (kept whole). An attention
+    module without the method raises rather than silently skipping per-head orthogonalization.
+    """
+    partitions: dict[nn.Parameter, tuple[int, ...]] = {}
+    for name, module in model.named_modules():
+        if not hasattr(module, "muon_head_partitions"):
+            if name.endswith("self_attn"):
+                raise NotImplementedError(f"optim.heads does not support {type(module).__name__} ({name})")
+            continue
+        module_partitions = module.muon_head_partitions(heads.per_block, heads.split_values)
+        missed = [n for n, p in module.named_parameters() if p in muon_params and p not in module_partitions]
+        if missed:
+            raise ValueError(f"{type(module).__name__} ({name}) does not partition or keep whole: {missed}")
+        for param, sizes in module_partitions.items():
+            if param in muon_params and sizes is not None:
+                partitions[param] = tuple(sizes)
     return partitions

@@ -20,6 +20,7 @@ from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
+    MuonConfig,
     OptimizerConfig,
     SchedulerConfig,
     validate_scheduler,
@@ -79,6 +80,23 @@ class BaseTrainerConfig(BaseConfig):
             self.model.freeze_moe_router = self.auto_freeze_moe_router
         if self.optim.weight_decay == "auto":
             self.optim.weight_decay = self.auto_weight_decay
+        return self
+
+    @model_validator(mode="after")
+    def validate_muon_options(self):
+        if not isinstance(self.optim, MuonConfig):
+            return self
+        if self.model.lora is not None and self.optim.heads is not None:
+            raise ValueError("optim.heads is incompatible with LoRA: the adapters are not split by head")
+        if self.model.offload == "full":
+            if self.optim.type == "dimuon":
+                raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
+            if self.optim.embeddings is not None:
+                raise ValueError(
+                    "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
+                )
+            if self.optim.newton_schulz.dtype != "bf16":
+                raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
         return self
 
     @model_validator(mode="after")

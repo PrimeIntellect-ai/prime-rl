@@ -42,9 +42,10 @@ from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
 )
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain
 from prime_rl.trainer.models.layers.activations import SoftcappedSwiglu
+from prime_rl.trainer.models.layers.attn import head_partitions, qkv_head_partitions
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
-from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.trainer.models.layers.norms import Norm, RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.ulysses_attn import (
     _all_to_all_head_to_seq,
     _all_to_all_seq_to_head,
@@ -62,7 +63,7 @@ flex_attention = torch.compile(_flex_attention, dynamic=False)
 BLOCK_SIZE = 128
 
 
-class Inkling2UnweightedRMSNorm(nn.Module):
+class Inkling2UnweightedRMSNorm(Norm):
     def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
@@ -224,6 +225,24 @@ class Inkling2Attention(nn.Module):
 
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
+
+    def muon_head_partitions(
+        self, heads_per_block: int, split_values: bool
+    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # q/k/v, per-channel output gate g_proj, and per-head relative-bias r_proj split along rows by head;
+        # sink_proj (1 row/head), clip scales, relative logit table, and short convolutions stay whole.
+        partitions = qkv_head_partitions(
+            self, self.num_heads, self.num_kv_heads, self.head_dim, heads_per_block, split_values
+        )
+        whole = {p: None for p in self.parameters() if p not in partitions}
+        return (
+            whole
+            | partitions
+            | {
+                self.g_proj.weight: head_partitions(self.num_heads, (self.head_dim,), heads_per_block),
+                self.r_proj.weight: head_partitions(self.num_heads, (self.d_rel,), heads_per_block),
+            }
+        )
 
     def forward(
         self,
