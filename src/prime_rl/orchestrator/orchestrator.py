@@ -1473,23 +1473,29 @@ class Orchestrator:
         await self.sweep_snapshots()
 
     def cleanup_prefix_replay_files(self, restore_paths: list[str]) -> None:
-        """Unlink confined local ``.restore`` files no longer needed by prefix replay."""
-        allowed_roots: list[Path] = [self.config.output_dir]
+        """Unlink confined local ``.restore`` files under ``prefix_replay/`` no longer needed."""
+        roots: list[Path] = [self.config.output_dir / "prefix_replay"]
         ckpt_manager = getattr(self, "ckpt_manager", None)
         if ckpt_manager is not None:
             ckpt_dir = getattr(ckpt_manager, "ckpt_dir", None)
             if ckpt_dir is not None:
-                allowed_roots.append(ckpt_dir)
-                allowed_roots.append(ckpt_dir.parent)
+                roots.append(ckpt_dir / "prefix_replay")
+                roots.append(ckpt_dir.parent / "prefix_replay")
+        allowed_roots = list(dict.fromkeys(roots))
         for path in restore_paths:
             resolved: Path | None = None
             last_exc: ValueError | None = None
             for root in allowed_roots:
                 try:
-                    resolved = confined(path, root=root)
-                    break
+                    candidate = confined(path, root=root)
                 except ValueError as exc:
                     last_exc = exc
+                    continue
+                if candidate.suffix != ".restore":
+                    last_exc = ValueError(f"path {path!r} is not a .restore file")
+                    continue
+                resolved = candidate
+                break
             if resolved is None:
                 get_logger().warning(f"Refusing to remove prefix-replay restore file: {last_exc}")
                 continue
