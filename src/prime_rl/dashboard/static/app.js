@@ -209,7 +209,7 @@ async function selectRun(name, deferTab = false) {
   syncDressedSelects();
   state.meta = state.runs.find((r) => r.name === name) ?? (await api(`/api/runs/${encodeURIComponent(name)}`));
   state.metrics = {
-    ...state.metrics, version: null, columns: [], active: null, tiles: null,
+    ...state.metrics, matches: null, version: null, columns: [], active: null, tiles: null,
     loaded: false, fetching: false, offset: 0, byKey: new Map(), charts: [], renderedKeys: -1,
     timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null,
     evalEtag: null, evalCount: 0, evalCost: null, evalSeries: null, allStrips: new Set(),
@@ -2061,7 +2061,7 @@ function renderMetricsBody() {
   m.charts = [];
   m.tiles = new Set();
   m.dirty = false;
-  m.refresh = true;
+  m.refresh ||= state.tab === "overview";
   if (!isChartTab()) {
     m.renderedKeys = -1; // nothing on screen: the next chart tab renders afresh
     return;
@@ -2099,13 +2099,13 @@ function renderMetricsBody() {
           c.u.root.parentElement.remove();
           c.u.destroy();
           c.u = null;
+          m.refresh ||= !m.charts.some(chart => chart.u);
         }
       }
-      if (!m.active?.size && !entries.some(en => en.target.__entry)) return;
-      m.refresh = true;
-      if (!m.fetching && rowsChartHere()) fetchMetrics();
+      m.refresh ||= entries.some(en => en.isIntersecting && en.target.__entry);
+      if (m.refresh && !m.fetching && rowsChartHere()) fetchMetrics();
     },
-    { root: body, rootMargin: "400px" }
+    { root: body, rootMargin: "120px" }
   );
   if (state.tab === "overview" && state.meta?.type === "eval") {
     renderEvalPane(body);
@@ -2139,6 +2139,7 @@ function renderMetricsBody() {
         else div.remove();
       } else applyPaneOrder(grid);
     }
+    if (!m.fetching) queueMicrotask(fetchMetrics);
     if (activeFilter && !body.children.length)
       body.innerHTML = emptyState("no keys match", "no overview panels match the filter");
     body.scrollTop = scrollTop;
@@ -2188,12 +2189,11 @@ function keyTrend(key) {
 }
 
 function keysMatching(regex, store = state.metrics) {
-  if (!store.byKey.size) return [];
-  if (!store.matches.has(regex)) {
-    const re = new RegExp(`^(?:${regex})$`);
-    store.matches.set(regex, [...store.byKey.keys()].filter(k => re.test(k)).sort());
-  }
-  return store.matches.get(regex);
+  if (store.matches?.has(regex)) return store.matches.get(regex);
+  const re = new RegExp(`^(?:${regex})$`);
+  const keys = [...store.byKey.keys()].filter(k => re.test(k)).sort();
+  store.matches?.set(regex, keys);
+  return keys;
 }
 
 /* the change from the base value beside a tile's headline, green when it moved the right way */
@@ -2309,7 +2309,7 @@ async function fetchConfigText(file) {
   );
   let text = data.content;
   try {
-    text = JSON.stringify(JSON.parse(text), null, 2);
+    if (file !== "resolved") text = JSON.stringify(JSON.parse(text), null, 2);
   } catch {
     /* show raw content if not valid JSON */
   }
@@ -2544,10 +2544,9 @@ async function loadConfigAttempt() {
   state.config.files = data.files;
   renderConfigAttempts();
   const commandFile = configFileFor("command");
-  const command = commandFile && fetchConfigText(commandFile);
   const current = configFileFor(state.config.fmt) || configFileFor("toml") || configFileFor("json");
-  const [commandText] = await Promise.all([command, current && fetchConfigText(current)]);
-  state.config.commandText = commandText || "";
+  const command = commandFile ? fetchConfigText(commandFile) : "";
+  [state.config.commandText] = await Promise.all([command, current && fetchConfigText(current)]);
   renderConfigCommand();
   if (!configFileFor("toml") && !configFileFor("json")) {
     renderConfigFormat();
@@ -2603,24 +2602,29 @@ function ansiToHtml(raw) {
 }
 
 const logDecoder = new TextDecoder("utf-8", {ignoreBOM: true});
-function logText({bytes, start, end}) {
-  return logDecoder.decode(bytes.subarray(start, end)).replace(TEE_RE, "");
+const logChunks = new Map();
+function logText({bytes, index}) {
+  if (!logChunks.size) queueMicrotask(() => logChunks.clear());
+  else if (logChunks.size > 32) logChunks.clear();
+  if (!logChunks.has(bytes)) logChunks.set(bytes, logDecoder.decode(bytes).split("\n"));
+  return logChunks.get(bytes)[index].replace(TEE_RE, "");
 }
 
 function parseLines(text, file) {
-  const bytes = new TextEncoder().encode(text + "\n");
   const entries = [];
-  for (let start = 0, end; start < bytes.length; start = end + 1) {
-    end = bytes.indexOf(10, start);
-    if (end === start) continue;
-    const plain = logText({bytes, start, end}).replace(ANSI_RE, "");
+  const rows = text.split("\n");
+  let bytes;
+  for (const [i, rawLine] of rows.entries()) {
+    if (i % 512 === 0) bytes = new TextEncoder().encode(rows.slice(i, i + 512).join("\n"));
+    if (rawLine === "") continue;
+    const plain = rawLine.replace(TEE_RE, "").replace(ANSI_RE, "");
     const timeMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?(\d\d):(\d\d):(\d\d)\b/);
     const levelMatch = plain.match(/^(?:\d{4}-\d{2}-\d{2} )?\d\d:\d\d:\d\d\s+(DEBUG|INFO|SUCCESS|WARNING|ERROR|CRITICAL)\b/);
     entries.push({
       rawTime: timeMatch ? +timeMatch[1] * 3600 + +timeMatch[2] * 60 + +timeMatch[3] : null,
       ownLevel: levelMatch ? levelMatch[1] : null,
       router: plain.includes("vllm_router_rs"),
-      bytes, start, end,
+      bytes, index: i % 512,
       component: file.component,
       gseq: state.logs.gseq++,
       t: 0,
@@ -2832,8 +2836,7 @@ function renderLogPane(el) {
   const old = stream.shown ?? [];
   stream.shown = shown;
   const drop = old.indexOf(shown[0]);
-  const overlap = drop < 0 || drop > 512 ? [] : old.slice(drop);
-  const keep = overlap.every((line, i) => shown[i] === line) ? overlap.length : 0;
+  const keep = drop >= 0 && drop <= 512 && old.slice(drop).every((line, i) => shown[i] === line) ? old.length - drop : 0;
   const row = (line) =>
     `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
     `<span class="ltext">${ansiToHtml(logText(line))}</span></div>`;
@@ -2846,11 +2849,8 @@ function renderLogPane(el) {
     for (const {target, isIntersecting} of entries)
       if (target.isConnected && target.nextElementSibling?.nextElementSibling && !!target.firstElementChild !== isIntersecting)
         paint(target, isIntersecting);
-  }, {root: stream, rootMargin: "400px"});
-  if (!keep) {
-    stream.observer.disconnect();
-    stream.replaceChildren();
-  } else for (let left = drop; left > 0;) {
+  }, {root: stream, rootMargin: "180px"});
+  for (let left = keep ? drop : old.length; left > 0;) {
     const block = stream.firstElementChild;
     left -= block.lines.splice(0, left).length;
     if (block.lines.length) paint(block, !!block.firstElementChild);
@@ -2859,10 +2859,10 @@ function renderLogPane(el) {
       block.remove();
     }
   }
-  const blocks = Object.values(Object.groupBy(shown.slice(keep), (_, i) => Math.floor(i / 48)));
-  for (const lines of blocks) {
+  for (let i = keep; i < shown.length; i += 32) {
+    const lines = shown.slice(i, i + 32);
     let block = stream.lastElementChild;
-    if (!block || block.lines.length + lines.length > 48) {
+    if (!block || block.lines.length + lines.length > 32) {
       block = document.createElement("div");
       block.className = "log-block";
       block.lines = [];
@@ -2871,7 +2871,7 @@ function renderLogPane(el) {
     }
     block.lines.push(...lines);
     if (block.firstElementChild) block.insertAdjacentHTML("beforeend", lines.map(row).join(""));
-    else paint(block, lines === blocks.at(-1) || lines === blocks.at(-2));
+    else paint(block, i + 64 >= shown.length);
   }
   el.querySelector(".lp-count").textContent = `${fmtCompact(lines.length)} lines`;
   if (pinned) stream.scrollTop = stream.scrollHeight;
@@ -2982,9 +2982,17 @@ function clampStep() {
   if (traces.mode === "step" && !steps.includes(traces.step)) traces.step = steps.at(-1) ?? null;
 }
 
-function stepCells(steps, perCell, idx) {
+function renderStepControl() {
+  const traces = state.traces;
+  const steps = traces.steps;
+  const idx = steps.findIndex((s) => s.step === traces.step);
+  // over thousands of steps one block per step floods the DOM — cap the bar and
+  // let each block stand for a bucket of steps (click selects the bucket's last)
+  const perCell = Math.max(1, Math.ceil(steps.length / 240));
+  const bar = $("#step-blocks");
+  if (bar.steps === steps && bar.selected === idx) return;
   const cells = [];
-  for (let b = 0; b * perCell < steps.length; b++) {
+  for (let b = 0; bar.steps !== steps && b * perCell < steps.length; b++) {
     const slice = steps.slice(b * perCell, (b + 1) * perCell);
     const hasEval = slice.some((s) => s.kinds.includes("eval"));
     const last = b * perCell + slice.length - 1;
@@ -2995,30 +3003,21 @@ function stepCells(steps, perCell, idx) {
     );
   }
   if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
-  return cells.join("");
-}
-
-function renderStepControl() {
-  const {steps, step} = state.traces;
-  const idx = steps.findIndex(s => s.step === step);
-  // Cap the bar at 240 cells, even for long runs.
-  const perCell = Math.max(1, Math.ceil(steps.length / 240));
-  const bar = $("#step-blocks");
   if (bar.steps !== steps) {
-    bar.innerHTML = stepCells(steps, perCell, idx);
+    bar.innerHTML = cells.join("");
     bar.steps = steps;
-  } else if (bar.selected !== idx) {
+  } else {
     for (let b = 0; b < bar.children.length; b++) bar.children[b].classList.toggle("on", b * perCell <= idx);
   }
   bar.selected = idx;
   $("#step-prev").disabled = idx <= 0;
   $("#step-next").disabled = idx < 0 || idx >= steps.length - 1;
-  const info = stepInfo(step);
+  const info = stepInfo(traces.step);
   const hasEval = info?.kinds.includes("eval");
   $("#step-label").innerHTML =
-    step == null
+    traces.step == null
       ? `<span class="muted">no steps yet</span>`
-      : `step ${step}${steps.length > 1 ? `<span class="muted">/${steps[steps.length - 1].step}</span>` : ""}` +
+      : `step ${traces.step}${steps.length > 1 ? `<span class="muted">/${steps[steps.length - 1].step}</span>` : ""}` +
         (hasEval ? ' <span class="eval-dot" title="eval rollouts"></span>' : "");
 }
 
@@ -3139,6 +3138,7 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
   } catch {
     if (state.traces !== traces || key !== traceKey()) return;
     // no finished stream yet: the live rollouts (if any) are the whole table
+    traces.etag = null;
     traces.episodes = [];
     traces.total = 0;
     $("#trace-status").textContent = traceStatusText(0);
@@ -3310,11 +3310,14 @@ function histTipHtml(start, count, bin) {
 }
 
 const shortTime = {hour: "2-digit", minute: "2-digit"};
-const minuteClock = new Intl.DateTimeFormat([], shortTime);
-const secondClock = new Intl.DateTimeFormat([], {...shortTime, second: "2-digit"});
-const dayStamp = new Intl.DateTimeFormat([], {month: "short", day: "numeric"});
-const fmtClock = (t, seconds = true) => (seconds ? secondClock : minuteClock).format(t * 1000);
-const fmtDay = (t) => dayStamp.format(t * 1000);
+const clock = (options) => {
+  let formatter;
+  return t => (formatter ??= new Intl.DateTimeFormat([], options)).format(t * 1000);
+};
+const minuteClock = clock(shortTime);
+const secondClock = clock({...shortTime, second: "2-digit"});
+const fmtDay = clock({month: "short", day: "numeric"});
+const fmtClock = (t, seconds = true) => (seconds ? secondClock : minuteClock)(t);
 
 function fmtBin(seconds) {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -4577,7 +4580,7 @@ function renderMessages(ep, trace, branches) {
   // long traces render in chunks as the reader scrolls — a 1MB episode with
   // hundreds of turns paints the first screen immediately; a highlight past the
   // first chunk forces enough entries into the DOM to scroll to
-  const CHUNK = 30;
+  const CHUNK = Math.max(12, Math.ceil(window.innerHeight / 40) - 6);
   const lastMark = Math.max(-1, ...[...hlByNode.keys()].map((n) => entryPath.indexOf(resultOwners.get(n) ?? n)));
   const targetPosition = pendingTimelineNode == null ? -1 : entryPath.indexOf(resultOwners.get(pendingTimelineNode) ?? pendingTimelineNode);
   // A live view follows the newest turns. Keep all entries already read across refreshes.
@@ -5792,8 +5795,8 @@ function paintReplay(force = false) {
   replay.lastFrame = frame;
   const previousScrollTop = output.scrollTop;
   let cursor = replay.cursor;
-  if (!cursor || cursor.events !== replay.events || cursor.thinking !== replay.showThinking || cursor.at > replay.elapsed)
-    cursor = replay.cursor = { events: replay.events, thinking: replay.showThinking, count: 0, tools: new Map() };
+  if (!cursor || cursor.events !== replay.events || cursor.at > replay.elapsed)
+    cursor = replay.cursor = { events: replay.events, count: 0, tools: new Map() };
   cursor.at = replay.elapsed;
   const pendingTools = cursor.tools;
   while (output.childElementCount > cursor.count) output.lastElementChild.remove();
@@ -5831,10 +5834,8 @@ function setReplayThinking(show) {
   replay.showThinking = show;
   const control = $("#replay-show-thinking");
   if (control) control.checked = show;
-  if (!replay.events.some(({node}) => node.message?.reasoning_content != null || node.message?.reasoning != null)) {
-    if (replay.cursor) replay.cursor.thinking = show;
-    return;
-  }
+  if (!replay.events.some(({ node }) => node.message?.reasoning_content != null || node.message?.reasoning != null)) return;
+  replay.cursor = null;
   replay.lastFrame = -1;
   paintReplay(true);
 }
@@ -5904,7 +5905,6 @@ function renderReplay(trace, branches) {
     `<option value="2">2×</option><option value="4">4×</option><option value="8" selected>8×</option>` +
     `<option value="16">16×</option><option value="32">32×</option></select></div>` +
     `<div id="replay-output" class="replay-output-pane"></div></div>`;
-  paintReplay(true);
   playReplay();
 }
 

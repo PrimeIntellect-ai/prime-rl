@@ -696,7 +696,7 @@ mark.hit {
   word-break: break-word;
   font-family: var(--font-mono);
 }
-.log-block:nth-last-child(n+3) { content-visibility: auto; contain-intrinsic-block-size: auto 48lh; }
+.log-block:nth-last-child(n+3) { content-visibility: auto; contain-intrinsic-block-size: auto 32lh; }
 .ll { display: flex; gap: 8px; }
 .ll:hover { background: var(--grey-2); }
 .ll .ltext { flex: 1; min-width: 0; }
@@ -1331,6 +1331,7 @@ details.entry[open] > summary { border-bottom: 1px solid var(--hairline); }
 details.entry[open] > summary > .entry-preview { visibility: hidden; }
 .entry-chev { color: var(--grey-4); font-size: 10px; transition: transform 0.12s; }
 details.entry[open] > summary .entry-chev { transform: rotate(90deg); }
+#tm-messages details.entry > .entry-body, .replay-event:nth-last-child(n+7) { content-visibility: auto; contain-intrinsic-block-size: auto 12lh; }
 .entry-body { padding: 10px 14px; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--grey-5); }
 .chip {
   font-size: 10px;

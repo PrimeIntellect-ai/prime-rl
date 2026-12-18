@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import math
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -679,7 +680,7 @@ class MetricColumns:
             if stop <= start or slot + 1 >= width:
                 continue
             self.file.seek(pos + slot * 4)
-            left, right = np.frombuffer(self.file.read(8), dtype=np.uint32).tolist()
+            left, right = struct.unpack("=II", self.file.read(8))
             if right > left:
                 self.file.seek(pos + width * 4 + left * 16)
                 pairs.fromfile(self.file, (right - left) * 2)
@@ -1705,17 +1706,18 @@ def cohort_rows(run_dir: Path) -> list[dict]:
 
 def filter_rows(rows, step=None, kind=None, env=None, episode=None, trace=None, ok=None, start=None, end=None):
     # Filter one column at a time, narrowing the common step query first.
+    get = getattr if rows and isinstance(rows[0], BrowseRow) else dict.get
     for key, value in (("step", step), ("kind", kind or None), ("env", env or None), ("id", episode)):
         if value is not None:
-            rows = [r for r in rows if r.get(key) == value]
+            rows = [r for r in rows if get(r, key) == value]
     if trace is not None:
-        rows = [r for r in rows if trace in (r.get("trace_ids") or ())]
+        rows = [r for r in rows if trace in (get(r, "trace_ids") or ())]
     if ok is not None:
-        rows = [r for r in rows if bool(r.get("ok")) == ok]
+        rows = [r for r in rows if bool(get(r, "ok")) == ok]
     if start is not None:
-        rows = [r for r in rows if (r.get("arrival") or 0) >= start]
+        rows = [r for r in rows if (get(r, "arrival") or 0) >= start]
     if end is not None:
-        rows = [r for r in rows if (r.get("arrival") or 0) < end]
+        rows = [r for r in rows if (get(r, "arrival") or 0) < end]
     return rows
 
 
