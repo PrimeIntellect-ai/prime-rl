@@ -72,7 +72,7 @@ ENCODER = msgspec.msgpack.Encoder(enc_hook=lambda value: value.tolist())
 def sink(*, batch_size=100, names=("test",), group_size=None) -> TrainSink:
     config = OrchestratorConfig(batch_size=batch_size, max_staleness=8)
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1),
+        config=SimpleNamespace(group_size=1, min_pass_rate=0.0, max_pass_rate=1.0),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
@@ -773,7 +773,9 @@ def test_the_orchestrator_saves_and_resumes_its_unshipped_work(tmp_path):
 
 def train_env(name: str, num_tasks: int = 4) -> SimpleNamespace:
     tasks = [vf.Task(vf.TaskData(idx=i, prompt=f"task {i}")) for i in range(num_tasks)]
-    config = SimpleNamespace(ratio=1.0, curriculum=CurriculumConfig(), group_size=2)
+    config = SimpleNamespace(
+        ratio=1.0, curriculum=CurriculumConfig(), group_size=2, min_pass_rate=0.0, max_pass_rate=1.0
+    )
     return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=num_tasks, config=config)
 
 

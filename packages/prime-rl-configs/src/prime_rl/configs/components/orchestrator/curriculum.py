@@ -21,23 +21,15 @@ class DifficultyPoolConfig(BaseConfig):
     """Relative per-task sampling weight."""
 
 
-def default_difficulty_pools() -> dict[str, DifficultyPoolConfig]:
-    return {
-        "hard": DifficultyPoolConfig(threshold=0.25, weight=1.0),
-        "normal": DifficultyPoolConfig(threshold=0.75, weight=1.0),
-        "easy": DifficultyPoolConfig(threshold=1.0, weight=0.0),
-    }
-
-
 class DifficultyPoolSamplerConfig(BaseConfig):
-    """Task sampler that puts each scored task in a pool by its latest group mean reward, and samples
-    tasks by the weight of their pool. The pool with the highest threshold also takes higher rewards.
-    Requires a finite taskset."""
+    """Sample finite tasks whose latest trainable group falls within the source's pass-rate window."""
 
     type: Literal["difficulty_pool"] = "difficulty_pool"
 
-    pools: dict[str, DifficultyPoolConfig] = Field(default_factory=default_difficulty_pools)
-    """Named pools ordered by their reward thresholds."""
+    pools: dict[str, DifficultyPoolConfig] | None = None
+    """By default, fully solved tasks have weight zero and other observed tasks in the window
+    have weight one. Explicit pools replace those weights using the latest group mean reward.
+    The highest threshold also takes higher rewards. The pass-rate window always applies."""
 
     unseen_weight: float = Field(1.0, ge=0)
     """Relative per-task sampling weight of tasks without a score yet."""
@@ -47,6 +39,8 @@ class DifficultyPoolSamplerConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_pools(self):
+        if self.pools is None:
+            return self
         if not self.pools:
             raise ValueError("DifficultyPoolSampler requires at least one pool")
         thresholds = [pool.threshold for pool in self.pools.values()]
