@@ -244,7 +244,7 @@ class TrainSourceConfig(EnvConfig):
 
     @model_validator(mode="after")
     def _enable_end_of_rollout_checkpoint(self):
-        if "end_of_rollout" in prefix_replay_tag_configs(self.prefix_replay):
+        if isinstance(self.prefix_replay, dict) and "end_of_rollout" in self.prefix_replay:
             for agent in agent_config_fields(self.env).values():
                 if agent.client is not None:
                     continue

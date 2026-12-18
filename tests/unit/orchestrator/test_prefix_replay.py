@@ -975,22 +975,46 @@ def test_cleanup_prefix_replay_files_confines_restore_paths(tmp_path):
     from prime_rl.orchestrator.orchestrator import Orchestrator
 
     out_dir = tmp_path / "run_out"
-    out_dir.mkdir()
-    inside = out_dir / "ep.restore"
+    pr_dir = out_dir / "prefix_replay"
+    pr_dir.mkdir(parents=True)
+    inside = pr_dir / "ep.restore"
     inside.write_text("ok")
+
+    # Sibling files outside prefix_replay/ or with non-.restore suffix must NEVER be deleted.
+    root_restore = out_dir / "ep.restore"
+    root_restore.write_text("do-not-delete-root")
+    non_restore = pr_dir / "progress.pt"
+    non_restore.write_text("do-not-delete-pt")
+    ckpt_dir = tmp_path / "ckpt_root" / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_unrelated = ckpt_dir / "progress.pt"
+    ckpt_unrelated.write_text("do-not-delete-ckpt")
 
     outside = tmp_path / "outside.restore"
     outside.write_text("do-not-delete")
 
-    escape_link = out_dir / "escape.restore"
+    escape_link = pr_dir / "escape.restore"
     escape_link.symlink_to(outside)
 
     orch = Orchestrator.__new__(Orchestrator)
     orch.config = SimpleNamespace(output_dir=out_dir)
+    orch.ckpt_manager = SimpleNamespace(ckpt_dir=ckpt_dir)
 
-    orch.cleanup_prefix_replay_files([str(inside), str(outside), str(escape_link)])
+    orch.cleanup_prefix_replay_files(
+        [
+            str(inside),
+            str(root_restore),
+            str(non_restore),
+            str(ckpt_unrelated),
+            str(outside),
+            str(escape_link),
+        ]
+    )
 
     assert not inside.exists()
+    assert root_restore.exists()
+    assert non_restore.exists()
+    assert ckpt_unrelated.exists()
     assert outside.exists()
     assert escape_link.exists()
 
@@ -1149,7 +1173,7 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
     worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=_run_slot)
     worker._gate = None
     worker._slots = {}
-    worker._spilled = {}
+    worker._kept = {}
     worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
 
     req = RunRequest(
@@ -1771,3 +1795,165 @@ async def test_env_worker_injects_user_message_on_restore_and_message_only(tmp_p
         {"role": "assistant", "content": "4"},
         {"role": "user", "content": "Verify your answer."},
     ]
+
+
+@pytest.mark.asyncio
+async def test_worker_spills_pinned_checkpoint_fork_tag_and_late_cancel_unlinks(tmp_path):
+    """Spills durable pinned `Checkpoint.session['fork_tag']` checkpoints directly from
+    `trace.checkpoints` (matching verifiers#3529) and unlinks spilled `.restore` files
+    when the request's discard callback runs (failed send or late cancel)."""
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+    from verifiers.v1.trace import Checkpoint, Snapshot, TimeSpan
+
+    from prime_rl.env.types import RunRequest, TrainRequest
+    from prime_rl.env.worker import EnvWorker, read_restore
+    from prime_rl.utils.pathing import set_save_root
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        trace = _make_real_trace(num_nodes=3, tokens_per_node=2)
+        trace.checkpoints.append(
+            Checkpoint(
+                id="ck-eor-1",
+                node=2,
+                session={"fork_tag": "end_of_rollout", "state": {}, "info": {}},
+                snapshots={"workspace": Snapshot(id="snap-eor-1")},
+                time=TimeSpan(start=1.0, end=2.0),
+                captured=1.5,
+                pinned=True,
+            )
+        )
+        return vf.Episode(
+            id="ep-eor",
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[trace],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker._kept = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        train=TrainRequest(algo={}),
+        env_name="test_env",
+        group_id="g-eor",
+    )
+
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-eor-spill")
+        assert resp.head is not None
+        fps = extract_fork_points(resp.head["traces"][0]["info"])
+        assert len(fps) == 1
+        assert fps[0].tag == "end_of_rollout"
+        assert fps[0].prefix_nodes == 3
+        assert fps[0].restore_path is not None
+        assert {s["id"] for s in fps[0].all_snapshots()} == {"snap-eor-1"}
+        loaded = read_restore(fps[0].restore_path)
+        assert loaded is not None
+        _, point = loaded
+        assert point["checkpoints"][0]["id"] == "ck-eor-1"
+
+        # Simulating a failed send or late cancel invokes the combined discard callback in _kept.
+        from pathlib import Path
+
+        discard = worker._kept.pop(b"req-eor-spill")
+        assert Path(fps[0].restore_path).exists()
+        discard()
+        assert not Path(fps[0].restore_path).exists()
+    finally:
+        set_save_root(None)
+
+
+@pytest.mark.asyncio
+async def test_failed_checkpoint_resume_does_not_mask_fresh_rollout(tmp_path):
+    """When `req.restore` cannot be read, the worker restarts fresh and must NOT mask
+    prefix nodes or stamp `FORK_DEPTH_KEY` on the newly generated rollout."""
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker
+    from prime_rl.utils.pathing import set_save_root
+
+    returned_trace = _make_real_trace(num_nodes=4, tokens_per_node=2)
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        return vf.Episode(
+            id="ep-fresh",
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[returned_trace],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker._kept = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g-resume",
+        restore=str(tmp_path / "missing.restore"),
+        fork_point=ForkPoint(tag="end_of_rollout", prefix_nodes=2, depth=1).model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        await worker._run(req, b"client-1", b"req-missing-restore")
+    finally:
+        set_save_root(None)
+
+    assert FORK_DEPTH_KEY not in returned_trace.info
+    # None of the freshly generated nodes were masked out.
+    assert all(node.loss_weights is None or all(w > 0 for w in node.loss_weights) for node in returned_trace.nodes)
+
+
+def test_prepare_forked_trace_only_attaches_resume_messages_to_idle_checkpoints():
+    from prime_rl.env.worker import _prepare_forked_trace
+
+    trace_dict = {
+        "id": "orig",
+        "nodes": [{}, {}],
+        "info": {},
+        "checkpoints": [
+            {"id": "ck-running", "session": {"info": {}, "live": {"program": {"pid": 42}}}},
+            {"id": "ck-idle", "session": {"info": {}, "live": {"program": None}}},
+            {"id": "ck-stateless", "session": {"info": {}}},
+        ],
+    }
+    prepared, _, _ = _prepare_forked_trace(trace_dict, user_message="Check again.")
+    ckpts = {c["id"]: c["session"] for c in prepared["checkpoints"]}
+    assert "resume_messages" not in ckpts["ck-running"]
+    assert ckpts["ck-idle"]["resume_messages"] == [{"role": "user", "content": "Check again."}]
+    assert ckpts["ck-stateless"]["resume_messages"] == [{"role": "user", "content": "Check again."}]
+
+
+def test_end_of_rollout_zero_ratio_enables_checkpoint_for_live_ramp():
+    from prime_rl.utils.diff import diff_config
+
+    env = {"taskset": {"id": "harbor"}}
+    base = TrainConfig.model_validate(
+        {"source": [{"env": env, "name": "s1", "prefix_replay": {"end_of_rollout": 0.0}}]}
+    )
+    ramped = TrainConfig.model_validate(
+        {"source": [{"env": env, "name": "s1", "prefix_replay": {"end_of_rollout": 0.25}}]}
+    )
+    diff = diff_config(base, ramped)
+    assert diff.frozen == []
+    assert [c.path for c in diff.changes] == ["source[0].prefix_replay"]
