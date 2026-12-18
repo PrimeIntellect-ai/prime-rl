@@ -419,10 +419,10 @@ def _resolve_causal_structure(
                 return selected[k][1].time.start
         return None
 
-    # Track tails that Pass 3a extends so Pass 3b can still anchor overlapping parallel
-    # continuations that started after those tails ended without serializing unrelated roots
-    # or stealing outgoing edges from physical-fork leaves.
-    pass3a_claimed_tails: set[int] = set()
+    # Track tails that Pass 3a extends (mapping tail -> latest claimer end time) so Pass 3b can
+    # still anchor overlapping parallel continuations that started after those tails ended without
+    # serializing unrelated roots or stealing outgoing edges from physical-fork leaves.
+    pass3a_claimed_tails: dict[int, float] = {}
     merged_any = True
     while merged_any:
         merged_any = False
@@ -453,7 +453,7 @@ def _resolve_causal_structure(
                         best_prev = (other_end, other_last)
             if best_prev is not None:
                 same_agent_prev[root] = best_prev[1]
-                pass3a_claimed_tails.add(best_prev[1])
+                pass3a_claimed_tails[best_prev[1]] = max(pass3a_claimed_tails.get(best_prev[1], 0.0), c_end)
                 chains, _ = _build_chains(same_agent_prev)
                 merged_any = True
                 break
@@ -487,11 +487,11 @@ def _resolve_causal_structure(
 
         if c_start > 0.0 and pass3a_claimed_tails:
             best_spawn: tuple[float, int] | None = None
-            for k in pass3a_claimed_tails:
+            for k, claimer_end in pass3a_claimed_tails.items():
                 if k >= root:
                     continue
                 k_end = selected[k][1].time.end
-                if 0.0 < k_end <= c_start:
+                if 0.0 < k_end <= c_start < claimer_end:
                     if best_spawn is None or k_end > best_spawn[0]:
                         best_spawn = (k_end, k)
             if best_spawn is not None:
