@@ -21,6 +21,18 @@ from prime_rl.trainer.models.layers.expert_compute import (
 )
 from prime_rl.trainer.models.layers.fp32_linear import FP32Linear
 from prime_rl.trainer.models.layers.mlp import ExpertType, FeedForward
+from prime_rl.trainer.models.layers.moe_balancing import (
+    AuxLossInjection,
+    bf16_order_keys,
+    histogram_grid,
+    load_error_injection,
+    record_quantile_counts,
+    record_quantile_histogram,
+    record_quantile_histogram_fused,
+    record_seq_balance_stats,
+    sequence_balance,
+)
+from prime_rl.utils.cp import CPContext
 
 ScoreFuncType = Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"]
 
@@ -169,6 +181,15 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         self.topk_sorted = topk_sorted
         self.force_balanced = False
+        self.cp_context = CPContext()
+        # Load-balancing hooks configured by `MoEBalancer` before compilation.
+        self.balancing = False
+        self.quantile_mode: Literal["none", "histogram", "exact"] = "none"
+        self.fast_kernels = False
+        self.seq_rows = 1
+        self.seq_aux_coeff = 0.0
+        self.lei_coeff = 0.0
+        self.lei_bound = 1.0
 
     def forward(
         self,
@@ -211,6 +232,7 @@ class TokenChoiceTopKRouter(nn.Module):
         # top scores shape (bs*slen, top_k)
         # NOTE: selection biases are only used for routing. The gating value
         #       top_scores is still derived from the original scores/logits.
+        recording = self.balancing and torch.is_grad_enabled() and routed_experts is None and not self.force_balanced
 
         if routed_experts is not None:
             top_scores = scores.gather(dim=1, index=routed_experts)
@@ -219,6 +241,23 @@ class TokenChoiceTopKRouter(nn.Module):
             num_tokens = scores.shape[0]
             arange = torch.arange(num_tokens * self.top_k, device=scores.device)
             selected_experts_indices = (arange % self.num_experts).view(num_tokens, self.top_k)
+            top_scores = scores.gather(dim=1, index=selected_experts_indices)
+        elif recording and self.quantile_mode != "none":
+            selection_scores = scores + self.selection_bias
+            top_biased, top_indices = torch.topk(
+                selection_scores.detach(),
+                k=self.top_k + 1,
+                dim=1,
+                sorted=True,
+            )
+            selected_experts_indices = top_indices[:, : self.top_k].contiguous()
+            with torch.no_grad():
+                required = top_biased[:, -1:] - scores.detach()
+                if self.quantile_mode == "exact":
+                    record_quantile_counts(self.quantile_counts, bf16_order_keys(required))
+                else:
+                    record = record_quantile_histogram_fused if self.fast_kernels else record_quantile_histogram
+                    record(self.quantile_hist, histogram_grid(self.selection_bias), required)
             top_scores = scores.gather(dim=1, index=selected_experts_indices)
         else:
             selection_scores = scores
@@ -254,6 +293,35 @@ class TokenChoiceTopKRouter(nn.Module):
             min=0,
             max=self.num_experts,
         ).to(torch.int64)
+
+        if recording and (self.seq_aux_coeff > 0 or self.lei_coeff > 0):
+            aux_scores = F.softmax(logits, dim=1) if self.score_func == "topk_softmax" else scores
+            aux_loss: torch.Tensor | None = None
+            if self.seq_aux_coeff > 0:
+                cp_group = self.cp_context.cp_group if self.cp_context.cp_enabled else None
+                cp = self.cp_context.cp_world_size
+                effective_rows = (
+                    1
+                    if (self.seq_rows == 1 or (cp_group is None and aux_scores.shape[0] % self.seq_rows != 0))
+                    else self.seq_rows
+                )
+                unbiased_top = torch.topk(aux_scores.detach(), k=self.top_k, dim=1, sorted=False).indices
+                balance = sequence_balance(aux_scores, unbiased_top, effective_rows, cp_group)
+                # On the scale of a summed token loss: every one of a row's tokens carries the row's loss.
+                aux_loss = self.seq_aux_coeff * balance.sum() * (aux_scores.shape[0] * cp / effective_rows)
+                with torch.no_grad():
+                    record_seq_balance_stats(
+                        self.seq_balance_stats,
+                        balance.detach().sum(),
+                        balance.new_full((), effective_rows / cp),
+                    )
+            if self.lei_coeff > 0:
+                lei = self.lei_coeff * load_error_injection(
+                    aux_scores, num_tokens_per_expert, self.top_k, self.lei_bound
+                )
+                aux_loss = lei if aux_loss is None else aux_loss + lei
+            if aux_loss is not None and top_scores.requires_grad:
+                top_scores = AuxLossInjection.apply(top_scores, aux_loss)
 
         return top_scores, selected_experts_indices, num_tokens_per_expert, routing_confidence_sum
 

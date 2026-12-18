@@ -101,6 +101,16 @@ class BaseTrainerConfig(BaseConfig):
             self.model.freeze_moe_router = self.auto_freeze_moe_router
         if self.optim.weight_decay == "auto":
             self.optim.weight_decay = self.auto_weight_decay
+        balance = self.model.moe_balance
+        if (
+            balance is not None
+            and self.model.freeze_moe_router
+            and (balance.seq_aux_coeff > 0 or balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.moe_balance.seq_aux_coeff and lei_coeff require unfrozen MoE routers "
+                "(set model.freeze_moe_router = false)."
+            )
         return self
 
     @model_validator(mode="after")
