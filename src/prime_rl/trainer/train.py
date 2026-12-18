@@ -318,6 +318,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             )
         else:
             logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
+    elif isinstance(config, PretrainTrainerConfig) and is_tt_moe_model(model):
+        logger.warning("Training a MoE without load balancing: model.moe_balance is not set")
 
     # Optionally, resume training from a checkpoint
     progress = Progress()

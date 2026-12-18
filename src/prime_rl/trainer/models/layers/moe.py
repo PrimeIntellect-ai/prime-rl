@@ -13,6 +13,7 @@ from torch import nn
 
 from prime_rl.trainer.distributed.token_dispatcher import LocalTokenDispatcher, TokenDispatcher
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
+from prime_rl.trainer.models.kernels.router_topk import router_topk
 from prime_rl.trainer.models.layers.activations import Activation, ActivationDispatch, ActivationType
 from prime_rl.trainer.models.layers.expert_compute import (
     BF16ExpertCompute,
@@ -244,12 +245,7 @@ class TokenChoiceTopKRouter(nn.Module):
             top_scores = scores.gather(dim=1, index=selected_experts_indices)
         elif recording and self.quantile_mode != "none":
             selection_scores = scores + self.selection_bias
-            top_biased, top_indices = torch.topk(
-                selection_scores.detach(),
-                k=self.top_k + 1,
-                dim=1,
-                sorted=True,
-            )
+            top_biased, top_indices = router_topk(selection_scores.detach(), self.top_k + 1, self.fast_kernels)
             selected_experts_indices = top_indices[:, : self.top_k].contiguous()
             with torch.no_grad():
                 required = top_biased[:, -1:] - scores.detach()
@@ -263,12 +259,15 @@ class TokenChoiceTopKRouter(nn.Module):
             selection_scores = scores
             if self.selection_bias is not None:
                 selection_scores = selection_scores + self.selection_bias
-            _, selected_experts_indices = torch.topk(
-                selection_scores,
-                k=self.top_k,
-                dim=1,
-                sorted=self.topk_sorted,
-            )
+            if self.balancing:
+                _, selected_experts_indices = router_topk(selection_scores.detach(), self.top_k, self.fast_kernels)
+            else:
+                _, selected_experts_indices = torch.topk(
+                    selection_scores,
+                    k=self.top_k,
+                    dim=1,
+                    sorted=self.topk_sorted,
+                )
             top_scores = scores.gather(dim=1, index=selected_experts_indices)
 
         if self.score_func == "topk_softmax":
@@ -305,7 +304,7 @@ class TokenChoiceTopKRouter(nn.Module):
                     if (self.seq_rows == 1 or (cp_group is None and aux_scores.shape[0] % self.seq_rows != 0))
                     else self.seq_rows
                 )
-                unbiased_top = torch.topk(aux_scores.detach(), k=self.top_k, dim=1, sorted=False).indices
+                unbiased_top = router_topk(aux_scores.detach(), self.top_k, self.fast_kernels)[1]
                 balance = sequence_balance(aux_scores, unbiased_top, effective_rows, cp_group)
                 # On the scale of a summed token loss: every one of a row's tokens carries the row's loss.
                 aux_loss = self.seq_aux_coeff * balance.sum() * (aux_scores.shape[0] * cp / effective_rows)
