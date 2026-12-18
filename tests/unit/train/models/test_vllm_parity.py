@@ -16,6 +16,7 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 
 import dataclasses
 import gc
+import os
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -59,6 +60,13 @@ from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextTextConfi
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig
 from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.weights import convert_state_dict_to_hf, resolve_wire_dtype
+from tests.unit.train.models.parity_xray import (
+    XRaySession,
+    audit_reloaded_weights,
+    capture_activations,
+    format_xray_report,
+    snapshot_params,
+)
 
 pytestmark = [pytest.mark.gpu]
 
@@ -879,12 +887,15 @@ def stock_configs(plugin_configs: dict[str, type[PretrainedConfig]]) -> Iterator
         CONFIG_MAPPING._extra_content.update(trainer_configs)
 
 
-def load_weights(worker, state_dict: dict[str, torch.Tensor]) -> None:
+def load_weights(worker, state_dict: dict[str, torch.Tensor], xray: XRaySession | None = None) -> None:
     """The inference worker's weight update, fed from memory instead of a broadcast."""
     model = get_weight_model(worker.model_runner, "model")
+    before = snapshot_params(model) if xray is not None else None
     load_weights_checkpoint_layerwise(
         model, iter(state_dict.items()), worker.model_runner.model_config, worker.vllm_config
     )
+    if xray is not None and before is not None:
+        xray.weight_audit = audit_reloaded_weights(model, before, state_dict)
 
 
 def vllm_logprobs(
@@ -894,6 +905,7 @@ def vllm_logprobs(
     rows: list[list[int]],
     moe: bool,
     plugin_configs: dict[str, type[PretrainedConfig]],
+    xray: XRaySession | None = None,
 ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
     """vLLM's prompt logprobs of the rows from the trainer's weights, and for MoE models the experts it routed every
     token to, as [tokens, layers, top_k]."""
@@ -907,12 +919,23 @@ def vllm_logprobs(
     with stock_configs(plugin_configs):
         llm = LLM(model=model_dir.as_posix(), **{**ENGINE_ARGS, "enable_return_routed_experts": moe, **case.engine})
     try:
-        llm.collective_rpc(load_weights, args=(state_dict,))
-        outputs = llm.generate(
-            [TokensPrompt(prompt_token_ids=row) for row in rows],
-            SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False),
-            use_tqdm=False,
-        )
+        llm.collective_rpc(load_weights, args=(state_dict, xray))
+        if xray is not None:
+            vllm_model = get_weight_model(
+                llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.model_runner, "model"
+            )
+            with capture_activations(vllm_model, xray, is_vllm=True):
+                outputs = llm.generate(
+                    [TokensPrompt(prompt_token_ids=row) for row in rows],
+                    SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False),
+                    use_tqdm=False,
+                )
+        else:
+            outputs = llm.generate(
+                [TokensPrompt(prompt_token_ids=row) for row in rows],
+                SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False),
+                use_tqdm=False,
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
         cleanup_dist_env_and_memory()
@@ -960,6 +983,7 @@ def test_matches_vllm(
     plugin_configs: dict[str, type[PretrainedConfig]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ):
     # Keep the engine in this process, so the trainer's weights reach it through a function call
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -976,13 +1000,23 @@ def test_matches_vllm(
     for param in model.parameters():
         if param not in fp32_params:
             param.data = param.data.bfloat16()
+    use_xray = bool(request.config.getoption("--xray") or os.environ.get("PRIME_RL_PARITY_XRAY") == "1")
+    xray = XRaySession(rows=rows) if use_xray else None
     moe = bool(moe_routers(model))
-    vllm, vllm_routes = vllm_logprobs(tmp_path, case, state_dict, rows, moe, plugin_configs)
+    vllm, vllm_routes = vllm_logprobs(tmp_path, case, state_dict, rows, moe, plugin_configs, xray=xray)
+
+    if xray is not None:
+        with capture_activations(model, xray, is_vllm=False):
+            trainer = trainer_logprobs(model, rows, vllm_routes.unsqueeze(0).cuda() if moe else None)
+        print(format_xray_report(case.name, xray, trainer, vllm, rows), flush=True)
+    else:
+        trainer = None
 
     if moe:
         agreement = route_agreement(trainer_routing(model, rows), vllm_routes)
         assert agreement >= case.min_route_agreement, f"top-k experts agree on {agreement:.0%} of tokens"
-    trainer = trainer_logprobs(model, rows, vllm_routes.unsqueeze(0).cuda() if moe else None)
+    if trainer is None:
+        trainer = trainer_logprobs(model, rows, vllm_routes.unsqueeze(0).cuda() if moe else None)
 
     log_ratio = torch.cat(trainer) - torch.cat(vllm)
     max_abs = log_ratio.abs().max().item()

@@ -18,6 +18,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Run only shard I of N (1-based) of the selected tests, e.g. to split CI across runners.",
     )
 
+    parser.addoption(
+        "--xray",
+        action="store_true",
+        default=False,
+        help="Enable post-reload weight audit and layer-by-layer activation diff in test_vllm_parity.py.",
+    )
+
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
