@@ -1138,10 +1138,11 @@ def test_overlapping_unlinked_continuations_physical_fork_preservation_and_cance
     # Unlinked stray chain X runs [6.0, 20.0] (starts after F ended at 5.0, ends after p2 started at 10.0).
     u_x = b2.add_user(None, "stray")
     b2.add_turn(u_x, input_tokens=100, output_tokens=100, start=6.0, end=20.0)
-    # F must NOT absorb X; F joins cleanly to p2 -> p0(1.0) + F(4.0) + p2(1.0) = 6.0s!
-    # (If F had absorbed X, F->p2 join would drop because X ends at 20.0 > 10.0, giving 5.0s or 6.0s via X.)
+    # F must NOT absorb X; F (1) joins cleanly to p2 (4) and X (3) stays unattached!
+    # (Calls sorted by start time: 0=p0, 1=F[1.2], 2=p1[1.5], 3=X[6.0], 4=p2[10.0].)
     g2 = extract_execution_graph(b2.build())
-    assert any(e.src == 1 and e.dst == 3 for e in g2.edges)
+    assert any(e.src == 1 and e.dst == 4 for e in g2.edges)
+    assert not any(e.dst == 3 for e in g2.edges)
 
     # 3. Cancelled subagent leaf awaiting a non-cancelled launcher's background job must NOT inflate time.
     b3 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
@@ -1175,3 +1176,58 @@ def test_overlapping_unlinked_continuations_physical_fork_preservation_and_cance
     ]
     # Main parent critical path is l0(1.0) + 0.2 + main(1.0) = 2.2s; cancelled leaf's 40s await must be ignored!
     assert evaluate_budget(extract_execution_graph(trace3), cfg).time == pytest.approx(2.2)
+
+
+def test_physical_fork_continuation_and_unmerged_concurrent_root_preservation():
+    """Regression tests for:
+    1. A compaction continuation of a physical fork attaches to that fork (not an earlier chain)
+       both when the fork does not join back and when the continuation ends before the parent join.
+    2. Pass 3b does not attach an unlinked leftover root to an unclaimed earlier call or a
+       physical-fork leaf (preserving the leaf's trailing tool latency).
+    """
+    # 1. Compaction continuation F2 [6.0, 8.0] after non-joining physical fork F [1.2, 5.0] attaches
+    #    to F (latest finished chain, 5.0), NOT to earlier parent turn p1 [1.5, 3.0].
+    b1 = _TraceBuilder()
+    u1 = b1.add_user(None)
+    p0 = b1.add_turn(
+        u1,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_f", name="fork", arguments="{}")],
+    )
+    f_u = b1.add_user(p0, "fork")
+    b1.add_turn(f_u, input_tokens=100, output_tokens=200, start=1.2, end=5.0)  # call 1 (F)
+    tf = b1.add_tool_result(p0, "tc_f", "fork")
+    b1.add_turn(tf, input_tokens=100, output_tokens=100, start=1.5, end=3.0)  # call 2 (p1)
+    u_f2 = b1.add_user(None, "fork-compacted")
+    b1.add_turn(u_f2, input_tokens=100, output_tokens=300, start=6.0, end=8.0)  # call 3 (F2)
+    g1 = extract_execution_graph(b1.build())
+    # Calls sorted by start time: 0=p0, 1=F[1.2], 2=p1[1.5], 3=F2[6.0].
+    assert any(e.src == 1 and e.dst == 3 for e in g1.edges)
+    assert not any(e.src == 2 and e.dst == 3 for e in g1.edges)
+
+    # 2. Leftover unlinked chain X [6.0, 20.0] that cannot merge into joining physical fork F [1.2, 5.0]
+    #    must stay an independent root rather than attaching to earlier parent call p1 [1.5, 3.0] or F.
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    q0 = b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_q", name="fork", arguments="{}")],
+    )
+    qf_u = b2.add_user(q0, "fork")
+    b2.add_turn(qf_u, input_tokens=100, output_tokens=200, start=1.2, end=5.0)  # call 1 (F)
+    tq = b2.add_tool_result(q0, "tc_q", "fork")
+    q1 = b2.add_turn(tq, input_tokens=100, output_tokens=100, start=1.5, end=3.0)  # call 2 (q1)
+    u_q2 = b2.add_user(q1, "join")
+    b2.add_turn(u_q2, input_tokens=100, output_tokens=100, start=10.0, end=11.0)  # call 4 (q2)
+    u_x = b2.add_user(None, "independent-root")
+    b2.add_turn(u_x, input_tokens=100, output_tokens=100, start=6.0, end=20.0)  # call 3 (X)
+    g2 = extract_execution_graph(b2.build())
+    assert not any(e.dst == 3 for e in g2.edges)
+    assert any(e.src == 1 and e.dst == 4 for e in g2.edges)
