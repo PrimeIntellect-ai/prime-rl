@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from .configs import Inkling2ModelConfig
+from .ops import strict
 
 
 class Inkling2RoutingCapture(nn.Module):
@@ -86,7 +87,12 @@ class Inkling2MoE(nn.Module):
             self.experts.router.set_capture_fn(capture_fn)
             if (sink := getattr(self.experts.routed_experts, "routing_sink", None)) is not None:
                 sink.capture_fn = capture_fn
-        router_logits, _ = self.gate(x.view(-1, hidden))
+        if strict.ENABLED:
+            router_logits = strict.rows(
+                lambda part: torch.mm(part, self.gate.weight.T, out_dtype=torch.float32), x.view(-1, hidden)
+            )
+        else:
+            router_logits, _ = self.gate(x.view(-1, hidden))
         out = self.experts(hidden_states=x, router_logits=router_logits)
         return out.view(num_tokens, hidden)
 

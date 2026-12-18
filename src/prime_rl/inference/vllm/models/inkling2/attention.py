@@ -34,6 +34,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .configs import Inkling2ModelConfig
+from .ops import strict
 from .ops.attention import (
     gated_rel_attention,
     plan_decode_attention,
@@ -242,13 +243,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _project(self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor) -> list[torch.Tensor]:
         weight = self.qkvr.weight
         if x_k is x_q and x_v is x_q:
-            projected = nn.functional.linear(x_q, weight)
+            projected = strict.linear(x_q, weight)
             return list(projected.split(self.split_sizes, dim=-1)[:6])
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
         k_end = q_side + kv_size
-        projected = nn.functional.linear(x_q, weight[: sum(self.q_side_splits)])
-        k = nn.functional.linear(x_k, weight[q_side:k_end])
-        v = nn.functional.linear(x_v, weight[k_end : k_end + kv_size])
+        projected = strict.linear(x_q, weight[: sum(self.q_side_splits)])
+        k = strict.linear(x_k, weight[q_side:k_end])
+        v = strict.linear(x_v, weight[k_end : k_end + kv_size])
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
 
     def _split_kv_cache(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -294,7 +295,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             output,
             pass_idx,
         )
-        return nn.functional.linear(output, self.wo_ud.weight)
+        return strict.linear(output, self.wo_ud.weight)
 
     @eager_break_during_capture
     def _attention(
@@ -367,13 +368,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         )
         # Decode and verify batches split the keys; the split count follows
         # the batch alone, so it holds for every replay of a CUDA graph.
-        num_splits = plan_decode_attention(
-            self.is_local,
-            md.seq_lens.shape[0],
-            md.max_query_len,
-            self.num_heads,
-            self.num_kv_heads,
-            self.rel_extent,
+        num_splits = (
+            0
+            if strict.ENABLED
+            else plan_decode_attention(
+                self.is_local,
+                md.seq_lens.shape[0],
+                md.max_query_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.rel_extent,
+            )
         )
         if num_splits:
             rel_decode_attention(

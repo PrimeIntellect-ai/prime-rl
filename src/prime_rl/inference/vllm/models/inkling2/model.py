@@ -42,6 +42,7 @@ from .attention import Inkling2Attention
 from .configs import Inkling2MMConfig, Inkling2ModelConfig
 from .conv_state import InklingConvState
 from .moe import Inkling2MoE
+from .ops import strict
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
 from .ops.loop import blend_rms_norm, pair_rms_norm
@@ -155,9 +156,9 @@ class Inkling2LoopControllers(nn.Module):
         broadcast over streams) and `message`, each output RMS-normalized
         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
         pair = pair_rms_norm(dest, message)
-        hidden = torch.bmm(pair, self.down[streams].transpose(1, 2))
+        hidden = strict.bmm(pair, self.down[streams].transpose(1, 2))
         # fp32 gates from the bf16 projection, like the trainer.
-        gain_forget = torch.bmm(hidden.float(), self.gain_forget[streams].float().transpose(1, 2))
+        gain_forget = strict.bmm(hidden.float(), self.gain_forget[streams].float().transpose(1, 2))
         return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
 
 
@@ -563,6 +564,8 @@ class Inkling2ForCausalLM(nn.Module):
         return self.model(positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if strict.ENABLED:
+            return strict.rows(lambda x: self.logits_processor(self.lm_head, x), hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def _load_experts(

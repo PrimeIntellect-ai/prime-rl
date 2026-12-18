@@ -17,6 +17,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 
 from .conv_state import InklingConvState, InklingSconvMetadata
+from .ops import strict
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
 
@@ -99,7 +100,7 @@ class Inkling2ShortConv(nn.Module):
             4,
         ):
             return linear_k_groups(x.contiguous(), self.weight_proj, x.dtype)
-        return nn.functional.linear(x, self.weight_proj)
+        return strict.linear(x, self.weight_proj)
 
     def forward(
         self,

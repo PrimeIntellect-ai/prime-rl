@@ -14,6 +14,8 @@ import torch
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
+from . import strict
+
 _LOG2E = 1.4426950408889634
 _BLOCK_N = 64
 # Query rows (tokens x GQA group, padded to a power of two) of a split-KV
@@ -424,7 +426,7 @@ def _launch(
     assert q.stride(2) == key_cache.stride(3) == value_cache.stride(3) == 1
     block_h = triton.next_power_of_2(group)
     # Rows (tokens x heads) per program: at least one 16-row MFMA tile.
-    block_m = min(128, max(16, triton.next_power_of_2(max_seqlen_q * block_h)))
+    block_m = 128 if strict.ENABLED else min(128, max(16, triton.next_power_of_2(max_seqlen_q * block_h)))
     block_q = max(1, block_m // block_h)
     num_reqs = cache_seqlens.shape[0]
     split = out is None or lse is None
@@ -441,7 +443,8 @@ def _launch(
         return out, lse
     # Measured B200 TP1 decode. Preserve the key tile and reduction order.
     pipelined = (
-        split
+        not strict.ENABLED
+        and split
         and not draft
         and 1 <= max_seqlen_q <= 4
         and num_kv_heads == 8
@@ -492,6 +495,7 @@ def _launch(
         BLOCK_N=_BLOCK_N,
         num_warps=2 if pipelined else (4 if block_m <= 64 else 8),
         num_stages=2 if pipelined else 1,
+        **({"enable_fp_fusion": False} if strict.ENABLED else {}),
     )
     return out, lse
 
