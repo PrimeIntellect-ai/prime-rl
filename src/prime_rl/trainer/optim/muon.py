@@ -609,7 +609,7 @@ class Muon(Optimizer):
         weight_decay: float = 0.01,
         epsilon: float = 1e-8,
         nesterov: bool = True,
-        update_rms: float = 0.2,
+        update_rms: float = 0.18,
         newton_schulz: NewtonSchulz | None = None,
         damping: float = 1e-4,
         bf16_momentum: bool = False,

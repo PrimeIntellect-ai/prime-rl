@@ -452,8 +452,8 @@ def test_muon_matrix_and_head_partitions():
     assert all(p not in dsa_parts for p in dsa.indexer.parameters())
 
 
-def reference_muon_step(params, grads, states, partitions, lr=0.02, mu=0.95, weight_decay=0.1):
-    """Muon with Nesterov momentum and an update RMS of 0.2, one matrix at a time."""
+def reference_muon_step(params, grads, states, partitions, lr=0.02, mu=0.95, weight_decay=0.1, update_rms=0.18):
+    """Muon with Nesterov momentum and an update RMS of ``update_rms``, one matrix at a time."""
     for name, X in params.items():
         M = states[name]
         M.mul_(mu).add_(grads[name])
@@ -462,7 +462,7 @@ def reference_muon_step(params, grads, states, partitions, lr=0.02, mu=0.95, wei
         updates = []
         for part in U.split(parts, dim=-2):
             O = newton_schulz(part.reshape(-1, *part.shape[-2:]), DEFAULT, 1e-8).reshape(part.shape)
-            updates.append(O.float() * lr * 0.2 * math.sqrt(max(part.shape[-2:])))
+            updates.append(O.float() * lr * update_rms * math.sqrt(max(part.shape[-2:])))
         X.mul_(1 - lr * weight_decay).sub_(torch.cat(updates, dim=-2))
 
 

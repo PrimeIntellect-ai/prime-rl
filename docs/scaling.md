@@ -206,7 +206,7 @@ Options (no model-named presets — set the knobs directly):
 
 - **`[optim.newton_schulz]`**: `method = "default" | "quintic" | "polar_express"`, `steps`, `refine_steps` (trailing `(2.0, -1.5, 0.5)` steps), `dtype = "bf16" | "fp16"`.
   - Default Muon: `default`, `steps = 5`, `dtype = "bf16"` · DeepSeek-V4.1: `quintic`, `steps = 8`, `refine_steps = 2`, `dtype = "bf16"` · Polar Express: `polar_express`, `steps = 5`, `dtype = "bf16"` · Step 3.5 Flash: `polar_express`, `steps = 6`, `dtype = "fp16"` · Dimuon default: `polar_express`, `steps = 5`, `dtype = "fp16"`.
-- **`optim.update_rms`**: target update RMS (default `0.2`; DeepSeek-V4.1 uses `0.18`).
+- **`optim.update_rms`**: target update RMS (default `0.18`, matching DeepSeek-V4.1; Moonlight uses `0.2`).
 - **`optim.decay_norms`**: apply weight decay to normalization weights (default `true`, matching DeepSeek-V4.1; set `false` for no weight decay on norms).
 - **`optim.sinkhorn_embeddings`**: use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, `tau = 1e-3`, `5x` LR on n-gram tables) instead of AdamW for embeddings, LM head, and n-gram tables.
 
@@ -214,7 +214,6 @@ Options (no model-named presets — set the knobs directly):
 # DeepSeek-V4.1 Muon recipe
 [optim]
 type = "muon"
-update_rms = 0.18
 sinkhorn_embeddings = true
 
 [optim.newton_schulz]
