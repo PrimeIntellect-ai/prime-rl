@@ -516,12 +516,12 @@ The master rank deletes past checkpoints in a background thread, so training ste
 A LoRA run's checkpoint step also holds `step_<N>/adapter/manifest.json`, which describes the adapter in the trainer checkpoint. The trainer writes it before `trainer/.metadata`, so every complete step has it. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)). The manifest records:
 
 - the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
-- the adapter's rank, alpha, target modules and dtype;
+- the adapter's rank, alpha, target modules and dtype (a list if its parameters mix dtypes);
 - its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
 - whether the trainer checkpoint holds the base (`adapter_only`);
 - the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
 
-With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. Before it resumes from an adapter-only step, it checks that `model.name` is the base recorded in the manifest and stops if it is not. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
+With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. It first checks that `model.name` is the base recorded in the step's manifest and stops if it is not; it then reads only the adapter, optimizer state and progress from the step, even one that holds the base. A step saved before the manifest existed loads the base it holds. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
 
 ### Asynchronous Checkpoints
 

@@ -354,12 +354,17 @@ def adapter_layout(model: nn.Module) -> str:
     return "prime-moe-experts" if any(isinstance(module, experts) for module in model.modules()) else "peft"
 
 
-def adapter_dtype(model: nn.Module) -> torch.dtype:
-    """The dtype of the model's adapter parameters, which a checkpoint stores them in."""
-    dtypes = {param.dtype for name, param in model.named_parameters() if "lora_A" in name or "lora_B" in name}
-    if len(dtypes) != 1:
-        raise ValueError(f"Adapter parameters have mixed dtypes {sorted(map(str, dtypes))}")
-    return dtypes.pop()
+def adapter_dtype(model: nn.Module) -> str | list[str]:
+    """The dtype the checkpoint stores the model's adapter parameters in, or the sorted list of them if they differ.
+    It is informational, so a mix does not fail the save."""
+    dtypes = sorted(
+        {
+            str(param.dtype).removeprefix("torch.")
+            for name, param in model.named_parameters()
+            if "lora_A" in name or "lora_B" in name
+        }
+    )
+    return dtypes[0] if len(dtypes) == 1 else dtypes
 
 
 def write_adapter_manifest(directory: Path, model: nn.Module, adapter: CheckpointAdapter, step: int) -> None:
@@ -372,7 +377,7 @@ def write_adapter_manifest(directory: Path, model: nn.Module, adapter: Checkpoin
         "rank": adapter.lora.rank,
         "alpha": adapter.lora.alpha,
         "target_modules": lora_target_modules(model),
-        "dtype": str(adapter_dtype(model)).removeprefix("torch."),
+        "dtype": adapter_dtype(model),
         "layout": adapter_layout(model),
         "prime_rl_version": importlib.metadata.version("prime-rl"),
         "prime_rl_commit": prime_rl_commit(),
@@ -387,6 +392,13 @@ def check_adapter_base(manifest: dict[str, Any], base_model: str, source: str) -
     """Raise unless ``base_model`` is the base the adapter of the manifest from ``source`` was trained on."""
     saved = manifest["base_model"]
     current = base_model_identity(base_model)
+    if (saved["files"] is None) != (current["files"] is None):
+        by = {True: "the hashes of its weight files (a local directory)", False: "its Hub commit"}
+        raise ValueError(
+            f"{source} identifies its base {saved['name']} by {by[saved['files'] is not None]}, but model.name "
+            f"({base_model}) by {by[current['files'] is not None]}, so they cannot be compared: spell model.name the "
+            "way the run that saved it did"
+        )
     if saved["files"] is not None:
         if current["files"] != saved["files"]:
             raise ValueError(

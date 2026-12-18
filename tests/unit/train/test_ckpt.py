@@ -15,7 +15,13 @@ from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.configs.components.trainer.optim import LinearSchedulerConfig, SchedulerConfig
 from prime_rl.trainer.ckpt import CheckpointManager, ModelFiles, Progress, _frozen_state_dict_keys
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader
-from prime_rl.trainer.lora import apply_lora_to_model, base_model_identity, setup_checkpoint_adapter
+from prime_rl.trainer.lora import (
+    adapter_dtype,
+    apply_lora_to_model,
+    base_model_identity,
+    check_adapter_base,
+    setup_checkpoint_adapter,
+)
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.trainer.utils import get_dcp_group
@@ -220,15 +226,23 @@ def test_lora_checkpoint_writes_the_adapter_manifest(tmp_path, process_group, ba
     assert not (get_step_path(get_ckpt_dir(tmp_path / "full"), 3) / "adapter").exists()
 
 
-@pytest.mark.parametrize("adapter_only", [True, False], ids=["adapter-only", "full"])
-def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, adapter_only):
-    """An adapter-only checkpoint holds no base weights, and a resume from it or from a full checkpoint restores the
-    adapter on the base the trainer loaded."""
+@pytest.mark.parametrize(
+    "adapter_only, manifest", [(True, True), (False, True), (False, False)], ids=["adapter-only", "full", "legacy"]
+)
+def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, adapter_only, manifest):
+    """An adapter-only checkpoint holds no base weights. A resume from it or from a full checkpoint restores the
+    adapter on the base the trainer loaded, without reading the base again; a step without a manifest loads its own
+    base."""
     saved = lora_model()
     save_lora(tmp_path, saved, str(base), adapter_only=adapter_only)
-    metadata = SafeFileSystemReader(get_step_path(get_ckpt_dir(tmp_path), 3) / "trainer").read_metadata()
+    step_path = get_step_path(get_ckpt_dir(tmp_path), 3)
+    metadata = SafeFileSystemReader(step_path / "trainer").read_metadata()
+    if not manifest:
+        (step_path / "adapter" / "manifest.json").unlink()
 
     resumed = lora_model()
+    with torch.no_grad():
+        resumed.q_proj.weight.fill_(7.0)
     config = TrainerCheckpointConfig(adapter_only=adapter_only)
     adapter = setup_checkpoint_adapter(LoRAConfig(rank=2, alpha=4.0, target_modules=["q_proj"]), config, str(base))
     manager = CheckpointManager(tmp_path, config, Mock(spec=ModelFiles, config=None), adapter=adapter)
@@ -238,7 +252,9 @@ def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, b
 
     assert ("app.model.q_proj.weight" in metadata.state_dict_metadata) is not adapter_only
     assert progress.step == 3
-    assert all(torch.equal(a, b) for a, b in zip(saved.state_dict().values(), resumed.state_dict().values()))
+    for name in ("lora_A", "lora_B"):
+        assert torch.equal(getattr(saved.q_proj, name), getattr(resumed.q_proj, name))
+    assert torch.equal(resumed.q_proj.weight, saved.q_proj.weight if not manifest else torch.full((4, 4), 7.0))
 
 
 def test_frozen_state_dict_keys_name_lora_base_weights_as_saved():
@@ -255,18 +271,34 @@ def test_frozen_state_dict_keys_name_lora_base_weights_as_saved():
     assert frozen < model.state_dict().keys()
 
 
-def test_adapter_only_resume_refuses_another_base(tmp_path, process_group, base):
-    save_lora(tmp_path, lora_model(), str(base), adapter_only=True)
+@pytest.mark.parametrize("adapter_only", [True, False], ids=["adapter-only", "full"])
+def test_lora_resume_refuses_another_base(tmp_path, process_group, base, adapter_only):
+    save_lora(tmp_path, lora_model(), str(base), adapter_only=adapter_only)
     (base / "model.safetensors").write_bytes(b"other weights")
     base_model_identity.cache_clear()
 
     resumed = lora_model()
-    config = TrainerCheckpointConfig(adapter_only=True)
+    config = TrainerCheckpointConfig(adapter_only=adapter_only)
     adapter = setup_checkpoint_adapter(LoRAConfig(rank=2, alpha=4.0, target_modules=["q_proj"]), config, str(base))
     manager = CheckpointManager(tmp_path, config, Mock(spec=ModelFiles, config=None), adapter=adapter)
     with pytest.raises(ValueError, match="weight files of model.name"):
         manager.load(3, resumed, [trainable_optimizer(resumed)], Progress())
     manager.close()
+
+
+def test_base_check_names_a_mismatch_of_identity_forms(base):
+    """A base saved as a local directory and resumed as a Hub id (or the reverse) cannot be compared, and the error
+    says so instead of claiming the weights differ."""
+    manifest = {"base_model": base_model_identity(str(base))}
+    with pytest.raises(ValueError, match="by the hashes of its weight files .* by its Hub commit"):
+        check_adapter_base(manifest, "nonexistent-org/nonexistent-model", "step_3")
+
+
+def test_adapter_dtype_lists_mixed_dtypes_instead_of_failing():
+    model = lora_model()
+    assert adapter_dtype(model) == "float32"
+    model.q_proj.lora_B.data = model.q_proj.lora_B.data.bfloat16()
+    assert adapter_dtype(model) == ["bfloat16", "float32"]
 
 
 @pytest.mark.parametrize("rank, error", [(2, None), (4, "rank 2 there, 4 here")], ids=["same-rank", "other-rank"])
