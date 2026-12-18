@@ -10,7 +10,7 @@ from pathlib import Path
 from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
-from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.engine import NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -21,8 +21,6 @@ from prime_rl.utils.process import (
 )
 from prime_rl.utils.startup import inference_env, start_component
 from prime_rl.utils.wiring import Wiring
-
-NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 
 
 @dataclass(frozen=True)
