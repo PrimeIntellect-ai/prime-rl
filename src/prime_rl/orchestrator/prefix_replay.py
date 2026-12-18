@@ -324,7 +324,14 @@ class PrefixReplayPool:
         picked_rc = _select_rollout(chosen, chosen_cfg.rollout, self._rng)
         self._retire_restore_paths(rc.fork_point for rc in chosen.rollouts if rc is not picked_rc)
         next_depth = chosen.depth + 1
-        picked_fp = picked_rc.fork_point.model_copy(update={"depth": next_depth})
+        updates: dict[str, Any] = {"depth": next_depth}
+        if chosen_cfg.user_message is not None:
+            updates["user_message"] = (
+                self._rng.choice(chosen_cfg.user_message)
+                if isinstance(chosen_cfg.user_message, list)
+                else chosen_cfg.user_message
+            )
+        picked_fp = picked_rc.fork_point.model_copy(update=updates)
 
         fork = SelectedFork(
             env_name=chosen.env_name,

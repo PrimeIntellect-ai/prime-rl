@@ -676,6 +676,12 @@ ratio = 0.10
 group = "abs_adv"
 rollout = "abs_adv"   # exact 50/50 pass/fail on binary groups (avoids sycophantic flipping)
 position = "last"
+user_message = "Check your work again to make sure."
+# Or pass a list of prompts to sample uniformly per forked group:
+# user_message = [
+#   "Check your work again to make sure.",
+#   "Double-check edge cases and verify your final answer.",
+# ]
 
 [[orchestrator.train.source]]
 name = "scaleswe"
@@ -713,5 +719,5 @@ prefix_replay = 0.0  # disabled
 Tags are arbitrary env-defined strings. Append plain JSON dicts to `trace.info["prime_rl.fork_points"]` (no `prime_rl` import required) or use `prime_rl.env.fork.emit_fork_point`:
 
 - **Stateful sandbox (`verifiers.v1.restore`, e.g. `post_compaction`)**: attach `{"tag": "post_compaction", "restore": restore_point, "prefix_nodes": ckpt.node}`. `EnvWorker` spills `"restore"` to `<output_dir>/prefix_replay/<id>.restore`, preserves all snapshots for `SnapshotLedger` GC, restores `RunSlot(task, restore=...)` with fresh episode/trace IDs per sibling, and masks pre-fork nodes automatically.
-- **Message-only / end-of-rollout reflection**: attach `{"tag": "end_of_rollout", "messages": [*history, {"role": "user", "content": "..."}], "prefix_nodes": n}`. Inside the forked rollout, read `current_fork_point().messages`, seed the conversation, and call `acknowledge_fork_point()` (or set `trace.info["prime_rl.fork_applied"] = True`). For sandboxed harnesses resuming after finish with a new user message, `verifiers` needs to pair the restored checkpoint with `Rollout.step(messages=[...])` (`Harness.resume`).
-- **Conditional verifier**: `current_fork_point()` (including `.tag` and `.metadata`) stays bound through `run_slot()`, so an env can switch or augment its scorer on forked rollouts (e.g. grading a self-verification turn). Since GRPO advantages are computed within each forked group, all $G$ siblings share the new verifier cleanly.
+- **End-of-rollout reflection (`end_of_rollout` + `user_message`)**: configuring an `end_of_rollout` tag in `prefix_replay` automatically sets `agent.checkpoint.end_of_rollout = true` on policy agents (unless explicitly set otherwise). `verifiers` captures a pinned idle checkpoint at clean completion (memory snapshot on stateful sandboxes, trace-only on stateless chat harnesses), and `EnvWorker` stamps the tag's `user_message` (a fixed string or sampled from a list per forked group) into `checkpoint.session["resume_messages"]` so `Rollout.restore()` continues via `Harness.resume(...)`. For custom message-only envs emitting `messages` without `restore`, `EnvWorker` appends `user_message` onto `current_fork_point().messages`; call `acknowledge_fork_point()` (or set `trace.info["prime_rl.fork_applied"] = True`) after seeding the conversation.
+- **Conditional verifier**: `current_fork_point()` (including `.tag`, `.user_message`, and `.metadata`) stays bound through `run_slot()`, so an env can switch or augment its scorer on forked rollouts (e.g. grading a self-verification turn). Since GRPO advantages are computed within each forked group, all $G$ siblings share the new verifier cleanly.

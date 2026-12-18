@@ -10,6 +10,7 @@ from pydantic import (
     SerializeAsAny,
     TypeAdapter,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic.fields import FieldInfo
@@ -44,6 +45,27 @@ class PrefixReplayTagConfig(BaseConfig):
     position: PositionSelectionStrategy = "uniform"
     """Fork-point selection strategy when a rollout emits multiple matching points:
     ``uniform``, ``early`` (linearly biased earlier), ``late`` (linearly biased later), ``first``, or ``last``."""
+
+    user_message: str | list[str] | None = None
+    """Optional follow-up user message (or non-empty list sampled uniformly per forked group)
+    appended when resuming an idle/end-of-rollout fork point (e.g.
+    ``"Check your work again to make sure."``)."""
+
+    @field_validator("user_message")
+    @classmethod
+    def _validate_user_message(cls, value: str | list[str] | None) -> str | list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            if not value.strip():
+                raise ValueError("`user_message` must be a non-empty string.")
+            return value
+        if not value:
+            raise ValueError("`user_message` list must be non-empty.")
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("Every entry in `user_message` must be a non-empty string.")
+        return value
 
 
 def _reject_bool_prefix_replay(value: Any) -> Any:
@@ -219,6 +241,21 @@ class TrainSourceConfig(EnvConfig):
     """Per-env rollout prefix replay setting (float ratio or ``{tag: ratio}`` mapping).
     Inherits ``orchestrator.train.prefix_replay`` when omitted; setting it on a source
     replaces the group default for that env."""
+
+    @model_validator(mode="after")
+    def _enable_end_of_rollout_checkpoint(self):
+        if "end_of_rollout" in prefix_replay_tag_configs(self.prefix_replay):
+            for agent in agent_config_fields(self.env).values():
+                if agent.client is not None:
+                    continue
+                ckpt = agent.checkpoint
+                if (
+                    ckpt is not None
+                    and hasattr(ckpt, "end_of_rollout")
+                    and "end_of_rollout" not in ckpt.model_fields_set
+                ):
+                    ckpt.end_of_rollout = True
+        return self
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
