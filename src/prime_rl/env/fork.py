@@ -31,6 +31,10 @@ FORK_DEPTH_KEY = "prime_rl.fork_depth"
 FORK_APPLIED_KEY = "prime_rl.fork_applied"
 """Optional boolean key in ``Trace.info`` acknowledging a message-only fork was consumed."""
 
+FORK_PREFIX_NODES_KEY = "prime_rl.fork_prefix_nodes"
+"""Internal key in ``Trace.info`` recording the number of pre-fork prefix nodes so
+rollout-checkpoint resume masks only the original prefix and keeps post-fork tokens trainable."""
+
 _current_fork_point: ContextVar[ForkPoint | None] = ContextVar("prime_rl_current_fork_point", default=None)
 _fork_point_acknowledged: ContextVar[list[bool] | None] = ContextVar("prime_rl_fork_point_acknowledged", default=None)
 

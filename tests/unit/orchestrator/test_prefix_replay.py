@@ -28,6 +28,7 @@ from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
     FORK_POINTS_KEY,
+    FORK_PREFIX_NODES_KEY,
     ForkPoint,
     acknowledge_fork_point,
     current_fork_point,
@@ -926,6 +927,8 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
         captured_slots.append(slot)
         t = _make_real_trace(num_nodes=3, tokens_per_node=2)
         t.id = "resumed-trace-id"
+        # Original prefix had 1 node; node 1 was generated post-fork pre-checkpoint; node 2 post-resume.
+        t.info[FORK_PREFIX_NODES_KEY] = 1
         return vf.Episode(
             id=slot.id,
             task=vf.TraceTask(type="test", key="k0", data={}),
@@ -940,7 +943,7 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
     worker._slots = {}
     worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
 
-    fp = ForkPoint(restore_path="/unused/parent.restore")
+    fp = ForkPoint(restore_path="/unused/parent.restore", depth=2)
     req = RunRequest(
         task_data={},
         client=EvalClientConfig(),
@@ -960,8 +963,9 @@ async def test_worker_checkpoint_resume_of_forked_episode_preserves_identity_and
     assert captured_slots[0].id == "resumed-ep-id"
     assert captured_slots[0].restore["id"] == "resumed-trace-id"
     assert resp.head is not None
-    assert resp.head["traces"][0]["trainable_tokens"] == 6
-    assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 1
+    # Node 0 (original pre-fork prefix) is masked; nodes 1 & 2 (post-fork pre- & post-ckpt) stay trainable.
+    assert resp.head["traces"][0]["trainable_tokens"] == 4
+    assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 2
 
 
 # ── File confinement & SnapshotLedger single-owner tests ──────────────────────
@@ -1118,7 +1122,7 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
     from verifiers.v1.configs.client import EvalClientConfig
     from verifiers.v1.configs.sampling import SamplingConfig
 
-    from prime_rl.env.types import RunRequest
+    from prime_rl.env.types import RunRequest, TrainRequest
     from prime_rl.env.worker import EnvWorker, read_restore
     from prime_rl.orchestrator.orchestrator import Orchestrator
     from prime_rl.utils.pathing import set_save_root
@@ -1145,6 +1149,7 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
     worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=_run_slot)
     worker._gate = None
     worker._slots = {}
+    worker._spilled = {}
     worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
 
     req = RunRequest(
@@ -1152,6 +1157,7 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
         client=EvalClientConfig(),
         model="test-model",
         sampling=SamplingConfig(),
+        train=TrainRequest(algo={}),
         env_name="test_env",
         group_id="g1",
     )
@@ -1173,12 +1179,30 @@ async def test_worker_spills_inline_fork_restore_to_disk_and_preserves_snapshots
         assert loaded is not None
         _, point = loaded
         assert point == inline_restore
+
+        # Eval rollout (train=None) must NOT spill .restore files to disk and must strip inline restore.
+        eval_req = RunRequest(
+            task_data={},
+            client=EvalClientConfig(),
+            model="test-model",
+            sampling=SamplingConfig(),
+            env_name="test_env",
+            group_id="g-eval",
+        )
+        eval_resp = await worker._run(eval_req, b"client-1", b"req-eval")
+        assert eval_resp.head is not None
+        eval_fps = extract_fork_points(eval_resp.head["traces"][0]["info"])
+        assert len(eval_fps) == 1
+        assert eval_fps[0].restore is None
+        assert eval_fps[0].restore_path is None
+        assert len(list((tmp_path / "prefix_replay").glob("*.restore"))) == 1
     finally:
         set_save_root(None)
 
-    # Orchestrator's confined cleanup unlinks the spilled file cleanly.
+    # Orchestrator's confined cleanup unlinks files under output_dir or separate ckpt_dir.
     orch = Orchestrator.__new__(Orchestrator)
-    orch.config = SimpleNamespace(output_dir=tmp_path)
+    orch.config = SimpleNamespace(output_dir=tmp_path / "other_output")
+    orch.ckpt_manager = SimpleNamespace(ckpt_dir=tmp_path / "checkpoints")
     orch.cleanup_prefix_replay_files([spilled.restore_path])
     assert not (tmp_path / "prefix_replay" / f"{spilled.restore_path.rsplit('/', 1)[-1]}").exists()
 
@@ -1224,7 +1248,14 @@ def test_structured_prefix_replay_tag_config_validation_and_live_diff():
     assert set(math_tags) == {"end_of_rollout"}
     assert math_tags["end_of_rollout"].position == "last"
 
-    # Reject sum > 1.0, bool ratio inside table, and unknown strategy.
+    # Reject missing ratio inside table, sum > 1.0, bool ratio inside table, and unknown strategy.
+    with pytest.raises(ValidationError):
+        TrainConfig.model_validate(
+            {
+                "prefix_replay": {"a": {"rollout": "adv_sq"}},
+                "source": [{"env": env}],
+            }
+        )
     with pytest.raises(ValueError, match="<= 1.0"):
         TrainConfig.model_validate(
             {
@@ -1469,7 +1500,83 @@ async def test_worker_strips_inherited_fork_points_and_preserves_multi_depth(tmp
 
     restored_info = captured_slots[0].restore["calls"][0]["trace"]["info"]
     assert FORK_POINTS_KEY not in restored_info
+    assert restored_info[FORK_PREFIX_NODES_KEY] == 2
     assert restored_info["keep_me"] is True
     assert resp.head is not None
     assert resp.head["traces"][0]["info"][FORK_DEPTH_KEY] == 3
     assert resp.head["traces"][0]["trainable_tokens"] == 2
+
+    # Missing restore_path on a prefix-replay fork must fail loudly instead of silently restarting fresh.
+    missing_req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+        fork_point=ForkPoint(restore_path=str(tmp_path / "nonexistent.restore"), depth=1).model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        with pytest.raises(FileNotFoundError):
+            await worker._run(missing_req, b"client-1", b"req-missing")
+    finally:
+        set_save_root(None)
+
+
+def test_spill_fork_restores_isolates_malformed_entries(tmp_path):
+    from prime_rl.env.worker import spill_fork_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
+    trace.info[FORK_POINTS_KEY] = [
+        {"tag": 12345, "restore": {"id": "bad"}, "depth": "not-an-int"},
+        {"tag": "ok", "restore": {"id": "t-ok", "nodes": [{}], "snapshots": [{"id": "s-ok"}]}},
+    ]
+    ep = vf.Episode(id="ep1", task=vf.TraceTask(type="test", key="k0", data={}), traces=[trace], reward=1.0)
+
+    set_save_root(tmp_path)
+    try:
+        written = spill_fork_restores(ep)
+    finally:
+        set_save_root(None)
+
+    assert len(written) == 1
+    assert "restore" not in trace.info[FORK_POINTS_KEY][0]
+    assert trace.info[FORK_POINTS_KEY][1]["restore_path"] == str(written[0])
+    assert trace.info[FORK_POINTS_KEY][1]["snapshots"] == [{"id": "s-ok"}]
+
+
+def test_pool_same_step_latest_candidate_wins_regardless_of_depth():
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
+    fp_old_deep = ForkPoint(snapshot={"id": "s-deep"}, restore_path="/tmp/deep.restore")
+    fp_new_shallow = ForkPoint(snapshot={"id": "s-new"}, restore_path="/tmp/new.restore")
+
+    pool.record_group(
+        "env",
+        _make_task("t1"),
+        2,
+        [
+            _make_episode("env", "g1", 0.0, [fp_old_deep], fork_depth=2, ep_id="e1"),
+            _make_episode("env", "g1", 1.0, [], fork_depth=2, ep_id="e2"),
+        ],
+        step=5,
+        is_fork=True,
+    )
+    pool.record_group(
+        "env",
+        _make_task("t1"),
+        2,
+        [
+            _make_episode("env", "g2", 0.0, [fp_new_shallow], fork_depth=0, ep_id="e3"),
+            _make_episode("env", "g2", 1.0, [], fork_depth=0, ep_id="e4"),
+        ],
+        step=5,
+        is_fork=False,
+    )
+
+    assert pool.drain_restore_paths() == ["/tmp/deep.restore"]
+    picked = pool.sample_for_env("env", "g-out")
+    assert picked is not None
+    assert picked.fork_point.restore_path == "/tmp/new.restore"
+    assert picked.fork_point.depth == 1
