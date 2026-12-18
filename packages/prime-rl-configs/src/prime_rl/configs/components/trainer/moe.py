@@ -46,7 +46,8 @@ class BF16MoEComputeConfig(MoEComputeConfigBase):
     (SonicMoE's dataflow on quack's grouped GEMMs): the gate_up GEMM gathers its rows from them and applies the SwiGLU
     in its epilogue, the routing-weighted sum follows the down GEMM, and the backward keeps only the gate_up
     pre-activation besides the received tokens, recomputing the SwiGLU and the routing weights' gradient in the down
-    GEMM's dgrad. Needs ``model.moe.dispatch.token_copies = "per_rank"`` and SwiGLU experts with the gate_up fusion."""
+    GEMM's dgrad. Needs ``model.moe.dispatch.token_copies = "per_rank"``, SwiGLU experts (plain, or DeepSeek V4's
+    clamped SwiGLU) with the gate_up fusion, and an SM90 or SM100 GPU."""
 
 
 class DeepGemmFP8MoEComputeConfig(MoEComputeConfigBase):
