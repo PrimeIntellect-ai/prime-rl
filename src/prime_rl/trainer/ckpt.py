@@ -15,7 +15,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +25,8 @@ from obstore.exceptions import NotFoundError
 from obstore.store import ObjectStore, from_url
 from torch import nn
 from torch.distributed.checkpoint import DefaultSavePlanner, FileSystemWriter, StorageReader
-from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX, FileSystem
-from torch.distributed.checkpoint.metadata import Metadata
+from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX, FileSystem, _StoragePrefix
+from torch.distributed.checkpoint.metadata import Metadata, StorageMeta
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
@@ -37,6 +37,7 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
 from torch.distributed.checkpoint.state_dict_saver import save as dcp_save
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.distributed.checkpoint.storage import StorageWriter, WriteResult
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn import Module
 from torch.optim.optimizer import Optimizer
@@ -253,12 +254,28 @@ class CheckpointSavePlanner(DefaultSavePlanner):
     def __init__(self, cache_key: str):
         super().__init__(enable_plan_caching=True)
         self._cached_plans_key = f"{type(self).__name__}/{cache_key}"
+        self.plan_seconds = 0.0
+        self._plan_start = 0.0
+
+    def set_up_planner(
+        self,
+        state_dict: dict[str, Any],
+        storage_meta: StorageMeta | None = None,
+        is_coordinator: bool = False,
+    ) -> None:
+        self._plan_start = time.perf_counter()
+        super().set_up_planner(state_dict, storage_meta=storage_meta, is_coordinator=is_coordinator)
 
     def create_local_plan(self) -> SavePlan:
         plan = super().create_local_plan()
         if not plan.usable and self.plan != SavePlanner._cached_save_plan[self._cached_plans_key]:
             self._pending_local_plan = self.plan
             return self.plan
+        return plan
+
+    def finish_plan(self, new_plan: SavePlan) -> SavePlan:
+        plan = super().finish_plan(new_plan)
+        self.plan_seconds = time.perf_counter() - self._plan_start
         return plan
 
 
@@ -304,6 +321,40 @@ class CheckpointWriter(FileSystemWriter):
             file_name = f"{plan.storage_data.prefix}{index}{DEFAULT_SUFFIX}"
             file_queue.put((self.fs.concat_path(self.path, file_name), file_name, items))
         return self._write_data(planner, file_queue)
+
+
+class PlanningWriter(StorageWriter):
+    """DCP storage writer that mirrors ``CheckpointWriter``'s planning without writing anything."""
+
+    def reset(self, checkpoint_id: str | os.PathLike | None = None) -> None:
+        pass
+
+    def set_up_storage_writer(self, is_coordinator: bool, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
+        return plan
+
+    def prepare_global_plan(self, plans: list[SavePlan]) -> list[SavePlan]:
+        return [
+            replace(plan, storage_data=_StoragePrefix(f"__{i}_")) if plan.storage_data is None else plan
+            for i, plan in enumerate(plans)
+        ]
+
+    def write_data(self, plan: SavePlan, planner: SavePlanner) -> torch.futures.Future[list[WriteResult]]:
+        fut: torch.futures.Future[list[WriteResult]] = torch.futures.Future()
+        fut.set_result([])
+        return fut
+
+    def finish(self, metadata: Metadata, results: list[list[WriteResult]]) -> None:
+        pass
+
+    @classmethod
+    def validate_checkpoint_id(cls, checkpoint_id: str | os.PathLike) -> bool:
+        return True
+
+    def storage_meta(self) -> StorageMeta | None:
+        return None
 
 
 def _write_item_bytes(item: WriteItem) -> int:
@@ -1119,16 +1170,25 @@ class CheckpointManager:
         register_exit_callback(self.wait_before_exit)
 
     def prepare_async_save(self, model: nn.Module, optimizers: list[OptimizerLike], progress: Progress) -> None:
-        """With ``async_save``, allocate the pinned staging buffers on the first call by staging the state once, so
-        no save allocates them. Call it after every optimizer step, once the optimizer state exists. Allocated later,
-        at a first save that comes when the container is near its memory limit, buffers the size of the rank's
-        checkpoint shard wait for page cache reclaim and stall that rank."""
+        """With ``async_save``, allocate the pinned staging buffers and populate DCP's plan caches on the first call,
+        so no save allocates them or runs global planning while training. Allocated later, at a first save that comes
+        when the container is near its memory limit, buffers the size of the rank's checkpoint shard wait for page
+        cache reclaim and stall that rank. The full collection runs before planning, so it skips the plan caches and a
+        later ``gc.freeze`` needs no collection of its own. Collective over ``self.write_group``: call it on every rank
+        after every optimizer step, once the optimizer state exists."""
         if not self.config.async_save or self.stager is not None:
             return
         start_time = time.perf_counter()
         self._setup_async_save()
-        self.stager.stage({"app": AppState(model, optimizers, progress).async_state_dict()}).wait()
-        self.logger.info(f"Allocated checkpoint staging buffers in {format_time(time.perf_counter() - start_time)}")
+        staged = self.stager.stage({"app": AppState(model, optimizers, progress).async_state_dict()}).wait()
+        gc.collect()
+        torch.distributed.barrier(group=self.write_group)
+        self.logger.info(
+            f"Allocated checkpoint staging buffers in {format_time(time.perf_counter() - start_time)} (slowest rank)"
+        )
+        planner = CheckpointSavePlanner("async")
+        dcp_save(staged, storage_writer=PlanningWriter(), planner=planner, process_group=self.write_group)
+        self.logger.info(f"Planned checkpoint saves in {format_time(planner.plan_seconds)}")
 
     def _write(
         self,
