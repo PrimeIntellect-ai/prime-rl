@@ -32,6 +32,9 @@ BUDGET_COST_KEY = "budget_cost"
 BUDGET_TIME_KEY = "budget_time"
 """``trace.info`` key of the trace's evaluated critical-path time (seconds) when a length penalty is active."""
 
+BUDGET_REVISION_KEY = "budget_revision"
+"""``trace.info`` key stamping which dynamic length-penalty controller revision scored a trace."""
+
 
 def branch_token_advantages(trace: TraceHead) -> dict[int, np.ndarray] | None:
     """The advantages of a trace credited per token, by branch index: one per trainable token

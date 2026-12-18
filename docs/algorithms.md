@@ -412,6 +412,23 @@ latencies = { web_search = 1.5 }
 
 When active, `budget/cost` and `budget/time` distributions are logged alongside `shaped_reward`.
 
+For automatic budget tracking without hand-tuning $\lambda_{\text{cost}}$ and $\lambda_{\text{time}}$, add a `[orchestrator.train.algo.length_penalty.dynamic]` block:
+
+```toml
+[orchestrator.train.algo.length_penalty.dynamic]
+target_cost = 0.08          # target mean rollout cost C* (optional)
+target_time = 25.0          # target mean critical-path time T* in seconds (optional)
+step_size = 0.25            # log-space step size for total magnitude m
+rho_step_size = 0.25        # logit-space step size for 2D cost/time ray share (0 locks ray)
+min_weight = 0.0            # minimum total penalty at target (reward units)
+max_weight = 0.5            # maximum total penalty at target (reward units)
+deadband = 0.05             # +/- log-error tolerance band around target
+min_samples = 64            # fresh post-gate rollouts required per update
+settle_steps = 1            # shipped batches scored under new revision before opening gate
+```
+
+The controller factors normalized target penalties into $(w_{\text{cost}}, w_{\text{time}}) = (\alpha m, (1-\alpha) m)$ with $\lambda_{\text{cost}} = w_{\text{cost}} / C^*$ and $\lambda_{\text{time}} = w_{\text{time}} / T^*$, updating total pressure $m$ and 2D ray share $\alpha = \sigma(\theta)$ multiplicatively in log/logit space. Every update is **version-gated**: after $\lambda$ changes, the controller waits for `settle_steps` shipped batches containing traces scored under the new revision, opens `gate_version = shipped_step`, and admits only traces whose oldest sampled token comes from policy version $\ge \text{gate\_version}$ (observed across all clean groups including solved-all and solved-none) — preventing stale-rollout integral windup even at `max_async_level = 128+`. Controller state checkpoints with the orchestrator and logs under `algo/<env>/length_penalty/*`.
+
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.

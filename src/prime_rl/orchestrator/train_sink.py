@@ -421,6 +421,8 @@ class TrainSink(Reconfigurable):
                 skipped_outcome = "solved none"
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
+        if survivors:
+            env.algorithm.observe_group(group)
         admitted = self._admit(group) if group else False
         if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])

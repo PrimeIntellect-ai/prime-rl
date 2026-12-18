@@ -108,6 +108,25 @@ class Algorithm:
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""
 
+    def observe_group(self, episodes: list[EpisodeHead]) -> None:
+        """Observe any clean finalized group (including solved-all / solved-none) for online
+        algorithm controllers that require unbiased policy statistics."""
+
+    def on_batch_shipped(self, step: int, episodes: list[EpisodeHead]) -> None:
+        """Notify the algorithm that training batch ``step`` (training on ``v{step - 1}`` and
+        producing ``v{step}``) has shipped with this env's trained-on episodes."""
+
+    def metrics(self) -> dict[str, float]:
+        """Optional algorithm-level scalar metrics logged on every shipped step."""
+        return {}
+
+    def state_dict(self) -> dict[str, object]:
+        """Optional checkpointable algorithm state (empty dict if stateless)."""
+        return {}
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        """Restore checkpointed algorithm state produced by :meth:`state_dict`."""
+
     async def finalize_episode(self, episode: vf.Episode) -> None:
         """Run rollout-local scoring when the episode has trainable traces."""
         if any(True for _ in iter_trainable_traces([episode])):

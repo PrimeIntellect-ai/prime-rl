@@ -8,14 +8,25 @@ every rate-card parameter and penalty weight is ``Live()``-tunable without resta
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 from pydantic import BaseModel, Field
 from verifiers.v1.types import AssistantMessage, ToolMessage
 
-from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig, ModelPricingConfig
+from prime_rl.configs.blocks.length_penalty import (
+    DynamicLengthPenaltyConfig,
+    LengthPenaltyConfig,
+    ModelPricingConfig,
+)
+from prime_rl.orchestrator.algo.base import iter_trainable_traces
+from prime_rl.orchestrator.credit import BUDGET_COST_KEY, BUDGET_REVISION_KEY, BUDGET_TIME_KEY
+from prime_rl.transports.batch.types import UNLABELED
+
+if TYPE_CHECKING:
+    from prime_rl.env.heads import EpisodeHead, TraceHead
 
 TOOL_EVENTS_INFO_KEY = "tool_events"
 """Optional ``Trace.info`` key where a harness, environment, or tool wrapper may attach
@@ -934,12 +945,369 @@ def penalty_for_trace(
     config: LengthPenaltyConfig,
     *,
     stop_condition: str | None = None,
+    lambda_cost: float | None = None,
+    lambda_time: float | None = None,
 ) -> tuple[float, TraceBudget]:
     """Compute ``(penalty, budget)`` for one trace under ``config``."""
     budget = evaluate_budget(graph, config)
     if stop_condition is not None and stop_condition in config.skip_stop_conditions:
         return 0.0, budget
-    penalty = config.lambda_cost * budget.cost + config.lambda_time * budget.time
+    eff_cost = config.lambda_cost if lambda_cost is None else lambda_cost
+    eff_time = config.lambda_time if lambda_time is None else lambda_time
+    penalty = eff_cost * budget.cost + eff_time * budget.time
     if config.max_penalty is not None:
         penalty = min(penalty, config.max_penalty)
     return max(0.0, penalty), budget
+
+
+_INTERNAL_MAGNITUDE_FLOOR = 1e-3
+_LOG_EPS = 1e-9
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _logit(p: float) -> float:
+    clamped = min(1.0 - 1e-12, max(1e-12, p))
+    return math.log(clamped / (1.0 - clamped))
+
+
+def _clip(value: float, lo: float, hi: float) -> float:
+    return min(hi, max(lo, value))
+
+
+def trace_min_version(episode: EpisodeHead, trace: TraceHead) -> int | None:
+    """Oldest policy version that sampled any token in ``trace`` (None if unknown/frozen)."""
+    policy = (
+        episode.run.work.policy
+        if isinstance(episode.run, vf.TrainRunInfo) and isinstance(episode.run.work, vf.TrainWorkInfo)
+        else None
+    )
+    fallback = policy.start if policy is not None else None
+    concrete: list[int] = []
+    for version in trace.versions:
+        resolved = fallback if version == UNLABELED else version
+        if resolved is not None:
+            concrete.append(resolved)
+    if concrete:
+        return min(concrete)
+    return fallback
+
+
+class DynamicBudgetController:
+    """Version-gated factored-2D ``rho``-ray controller for ``LengthPenaltyConfig``.
+
+    Tracks ``(m, theta)`` where ``m`` is the total reward penalty at target budgets and
+    ``alpha = sigmoid(theta)`` is the cost share along the 2D cost/time ray:
+    ``lambda_cost = alpha * m / target_cost`` and ``lambda_time = (1 - alpha) * m / target_time``.
+
+    After any update that changes ``(lambda_cost, lambda_time)``, the controller closes its
+    observation gate until ``settle_steps`` batches containing traces scored under the new
+    revision have shipped, then admits only traces whose oldest sampled token comes from
+    policy version ``>= gate_version``. This eliminates stale-rollout integral windup under
+    extreme asynchronous training (e.g. ``max_async_level = 128+``).
+    """
+
+    def __init__(self, config: LengthPenaltyConfig) -> None:
+        if config.dynamic is None:
+            raise ValueError("DynamicBudgetController requires LengthPenaltyConfig.dynamic to be set")
+        self.config = config
+        dyn = config.dynamic
+        self._log_floor, self._log_ceil = self._magnitude_log_bounds(dyn)
+        self._theta_min = _logit(dyn.min_cost_share)
+        self._theta_max = _logit(1.0 - dyn.min_cost_share)
+
+        w_c0 = config.lambda_cost * dyn.target_cost if dyn.target_cost is not None else 0.0
+        w_t0 = config.lambda_time * dyn.target_time if dyn.target_time is not None else 0.0
+        if dyn.init_weight is not None:
+            m0 = dyn.init_weight
+        elif w_c0 + w_t0 > 0.0:
+            m0 = _clip(w_c0 + w_t0, dyn.min_weight, dyn.max_weight)
+        else:
+            m0 = _clip(0.05, dyn.min_weight, dyn.max_weight)
+
+        self.at_zero_floor = dyn.min_weight == 0.0 and m0 <= 0.0
+        self.log_magnitude = (
+            self._log_floor
+            if self.at_zero_floor
+            else _clip(math.log(max(m0, math.exp(self._log_floor))), self._log_floor, self._log_ceil)
+        )
+
+        if dyn.target_cost is not None and dyn.target_time is not None:
+            alpha0 = (w_c0 / (w_c0 + w_t0)) if (w_c0 > 0.0 and w_t0 > 0.0) else dyn.init_cost_share
+            self.theta = _clip(_logit(alpha0), self._theta_min, self._theta_max)
+        else:
+            self.theta = 0.0
+
+        self.revision = 0
+        self.updates = 0
+        self.gate_version: int | None = 0
+        self.settled_batches = 0
+        self.fresh_count = 0
+        self.fresh_cost_sum = 0.0
+        self.fresh_time_sum = 0.0
+        self.last_mean_cost: float | None = None
+        self.last_mean_time: float | None = None
+
+    @staticmethod
+    def _magnitude_log_bounds(dyn: DynamicLengthPenaltyConfig) -> tuple[float, float]:
+        floor = (
+            dyn.min_weight
+            if dyn.min_weight > 0.0
+            else max(1e-12, min(_INTERNAL_MAGNITUDE_FLOOR, dyn.max_weight * 0.01))
+        )
+        ceil = max(dyn.max_weight, floor)
+        return math.log(floor), math.log(ceil)
+
+    @property
+    def dynamic(self) -> DynamicLengthPenaltyConfig:
+        assert self.config.dynamic is not None
+        return self.config.dynamic
+
+    @property
+    def magnitude(self) -> float:
+        if self.at_zero_floor and self.dynamic.min_weight == 0.0:
+            return 0.0
+        return _clip(math.exp(self.log_magnitude), self.dynamic.min_weight, self.dynamic.max_weight)
+
+    @property
+    def cost_share(self) -> float:
+        dyn = self.dynamic
+        if dyn.target_cost is not None and dyn.target_time is None:
+            return 1.0
+        if dyn.target_time is not None and dyn.target_cost is None:
+            return 0.0
+        return _sigmoid(self.theta)
+
+    @property
+    def effective_lambda_cost(self) -> float:
+        dyn = self.dynamic
+        if dyn.target_cost is None:
+            return self.config.lambda_cost
+        return (self.cost_share * self.magnitude) / dyn.target_cost
+
+    @property
+    def effective_lambda_time(self) -> float:
+        dyn = self.dynamic
+        if dyn.target_time is None:
+            return self.config.lambda_time
+        return ((1.0 - self.cost_share) * self.magnitude) / dyn.target_time
+
+    def reconfigure(self, config: LengthPenaltyConfig) -> None:
+        """Adopt a live ``LengthPenaltyConfig`` update while preserving lambda continuity."""
+        if config.dynamic is None:
+            raise ValueError("DynamicBudgetController.reconfigure requires LengthPenaltyConfig.dynamic")
+        old_config = self.config
+        old_dyn = self.dynamic
+        old_lc, old_lt = self.effective_lambda_cost, self.effective_lambda_time
+        old_has_cost = old_dyn.target_cost is not None
+        old_has_time = old_dyn.target_time is not None
+
+        self.config = config
+        new_dyn = config.dynamic
+        self._log_floor, self._log_ceil = self._magnitude_log_bounds(new_dyn)
+        self._theta_min = _logit(new_dyn.min_cost_share)
+        self._theta_max = _logit(1.0 - new_dyn.min_cost_share)
+
+        new_has_cost = new_dyn.target_cost is not None
+        new_has_time = new_dyn.target_time is not None
+        w_c = ((old_lc if old_has_cost else config.lambda_cost) * new_dyn.target_cost) if new_has_cost else 0.0
+        w_t = ((old_lt if old_has_time else config.lambda_time) * new_dyn.target_time) if new_has_time else 0.0
+
+        if new_has_cost and new_has_time:
+            if w_c > 0.0 and w_t > 0.0:
+                self.theta = _clip(_logit(w_c / (w_c + w_t)), self._theta_min, self._theta_max)
+            elif old_has_cost and old_has_time:
+                self.theta = _clip(self.theta, self._theta_min, self._theta_max)
+            else:
+                self.theta = _clip(_logit(new_dyn.init_cost_share), self._theta_min, self._theta_max)
+        else:
+            self.theta = 0.0
+
+        m_proj = w_c + w_t
+        if m_proj <= 0.0 and new_dyn.min_weight == 0.0:
+            self.at_zero_floor = True
+            self.log_magnitude = self._log_floor
+        else:
+            m_clamped = _clip(m_proj if m_proj > 0.0 else new_dyn.min_weight, new_dyn.min_weight, new_dyn.max_weight)
+            self.at_zero_floor = False
+            self.log_magnitude = _clip(
+                math.log(max(m_clamped, math.exp(self._log_floor))),
+                self._log_floor,
+                self._log_ceil,
+            )
+
+        if (
+            (old_dyn.target_cost, old_dyn.target_time) != (new_dyn.target_cost, new_dyn.target_time)
+            or old_config.models != config.models
+            or old_config.tools != config.tools
+        ):
+            self.fresh_count = 0
+            self.fresh_cost_sum = 0.0
+            self.fresh_time_sum = 0.0
+
+        new_lc, new_lt = self.effective_lambda_cost, self.effective_lambda_time
+        if abs(new_lc - old_lc) > 1e-12 or abs(new_lt - old_lt) > 1e-12:
+            self.revision += 1
+            self.gate_version = None
+            self.settled_batches = 0
+            self.fresh_count = 0
+            self.fresh_cost_sum = 0.0
+            self.fresh_time_sum = 0.0
+
+    def on_batch_shipped(self, step: int, episodes: list[EpisodeHead]) -> None:
+        """Advance the version gate once ``settle_steps`` batches scored under ``self.revision`` ship."""
+        if self.gate_version is not None:
+            return
+        if any(
+            trace.info.get(BUDGET_REVISION_KEY) == self.revision for episode in episodes for trace in episode.traces
+        ):
+            self.settled_batches += 1
+            if self.settled_batches >= self.dynamic.settle_steps:
+                # Batch `step` trains on weight version `step - 1` and produces version `step`.
+                self.gate_version = step
+
+    def observe_group(self, episodes: list[EpisodeHead]) -> bool:
+        """Accumulate fresh post-gate traces from a finalized group; return True if an update fired."""
+        if self.gate_version is None:
+            return False
+
+        admitted = 0
+        for episode, trace in iter_trainable_traces(episodes):
+            version = trace_min_version(episode, trace)
+            if version is not None and version < self.gate_version:
+                continue
+            cost = trace.info.get(BUDGET_COST_KEY)
+            time_s = trace.info.get(BUDGET_TIME_KEY)
+            if cost is None or time_s is None:
+                budget = evaluate_budget(trace.execution_graph, self.config)
+                cost = budget.cost
+                time_s = budget.time
+            self.fresh_count += 1
+            self.fresh_cost_sum += float(cost)
+            self.fresh_time_sum += float(time_s)
+            admitted += 1
+
+        if admitted and self.fresh_count >= self.dynamic.min_samples:
+            return self._step_update()
+        return False
+
+    def _step_update(self) -> bool:
+        dyn = self.dynamic
+        mean_cost = self.fresh_cost_sum / self.fresh_count
+        mean_time = self.fresh_time_sum / self.fresh_count
+        self.last_mean_cost = mean_cost
+        self.last_mean_time = mean_time
+        self.fresh_count = 0
+        self.fresh_cost_sum = 0.0
+        self.fresh_time_sum = 0.0
+
+        old_lc, old_lt = self.effective_lambda_cost, self.effective_lambda_time
+
+        u_cost = (
+            _clip(math.log(max(mean_cost, _LOG_EPS) / dyn.target_cost), -dyn.max_log_error, dyn.max_log_error)
+            if dyn.target_cost is not None
+            else None
+        )
+        u_time = (
+            _clip(math.log(max(mean_time, _LOG_EPS) / dyn.target_time), -dyn.max_log_error, dyn.max_log_error)
+            if dyn.target_time is not None
+            else None
+        )
+
+        # 1. Update 2D rho-ray angle theta toward whichever axis is further above target.
+        if u_cost is not None and u_time is not None and dyn.rho_step_size > 0.0:
+            u_tilt = _clip(u_cost - u_time, -dyn.max_log_error, dyn.max_log_error)
+            self.theta = _clip(self.theta + dyn.rho_step_size * u_tilt, self._theta_min, self._theta_max)
+
+        # 2. Compute effective ray error and apply symmetric deadband before updating magnitude m.
+        alpha = self.cost_share
+        if u_cost is not None and u_time is not None:
+            u_eff = alpha * u_cost + (1.0 - alpha) * u_time
+        elif u_cost is not None:
+            u_eff = u_cost
+        else:
+            assert u_time is not None
+            u_eff = u_time
+
+        if u_eff > dyn.deadband:
+            u_dead = u_eff - dyn.deadband
+        elif u_eff < -dyn.deadband:
+            u_dead = u_eff + dyn.deadband
+        else:
+            u_dead = 0.0
+
+        if u_dead != 0.0:
+            next_log_m = self.log_magnitude + dyn.step_size * u_dead
+            if dyn.min_weight == 0.0 and next_log_m <= self._log_floor and u_dead < 0.0:
+                self.log_magnitude = self._log_floor
+                self.at_zero_floor = True
+            else:
+                self.log_magnitude = _clip(next_log_m, self._log_floor, self._log_ceil)
+                if u_dead > 0.0:
+                    self.at_zero_floor = False
+
+        new_lc, new_lt = self.effective_lambda_cost, self.effective_lambda_time
+        if abs(new_lc - old_lc) > 1e-12 or abs(new_lt - old_lt) > 1e-12:
+            self.revision += 1
+            self.updates += 1
+            self.gate_version = None
+            self.settled_batches = 0
+            return True
+        return False
+
+    def metrics(self) -> dict[str, float]:
+        out: dict[str, float] = {
+            "length_penalty/lambda_cost": self.effective_lambda_cost,
+            "length_penalty/lambda_time": self.effective_lambda_time,
+            "length_penalty/magnitude": self.magnitude,
+            "length_penalty/cost_share": self.cost_share,
+            "length_penalty/fresh_samples": float(self.fresh_count),
+            "length_penalty/updates": float(self.updates),
+            "length_penalty/gate_open": 1.0 if self.gate_version is not None else 0.0,
+        }
+        if self.gate_version is not None:
+            out["length_penalty/gate_version"] = float(self.gate_version)
+        if self.last_mean_cost is not None:
+            out["length_penalty/last_mean_cost"] = self.last_mean_cost
+        if self.last_mean_time is not None:
+            out["length_penalty/last_mean_time"] = self.last_mean_time
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "log_magnitude": self.log_magnitude,
+            "at_zero_floor": self.at_zero_floor,
+            "theta": self.theta,
+            "revision": self.revision,
+            "updates": self.updates,
+            "gate_version": self.gate_version,
+            "settled_batches": self.settled_batches,
+            "fresh_count": self.fresh_count,
+            "fresh_cost_sum": self.fresh_cost_sum,
+            "fresh_time_sum": self.fresh_time_sum,
+            "last_mean_cost": self.last_mean_cost,
+            "last_mean_time": self.last_mean_time,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.log_magnitude = _clip(float(state["log_magnitude"]), self._log_floor, self._log_ceil)
+        self.at_zero_floor = bool(state.get("at_zero_floor", False)) and self.dynamic.min_weight == 0.0
+        self.theta = _clip(float(state["theta"]), self._theta_min, self._theta_max)
+        self.revision = int(state["revision"])
+        self.updates = int(state["updates"])
+        gv = state.get("gate_version")
+        self.gate_version = int(gv) if gv is not None else None
+        self.settled_batches = int(state.get("settled_batches", 0))
+        self.fresh_count = int(state.get("fresh_count", 0))
+        self.fresh_cost_sum = float(state.get("fresh_cost_sum", 0.0))
+        self.fresh_time_sum = float(state.get("fresh_time_sum", 0.0))
+        lmc = state.get("last_mean_cost")
+        lmt = state.get("last_mean_time")
+        self.last_mean_cost = float(lmc) if lmc is not None else None
+        self.last_mean_time = float(lmt) if lmt is not None else None

@@ -894,6 +894,10 @@ class Orchestrator:
         self.step_loop.move(Phase.FINISHING if final else Phase.COLLECTING)
 
         async with self.sink_lock:
+            by_env = effective.by_env()
+            for env in self.train_envs:
+                if (env_pool := by_env.get(env.name)) is not None:
+                    env.algorithm.on_batch_shipped(step, env_pool.episodes)
             self.update_dispatch_gate()
             self.revert_rejected_draft()
             if self.controller is not None:

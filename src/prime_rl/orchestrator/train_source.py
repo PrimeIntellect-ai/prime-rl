@@ -119,10 +119,13 @@ class TrainSource(Reconfigurable):
             if total:
                 metrics[f"curriculum/{env_name}/admission_rate"] = admitted / total
             metrics |= {f"curriculum/{env_name}/{name}": float(value) for name, value in curriculum.metrics().items()}
+        for env in self.envs:
+            if algo_metrics := env.algorithm.metrics():
+                metrics |= {f"algo/{env.name}/{name}": float(value) for name, value in algo_metrics.items()}
         return metrics
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             "rng": self.rng.getstate(),
             "envs": {name: curriculum.state_dict() for name, curriculum in self.curricula.items()},
             # Groups still waiting to re-run come last: no new task is drawn before they all re-run.
@@ -131,6 +134,10 @@ class TrainSource(Reconfigurable):
                 *((env_name, task.key, group_size) for env_name, task, group_size in self.reopened),
             ],
         }
+        algo_states = {env.name: algo_state for env in self.envs if (algo_state := env.algorithm.state_dict())}
+        if algo_states:
+            state["algorithms"] = algo_states
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any], reopen: bool = True) -> None:
         """Restore each configured env's curriculum by env name. An env missing from the
@@ -138,7 +145,7 @@ class TrainSource(Reconfigurable):
         Open groups re-run, except those of a removed env or task or a streaming taskset.
         Without ``reopen`` none re-runs: the caller continues them (``adopt_open_groups``)."""
         required_fields = {"rng", "envs"}
-        if not required_fields <= set(state_dict) <= required_fields | {"open_groups"}:
+        if not required_fields <= set(state_dict) <= required_fields | {"open_groups", "algorithms"}:
             raise ValueError(f"Unexpected train-source checkpoint fields: {sorted(state_dict)}")
         env_states = state_dict["envs"]
         self.rng.setstate(state_dict["rng"])
@@ -150,6 +157,10 @@ class TrainSource(Reconfigurable):
                 get_logger().info(f"Env {name} is not in the checkpoint, so its curriculum starts fresh")
         for name in sorted(env_states.keys() - self.curricula.keys()):
             get_logger().info(f"Dropped the checkpointed curriculum state of env {name}, which is no longer configured")
+        algo_states = state_dict.get("algorithms", {})
+        for env in self.envs:
+            if env.name in algo_states:
+                env.algorithm.load_state_dict(algo_states[env.name])
         if reopen:
             self._reopen(state_dict.get("open_groups", []))
 
