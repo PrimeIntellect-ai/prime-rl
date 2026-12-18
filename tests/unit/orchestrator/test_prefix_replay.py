@@ -375,7 +375,7 @@ def test_pool_natural_stopping_and_unlimited_deep_forking():
 def test_pool_handles_arbitrary_reward_scales_via_empirical_variance():
     """Groups with rewards outside [0, 1] (e.g. [2.0, 8.0]) are staged by variance, not dropped."""
     pool = PrefixReplayPool({"env": 1.0}, seed=0)
-    fp_high_scale = ForkPoint(snapshot={"id": "s_big"})
+    fp_high_scale = ForkPoint(snapshot={"id": "s_big"}, restore_path="/tmp/s_big.restore")
     pool.record_group(
         "env",
         _make_task("big_scale"),
@@ -690,7 +690,7 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
 
     source.adopt_open_groups({"g-resumed-fork": ("test_env", "k0", 2), "g-resumed-fresh": ("test_env", "k1", 2)}, [])
 
-    fp_fork = ForkPoint(snapshot={"id": "s-resumed-fork"})
+    fp_fork = ForkPoint(snapshot={"id": "s-resumed-fork"}, restore_path="/tmp/s-rf.restore")
     resumed_fork = [
         _make_episode("test_env", "g-resumed-fork", 1.0, [fp_fork], fork_depth=1, ep_id="rf1"),
         _make_episode("test_env", "g-resumed-fork", 1.0, [], fork_depth=1, ep_id="rf2"),
@@ -700,7 +700,7 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     source.on_result(resumed_fork)
     assert sampler.task_rewards["k0"] == pytest.approx(0.25)
 
-    fp_fresh = ForkPoint(snapshot={"id": "s-resumed-fresh"})
+    fp_fresh = ForkPoint(snapshot={"id": "s-resumed-fresh"}, restore_path="/tmp/s-fresh.restore")
     resumed_fresh = [
         _make_episode("test_env", "g-resumed-fresh", 1.0, [fp_fresh], ep_id="rf3"),
         _make_episode("test_env", "g-resumed-fresh", 0.0, [], ep_id="rf4"),
@@ -958,8 +958,8 @@ async def test_snapshot_ledger_single_owner_protects_live_and_sweeps_retired_and
         seed=0,
         on_snapshots_seen=ledger.orphan,
     )
-    fp_live = ForkPoint(snapshot={"id": "s-live"})
-    fp_discarded = ForkPoint(snapshot={"id": "s-discarded"})
+    fp_live = ForkPoint(snapshot={"id": "s-live"}, restore_path="/tmp/s-live.restore")
+    fp_discarded = ForkPoint(snapshot={"id": "s-discarded"}, restore_path="/tmp/s-discarded.restore")
 
     pool.record_group(
         "test_env",
@@ -1260,10 +1260,24 @@ def test_pool_group_selection_strategies(strategy, expected_favored):
             seed=trial,
         )
         hard_group = [
-            _make_episode("env", "gh", 1.0 if i == 0 else 0.0, [ForkPoint(tag="t")], ep_id=f"h{i}") for i in range(16)
+            _make_episode(
+                "env",
+                "gh",
+                1.0 if i == 0 else 0.0,
+                [ForkPoint(tag="t", restore_path=f"/tmp/h{i}.restore")],
+                ep_id=f"h{i}",
+            )
+            for i in range(16)
         ]
         mid_group = [
-            _make_episode("env", "gm", 1.0 if i < 8 else 0.0, [ForkPoint(tag="t")], ep_id=f"m{i}") for i in range(16)
+            _make_episode(
+                "env",
+                "gm",
+                1.0 if i < 8 else 0.0,
+                [ForkPoint(tag="t", restore_path=f"/tmp/m{i}.restore")],
+                ep_id=f"m{i}",
+            )
+            for i in range(16)
         ]
         pool.record_group("env", _make_task("hard"), 16, hard_group)
         pool.record_group("env", _make_task("mid"), 16, mid_group)
@@ -1286,10 +1300,24 @@ def test_pool_group_selection_strategies(strategy, expected_favored):
     for trial in range(400):
         pool = PrefixReplayPool({"env": {"t": PrefixReplayTagConfig(ratio=1.0, group="uniform")}}, seed=trial)
         hard_group = [
-            _make_episode("env", "gh", 1.0 if i == 0 else 0.0, [ForkPoint(tag="t")], ep_id=f"h{i}") for i in range(16)
+            _make_episode(
+                "env",
+                "gh",
+                1.0 if i == 0 else 0.0,
+                [ForkPoint(tag="t", restore_path=f"/tmp/h{i}.restore")],
+                ep_id=f"h{i}",
+            )
+            for i in range(16)
         ]
         mid_group = [
-            _make_episode("env", "gm", 1.0 if i < 8 else 0.0, [ForkPoint(tag="t")], ep_id=f"m{i}") for i in range(16)
+            _make_episode(
+                "env",
+                "gm",
+                1.0 if i < 8 else 0.0,
+                [ForkPoint(tag="t", restore_path=f"/tmp/m{i}.restore")],
+                ep_id=f"m{i}",
+            )
+            for i in range(16)
         ]
         pool.record_group("env", _make_task("hard"), 16, hard_group)
         pool.record_group("env", _make_task("mid"), 16, mid_group)
@@ -1856,3 +1884,34 @@ def test_end_of_rollout_zero_ratio_enables_checkpoint_for_live_ramp():
     diff = diff_config(base, ramped)
     assert diff.frozen == []
     assert [c.path for c in diff.changes] == ["source[0].prefix_replay"]
+
+
+def test_inherited_fork_tag_stripped_and_unrestorable_points_not_staged():
+    from prime_rl.env.worker import _prepare_forked_trace
+
+    trace_dict = {
+        "id": "orig",
+        "nodes": [{}, {}],
+        "info": {},
+        "checkpoints": [
+            {"id": "ck-1", "session": {"info": {}, "fork_tag": "end_of_rollout"}},
+        ],
+    }
+    prepared, _, _ = _prepare_forked_trace(trace_dict, user_message="Check again.")
+    assert "fork_tag" not in prepared["checkpoints"][0]["session"]
+
+    # Snapshot-only (unrestorable) fork points still register snapshots for GC, never get staged.
+    seen: list[dict] = []
+    pool = PrefixReplayPool({"env": 1.0}, seed=0, on_snapshots_seen=seen.extend)
+    fp_unrestorable = ForkPoint(tag="end_of_rollout", snapshots=[{"id": "snap-gc-only"}])
+    pool.record_group(
+        "env",
+        _make_task("k0"),
+        2,
+        [
+            _make_episode("env", "g0", 1.0, [fp_unrestorable], ep_id="e0"),
+            _make_episode("env", "g0", 0.0, [], ep_id="e1"),
+        ],
+    )
+    assert [s["id"] for s in seen] == ["snap-gc-only"]
+    assert pool.sample_for_env("env", "g-out") is None
