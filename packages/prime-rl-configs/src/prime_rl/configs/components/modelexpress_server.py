@@ -2,7 +2,7 @@ from pathlib import Path
 
 from pydantic import Field
 
-from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.base import ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastSection, WeightBroadcastSection
 
 
@@ -18,6 +18,9 @@ class ModelExpressServerConfig(ComponentConfig):
 
     log_dir: Path
     """Directory for the server's state and logs, which go to ``<log_dir>/modelexpress``."""
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return [LaunchPort(name="grpc", port=self.port)]
 
 
 def modelexpress_server_config(

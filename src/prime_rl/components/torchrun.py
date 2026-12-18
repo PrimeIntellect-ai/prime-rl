@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.base import RENDEZVOUS_PORT
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.utils.config import cli
@@ -19,7 +20,6 @@ from prime_rl.utils.startup import start_component, trainer_env
 from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
 
-RENDEZVOUS_PORT = 29500
 SHUTDOWN_MARGIN_S = 15
 """torchrun kills the ranks this long before the launcher kills torchrun, so no rank outlives it: the ranks run in
 sessions of their own, out of reach of the launcher's signal to torchrun's process group."""
