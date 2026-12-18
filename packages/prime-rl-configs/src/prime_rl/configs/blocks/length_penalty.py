@@ -20,14 +20,18 @@ class ModelPricingConfig(BaseConfig):
     training-cluster KV-cache eviction noise.
     """
 
-    input_cost_per_million: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """Cost per 1M uncached input tokens (e.g. USD / 1M tokens)."""
+    input_cost_per_million: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Cost per 1M uncached (new) input tokens (e.g. USD / 1M tokens). Defaults to 1.0 so that
+    setting only ``lambda_cost`` emulates the legacy 1:1 ``(new_input + output)`` token cost
+    (in millions of tokens)."""
 
     cached_input_cost_per_million: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """Cost per 1M cached input tokens (repeated prefix tokens on subsequent turns)."""
+    """Cost per 1M cached input tokens (repeated prefix tokens on subsequent turns). Defaults to
+    0.0 to match legacy token-cost behavior; set > 0 for API-style cached-prefix billing."""
 
-    output_cost_per_million: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """Cost per 1M output (completion) tokens."""
+    output_cost_per_million: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Cost per 1M output (completion) tokens. Defaults to 1.0 so that setting only
+    ``lambda_cost`` emulates the legacy 1:1 ``(new_input + output)`` token cost."""
 
     overhead_seconds: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Fixed latency in seconds per model call on the critical path (TTFT, network, scheduling).
@@ -94,13 +98,20 @@ class LengthPenaltyConfig(BaseConfig):
     """
 
     lambda_cost: float = Field(0.0, ge=0, allow_inf_nan=False)
-    """Reward subtracted per unit total cost (e.g. per $1). 0 disables the cost term."""
+    """Reward subtracted per unit total cost (e.g. per 1M weighted tokens with default pricing, or
+    per $1 with API $/1M token pricing). 0 disables the cost term."""
 
     lambda_time: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Reward subtracted per second of critical-path time. 0 disables the time term."""
 
-    max_penalty: float | None = Field(None, ge=0, allow_inf_nan=False)
-    """Optional upper clip on ``lambda_cost * cost + lambda_time * time``. None = unclipped linear."""
+    max_penalty: float | None = Field(1.0, ge=0, allow_inf_nan=False)
+    """Optional upper clip on ``lambda_cost * cost + lambda_time * time``. Defaults to 1.0 to match
+    legacy ``cost`` clamping; set to None for an unclipped linear penalty."""
+
+    include_non_trainable_calls: bool = False
+    """Whether to include non-trainable calls (such as discarded compaction attempts) in ``cost``.
+    Defaults to False to match legacy trainable-only token cost; set True to bill every committed
+    call. Critical-path ``time`` always accounts for all committed calls that ran."""
 
     skip_stop_conditions: list[str] = Field(default_factory=lambda: ["max_turn_tokens"])
     """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the penalty."""
