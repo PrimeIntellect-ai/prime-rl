@@ -271,6 +271,7 @@ def spill_fork_restores(episode: Episode) -> list[Path]:
             if (
                 not ckpt.pinned
                 or ckpt.deleted
+                or ckpt.restored
                 or not ckpt.time.end
                 or not isinstance(ckpt.session, dict)
                 or not isinstance(ckpt.session.get("fork_tag"), str)
@@ -363,6 +364,7 @@ def _prepare_forked_trace(
                 sess_info.pop(FORK_POINTS_KEY, None)
                 sess_info[FORK_PREFIX_NODES_KEY] = count
                 session["info"] = sess_info
+                session.pop("fork_tag", None)
                 if user_message is not None:
                     live = session.get("live")
                     if not (isinstance(live, dict) and live.get("program") is not None):

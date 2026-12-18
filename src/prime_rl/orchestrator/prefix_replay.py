@@ -251,7 +251,9 @@ class PrefixReplayPool:
         for tag_key, tag_cfg in tag_configs.items():
             matching_rollouts: list[_RolloutCandidate] = []
             for ep_reward, ep_fps in zip(ep_rewards, ep_fps_list):
-                matched = [fp for fp in ep_fps if tag_key is None or fp.tag == tag_key]
+                matched = [
+                    fp for fp in ep_fps if (fp.restore_path or fp.restore) and (tag_key is None or fp.tag == tag_key)
+                ]
                 if matched:
                     picked_fp = _select_position(matched, tag_cfg.position, self._rng)
                     matching_rollouts.append(_RolloutCandidate(reward=ep_reward, fork_point=picked_fp))
