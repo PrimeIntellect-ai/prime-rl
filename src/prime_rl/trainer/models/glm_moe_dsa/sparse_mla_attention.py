@@ -159,6 +159,19 @@ class GlmMoeDsaAttention(nn.Module):
 
         self.cp_context = CPContext()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Split q_b_proj per head; kv_b_proj, down-projections, indexer, and o_proj stay whole (DeepSeek-V4.1)
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = (
+            {p: None for p in self.indexer.parameters()} if self.indexer is not None else {}
+        )
+        return partitions | {
+            self.q_b_proj.weight: (self.qk_head_dim,) * self.num_heads,
+            self.kv_b_proj.weight: None,
+            self.q_a_proj.weight: None,
+            self.kv_a_proj_with_mqa.weight: None,
+            self.o_proj.weight: None,
+        }
+
     def attention_flops(self, seq_len: int) -> int:
         # MLA counted un-absorbed (qk = nope + rope); sparse attention attends `index_topk` tokens, and
         # the indexer scores every token with its own heads, forward only (it runs under no_grad).
