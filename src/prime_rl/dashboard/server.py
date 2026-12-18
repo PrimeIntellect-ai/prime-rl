@@ -628,10 +628,8 @@ class MetricColumns:
             except (ValueError, RecursionError):
                 continue
             step, window = row.get("step"), row.get("rollout/window")
-            if step is None and type(window) not in (float, int):
-                t = row.get("time") if row.get("time") is not None else row.get("_timestamp")
-                if type(t) not in (float, int):
-                    continue
+            t = row.get("time") if row.get("time") is not None else row.get("_timestamp")
+            if step is None and type(window) not in (float, int) and type(t) in (float, int):
                 if self.zero is None:
                     self.zero = t
                 x, producer, axis = max(0, t - self.zero), "infer", 1
@@ -666,13 +664,10 @@ class MetricColumns:
             # Stable grouping preserves the last write for duplicate coordinates.
             ids = np.asarray(slots)
             order = (ids.astype(np.uint16) if len(self.keys) <= 65536 else ids).argsort(kind="stable")
-            xy = np.empty((len(ids), 2))
-            xy[:, 0] = np.repeat(xs, widths)[order]
-            xy[:, 1] = np.asarray(values)[order]
+            xy = np.column_stack((np.repeat(xs, widths)[order], np.asarray(values)[order]))
             ends = np.bincount(ids + 1).cumsum(dtype=np.uint32)
             pos = self.file.seek(0, 2)
-            self.file.write(ends)
-            self.file.write(xy)
+            self.file.writelines((ends, xy))
             self.blocks.append((stop, pos, len(ends)))
         self.offset = stop
         return self.keys[first:]
@@ -1589,13 +1584,12 @@ def stream_index_file(run_dir: Path) -> Path:
 
 
 # Project only sortable/filterable columns. The complete page is read by byte position.
-_COLUMNS = SORT_KEYS | {"id", "line", "kind", "env", "ok", "position", "step"}
 BrowseRow = msgspec.defstruct(
     "BrowseRow",
-    [(key, object, None) for key in sorted(_COLUMNS)]
+    [(key, object, None) for key in sorted(SORT_KEYS | {"id", "line", "kind", "env", "ok", "position", "step"})]
     + [("chunk", int, 0), ("offset", int, 0), ("trace_ids", tuple, ())],
     namespace={
-        "get": lambda row, *args: getattr(row, *args),
+        "get": lambda row, key, default=None: getattr(row, key, default),
         "__getitem__": object.__getattribute__,
         "__setitem__": msgspec.Struct.__setattr__,
     },
@@ -1783,7 +1777,10 @@ def list_stream_episodes(
         rows = [row for row in rows if row.step == step]
     envs, kinds = index_facets(run_dir, current_etag)
     keep = row_filter(step=step, kind=kind, env=env, episode=episode, trace=trace, ok=ok, start=start, end=end)
-    if sort == "arrival":
+    if sort == "arrival" and all(v is None for v in (step, kind, env, episode, trace, ok, start, end)):
+        total = len(rows)
+        page = rows[-1 - offset : -1 - offset - limit : -1] if order == "desc" else rows[offset : offset + limit]
+    elif sort == "arrival":
         # the index is already in arrival order: walk it from the right end and stop
         # once the page is full, so the common view costs a page rather than a run
         ordered = reversed(rows) if order == "desc" else rows

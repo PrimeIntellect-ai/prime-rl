@@ -310,6 +310,8 @@ main > section { flex: 1; min-height: 0; display: flex; flex-direction: column; 
 #overview-body, #metrics-body { flex: 1; overflow-y: auto; scrollbar-gutter: stable; min-height: 0; padding-right: 10px; }
 .chart-card.dragging { opacity: 0.45; }
 /* one 12px rhythm everywhere: section-to-section, header-to-panes, pane-to-pane */
+details.section:empty { content-visibility: hidden; height: 29px; }
+details.section[open]:empty { height: calc(29px + round(up, var(--count) / var(--cols), 1) * (var(--pane-h, 170px) + 52px)); }
 details.section { margin-bottom: 12px; }
 /* nested sections (all-mode key tree) indent one step */
 details.section details.section { margin-left: 14px; }

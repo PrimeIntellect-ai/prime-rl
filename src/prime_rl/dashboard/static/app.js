@@ -136,7 +136,7 @@ const emptyState = (title, detail = "") =>
 /* ------------------------------------------------------------------- runs */
 
 async function loadRuns() {
-  const data = await api("/api/runs?selected=" + encodeURIComponent(state.run || ""));
+  const data = await api("/api/runs?selected=" + encodeURIComponent(state.metrics.maxStep == null ? state.run || "" : ""));
   state.runs = data.runs;
   state.outputDir = data.output_dir;
   const sel = $("#run-select");
@@ -240,7 +240,7 @@ async function selectRun(name, deferTab = false) {
   updateHash();
   if (state.meta?.type === "eval") fetchEvalSeries(); // populates the overview cost early
   if (!deferTab) await activateTab(state.tab, true);
-  if (state.run === name && state.meta.last_step == null) loadRuns().catch(console.warn);
+  if (state.run === name && currentStep() == null) loadRuns().catch(console.warn);
 }
 
 /* durations and counts read the way verifiers' format_time / format_count write
@@ -1880,7 +1880,6 @@ let lazyObserver = null;
 
 function mountChart(entry) {
   if (entry.u) return;
-  entry.card.build?.();
   const plotEl = document.createElement("div");
   entry.card.appendChild(plotEl);
   const timeAxis = entry.series.every((s) => s.time);
@@ -1917,14 +1916,6 @@ function renderPanelCard(grid, panel, lazy = false) {
   const sectionName = grid.parentElement?.dataset?.name;
   const title = panelTitle(panel, series, sectionName);
   card.dataset.title = title;
-  grid.appendChild(card);
-  card.build = () => fillCard(card, panel, series, title);
-  if (!lazy) card.build();
-  observePanel(card, series, lazy);
-}
-
-function fillCard(card, panel, series, title) {
-  card.build = null;
   const keys = series.length ? series.map((s) => s.key) : [panel.metric ?? panel.metrics?.[0] ?? ""];
   const key = keys.find(describeKey) ?? keys[0];
   const described = metricsMode() === "overview" ? describeKey(key) : null;
@@ -1935,6 +1926,7 @@ function fillCard(card, panel, series, title) {
     `<div class="chart-head" draggable="true"><div class="chart-title" title="${esc(title)}">${esc(label)}</div>${info}<div class="chart-last"></div></div>` +
     `<div class="rz rz-e" data-rz="x"></div><div class="rz rz-s" data-rz="y"></div>` +
     `<div class="rz rz-se" data-rz="xy" title="drag to resize all panes"></div>`;
+  grid.appendChild(card);
   const head = card.querySelector(".chart-head");
   head.addEventListener("dragstart", (e) => {
     dragCard = card;
@@ -1946,9 +1938,6 @@ function fillCard(card, panel, series, title) {
     persistPaneOrder(card.parentElement);
     dragCard = null;
   });
-}
-
-function observePanel(card, series, lazy) {
   const entry = { card, u: null, series };
   state.metrics.charts.push(entry);
   if (!series.length) {
@@ -2079,9 +2068,16 @@ function renderMetricsBody() {
     (entries, observer) => {
       if (observer !== lazyObserver) return;
       for (const en of entries) {
-        const c = en.target.__entry;
-        if (en.isIntersecting) mountChart(c);
-        else if (c.u) {
+        const part = en.target, c = part.__entry;
+        if (!c && en.isIntersecting) {
+          observer.unobserve(part);
+          const {div, grid} = addSection(part.parentElement, part.dataset.name, part.keys.length);
+          div.open = part.open;
+          part.replaceWith(div);
+          for (const key of part.keys) renderPanelCard(grid, {metric: key}, true);
+          applyPaneOrder(grid);
+        } else if (en.isIntersecting) mountChart(c);
+        else if (c?.u) {
           c.u.root.parentElement.remove();
           c.u.destroy();
           c.u = null;
@@ -2151,11 +2147,13 @@ function renderMetricsBody() {
     // a bare key with no path is its own section
     const sections = [...bySegment(keys, (segments) => segments.slice(0, -1).join("/") || segments[0])].sort(([a], [b]) => a.localeCompare(b));
     for (const [parent, group] of sections) {
-      const { div, grid } = addSection(body, parent, group.length);
-      for (const key of group) renderPanelCard(grid, { metric: key }, true);
-      if (!grid.children.length) div.remove();
-      else applyPaneOrder(grid);
+      const part = Object.assign(document.createElement("details"), {className: "section", keys: group});
+      part.dataset.name = parent;
+      part.open = activeFilter || !m.collapsedSections.has(parent);
+      part.style.setProperty("--count", group.length);
+      lazyObserver.observe(body.appendChild(part));
     }
+    resizeCharts();
     return;
   }
   for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
@@ -3364,9 +3362,8 @@ function renderEpisodeRows(reset = false) {
     episodeRowH = tbody.firstElementChild?.offsetHeight || 28;
   }
   wrap.lastRender = wrap.scrollTop;
-  const first = Math.floor(wrap.scrollTop / episodeRowH);
-  const start = Math.max(0, first - 24);
-  const end = Math.min(rows.length, first + Math.ceil(wrap.clientHeight / episodeRowH) + 24);
+  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 20);
+  const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 40);
   const pad = (h) => (h > 0 ? `<tr class="vpad"><td colspan="11" style="height:${h}px"></td></tr>` : "");
   tbody.innerHTML = pad(start * episodeRowH) + rows.slice(start, end).map(traceRowHtml).join("") + pad((rows.length - end) * episodeRowH);
 }
@@ -7055,7 +7052,7 @@ $("#episode-table-wrap").addEventListener(
   "scroll",
   rafThrottle(() => {
     const wrap = $("#episode-table-wrap");
-    if (Math.abs(wrap.scrollTop - wrap.lastRender) >= episodeRowH * 22) renderEpisodeRows();
+    if (Math.abs(wrap.scrollTop - wrap.lastRender) >= episodeRowH * 19) renderEpisodeRows();
     if (wrap.scrollTop + wrap.clientHeight > wrap.scrollHeight - 400) loadMoreEpisodes();
   })
 );
@@ -7426,6 +7423,8 @@ $("#tm-meta").addEventListener("click", (e) => {
 });
 
 function resizeCharts() {
+  const body = $("#metrics-body");
+  body.style.setProperty("--cols", Math.max(1, Math.floor((body.clientWidth + 2) / (state.metrics.paneMin + 12))));
   for (const body of chartBodies()) body.style.setProperty("--pane-h", `${chartHeight()}px`);
   drawSwarms();
   drawTiming();
