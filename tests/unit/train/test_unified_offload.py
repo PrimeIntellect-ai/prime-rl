@@ -207,7 +207,9 @@ def test_cpu_offload_optimizer_sign_sgd_and_state_dict_repack():
         torch.testing.assert_close(bp, ap, rtol=0, atol=0)
 
 
-def _dist_offload_worker(rank: int, world_size: int, port: int, algorithm: str, bf16_momentum: bool) -> None:
+def _dist_offload_worker(
+    rank: int, world_size: int, port: int, algorithm: str, bf16_momentum: bool, chunk_bytes: int
+) -> None:
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
@@ -264,7 +266,7 @@ def _dist_offload_worker(rank: int, world_size: int, port: int, algorithm: str, 
             )
 
         ref_opt = build(ref_params)
-        opt_off = CPUOffloadOptimizer(build(opt_off_params), pin_memory=False, chunk_bytes=256)
+        opt_off = CPUOffloadOptimizer(build(opt_off_params), pin_memory=False, chunk_bytes=chunk_bytes)
         full_muon = build(full_masters)
         # Initialize CPU state slabs for FullOffloadMuonRunner (matching FullCPUOffloadOptimizer._initialize_cpu_optimizer_state)
         for group in full_muon.param_groups:
@@ -276,7 +278,7 @@ def _dist_offload_worker(rank: int, world_size: int, port: int, algorithm: str, 
                         master_weights[id(p)].model_param,
                         requires_grad=False,
                     )
-        runner = FullOffloadMuonRunner(full_muon, master_weights, num_threads=2, chunk_bytes=256)
+        runner = FullOffloadMuonRunner(full_muon, master_weights, num_threads=2, chunk_bytes=chunk_bytes)
 
         # Also test non-unit gradient_scale (clipping)
         grad_scale = 0.25
@@ -332,18 +334,21 @@ def _dist_offload_worker(rank: int, world_size: int, port: int, algorithm: str, 
 
 
 @pytest.mark.parametrize(
-    "algorithm,bf16_momentum",
+    "algorithm,bf16_momentum,chunk_bytes",
     [
-        ("muon", False),
-        ("muon", True),
-        ("dimuon", False),
-        ("dimuon", True),
+        ("muon", False, 256),
+        ("muon", True, 256),
+        ("dimuon", False, 256),
+        ("dimuon", True, 256),
+        # Large chunk_bytes packs BF16 Muon/Sinkhorn grads and FP32 AdamW grads into a single chunk
+        # while applying non-unit gradient_scale (regression test for mixed-dtype _foreach_mul_).
+        ("muon", False, 1 << 20),
     ],
 )
-def test_distributed_unified_offload_bitwise_equivalence(algorithm, bf16_momentum):
+def test_distributed_unified_offload_bitwise_equivalence(algorithm, bf16_momentum, chunk_bytes):
     load_cpu_adamw_kernel()
     port = _free_port()
-    mp.spawn(_dist_offload_worker, args=(2, port, algorithm, bf16_momentum), nprocs=2, join=True)
+    mp.spawn(_dist_offload_worker, args=(2, port, algorithm, bf16_momentum, chunk_bytes), nprocs=2, join=True)
 
 
 def test_pack_units_respects_boundaries_and_never_splits_unit():

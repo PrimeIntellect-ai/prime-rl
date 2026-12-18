@@ -350,7 +350,7 @@ class FullOffloadMuonRunner:
     ) -> None:
         gpu_masters: list[tuple[_MasterBinding, Tensor]] = []
         gpu_grads: dict[Tensor, Tensor] = {}
-        non_empty_grads: list[Tensor] = []
+        non_empty_grads_by_dtype: dict[torch.dtype, list[Tensor]] = {}
 
         try:
             for mb in plan.masters:
@@ -368,10 +368,11 @@ class FullOffloadMuonRunner:
                 gpu_grad = _view_from_byte_buf(buf, gb.slot)
                 gpu_grads[gb.param] = gpu_grad
                 if gpu_grad.numel() > 0:
-                    non_empty_grads.append(gpu_grad)
+                    non_empty_grads_by_dtype.setdefault(gpu_grad.dtype, []).append(gpu_grad)
 
-            if gradient_scale != 1.0 and non_empty_grads:
-                torch._foreach_mul_(non_empty_grads, gradient_scale)
+            if gradient_scale != 1.0:
+                for grads_of_dtype in non_empty_grads_by_dtype.values():
+                    torch._foreach_mul_(grads_of_dtype, gradient_scale)
 
             step.step_params(plan.params, grads=gpu_grads)
 
