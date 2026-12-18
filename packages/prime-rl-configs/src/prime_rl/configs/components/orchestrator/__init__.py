@@ -18,7 +18,17 @@ from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
-from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    EnvConfig,
+    RLOnlineEvalConfig,
+    TrainConfig,
+)
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayConfig as PrefixReplayConfig,
+)
+from prime_rl.configs.components.orchestrator.sources import (
+    PrefixReplayTagConfig as PrefixReplayTagConfig,
+)
 from prime_rl.utils.diff import Live
 
 

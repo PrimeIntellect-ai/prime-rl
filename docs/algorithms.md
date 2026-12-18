@@ -27,6 +27,7 @@ This page covers the math and the configurable algorithmic components: the algor
   - [Best-Effort Interleaving](#best-effort-interleaving)
   - [Renderers](#renderers)
   - [Discontinuous Trajectories](#discontinuous-trajectories)
+- [Rollout Prefix Replay](#rollout-prefix-replay)
 
 ## The Algorithm Abstraction
 
@@ -649,3 +650,73 @@ For the full design rationale (failure modes ruled out, empirical token-identity
 ### Discontinuous Trajectories
 
 Some envs are discontinuous by design — e.g. a main agent delegating to a sub-agent and getting back only a summarized result, not the sub-agent's whole conversation. Best-effort interleaving handles this naturally: each agent's contiguous turns merge, the handoff starts a new sample. The trainer never sees fabricated extension where there is none.
+
+## Rollout Prefix Replay
+
+Rollout prefix replay starts a configured fraction of new task groups from a prefix (and optional sandbox checkpoint) emitted by a recent rollout, rather than from scratch. Pre-fork tokens are conditioned on with `loss_mask = 0` and stripped of `weight_versions`, so only the post-fork continuation contributes to loss and staleness.
+
+### Configuration
+
+`prefix_replay` is a `Live()` field on both `[orchestrator.train]` (default inherited by all sources) and `[[orchestrator.train.source]]` (per-env override). Set a single float to match any tag, a `{tag = ratio}` map, or a per-tag table customizing `group`, `rollout`, and `position` selection (ratios sum to `<= 1.0`; `0.0` / `{}` disables):
+
+```toml
+# Shorthand (uses defaults: group="abs_adv", rollout="abs_adv", position="uniform"):
+# [orchestrator.train]
+# prefix_replay = { post_compaction = 0.20, end_of_rollout = 0.10 }
+
+# Or per-tag tables with tailored heuristics:
+[orchestrator.train.prefix_replay.post_compaction]
+ratio = 0.20
+group = "abs_adv"     # "abs_adv" | "variance" | "uniform" | "inv_pass_rate"
+rollout = "adv_sq"    # "abs_adv" | "adv_sq" | "uniform" | "best" | "worst"
+position = "uniform"  # "uniform" | "early" | "late" | "first" | "last"
+
+[orchestrator.train.prefix_replay.end_of_rollout]
+ratio = 0.10
+group = "abs_adv"
+rollout = "abs_adv"   # exact 50/50 pass/fail on binary groups (avoids sycophantic flipping)
+position = "last"
+user_message = "Check your work again to make sure."
+# Or pass a list of prompts to sample uniformly per forked group:
+# user_message = [
+#   "Check your work again to make sure.",
+#   "Double-check edge cases and verify your final answer.",
+# ]
+
+[[orchestrator.train.source]]
+name = "scaleswe"
+ratio = 0.6
+env.taskset.id = "scaleswe"
+env.agent.harness.id = "bash"
+
+[[orchestrator.train.source]]
+name = "terminal"
+ratio = 0.3
+env.taskset.id = "terminal-bench"
+env.agent.harness.id = "bash"
+prefix_replay = { post_compaction = 0.15 }  # per-env override
+
+[[orchestrator.train.source]]
+name = "math"
+ratio = 0.1
+env.taskset.id = "math"
+prefix_replay = 0.0  # disabled
+```
+
+### Selection & Lifecycle
+
+- **Per-env draw**: `TrainSource` picks the env using configured env `ratio`s first, then draws once from that env's tag probabilities (remainder draws a fresh task), so one env's forks never starve another.
+- **Immediate latest pool**: candidates are forkable as soon as a group finishes; idle leftovers older than one completed step are evicted on step advance.
+- **Heuristics**:
+  - *Group* (across mixed groups, without replacement): `abs_adv` (default, weighted by $\sigma = \sqrt{\text{Var}(r)}$), `variance` ($\text{Var}(r)$), `uniform`, or `inv_pass_rate` ($1/\bar{r}$, favors harder tasks). Non-positive zero-variance fresh groups (`depth == 0`) serve as uniform backfill.
+  - *Rollout* (within a group): `abs_adv` (default, $|r_i - \bar{r}|$ — exact 50/50 pass/fail on binary groups), `adv_sq` ($(r_i - \bar{r})^2$ — picks rare passes on hard tasks and rare fails on `pass^k` tail tasks), `uniform`, `best`, or `worst`.
+  - *Position* (within a rollout emitting multiple matching points): `uniform` (default), `early`, `late` (linearly weighted), `first`, or `last`. Unchosen positions' `.restore` files are retired immediately.
+- **Deep forking with natural stopping**: forked groups with mixed rewards can fork again across steps without a `max_depth` cap. `EnvWorker` strips inherited `prime_rl.fork_points` on restore so prefixes strictly advance, uniform-positive groups are always skipped, and forked branches (`depth > 0`) that collapse to zero reward variance stop automatically.
+- **Curriculum & snapshot GC**: forked groups skip difficulty-pool sampler updates (`observe_sampler=False`). Emitted sandbox snapshots register in `SnapshotLedger.orphan`, stay pinned via `held_ids` while live, and are swept outside `sink_lock`.
+
+### Emitting & Consuming Fork Points
+
+Tags are arbitrary env-defined strings. Append plain JSON dicts to `trace.info["prime_rl.fork_points"]` (no `prime_rl` import required) or use `prime_rl.env.fork.emit_fork_point`:
+
+- **Stateful sandbox (`verifiers.v1.restore`, e.g. `post_compaction`)**: attach a durable pinned `Checkpoint` with `session["fork_tag"] = "post_compaction"`, or emit `{"tag": "post_compaction", "restore": restore_point, "prefix_nodes": ckpt.node}` into `trace.info["prime_rl.fork_points"]`. `EnvWorker` spills the restore point to `<output_dir>/prefix_replay/<id>.restore`, preserves all snapshots for `SnapshotLedger` GC, restores `RunSlot(task, restore=...)` with fresh episode/trace IDs per sibling, and masks pre-fork nodes automatically.
+- **End-of-rollout reflection (`end_of_rollout` + `user_message`)**: configuring an `end_of_rollout` tag in `prefix_replay` automatically sets `agent.checkpoint.end_of_rollout = true` on policy agents (unless explicitly set otherwise). `verifiers` captures a pinned idle checkpoint at clean completion (memory snapshot on stateful sandboxes, trace-only on stateless chat harnesses), and `EnvWorker` stamps the tag's `user_message` (a fixed string or sampled from a list per forked group) into `checkpoint.session["resume_messages"]` so `Rollout.restore()` continues via `Harness.resume(...)`.

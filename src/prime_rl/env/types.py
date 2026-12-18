@@ -97,6 +97,8 @@ class RunRequest(BaseRequest):
     restore: str | None = None
     """Path of a restore file a `save` wrote: the run continues that rollout instead
     of starting the task. A file the worker cannot read starts the task over."""
+    fork_point: dict[str, Any] | None = None
+    """Optional serialized `ForkPoint` for rollout prefix replay."""
 
 
 class SaveRequest(BaseRequest):

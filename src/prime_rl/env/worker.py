@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -18,13 +19,27 @@ from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.delta import DeltaStreamer
 from verifiers.v1.env import RunSlot
 from verifiers.v1.episode import Episode, GroupInfo
-from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
+from verifiers.v1.restore import (
+    arm_hold_watchdogs,
+    episode_restore_point,
+    release_all,
+    restorable,
+    restore_entry,
+    save_all,
+)
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.env.encoding import pack, unpack
+from prime_rl.env.fork import (
+    FORK_DEPTH_KEY,
+    FORK_POINTS_KEY,
+    FORK_PREFIX_NODES_KEY,
+    ForkPoint,
+    mask_prefix_nodes,
+)
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
 from prime_rl.env.types import (
@@ -46,7 +61,7 @@ from prime_rl.monitors.file.traces.index import index_record
 from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import confined, is_file_name
+from prime_rl.utils.pathing import confined, is_file_name, save_root
 
 if TYPE_CHECKING:
     from prime_rl.configs.blocks.algorithm import ActionLossType
@@ -227,6 +242,152 @@ def read_restore(path: str) -> tuple[str, dict] | None:
         return None
 
 
+def spill_fork_restores(episode: Episode) -> list[Path]:
+    """Spill fork-point restore payloads on ``episode`` to ``<run_dir>/prefix_replay/``
+    so ``EpisodeHead`` stays small over ZMQ while preserving all snapshot refs for GC.
+
+    Handles both:
+    - durable pinned checkpoints on ``trace.checkpoints`` carrying ``session["fork_tag"]``
+      (e.g. Verifiers' ``end_of_rollout`` checkpoint), serialized via ``restorable()``; and
+    - inline ``ForkPoint.restore`` dicts emitted by custom envs in ``trace.info[FORK_POINTS_KEY]``.
+
+    Failures on optional prefix-replay data are isolated per entry and logged so they never
+    discard a completed rollout, leave partial files behind, or drop snapshot GC metadata.
+    """
+    root = save_root()
+    if root is None:
+        return []
+    spill_dir = root / "prefix_replay"
+    written: list[Path] = []
+
+    def _write_one(payload: dict) -> Path | None:
+        paths = write_restores(spill_dir, [(uuid.uuid4().hex, payload)])
+        return paths[0] if paths else None
+
+    for trace in episode.traces:
+        # 1. Durable pinned checkpoints with a fork_tag (e.g. end_of_rollout).
+        for ckpt in trace.checkpoints:
+            if (
+                not ckpt.pinned
+                or ckpt.deleted
+                or ckpt.restored
+                or not ckpt.time.end
+                or not isinstance(ckpt.session, dict)
+                or not isinstance(ckpt.session.get("fork_tag"), str)
+            ):
+                continue
+            tag = ckpt.session["fork_tag"]
+            prefix_nodes = (ckpt.node + 1) if ckpt.node is not None else len(trace.nodes)
+            all_snaps = [snap.model_dump(mode="json") for snap in ckpt.snapshots.values()]
+            entry: dict = {"tag": tag, "prefix_nodes": prefix_nodes}
+            if all_snaps:
+                entry["snapshots"] = all_snaps
+            try:
+                payload = restorable(trace, ckpt)
+                path = _write_one(payload)
+            except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on spill I/O error
+                get_logger().warning(f"Failed to spill checkpoint fork point {ckpt.id} on trace {trace.id}: {exc!r}")
+                if all_snaps:
+                    trace.info.setdefault(FORK_POINTS_KEY, []).append(entry)
+                continue
+            if path is not None:
+                entry["restore_path"] = str(path)
+                written.append(path)
+                trace.info.setdefault(FORK_POINTS_KEY, []).append(entry)
+            elif all_snaps:
+                trace.info.setdefault(FORK_POINTS_KEY, []).append(entry)
+
+        # 2. Inline ForkPoint.restore payloads emitted directly by custom envs.
+        raw = trace.info.get(FORK_POINTS_KEY)
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            if not (
+                isinstance(entry, dict) and isinstance(entry.get("restore"), dict) and not entry.get("restore_path")
+            ):
+                continue
+            try:
+                fp = ForkPoint.model_validate(entry)
+            except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on bad fork metadata
+                get_logger().warning(f"Skipping malformed inline fork point on trace {trace.id}: {exc!r}")
+                entry.pop("restore", None)
+                continue
+            payload = entry.pop("restore")
+            all_snaps = fp.all_snapshots()
+            if all_snaps:
+                entry["snapshots"] = all_snaps
+                entry.pop("snapshot", None)
+            try:
+                path = _write_one(payload)
+            except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on spill I/O error
+                get_logger().warning(f"Failed to spill prefix-replay restore point under {spill_dir}: {exc!r}")
+                continue
+            if path is not None:
+                entry["restore_path"] = str(path)
+                written.append(path)
+    return written
+
+
+def _prepare_forked_trace(
+    trace_dict: dict,
+    *,
+    prefix_nodes: int | None = None,
+    user_message: str | None = None,
+) -> tuple[dict, str, int]:
+    """Prepare one restored trace dict for a forked sibling rollout:
+    - mint a fresh ``trace["id"]`` so siblings never collide;
+    - strip inherited ``FORK_POINTS_KEY`` and stamp ``FORK_PREFIX_NODES_KEY`` on both
+      ``trace["info"]`` and every checkpoint's ``session["info"]`` (which ``Trace.rewind``
+      copies back onto ``trace.info``);
+    - when ``user_message`` is set, attach ``session["resume_messages"]`` onto every
+      checkpoint session so idle/end-of-rollout restores resume with that user turn.
+    """
+    trace = dict(trace_dict)
+    new_trace_id = uuid.uuid4().hex
+    trace["id"] = new_trace_id
+    count = prefix_nodes if prefix_nodes is not None else len(trace.get("nodes") or [])
+
+    info = dict(trace["info"]) if isinstance(trace.get("info"), dict) else {}
+    info.pop(FORK_POINTS_KEY, None)
+    info[FORK_PREFIX_NODES_KEY] = count
+    trace["info"] = info
+
+    raw_ckpts = trace.get("checkpoints")
+    if isinstance(raw_ckpts, list) and raw_ckpts:
+        updated_ckpts: list = []
+        for ckpt in raw_ckpts:
+            if isinstance(ckpt, dict) and isinstance(ckpt.get("session"), dict):
+                ckpt_copy = dict(ckpt)
+                session = dict(ckpt["session"])
+                sess_info = dict(session["info"]) if isinstance(session.get("info"), dict) else {}
+                sess_info.pop(FORK_POINTS_KEY, None)
+                sess_info[FORK_PREFIX_NODES_KEY] = count
+                session["info"] = sess_info
+                session.pop("fork_tag", None)
+                if user_message is not None:
+                    live = session.get("live")
+                    if not (isinstance(live, dict) and live.get("program") is not None):
+                        session["resume_messages"] = [{"role": "user", "content": user_message}]
+                ckpt_copy["session"] = session
+                updated_ckpts.append(ckpt_copy)
+            else:
+                updated_ckpts.append(ckpt)
+        trace["checkpoints"] = updated_ckpts
+
+    return trace, new_trace_id, count
+
+
+def strip_inline_fork_restores(episode: Episode) -> None:
+    """Drop heavy inline ``ForkPoint.restore`` blobs on non-train (eval) rollouts without writing files."""
+    for trace in episode.traces:
+        raw = trace.info.get(FORK_POINTS_KEY)
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            if isinstance(entry, dict):
+                entry.pop("restore", None)
+
+
 class EnvWorker:
     """Execute episodes through one Verifiers env and stream their traces over ZMQ."""
 
@@ -258,7 +419,7 @@ class EnvWorker:
         # The slot of each run in flight by wire request_id, so a `save` can tell which
         # run a restore point continues.
         self._slots: dict[str, RunSlot] = {}
-        # Discard callbacks for episodes the hook kept, by run request, until their reply is sent.
+        # Discard callbacks for episodes the hook kept (and spilled restore files), by run request, until sent.
         self._kept: dict[bytes, Callable[[], None]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
         self._algorithms: dict[str, Algorithm] = {}
@@ -319,10 +480,64 @@ class EnvWorker:
         # `req.client` and closes it, so a training run's changing model leaves nothing behind.
         ctx = ModelContext(client=req.client, model=req.model, sampling=req.sampling)
         task = self._build_task(req.task_data)
-        restored = await asyncio.to_thread(read_restore, req.restore) if req.restore is not None else None
+        fork_point = ForkPoint.model_validate(req.fork_point) if req.fork_point is not None else None
+        is_checkpoint_resume = req.restore is not None
+        restore_path = (
+            req.restore if is_checkpoint_resume else (fork_point.restore_path if fork_point is not None else None)
+        )
+        restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
+        if not is_checkpoint_resume and restored is None and fork_point is not None and fork_point.restore is not None:
+            restored = (fork_point.restore.get("episode_id") or uuid.uuid4().hex, fork_point.restore)
+        if not is_checkpoint_resume and restored is None and fork_point is not None:
+            if fork_point.restore_path:
+                raise FileNotFoundError(
+                    f"Prefix-replay restore file {fork_point.restore_path!r} is not readable on this worker"
+                )
+            raise ValueError("Prefix-replay fork point requires a restore_path or restore payload")
+        restored_prefix_nodes: dict[str, int] = {}
         if restored is not None:
             episode_id, point = restored
-            slot = RunSlot(task, id=episode_id, restore=point)
+            if fork_point is not None and not is_checkpoint_resume:
+                # Prefix-replay forks share a restore point across a group, so each rollout needs
+                # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
+                # Also strip inherited fork points so a forked rollout only emits new post-fork points,
+                # record original prefix node counts so rollout-checkpoint resume masks only them,
+                # and stamp any configured follow-up user_message onto idle checkpoint sessions.
+                if isinstance(point, dict) and "episode_point" in point:
+                    forked_calls: list[dict] = []
+                    restored_trace_dicts: dict[str, dict] = {}
+                    for entry in point.get("calls") or ():
+                        entry = dict(entry)
+                        if "trace" in entry and isinstance(entry["trace"], dict):
+                            trace, new_trace_id, count = _prepare_forked_trace(
+                                entry["trace"],
+                                user_message=fork_point.user_message,
+                            )
+                            entry["trace"] = trace
+                            restored_prefix_nodes[new_trace_id] = count
+                            restored_trace_dicts[new_trace_id] = trace
+                        forked_calls.append(entry)
+                    if fork_point.prefix_nodes is not None and len(restored_prefix_nodes) == 1:
+                        only_id = next(iter(restored_prefix_nodes))
+                        restored_prefix_nodes[only_id] = fork_point.prefix_nodes
+                        only_trace = restored_trace_dicts[only_id]
+                        only_trace["info"][FORK_PREFIX_NODES_KEY] = fork_point.prefix_nodes
+                        for ckpt in only_trace.get("checkpoints") or ():
+                            if isinstance(ckpt, dict) and isinstance(ckpt.get("session"), dict):
+                                ckpt["session"]["info"][FORK_PREFIX_NODES_KEY] = fork_point.prefix_nodes
+                    forked_point = {**point, "calls": forked_calls}
+                    slot = RunSlot(task, restore=forked_point)
+                    forked_point["episode_id"] = slot.id
+                else:
+                    trace, restored_trace_id, count = _prepare_forked_trace(
+                        point,
+                        prefix_nodes=fork_point.prefix_nodes,
+                        user_message=fork_point.user_message,
+                    )
+                    slot = RunSlot(task, restore=trace)
+                    restored_prefix_nodes[restored_trace_id] = count
+            else:
+                slot = RunSlot(task, id=episode_id, restore=point)
         else:
             (slot,) = self.env.slots(task)
 
@@ -338,6 +553,32 @@ class EnvWorker:
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
                 episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
+                if fork_point is not None:
+                    fork_depth = max(1, int(fork_point.depth))
+                    if is_checkpoint_resume and restored is not None:
+                        # Checkpoint continuation of an already-forked episode: preserve identity
+                        # and post-fork pre-checkpoint tokens, mask only original pre-fork prefix
+                        # nodes (checkpoints save before post-run_slot masking), and keep fork depth.
+                        masked_any = False
+                        for trace in episode.traces:
+                            saved_prefix = trace.info.get(FORK_PREFIX_NODES_KEY)
+                            if isinstance(saved_prefix, int) and saved_prefix > 0:
+                                mask_prefix_nodes(episode, saved_prefix, trace_id=trace.id)
+                                masked_any = True
+                        if not masked_any and fork_point.prefix_nodes and fork_point.prefix_nodes > 0:
+                            mask_prefix_nodes(episode, fork_point.prefix_nodes)
+                        for trace in episode.traces:
+                            trace.info[FORK_DEPTH_KEY] = fork_depth
+                    elif not is_checkpoint_resume and any(
+                        trace.id in restored_prefix_nodes for trace in episode.traces
+                    ):
+                        # If run_slot retried or diverged and restarted fresh, restored trace IDs
+                        # will no longer appear in episode.traces; do not falsely mask or stamp depth.
+                        for trace_id, count in restored_prefix_nodes.items():
+                            if count > 0:
+                                mask_prefix_nodes(episode, count, trace_id=trace_id)
+                        for trace in episode.traces:
+                            trace.info[FORK_DEPTH_KEY] = fork_depth
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the
@@ -359,7 +600,22 @@ class EnvWorker:
             self._slots.pop(request_id.decode(), None)
         stamp_dispatch(episode, req.run, req.env_name, req.group_id)
 
+        spill_lock = threading.Lock()
+        spill_abandoned = False
+        spilled_paths: list[Path] = []
+
         def reply() -> RunResponse:
+            if req.train is not None:
+                paths = spill_fork_restores(episode)
+                if paths:
+                    with spill_lock:
+                        if spill_abandoned:
+                            for path in paths:
+                                path.unlink(missing_ok=True)
+                        else:
+                            spilled_paths.extend(paths)
+            else:
+                strip_inline_fork_restores(episode)
             response = RunResponse(head=episode_head(episode).model_dump(mode="json"))
             if req.record is not None:
                 response.record = episode.to_json(float_decimals=req.record.float_decimals)
@@ -367,7 +623,29 @@ class EnvWorker:
             return response
 
         # A long episode's head and record take a while to build: off the loop.
-        return await asyncio.to_thread(reply)
+        try:
+            response = await asyncio.to_thread(reply)
+        except BaseException:
+            with spill_lock:
+                spill_abandoned = True
+                to_unlink, spilled_paths[:] = list(spilled_paths), []
+            for path in to_unlink:
+                path.unlink(missing_ok=True)
+            raise
+        if spilled_paths and hasattr(self, "_kept"):
+            prev_discard = self._kept.get(request_id)
+
+            def _discard_with_spilled(
+                prev: Callable[[], None] | None = prev_discard,
+                paths: tuple[Path, ...] = tuple(spilled_paths),
+            ) -> None:
+                if prev is not None:
+                    prev()
+                for path in paths:
+                    path.unlink(missing_ok=True)
+
+            self._kept[request_id] = _discard_with_spilled
+        return response
 
     async def _save(self, req: SaveRequest) -> SaveResponse:
         try:
