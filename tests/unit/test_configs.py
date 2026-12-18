@@ -3390,6 +3390,9 @@ def test_launch_lists_the_metrics_ports_of_the_services():
     assert metrics["router"] == [llmd.components()["router"].prometheus_port]
     assert metrics["mooncake"] == [9003]
     assert metrics["engine"] == [llmd.engine_config().server.port]
+    # Peer engines reach the prefixes stored on a node through its Mooncake clients.
+    client = next(port for port in launch.components["engine"].ports if port.name == "mooncake-client")
+    assert (client.port, client.count) == (50052, 8)
     # Without a configured port, the llm-d EPP serves its metrics on its default.
     router = llmd.components()["router"].model_copy(update={"prometheus_port": None})
     assert [port.port for port in router.ports(Placement()) if port.metrics] == [9090]
