@@ -212,6 +212,9 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
     return False, None
 
 
+_AUTO_CHECKPOINT_TAGS = ("end_of_rollout", "pre_compaction", "post_compaction")
+
+
 class TrainSourceConfig(EnvConfig):
     """One training source: an environment plus its sampling, group size, algorithm and curriculum."""
 
@@ -243,18 +246,19 @@ class TrainSourceConfig(EnvConfig):
     replaces the group default for that env."""
 
     @model_validator(mode="after")
-    def _enable_end_of_rollout_checkpoint(self):
-        if isinstance(self.prefix_replay, dict) and "end_of_rollout" in self.prefix_replay:
-            for agent in agent_config_fields(self.env).values():
-                if agent.client is not None:
-                    continue
-                ckpt = agent.checkpoint
-                if (
-                    ckpt is not None
-                    and hasattr(ckpt, "end_of_rollout")
-                    and "end_of_rollout" not in ckpt.model_fields_set
-                ):
-                    ckpt.end_of_rollout = True
+    def _enable_fork_checkpoints(self):
+        if isinstance(self.prefix_replay, dict):
+            tags = [tag for tag in _AUTO_CHECKPOINT_TAGS if tag in self.prefix_replay]
+            if tags:
+                for agent in agent_config_fields(self.env).values():
+                    if agent.client is not None:
+                        continue
+                    ckpt = agent.checkpoint
+                    if ckpt is None:
+                        continue
+                    for tag in tags:
+                        if hasattr(ckpt, tag) and tag not in ckpt.model_fields_set:
+                            setattr(ckpt, tag, True)
         return self
 
     @model_validator(mode="after")

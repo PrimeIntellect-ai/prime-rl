@@ -1228,13 +1228,17 @@ def test_structured_prefix_replay_tag_config_validation_and_live_diff():
             }
         )
 
-    # Live config diff accepts swapping strategy / float <-> table without frozen errors.
+    # Live config diff accepts swapping strategy / float <-> table without frozen errors
+    # (keeping auto-checkpointed tags present at ratio 0.0 preserves frozen checkpoint flags).
     cfg2 = TrainConfig.model_validate(
         {
-            "prefix_replay": {"post_compaction": {"ratio": 0.30, "rollout": "abs_adv", "position": "late"}},
+            "prefix_replay": {
+                "post_compaction": {"ratio": 0.30, "rollout": "abs_adv", "position": "late"},
+                "end_of_rollout": 0.0,
+            },
             "source": [
                 {"name": "swe", "env": env},
-                {"name": "math", "env": env, "prefix_replay": 0.0},
+                {"name": "math", "env": env, "prefix_replay": {"end_of_rollout": 0.0}},
             ],
         }
     )
@@ -1915,3 +1919,87 @@ def test_inherited_fork_tag_stripped_and_unrestorable_points_not_staged():
     )
     assert [s["id"] for s in seen] == ["snap-gc-only"]
     assert pool.sample_for_env("env", "g-out") is None
+
+
+def test_compaction_prefix_replay_tags_auto_enable_checkpoints(monkeypatch):
+    from pydantic import BaseModel
+
+    from prime_rl.configs.components.orchestrator import sources as sources_mod
+    from prime_rl.utils.diff import diff_config
+
+    class _FakeCheckpoint(BaseModel):
+        end_of_rollout: bool = False
+        pre_compaction: bool = False
+        post_compaction: bool = False
+
+    class _FakeAgent:
+        def __init__(self, checkpoint, *, client=None):
+            self.checkpoint = checkpoint
+            self.client = client
+            self.sampling = None
+
+    by_env: dict[int, _FakeCheckpoint] = {}
+    explicit_pre_false = False
+
+    def _fake_agents(env_obj):
+        ckpt = by_env.get(id(env_obj))
+        if ckpt is None:
+            ckpt = _FakeCheckpoint(pre_compaction=False) if explicit_pre_false else _FakeCheckpoint()
+            if not explicit_pre_false:
+                ckpt.model_fields_set.clear()
+            by_env[id(env_obj)] = ckpt
+        return {
+            "policy": _FakeAgent(ckpt),
+            "judge": _FakeAgent(_FakeCheckpoint(), client="external"),
+        }
+
+    monkeypatch.setattr(sources_mod, "agent_config_fields", _fake_agents)
+    env = {"taskset": {"id": "harbor"}}
+    base = TrainConfig.model_validate(
+        {
+            "source": [
+                {
+                    "env": env,
+                    "name": "s1",
+                    "prefix_replay": {"pre_compaction": 0.0, "post_compaction": 0.2},
+                }
+            ]
+        }
+    )
+    base_ckpt = by_env[id(base.source[0].env)]
+    assert base_ckpt.pre_compaction is True
+    assert base_ckpt.post_compaction is True
+    assert base_ckpt.end_of_rollout is False
+
+    # Live ramp from 0.0 -> 0.3 produces no frozen checkpoint diff.
+    ramped = TrainConfig.model_validate(
+        {
+            "source": [
+                {
+                    "env": env,
+                    "name": "s1",
+                    "prefix_replay": {"pre_compaction": 0.3, "post_compaction": 0.2},
+                }
+            ]
+        }
+    )
+    diff = diff_config(base, ramped)
+    assert diff.frozen == []
+    assert [c.path for c in diff.changes] == ["source[0].prefix_replay"]
+
+    # Explicit pre_compaction=False in model_fields_set is respected.
+    explicit_pre_false = True
+    explicit_cfg = TrainConfig.model_validate(
+        {
+            "source": [
+                {
+                    "env": env,
+                    "name": "s2",
+                    "prefix_replay": {"pre_compaction": 0.2, "post_compaction": 0.2},
+                }
+            ]
+        }
+    )
+    explicit_ckpt = by_env[id(explicit_cfg.source[0].env)]
+    assert explicit_ckpt.pre_compaction is False
+    assert explicit_ckpt.post_compaction is True
