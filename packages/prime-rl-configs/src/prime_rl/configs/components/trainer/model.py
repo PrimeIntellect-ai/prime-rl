@@ -7,6 +7,7 @@ from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
+    MoEBalanceConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
@@ -252,6 +253,10 @@ class TrainerModelConfig(BaseModelConfig):
 
     moe: MoERuntimeConfig = MoERuntimeConfig()
     """Routed-expert compute and token-dispatch runtime."""
+
+    moe_balance: MoEBalanceConfig | None = None
+    """MoE router load balancing (aux-loss-free, SMEBU, or quantile balancing) for supervised training (SFT / pretrain).
+    If None, router selection biases are not updated."""
 
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
