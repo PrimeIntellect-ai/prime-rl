@@ -55,6 +55,9 @@ def _register_parsers() -> None:
 
 def register() -> None:
     _patch_deep_gemm_situ()
+    from .ops.attention_sm90_opt import install_hopper_attention_opt
+
+    install_hopper_attention_opt()
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry
