@@ -108,11 +108,6 @@ class LengthPenaltyConfig(BaseConfig):
     """Optional upper clip on ``lambda_cost * cost + lambda_time * time``. Defaults to 1.0 to match
     legacy ``cost`` clamping; set to None for an unclipped linear penalty."""
 
-    include_non_trainable_calls: bool = False
-    """Whether to include non-trainable calls (such as discarded compaction attempts) in ``cost``.
-    Defaults to False to match legacy trainable-only token cost; set True to bill every committed
-    call. Critical-path ``time`` always accounts for all committed calls that ran."""
-
     skip_stop_conditions: list[str] = Field(default_factory=lambda: ["max_turn_tokens"])
     """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the penalty."""
 
