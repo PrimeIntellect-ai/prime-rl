@@ -287,6 +287,16 @@ def _local(tensor: Tensor) -> Tensor:
     return master_tensor(tensor)
 
 
+def _compute_device(param: Tensor) -> torch.device:
+    """Device where ``param``'s step runs: its mesh device (CUDA for FSDP2 DTensors, even when full offload keeps
+    the local shard on CPU), or the local tensor's device for plain tensors."""
+    if isinstance(param, DTensor):
+        if param.device_mesh.device_type == "cuda":
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device(param.device_mesh.device_type)
+    return _local(param).device
+
+
 def _shape_class(matrix: "_Matrix") -> tuple:
     """Matrices with equal keys orthogonalize as one batch (see orthogonalize)."""
     return _local(matrix.param).shape[-1], matrix.partitions
@@ -425,7 +435,7 @@ class _DimuonShard:
             world_size, rank = dist.get_world_size(group), dist.get_rank(group)
             chunk = -(-len(segments) // world_size)
             segments = segments[rank * chunk : (rank + 1) * chunk]
-        device = _local(param).device
+        device = _compute_device(param)
         self.segments = segments.to(device)
         self.local_sizes = torch.bincount(segments, minlength=len(partitions)).tolist()
         rows = torch.tensor(partitions, dtype=torch.float32, device=device)
@@ -542,8 +552,8 @@ class _Step:
     def units(self) -> list[list[Tensor]]:
         return self.plan.units
 
-    def step_params(self, params: Collection[Tensor]) -> None:
-        self.optimizer._run(self.plan.restrict(params), self.hyperparameters, self.grads)
+    def step_params(self, params: Collection[Tensor], grads: Mapping[Tensor, Tensor] | None = None) -> None:
+        self.optimizer._run(self.plan.restrict(params), self.hyperparameters, self.grads if grads is None else grads)
 
 
 # The compiled helpers take one tensor each, flattened where the arithmetic allows, so they compile few graphs. They
@@ -680,7 +690,7 @@ class Muon(Optimizer):
             rows = torch.tensor(ratios).repeat_interleave(torch.tensor(partitions))
             if sharding is not None and sharding.dim == param.ndim - 2:
                 rows = rows.narrow(0, sharding.offsets[sharding.rank], sharding.sizes[sharding.rank])
-            lr_ratio = rows.unsqueeze(-1).to(_local(param).device)
+            lr_ratio = rows.unsqueeze(-1).to(_compute_device(param))
         return _Matrix(param, partitions, sharding, lr_ratio)
 
     def _hyperparameters(self, group: dict) -> dict:
@@ -712,20 +722,33 @@ class Muon(Optimizer):
         step.step_params([param for unit in step.units for param in unit])
         return loss
 
-    def begin_subset_step(self) -> _Step:
+    def begin_subset_step(
+        self,
+        *,
+        params: Sequence[Tensor] | None = None,
+        grads: Mapping[Tensor, Tensor] | None = None,
+    ) -> _Step:
         """Start a step: advance the step counters and capture the hyperparameters and gradients. The returned
-        step updates any union of its ``units`` with ``step_params``."""
+        step updates any union of its ``units`` with ``step_params``.
+
+        When ``params`` is provided (e.g. full CPU offload, whose gradients live off-device and stream in per
+        chunk), it plans over ``params`` directly without reading ``param.grad``."""
         for group in self.param_groups:
             group["step"] += 1
-        params = [param for group in self.param_groups for param in group["params"] if param.grad is not None]
-        key = tuple(map(id, params))
+        if params is None:
+            active = [param for group in self.param_groups for param in group["params"] if param.grad is not None]
+            captured_grads = {param: _local(param.grad) for param in active} if grads is None else dict(grads)
+        else:
+            active = list(params)
+            captured_grads = {} if grads is None else dict(grads)
+        key = tuple(map(id, active))
         if key not in self._plans:
-            self._plans[key] = self._plan(params)
+            self._plans[key] = self._plan(active)
         # By parameter, not by group index: an offloaded step presents one param group at a time
         hyperparameters = {}
         for group in self.param_groups:
             hyperparameters |= dict.fromkeys(group["params"], self._hyperparameters(group))
-        return _Step(self, self._plans[key], hyperparameters, {param: _local(param.grad) for param in params})
+        return _Step(self, self._plans[key], hyperparameters, captured_grads)
 
     def _plan(self, params: list[Tensor]) -> _Plan:
         matrices = [self._matrices[param] for param in params if param in self._matrices]
@@ -761,13 +784,27 @@ class Muon(Optimizer):
         local += [chunk] * bool(chunk)
 
         selected = set(map(id, params))
-        adamw = [
-            [param for param in group["params"] if id(param) in selected]
-            for group in self.param_groups
-            if group["algorithm"] == "adamw"
-        ]
+        # Chunk AdamW params by rank-invariant state size (momentum + variance in FP32) so huge embeddings
+        # or lm_head groups do not spike HBM during offloaded chunked steps.
+        adamw: list[list[Tensor]] = []
+        for group in self.param_groups:
+            if group["algorithm"] != "adamw":
+                continue
+            chunk_params: list[Tensor] = []
+            adamw_bytes = 0
+            for param in group["params"]:
+                if id(param) not in selected:
+                    continue
+                nbytes = 8 * param.numel() // _num_shards(param)
+                if chunk_params and adamw_bytes + nbytes > self.bucket_bytes:
+                    adamw.append(chunk_params)
+                    chunk_params, adamw_bytes = [], 0
+                chunk_params.append(param)
+                adamw_bytes += nbytes
+            if chunk_params:
+                adamw.append(chunk_params)
         sinkhorn = [self._sinkhorn[param] for param in params if param in self._sinkhorn]
-        return _Plan(buckets, local, [params for params in adamw if params], sinkhorn)
+        return _Plan(buckets, local, adamw, sinkhorn)
 
     @torch.no_grad()
     def _run(self, plan: _Plan, hyperparameters: dict[Tensor, dict], grads: dict[Tensor, Tensor]) -> None:
@@ -946,7 +983,8 @@ class Muon(Optimizer):
     def _adamw(self, params: list[Tensor], h: dict, grads: dict[Tensor, Tensor]) -> None:
         """torch's fused AdamW over the whole group."""
         M, V = zip(*(self._state(param, "momentum", "variance") for param in params))
-        X, G = [_local(param) for param in params], [grads[param] for param in params]
+        X = [_local(param) for param in params]
+        G = [grads[param] if grads[param].dtype == x.dtype else grads[param].to(x.dtype) for x, param in zip(X, params)]
         adamw(
             X,
             G,

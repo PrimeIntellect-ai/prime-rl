@@ -20,7 +20,6 @@ from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
-    MuonConfig,
     OptimizerConfig,
     SchedulerConfig,
     validate_scheduler,
@@ -83,27 +82,13 @@ class BaseTrainerConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_muon_options(self):
-        if not isinstance(self.optim, MuonConfig) or self.model.offload != "full":
-            return self
-        if self.optim.type == "dimuon":
-            raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
-        if self.optim.sinkhorn_embeddings:
-            raise ValueError(
-                "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
-            )
-        if self.optim.bf16_momentum:
-            raise ValueError(
-                "Full optimizer offload does not support bf16_momentum; use offload = 'optimizer' or 'none'"
-            )
-        if self.optim.newton_schulz.dtype != "bf16":
-            raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
-        return self
-
-    @model_validator(mode="after")
     def full_optimizer_offload_disables_grad_clipping(self):
-        # Muon's offloaded step takes back and redoes clipped updates, so it keeps gradient clipping.
-        if self.model.offload == "full" and self.optim.type != "muon" and self.optim.max_norm is not None:
+        # Muon and Dimuon stream through the native GPU step after backward, so they keep gradient clipping.
+        if (
+            self.model.offload == "full"
+            and self.optim.type not in ("muon", "dimuon")
+            and self.optim.max_norm is not None
+        ):
             warnings.warn(
                 "Gradient clipping prevents optimizer-in-backward overlap with CPU optimizer offload. "
                 "Automatically setting optim.max_norm to None (disabled).",

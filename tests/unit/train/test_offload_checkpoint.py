@@ -57,6 +57,7 @@ from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
+    DimuonConfig,
     MuonConfig,
     SignSGDConfig,
 )
@@ -79,7 +80,7 @@ pytestmark = [pytest.mark.gpu]
 NUM_STEPS = 3
 SAVE_STEP = 2
 ROWS_PER_STEP = 4
-OPTIMIZERS = {"adamw": AdamWConfig, "muon": MuonConfig, "sign_sgd": SignSGDConfig}
+OPTIMIZERS = {"adamw": AdamWConfig, "muon": MuonConfig, "dimuon": DimuonConfig, "sign_sgd": SignSGDConfig}
 # The cosine schedule changes the lr every step, so a resume at the wrong position of the schedule shows
 SCHEDULES = {"cosine": CosineSchedulerConfig(warmup_steps=0), "constant": ConstantSchedulerConfig()}
 HYPERPARAMETERS = ("lr", "initial_lr", "betas", "eps", "weight_decay")
@@ -103,9 +104,9 @@ class Setup:
     ep: int = 1
     offload: OffloadMode = "none"
     ac_offloading: bool = False
-    optimizer: Literal["adamw", "muon", "sign_sgd"] = "adamw"
+    optimizer: Literal["adamw", "muon", "dimuon", "sign_sgd"] = "adamw"
     fused_adamw: bool = True
-    """False runs AdamW unfused, as optimizer offload does, for a bitwise reference."""
+    """False runs AdamW unfused for explicit unfused coverage."""
     max_norm: float | None = 1.0
     step_during_backward: bool = True
     """Full offload: False steps the CPU optimizer after the backward, as on SFT validation steps."""
@@ -187,15 +188,16 @@ class Reconfigure:
 DENSE, MOE = Setup("qwen3"), Setup("qwen3_moe")
 DENSE_CP2, MOE_EP2 = replace(DENSE, cp=2), replace(MOE, ep=2)
 OPTIMIZER, FULL = replace(DENSE, offload="optimizer"), replace(DENSE, offload="full")
-# Optimizer offload runs AdamW unfused and full offload never clips, so their references do the same
+# Full offload never clips for AdamW/SignSGD, so their references do the same; optimizer offload runs fused AdamW
 CASES = [
     Offload("qwen3_moe-ep2-ac_offloading", replace(MOE_EP2, ac_offloading=True), MOE_EP2),
-    Offload("qwen3-dp2-optimizer", OPTIMIZER, replace(DENSE, fused_adamw=False)),
+    Offload("qwen3-dp2-optimizer", OPTIMIZER, DENSE),
     Offload("qwen3-dp2-full", FULL, replace(DENSE, max_norm=None)),
     Offload("qwen3-dp2-full-step_after_backward", replace(FULL, step_during_backward=False), FULL),
     Resume("resume-qwen3-dp2-optimizer-ac_offloading-async", replace(OPTIMIZER, ac_offloading=True, async_save=True)),
-    # Muon keeps gradient clipping under full offload, so its reference clips too
+    # Muon and Dimuon keep gradient clipping under full offload, so their references clip too
     Offload("qwen3-dp2-muon-full", replace(FULL, optimizer="muon"), replace(DENSE, optimizer="muon")),
+    Offload("qwen3-dp2-dimuon-full", replace(FULL, optimizer="dimuon"), replace(DENSE, optimizer="dimuon")),
     *(
         Partitions(f"partitions-qwen3-dp2-muon-{offload}", replace(DENSE, offload=offload, optimizer="muon"))
         for offload in ("none", "optimizer", "full")
@@ -204,7 +206,7 @@ CASES = [
 FULL_SUITE_CASES = [
     Offload("qwen3-cp2-ac_offloading", replace(DENSE_CP2, ac_offloading=True), DENSE_CP2),
     Offload("qwen3-cp2-full", replace(DENSE_CP2, offload="full"), replace(DENSE_CP2, max_norm=None)),
-    Offload("qwen3_moe-ep2-optimizer", replace(MOE_EP2, offload="optimizer"), replace(MOE_EP2, fused_adamw=False)),
+    Offload("qwen3_moe-ep2-optimizer", replace(MOE_EP2, offload="optimizer"), MOE_EP2),
     *(
         Partitions(f"partitions-qwen3_moe-ep2-muon-{offload}", replace(MOE_EP2, offload=offload, optimizer="muon"))
         for offload in ("none", "full")
@@ -604,17 +606,18 @@ def run_offload(case: Offload, env: Env) -> dict:
     # Full offload's math differs from that of the other strategies
     if (case.setup.offload == "full") != (case.reference.offload == "full"):
         state, reference = (training_state(env.train(setup)) for setup in (case.setup, case.reference))
-        tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
+        tolerances = MUON_TOLERANCES if case.setup.optimizer in ("muon", "dimuon") else TOLERANCES
         return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
 
 
 def muon_matrices(optimizer) -> dict:
     """The matrices Muon steps, by model parameter, under each offloading."""
-    offloaded = getattr(optimizer, "_offloaded_muon", None)
-    if offloaded is not None:
-        return offloaded._planner._matrices
-    return getattr(optimizer, "optimizer", optimizer)._matrices
+    base = getattr(optimizer, "optimizer", optimizer)
+    masters = getattr(optimizer, "_master_weights", None)
+    if masters is not None:
+        return {masters[id(param)].model_param: matrix for param, matrix in base._matrices.items()}
+    return base._matrices
 
 
 def run_partitions(case: Partitions, env: Env) -> dict:
