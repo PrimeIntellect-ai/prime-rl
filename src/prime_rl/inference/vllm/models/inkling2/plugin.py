@@ -28,6 +28,11 @@ def _patch_deep_gemm_situ() -> None:
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts import deep_gemm_moe
 
+    if os.environ.get("INKLING2_FUSED_SITU") == "1" and os.environ.get("INKLING2_STRICT") != "1":
+        from .ops.situ import install
+
+        install()
+
     for name in ("DeepGemmExperts", "BatchedDeepGemmExperts"):
         cls = getattr(deep_gemm_moe, name, None)
         if cls is None:
