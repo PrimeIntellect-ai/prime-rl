@@ -71,11 +71,20 @@ class EnvConfig(BaseConfig):
         return self
 
 
+_LENGTH_PENALTY_HAS_TYPE = not (
+    isinstance(LengthPenaltyConfig, type)
+    and issubclass(LengthPenaltyConfig, BaseModel)
+    and "type" not in LengthPenaltyConfig.model_fields
+)
+
+
 def _base_length_penalty(algo: Any) -> tuple[dict[str, Any] | BaseModel | None, str | None]:
     """Return ``(length_penalty, effective_type)`` from a raw or validated ``algo`` block.
 
-    Matches ``GRPOAlgoConfig.default_length_penalty_type``: a raw dict without ``type``
-    defaults to ``"linear"``.
+    When ``LengthPenaltyConfig`` is a discriminated union keyed on ``type``, matches
+    ``GRPOAlgoConfig.default_length_penalty_type`` (omitted ``type`` defaults to ``"linear"``).
+    When ``LengthPenaltyConfig`` is a single unified model without ``type``, returns
+    ``(base_lp, None)``.
     """
     base_lp: dict[str, Any] | BaseModel | None = None
     if isinstance(algo, BaseModel):
@@ -83,35 +92,43 @@ def _base_length_penalty(algo: Any) -> tuple[dict[str, Any] | BaseModel | None, 
     elif isinstance(algo, dict):
         base_lp = algo.get("length_penalty")
     if isinstance(base_lp, BaseModel):
-        return base_lp, getattr(base_lp, "type", None)
+        return base_lp, (getattr(base_lp, "type", None) if _LENGTH_PENALTY_HAS_TYPE else None)
     if isinstance(base_lp, dict):
-        return base_lp, base_lp.get("type") or "linear"
+        return base_lp, ((base_lp.get("type") or "linear") if _LENGTH_PENALTY_HAS_TYPE else None)
     return None, None
 
 
 def _inherit_regime_length_penalties(data: Any) -> Any:
     """Fill partial regime ``length_penalty`` dicts from the block's ``algo.length_penalty``
-    when the regime omits ``type`` or names the same ``type``."""
+    (directly when ``LengthPenaltyConfig`` is a single model, or when the regime omits
+    ``type`` or names the same ``type`` for a discriminated union)."""
     if not isinstance(data, dict):
         return data
     regimes = data.get("regimes")
     if not isinstance(regimes, dict) or not regimes:
         return data
     base_lp, base_type = _base_length_penalty(data.get("algo"))
-    if base_lp is None or base_type is None:
+    if base_lp is None or (_LENGTH_PENALTY_HAS_TYPE and base_type is None):
         return data
     updated: dict[str, Any] = {}
     changed = False
     for name, regime in regimes.items():
         if isinstance(regime, dict) and isinstance(regime.get("length_penalty"), dict):
             lp = regime["length_penalty"]
-            lp_type = lp.get("type")
-            if lp_type is None or lp_type == base_type:
+            if not _LENGTH_PENALTY_HAS_TYPE:
                 merged_lp = (
                     vf.merge_defaults(base_lp, lp) if isinstance(base_lp, BaseModel) else deep_merge(base_lp, lp)
                 )
-                regime = {**regime, "length_penalty": {"type": base_type, **merged_lp}}
+                regime = {**regime, "length_penalty": merged_lp}
                 changed = True
+            else:
+                lp_type = lp.get("type")
+                if lp_type is None or lp_type == base_type:
+                    merged_lp = (
+                        vf.merge_defaults(base_lp, lp) if isinstance(base_lp, BaseModel) else deep_merge(base_lp, lp)
+                    )
+                    regime = {**regime, "length_penalty": {"type": base_type, **merged_lp}}
+                    changed = True
         updated[name] = regime
     if not changed:
         return data
@@ -176,7 +193,11 @@ def _merge_raw_regime_defaults(
             elif ov_has_sampling_effort and "reasoning_effort" not in override:
                 b.pop("reasoning_effort", None)
             # Switching length_penalty.type on a source replaces the group's penalty dict cleanly.
-            if isinstance(b.get("length_penalty"), dict) and isinstance(override.get("length_penalty"), dict):
+            if (
+                _LENGTH_PENALTY_HAS_TYPE
+                and isinstance(b.get("length_penalty"), dict)
+                and isinstance(override.get("length_penalty"), dict)
+            ):
                 b_lp_type = b["length_penalty"].get("type") or group_base_lp_type or "linear"
                 o_lp_type = override["length_penalty"].get("type")
                 if o_lp_type is not None and o_lp_type != b_lp_type:
@@ -242,7 +263,7 @@ class TrainRegimeConfig(BaseConfig):
     @field_validator("length_penalty", mode="before")
     @classmethod
     def default_length_penalty_type(cls, value: Any) -> Any:
-        if isinstance(value, dict):
+        if _LENGTH_PENALTY_HAS_TYPE and isinstance(value, dict):
             return {"type": "linear", **value}
         return value
 
@@ -491,15 +512,10 @@ class TrainConfig(SourceGroupConfig):
             # fall back to group-resolved regimes if the source clears or switches penalty type.
             src_algo = source.get("algo")
             src_clears_or_switches_lp = False
-            if isinstance(src_algo, dict) and "length_penalty" in src_algo:
-                _, src_lp_type = _base_length_penalty(src_algo)
-                src_clears_or_switches_lp = src_lp_type is None or (
-                    group_base_lp_type is not None and src_lp_type != group_base_lp_type
-                )
-            elif isinstance(src_algo, BaseModel):
-                _, src_lp_type = _base_length_penalty(src_algo)
-                src_clears_or_switches_lp = src_lp_type is None or (
-                    group_base_lp_type is not None and src_lp_type != group_base_lp_type
+            if (isinstance(src_algo, dict) and "length_penalty" in src_algo) or isinstance(src_algo, BaseModel):
+                src_base_lp, src_lp_type = _base_length_penalty(src_algo)
+                src_clears_or_switches_lp = src_base_lp is None or (
+                    _LENGTH_PENALTY_HAS_TYPE and group_base_lp_type is not None and src_lp_type != group_base_lp_type
                 )
             defaults_for_source = resolved_regimes if src_clears_or_switches_lp else raw_regimes
             sources.append(
