@@ -27,10 +27,22 @@ if TYPE_CHECKING:
     from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
 
 
+def safetensors_paths(save_dir: Path) -> list[Path]:
+    """Return safetensors shard paths, respecting ``model.safetensors.index.json`` when present."""
+    index_path = save_dir / SAFE_WEIGHTS_INDEX_NAME
+    if not index_path.is_file():
+        return sorted(save_dir.glob("*.safetensors"))
+    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+    missing = [name for name in listed if not (save_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
+    return [save_dir / name for name in listed]
+
+
 def load_state_dict_keys(save_dir: Path) -> list[str]:
     """Load only the key names from safetensor files without reading tensor data."""
     keys: list[str] = []
-    for safetensor_path in save_dir.glob("*.safetensors"):
+    for safetensor_path in safetensors_paths(save_dir):
         with safe_open(safetensor_path, framework="pt", device="cpu") as f:
             keys.extend(f.keys())
     return keys
@@ -38,9 +50,8 @@ def load_state_dict_keys(save_dir: Path) -> list[str]:
 
 def load_state_dict(save_dir: Path) -> dict[str, Tensor]:
     """Load a state dict from a local directory with safetensor files."""
-    safetensors_paths = list(save_dir.glob("*.safetensors"))
     state_dict = {}
-    for safetensor_path in safetensors_paths:
+    for safetensor_path in safetensors_paths(save_dir):
         with safe_open(safetensor_path, framework="pt", device="cpu") as f:
             for key in f.keys():
                 state_dict[key] = f.get_tensor(key)
@@ -203,8 +214,10 @@ def drop_frozen_ngram_tables(model: nn.Module, state_dict: dict[str, Tensor]) ->
     return {key: value for key, value in state_dict.items() if resolve_fqn(model, key) not in frozen}
 
 
-def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> dict[str, Tensor]:
-    """Gather distributed weights cooperatively, each rank keeping a slice on CPU.
+def gather_weights_parallel(
+    model: nn.Module, state_dict: dict[str, Tensor], dtype: torch.dtype = torch.bfloat16
+) -> dict[str, Tensor]:
+    """Gather ``model``'s weights in ``state_dict`` cooperatively, each rank keeping a slice on CPU.
 
     Every rank participates in the per-tensor all-gathers (a ``full_tensor`` call is
     collective and materializes the full tensor on all ranks anyway), but instead of
@@ -221,7 +234,7 @@ def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat1
     """
     keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
     world = get_world()
-    state_dict = drop_frozen_ngram_tables(model, model.state_dict())
+    state_dict = drop_frozen_ngram_tables(model, state_dict)
     # A trainable n-gram table would be gathered whole on every rank; reject one that no chunked conversion splits.
     get_chunked_conversion_ops(model, state_dict)
     owners = partition_weights(state_dict, world.world_size, dtype)

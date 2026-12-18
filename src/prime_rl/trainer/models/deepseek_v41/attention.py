@@ -56,6 +56,7 @@ from prime_rl.trainer.models.kernels.dsv41_indexer_cudnn import (
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
@@ -241,7 +242,7 @@ class DeepseekV41Compressor(nn.Module):
         return latent, rotated
 
 
-class DeepseekV41Indexer(nn.Module):
+class DeepseekV41Indexer(SparseIndexer):
     """Lightning Indexer of an index source layer: picks `index_topk` entries per query.
 
     Only an indexer in a KV source layer owns the index-key projection (`wk`, `k_norm`); the rest

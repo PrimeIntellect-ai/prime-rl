@@ -23,7 +23,8 @@ from prime_rl.trainer.model import forward, resolve_auto_attn
 from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.afmoe import AfmoeConfig
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
-from prime_rl.trainer.models.deepseek_v41 import DeepseekV41ForCausalLM, DeepseekV41TextConfig
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41TextConfig
+from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
 from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaConfig
 from prime_rl.trainer.models.gpt_oss import GptOssConfig

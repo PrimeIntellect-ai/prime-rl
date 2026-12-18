@@ -124,7 +124,7 @@ tensor_parallel_size = 2
 data_parallel_size = 8
 ```
 
-This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`.
+This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`. In multi-node RL runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in RL requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
 
 ## P/D Disaggregation
 
@@ -154,17 +154,16 @@ num_decode_replicas = 1
 
 Now each prefill replica spans 2 nodes and each decode replica spans 2 nodes. With 2 prefill replicas and 1 decode replica, one inference island spans 6 nodes.
 
-For RL runs, the top-level deployment can multiply that whole inference island by setting `deployment.num_infer_replicas`. `deployment.num_infer_nodes` is inferred from the nested inference deployment when you omit it.
+For RL runs, set `deployment.num_infer_nodes` to the total number of inference nodes (a multiple of the 6-node inference island). If you omit it, `deployment.num_infer_nodes` is inferred from the nested inference deployment (one island).
 
 ```toml
 [deployment] # this is a top-level RL deployment, not inference.deployment!!
 type = "multi_node"
 num_train_nodes = 4
-
-num_infer_replicas = 3
+num_infer_nodes = 18
 ```
 
-This will run 3 inference islands, each running on 6 nodes. The total inference deployment will span 18 nodes, fronted by the single global router.
+This will run 3 inference islands, each running on 6 nodes (18 inference nodes total), fronted by the single global router.
 
 
 ## Router
@@ -257,7 +256,7 @@ Maximizing KV-Cache space is crucial to support high-concurrency workloads. You 
 The `type` field selects the backend:
 
 - `native` — vLLM's built-in offloading. CPU-only uses `OffloadingConnector`; CPU+disk uses `TieringOffloadingSpec` (a CPU primary tier with a filesystem secondary tier). Fully self-contained — no extra processes.
-- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM only). One `mooncake_master` + metadata server runs on the head inference node; every inference node runs a `mooncake_client` that contributes its DRAM (and, with `disk`, SSD) segment to that *single* pool. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Use `native` for local/single-process runs.
+- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM and Kubernetes). One `mooncake_master` + metadata server runs via `mooncake @ mooncake.json` (on the head inference node under SLURM, or as the `mooncake` pod on Kubernetes). Every inference node runs the shared `components/mooncake.py` client setup (`python -m prime_rl.components.mooncake_client @ engine[-role].json` once per node under SLURM, or inside `engine` per pod on Kubernetes), contributing its DRAM (and, with `disk`, SSD) segment to that *single* pool when `cpu.num_bytes > 0`. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Use `native` for local/single-process runs (unless `MOONCAKE_MASTER_HOST` or `MOONCAKE_CONFIG_PATH` is set).
 
 ```toml
 # Native CPU offload (reserves 128GB of CPU KV cache for this instance)

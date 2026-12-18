@@ -18,7 +18,6 @@ import torch
 from torch import Tensor, nn
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE
 from prime_rl.trainer.models.deepseek_v4.rotary import DeepseekV4RotaryEmbedding
 from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Attention, PackedContext, SharedAttnState
@@ -134,22 +133,6 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
     @classmethod
     def conversion_chain(cls, config):
         return conversion_chain(config)
-
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Dequantize the fp8 engram tables to bf16, then rename.
-
-        Expects the bf16 checkpoint (`PrimeIntellect/DeepSeek-V4.1-Flash-bf16`), where everything
-        except the engram tables is already bf16. The tables stay fp8 there because vLLM serves them
-        only in fp8.
-        """
-        for key in [k for k in state_dict if k.endswith(".scale")]:
-            weight_key = key.removesuffix(".scale") + ".weight"
-            if not key.endswith(".engram.embed.scale"):
-                raise ValueError(
-                    f"{weight_key} is quantized; load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
-                )
-            state_dict[weight_key] = dequantize_weight(state_dict[weight_key], state_dict.pop(key))
-        return super().convert_to_prime(state_dict)
 
 
 class DeepseekV41Model(DeepseekV41PreTrainedModel):

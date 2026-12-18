@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
@@ -291,9 +292,9 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             launcher_dir=get_launcher_dir(config.run_dir),
             launcher_log_dir=get_launcher_log_dir(config.run_dir),
             num_train_nodes=config.deployment.num_train_nodes,
-            num_infer_nodes=infer_deploy.num_nodes * config.deployment.num_infer_replicas,
-            nodes_per_infer_replica=infer_deploy.num_nodes,
-            num_infer_replicas=config.deployment.num_infer_replicas,
+            num_infer_nodes=config.deployment.total_infer_nodes,
+            nodes_per_infer_replica=config.infer_nodes_per_replica,
+            num_infer_replicas=config.num_infer_replicas,
             num_prefill_nodes=infer_deploy.num_prefill_nodes,
             num_decode_nodes=infer_deploy.num_decode_nodes,
             prefill_nodes_per_replica=infer_deploy.prefill_nodes_per_replica,
@@ -332,8 +333,8 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             launcher_log_dir=get_launcher_log_dir(config.run_dir),
             num_train_nodes=config.deployment.num_train_nodes,
             num_infer_nodes=config.deployment.total_infer_nodes,
-            nodes_per_infer_replica=config.deployment.infer_nodes_per_replica,
-            num_infer_replicas=config.deployment.num_infer_replicas,
+            nodes_per_infer_replica=config.infer_nodes_per_replica,
+            num_infer_replicas=config.num_infer_replicas,
             gpus_per_node=config.deployment.gpus_per_node,
             router_port=config.inference.server.port if config.inference else 8000,
             backend_port=config.inference.backend_port if config.inference else 8100,
@@ -394,7 +395,7 @@ def rl_slurm(config: RLConfig):
         components = [("rl", config_dir / RL_CONFIG), *component_config_entries(config_dir, keys)]
         logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
 
-        has_infer = config.deployment.infer_nodes_per_replica > 0
+        has_infer = config.deployment.total_infer_nodes > 0
         log_message = format_log_message(
             log_dir=log_dir,
             trainer=True,
@@ -420,6 +421,7 @@ def rl_slurm(config: RLConfig):
 
 
 def rl(config: RLConfig):
+    require_mooncake_store(config.inference, slurm=config.slurm)
     ckpt_output_dir = config.ckpt.output_dir if config.ckpt else None
     prepare_run(config, ckpt_output_dir)
 

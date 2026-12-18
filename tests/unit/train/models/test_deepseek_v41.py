@@ -5,8 +5,10 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41ForCausalLM, DeepseekV41TextConfig
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from prime_rl.trainer.models.deepseek_v41 import attention as dsv41_attention
+from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.cp import CPContext
 from prime_rl.utils.utils import default_dtype
@@ -172,7 +174,7 @@ def test_deepseek_v41_weight_conversion_roundtrip():
     model.convert_to_hf(state_dict)
     assert DeepseekV41ForCausalLM.is_hf_state_dict(state_dict)
     assert not DeepseekV41ForCausalLM.is_prime_state_dict(state_dict)
-    model.convert_to_prime(state_dict)
+    apply_hf_to_prime(state_dict, model.conversion_chain(model.config))
     assert DeepseekV41ForCausalLM.is_prime_state_dict(state_dict)
 
     assert set(state_dict) == set(original)

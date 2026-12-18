@@ -10,12 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import pickle
 import queue
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import obstore
@@ -29,7 +27,8 @@ from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex, Stora
 from torch.distributed.checkpoint.planner import LoadItemType, ReadItem
 from torch.futures import Future
 
-from prime_rl.trainer.ckpt_sync import SyncProgressReporter
+from prime_rl.trainer.ckpt_sync import SyncProgressReporter, TransferCallback
+from prime_rl.trainer.dcp_safety import load_dcp_metadata
 from prime_rl.utils.ckpt_store import TRAINER_METADATA_FILE as METADATA_FILE
 from prime_rl.utils.logger import get_logger
 
@@ -216,7 +215,7 @@ class StreamingObjectStoreReader(StorageReader):
         *,
         metadata: Metadata | None = None,
         step: int | None = None,
-        progress_dir: Path | None = None,
+        on_progress: TransferCallback | None = None,
         world_size: int = 1,
         local_world_size: int = 1,
         is_master: bool = False,
@@ -232,7 +231,7 @@ class StreamingObjectStoreReader(StorageReader):
         self.prefix = prefix.strip("/")
         self._metadata = metadata
         self.step = step
-        self.progress_dir = progress_dir
+        self.on_progress = on_progress
         self.world_size = max(1, world_size)
         self.local_world_size = max(1, local_world_size)
         self.is_master = is_master
@@ -261,7 +260,7 @@ class StreamingObjectStoreReader(StorageReader):
     def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
         if self._metadata is None:
             raw = bytes(obstore.get(self.remote, self._object_key(METADATA_FILE)).bytes())
-            self._metadata = pickle.loads(raw)
+            self._metadata = load_dcp_metadata(raw)
         if getattr(self._metadata, "storage_meta", None) is None:
             self._metadata.storage_meta = StorageMeta()
         self._metadata.storage_meta.load_id = self.load_id
@@ -306,7 +305,7 @@ class StreamingObjectStoreReader(StorageReader):
         return fut
 
     def _make_progress_reporter(self, local_total_bytes: int) -> tuple[SyncProgressReporter | None, float]:
-        if not self.is_master or self.progress_dir is None or self.step is None:
+        if not self.is_master or self.on_progress is None or self.step is None:
             return None, 1.0
         if self._world_bytes is not None and local_total_bytes > 0:
             total_bytes = self._world_bytes
@@ -314,7 +313,7 @@ class StreamingObjectStoreReader(StorageReader):
         else:
             total_bytes = local_total_bytes * self.world_size
             scale = float(self.world_size)
-        return SyncProgressReporter(self.progress_dir, self.step, "download", total_bytes, enabled=True), scale
+        return SyncProgressReporter(self.on_progress, self.step, "download", total_bytes), scale
 
     def _stream_spans(self, spans: list[_Span], planner: LoadPlanner) -> None:
         local_total_bytes = sum(span.length for span in spans)
@@ -380,8 +379,7 @@ class StreamingObjectStoreReader(StorageReader):
                     budget.release(span.length)
             if used_cuda:
                 torch.cuda.synchronize()
-                if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "memory"):
-                    torch.accelerator.memory.empty_host_cache()
+                torch.accelerator.memory.empty_host_cache()
         finally:
             stop.set()
             cancel_fetcher()
@@ -413,7 +411,7 @@ class StreamingObjectStoreReader(StorageReader):
                 reporter.update(int(fetched_local * progress_scale))
 
         if reporter is not None:
-            reporter.update(0, force=True)
+            reporter.update(0)
 
         errors: list[BaseException] = []
 
@@ -438,33 +436,32 @@ class StreamingObjectStoreReader(StorageReader):
                 budget.release(span.length)
                 raise
 
-        async with reporter.heartbeat() if reporter is not None else contextlib.nullcontext():
-            try:
-                for span in spans:
-                    if stop.is_set() or errors:
-                        break
-                    await budget.acquire(span.length)
-                    if stop.is_set() or errors:
-                        budget.release(span.length)
-                        break
-                    task = asyncio.create_task(fetch_one(span))
-                    tasks.add(task)
-                    task.add_done_callback(on_done)
+        try:
+            for span in spans:
                 if stop.is_set() or errors:
-                    cancel_remaining()
-                    if tasks:
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                elif tasks:
-                    await asyncio.gather(*tasks)
-            except BaseException:
+                    break
+                await budget.acquire(span.length)
+                if stop.is_set() or errors:
+                    budget.release(span.length)
+                    break
+                task = asyncio.create_task(fetch_one(span))
+                tasks.add(task)
+                task.add_done_callback(on_done)
+            if stop.is_set() or errors:
                 cancel_remaining()
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
-                if errors:
-                    raise errors[0]
-                raise
+            elif tasks:
+                await asyncio.gather(*tasks)
+        except BaseException:
+            cancel_remaining()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             if errors:
                 raise errors[0]
+            raise
+        if errors:
+            raise errors[0]
 
     async def _fetch_span(
         self,
