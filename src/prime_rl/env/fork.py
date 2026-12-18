@@ -60,6 +60,9 @@ class ForkPoint(BaseModel):
     """Optional number of leading trace nodes belonging to the prefix (masked out of loss)."""
     depth: int = 0
     """Fork chain depth stamped on dispatch (0 = fresh, 1 = first fork, 2 = fork of fork, ...)."""
+    user_message: str | None = None
+    """Optional follow-up user message stamped at dispatch (from ``prefix_replay.<tag>.user_message``)
+    and appended when continuing an idle/end-of-rollout checkpoint or message-only fork."""
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Optional env-specific payload forwarded to the forked rollout."""
 

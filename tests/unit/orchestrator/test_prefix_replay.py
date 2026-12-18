@@ -1580,3 +1580,194 @@ def test_pool_same_step_latest_candidate_wins_regardless_of_depth():
     assert picked is not None
     assert picked.fork_point.restore_path == "/tmp/new.restore"
     assert picked.fork_point.depth == 1
+
+
+def test_tag_config_user_message_validation_and_pool_sampling():
+    cfg_single = PrefixReplayTagConfig(ratio=0.1, user_message="Check your work again.")
+    assert cfg_single.user_message == "Check your work again."
+
+    cfg_list = PrefixReplayTagConfig(ratio=0.1, user_message=["Prompt A", "Prompt B"])
+    assert cfg_list.user_message == ["Prompt A", "Prompt B"]
+
+    with pytest.raises(ValidationError):
+        PrefixReplayTagConfig(ratio=0.1, user_message="   ")
+    with pytest.raises(ValidationError):
+        PrefixReplayTagConfig(ratio=0.1, user_message=[])
+    with pytest.raises(ValidationError):
+        PrefixReplayTagConfig(ratio=0.1, user_message=["ok", ""])
+
+    # Pool stamps fixed user_message onto dispatched ForkPoint.
+    pool = PrefixReplayPool(
+        {"env": {"end_of_rollout": PrefixReplayTagConfig(ratio=1.0, user_message="Check your work.")}},
+        seed=0,
+    )
+    fp = ForkPoint(tag="end_of_rollout", restore_path="/tmp/eor.restore")
+    pool.record_group(
+        "env",
+        _make_task("t1"),
+        2,
+        [
+            _make_episode("env", "g1", 0.0, [fp], ep_id="e1"),
+            _make_episode("env", "g1", 1.0, [], ep_id="e2"),
+        ],
+        step=1,
+    )
+    picked = pool.sample_for_env("env", "g-fork")
+    assert picked is not None
+    assert picked.fork_point.user_message == "Check your work."
+
+    # List user_message samples uniformly across dispatches.
+    pool_list = PrefixReplayPool(
+        {"env": {"end_of_rollout": PrefixReplayTagConfig(ratio=1.0, user_message=["Prompt A", "Prompt B"])}},
+        seed=42,
+    )
+    seen: set[str] = set()
+    for i in range(20):
+        pool_list.record_group(
+            "env",
+            _make_task(f"t-{i}"),
+            2,
+            [
+                _make_episode(
+                    "env", f"g-{i}", 0.0, [ForkPoint(tag="end_of_rollout", restore_path=f"/tmp/{i}.restore")]
+                ),
+                _make_episode("env", f"g-{i}", 1.0, []),
+            ],
+            step=1,
+        )
+        out = pool_list.sample_for_env("env", f"gf-{i}")
+        assert out is not None and out.fork_point.user_message is not None
+        seen.add(out.fork_point.user_message)
+    assert seen == {"Prompt A", "Prompt B"}
+
+
+@pytest.mark.asyncio
+async def test_env_worker_injects_user_message_on_restore_and_message_only(tmp_path):
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+    from verifiers.v1.env import RunSlot
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, write_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    # 1. Single-trace restore: user_message lands in checkpoint.session["resume_messages"]
+    #    and checkpoint.session["info"] strips FORK_POINTS_KEY + stamps FORK_PREFIX_NODES_KEY.
+    restore_dir = tmp_path / "prefix_replay"
+    restore_dir.mkdir()
+    (restore_file,) = write_restores(
+        restore_dir,
+        [
+            (
+                "parent-ep",
+                {
+                    "id": "parent-trace",
+                    "nodes": [{"id": 0}, {"id": 1}],
+                    "info": {FORK_POINTS_KEY: [{"tag": "end_of_rollout"}], "keep": True},
+                    "checkpoints": [
+                        {
+                            "id": "ck-1",
+                            "snapshots": {},
+                            "session": {
+                                "state": {},
+                                "info": {FORK_POINTS_KEY: [{"tag": "old"}], "keep": True},
+                                "rewrites": [0, 0],
+                                "pins": [],
+                                "decisions": [],
+                                "gated": [],
+                                "prepared": {},
+                                "replays": {},
+                            },
+                        }
+                    ],
+                },
+            )
+        ],
+    )
+    assert restore_file is not None
+
+    captured_slots: list[RunSlot] = []
+    captured_fps: list[ForkPoint | None] = []
+
+    class _FakeEnv:
+        def slots(self, task):
+            return [RunSlot(task)]
+
+        async def run_slot(self, slot, ctx, gate, on_trace=None):
+            captured_slots.append(slot)
+            captured_fps.append(current_fork_point())
+            trace = _make_real_trace(num_nodes=4, tokens_per_node=2)
+            if isinstance(slot.restore, dict):
+                trace.id = slot.restore["id"]
+            else:
+                acknowledge_fork_point()
+            return vf.Episode(
+                id=slot.id,
+                task=vf.TraceTask(type="test", key="k0", data={}),
+                traces=[trace],
+                reward=1.0,
+            )
+
+    class _FakeFrontend:
+        async def send_multipart(self, *args, **kwargs):
+            return None
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker.env = _FakeEnv()
+    worker._build_task = lambda data: vf.Task(vf.TaskData(idx=0, prompt="hi"))
+    worker._gate = None
+    worker._slots = {}
+    worker._kept = {}
+    worker.frontend = _FakeFrontend()
+
+    req_restore = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+        fork_point=ForkPoint(
+            tag="end_of_rollout",
+            restore_path=str(restore_file),
+            prefix_nodes=2,
+            depth=1,
+            user_message="Check your work again to make sure.",
+        ).model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        await worker._run(req_restore, b"client-1", b"req-eor")
+    finally:
+        set_save_root(None)
+
+    restored_ckpt_session = captured_slots[0].restore["checkpoints"][0]["session"]
+    assert restored_ckpt_session["resume_messages"] == [
+        {"role": "user", "content": "Check your work again to make sure."}
+    ]
+    assert FORK_POINTS_KEY not in restored_ckpt_session["info"]
+    assert restored_ckpt_session["info"][FORK_PREFIX_NODES_KEY] == 2
+
+    # 2. Message-only fork: user_message is appended onto current_fork_point().messages.
+    req_msg = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g2",
+        fork_point=ForkPoint(
+            tag="end_of_rollout",
+            messages=[{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "4"}],
+            prefix_nodes=2,
+            depth=1,
+            user_message="Verify your answer.",
+        ).model_dump(mode="json"),
+    )
+    await worker._run(req_msg, b"client-1", b"req-msg")
+    assert captured_fps[1] is not None
+    assert captured_fps[1].messages == [
+        {"role": "user", "content": "2+2"},
+        {"role": "assistant", "content": "4"},
+        {"role": "user", "content": "Verify your answer."},
+    ]
