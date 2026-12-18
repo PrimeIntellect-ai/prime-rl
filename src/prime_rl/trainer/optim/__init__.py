@@ -17,13 +17,14 @@ from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.norms import Norm
 from prime_rl.trainer.optim.base import OffloadOptimizer as OffloadOptimizer
 from prime_rl.trainer.optim.base import OptimizerLike
-from prime_rl.trainer.optim.muon import Muon, build_newton_schulz
+from prime_rl.trainer.optim.full_offload_muon import FULL_OFFLOAD_MUON_CHUNK_BYTES
+from prime_rl.trainer.optim.muon import BUCKET_BYTES, Muon, build_newton_schulz
 from prime_rl.trainer.optim.offload import (
     FullCPUOffloadOptimizer,
     GradientOffloadManager,
     _create_cpu_master_weights,
+    _MasterWeight,
 )
-from prime_rl.trainer.optim.offload_muon import CPUMasterMuon
 from prime_rl.trainer.optim.sign_sgd import SignSGD
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.parallel_dims import ParallelDims
@@ -49,8 +50,9 @@ def setup_optimizer(
 ) -> tuple[OptimizerLike, GradientOffloadManager | None]:
     cpu_offload = offload == "optimizer"
     full_offload = offload == "full"
-    # Muon's offloaded step redoes clipped updates after backward, so it keeps gradient clipping.
-    if full_offload and config.type != "muon" and config.max_norm is not None:
+    is_muon_family = config.type in ("muon", "dimuon")
+    # Muon / Dimuon stream through the native GPU step after backward, so they keep gradient clipping.
+    if full_offload and not is_muon_family and config.max_norm is not None:
         get_logger().warning("Disabling gradient clipping because CPU optimizer offload updates during backward")
         config.max_norm = None
     optimizer_named_params = named_params
@@ -61,34 +63,27 @@ def setup_optimizer(
         if full_offload_dtype_policy is None:
             raise ValueError("CPU optimizer offload requires an explicit per-parameter dtype policy")
         optimizer_named_params, master_weights = _create_cpu_master_weights(
-            model, named_params, dtype_policy=full_offload_dtype_policy
+            model,
+            named_params,
+            dtype_policy=full_offload_dtype_policy,
+            wrap_dtensor=is_muon_family,
         )
 
     optimizer = _create_optimizer(
         config,
         optimizer_named_params,
-        fused_adamw=config.type == "adamw" and not cpu_offload,
+        fused_adamw=config.type == "adamw" and not full_offload,
         model=model,
-        cpu_masters=full_offload,
+        master_weights=master_weights,
     )
 
     if full_offload:
         assert master_weights is not None
         get_logger().info("Using CPU offload for gradients and the optimizer step")
-        matrix_partitions = None
-        if config.type == "muon":
-            muon_params = {
-                master_weights[id(param)].model_param
-                for group in optimizer.param_groups
-                if group["algorithm"] == "muon"
-                for param in group["params"]
-            }
-            matrix_partitions = muon_matrix_partitions(model, muon_params)
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
             dp_replicate=parallel_dims.dp_replicate,
-            matrix_partitions=matrix_partitions,
         )
         return optimizer, optimizer._gradient_manager
 
@@ -105,10 +100,10 @@ def _create_optimizer(
     lr: float | None = None,
     fused_adamw: bool = False,
     model: nn.Module | None = None,
-    cpu_masters: bool = False,
+    master_weights: dict[int, _MasterWeight] | None = None,
 ) -> Optimizer:
-    """Create optimizer. If lr is None, uses config.lr. ``cpu_masters``: ``named_params`` are full offload's CPU
-    masters."""
+    """Create optimizer. If lr is None, uses config.lr. ``master_weights`` maps full-offload master param ids to their
+    model parameters."""
     if lr is None:
         lr = config.lr
     # Only hand trainable params to the optimizer. Frozen params (e.g. the DSA sparse
@@ -127,7 +122,7 @@ def _create_optimizer(
                 fused=fused_adamw,
             )
         case "muon" | "dimuon":
-            return _create_muon_optimizer(config, named_params, model, lr, cpu_masters)
+            return _create_muon_optimizer(config, named_params, model, lr, master_weights)
         case "sign_sgd":
             return SignSGD(
                 params=trainable_params,
@@ -236,16 +231,21 @@ def _create_muon_optimizer(
     named_params: list[tuple[str, nn.Parameter]],
     model: nn.Module | None,
     lr: float | None = None,
-    cpu_masters: bool = False,
+    master_weights: dict[int, _MasterWeight] | None = None,
 ) -> Optimizer:
     param_groups = muon_param_groups(config, named_params, model)
 
     partitions: dict[nn.Parameter, tuple[int, ...]] = {}
-    if model is not None and not cpu_masters:
-        matrix_params = {
+    if model is not None:
+        matrix_params = [
             p for group in param_groups if group["algorithm"] in ("muon", "dimuon") for p in group["params"]
-        }
-        partitions = muon_matrix_partitions(model, matrix_params)
+        ]
+        if master_weights is not None:
+            model_to_master = {master_weights[id(p)].model_param: p for p in matrix_params}
+            model_partitions = muon_matrix_partitions(model, set(model_to_master))
+            partitions = {model_to_master[mp]: sizes for mp, sizes in model_partitions.items()}
+        else:
+            partitions = muon_matrix_partitions(model, set(matrix_params))
 
     schedule = build_newton_schulz(
         method=config.newton_schulz.method,
@@ -254,8 +254,7 @@ def _create_muon_optimizer(
         dtype=config.newton_schulz.dtype,
     )
 
-    # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
-    return (CPUMasterMuon if cpu_masters else Muon)(
+    return Muon(
         param_groups,
         lr=lr if lr is not None else config.lr,
         mu=config.mu,
@@ -266,6 +265,7 @@ def _create_muon_optimizer(
         newton_schulz=schedule,
         bf16_momentum=config.bf16_momentum,
         matrix_partitions=partitions,
+        bucket_bytes=FULL_OFFLOAD_MUON_CHUNK_BYTES if master_weights is not None else BUCKET_BYTES,
     )
 
 

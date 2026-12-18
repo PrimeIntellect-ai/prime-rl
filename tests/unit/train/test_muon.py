@@ -29,15 +29,12 @@ from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.optim import muon_matrix_partitions, muon_param_groups
 from prime_rl.trainer.optim.muon import (
     Muon,
-    _Matrix,
     _segments,
-    _Sharding,
     build_newton_schulz,
     newton_schulz,
     orthogonalize,
     plan_buckets,
 )
-from prime_rl.trainer.optim.offload_muon import _lr_ratios
 
 DEFAULT = build_newton_schulz()
 RECIPES = {
@@ -123,42 +120,27 @@ def test_config_validation():
     assert dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
 
-    # Full offload rejects Dimuon, Sinkhorn embeddings, bf16_momentum, and fp16 Newton-Schulz
-    with pytest.raises(ValidationError, match="Dimuon"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
-    with pytest.raises(ValidationError, match="Sinkhorn"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(sinkhorn_embeddings=True))
-    with pytest.raises(ValidationError, match="bf16_momentum"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(bf16_momentum=True))
-    with pytest.raises(ValidationError, match="bf16"):
-        TrainerConfig(
-            model=TrainerModelConfig(offload="full"),
-            optim=MuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
-        )
-    # Full offload accepts bf16 Muon with DeepSeek-V4.1 quintic schedule
-    valid = TrainerConfig(
+    # Full offload supports Dimuon, Sinkhorn embeddings, bf16_momentum, fp16 Newton-Schulz, and gradient clipping
+    full_dimuon = TrainerConfig(
+        model=TrainerModelConfig(offload="full"),
+        optim=DimuonConfig(sinkhorn_embeddings=True, bf16_momentum=True, max_norm=1.0),
+    )
+    assert full_dimuon.optim.type == "dimuon"
+    assert full_dimuon.optim.max_norm == 1.0
+    assert full_dimuon.optim.newton_schulz.dtype == "fp16"
+
+    full_muon = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
         optim=MuonConfig(
             decay_norms=False,
+            sinkhorn_embeddings=True,
+            bf16_momentum=True,
+            max_norm=1.0,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
         ),
     )
-    assert valid.optim.type == "muon"
-
-
-def test_lr_ratios_scale_each_packed_matrix_of_a_row_shard():
-    # Packed QKV of 256 + 128 + 128 rows and 64 columns, sharded 200/128/184 along its rows: rank 1 holds rows
-    # 200-327, the last 56 rows of q and the first 72 of k
-    partitions, columns = (256, 128, 128), 64
-    shard = torch.empty(128, columns)
-    sharding = _Sharding(dim=0, group=None, rank=1, sizes=(200, 128, 184))
-    matrix = _Matrix(shard, partitions, sharding, lr_ratio=0.0)
-    q, k = (0.2 * math.sqrt(max(rows, columns)) for rows in partitions[:2])
-    assert _lr_ratios(matrix, update_rms=0.2) == [(0, 56 * columns, q), (56 * columns, 128 * columns, k)]
-    # One matrix, or equal scales, take one range over the whole shard
-    assert _lr_ratios(_Matrix(shard, (128,), None, lr_ratio=0.0), update_rms=0.2) == [
-        (0, 128 * columns, 0.2 * math.sqrt(128))
-    ]
+    assert full_muon.optim.type == "muon"
+    assert full_muon.optim.max_norm == 1.0
 
 
 @pytest.mark.gpu

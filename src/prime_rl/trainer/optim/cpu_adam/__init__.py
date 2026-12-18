@@ -111,69 +111,36 @@ def squared_norm(tensors: list[torch.Tensor]) -> float:
 
 
 @torch.no_grad()
-def muon_accumulate_multi_(
-    momentums: list[torch.Tensor],
+def accumulate_bfloat16_with_norm_multi_(
     gradient_sums: list[torch.Tensor],
     grads: list[torch.Tensor],
     first: list[bool],
-    mus: list[float],
     *,
-    gradient_scale: float,
-    update_momentum: bool,
     squared_norms: torch.Tensor | None = None,
-    write_updates: list[bool] | None = None,
-    nesterov: list[bool] | None = None,
 ) -> None:
-    """``gradient_sum = grad`` for a step's first gradient and ``gradient_sum += grad`` after. With
-    ``update_momentum``, also ``momentum = mu * momentum + gradient_scale * grad`` for the first gradient and
-    ``momentum += gradient_scale * grad`` after. With ``squared_norms`` (FP64, one per tensor), the squared norm of
-    each new sum is added to it. With ``write_updates``, each flagged BF16 gradient is overwritten with the
-    Newton-Schulz input of the new momentum and sum, as ``muon_update_input_`` computes it: with ``nesterov``,
-    ``mu * momentum + gradient_scale * sum``."""
-    _extension().muon_accumulate_multi_(
-        momentums,
-        gradient_sums,
-        grads,
-        first,
-        mus,
-        gradient_scale,
-        update_momentum,
-        squared_norms,
-        write_updates or [],
-        nesterov or [],
-    )
+    """``gradient_sum = grad`` for a step's first gradient and ``gradient_sum += grad`` after, rounded to BF16.
+    With ``squared_norms`` (FP64, one per tensor), adds the squared norm of each new BF16 sum in the same pass."""
+    _extension().accumulate_bfloat16_with_norm_multi_(gradient_sums, grads, first, squared_norms)
 
 
 @torch.no_grad()
-def muon_update_input_(
-    momentum: torch.Tensor,
-    gradient_sum: torch.Tensor,
-    update: torch.Tensor,
-    *,
-    mu: float,
-    momentum_decay: float,
-    momentum_correction: float,
-    gradient_scale: float,
-    nesterov: bool,
+def gather_to_buffer(
+    buffer: torch.Tensor,
+    tensors: list[torch.Tensor],
+    byte_offsets: list[int],
 ) -> None:
-    """``momentum = momentum_decay * momentum + momentum_correction * gradient_sum``, then the BF16 ``update`` is
-    ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov and ``momentum`` without."""
-    _extension().muon_update_input_(
-        momentum, gradient_sum, update, mu, momentum_decay, momentum_correction, gradient_scale, nesterov
-    )
+    """Parallel memcpy from contiguous CPU ``tensors`` into a flat uint8 ``buffer`` at ``byte_offsets``."""
+    _extension().gather_to_buffer(buffer, tensors, byte_offsets)
 
 
 @torch.no_grad()
-def muon_apply_(
-    param: torch.Tensor,
-    delta: torch.Tensor,
-    *,
-    decay: float,
-    scale: float = 1.0,
-    compute: torch.Tensor | None = None,
+def scatter_from_buffer(
+    buffer: torch.Tensor,
+    tensors: list[torch.Tensor],
+    byte_offsets: list[int],
 ) -> None:
-    """``param = decay * param + scale * delta``; with ``compute`` (which may be ``delta``), also its BF16 copy."""
-    _extension().muon_apply_(param, delta, compute, decay, scale)
+    """Parallel memcpy from a flat uint8 ``buffer`` at ``byte_offsets`` back into contiguous CPU ``tensors``."""
+    _extension().scatter_from_buffer(buffer, tensors, byte_offsets)
 
 
 @torch.no_grad()
