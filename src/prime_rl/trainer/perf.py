@@ -88,6 +88,10 @@ class PerfCounter:
             # https://nvdam.widen.net/s/wwnsxrhm2w/blackwell-datasheet-3384703
             # Checked after GB200/GB300 to avoid false match on "GB300"
             return 2.25e15  # This is half of the FLOPS reported in torchtitan
+        if "Rubin" in device_name or "R200" in device_name or "VR" in device_name.split():
+            # Vera Rubin NVL72 (torch reports "NVIDIA VR NVL72"), dense BF16 per Rubin GPU: 4 PFLOPS (288 PFLOPS per 72-GPU rack)
+            # https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/
+            return 4e15
         # AMD Instinct GPUs
         if "MI300X" in device_name:
             # https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html
