@@ -11,6 +11,7 @@ programs (split-KV) and merge the partial outputs in a second launch.
 """
 
 import torch
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -282,9 +283,8 @@ def plan_decode_attention(
 
     A split-KV program holds all queries of one request for one KV head.
     Local layers (`rel_extent`: the window) split the key blocks of the
-    window, full layers the whole context, so that the batch launches two
-    programs per compute unit. The count depends only on the batch, not the
-    KV lengths, so it holds for every replay of a CUDA graph.
+    window, full layers the whole context. The count is independent of KV
+    lengths, so it holds for every replay of a CUDA graph.
     """
     block_h = triton.next_power_of_2(num_heads // num_kv_heads)
     if max_query_len * block_h > _DECODE_BLOCK_M:
@@ -295,7 +295,12 @@ def plan_decode_attention(
     if is_local:
         # One key block of the window per split, at most.
         max_splits = triton.cdiv(rel_extent - 1, _BLOCK_N) + 1
-    return max(1, min(max_splits, _SPLIT_PROGRAMS_PER_CU * num_cus // work))
+    programs = _SPLIT_PROGRAMS_PER_CU
+    if num_heads == 24 and num_kv_heads == 8 and max_query_len <= 4 and current_platform.is_device_capability(100):
+        # B200 Mini TP1. Extra splits keep long global reads from stalling
+        # mixed-length batches after the shorter requests finish.
+        programs = 4 if is_local else 24
+    return max(1, min(max_splits, programs * num_cus // work))
 
 
 def rel_decode_attention(

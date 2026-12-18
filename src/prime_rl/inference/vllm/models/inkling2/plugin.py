@@ -61,7 +61,7 @@ def register() -> None:
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from .configs import Inkling2LoopMMConfig, Inkling2MMConfig, Inkling2ModelConfig
-    from .model import Inkling2ForCausalLM
+    from .model import Inkling2ForCausalLM, Inkling2MiniDraft
 
     for model_type, config_cls in (
         ("inkling2", Inkling2MMConfig),
@@ -75,3 +75,4 @@ def register() -> None:
     # One class serves both: it builds the looped model from the config's loop_config.
     ModelRegistry.register_model(ARCHITECTURE, Inkling2ForCausalLM)
     ModelRegistry.register_model(LOOP_ARCHITECTURE, Inkling2ForCausalLM)
+    ModelRegistry.register_model("Inkling2DSparkModel", Inkling2MiniDraft)
