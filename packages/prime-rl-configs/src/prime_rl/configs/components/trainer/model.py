@@ -263,8 +263,9 @@ class TrainerModelConfig(BaseModelConfig):
 
     @property
     def cp_chunks(self) -> int:
-        """How many equal chunks CP cuts a row into: one per rank, or two with `cp_balanced`."""
-        return self.cp * (2 if self.cp_balanced else 1)
+        """How many equal chunks CP cuts a row into: one per rank, or two with `cp_balanced`. Without CP
+        there is nothing to balance, so a row stays one chunk."""
+        return self.cp * (2 if self.cp_balanced and self.cp > 1 else 1)
 
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""

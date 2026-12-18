@@ -786,6 +786,9 @@ def test_mega_moe_buffer_defaults_to_a_cp_shard(cp, expected):
 def test_balanced_cp_rows_split_into_twice_the_ranks():
     config = SFTConfig.model_validate({"model": {"cp": 8, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4096}})
     assert config.model.cp_chunks == 16
+    # Without CP nothing is balanced, so rows are not padded to a multiple of 2.
+    config = SFTConfig.model_validate({"model": {"cp": 1, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4095}})
+    assert config.model.cp_chunks == 1
     with pytest.raises(ValidationError, match="2 \\* CP degree"):
         SFTConfig.model_validate({"model": {"cp": 8, "cp_balanced": True}, "data": {"fake": {}, "seq_len": 4104}})
 
