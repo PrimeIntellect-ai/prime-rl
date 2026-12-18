@@ -118,16 +118,18 @@ def test_config_validation():
     # DimuonConfig defaults match Tinker
     dimuon = DimuonConfig()
     assert dimuon.type == "dimuon"
-    assert dimuon.mu == 0.9 and dimuon.nesterov is False
+    assert dimuon.mu == 0.9
     assert dimuon.newton_schulz == NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
     assert dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
 
-    # Full offload rejects Dimuon, Sinkhorn embeddings, and fp16 Newton-Schulz
+    # Full offload rejects Dimuon, Sinkhorn embeddings, bf16_momentum, and fp16 Newton-Schulz
     with pytest.raises(ValidationError, match="Dimuon"):
         TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
     with pytest.raises(ValidationError, match="Sinkhorn"):
         TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(sinkhorn_embeddings=True))
+    with pytest.raises(ValidationError, match="bf16_momentum"):
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(bf16_momentum=True))
     with pytest.raises(ValidationError, match="bf16"):
         TrainerConfig(
             model=TrainerModelConfig(offload="full"),
@@ -137,7 +139,6 @@ def test_config_validation():
     valid = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
         optim=MuonConfig(
-            update_rms=0.18,
             decay_norms=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
         ),

@@ -6,7 +6,6 @@ from torch.optim import AdamW, Optimizer
 
 from prime_rl.configs.components.trainer.model import OffloadMode
 from prime_rl.configs.components.trainer.optim import (
-    DimuonConfig,
     MuonConfig,
     OptimizerConfig,
 )
@@ -252,7 +251,6 @@ def _create_muon_optimizer(
         refine_steps=config.newton_schulz.refine_steps,
         dtype=config.newton_schulz.dtype,
     )
-    bf16_momentum = config.bf16_momentum if isinstance(config, DimuonConfig) else False
 
     # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
     return (CPUMasterMuon if cpu_masters else Muon)(
@@ -262,10 +260,9 @@ def _create_muon_optimizer(
         betas=(config.betas1, config.betas2),
         weight_decay=config.weight_decay,
         epsilon=config.eps,
-        nesterov=config.nesterov,
-        update_rms=config.update_rms,
+        nesterov=config.type != "dimuon",
         newton_schulz=schedule,
-        bf16_momentum=bf16_momentum,
+        bf16_momentum=config.bf16_momentum,
         matrix_partitions=partitions,
     )
 

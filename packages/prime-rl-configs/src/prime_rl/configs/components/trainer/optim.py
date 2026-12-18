@@ -152,15 +152,13 @@ class NewtonSchulzConfig(BaseConfig):
 
 
 class MuonConfig(BaseOptimizerConfig):
-    """Muon on the weight matrices and AdamW (or Sinkhorn on embeddings) on the remaining params."""
+    """Muon on the weight matrices (Nesterov momentum, update RMS 0.18) and AdamW (or Sinkhorn on embeddings) on
+    the remaining params."""
 
     type: Literal["muon"] = "muon"
 
     mu: float = Field(0.95, ge=0)
     """Momentum factor for the Muon algorithm."""
-
-    nesterov: bool = True
-    """Nesterov momentum for the Muon updates."""
 
     betas1: float = Field(0.9, ge=0)
     """β1 for the AdamW sub-optimizer used on non-Muon params."""
@@ -171,9 +169,6 @@ class MuonConfig(BaseOptimizerConfig):
     eps: float = Field(1e-8, gt=0)
     """Epsilon for the AdamW sub-optimizer (raising e.g. to 1e-6 or 1e-5 damps low-magnitude softmax residual drift in RL on the LM head / embeddings / norms; Newton-Schulz and Sinkhorn always use a fixed 1e-8 floor)."""
 
-    update_rms: float = Field(0.18, gt=0)
-    """RMS of each Muon update matrix (and Sinkhorn learning-rate correction), so Muon reuses the AdamW learning rate (DeepSeek-V4.1 uses 0.18; Moonlight uses 0.2)."""
-
     newton_schulz: NewtonSchulzConfig = NewtonSchulzConfig()
     """Polynomial schedule for Newton-Schulz orthogonalization."""
 
@@ -183,25 +178,22 @@ class MuonConfig(BaseOptimizerConfig):
     sinkhorn_embeddings: bool = False
     """Use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, tau = 1e-3, 5x LR on n-gram tables) instead of AdamW for token embeddings, LM head, and n-gram tables."""
 
+    bf16_momentum: bool = False
+    """Store matrix (and Sinkhorn) momentum buffers in bf16 between steps while keeping fp32 accumulation during the step."""
+
 
 class DimuonConfig(MuonConfig):
-    """Dimuon (github.com/anpaure/dimuon, Tinker's optimizer): EMA momentum, diagonal row/column conditioning from
-    the previous momentum around Newton-Schulz orthogonalization, and a fixed per-matrix Frobenius update norm
-    (RMS ``update_rms``)."""
+    """Dimuon (github.com/anpaure/dimuon, Tinker's optimizer): EMA momentum (no Nesterov), diagonal row/column
+    conditioning from the previous momentum around Newton-Schulz orthogonalization, and a fixed per-matrix Frobenius
+    update norm (RMS 0.18)."""
 
     type: Literal["dimuon"] = "dimuon"
 
     mu: float = Field(0.9, ge=0)
     """EMA momentum factor (Tinker uses 0.9)."""
 
-    nesterov: bool = False
-    """Nesterov momentum before diagonal conditioning (Tinker uses False)."""
-
     newton_schulz: NewtonSchulzConfig = NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
     """Polynomial schedule for Newton-Schulz orthogonalization (Tinker uses 5-step Polar Express in fp16)."""
-
-    bf16_momentum: bool = False
-    """Keep Dimuon momentum in bf16 between steps (as Tinker)."""
 
 
 class SignSGDConfig(BaseOptimizerConfig):

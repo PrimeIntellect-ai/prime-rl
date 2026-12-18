@@ -550,10 +550,16 @@ class _Step:
 # have no graph breaks, but are not fullgraph: past dynamo's recompile limit they run eagerly instead of raising.
 @torch.compile(dynamic=True)
 def _momentum_(M: Tensor, G: Tensor, U: Tensor, mu: Tensor, nesterov: bool) -> None:
-    """M <- μM + G and U <- μM + G (Nesterov) or M."""
-    G = G.to(M.dtype)
-    M.mul_(mu).add_(G)
-    U.copy_(M * mu + G if nesterov else M)
+    """M <- μM + G and U <- μM + G (Nesterov) or M. Accumulates in FP32 when M is stored in BF16."""
+    if M.dtype == torch.bfloat16:
+        G_f = G.float()
+        M_new = M.float() * mu + G_f
+        M.copy_(M_new)
+        U.copy_(M_new * mu + G_f if nesterov else M_new)
+    else:
+        G = G.to(M.dtype)
+        M.mul_(mu).add_(G)
+        U.copy_(M * mu + G if nesterov else M)
 
 
 @torch.compile(dynamic=True)
@@ -681,18 +687,20 @@ class Muon(Optimizer):
         algorithm = group["algorithm"]
         if algorithm == "adamw":
             return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
+        bf16_momentum = group.get("bf16_momentum", self.bf16_momentum)
         if algorithm == "sinkhorn":
             return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
-                "lr_scale": group.get("lr_scale", 1.0)
+                "lr_scale": group.get("lr_scale", 1.0),
+                "bf16_momentum": bf16_momentum,
             }
         if algorithm == "dimuon":
             return {key: group[key] for key in ("lr", "mu", "weight_decay", "nesterov")} | {
                 "damping": group.get("damping", self.damping),
-                "bf16_momentum": group.get("bf16_momentum", self.bf16_momentum),
+                "bf16_momentum": bf16_momentum,
             }
         # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr.
         tensors = {key: torch.tensor(group[key]) for key in ("lr", "mu", "weight_decay")}
-        return tensors | {"nesterov": group["nesterov"]}
+        return tensors | {"nesterov": group["nesterov"], "bf16_momentum": bf16_momentum}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -799,8 +807,8 @@ class Muon(Optimizer):
                 state[key] = state[key].to(dtype)
         return [_local(state[key]) for key in keys]
 
-    def _momentum_dtype(self, param: Tensor, h: dict) -> torch.dtype | None:
-        return torch.bfloat16 if param in self._dimuon and h["bf16_momentum"] else None
+    def _momentum_dtype(self, h: dict) -> torch.dtype | None:
+        return torch.bfloat16 if h["bf16_momentum"] else None
 
     def _prepare_updates(
         self,
@@ -816,7 +824,7 @@ class Muon(Optimizer):
             h = hyperparameters[matrix.param]
             shard = self._dimuon.get(matrix.param)
             if shard is not None:
-                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(matrix.param, h))
+                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
                 G = grads[matrix.param].reshape(math.prod(M.shape[:-2]), *M.shape[-2:]).float()
                 M_old = M.reshape(G.shape).float()
                 L, col_cond = shard.conditioners(M_old, h["damping"])
@@ -828,7 +836,7 @@ class Muon(Optimizer):
                 conditioners.append((L, col_cond))
             else:
                 # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
-                (M,) = self._state(matrix.param, "momentum")
+                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
                 if U.numel():
                     _momentum_(M.view(-1), grads[matrix.param].reshape(-1), U.view(-1), h["mu"], h["nesterov"])
                 conditioners.append(None)
@@ -867,9 +875,7 @@ class Muon(Optimizer):
         share one buffer in which matrices of one shape lie back to back, so each batch is a view of it."""
         for matrix in chunk:
             # Empty shards are left out below, but every rank needs their state for the checkpoint's state dict
-            self._state(
-                matrix.param, "momentum", dtype=self._momentum_dtype(matrix.param, hyperparameters[matrix.param])
-            )
+            self._state(matrix.param, "momentum", dtype=self._momentum_dtype(hyperparameters[matrix.param]))
         matrices = sorted((m for m in chunk if _local(m.param).numel()), key=_shape_class)
         if not matrices:
             return
@@ -973,10 +979,11 @@ class Muon(Optimizer):
         """Sinkhorn on the local shard: row norms all-reduce over the shards of the columns, column norms and the
         mean row norm over the shards of the rows."""
         param, rows, columns = sinkhorn.param, sinkhorn.row_shards, sinkhorn.column_shards
-        X, (M,) = _local(param), self._state(param, "momentum")
-        G = grads[param].to(M.dtype)
-        M.lerp_(G, 1 - h["mu"])
-        U = (G.lerp(M, h["mu"]) if h["nesterov"] else M).float()
+        X, (M,) = _local(param), self._state(param, "momentum", dtype=self._momentum_dtype(h))
+        G = grads[param].float()
+        M_new = M.float().lerp(G, 1 - h["mu"])
+        M.copy_(M_new)
+        U = G.lerp(M_new, h["mu"]) if h["nesterov"] else M_new
         row_norms = _norms(U, 1, columns)
         mean_row_norm = _all_reduce(row_norms.sum(), rows) / param.shape[0]
         U = U * (row_norms > h["tau"] * mean_row_norm).unsqueeze(1)

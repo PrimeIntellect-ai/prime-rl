@@ -92,6 +92,10 @@ class BaseTrainerConfig(BaseConfig):
             raise ValueError(
                 "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
             )
+        if self.optim.bf16_momentum:
+            raise ValueError(
+                "Full optimizer offload does not support bf16_momentum; use offload = 'optimizer' or 'none'"
+            )
         if self.optim.newton_schulz.dtype != "bf16":
             raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
         return self
